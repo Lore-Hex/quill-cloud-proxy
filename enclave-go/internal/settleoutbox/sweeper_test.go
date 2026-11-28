@@ -37,6 +37,29 @@ func newSweepStore() *sweepStore {
 	return &sweepStore{next: 1, objects: map[string]batch.StoredObject{}, failPut: map[string]error{}}
 }
 
+func TestRefusedSenderMarkerIsBoundedAndContainsNoTerminal(t *testing.T) {
+	store := newSweepStore()
+	s := NewSweeper(store, nil, nil)
+	const name = "trustedrouter-settle-outbox/v1/attention/sender-refused"
+	for i := int64(1); i <= 2; i++ {
+		if err := s.signalSenderRefused(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := store.Get(t.Context(), name)
+		if err != nil || obj.Generation != i || string(obj.Data) != "sender-refused\n" || len(store.objects) != 1 {
+			t.Fatalf("unexpected marker generation %d: %v %v", i, obj, err)
+		}
+	}
+	store.failPut[name] = batch.ErrPrecondition
+	if err := s.signalSenderRefused(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	store.failPut[name] = errors.New("storage unavailable")
+	if err := s.signalSenderRefused(t.Context()); err == nil {
+		t.Fatal("write failure was hidden")
+	}
+}
+
 func (s *sweepStore) Get(_ context.Context, name string) (batch.StoredObject, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

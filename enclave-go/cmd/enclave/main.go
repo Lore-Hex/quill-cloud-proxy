@@ -188,6 +188,10 @@ func main() {
 	if maple.HelperEntrypoint() {
 		return
 	}
+	if err := configureMeasuredServingProfile(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	startupAt := time.Now()
 	speculationMode, modeErr := shadowobserve.ParseMode(os.Getenv("QUILL_SPECULATIVE_PROVIDER_MODE"))
 	if modeErr != nil {

@@ -143,40 +143,22 @@ mint waited past the enclave's token queue budget; look for
 `attestation.gcp_issuer outcome=` lines (below) and check whether the issuer
 itself was slow.
 
-Templates set `tee-container-log-redirect=cloud_logging`, so workload output
-is in Cloud Logging only (lowercase `jsonPayload.message`). The serial console
-carries only the launcher's own lines (for example launch-policy refusals):
+For the [measured GCP multi profile](gcp-measured-launch-profile.md), workload
+stdout/stderr do not leave the VM. Do not enable serial redirection to debug
+it. Inspect the launcher's own errors, per-origin TLS/attestation probes and
+control-plane counters. The older `jsonPayload.message` diagnostic examples
+apply only to historical images that exported workload output. The absence of
+workload logs is not evidence that a gate passed.
 
-```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/confidential-space-launcher"
-  AND resource.labels.instance_id="<instance-id>" AND jsonPayload.message:*' \
-  --project=quill-cloud-proxy --freshness=30m --limit=50 \
-  --format='value(timestamp,jsonPayload.message)'
-
-gcloud compute instances get-serial-port-output <new-instance> \
-  --zone=<zone> --project=quill-cloud-proxy | tail -50
-```
-
-To put workload lines back on the serial console for one debugging deploy, set
-`TEE_CONTAINER_LOG_REDIRECT=true`. Do not leave it on: a request-log flood
-backs the console up, which stalls the launcher's token handler and turns
-`/attestation` into 503s.
-
-Rerank is on for the GCP multi-provider gateway fleet through
-`tee-env-TR_RERANK_ENABLED=true`; AWS and Azure remain off. The Vertex-only
-and Anthropic-only GCP images remain off. To turn it off again, run the GCP
-rollout with `TR_RERANK_ENABLED=false`, which sets
-`tee-env-TR_RERANK_ENABLED=false` in each new instance template; complete the
-rollout so every gateway restarts with that value. Only exact `true` and
-`false` are accepted. The control plane must enable the provider's rerank
-flag first, or a rerank request is refused.
+Rerank is enabled in the measured GCP multi image. Changing it requires a
+new measured release. Other clouds and GCP image variants are unchanged.
 
 Common substring → cause:
 
 - **`env var ... is not allowed to be overridden on this image`** —
   Confidential Space launch policy `tee.launch_policy.allow_env_override`
-  in the Dockerfile doesn't include the env name. Add it:
-  `enclave-go/Dockerfile.enclave.gcp.multi` LABEL line.
+  rejected the template. For the production multi image, correct the request or
+  update the measured profile through a reviewed release; do not widen the label.
 - **`bootstrap/gcp: ... key: secret fetch http 403`** — the workload
   SA (`quill-workload@…`) doesn't have access to the named secret.
   Common when adding a new provider:

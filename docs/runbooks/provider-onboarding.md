@@ -61,7 +61,7 @@ destination are refused as well as the legitimate provider request succeeding.
 | `enclave-go/internal/types/types.go` | Add `NewProviderAPIKey string` to `BootstrapData` |
 | `enclave-go/internal/llm/multi.go` | Add `newprovider` to `multiClient` struct + dispatch switch |
 | `enclave-go/internal/llm/byok.go` | Add case to `directBaseURL`. If model-name translation needed, add a per-provider map and consult it in `directModelID` (see `togetherModelMap`) |
-| `enclave-go/Dockerfile.enclave.gcp.multi` | Add `QUILL_NEWPROVIDER_SECRET` to the `tee.launch_policy.allow_env_override` LABEL |
+| `enclave-go/Dockerfile.enclave.gcp.multi` | Pin `ENV QUILL_NEWPROVIDER_SECRET=<resource-name>` in the measured profile, never a credential value or launcher override |
 | `enclave-go/internal/bootstrap/bootstrap_gcp.go` | Add secret-fetch + populate `BootstrapData.NewProviderAPIKey` |
 | `tools/deploy-gcp-mig.sh` | Add `QUILL_NEWPROVIDER_SECRET` to the `tee-env-...` metadata string |
 | `tools/deploy-gcp-bootstrap.sh` | Add `NEWPROVIDER_SECRET` to the for-loop that grants workload SA access |
