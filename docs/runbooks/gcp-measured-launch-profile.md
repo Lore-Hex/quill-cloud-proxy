@@ -43,7 +43,14 @@ Rollback reuses the previous immutable regional template, not the new compiler.
    SHA256("gateway-attempt:gcp:" + instance_id + ":" + x-request-id).
    Read only these IDs from the growth log view. Each must project to a
    start and an end, the actual HTTP status, the correct route and the
-   same ownership fingerprints as the existing collector. An anonymous
+   same ownership fingerprints as the existing collector. A
+   read-only check is available with `python3 tools/check_growth_attempt_canary.py MANIFEST`
+   (operator Cloud Logging access required). Supply a JSON object with
+   `instance_id` and 3-16 `attempts`. Each contains `request_id`, `route`,
+   the actual `status`, and expected `workspace_fingerprint`,
+   `marketing_workspace_fingerprint`, and `credential_fingerprint` (empty
+   strings for the anonymous case). Include an anonymous 401, an owned
+   validation 400 and an owned 2xx. Never put API keys in this file. An anonymous
    failure has no owner; do not invent one. Check the collector's normal
    dated checkpoint and compare the first-attempt result on an isolated
    synthetic cohort, not a production customer's journey. An HTTP 200 is

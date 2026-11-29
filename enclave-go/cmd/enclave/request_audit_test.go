@@ -438,6 +438,7 @@ func TestRequestEndPhaseTimings(t *testing.T) {
 			clock := &phaseAuditClock{now: time.Unix(1000, 0)}
 			phases := requesttiming.New(clock.Now(), clock.Now)
 			ctx := requesttiming.WithTimer(context.Background(), phases)
+			ctx, checkGrowth := captureGrowthPair(ctx)
 			router := newReplayRouterDouble()
 			router.firstAttempt503 = tc.retry
 			gateway := trustedrouter.New("https://trustedrouter.com", "private-internal-key", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -473,6 +474,7 @@ func TestRequestEndPhaseTimings(t *testing.T) {
 			if requestLogID == "" {
 				t.Fatal("response missing x-request-id")
 			}
+			checkGrowth(t, logs, requestLogID)
 			end := parseAuditEventForRequest(t, logs, "enclave.request_end", requestLogID)
 			nums := map[string]int64{}
 			for _, key := range []string{"idle_wait_ms", "request_ms", "body_read_ms", "accept_to_start_ms", "authorize_ms", "authorize_attempts", "route_ms", "upstream_ms", "upstream_partial", "ttfb_ms", "retry_wait_ms", "settle_ms", "receipt_ms", "elapsed_ms"} {
@@ -550,6 +552,7 @@ func TestRequestEndPhaseTimingsRejectedBeforeInvoke(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := &phaseAuditClock{now: time.Unix(1000, 0)}
 			ctx := requesttiming.WithTimer(context.Background(), requesttiming.New(clock.Now(), clock.Now))
+			ctx, checkGrowth := captureGrowthPair(ctx)
 			var authorization string
 			if tc.bearer != "" {
 				authorization = "Authorization: Bearer " + tc.bearer + "\r\n"
@@ -571,6 +574,7 @@ func TestRequestEndPhaseTimingsRejectedBeforeInvoke(t *testing.T) {
 			if requestLogID == "" {
 				t.Fatal("rejected response missing x-request-id")
 			}
+			checkGrowth(t, logs, requestLogID)
 			end := parseAuditEventForRequest(t, logs, "enclave.request_end", requestLogID)
 			if end["status"] != strconv.Itoa(tc.wantStatus) {
 				t.Fatalf("request_end status=%q want %d", end["status"], tc.wantStatus)

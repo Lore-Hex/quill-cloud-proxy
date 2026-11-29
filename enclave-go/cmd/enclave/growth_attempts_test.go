@@ -4,12 +4,43 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	tr "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
+
+// The existing serving harness has real response IDs, both legacy boundaries,
+// rejects before model invocation and streaming and non-streaming responses.
+func captureGrowthPair(ctx context.Context) (context.Context, func(*testing.T, string, string)) {
+	s := &attemptStream{instance: "987", queue: make(chan tr.GrowthFrame, 2)}
+	return context.WithValue(ctx, attemptStreamKey{}, s), func(t *testing.T, logs, id string) {
+		t.Helper()
+		if len(s.queue) != 2 || s.lost.Load() != 0 {
+			t.Fatal("missing or extra gateway boundary")
+		}
+		for _, stage := range []string{"start", "end"} {
+			got := <-s.queue
+			old := parseAuditEventForRequest(t, logs, "enclave.request_"+stage, id)
+			cred, ws, marketing := "", "", ""
+			if old["credential_fingerprint"] != "" {
+				cred = attemptDigest("tr-marketing-credential:" + old["credential_fingerprint"])
+			}
+			if old["workspace_id"] != "" {
+				ws = attemptDigest(old["workspace_id"])
+				marketing = attemptDigest("tr-marketing-workspace:" + old["workspace_id"])
+			}
+			if got.Attempt != attemptDigest("gateway-attempt:gcp:987:"+id) || got.Stage != stage || got.Route != old["route"] || got.Credential != cred || got.Workspace != ws || got.MarketingWorkspace != marketing {
+				t.Fatal("growth and legacy identities differ")
+			}
+			if stage == "end" && (strconv.Itoa(got.Status) != old["status"] || strconv.FormatInt(got.Elapsed, 10) != old["elapsed_ms"]) {
+				t.Fatal("growth and legacy outcomes differ")
+			}
+		}
+	}
+}
 
 func TestGrowthFramesMatchLegacyKeysAndNeverExportUserText(t *testing.T) {
 	s := &attemptStream{instance: "123", queue: make(chan tr.GrowthFrame, 2)}
