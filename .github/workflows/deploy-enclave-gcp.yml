@@ -29,6 +29,8 @@ on:
       - "enclave-go/**"
       - "tools/release-gcp.sh"
       - "tools/deploy-gcp-mig.sh"
+      - "tools/gcp_serving_metadata.py"
+      - "tools/check_gcp_outbox_monitor.py"
       - "tools/cloud-rollout.py"
       - "tools/cloud-rollout-source.json"
       - "tools/cloud-rollout-guard.sh"
@@ -717,6 +719,9 @@ jobs:
       - name: Verify shared cloud reservation before mutations
         timeout-minutes: 3
         run: python3 tools/cloud-rollout.py assert --cloud gcp
+      - name: Verify independent settle-outbox paging before draining
+        timeout-minutes: 2
+        run: python3 tools/check_gcp_outbox_monitor.py
       - name: Authenticate to AWS for backup-domain DNS
         timeout-minutes: 2
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13

@@ -354,6 +354,12 @@ func TestGCPLaunchPoliciesAllowTheOutboxBucketOverride(t *testing.T) {
 		if policy == "" {
 			t.Fatalf("%s has no launch policy label", name)
 		}
+		if name == "Dockerfile.enclave.gcp.multi" {
+			if strings.Contains(policy, settleOutboxBucketEnv) || !strings.Contains(string(raw), "\nENV "+settleOutboxBucketEnv+"=quill-cloud-proxy-settle-outbox\n") {
+				t.Fatalf("%s must pin the outbox bucket", name)
+			}
+			continue
+		}
 		if !strings.Contains(policy, ","+settleOutboxBucketEnv+",") {
 			t.Fatalf("%s launch policy does not allow %s", name, settleOutboxBucketEnv)
 		}

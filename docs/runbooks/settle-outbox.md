@@ -52,6 +52,11 @@ The store is on for the GCP fleet: `tools/deploy-gcp-mig.sh` defaults
 
 ## Enabling the sweeper (last step)
 
+For the measured GCP multi image, the bucket and sweep switch are pinned in
+the image. Use the [measured-profile runbook](gcp-measured-launch-profile.md)
+for paging, promotion and rollback. The tee-env procedure below records the
+original E4 rollout and is not an override for that image.
+
 `tools/deploy-gcp-mig.sh` defaults `QUILL_SETTLE_OUTBOX_SWEEP` to `on` (the
 no-colon form, like the bucket) and appends
 `|tee-env-QUILL_SETTLE_OUTBOX_SWEEP=on` right after the bucket entry on every

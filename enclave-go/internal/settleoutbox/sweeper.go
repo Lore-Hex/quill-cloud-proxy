@@ -184,6 +184,15 @@ func (s *Sweeper) run(ctx context.Context) {
 		case <-ticker.C:
 		}
 		report, err := s.Sweep(ctx)
+		if report.SenderRefused {
+			// Outside the replay path. The fixed marker contains no request or
+			// account data; GCS finalization drives the independent alert.
+			attentionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if markerErr := s.signalSenderRefused(attentionCtx); markerErr != nil {
+				s.logf("settle_outbox.attention_marker_failed")
+			}
+			cancel()
+		}
 		if err != nil && !errors.Is(err, ErrSenderRefused) && ctx.Err() == nil {
 			s.logf("settle_outbox.sweep_failed owner=%q err=%q", s.owner, err.Error())
 		}
@@ -194,6 +203,25 @@ func (s *Sweeper) run(ctx context.Context) {
 				s.owner, report.Listed, report.Claimed, report.Settled, report.Dead, report.Quarantined, report.Retried, report.Skipped, report.OrphanLeases)
 		}
 	}
+}
+
+func (s *Sweeper) signalSenderRefused(ctx context.Context) error {
+	const name = "trustedrouter-settle-outbox/v1/attention/sender-refused"
+	// Keep only one object. Concurrent writers need just one finalization.
+	current, err := s.store.Get(ctx, name)
+	var generation int64
+	switch {
+	case errors.Is(err, batch.ErrNotFound):
+	case err != nil:
+		return err
+	default:
+		generation = current.Generation
+	}
+	_, err = s.store.Put(ctx, name, []byte("sender-refused\n"), batch.PutCondition{Generation: generation})
+	if errors.Is(err, batch.ErrPrecondition) {
+		return nil
+	}
+	return err
 }
 
 // Sweep lists one page of pending objects and handles each in turn.

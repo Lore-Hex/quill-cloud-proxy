@@ -19,49 +19,33 @@ def test_gcp_multi_launch_policy_allows_deployed_env_overrides() -> None:
     assert label_match is not None
     allowed_envs = set(label_match.group(1).split(","))
 
-    metadata_envs = set(re.findall(r"tee-env-([A-Z0-9_]+)=", deploy_script.read_text()))
-
-    assert metadata_envs <= allowed_envs
-    assert "QUILL_OPENROUTER_SECRET" in metadata_envs
-    assert "QUILL_OPENROUTER_SECRET" in allowed_envs
-    assert "QUILL_NEUROMETRIC_SECRET" in metadata_envs
-    assert "QUILL_NEUROMETRIC_SECRET" in allowed_envs
-    assert "QUILL_ENGY_SECRET" in metadata_envs
-    assert "QUILL_ENGY_SECRET" in allowed_envs
-    assert "QUILL_ALIBABA_SECRET" in metadata_envs
-    assert "QUILL_ALIBABA_SECRET" in allowed_envs
-    assert "QUILL_AZURE_SECRET" in metadata_envs
-    assert "QUILL_AZURE_SECRET" in allowed_envs
-    assert "QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET" in metadata_envs
-    assert "QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET" in allowed_envs
-    for name in ("QUILL_LTX_SECRET", "QUILL_RUNWAY_SECRET", "QUILL_KLING_SECRET"):
-        assert name in metadata_envs
-        assert name in allowed_envs
-    assert "QUILL_OPENAI_VIDEO_SECRET" in allowed_envs
-    assert "OPENAI_VIDEO_TEE_ENV" in deploy_script.read_text()
-    assert "TR_NATIVE_BATCH_PROVIDERS" not in allowed_envs
-    assert "TR_NATIVE_BATCH_PROVIDERS" not in deploy_script.read_text()
-    assert "QUILL_GCP_ACME_TASK" in allowed_envs
-    assert "QUILL_GCP_ACME_TASK" not in metadata_envs
-    assert "QUILL_TLS_MODE" not in allowed_envs
-    assert "ENV QUILL_TLS_MODE=acme" in dockerfile.read_text().splitlines()
-
-
-def test_settle_outbox_env_names_are_in_every_gcp_launch_policy_label() -> None:
-    # Confidential Space refuses to launch a workload whose tee-env name is
-    # not in the image label, so the sweep name must be allowed before the
-    # sweeper can be enabled. (That the deploy script sets it, and where, is
-    # pinned by test_settle_outbox_store_and_sweeper_are_on.)
-    for suffix in ("gcp.multi", "gcp.anthropic"):
-        dockerfile = REPO_ROOT / "enclave-go" / f"Dockerfile.enclave.{suffix}"
-        label_match = re.search(
-            r'LABEL "tee\.launch_policy\.allow_env_override"="([^"]+)"',
-            dockerfile.read_text(),
-        )
-        assert label_match is not None, suffix
-        allowed_envs = set(label_match.group(1).split(","))
-        assert "QUILL_SETTLE_OUTBOX_BUCKET" in allowed_envs, suffix
-        assert "QUILL_SETTLE_OUTBOX_SWEEP" in allowed_envs, suffix
+    assert allowed_envs == {
+        "QUILL_API_HOST",
+        "QUILL_GCP_REGION",
+        "QUILL_GCP_ACME_TASK",
+        "QUILL_USAGE_HEARTBEAT",
+    }
+    image = dockerfile.read_text()
+    for selector in (
+        "OPENROUTER",
+        "NEUROMETRIC",
+        "ENGY",
+        "ALIBABA",
+        "AZURE",
+        "LTX",
+        "RUNWAY",
+        "KLING",
+    ):
+        assert f"ENV QUILL_{selector}_SECRET=" in image
+    assert 'ENV QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET=""' in image.splitlines()
+    assert "ENV SPEND_LEASE_LOCAL_ADMISSION=off" in image.splitlines()
+    for retired in (
+        "QUILL_OPENAI_VIDEO_SECRET",
+        "TR_NATIVE_BATCH_PROVIDERS",
+    ):
+        assert retired not in image
+    assert "ENV QUILL_TLS_MODE=acme" in image.splitlines()
+    assert '--metadata="${serving_metadata}"' in deploy_script.read_text()
 
 
 def test_settle_outbox_store_and_sweeper_are_on() -> None:
@@ -73,7 +57,12 @@ def test_settle_outbox_store_and_sweeper_are_on() -> None:
     """
     deploy = (REPO_ROOT / "tools" / "deploy-gcp-mig.sh").read_text()
     terraform = (REPO_ROOT / "infra" / "gcp" / "settle-outbox" / "main.tf").read_text()
-    for dockerfile in ("Dockerfile.enclave.gcp.multi", "Dockerfile.enclave.gcp.anthropic"):
+    production = (REPO_ROOT / "enclave-go" / "Dockerfile.enclave.gcp.multi").read_text()
+    assert (
+        "ENV QUILL_SETTLE_OUTBOX_BUCKET=quill-cloud-proxy-settle-outbox" in production.splitlines()
+    )
+    assert "ENV QUILL_SETTLE_OUTBOX_SWEEP=on" in production.splitlines()
+    for dockerfile in ("Dockerfile.enclave.gcp.anthropic",):
         label_match = re.search(
             r'LABEL "tee\.launch_policy\.allow_env_override"="([^"]+)"',
             (REPO_ROOT / "enclave-go" / dockerfile).read_text(),
@@ -336,39 +325,23 @@ def _run_log_redirect_block(block: str, value: str | None) -> subprocess.Complet
     )
 
 
-def test_workload_logs_skip_the_serial_console_by_default() -> None:
-    """Workload stdout goes to Cloud Logging only, never the serial console, by default.
-
-    tee-container-log-redirect=true also copies every workload line to the serial
-    console. A request-log flood backed that console up, which stalled the
-    launcher's /v1/token handler (it logs there too) and turned /attestation into
-    503s once the enclave's 5 s token queue wait expired.
-    """
+def test_serving_workload_logs_cannot_be_redirected() -> None:
     deploy = (REPO_ROOT / "tools" / "deploy-gcp-mig.sh").read_text()
     block = _log_redirect_block(deploy)
-
-    for unset in (None, ""):
-        default = _run_log_redirect_block(block, unset)
-        assert default.returncode == 0, default.stderr
-        assert default.stdout == "cloud_logging"
-
-    for value in ("cloud_logging", "true", "serial", "false"):
-        explicit = _run_log_redirect_block(block, value)
-        assert explicit.returncode == 0, (value, explicit.stderr)
-        assert explicit.stdout == value
-
-    for value in ("TRUE", "everywhere", "cloud_logging|tee-env-X=1"):
+    for value in (None, "", "false"):
+        result = _run_log_redirect_block(block, value)
+        assert (result.returncode, result.stdout) == (0, "false")
+    for value in (
+        "cloud_logging",
+        "true",
+        "serial",
+        "TRUE",
+        "everywhere",
+        "cloud_logging|tee-env-X=1",
+    ):
         rejected = _run_log_redirect_block(block, value)
-        assert rejected.returncode == 1, value
+        assert rejected.returncode == 1
         assert "unsupported TEE_CONTAINER_LOG_REDIRECT" in rejected.stderr
-
+    image = (REPO_ROOT / "enclave-go" / "Dockerfile.enclave.gcp.multi").read_text()
+    assert 'LABEL "tee.launch_policy.log_redirect"="never"' in image.splitlines()
     assert deploy.count("tee-container-log-redirect=") == 1
-    assert '--metadata="^|^tee-container-log-redirect=${TEE_CONTAINER_LOG_REDIRECT}|' in deploy
-
-
-def test_every_gcp_launch_policy_permits_the_log_redirect_override() -> None:
-    # Confidential Space refuses to launch when the operator sets
-    # tee-container-log-redirect and the image's log_redirect policy forbids it.
-    for suffix in ("gcp.multi", "gcp.anthropic"):
-        dockerfile = (REPO_ROOT / "enclave-go" / f"Dockerfile.enclave.{suffix}").read_text()
-        assert 'LABEL "tee.launch_policy.log_redirect"="always"' in dockerfile, suffix

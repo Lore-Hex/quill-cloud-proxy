@@ -185,6 +185,11 @@ class RolloutSafetyTests(unittest.TestCase):
             docker = (ROOT / ("enclave-go/Dockerfile.enclave." + suffix)).read_text()
             self.assertIn(keyring_format, docker)
             policy = next(line for line in docker.splitlines() if "tee.launch_policy.allow_env_override" in line)
+            if suffix == "gcp.multi":
+                for name, value in (("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", repr(keyring)), ("TR_ASYNC_SETTLE_SHADOW", "off"), ("TR_ASYNC_SETTLE_NEGOTIATE", "on")):
+                    self.assertNotIn(name, policy)
+                    self.assertIn(f"ENV {name}={value}", docker.splitlines())
+                continue
             self.assertIn("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", policy)
             self.assertIn("TR_ASYNC_SETTLE_SHADOW", policy)
             self.assertIn("TR_ASYNC_SETTLE_NEGOTIATE", policy)
@@ -487,24 +492,10 @@ class RolloutSafetyTests(unittest.TestCase):
         )
         self.assertIsNotNone(label_match, "GCP image env allowlist label is missing")
         allowed = set(label_match.group(1).split(","))
-        self.assertIn("TR_RERANK_ENABLED", allowed)
-
-        explicit_envs = set(re.findall(r"tee-env-([A-Z][A-Z0-9_]+)=", deploy))
-        optional_envs = set(
-            re.findall(
-                r"^configure_optional_provider_secret\s+([A-Z][A-Z0-9_]+)\s+",
-                deploy,
-                re.MULTILINE,
-            )
-        )
-        deployed = explicit_envs | optional_envs
-        self.assertIn("TR_RERANK_ENABLED", deployed)
-        self.assertTrue(deployed, "GCP deploy env discovery is vacuous")
-        self.assertEqual(
-            deployed - allowed,
-            set(),
-            "deploy metadata contains env overrides rejected by Confidential Space",
-        )
+        self.assertEqual(allowed, {"QUILL_GCP_REGION", "QUILL_GCP_ACME_TASK", "QUILL_API_HOST", "QUILL_USAGE_HEARTBEAT"})
+        self.assertIn("ENV TR_RERANK_ENABLED=true", dockerfile.splitlines())
+        self.assertIn('requested_metadata | python3 "${SCRIPT_DIR}/gcp_serving_metadata.py"', deploy)
+        self.assertIn('--metadata="${serving_metadata}"', deploy)
 
     def test_gcp_gateway_rejects_observer_only_control_plane_overrides(self) -> None:
         deploy = (ROOT / "tools" / "deploy-gcp-mig.sh").read_text(
@@ -1413,7 +1404,7 @@ printf '%s\\n' "${GCLOUD_JSON}"
         deploy = (ROOT / "tools/deploy-gcp-mig.sh").read_text()
         start = deploy.index("# Stage D flags are opt-in.")
         end = deploy.index("# This value is a Secret Manager NAME", start)
-        metadata = next(line for line in deploy.splitlines() if line.startswith('  --metadata="'))
+        metadata = deploy.split("requested_metadata() {", 1)[1].split("\n}", 1)[0]
         for flag in ("USAGE_HEARTBEAT", "TERMINATE_AT_CAP"):
             self.assertIn(f"${{{flag}_TEE_ENV}}", metadata)
             for value in ("on", "off"):
@@ -1752,14 +1743,11 @@ esac
         # Execute every real default and the real IAM verifier, stopping before
         # template creation. Only gcloud is stubbed, and unknown calls fail.
         prefix = deploy[:deploy.index("# Pick the next template suffix")]
-        metadata = next(
-            line.strip().removesuffix(" \\")
-            for line in deploy.splitlines() if line.startswith('  --metadata="')
-        )
+        requested = "requested_metadata() {" + deploy.split("requested_metadata() {", 1)[1].split("\n}", 1)[0] + "\n}"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             script = path / "deploy-gcp-mig.sh"
-            script.write_text(prefix + '\nprintf "%s\\n" ' + metadata + "\n")
+            script.write_text(prefix + "\n" + requested + "\nrequested_metadata\n")
             (path / "cloud-rollout-guard.sh").write_text("require_cloud_rollout() { :; }\n")
             for helper in (
                 "validate-control-plane-endpoints.py", "verify-gcp-runtime-secret-access.py",
