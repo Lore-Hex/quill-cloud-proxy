@@ -593,6 +593,11 @@ func main() {
 		startHealthListener(ctx, hp)
 	}
 
+	ctx, stopGrowth, growthErr := startGrowthAttempts(ctx, trGateway)
+	if growthErr != nil {
+		fmt.Fprintln(os.Stderr, "enclave.growth_source_identity_unavailable")
+		os.Exit(1)
+	}
 	startupHarness, servingErr := serveWithShadowV2Startup(ctx, listener, startupAt, launchFD, launchFDPresent, boot, trGateway, func() (string, []byte) {
 		if cached := receiptAttestationCache.Load(); cached != nil {
 			return cached.kind, cached.document
@@ -601,6 +606,7 @@ func main() {
 	}, func(requestContext context.Context, conn net.Conn) {
 		serveOne(requestContext, conn, registry, br, tlsServer, deviceBlob, trGateway, byokSecrets)
 	})
+	stopGrowth()
 	err = servingErr
 	if trGateway.Enabled() {
 		flushStarted := time.Now()
@@ -775,6 +781,8 @@ func serveOneRequest(
 		if billingRemembered {
 			trGateway.BillingBackoff().SetCredentialID(billingKey, requestLogID, requestIdentity.credentialID)
 		}
+		elapsed := phases.End()
+		recordGrowthAttempt(ctx, "end", requestMethod, requestRoute, requestLogID, requestIdentity, status, elapsed)
 		writeRequestEndLog(
 			os.Stderr,
 			requestLogID,
@@ -783,7 +791,7 @@ func serveOneRequest(
 			status,
 			requestBodyBytes,
 			responseBytes,
-			phases.End(),
+			elapsed,
 			requestIdentity,
 			abuse.Outcome(ctx),
 			phases.Snapshot(),
@@ -914,6 +922,7 @@ func serveOneRequest(
 	}
 	logAccept()
 	phases.Start()
+	recordGrowthAttempt(ctx, "start", method, routePath, requestLogID, requestIdentity, 0, 0)
 	writeRequestStartLog(
 		os.Stderr,
 		requestLogID,
