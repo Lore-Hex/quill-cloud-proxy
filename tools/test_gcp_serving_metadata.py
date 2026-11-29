@@ -1,6 +1,6 @@
 import unittest
 
-from gcp_serving_metadata import REGIONS, compile_metadata, pinned_inputs
+from gcp_serving_metadata import DISABLED_INPUTS, REGIONS, compile_metadata, pinned_inputs
 
 
 DIGEST = "sha256:" + "a" * 64
@@ -20,6 +20,14 @@ def wire(entries):
 
 
 class MeasuredMetadataTests(unittest.TestCase):
+    def test_disabled_bindings_are_never_accepted_from_metadata(self):
+        region = REGIONS[0]
+        for key, disabled in DISABLED_INPUTS.items():
+            for value in (disabled, "on", "some-other-secret"):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        compile_metadata(wire({**request(region), "tee-env-" + key: value}), region, DIGEST)
+
     def test_template_has_exactly_two_envs_and_preserves_release_reference(self):
         for region in REGIONS:
             self.assertEqual(compile_metadata(wire(request(region)), region, DIGEST),

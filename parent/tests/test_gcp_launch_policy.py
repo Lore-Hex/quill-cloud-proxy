@@ -37,8 +37,9 @@ def test_gcp_multi_launch_policy_allows_deployed_env_overrides() -> None:
         "KLING",
     ):
         assert f"ENV QUILL_{selector}_SECRET=" in image
+    assert 'ENV QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET=""' in image.splitlines()
+    assert "ENV SPEND_LEASE_LOCAL_ADMISSION=off" in image.splitlines()
     for retired in (
-        "QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET",
         "QUILL_OPENAI_VIDEO_SECRET",
         "TR_NATIVE_BATCH_PROVIDERS",
     ):

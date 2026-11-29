@@ -8,6 +8,12 @@ from pathlib import Path
 
 REGIONS = ("us-central1", "us-east4", "us-west1", "europe-west4")
 IMAGE = Path(__file__).resolve().parents[1] / "enclave-go/Dockerfile.enclave.gcp.multi"
+DISABLED_INPUTS = {
+    "QUILL_BAIDU_SECRET": "", "QUILL_DARKBLOOM_SECRET": "",
+    "QUILL_HUGGING_FACE_SECRET": "", "QUILL_RIVERFLOW_SECRET": "",
+    "QUILL_VULTR_SECRET": "", "QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET": "",
+    "SPEND_LEASE_LOCAL_ADMISSION": "off",
+}
 
 
 def pinned_inputs() -> dict[str, str]:
@@ -23,6 +29,11 @@ def pinned_inputs() -> dict[str, str]:
     for key in ("QUILL_ENCLAVE_TLS", "QUILL_TLS_MODE", "TR_CONTROL_PLANE_BASE_URL",
                 "QUILL_GCP_MEASURED_SERVING_PROFILE"):
         del pins[key]  # image-only settings; never requested by a template
+    # The regional deployer omits these settings. Reject drift on either side:
+    # fixed disabled image values here; any template assignment in compile_metadata.
+    for key, disabled in DISABLED_INPUTS.items():
+        if pins.pop(key, None) != disabled:
+            raise ValueError("expected disabled image input: " + key)
     return pins
 
 

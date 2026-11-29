@@ -106,6 +106,15 @@ COPY --from=builder /out/attest-sidecar /attest-sidecar
 ENV QUILL_ENCLAVE_TLS=true
 ENV QUILL_TLS_MODE=acme
 ENV TR_CONTROL_PLANE_BASE_URL=https://trustedrouter.com
+# Optional provider bindings absent on the serving fleet. Enabling one requires
+# a new measured image, not a secret selected by instance metadata.
+ENV QUILL_BAIDU_SECRET=""
+ENV QUILL_DARKBLOOM_SECRET=""
+ENV QUILL_HUGGING_FACE_SECRET=""
+ENV QUILL_RIVERFLOW_SECRET=""
+ENV QUILL_VULTR_SECRET=""
+ENV QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET=""
+ENV SPEND_LEASE_LOCAL_ADMISSION=off
 # Production resource names, public authorities and operating modes are measured.
 # No credential values belong here; rotation uses the same Secret Manager resource.
 ENV QUILL_ABLITERATE_SECRET=trustedrouter-abliterate-api-key
