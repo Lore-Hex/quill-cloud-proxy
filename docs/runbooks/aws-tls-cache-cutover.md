@@ -122,6 +122,29 @@ regional load balancers. Confirm membership, health, traffic, final signed
 trust publications and normal release finalization. Record no private keys,
 prompts, credentials or certificate cache contents in the report.
 
+### Each later AWS release
+
+The serve policy admits only measured recipients, so a new EIF cannot unwrap
+the cache until both regional copies admit its PCR0. Before the candidate
+boots, install the two-image transition policy (serving and candidate) on
+both copies, then verify it:
+
+~~~bash
+python3 -m tools.aws_tls_cache_policy --region eu-west-1 --phase serve --pcr0 <serving> --pcr0 <candidate> > tls-euw1.json
+python3 -m tools.aws_tls_cache_policy --region eu-west-3 --phase serve --pcr0 <serving> --pcr0 <candidate> > tls-euw3.json
+aws kms put-key-policy --region eu-west-1 --key-id <MRK_ID> --policy-name default --policy file://tls-euw1.json
+aws kms put-key-policy --region eu-west-3 --key-id <MRK_ID> --policy-name default --policy file://tls-euw3.json
+python3 -m tools.aws_tls_cache_policy --verify-key-id <MRK_ID> --phase serve --pcr0 <serving> --pcr0 <candidate>
+~~~
+
+The old fleet can still restart, and a rolled-back region can still serve,
+while both are admitted. After every region verifies the new release, narrow
+both copies to the new PCR0 alone the same way. The tool refuses more than
+two images, duplicates and the zero image, but it cannot tell whether an image
+was independently reproduced: confirm that first. `rollout-aws-gateway.yml`
+does not yet wait for this key: a candidate the policy does not admit fails
+its SSM verification with TLS handshake EOFs, without promotion.
+
 Do not fall back to plaintext cache on rollback. Keep changes to key policies,
 old-certificate expiry/revocation and DNS under explicit operator control.
 Rotating the serving certificate does not invalidate previously issued ones.
