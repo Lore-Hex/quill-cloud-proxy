@@ -1,0 +1,6 @@
+{
+  "hostdata": "c2dd6122f33ceee6f9a808ea0ac2aaef5b1aa32bdbb3774661c5fa333c3af3de",
+  "image_digest": "sha256:d78084adcb6e8d1f35f67917c1f942fab49e193ca8be4b1f3beb487300149a24",
+  "origin_hostname": "quill-enclave-uaenorth.uaenorth.azurecontainer.io",
+  "source_commit": "96002b317480cb7108b748ea1c9b05affb938fab"
+}
