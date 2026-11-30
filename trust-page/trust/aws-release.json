@@ -1,10 +1,19 @@
 {
   "accepted_pcr0s": [
-    "ace56c346b1ac69f8227df9a538c14dc1f67b8d317b6ca45ff17eb4024957cc7a8219645508b921d171c1d813baa3991"
+    "ace56c346b1ac69f8227df9a538c14dc1f67b8d317b6ca45ff17eb4024957cc7a8219645508b921d171c1d813baa3991",
+    "cff172f277e58fec7517086d8d71f85b8e943f8654f0ead450aa2ab3f67d60d03edde945176dfb18f409d7fa99288e43"
   ],
   "api_base_url": "https://api-aws.trustedrouter.com/v1",
   "attestation_format": "cose-sign1-nitro-attestation-document",
   "attestation_root": "https://aws-nitro-enclaves.amazonaws.com/AWS_NitroEnclaves_Root-G1.zip",
+  "candidate_eif": {
+    "manifest": "eif/2ca21e2b0b526246aef6cb4a47a61d4a05acc097/fe712849cb77379c18ac2343dfaa786f2611a49cfdffcf9f39bd5dcdb8a2eed4/manifest.json",
+    "manifest_sha256": "5b96df5e3ea11c8c3d84b2442293a22bd02fbf5783841eeec49b4596944fa99d",
+    "observed_serving": false,
+    "pcr0": "cff172f277e58fec7517086d8d71f85b8e943f8654f0ead450aa2ab3f67d60d03edde945176dfb18f409d7fa99288e43",
+    "signing_identity": "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-aws-eif.yml@refs/heads/main",
+    "source_commit": "2ca21e2b0b526246aef6cb4a47a61d4a05acc097"
+  },
   "data_policy": {
     "client_telemetry_content_free": true,
     "client_telemetry_disclosure": "https://trustedrouter.com/docs/telemetry",
@@ -15,7 +24,7 @@
   "observed_module_id": "i-00fdd0ebea42e36ee-enc01a223411a07ccfe",
   "pcr0": "ace56c346b1ac69f8227df9a538c14dc1f67b8d317b6ca45ff17eb4024957cc7a8219645508b921d171c1d813baa3991",
   "platform": "aws-nitro-enclaves",
-  "release_state": "current",
+  "release_state": "rolling",
   "reproduce": "tools/verify-pcr0.sh",
   "source_commit": "b511114cd7303454791c5b33c5fd49623e302051",
   "source_commit_provenance": "operator-asserted",
