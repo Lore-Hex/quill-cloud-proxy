@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -21,6 +22,19 @@ NEW_REF = "example/image:new"
 
 
 class TrustArtifactTests(unittest.TestCase):
+    def test_disclosed_gcp_policy_matches_measured_image(self) -> None:
+        root = SCRIPT.parent.parent
+        image = (root / "enclave-go/Dockerfile.enclave.gcp.multi").read_text()
+        labels = dict(re.findall(r'^LABEL "tee\.launch_policy\.([^"]+)"="([^"]+)"$', image, re.M))
+        for page in (trust.trust_html(trust.release_payload("abc123", NEW_REF, NEW)),
+                     (root / "trust-page/index.html").read_text()):
+            policy = page.split('id="gcp-launch-policy">', 1)[1].split("</p>", 2)
+            self.assertIn("tee.launch_policy.log_redirect=" + labels["log_redirect"], policy[0])
+            self.assertEqual(set(re.findall(r"<code>(\w+)</code>", policy[1])),
+                             set(labels["allow_env_override"].split(",")))
+            self.assertIn("Business Source License 1.1", page)
+            self.assertNotIn("open-source workload", page)
+
     def test_agent_prompt_is_first_and_script_free_on_both_static_pages(self) -> None:
         release = trust.release_payload("abc123", NEW_REF, NEW)
         pages = {
