@@ -429,7 +429,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if decisionCompletion {
 		return translateOpenAICompletionToAnthropic(resp.Body, out, normalizeDirectProvider(provider))
 	}
-	return RelayOpenAIStream(resp.Body, out, normalizeDirectProvider(provider))
+	return translateChatStream(resp.Body, out, normalizeDirectProvider(provider), req.Model == "deepseek/deepseek-v4.1-flash-1017")
 }
 
 func buildOpenAICompatibleRequest(

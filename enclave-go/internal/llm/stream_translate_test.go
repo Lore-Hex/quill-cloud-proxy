@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,62 @@ import (
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
+
+func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
+	const model = "deepseek/deepseek-v4.1-flash-1017"
+	const thought = `{"id":"one","choices":[{"index":0,"delta":{"reasoning_content":"planning"}}]}`
+	const text = `{"id":"one","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	const tool = `{"id":"one","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{"}}]}}]}`
+	const rest = `{"id":"one","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}`
+	const stop = `{"id":"one","choices":[{"delta":{},"finish_reason":"stop"}]}`
+	const tools = `{"id":"one","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`
+	const usage = `{"id":"one","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}`
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		ok     bool
+	}{
+		{"text", []string{thought, text, stop, usage, "[DONE]"}, true},
+		{"tool only", []string{thought, tool, rest, tools, usage, "[DONE]"}, true},
+		{"length", []string{thought, strings.Replace(stop, `"stop"`, `"length"`, 1), "[DONE]"}, true},
+		{"filtered", []string{strings.Replace(stop, `"stop"`, `"content_filter"`, 1), "[DONE]"}, true},
+		{"no visible answer", []string{thought, stop, "[DONE]"}, false},
+		{"unfinished arguments", []string{tool, tools, "[DONE]"}, false},
+		{"changed tool id", []string{tool, strings.Replace(rest, `"index":0`, `"index":0,"id":"call_b"`, 1), tools, "[DONE]"}, false},
+		{"changed completion", []string{text, strings.Replace(text, `"one"`, `"two"`, 1), stop, "[DONE]"}, false},
+		{"wrong choice", []string{strings.Replace(text, `"index":0`, `"index":1`, 1), stop, "[DONE]"}, false},
+		{"late content", []string{text, stop, text, "[DONE]"}, false},
+		{"malformed", []string{text, `{"choices":`, stop, "[DONE]"}, false},
+		{"missing stop", []string{text, usage, "[DONE]"}, false},
+		{"truncated", []string{text, stop}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body strings.Builder
+			for _, frame := range tc.frames {
+				body.WriteString("data: " + frame + "\n\n")
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, body.String())
+			}))
+			defer server.Close()
+			var out bytes.Buffer
+			err := invokeOpenAICompatibleStreamingWithClient(t.Context(), server.Client(), "wafer", server.URL, "fixture",
+				&qtypes.OpenAIChatRequest{Model: model}, &qtypes.AnthropicMessagesRequest{Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "hi"}}}, &out, "fixture")
+			if (err == nil) != tc.ok || strings.Contains(out.String(), "event: message_stop") != tc.ok {
+				t.Fatalf("terminal success=%v error=%v", strings.Contains(out.String(), "event: message_stop"), err)
+			}
+			if !tc.ok {
+				if status, ok := HTTPStatusFromError(err); !ok || status != 502 {
+					t.Fatalf("unexpected status %d", status)
+				}
+			}
+			if tc.name == "text" && (!strings.Contains(out.String(), `"text":"hello"`) || strings.Contains(out.String(), `"text":"planning"`)) {
+				t.Fatal("visible content and reasoning not separated")
+			}
+		})
+	}
+}
 
 // TestTranslateOpenAIStreamRelaysUsage locks in the usage relay: the
 // final stream_options.include_usage chunk (choices: []) from an OpenAI-
