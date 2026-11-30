@@ -192,6 +192,7 @@ class PolicyTest(unittest.TestCase):
             [self.image, "0" * 96],
             [self.image, candidate + "*"],
             [self.image, None],
+            [self.image, [candidate]],
             {self.image, candidate},
         ):
             with self.subTest(image=image), self.assertRaises(ValueError):
@@ -296,16 +297,24 @@ class PolicyTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             tls.verify_keys(kid, "serve", expected, read=read)
         # A transition policy is not the serving policy of either image alone,
-        # and a single-image policy does not verify as a transition.
+        # and a single-image policy does not verify as a transition. read()
+        # binds `bad` as a default, so pass the clean case explicitly; the
+        # matching shape verifying first shows the clean reader is in use.
+        def clean(region, command, *args):
+            return read(region, command, *args, bad="none")
+
+        live = [self.image, "b4" * 48]
+        visited.clear()
+        tls.verify_keys(kid, "serve", ["b4" * 48, self.image], read=clean)
+        self.assertEqual(len(visited), 6)
         for live, expected in (
             ([self.image, "b4" * 48], self.image),
             ([self.image, "b4" * 48], "b4" * 48),
             (self.image, [self.image, "b4" * 48]),
         ):
-            bad = "none"
             visited.clear()
             with self.subTest(live=live, expected=expected), self.assertRaises(ValueError):
-                tls.verify_keys(kid, "serve", expected, read=read)
+                tls.verify_keys(kid, "serve", expected, read=clean)
 
 
 if __name__ == "__main__":

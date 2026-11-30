@@ -139,8 +139,9 @@ python3 -m tools.aws_tls_cache_policy --verify-key-id <MRK_ID> --phase serve --p
 
 The old fleet can still restart, and a rolled-back region can still serve,
 while both are admitted. After every region verifies the new release, narrow
-both copies to the new PCR0 alone the same way. More than two images, or an
-image that is not independently reproduced, is refused. `rollout-aws-gateway.yml`
+both copies to the new PCR0 alone the same way. The tool refuses more than
+two images, duplicates and the zero image, but it cannot tell whether an image
+was independently reproduced: confirm that first. `rollout-aws-gateway.yml`
 does not yet wait for this key: a candidate the policy does not admit fails
 its SSM verification with TLS handshake EOFs, without promotion.
 

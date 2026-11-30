@@ -26,11 +26,11 @@ def _serving_images(image):
     if (
         not isinstance(images, (list, tuple))
         or not 1 <= len(images) <= 2
-        or len(set(images)) != len(images)
         or any(
             not isinstance(i, str) or not re.fullmatch("[0-9a-f]{96}", i) or i == "0" * 96
             for i in images
         )
+        or len(set(images)) != len(images)
     ):
         raise ValueError(
             "a non-debug, independently approved PCR0 is required "
