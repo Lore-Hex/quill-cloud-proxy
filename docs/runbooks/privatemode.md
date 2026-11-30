@@ -144,6 +144,15 @@ plaintext provider to work around a failed verification or unavailable cloud.
 
 ## Pin Updates
 
+### 2026-11-30 v1.65 Deployment Drift
+
+[The v1.65 review](privatemode-v165-review-2026-11-30.md) pins the new remote
+manifest only and keeps the reviewed v1.64 client, because the v1.65 client
+requires a startup API key and drops per-request credentials. The recovery
+identity rotated again and the deployment adds output watermarking with
+sampling clamps; both need operator approval. A green `pull_request` run of
+`Verify Privatemode manifest` skips the drift step and is not drift evidence.
+
 ### 2026-11-15 v1.64 Candidate Review
 
 [The v1.64 review](privatemode-v164-review-2026-11-15.md) records the newly
