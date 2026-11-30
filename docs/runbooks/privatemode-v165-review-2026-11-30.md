@@ -1,8 +1,12 @@
 # PrivateMode v1.65 deployment drift review
 
-Status: manifest-only candidate pin, awaiting operator approval of the rotated
-recovery identity and of the deployment changes listed below. The serving
-client stays on the reviewed v1.64.0 source build.
+Status: pinned on main on 2026-11-30. The operator accepted the rotated
+recovery identity, the watermark and sampling change, and running the
+vendor-built serving images before anyone has reproduced them (see Gates).
+Still open: the encrypted qualification and regional rollout (gates 3 and 4)
+and reproducing those images (gate 5). Until gate 4 passes, the PrivateMode
+routes stay held in quill-router. The serving client stays on the reviewed
+v1.64.0 source build.
 
 ## Cause
 
@@ -61,9 +65,19 @@ same time re-verified their own retained evidence manifests, not the live one.
   in every workload (`PRIVATEMODE_RESTRICT_NETWORK=1`, no `PRIVATEMODE_DEV`).
   `readOnlyRootFilesystem` now applies to 12 containers (was 5).
   The vLLM image needs far more build resources than a GitHub runner has, so it
-  is not rebuilt here; same scope limitation as the previous upstream image.
-- unstructured-api moves from `quay.io/unstructured-io` to a vendor Nix build.
-  Not rebuilt here.
+  is not rebuilt here. This is not the same limitation as before. v1.64 ran the
+  vLLM project's own image, built by a party independent of the vendor, and the
+  vendor's changes were confined to public patches and add-on files whose
+  hashes the measured deployment checked. v1.65 runs an image the vendor built. No one outside the
+  vendor has reproduced it, and GitHub holds no build provenance attestation
+  for this digest (checked 2026-11-30). Code in the plaintext prompt path could
+  therefore differ from the published `vllm/` tree without showing in
+  `deployment.yaml`. The digest is pinned and the Nix build is public, so a
+  difference would be detectable afterwards.
+- unstructured-api moves from the upstream
+  `quay.io/unstructured-io/unstructured-api:0.1.16` image to the vendor Nix
+  build `ghcr.io/edgelesssys/privatemode/unstructured-api:v1.65.0@sha256:fb8555b8...`.
+  It also handles plaintext documents, and it is not rebuilt here either.
 - Output watermarking: the glm-5.3, glm-5.3-flash and gpt-oss-120b workloads
   now run vLLM with a `dual_key_gumbel`
   watermark, and the inference proxy runs `--enforce-watermarking`. That proxy
@@ -72,9 +86,16 @@ same time re-verified their own retained evidence manifests, not the live one.
   `top_logprobs`, `prompt_logprobs`, `bad_words`, `allowed_token_ids` and beam
   search until v1.66, when they will be rejected. The watermark key comes
   from a Kubernetes Secret file, which is not measured by the Contrast policy.
-  It seeds sampling only and is not a confidentiality input, but customers
-  asking these models for temperature 0 will now get 0.2 instead. This is a product
-  change, not an attestation change.
+  The measured inline loader accepts only a decimal integer below 2^64 from
+  that file; every other watermark parameter comes from the measured
+  configuration. It seeds sampling only and is not a confidentiality input:
+  it reveals neither prompts nor outputs. Whoever holds the key (the vendor and
+  its cluster administrators) can detect from output tokens alone that a text
+  came from one of these three models on PrivateMode. Because the key is not
+  measured, the vendor could in principle give one pod its own key and route a
+  single API customer to it, which would make that customer's outputs
+  distinguishable. Customers asking these models for temperature 0 now get
+  0.2. This is a product change, not an attestation change.
 - New inference-proxy request validators cap logit_bias, allowed_token_ids,
   stop_token_ids and bad_words sizes (engine-crash hardening).
 - No change to `attest`, `secretclient` or the Contrast SDK version, so the
@@ -91,7 +112,7 @@ key only per request over pinned loopback TLS, and our adapter classifies the
 or redesigning that boundary, which needs its own review. The removed camelCase
 flags do not affect us; we already use the kebab-case flags.
 
-This candidate therefore pins only the new remote manifest and keeps the
+This pin therefore covers only the new remote manifest and keeps the
 reviewed v1.64.0 client build (source archive `d7712bfb...`, Dockerfiles,
 `build.sh` and the `version=v1.64.0` lifecycle log unchanged). Encrypted
 qualification must confirm that the v1.64 client works against the v1.65
@@ -104,13 +125,25 @@ deployment and that the API edge still accepts the v1.64 client.
    and compares them to the evidence manifest (excluding only the recovery
    identity). It also rebuilds the five security-component images from source
    with Nix and checks them against `deployment.yaml`. See the PR for the run.
-2. Operator approval of recovery-key fingerprint `7b100207...6b50` and of the
-   watermark/sampling behavior change. Pending.
+2. Operator approval: given on 2026-11-30 for recovery-key fingerprint
+   `7b100207...6b50`, for the watermark and sampling change, and for running
+   the vendor-built vLLM and unstructured-api images before they are
+   reproduced, on the condition in gate 5.
 3. Encrypted positive/negative qualification of the packaged image (PONG and
    usage for gpt-oss-120b, glm-5.3, glm-5.3-flash; altered manifest rejected
    with 401 before inference). No CI workflow runs encrypted inference with
-   the provider key today, so this gate is still open; it was not run locally.
+   the provider key, and it was not run locally, so the runbook's Rollout Gate
+   step 3 was not met before deployment. The operator chose on 2026-11-30 to
+   merge and roll out without it. The positive case will be each new
+   instance's encrypted boot probe in gate 4. For the negative case, the GCP
+   gateways that booted after the provider switched report the v1.64 pin
+   rejecting this deployment with 401 `attestation_manifest_mismatch` before
+   inference (their `/health`, 2026-11-30). Open, pending rollout.
 4. Regional rollout through the reviewed GCP, AWS and Azure release workflows,
-   then fresh `privatemode_probes` success on each new instance.
+   then fresh `privatemode_probes` success on each new instance. Open.
+5. Reproduce the vendor-built vLLM and unstructured-api images from the public
+   source without the vendor's binary cache. If either digest does not match
+   `deployment.yaml`, hold the PrivateMode routes again (quill-router
+   `OPERATOR_HELD_PROVIDER_MODELS`) until the difference is explained. Open.
 
 Runtime manifest refresh remains forbidden; no plaintext fallback exists.
