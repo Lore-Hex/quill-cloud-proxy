@@ -150,8 +150,12 @@ plaintext provider to work around a failed verification or unavailable cloud.
 manifest only and keeps the reviewed v1.64 client, because the v1.65 client
 requires a startup API key and drops per-request credentials. The recovery
 identity rotated again and the deployment adds output watermarking with
-sampling clamps; both need operator approval. A green `pull_request` run of
-`Verify Privatemode manifest` skips the drift step and is not drift evidence.
+sampling clamps. The operator accepted both on 2026-11-30, together with the
+vendor-built vLLM and unstructured-api images, which replace the upstream
+projects' images and still need independent reproduction. The routes stay
+held in quill-router until every serving region's boot probes pass. A green
+`pull_request` run of `Verify Privatemode manifest` skips the drift step and is
+not drift evidence.
 
 ### 2026-11-15 v1.64 Candidate Review
 
