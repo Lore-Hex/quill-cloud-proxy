@@ -168,7 +168,7 @@ def trust_html(release: dict[str, Any]) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TrustedRouter Trust</title>
-  <meta name="description" content="Verify that api.trustedrouter.com runs the published open-source attested workload.">
+  <meta name="description" content="Check the running TrustedRouter gateway against its published source and measured launch policy.">
   <link rel="canonical" href="{CANONICAL_TRUST_URL}">
   <style>
     :root {{
@@ -231,7 +231,7 @@ def trust_html(release: dict[str, Any]) -> str:
     <section class="hero">
       <div class="panel">
         <p class="status"><span class="dot"></span>Trust boundary</p>
-        <h1>Verify that the hosted API runs the published open-source workload.</h1>
+        <h1>Verify which gateway is handling your requests.</h1>
         <p><code>api.trustedrouter.com</code> is the prompt path (<code>api.quillrouter.com</code> is a permanent alias to the same attested endpoint). Public TLS terminates inside the measured GCP Confidential Space workload. The TrustedRouter control plane does not serve production inference routes and does not receive prompt or output bodies.</p>
         <p>Clients can fetch live attestation, verify issuer/audience/digest, and compare the measured image digest with the release data published here.</p>
       </div>
@@ -307,7 +307,9 @@ def trust_html(release: dict[str, Any]) -> str:
       <p><strong>Use cosign 2.6.5 or later on 2.x, or 3.1.3 or later on 3.x.</strong> These bundles are in cosign&rsquo;s legacy format, and earlier versions accept a legacy bundle whose certificate field holds a bare public key without checking <code>--certificate-identity</code> or <code>--certificate-oidc-issuer</code> (<a href="https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98">GHSA-fx35-mq7g-6g98</a>).</p>
       <p><strong>Pin the exact identity, not a pattern.</strong> Each plane is signed by its own workflow file, and the workflow path is embedded in the certificate, so those are three cryptographically distinct signers. A regex over the repository would accept any workflow here and hand every plane the same authority &mdash; which is precisely the property this arrangement exists to avoid. Each record names its own identity in its <code>transparency</code> block, so the record tells you what to pin even if you are reading it from an email months from now.</p>
       <p>A signature proves authorship, not recency. To confirm you have the <em>newest</em> record rather than an older one replayed at you, search the transparency log for that identity; the log is append-only, so a newer entry cannot be hidden from you. The bundle carries a Signed Entry Timestamp but no inclusion proof, so confirming log membership means querying Rekor rather than trusting the bundle alone.</p>
-      <p><strong>What the image digest does not cover.</strong> Confidential Space allows a launch to override an allowlisted set of environment variables at a fixed image digest, and that allowlist includes <code>QUILL_API_HOST</code>, <code>QUILL_TLS_MODE</code>, <code>TR_CONTROL_PLANE_BASE_URL</code> and the ACME settings. So the digest pins the code, not every parameter the code was started with. We are telling you because a verifier who discovers it themselves is entitled to wonder what else went unmentioned. The AWS plane bakes its equivalents into the image, where they are covered by PCR0; the Azure plane pins them in the CCE policy, which is what <code>hostdata</code> measures.</p>
+      <h3 id="gcp-launch-policy">What the GCP launch policy fixes</h3>
+      <p>The production gateway image fixes the control-plane URL and TLS mode. An operator cannot change either at launch. The image sets <code>tee.launch_policy.log_redirect=never</code>: the Confidential Space launcher cannot forward the workload's stdout or stderr. This does not disable infrastructure audit logs or content-free usage metrics.</p>
+      <p>The image permits four environment overrides: <code>QUILL_GCP_REGION</code>, <code>QUILL_USAGE_HEARTBEAT</code>, <code>QUILL_API_HOST</code> and <code>QUILL_GCP_ACME_TASK</code>. The serving profile uses the region and usage heartbeat. The hostname and certificate-task overrides are for a separate certificate job that does not serve inference. The digest pins the policy, not the values supplied at launch. Inspect the <a href="{ATTESTED_GATEWAY_REPO}/blob/{source}/enclave-go/Dockerfile.enclave.gcp.multi">image policy for the target release</a>; during a rollout, check the source for the digest your connection actually attests.</p>
       <p>And the log cannot tell you whether a measurement is still what is <em>running</em>. A deployment unchanged for months should carry a months-old signature, so age is not drift. Only comparing a published record against a live attestation distinguishes the two &mdash; which is what our own twice-daily check does, and what you can do yourself with the endpoints above.</p>
       <p>The whole verifier runs from a URL, with no clone and no install:</p>
       <pre>uv run https://raw.githubusercontent.com/Lore-Hex/quill-cloud-proxy/main/tools/verify-attestation.py --help</pre>
@@ -319,10 +321,10 @@ def trust_html(release: dict[str, Any]) -> str:
       </div>
       <div class="panel"><h2>No Prompt Logs</h2><p>Prompt/output storage is disabled. Generation content endpoint returns a compatible <code>content_not_stored</code> response.</p></div>
       <div class="panel">
-        <h2>Hosted Open Source</h2>
+        <h2>Source repositories</h2>
         <div class="repo-list">
           <div><a href="{CONTROL_PLANE_REPO}">Lore-Hex/quill-router</a><p>Control plane, billing, keys, compatibility routes, dashboard, and trust page.</p></div>
-          <div><a href="{ATTESTED_GATEWAY_REPO}">Lore-Hex/quill-cloud-proxy</a><p>Attested prompt gateway, release digest, and Confidential Space verification path.</p></div>
+          <div><a href="{ATTESTED_GATEWAY_REPO}">Lore-Hex/quill-cloud-proxy</a><p>The attested gateway is source-available under the <a href="{ATTESTED_GATEWAY_REPO}/blob/{source}/LICENSE">Business Source License 1.1</a>.</p></div>
           <div><a href="{CLOUD_INFRA_REPO}">Lore-Hex/quill-cloud-infra</a><p>Cloud deployment scripts, measured workload bringup, and trust publication flow.</p></div>
           <div><a href="{PYTHON_SDK_REPO}">Lore-Hex/trusted-router-py</a><p>Python SDK repository for attestation-aware client helpers.</p></div>
           <div><a href="{JAVASCRIPT_SDK_REPO}">Lore-Hex/trusted-router-js</a><p>JavaScript SDK repository for browser and Node integrations.</p></div>
