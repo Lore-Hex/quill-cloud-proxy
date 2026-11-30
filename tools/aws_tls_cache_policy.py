@@ -16,6 +16,29 @@ CONTEXT = "trustedrouter.aws-tls-cache.v1"
 PAIR = "kms:GenerateDataKeyPairWithoutPlaintext"
 
 
+def _serving_images(image):
+    """The serving PCR0, or during an AWS rollout exactly two: the serving and
+    the candidate measurement, so the old fleet can still restart and roll back
+    while the candidate boots. One renders as a string, as before; two render
+    as a sorted list (a multivalued condition: deny unless the recipient
+    matches one, allow only for one)."""
+    images = [image] if isinstance(image, str) else image
+    if (
+        not isinstance(images, (list, tuple))
+        or not 1 <= len(images) <= 2
+        or len(set(images)) != len(images)
+        or any(
+            not isinstance(i, str) or not re.fullmatch("[0-9a-f]{96}", i) or i == "0" * 96
+            for i in images
+        )
+    ):
+        raise ValueError(
+            "a non-debug, independently approved PCR0 is required "
+            "(two distinct ones only during a rollout transition)"
+        )
+    return images[0] if len(images) == 1 else sorted(images)
+
+
 def policy(region, phase, image=None):
     if region not in ("eu-west-1", "eu-west-3") or phase not in (
         "locked",
@@ -24,12 +47,7 @@ def policy(region, phase, image=None):
     ):
         raise ValueError("unknown TLS key region or phase")
     if phase == "serve":
-        if (
-            not isinstance(image, str)
-            or not re.fullmatch("[0-9a-f]{96}", image)
-            or image == "0" * 96
-        ):
-            raise ValueError("a non-debug, independently approved PCR0 is required")
+        image = _serving_images(image)
     elif image is not None or (phase == "seed" and region != "eu-west-1"):
         raise ValueError(
             "only Dublin may generate the seed, without decrypt permission"
@@ -210,10 +228,15 @@ if __name__ == "__main__":
         help="check both copies of this independently recorded MRK; read-only",
     )
     p.add_argument("--phase", required=True)
-    p.add_argument("--pcr0")
+    p.add_argument(
+        "--pcr0",
+        action="append",
+        help="serving PCR0; give it twice (serving, candidate) only for a rollout transition",
+    )
     args = p.parse_args()
+    pcr0 = args.pcr0[0] if args.pcr0 and len(args.pcr0) == 1 else args.pcr0
     if args.verify_key_id:
-        verify_keys(args.verify_key_id, args.phase, args.pcr0)
+        verify_keys(args.verify_key_id, args.phase, pcr0)
         print("Both regional TLS key policies, membership and empty grants verified.")
     else:
-        print(json.dumps(policy(args.region, args.phase, args.pcr0), indent=2))
+        print(json.dumps(policy(args.region, args.phase, pcr0), indent=2))
