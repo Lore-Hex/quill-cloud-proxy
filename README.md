@@ -53,6 +53,12 @@ Manager access is gated by Confidential Space image attestation. Change a single
 line of workload code → new measurement/image digest → secret access fails.
 Anyone can rebuild from this repo and check the published measurement.
 
+For API clients, `trustedrouter/confidential` is a privacy constraint, not an
+availability guarantee. If the gateway cannot authorize a verified Confidential
+route it returns HTTP 503 (`confidential_route_unavailable`) before inference.
+It does not substitute a ZDR-only route. Clients that require Confidential
+should surface the error instead of retrying with a lower privacy floor.
+
 > **Verify any deployed AWS Quill in <2 min:**
 > ```bash
 > ./tools/verify-pcr0.sh

@@ -73,6 +73,10 @@ func RelayOpenAIStream(r io.Reader, w io.Writer, provider string) error {
 }
 
 func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provider string) error {
+	return translateChatStream(r, w, provider, false)
+}
+
+func translateChatStream(r io.Reader, w io.Writer, provider string, strict bool) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 
@@ -87,27 +91,34 @@ func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provi
 	var searchResults []qtypes.ProviderSearchResult
 	var decision map[string]any
 	var errorTail string
+	var completionID string
+	var sawVisible bool
+	invalid := func() error {
+		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
+	}
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		if !strings.HasPrefix(line, "data:") || (!strict && !strings.HasPrefix(line, "data: ")) {
 			if line == "" { // Only a blank line ends the SSE event.
 				errorTail = ""
 			}
 			continue
 		}
-		payload := line[len("data: "):]
+		payload := strings.TrimPrefix(line[len("data:"):], " ")
 		if payload == "[DONE]" {
 			sawDone = true
 			break
 		}
 
 		var chunk struct {
+			ID            json.RawMessage               `json:"id"`
 			Error         *json.RawMessage              `json:"error"`
 			ServiceTier   string                        `json:"service_tier"`
 			Citations     []string                      `json:"citations"`
 			SearchResults []qtypes.ProviderSearchResult `json:"search_results"`
 			Decision      json.RawMessage               `json:"decision"`
 			Choices       []struct {
+				Index json.RawMessage `json:"index"`
 				Delta struct {
 					Error   *json.RawMessage `json:"error"`
 					Content json.RawMessage  `json:"content"`
@@ -145,6 +156,9 @@ func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provi
 			return err
 		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			if strict {
+				return invalid()
+			}
 			if provider == "privatemode" || provider == "maple" {
 				return fmt.Errorf("llm/%s: malformed encrypted response chunk", provider)
 			}
@@ -152,6 +166,21 @@ func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provi
 				return &upstreamHTTPError{status: http.StatusBadGateway, body: "Tencent TokenHub returned a malformed stream chunk"}
 			}
 			continue
+		}
+		if strict {
+			if len(chunk.ID) != 0 {
+				var id string
+				if json.Unmarshal(chunk.ID, &id) != nil || id == "" || (completionID != "" && id != completionID) {
+					return invalid()
+				}
+				completionID = id
+			}
+			// This gateway accepts a single choice; usage-only trailers are
+			// valid, but a second choice must never join the first answer.
+			if chunk.Error != nil || len(chunk.Choices) > 1 || (len(chunk.Choices) == 1 &&
+				((len(chunk.Choices[0].Index) != 0 && string(chunk.Choices[0].Index) != "0") || chunk.Choices[0].Delta.Error != nil || sawFinish)) {
+				return invalid()
+			}
 		}
 		if provider == "tencent" {
 			// TokenHub reports post-200 failures inside SSE before [DONE]. Do
@@ -220,12 +249,21 @@ func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provi
 			}
 		}
 		if content != "" {
+			if strict && !sawVisible {
+				sawVisible = strings.TrimSpace(content) != ""
+			}
 			if err := writeAnthropicTextDelta(w, content); err != nil {
 				return err
 			}
 		}
 		for _, delta := range choice.Delta.ToolCalls {
 			call := toolCalls[delta.Index]
+			if strict && (delta.Index < 0 || (delta.Type != "" && delta.Type != "function") ||
+				(call == nil && (delta.ID == "" || delta.Function.Name == "")) ||
+				(call != nil && ((delta.ID != "" && delta.ID != call.ID) ||
+					(delta.Function.Name != "" && delta.Function.Name != call.Name)))) {
+				return invalid()
+			}
 			if call == nil {
 				id := delta.ID
 				if id == "" {
@@ -249,12 +287,33 @@ func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provi
 			}
 		}
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
+			if strict {
+				switch *choice.FinishReason {
+				case "stop", "tool_calls", "length", "content_filter":
+				default:
+					return invalid()
+				}
+			}
 			sawFinish = true
 			stopReason = mapOpenAIFinishReason(*choice.FinishReason)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("llm/openai-stream: scan: %w", err)
+	}
+	if strict {
+		if !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
+			(stopReason == "tool_use" && len(toolCalls) == 0) {
+			return invalid()
+		}
+		if stopReason == "end_turn" || stopReason == "tool_use" {
+			for _, call := range toolCalls {
+				args := strings.TrimSpace(call.Arguments)
+				if !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
+					return invalid()
+				}
+			}
+		}
 	}
 	if (provider == "privatemode" || provider == "maple") && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
