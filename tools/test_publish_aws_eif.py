@@ -182,6 +182,21 @@ class WorkflowTests(unittest.TestCase):
                                         cwd=repo, capture_output=True)
                 self.assertEqual(result.returncode == 0, passed)
 
+    def test_parent_tests_leave_gcp_deploy_files_to_tools(self):
+        # parent/ is the AWS relay's reviewed build context: any edit under it,
+        # tests included, blocks EIF publication until a new relay plan is
+        # reviewed. Tests of GCP images, deploy scripts and workflows live in
+        # tools/ (#923 and #948 each blocked an AWS release this way).
+        root = Path(__file__).resolve().parents[1]
+        markers = ("Dockerfile.enclave", "deploy-gcp", "deploy-enclave-gcp", ".github/workflows")
+        offenders = sorted(
+            f"{path.relative_to(root)}: {marker}"
+            for path in (root / "parent" / "tests").rglob("*.py")
+            for marker in markers
+            if marker in path.read_text()
+        )
+        self.assertEqual(offenders, [])
+
     def test_full_ci_gate_refuses_missing_pending_failed_or_wrong_source(self):
         import yaml
         root = Path(__file__).resolve().parents[1]
