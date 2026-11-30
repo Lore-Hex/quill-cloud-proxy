@@ -191,7 +191,7 @@ class WorkflowTests(unittest.TestCase):
         markers = ("Dockerfile.enclave", "deploy-gcp", "deploy-enclave-gcp", ".github/workflows")
         offenders = sorted(
             f"{path.relative_to(root)}: {marker}"
-            for path in (root / "parent" / "tests").glob("*.py")
+            for path in (root / "parent" / "tests").rglob("*.py")
             for marker in markers
             if marker in path.read_text()
         )
