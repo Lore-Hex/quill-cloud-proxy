@@ -2,8 +2,8 @@
 
 Native task adapter for `scaledown/compress`, `scaledown/summarize`,
 `scaledown/extract`, and `scaledown/classify`. The hosted API at
-`https://api.scaledown.xyz` uses `x-api-key` and four native task paths, not the
-currently unavailable `/v1/chat/completions` endpoint. See the router's
+`https://api.scaledown.xyz` uses `x-api-key` and four native task paths, not
+`/v1/chat/completions`. See the router's
 `docs/scaledown.md` for the public request contract.
 
 The provider reports billable input including internal task preprocessing.
@@ -11,6 +11,23 @@ Output is free. The adapter rejects missing/malformed usage before output;
 the selected-model billing contract preserves a real zero output count.
 The control plane keeps these tasks on exact global settlement, not a
 regional lease that can clamp an overrun to the original caller estimate.
+
+## Toolcall
+
+The `scaledown/toolcall` adapter uses the same managed credential, but only
+at `https://api.scaledown.ai/v1/chat/completions` (AWS parent vsock 8142).
+It sends the native model ID `toolcall`, text chat history and 1-64 function
+tools. It accepts one function result, not prose, streaming or parallel
+calls. The caller runs the tool. Unlike the four native tasks, this model
+reports actual completion tokens, even though ScaleDown charges zero for
+them. Keep the input and output counts separate from their prices. See
+the [upstream contract](https://docs.scaledown.ai/api-reference/toolcall).
+
+Do not list the Credits route until the serving gateway supports it. Verify
+an explicit, non-streaming request pinned to ScaleDown with no fallback.
+Check the returned tool name and arguments, finish reason, both token counts,
+and that the actual debit charges for input only. Do not use an ordinary text
+or throughput probe for this model.
 
 ## Deployment Order
 

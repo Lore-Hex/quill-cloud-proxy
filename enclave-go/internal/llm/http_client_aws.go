@@ -126,6 +126,7 @@ var awsProviderTunnels = []vsockhttp.Tunnel{
 	{Host: "api.system1models.ai", CID: 3, Port: 8104},
 	{Host: "api.confidential.ai", CID: 3, Port: 8085},
 	{Host: "api.scaledown.xyz", CID: 3, Port: 8086},
+	{Host: "api.scaledown.ai", CID: 3, Port: 8142},
 	{Host: "api.perplexity.ai", CID: 3, Port: 8074},
 	{Host: "api.krea.ai", CID: 3, Port: 8075},
 	{Host: "api.vultrinference.com", CID: 3, Port: 8076},
