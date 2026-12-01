@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+from pathlib import Path
 
 from tools.aws_kms_admission import aws_json, unique_object
 
@@ -10,6 +11,10 @@ ACCOUNT = "arn:aws:iam::330422590279:"
 OPERATOR = ACCOUNT + "user/jperla"
 ADMIN = ACCOUNT + "role/quill-enclave-key-admin"
 PARENT = ACCOUNT + "role/quill-enclave-role"
+# rollout-aws-gateway.yml waits until both copies admit a release's PCR0 set.
+ROLLOUT = ACCOUNT + "role/trustedrouter-github-gateway-rollout"
+ROLLOUT_READS = ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:ListGrants"]
+KEY_RECORD = Path(__file__).resolve().parent / "aws-secrets" / "tls-cache-key.json"
 PCR = "kms:RecipientAttestation:ImageSha384"
 PURPOSE = "kms:EncryptionContext:purpose"
 CONTEXT = "trustedrouter.aws-tls-cache.v1"
@@ -149,7 +154,30 @@ def policy(region, phase, image=None):
                 "ForAllValues:StringEquals": {"kms:EncryptionContextKeys": ["purpose"]},
             },
         )
+        # Three metadata reads for the rollout's KMS wait (verify_keys). The
+        # key hands nothing to IAM, so the role's own policy alone grants
+        # nothing here.
+        add("RolloutReadsPolicy", "Allow", {"AWS": ROLLOUT}, ROLLOUT_READS)
     return {"Version": "2012-10-17", "Statement": rows}
+
+
+def recorded_key_id(path=KEY_RECORD):
+    """The reviewed TLS cache key ID from tools/aws-secrets/tls-cache-key.json."""
+    with open(path, "rb") as stream:
+        raw = stream.read(1025)
+    if len(raw) > 1024:
+        raise ValueError("TLS cache key record exceeds limit")
+    record = json.loads(raw, object_pairs_hook=unique_object)
+    if (
+        not isinstance(record, dict)
+        or set(record) != {"schema_version", "key_id"}
+        or type(record["schema_version"]) is not int
+        or record["schema_version"] != 1
+        or not isinstance(record["key_id"], str)
+        or not re.fullmatch("mrk-[0-9a-f]{32}", record["key_id"])
+    ):
+        raise ValueError("invalid TLS cache key record")
+    return record["key_id"]
 
 
 def _canon(value):

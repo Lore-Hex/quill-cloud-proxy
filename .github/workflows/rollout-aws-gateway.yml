@@ -9,10 +9,13 @@
 #                       journal (quill-router scripts/deploy/cloud_rollout.py).
 #   3. stage-admission  aws_eif_admission prepare --write -> a trust PR, merged
 #                       on green, signed by publish-trust-aws.yml and public.
-#   4. kms-widen        WAIT for both recipient-only key policies to admit the
-#                       widened set. That is a reviewed Terraform apply in
-#                       tools/aws-secrets by Joseph (the key administrator);
-#                       this workflow has no KMS write and never will.
+#   4. kms-widen        WAIT for both recipient-only key policies, then both
+#                       TLS cache key copies, to admit the widened set. Those
+#                       are a reviewed Terraform apply in tools/aws-secrets
+#                       and a reviewed key-policy install
+#                       (docs/runbooks/aws-tls-cache-cutover.md) by the key
+#                       administrator; this workflow has no KMS write and
+#                       never will.
 #   5. widen-runtime    aws_eif_admission widen-runtime (Fargate pins).
 #   6. fleet            per region, Paris then Dublin: candidate template (CANDIDATE_TEMPLATE_ONLY=1), a diff
 #                       gate against the serving template, one standalone
@@ -32,9 +35,11 @@
 # (tools/gateway_trust_pr.py), with the same TRUST_PUSH_TOKEN the GCP release
 # workflow uses to push its records directly; the PR adds main's checks.
 #
-# KMS narrowing to the single new measurement is the second Terraform apply by
-# the key administrator; the run summary names it. Until it happens the next
-# release refuses (aws_kms_admission.check_keys requires exact equality).
+# KMS narrowing to the single new measurement is the second Terraform apply,
+# plus the TLS cache key's single-image install, by the key administrator; the
+# run summary names both. Until they happen the next release waits
+# (aws_kms_admission.check_keys and aws_tls_cache_policy.verify_keys require
+# exact equality).
 
 name: Roll out AWS gateway (attested Nitro fleet)
 
@@ -159,8 +164,8 @@ jobs:
   # (it asks with a branch that does not exist; nothing is opened) and read
   # what the trust PR helper reads. The step before it asks the same with
   # this job's own token, which may not, and requires the refusal.
-  # Not covered: the two key policy reads (the kms-widen wait retries those
-  # for kms_wait_minutes), the journal, the trust token's branch push and
+  # Not covered: the key policy reads (the kms-widen wait retries those for
+  # kms_wait_minutes), the journal, the trust token's branch push and
   # merge, and every call that writes.
   rehearse:
     needs: preflight
@@ -391,7 +396,7 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
-      - name: Wait for both recipient-only key policies to admit the widened set
+      - name: Wait for the recipient-only and TLS cache key policies to admit the widened set
         env:
           KMS_WAIT_MINUTES: ${{ inputs.kms_wait_minutes }}
         run: |
@@ -405,6 +410,15 @@ jobs:
             echo '```'
             echo "terraform -chdir=tools/aws-secrets plan -var=provision_signer=true -var=provision_eif_storage=true \\"
             echo "  -var=provision_attested_keys=true -var='accepted_pcr0=$(jq -c '.accepted_pcr0s' trust-page/trust/aws-release.json)' -out=widen.tfplan"
+            echo '```'
+            key="$(jq -r .key_id tools/aws-secrets/tls-cache-key.json)"
+            flags="$(jq -r '.accepted_pcr0s | map("--pcr0 " + .) | join(" ")' trust-page/trust/aws-release.json)"
+            echo "Both copies of the TLS cache key \`$key\` must admit the same set. Render each region's policy, install it on that copy as in docs/runbooks/aws-tls-cache-cutover.md (Each later AWS release), then verify:"
+            echo '```'
+            for region in eu-west-1 eu-west-3; do
+              echo "python3 -m tools.aws_tls_cache_policy --region $region --phase serve $flags > tls-$region.json"
+            done
+            echo "python3 -m tools.aws_tls_cache_policy --verify-key-id $key --phase serve $flags"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           python3 tools/aws_gateway_rollout.py wait-kms --accepted "$accepted" --timeout "$(( KMS_WAIT_MINUTES * 60 ))"
@@ -724,7 +738,7 @@ jobs:
             echo "## AWS gateway rolled to \`$RELEASE_SHA\`"
             echo "PCR0 \`$PCR0\` in eu-west-3 and eu-west-1; record and runtime pins narrowed."
             echo ""
-            echo "**Key administrator:** narrow both recipient-only key policies to \`[\"$PCR0\"]\` (tools/aws-secrets, accepted_pcr0). The next release refuses until they match."
+            echo "**Key administrator:** narrow both recipient-only key policies to \`[\"$PCR0\"]\` (tools/aws-secrets, accepted_pcr0), and both TLS cache key copies to \`$PCR0\` alone (docs/runbooks/aws-tls-cache-cutover.md). The next release refuses until they match."
           } >> "$GITHUB_STEP_SUMMARY"
 
   finalize-cloud:

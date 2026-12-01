@@ -130,10 +130,10 @@ boots, install the two-image transition policy (serving and candidate) on
 both copies, then verify it:
 
 ~~~bash
-python3 -m tools.aws_tls_cache_policy --region eu-west-1 --phase serve --pcr0 <serving> --pcr0 <candidate> > tls-euw1.json
-python3 -m tools.aws_tls_cache_policy --region eu-west-3 --phase serve --pcr0 <serving> --pcr0 <candidate> > tls-euw3.json
-aws kms put-key-policy --region eu-west-1 --key-id <MRK_ID> --policy-name default --policy file://tls-euw1.json
-aws kms put-key-policy --region eu-west-3 --key-id <MRK_ID> --policy-name default --policy file://tls-euw3.json
+python3 -m tools.aws_tls_cache_policy --region eu-west-1 --phase serve --pcr0 <serving> --pcr0 <candidate> > tls-eu-west-1.json
+python3 -m tools.aws_tls_cache_policy --region eu-west-3 --phase serve --pcr0 <serving> --pcr0 <candidate> > tls-eu-west-3.json
+aws kms put-key-policy --region eu-west-1 --key-id <MRK_ID> --policy-name default --policy file://tls-eu-west-1.json
+aws kms put-key-policy --region eu-west-3 --key-id <MRK_ID> --policy-name default --policy file://tls-eu-west-3.json
 python3 -m tools.aws_tls_cache_policy --verify-key-id <MRK_ID> --phase serve --pcr0 <serving> --pcr0 <candidate>
 ~~~
 
@@ -141,9 +141,22 @@ The old fleet can still restart, and a rolled-back region can still serve,
 while both are admitted. After every region verifies the new release, narrow
 both copies to the new PCR0 alone the same way. The tool refuses more than
 two images, duplicates and the zero image, but it cannot tell whether an image
-was independently reproduced: confirm that first. `rollout-aws-gateway.yml`
-does not yet wait for this key: a candidate the policy does not admit fails
-its SSM verification with TLS handshake EOFs, without promotion.
+was independently reproduced: confirm that first. The key ID is recorded in
+`tools/aws-secrets/tls-cache-key.json`.
+
+`rollout-aws-gateway.yml` waits in its `kms-widen` job until both copies
+verify for the release's admission set. Its step summary prints the render
+and verify commands above with the key ID and PCR0s filled in; the workflow
+never names the install command. The wait reads the key through the serve
+policy's `RolloutReadsPolicy` statement (DescribeKey, GetKeyPolicy and
+ListGrants for `trustedrouter-github-gateway-rollout`, nothing else). Naming
+the role directly in the key policy is enough on its own; the role's IAM
+policy lists the same reads (quill-router `infra/aws_gateway_rollout_role.tf`)
+so its statement inventory stays complete, as for the recipient-only keys.
+KMS stores that principal as the role's unique ID, so if the role is ever
+recreated, reinstall both copies' policies. Without the wait, a candidate the
+policy does not admit fails its SSM verification with TLS handshake EOFs,
+without promotion.
 
 Do not fall back to plaintext cache on rollback. Keep changes to key policies,
 old-certificate expiry/revocation and DNS under explicit operator control.
