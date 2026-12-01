@@ -13,8 +13,8 @@
 #                       TLS cache key copies, to admit the widened set. Those
 #                       are a reviewed Terraform apply in tools/aws-secrets
 #                       and a reviewed key-policy install
-#                       (docs/runbooks/aws-tls-cache-cutover.md) by Joseph (the
-#                       key administrator); this workflow has no KMS write and
+#                       (docs/runbooks/aws-tls-cache-cutover.md) by the key
+#                       administrator; this workflow has no KMS write and
 #                       never will.
 #   5. widen-runtime    aws_eif_admission widen-runtime (Fargate pins).
 #   6. fleet            per region, Paris then Dublin: candidate template (CANDIDATE_TEMPLATE_ONLY=1), a diff
