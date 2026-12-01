@@ -9,10 +9,13 @@
 #                       journal (quill-router scripts/deploy/cloud_rollout.py).
 #   3. stage-admission  aws_eif_admission prepare --write -> a trust PR, merged
 #                       on green, signed by publish-trust-aws.yml and public.
-#   4. kms-widen        WAIT for both recipient-only key policies to admit the
-#                       widened set. That is a reviewed Terraform apply in
-#                       tools/aws-secrets by Joseph (the key administrator);
-#                       this workflow has no KMS write and never will.
+#   4. kms-widen        WAIT for both recipient-only key policies, then both
+#                       TLS cache key copies, to admit the widened set. Those
+#                       are a reviewed Terraform apply in tools/aws-secrets
+#                       and a reviewed key-policy install
+#                       (docs/runbooks/aws-tls-cache-cutover.md) by Joseph (the
+#                       key administrator); this workflow has no KMS write and
+#                       never will.
 #   5. widen-runtime    aws_eif_admission widen-runtime (Fargate pins).
 #   6. fleet            per region, Paris then Dublin: candidate template (CANDIDATE_TEMPLATE_ONLY=1), a diff
 #                       gate against the serving template, one standalone
@@ -32,9 +35,11 @@
 # (tools/gateway_trust_pr.py), with the same TRUST_PUSH_TOKEN the GCP release
 # workflow uses to push its records directly; the PR adds main's checks.
 #
-# KMS narrowing to the single new measurement is the second Terraform apply by
-# the key administrator; the run summary names it. Until it happens the next
-# release refuses (aws_kms_admission.check_keys requires exact equality).
+# KMS narrowing to the single new measurement is the second Terraform apply,
+# plus the TLS cache key's single-image install, by the key administrator; the
+# run summary names both. Until they happen the next release waits
+# (aws_kms_admission.check_keys and aws_tls_cache_policy.verify_keys require
+# exact equality).
 
 name: Roll out AWS gateway (attested Nitro fleet)
 
@@ -159,8 +164,8 @@ jobs:
   # (it asks with a branch that does not exist; nothing is opened) and read
   # what the trust PR helper reads. The step before it asks the same with
   # this job's own token, which may not, and requires the refusal.
-  # Not covered: the two key policy reads (the kms-widen wait retries those
-  # for kms_wait_minutes), the journal, the trust token's branch push and
+  # Not covered: the key policy reads (the kms-widen wait retries those for
+  # kms_wait_minutes), the journal, the trust token's branch push and
   # merge, and every call that writes.
   rehearse:
     needs: preflight

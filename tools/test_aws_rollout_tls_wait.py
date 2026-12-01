@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -48,11 +49,12 @@ def live_key(key_id, images):
 
 
 class WaitKmsTest(unittest.TestCase):
-    def run_wait(self, accepted, tls_images, *, bootstrap_ok=True, timeout=0):
-        """Run cmd_wait_kms against faked keys; return (calls, error)."""
+    def run_wait(self, accepted, tls_images, *, bootstrap_ok=True, timeout=0, tls_read=None):
+        """Run cmd_wait_kms against faked keys; return (calls, error, sleeps)."""
         calls = {"bootstrap": 0, "tls": []}
         key_id = tls.recorded_key_id()
         real_verify = tls.verify_keys
+        read = tls_read or live_key(key_id, tls_images)
 
         def check_keys(got):
             calls["bootstrap"] += 1
@@ -62,7 +64,7 @@ class WaitKmsTest(unittest.TestCase):
 
         def verify_keys(kid, phase, images):
             calls["tls"].append((kid, phase, images))
-            return real_verify(kid, phase, images, read=live_key(key_id, tls_images))
+            return real_verify(kid, phase, images, read=read)
 
         args = argparse.Namespace(accepted=",".join(accepted), timeout=timeout)
         with mock.patch.object(aws_kms_admission, "check_keys", check_keys), \
@@ -99,6 +101,19 @@ class WaitKmsTest(unittest.TestCase):
                 _, error, _ = self.run_wait(accepted, live)
                 self.assertIn("TLS cache key", error)
 
+    def test_a_role_that_cannot_read_the_key_yet_keeps_waiting(self):
+        # The AWS CLI exits nonzero on AccessDenied; aws_json runs it with
+        # check=True, so the wait sees CalledProcessError.
+        def denied(region, command, *args):
+            raise subprocess.CalledProcessError(254, ["aws", "kms", command], stderr="AccessDeniedException")
+
+        clock = iter([0, 0, 61])
+        with mock.patch.object(rollout.time, "monotonic", lambda: next(clock)):
+            calls, error, sleeps = self.run_wait([SERVING, CANDIDATE], SERVING, timeout=60, tls_read=denied)
+        self.assertIn("TLS cache key", error)
+        self.assertIn("CalledProcessError", error)
+        self.assertEqual((len(calls["tls"]), sleeps), (2, 1))
+
     def test_bootstrap_keys_are_waited_for_first(self):
         calls, error, _ = self.run_wait([SERVING, CANDIDATE], [SERVING, CANDIDATE], bootstrap_ok=False)
         self.assertIn("KMS Terraform apply", error)
@@ -115,7 +130,7 @@ class WaitKmsTest(unittest.TestCase):
     def test_sets_the_tls_key_cannot_hold_fail_at_once(self):
         for accepted in ([], [SERVING, CANDIDATE, "c5" * 48]):
             with self.subTest(n=len(accepted)):
-                calls, error, sleeps = self.run_wait(accepted, SERVING, timeout=600)
+                calls, error, sleeps = self.run_wait(accepted, SERVING)
                 self.assertIn("one PCR0, or two during a rollout", error)
                 self.assertEqual((calls["bootstrap"], calls["tls"], sleeps), (0, [], 0))
 
@@ -130,6 +145,7 @@ class KeyRecordTest(unittest.TestCase):
             json.dumps(good),
             json.dumps({**good, "extra": 1}),
             json.dumps({**good, "schema_version": 2}),
+            json.dumps({**good, "schema_version": True}),
             json.dumps({**good, "key_id": "arn:aws:kms:eu-west-1:330422590279:key/mrk-" + "d4" * 16}),
             json.dumps({**good, "key_id": "mrk-" + "D4" * 16}),
             json.dumps([good]),
