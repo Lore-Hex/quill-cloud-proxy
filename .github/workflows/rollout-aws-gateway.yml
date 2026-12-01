@@ -391,7 +391,7 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
-      - name: Wait for both recipient-only key policies to admit the widened set
+      - name: Wait for the recipient-only and TLS cache key policies to admit the widened set
         env:
           KMS_WAIT_MINUTES: ${{ inputs.kms_wait_minutes }}
         run: |
@@ -405,6 +405,15 @@ jobs:
             echo '```'
             echo "terraform -chdir=tools/aws-secrets plan -var=provision_signer=true -var=provision_eif_storage=true \\"
             echo "  -var=provision_attested_keys=true -var='accepted_pcr0=$(jq -c '.accepted_pcr0s' trust-page/trust/aws-release.json)' -out=widen.tfplan"
+            echo '```'
+            key="$(jq -r .key_id tools/aws-secrets/tls-cache-key.json)"
+            flags="$(jq -r '.accepted_pcr0s | map("--pcr0 " + .) | join(" ")' trust-page/trust/aws-release.json)"
+            echo "Both copies of the TLS cache key \`$key\` must admit the same set. Render each region's policy, install it on that copy as in docs/runbooks/aws-tls-cache-cutover.md (Each later AWS release), then verify:"
+            echo '```'
+            for region in eu-west-1 eu-west-3; do
+              echo "python3 -m tools.aws_tls_cache_policy --region $region --phase serve $flags > tls-$region.json"
+            done
+            echo "python3 -m tools.aws_tls_cache_policy --verify-key-id $key --phase serve $flags"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           python3 tools/aws_gateway_rollout.py wait-kms --accepted "$accepted" --timeout "$(( KMS_WAIT_MINUTES * 60 ))"
@@ -724,7 +733,7 @@ jobs:
             echo "## AWS gateway rolled to \`$RELEASE_SHA\`"
             echo "PCR0 \`$PCR0\` in eu-west-3 and eu-west-1; record and runtime pins narrowed."
             echo ""
-            echo "**Key administrator:** narrow both recipient-only key policies to \`[\"$PCR0\"]\` (tools/aws-secrets, accepted_pcr0). The next release refuses until they match."
+            echo "**Key administrator:** narrow both recipient-only key policies to \`[\"$PCR0\"]\` (tools/aws-secrets, accepted_pcr0), and both TLS cache key copies to \`$PCR0\` alone (docs/runbooks/aws-tls-cache-cutover.md). The next release refuses until they match."
           } >> "$GITHUB_STEP_SUMMARY"
 
   finalize-cloud:

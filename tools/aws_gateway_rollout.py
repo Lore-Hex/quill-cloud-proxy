@@ -22,7 +22,8 @@ tools/capture-plane-measurements.py, KMS stays with its reviewed Terraform.
                        group, nothing extra, each one individually verified
     terminate-candidate  terminate only this run's candidate instances
     capture-narrow     narrow the record and runtime pins through one member
-    wait-kms           wait for both recipient-only key policies to equal a set
+    wait-kms           wait for both recipient-only key policies, and both TLS
+                       cache key copies, to equal a set
 
 AWS errors are printed by type, never with payloads: some AWS responses
 contain secret values.
@@ -580,19 +581,29 @@ def cmd_rehearse_reads(args: argparse.Namespace) -> None:
 
 def cmd_wait_kms(args: argparse.Namespace) -> None:
     sys.path.insert(0, str(ROOT))
-    from tools import aws_kms_admission
+    from tools import aws_kms_admission, aws_tls_cache_policy
 
     accepted = [p for p in args.accepted.split(",") if p]
+    # The TLS cache key admits the serving image, or serving and candidate
+    # during a rollout, never more; a larger set would wait out the timeout.
+    if not 1 <= len(accepted) <= 2:
+        raise SystemExit("the TLS cache key admits one PCR0, or two during a rollout; narrow the admission set first")
+    key_id = aws_tls_cache_policy.recorded_key_id()
+    tls_images = accepted[0] if len(accepted) == 1 else accepted
     deadline = time.monotonic() + args.timeout
     while True:
+        waiting = "the reviewed KMS Terraform apply"
         try:
             aws_kms_admission.check_keys(accepted)
-            print("both recipient-only key policies admit exactly: " + ",".join(sorted(accepted)))
+            waiting = "the TLS cache key policy on both copies"
+            aws_tls_cache_policy.verify_keys(key_id, "serve", tls_images)
+            print("both recipient-only key policies and both TLS cache key copies admit exactly: "
+                  + ",".join(sorted(accepted)))
             return
         except (ValueError, TypeError, subprocess.SubprocessError) as exc:
             if time.monotonic() >= deadline:
-                raise SystemExit(f"KMS key policies still differ from the admission set ({type(exc).__name__})")
-            print(f"waiting for the reviewed KMS Terraform apply ({type(exc).__name__})", file=sys.stderr)
+                raise SystemExit(f"still waiting for {waiting} to admit the set ({type(exc).__name__})")
+            print(f"waiting for {waiting} ({type(exc).__name__})", file=sys.stderr)
             time.sleep(60)
 
 

@@ -141,9 +141,18 @@ The old fleet can still restart, and a rolled-back region can still serve,
 while both are admitted. After every region verifies the new release, narrow
 both copies to the new PCR0 alone the same way. The tool refuses more than
 two images, duplicates and the zero image, but it cannot tell whether an image
-was independently reproduced: confirm that first. `rollout-aws-gateway.yml`
-does not yet wait for this key: a candidate the policy does not admit fails
-its SSM verification with TLS handshake EOFs, without promotion.
+was independently reproduced: confirm that first. The key ID is recorded in
+`tools/aws-secrets/tls-cache-key.json`.
+
+`rollout-aws-gateway.yml` waits in its `kms-widen` job until both copies
+verify for the release's admission set, and its step summary prints the
+commands above with the values filled in. The wait reads the key through the
+serve policy's `RolloutReadsPolicy` statement (DescribeKey, GetKeyPolicy and
+ListGrants for `trustedrouter-github-gateway-rollout`, nothing else) and the
+matching statement in that role's IAM policy (quill-router
+`infra/aws_gateway_rollout_role.tf`). Without the wait, a candidate the
+policy does not admit fails its SSM verification with TLS handshake EOFs,
+without promotion.
 
 Do not fall back to plaintext cache on rollback. Keep changes to key policies,
 old-certificate expiry/revocation and DNS under explicit operator control.
