@@ -1,7 +1,7 @@
 """Closing an SSM forward stops the session-manager-plugin, not just the AWS CLI."""
 
+import io
 import os
-import re
 import signal
 import socket
 import stat
@@ -27,6 +27,8 @@ FAKE_CLI = """#!{python}
 import json, os, signal, subprocess, sys
 for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
     signal.signal(s, signal.SIG_IGN)
+if os.environ.get("FAKE_CLI_FAILS"):
+    sys.exit(255)
 args = sys.argv[1:]
 port = json.loads(args[args.index("--parameters") + 1])["localPortNumber"][0]
 sys.exit(subprocess.call([sys.executable, os.environ["FAKE_PLUGIN"], port]))
@@ -41,7 +43,8 @@ FAKE_PLUGIN = """
 import os, signal, socket, sys
 from pathlib import Path
 state = Path(os.environ["FAKE_STATE"])
-(state / "plugin.pid").write_text(str(os.getpid()))
+(state / "plugin.pid.tmp").write_text(str(os.getpid()))
+os.replace(state / "plugin.pid.tmp", state / "plugin.pid")
 def end_session(signum, frame):
     (state / "session-ended").write_text(str(signum))
     os._exit(0)
@@ -155,6 +158,23 @@ class SsmForwardTest(unittest.TestCase):
         self.assertTrue(gone(pid))
         self.assertTrue((self.state / "session-ended").exists())
 
+    def test_a_forward_that_dropped_during_the_body_keeps_the_body_error(self):
+        # The plugin dies and the CLI exits while the probe runs. Closing must
+        # not replace the probe's error with one about an unreaped leader.
+        with self.assertRaisesRegex(RuntimeError, "probe failed"), rollout.ssm_forward("eu-west-1", INSTANCE):
+            os.kill(self.plugin_pid(), signal.SIGKILL)
+            time.sleep(1)
+            raise RuntimeError("probe failed")
+        self.assertNotEqual(self.started[0].returncode, None)
+
+    def test_a_cli_that_exits_before_the_forward_opens_raises_forward_error(self):
+        os.environ["FAKE_CLI_FAILS"] = "1"
+        with mock.patch.object(rollout.sys, "stderr", new_callable=io.StringIO) as stderr, \
+             self.assertRaisesRegex(rollout.ForwardError, "ended"), rollout.ssm_forward("eu-west-3", INSTANCE):
+            self.fail("the forward never opened")
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(self.started[0].returncode, 255)
+
     def test_a_plugin_that_ignores_the_interrupt_is_killed_after_the_grace_period(self):
         os.environ["FAKE_PLUGIN_IGNORES_INTERRUPT"] = "1"
         with mock.patch.object(rollout, "FORWARD_STOP_SECONDS", 1):
@@ -186,12 +206,34 @@ class StopForwardTest(unittest.TestCase):
         with mock.patch.object(rollout.os, "killpg", side_effect=ProcessLookupError):
             self.assertTrue(rollout.stop_forward(process))
 
+    def test_a_group_macos_refuses_to_signal_does_not_raise(self):
+        # macOS answers EPERM for a group whose only member is a zombie.
+        def killpg(pgid, sig):
+            raise ProcessLookupError if sig == 0 else PermissionError
+
+        process = mock.Mock(pid=4242)
+        process.poll.return_value = 0
+        with mock.patch.object(rollout.os, "killpg", side_effect=killpg):
+            self.assertTrue(rollout.stop_forward(process))
+
+    def test_an_interrupt_while_waiting_kills_the_group_and_propagates(self):
+        process = mock.Mock(pid=4242)
+        process.poll.return_value = None
+        sent = []
+        with mock.patch.object(rollout.os, "killpg", side_effect=lambda pgid, sig: sent.append(sig)), \
+             mock.patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            rollout.stop_forward(process)
+        self.assertEqual([sig for sig in sent if sig != 0], [signal.SIGINT, signal.SIGKILL])
+
 
 class SessionNameTest(unittest.TestCase):
     NAME = "rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
 
     def test_every_job_assumes_the_role_under_its_own_session_name(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/rollout-aws-gateway.yml").read_text())
+        text = (ROOT / ".github/workflows/rollout-aws-gateway.yml").read_text()
+        self.assertNotIn("GitHubActions", text)
+        workflow = yaml.safe_load(text)
         steps = [(job, step) for job, spec in workflow["jobs"].items() for step in spec.get("steps", [])
                  if "/aws-credentials@" in step.get("uses", "")]
         self.assertEqual(len(steps), 11)
@@ -203,11 +245,6 @@ class SessionNameTest(unittest.TestCase):
             longest = f"rollout-{'9' * 12}-99-{job}"
             self.assertLessEqual(len(longest), 64, job)
             self.assertRegex(longest, r"^[\w+=,.@-]+$", job)
-
-    def test_the_rollout_role_does_not_rely_on_the_default_session_name(self):
-        text = (ROOT / ".github/workflows/rollout-aws-gateway.yml").read_text()
-        self.assertNotIn("GitHubActions", text)
-        self.assertEqual(len(re.findall(r"role-session-name: ", text)), 11)
 
 
 if __name__ == "__main__":

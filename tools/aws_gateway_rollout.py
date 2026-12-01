@@ -372,20 +372,34 @@ def stop_forward(process: subprocess.Popen) -> bool:
     ResumeSession. So the CLI starts as the leader of its own process group,
     and SIGINT goes to the whole group: the CLI ignores SIGINT while the plugin
     runs, and the plugin tells the agent to end the session (over the data
-    channel, not through an API call) and exits, so the CLI returns. Anything
-    still in the group after FORWARD_STOP_SECONDS is killed. True when the
+    channel, not through an API call) and exits, so the CLI returns. A plugin
+    that has not connected yet still ignores SIGINT; it, and anything else
+    still in the group after FORWARD_STOP_SECONDS, is killed. True when the
     group is empty.
     """
+    # Reap a CLI that already exited (the forward dropped): a zombie leader
+    # still counts as a member, and macOS refuses to signal such a group.
+    process.poll()
     for sig in (signal.SIGINT, signal.SIGKILL):
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, sig)
+        signal_group(process.pid, sig)
         deadline = time.monotonic() + FORWARD_STOP_SECONDS
-        while time.monotonic() < deadline:
-            # Reap the CLI first: a zombie leader still counts as a member.
-            if process.poll() is not None and not group_alive(process.pid):
-                return True
-            time.sleep(0.1)
+        try:
+            while time.monotonic() < deadline:
+                if process.poll() is not None and not group_alive(process.pid):
+                    return True
+                time.sleep(0.1)
+        except BaseException:
+            # The group no longer hears the terminal: a second Ctrl-C here
+            # must not leave the plugin running with its session.
+            signal_group(process.pid, signal.SIGKILL)
+            raise
     return False
+
+
+def signal_group(pgid: int, sig: int) -> None:
+    # Already gone, or (macOS) only an unreaped zombie is left.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, sig)
 
 
 def group_alive(pgid: int) -> bool:
