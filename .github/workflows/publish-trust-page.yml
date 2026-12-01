@@ -274,7 +274,8 @@ jobs:
           # Other bundles are checked for existence, not content: a published record
           # whose signature is missing cannot be verified by anyone, which makes
           # the transparency story on the page untrue.
-          for f in trust/gcp-release.json trust/aws-release.json trust/azure-release.json; do
+          for f in trust/gcp-release.json trust/aws-release.json trust/azure-release.json \
+                   gcp-release.json aws-release.json azure-release.json; do
             # Only assert bundles that exist in the repo. A record published
             # before its plane workflow has signed it is a transient state, not
             # a fault — but a bundle that is committed and NOT served is exactly

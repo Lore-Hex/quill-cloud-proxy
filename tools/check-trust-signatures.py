@@ -63,6 +63,11 @@ SIGNED_BY = {
         "trust/accepted-image-references-gcp.txt",
         "gcp/stage-d-accepted.json",
         "trust/gcp/stage-d-accepted.json",
+        "gcp-release.json",
+        "image-digest-gcp.txt",
+        "image-reference-gcp.txt",
+        "accepted-image-digests-gcp.txt",
+        "accepted-image-references-gcp.txt",
     ),
     "aws": (
         "trust/aws-release.json",

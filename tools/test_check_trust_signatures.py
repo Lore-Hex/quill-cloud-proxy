@@ -156,14 +156,6 @@ def signed_site(root: Path) -> Path:
             sign(document, plane)
     # Published without a bundle, as on the real site: nothing to verify.
     (site / "index.html").write_text("<html></html>\n")
-    for name in (
-        "gcp-release.json",
-        "image-digest-gcp.txt",
-        "image-reference-gcp.txt",
-        "accepted-image-digests-gcp.txt",
-        "accepted-image-references-gcp.txt",
-    ):
-        (site / name).write_text(f"{name}\n")
     return site
 
 

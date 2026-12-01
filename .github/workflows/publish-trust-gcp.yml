@@ -88,6 +88,13 @@ jobs:
               cp "$f.bundle" trust-page/trust/gcp/stage-d-accepted.json.bundle
             else
               cosign sign-blob --bundle "$f.bundle" "$f"
+              # trust-page/<name> serves the same document as trust/<name>
+              # (tools/check-trust-copies.py), so it gets the same bundle.
+              # Without this the root copies were published unsigned while
+              # the AWS and Azure root copies carried bundles.
+              top="trust-page/${f#trust-page/trust/}"
+              cmp "$f" "$top"
+              cp "$f.bundle" "$top.bundle"
             fi
           done
       - name: Verify each signature under THIS workflow's identity
@@ -111,6 +118,9 @@ jobs:
                 --certificate-oidc-issuer https://token.actions.githubusercontent.com \
                 "$f"
             else
+              top="trust-page/${f#trust-page/trust/}"
+              cmp "$f" "$top"
+              cmp "$f.bundle" "$top.bundle"
               cosign verify-blob \
                 --bundle "$f.bundle" \
                 --certificate-identity "$identity" \
