@@ -1,13 +1,14 @@
 # PrivateMode v1.65 deployment drift review
 
 Status: pinned on main on 2026-11-30 and serving in every region since
-2026-12-01. The operator accepted the rotated recovery identity, the watermark
-and sampling change, and running the vendor-built serving images before
-anyone has reproduced them (see Gates). Gate 4 passed, so the quill-router
-PrivateMode route holds can be lifted. Gate 3 was met only through those
-boot probes, after deployment. Still open: reproducing the vendor-built
-images (gate 5). The serving client stays on the reviewed v1.64.0 source
-build.
+2026-12-01 00:42Z (GCP and Azure since 2026-11-30). The operator accepted the
+rotated recovery identity, the watermark and sampling change, and running the
+vendor-built serving images before anyone has reproduced them (see Gates).
+Gate 4 passed, so the quill-router PrivateMode route holds can be lifted. The
+operator waived gate 3: its packaged-image tests never ran, and only its
+positive case was shown, after deployment, by the gate 4 boot probes. Still
+open: reproducing the vendor-built images (gate 5). The serving client stays
+on the reviewed v1.64.0 source build.
 
 ## Cause
 
@@ -117,7 +118,8 @@ This pin therefore covers only the new remote manifest and keeps the
 reviewed v1.64.0 client build (source archive `d7712bfb...`, Dockerfiles,
 `build.sh` and the `version=v1.64.0` lifecycle log unchanged). Encrypted
 qualification must confirm that the v1.64 client works against the v1.65
-deployment and that the API edge still accepts the v1.64 client.
+deployment and that the API edge still accepts the v1.64 client. The gate 4
+boot probes showed both for the three chat models.
 
 ## Gates
 
@@ -139,23 +141,35 @@ deployment and that the API edge still accepts the v1.64 client.
    instance's encrypted boot probe in gate 4. For the negative case, the GCP
    gateways that booted after the provider switched report the v1.64 pin
    rejecting this deployment with 401 `attestation_manifest_mismatch` before
-   inference (their `/health`, 2026-11-30). Met after deployment through the
-   gate 4 boot probes, for the three chat models only. The boot probe does not
-   exercise `deepseek-ocr-2`, and the packaged-image qualification was never
-   run.
+   inference (their `/health`, 2026-11-30). Waived, not met. The packaged-image
+   tests (`TestLivePrivatemodePackagedStreaming`,
+   `TestLiveManifestMismatchFailsClosed`) never ran. The positive case was
+   shown only after deployment, by the gate 4 boot probes. The negative case
+   was seen only on those pre-rollout gateways, still pinned to v1.64 and
+   running the same client build; the boot probes cannot show it.
 4. Regional rollout through the reviewed GCP, AWS and Azure release workflows,
    then fresh `privatemode_probes` success on each new instance. Met on
-   2026-12-01. Every serving gateway's `/health` reported success, with input
-   and output token counts, for gpt-oss-120b, glm-5.3 and glm-5.3-flash:
+   2026-12-01 (UTC). Checked at about 00:55Z, every serving gateway's
+   `/health` reported success, with input and output token counts, for
+   gpt-oss-120b, glm-5.3 and glm-5.3-flash:
    - GCP: all eight gateways (us-central1, us-west1, us-east4 and
-     europe-west4, two each), each probed by its own address.
-   - Azure: both serving regions.
-   - AWS: both instances in eu-west-1 and in eu-west-3, probed through each
-     region's load balancer.
+     europe-west4, two each), each probed by its own address. All run
+     `gcp-release-96002b31` (digest `4d3779ab...`).
+   - Azure: both serving regions (UAE North and Australia East), on the
+     `96002b31` measurement.
+   - AWS: both instances in eu-west-1 and in eu-west-3, on EIF `2ca21e2b`
+     (PCR0 `cff172f2...`). They were probed through each region's load
+     balancer. Cross-zone balancing is off, so each zonal address reaches
+     exactly one instance.
+
+   The boot probes exercise only those three chat models. `deepseek-ocr-2`,
+   `qwen3-embedding-4b`, `voxtral-mini-3b`, `whisper-large-v3` and the
+   unstructured-api document path are not probed. Of these, `deepseek-ocr-2`
+   is the only one among the routes quill-router held on 2026-11-30.
 
    The AWS release passed its candidate checks before the fleet refresh. Its
    TLS cache key and both attested bootstrap keys then narrowed to the new
-   image's PCR0 (`cff172f2...`), with the old image refused.
+   image's PCR0, with the old image refused.
 5. Reproduce the vendor-built vLLM and unstructured-api images from the public
    source without the vendor's binary cache. If either digest does not match
    `deployment.yaml`, hold the PrivateMode routes again (quill-router
