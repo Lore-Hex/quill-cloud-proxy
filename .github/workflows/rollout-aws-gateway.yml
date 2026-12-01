@@ -86,6 +86,10 @@ permissions:
 
 env:
   RELEASE_SHA: ${{ inputs.release_sha }}
+  # Every job assumes this role as rollout-<run id>-<attempt>-<job id>, not
+  # the action's default name. The role may resume or reopen only SSM
+  # sessions started under its own session name, so each job's credentials
+  # reach only that job's port forwards.
   AWS_ROLLOUT_ROLE_ARN: arn:aws:iam::330422590279:role/trustedrouter-github-gateway-rollout
   # Session long enough for the longest single AWS step (a region's refresh).
   AWS_ROLLOUT_SESSION_SECONDS: "14400"
@@ -123,6 +127,7 @@ jobs:
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
@@ -199,6 +204,7 @@ jobs:
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
@@ -332,6 +338,7 @@ jobs:
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
@@ -394,6 +401,7 @@ jobs:
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - name: Wait for the recipient-only and TLS cache key policies to admit the widened set
@@ -456,6 +464,7 @@ jobs:
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
@@ -503,6 +512,7 @@ jobs:
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
@@ -521,6 +531,7 @@ jobs:
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - name: "Paris: record the serving fleet (rollback target)"
@@ -584,6 +595,7 @@ jobs:
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - name: "Paris: roll back to the recorded template after a failed refresh or census"
@@ -594,6 +606,7 @@ jobs:
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - name: "Dublin: record the serving fleet (rollback target)"
@@ -657,6 +670,7 @@ jobs:
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - name: "Dublin: roll back to the recorded template after a failed refresh or census"
@@ -698,6 +712,7 @@ jobs:
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           role-to-assume: ${{ env.AWS_ROLLOUT_ROLE_ARN }}
+          role-session-name: rollout-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           aws-region: eu-west-1
           role-duration-seconds: ${{ env.AWS_ROLLOUT_SESSION_SECONDS }}
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13

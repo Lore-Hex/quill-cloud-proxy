@@ -37,7 +37,9 @@ import difflib
 import gzip
 import hashlib
 import json
+import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -55,6 +57,8 @@ CANDIDATE_PROJECT = "quill-release-candidate"
 SERVING_PROJECT = "quill-enclave"
 SHA = re.compile(r"[0-9a-f]{40}")
 INSTANCE = re.compile(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})")
+# How long a closed SSM forward gets to exit before it is killed.
+FORWARD_STOP_SECONDS = 10
 # The preferences of the 2026-11-17 production refreshes, which retained the
 # full warmup, checkpoint, drain and bake periods. Do not shorten them here.
 REFRESH_PREFERENCES = {
@@ -343,7 +347,7 @@ def ssm_forward(region: str, instance: str) -> Iterator[int]:
     process = subprocess.Popen(
         ["aws", "ssm", "start-session", "--region", region, "--target", instance,
          "--document-name", "AWS-StartPortForwardingSession", "--parameters", params],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -356,9 +360,42 @@ def ssm_forward(region: str, instance: str) -> Iterator[int]:
             raise ForwardError(f"{region}: SSM forward to {instance} never opened")
         yield port
     finally:
-        process.terminate()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=10)
+        if not stop_forward(process):
+            print(f"{region}: the SSM forward to {instance} left a process running", file=sys.stderr)
+
+
+def stop_forward(process: subprocess.Popen) -> bool:
+    """End an SSM forward: the AWS CLI and the session-manager-plugin it runs.
+
+    SIGTERM to the CLI alone killed it and left the plugin running with the
+    session open. When the target went away, each such plugin retried
+    ResumeSession. So the CLI starts as the leader of its own process group,
+    and SIGINT goes to the whole group: the CLI ignores SIGINT while the plugin
+    runs, and the plugin tells the agent to end the session (over the data
+    channel, not through an API call) and exits, so the CLI returns. Anything
+    still in the group after FORWARD_STOP_SECONDS is killed. True when the
+    group is empty.
+    """
+    for sig in (signal.SIGINT, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, sig)
+        deadline = time.monotonic() + FORWARD_STOP_SECONDS
+        while time.monotonic() < deadline:
+            # Reap the CLI first: a zombie leader still counts as a member.
+            if process.poll() is not None and not group_alive(process.pid):
+                return True
+            time.sleep(0.1)
+    return False
+
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def wait_ssm_online(region: str, instance: str, timeout: int) -> None:
