@@ -1,7 +1,8 @@
 # PrivateMode v1.65 deployment drift review
 
 Status: pinned on main on 2026-11-30 and serving in every region since
-2026-12-01 00:42Z (GCP and Azure since 2026-11-30). The operator accepted the
+2026-12-01 00:42Z, when the AWS rollout finished (GCP and Azure since
+2026-11-30). The operator accepted the
 rotated recovery identity, the watermark and sampling change, and running the
 vendor-built serving images before anyone has reproduced them (see Gates).
 Gate 4 passed, so the quill-router PrivateMode route holds can be lifted. The
