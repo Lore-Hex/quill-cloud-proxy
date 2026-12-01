@@ -1,12 +1,13 @@
 # PrivateMode v1.65 deployment drift review
 
-Status: pinned on main on 2026-11-30. The operator accepted the rotated
-recovery identity, the watermark and sampling change, and running the
-vendor-built serving images before anyone has reproduced them (see Gates).
-Still open: the encrypted qualification and regional rollout (gates 3 and 4)
-and reproducing those images (gate 5). Until gate 4 passes, the PrivateMode
-routes stay held in quill-router. The serving client stays on the reviewed
-v1.64.0 source build.
+Status: pinned on main on 2026-11-30 and serving in every region since
+2026-12-01. The operator accepted the rotated recovery identity, the watermark
+and sampling change, and running the vendor-built serving images before
+anyone has reproduced them (see Gates). Gate 4 passed, so the quill-router
+PrivateMode route holds can be lifted. Gate 3 was met only through those
+boot probes, after deployment. Still open: reproducing the vendor-built
+images (gate 5). The serving client stays on the reviewed v1.64.0 source
+build.
 
 ## Cause
 
@@ -138,9 +139,23 @@ deployment and that the API edge still accepts the v1.64 client.
    instance's encrypted boot probe in gate 4. For the negative case, the GCP
    gateways that booted after the provider switched report the v1.64 pin
    rejecting this deployment with 401 `attestation_manifest_mismatch` before
-   inference (their `/health`, 2026-11-30). Open, pending rollout.
+   inference (their `/health`, 2026-11-30). Met after deployment through the
+   gate 4 boot probes, for the three chat models only. The boot probe does not
+   exercise `deepseek-ocr-2`, and the packaged-image qualification was never
+   run.
 4. Regional rollout through the reviewed GCP, AWS and Azure release workflows,
-   then fresh `privatemode_probes` success on each new instance. Open.
+   then fresh `privatemode_probes` success on each new instance. Met on
+   2026-12-01. Every serving gateway's `/health` reported success, with input
+   and output token counts, for gpt-oss-120b, glm-5.3 and glm-5.3-flash:
+   - GCP: all eight gateways (us-central1, us-west1, us-east4 and
+     europe-west4, two each), each probed by its own address.
+   - Azure: both serving regions.
+   - AWS: both instances in eu-west-1 and in eu-west-3, probed through each
+     region's load balancer.
+
+   The AWS release passed its candidate checks before the fleet refresh. Its
+   TLS cache key and both attested bootstrap keys then narrowed to the new
+   image's PCR0 (`cff172f2...`), with the old image refused.
 5. Reproduce the vendor-built vLLM and unstructured-api images from the public
    source without the vendor's binary cache. If either digest does not match
    `deployment.yaml`, hold the PrivateMode routes again (quill-router

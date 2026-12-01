@@ -152,8 +152,9 @@ requires a startup API key and drops per-request credentials. The recovery
 identity rotated again and the deployment adds output watermarking with
 sampling clamps. The operator accepted both on 2026-11-30, together with the
 vendor-built vLLM and unstructured-api images, which replace the upstream
-projects' images and still need independent reproduction. The routes stay
-held in quill-router until every serving region's boot probes pass. A green
+projects' images and still need independent reproduction. Every serving
+region's boot probes passed on 2026-12-01 (review gate 4), which clears the
+quill-router route holds for lifting. A green
 `pull_request` run of `Verify Privatemode manifest` skips the drift step and is
 not drift evidence.
 
