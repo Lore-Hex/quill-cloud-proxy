@@ -377,14 +377,12 @@ def stop_forward(process: subprocess.Popen) -> bool:
     still in the group after FORWARD_STOP_SECONDS, is killed. True when the
     group is empty.
     """
-    # Reap a CLI that already exited (the forward dropped): a zombie leader
-    # still counts as a member, and macOS refuses to signal such a group.
-    process.poll()
     for sig in (signal.SIGINT, signal.SIGKILL):
         signal_group(process.pid, sig)
         deadline = time.monotonic() + FORWARD_STOP_SECONDS
         try:
             while time.monotonic() < deadline:
+                # Reap the CLI first: a zombie leader still counts as a member.
                 if process.poll() is not None and not group_alive(process.pid):
                     return True
                 time.sleep(0.1)
