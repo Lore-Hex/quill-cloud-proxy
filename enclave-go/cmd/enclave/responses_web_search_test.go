@@ -146,7 +146,7 @@ func webSearchPlannerCall(query string) fusionCallResult {
 		Model:            "planner/model",
 		InputTokens:      11,
 		OutputTokens:     3,
-		SettlementResult: &trustedrouter.SettleResult{CostMicrodollars: 24, Provider: "planner-provider"},
+		SettlementResult: &trustedrouter.SettleResult{CostMicrodollars: 25, Provider: "planner-provider"},
 	}
 }
 
@@ -199,7 +199,7 @@ func TestExecuteResponsesWebSearchRunsBoundedToolLoopAndAccountsSubcalls(t *test
 		t.Fatalf("routes = %#v", runner.routes)
 	}
 	plannerReq := runner.requests[0]
-	if plannerReq.AdditionalCostReservationMicrodollars != 7_000 || plannerReq.AdditionalCostMicrodollars != 7 {
+	if plannerReq.AdditionalCostReservationMicrodollars != 7_385 || plannerReq.AdditionalCostMicrodollars != 8 {
 		t.Fatalf("planner cost reservation/actual = %d/%d", plannerReq.AdditionalCostReservationMicrodollars, plannerReq.AdditionalCostMicrodollars)
 	}
 	if got := searcher.queries[0]; got != "trusted router release" {
@@ -211,10 +211,10 @@ func TestExecuteResponsesWebSearchRunsBoundedToolLoopAndAccountsSubcalls(t *test
 	if got := searcher.options[0].MaxCharacters; got != 5_000 {
 		t.Fatalf("max characters = %d, want 5000", got)
 	}
-	if outcome.InputTokens != 42 || outcome.OutputTokens != 12 || outcome.ModelCostMicrodollars != 40 || outcome.TotalCostMicrodollars != 47 {
+	if outcome.InputTokens != 42 || outcome.OutputTokens != 12 || outcome.ModelCostMicrodollars != 40 || outcome.TotalCostMicrodollars != 48 {
 		t.Fatalf("aggregated usage = %#v", outcome)
 	}
-	if outcome.CachedTokens != 7 || outcome.ReasoningTokens != 4 || outcome.SearchCostMicrodollars != 7 {
+	if outcome.CachedTokens != 7 || outcome.ReasoningTokens != 4 || outcome.SearchCostMicrodollars != 8 || outcome.OperatorSearchCostMicrodollars != 7 {
 		t.Fatalf("extended usage = %#v", outcome)
 	}
 	if len(outcome.WebCalls) != 1 || !strings.HasPrefix(outcome.WebCalls[0].ID, "ws_") {
@@ -242,7 +242,7 @@ func TestExecuteResponsesWebSearchRunsBoundedToolLoopAndAccountsSubcalls(t *test
 	}
 	providerUsageJSON, _ := json.Marshal(responsesWebSearchProviderUsage(outcome))
 	providerUsage := responsesWebSearchProviderUsage(outcome)
-	if providerUsage["total_cost_microdollars"] != 47 || providerUsage["web_search_cost_microdollars"] != 7 {
+	if providerUsage["total_cost_microdollars"] != 48 || providerUsage["web_search_cost_microdollars"] != 8 || providerUsage["operator_web_search_cost_microdollars"] != 7 {
 		t.Fatalf("provider usage cost = %#v", providerUsage)
 	}
 	if strings.Contains(string(providerUsageJSON), "trusted router release") || strings.Contains(string(providerUsageJSON), "exa-secret-request-id") {
@@ -263,6 +263,9 @@ func TestExecuteResponsesWebSearchAllowsModelToAnswerWithoutSearch(t *testing.T)
 	if runner.calls != 1 || len(searcher.queries) != 0 || len(outcome.WebCalls) != 0 {
 		t.Fatalf("unexpected calls: runner=%d search=%d outcome=%#v", runner.calls, len(searcher.queries), outcome)
 	}
+	if runner.requests[0].AdditionalCostMicrodollars != 0 || outcome.SearchCostMicrodollars != 0 || outcome.OperatorSearchCostMicrodollars != 0 {
+		t.Fatal("an unused search reservation became a charge")
+	}
 }
 
 func TestExecuteResponsesWebSearchPreservesSettledPlannerMetadataOnSearchFailure(t *testing.T) {
@@ -279,14 +282,13 @@ func TestExecuteResponsesWebSearchPreservesSettledPlannerMetadataOnSearchFailure
 }
 
 func TestExecuteResponsesWebSearchRejectsProviderCostAboveReservedBound(t *testing.T) {
-	runner := &fakeResponsesWebSearchRunner{results: []fusionCallResult{webSearchPlannerCall("expensive search")}}
-	searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{
-		CostMicrodollars: maxWebSearchCostPerCallMicrodollars + 1,
-	}}}
-
-	_, err := executeResponsesWebSearch(context.Background(), webSearchTestRequest(), runner, searcher, "root", nil)
-	if err == nil || !strings.Contains(err.Error(), "cost exceeded") {
-		t.Fatalf("error = %v, want bounded cost failure", err)
+	for _, cost := range []int{-1, 7_001, maxWebSearchCostPerCallMicrodollars + 1} {
+		runner := &fakeResponsesWebSearchRunner{results: []fusionCallResult{webSearchPlannerCall("expensive search")}}
+		searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: cost}}}
+		_, err := executeResponsesWebSearch(context.Background(), webSearchTestRequest(), runner, searcher, "root", nil)
+		if err == nil || !strings.Contains(err.Error(), "cost exceeded") || len(runner.requests) != 0 {
+			t.Fatalf("cost = %d: error = %v, want rejection before settlement", cost, err)
+		}
 	}
 }
 
@@ -303,8 +305,8 @@ func TestRunPlannedWebSearchEnforcesTotalResultBudgetAcrossCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cost != 3 {
-		t.Fatalf("cost = %d, want 3", cost)
+	if cost != (webSearchCharge{customer: 6, operator: 3}) {
+		t.Fatalf("cost = %+v, want 6 customer / 3 operator", cost)
 	}
 	want := map[string]int{"first": 2, "second": 2, "third": 1}
 	total := 0
@@ -326,9 +328,9 @@ func TestWebSearchReservationUsesPublishedExaModeAndResultPricing(t *testing.T) 
 		config *types.ResponseWebSearchConfig
 		want   int
 	}{
-		{name: "auto default results", config: &types.ResponseWebSearchConfig{Mode: "auto", MaxCalls: 30, MaxResults: 5}, want: 210_000},
-		{name: "deep extra results", config: &types.ResponseWebSearchConfig{Mode: "deep", MaxCalls: 2, MaxResults: 25}, want: 54_000},
-		{name: "total results also caps possible calls", config: &types.ResponseWebSearchConfig{Mode: "deep-reasoning", MaxCalls: 30, MaxResults: 5, MaxTotalResults: 3}, want: 45_000},
+		{name: "auto default results", config: &types.ResponseWebSearchConfig{Mode: "auto", MaxCalls: 30, MaxResults: 5}, want: 221_550},
+		{name: "deep extra results", config: &types.ResponseWebSearchConfig{Mode: "deep", MaxCalls: 2, MaxResults: 25}, want: 56_970},
+		{name: "total results also caps possible calls", config: &types.ResponseWebSearchConfig{Mode: "deep-reasoning", MaxCalls: 30, MaxResults: 5, MaxTotalResults: 3}, want: 47_475},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -466,7 +468,7 @@ func TestResponsesWebSearchStreamingUsesStableItemIDAndCompletes(t *testing.T) {
 func TestServeOneResponsesWebSearchEndToEnd(t *testing.T) {
 	previousSearcher := enclaveWebSearchClient
 	enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{
-		CostMicrodollars: 7,
+		CostMicrodollars: 7_000,
 		Sources: []websearch.Source{{
 			Title: "Release", URL: "https://example.com/release", Snippet: "The release is live.",
 		}},
@@ -507,7 +509,7 @@ func TestServeOneResponsesWebSearchEndToEnd(t *testing.T) {
 	}
 	usage, _ := responsePayload["usage"].(map[string]any)
 	providerUsage, _ := usage["provider_usage"].(map[string]any)
-	if usage["total_cost_microdollars"] != float64(9) || providerUsage["web_search_cost_microdollars"] != float64(7) {
+	if usage["total_cost_microdollars"] != float64(7_387) || providerUsage["web_search_cost_microdollars"] != float64(7_385) || providerUsage["operator_web_search_cost_microdollars"] != float64(7_000) {
 		t.Fatalf("response usage = %#v", usage)
 	}
 	if usage["server_tool_use"].(map[string]any)["web_search_requests"] != float64(1) {
@@ -523,11 +525,14 @@ func TestServeOneResponsesWebSearchEndToEnd(t *testing.T) {
 	}
 	plannerAuthorize := recorder.authorize[0]
 	plannerSettle := recorder.settle[0]
-	if plannerAuthorize["route_type"] != "responses.web_search.planner" || plannerAuthorize["additional_cost_reservation_microdollars"] != float64(21_000) {
+	if plannerAuthorize["route_type"] != "responses.web_search.planner" || plannerAuthorize["additional_cost_reservation_microdollars"] != float64(22_155) {
 		t.Fatalf("planner authorize = %#v", plannerAuthorize)
 	}
-	if plannerSettle["route_type"] != "responses.web_search.planner" || plannerSettle["additional_cost_microdollars"] != float64(7) {
+	if plannerSettle["route_type"] != "responses.web_search.planner" || plannerSettle["additional_cost_microdollars"] != float64(7_385) {
 		t.Fatalf("planner settle = %#v", plannerSettle)
+	}
+	if v := recorder.settle[1]["additional_cost_microdollars"]; v != nil && v != float64(0) {
+		t.Fatalf("search billed again on final model settlement: %v", v)
 	}
 }
 
@@ -549,7 +554,7 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 	t.Helper()
 	previousSearcher := enclaveWebSearchClient
 	enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{
-		CostMicrodollars: 7,
+		CostMicrodollars: 7_000,
 		Sources: []websearch.Source{{
 			Title: "Release", URL: "https://example.com/release", Snippet: "The release is live.",
 		}},
@@ -616,7 +621,7 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 		t.Fatalf("missing usage: %s", body)
 	}
 	providerUsage := usage["provider_usage"].(map[string]any)
-	if usage["total_cost_microdollars"] != float64(9) || providerUsage["web_search_cost_microdollars"] != float64(7) {
+	if usage["total_cost_microdollars"] != float64(7_387) || providerUsage["web_search_cost_microdollars"] != float64(7_385) || providerUsage["operator_web_search_cost_microdollars"] != float64(7_000) {
 		t.Fatalf("usage = %#v", usage)
 	}
 	if usage["server_tool_use"].(map[string]any)["web_search_requests"] != float64(1) {
@@ -632,11 +637,11 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 		t.Fatalf("gateway calls authorize=%d settle=%d", authorizeCount, settleCount)
 	}
 	if plannerAuthorize["route_type"] != "chat.completions.web_search.planner" ||
-		plannerAuthorize["additional_cost_reservation_microdollars"] != float64(7_000) {
+		plannerAuthorize["additional_cost_reservation_microdollars"] != float64(7_385) {
 		t.Fatalf("planner authorize = %#v", plannerAuthorize)
 	}
 	if plannerSettle["route_type"] != "chat.completions.web_search.planner" ||
-		plannerSettle["additional_cost_microdollars"] != float64(7) {
+		plannerSettle["additional_cost_microdollars"] != float64(7_385) {
 		t.Fatalf("planner settle = %#v", plannerSettle)
 	}
 }
