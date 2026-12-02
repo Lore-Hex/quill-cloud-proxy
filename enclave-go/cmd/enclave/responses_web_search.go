@@ -29,6 +29,21 @@ Answer from the useful evidence. Cite factual claims with clickable Markdown lin
 // temporary hold uses the selected engine's mode/result pricing or credit tariff.
 const maxWebSearchCostPerCallMicrodollars = 100_000
 
+// Match TrustedRouter's fixed-price tariff: ceil to a microdollar per search.
+// The input is capped before pricing. context.dev already returns a retail tariff.
+func webSearchCustomerMicrodollars(engine string, cost int) int {
+	const exaMarkupBasisPoints = 550
+	if engine == "" || engine == "exa" {
+		return cost + (cost*exaMarkupBasisPoints+9_999)/10_000
+	}
+	return cost
+}
+
+type webSearchCharge struct {
+	customer int
+	operator int
+}
+
 var enclaveWebSearchClient websearch.Client
 var enclaveContextSearchClient websearch.Client
 
@@ -138,19 +153,20 @@ func (runner liveResponsesWebSearchModelRunner) Run(
 }
 
 type responsesWebSearchOutcome struct {
-	SearchEngine             string
-	Final                    fusionCallResult
-	ModelCalls               []fusionCallResult
-	WebCalls                 []types.ResponseWebSearchCall
-	InputTokens              int
-	OutputTokens             int
-	CachedTokens             int
-	ReasoningTokens          int
-	ModelCostMicrodollars    int
-	SearchCostMicrodollars   int
-	TotalCostMicrodollars    int
-	SearchElapsedMS          int64
-	SearchProviderRequestIDs []string
+	SearchEngine                   string
+	Final                          fusionCallResult
+	ModelCalls                     []fusionCallResult
+	WebCalls                       []types.ResponseWebSearchCall
+	InputTokens                    int
+	OutputTokens                   int
+	CachedTokens                   int
+	ReasoningTokens                int
+	ModelCostMicrodollars          int
+	SearchCostMicrodollars         int
+	OperatorSearchCostMicrodollars int
+	TotalCostMicrodollars          int
+	SearchElapsedMS                int64
+	SearchProviderRequestIDs       []string
 }
 
 func maybeServeResponsesWebSearch(
@@ -269,7 +285,7 @@ func executeResponsesWebSearch(
 	}
 	var queries []plannedWebSearch
 	var searchResults []websearch.Result
-	var searchCostMicrodollars int
+	var charge webSearchCharge
 	var searchElapsedMS int64
 	var searchProviderRequestIDs []string
 	var webCalls []types.ResponseWebSearchCall
@@ -288,40 +304,43 @@ func executeResponsesWebSearch(
 			for index := range queries {
 				queries[index].PublicID = newWebSearchID()
 			}
-			searchResults, searchCostMicrodollars, searchElapsedMS, searchProviderRequestIDs, webCalls, parseErr = runPlannedWebSearch(
+			searchResults, charge, searchElapsedMS, searchProviderRequestIDs, webCalls, parseErr = runPlannedWebSearch(
 				ctx, queries, config, searcher, emitter,
 			)
 			if parseErr != nil {
 				return parseErr
 			}
-			if searchCostMicrodollars > plannerReq.AdditionalCostReservationMicrodollars {
+			if charge.customer > plannerReq.AdditionalCostReservationMicrodollars {
 				return &adapter.AdapterError{
 					Status:  502,
 					Message: "web search provider cost exceeded the authorized bound",
 					Context: "web_search.cost",
 				}
 			}
-			plannerReq.AdditionalCostMicrodollars = searchCostMicrodollars
+			plannerReq.AdditionalCostMicrodollars = charge.customer
 			return nil
 		},
 		false,
 	)
 	if err != nil {
 		return responsesWebSearchOutcome{
-			WebCalls:                 webCalls,
-			SearchCostMicrodollars:   searchCostMicrodollars,
-			SearchElapsedMS:          searchElapsedMS,
-			SearchProviderRequestIDs: searchProviderRequestIDs,
+			SearchEngine:                   config.Engine,
+			WebCalls:                       webCalls,
+			SearchCostMicrodollars:         charge.customer,
+			OperatorSearchCostMicrodollars: charge.operator,
+			SearchElapsedMS:                searchElapsedMS,
+			SearchProviderRequestIDs:       searchProviderRequestIDs,
 		}, err
 	}
 	outcome := responsesWebSearchOutcome{
-		SearchEngine:             config.Engine,
-		Final:                    planner,
-		ModelCalls:               []fusionCallResult{planner},
-		WebCalls:                 webCalls,
-		SearchCostMicrodollars:   searchCostMicrodollars,
-		SearchElapsedMS:          searchElapsedMS,
-		SearchProviderRequestIDs: searchProviderRequestIDs,
+		SearchEngine:                   config.Engine,
+		Final:                          planner,
+		ModelCalls:                     []fusionCallResult{planner},
+		WebCalls:                       webCalls,
+		SearchCostMicrodollars:         charge.customer,
+		OperatorSearchCostMicrodollars: charge.operator,
+		SearchElapsedMS:                searchElapsedMS,
+		SearchProviderRequestIDs:       searchProviderRequestIDs,
 	}
 	if err := validateResponsesWebSearchAuthorization(planner.Authorization); err != nil {
 		return outcome, err
@@ -360,7 +379,7 @@ func executeResponsesWebSearch(
 
 func webSearchReservationMicrodollars(config *types.ResponseWebSearchConfig) int {
 	if config == nil {
-		return 7_000
+		return webSearchCustomerMicrodollars("", 7_000)
 	}
 	base := 7_000
 	switch config.Mode {
@@ -381,7 +400,7 @@ func webSearchReservationMicrodollars(config *types.ResponseWebSearchConfig) int
 	if config.MaxTotalResults > 0 {
 		calls = min(calls, config.MaxTotalResults)
 	}
-	return calls * min(perCall, maxWebSearchCostPerCallMicrodollars)
+	return calls * webSearchCustomerMicrodollars(config.Engine, min(perCall, maxWebSearchCostPerCallMicrodollars))
 }
 
 func runPlannedWebSearch(
@@ -390,13 +409,13 @@ func runPlannedWebSearch(
 	config *types.ResponseWebSearchConfig,
 	searcher websearch.Client,
 	emitter webSearchEmitter,
-) ([]websearch.Result, int, int64, []string, []types.ResponseWebSearchCall, error) {
+) ([]websearch.Result, webSearchCharge, int64, []string, []types.ResponseWebSearchCall, error) {
 	searchResults := make([]websearch.Result, len(queries))
 	searchStarted := time.Now()
 	if emitter != nil {
 		for index, query := range queries {
 			if err := emitter.SearchStarted(index, query.PublicID, query.Query); err != nil {
-				return nil, 0, 0, nil, nil, err
+				return nil, webSearchCharge{}, 0, nil, nil, err
 			}
 		}
 	}
@@ -435,22 +454,25 @@ func runPlannedWebSearch(
 	wg.Wait()
 	elapsedMS := time.Since(searchStarted).Milliseconds()
 	if firstErr != nil {
-		return nil, 0, elapsedMS, nil, nil, classifiedWebSearchError(firstErr)
+		return nil, webSearchCharge{}, elapsedMS, nil, nil, classifiedWebSearchError(firstErr)
 	}
 
-	costMicrodollars := 0
+	var charge webSearchCharge
 	requestIDs := []string{}
 	webCalls := make([]types.ResponseWebSearchCall, 0, len(queries))
 	for index, query := range queries {
 		resultCost := searchResults[index].CostMicrodollars
 		if resultCost < 0 || resultCost > maxWebSearchCostPerCallMicrodollars {
-			return nil, 0, elapsedMS, nil, nil, &adapter.AdapterError{
+			return nil, webSearchCharge{}, elapsedMS, nil, nil, &adapter.AdapterError{
 				Status:  502,
 				Message: "web search provider cost exceeded the authorized bound",
 				Context: "web_search.cost",
 			}
 		}
-		costMicrodollars += resultCost
+		charge.customer += webSearchCustomerMicrodollars(config.Engine, resultCost)
+		if config.Engine == "" || config.Engine == "exa" {
+			charge.operator += resultCost
+		}
 		if searchResults[index].RequestID != "" {
 			requestIDs = append(requestIDs, searchResults[index].RequestID)
 		}
@@ -458,11 +480,11 @@ func runPlannedWebSearch(
 		webCalls = append(webCalls, publicCall)
 		if emitter != nil {
 			if err := emitter.SearchCompleted(index, publicCall); err != nil {
-				return nil, 0, elapsedMS, nil, nil, err
+				return nil, webSearchCharge{}, elapsedMS, nil, nil, err
 			}
 		}
 	}
-	return searchResults, costMicrodollars, elapsedMS, requestIDs, webCalls, nil
+	return searchResults, charge, elapsedMS, requestIDs, webCalls, nil
 }
 
 type plannedWebSearch struct {
