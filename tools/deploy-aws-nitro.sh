@@ -930,6 +930,7 @@ allowlist:
   - {address: api.hixtube.com,                  port: 443}
   - {address: inference.muna.ai,                  port: 443}
   - {address: inference.negbeta.com,              port: 443}
+  - {address: api.lyber.ai,              port: 443}
   - {address: api.abliteration.ai,                port: 443}
   - {address: inference.coralbricks.ai,        port: 443}
   - {address: ctf.armet.ai,                    port: 443}
@@ -1105,6 +1106,7 @@ write_vsock_unit 8108 llm.eu.greenference.com
 write_vsock_unit 8117 api.hixtube.com
 write_vsock_unit 8130 inference.muna.ai
 write_vsock_unit 8137 inference.negbeta.com
+write_vsock_unit 8143 api.lyber.ai
 write_vsock_unit 8131 api.abliteration.ai
 write_vsock_unit 8115 inference.coralbricks.ai
 write_vsock_unit 8113 ctf.armet.ai
