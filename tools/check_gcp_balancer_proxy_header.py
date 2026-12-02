@@ -1,111 +1,148 @@
-"""Read-only release preflight. Never acquire a lease or change the balancer.
+"""Read-only release preflight. Never acquire a lease or change a balancer.
 
 The GCP gateway believes the PROXY protocol line on a connection from Google's
 load balancer proxies (enclave-go/cmd/enclave/proxy_line_gcp.go). That is sound
 only while the balancer writes the line itself, ahead of the caller's first
-byte: with the balancer's header setting off, the first bytes are the caller's.
-So a release must not roll while a balancer that reaches the gateways does not
-write the line.
+byte: with a proxy's header setting off, the first bytes are the caller's.
 
-This passes when one of these is true, and refuses every other answer:
+So this checks every target TCP proxy in the project, global and regional, and
+not one by name. The project has no other target TCP proxy, the gateways are
+the only TCP-proxied backends, and a proxy that writes no line toward any
+backend is exactly what a line-reading gateway must never meet. A renamed
+proxy, or a second one in front of the same backends, must not slip past. If
+another TCP-proxied service is ever added, it gets an explicit, reviewed
+exemption here.
 
-  * the balancer's target TCP proxy does not exist;
+Each proxy must satisfy one of these:
+
   * its proxyHeader is PROXY_V1;
-  * its backend service has no backends, so it reaches no gateway.
+  * its backend service has no backends, so it reaches nothing.
 
-A read that fails, times out or returns something unexpected is a refusal.
+No proxy at all passes. Everything else refuses the rollout: a listing or a
+backend service that cannot be read, output that is not the expected JSON, a
+listing gcloud says is incomplete, a timeout, a missing gcloud.
 """
 
 import json
 import re
 import subprocess
 import sys
+import time
 
 PROJECT = "quill-cloud-proxy"
-PROXY = "tr-gateway-tcp-proxy"
 WRITES_THE_LINE = "PROXY_V1"
-TIMEOUT_SECONDS = 15
+CALL_TIMEOUT_SECONDS = 15
+# Both workflow steps that run this allow it one minute.
+TOTAL_TIMEOUT_SECONDS = 40
+NAME = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
 SERVICE_LINK = re.compile(
     r"https://www\.googleapis\.com/compute/[a-z0-9]+/projects/" + re.escape(PROJECT)
-    + r"/global/backendServices/([a-z](?:[-a-z0-9]{0,61}[a-z0-9])?)"
+    + r"/(?:global|regions/(?P<region>" + NAME + r"))/backendServices/(?P<name>" + NAME + r")"
 )
+# gcloud can list several scopes and report some of them as failed on stderr
+# while still printing the rest. A listing like that is not complete.
+INCOMPLETE_LISTING = re.compile(r"did not succeed|unreachable|partial", re.IGNORECASE)
 REMEDY = (
-    "The balancer is defined in quill-router infra/gateway_lb.tf: its target TCP proxy must have "
-    'proxy_header = "PROXY_V1", applied, before a release that reads the line rolls.'
+    "The gateway load balancer is defined in quill-router infra/gateway_lb.tf: its target TCP proxy "
+    'must have proxy_header = "PROXY_V1", applied, before a release that reads the line rolls.'
 )
 
 
 class Refused(Exception):
-    """The balancer's state does not allow a rollout, or could not be read."""
+    """A proxy's state does not allow a rollout, or could not be read."""
 
 
-def gcloud(*args):
-    """Run one read-only gcloud command. Return (succeeded, parsed JSON output)."""
-    command = ["gcloud", "compute", *args, "--global", f"--project={PROJECT}", "--format=json"]
+def gcloud(deadline, *args):
+    """Run one read-only gcloud command and return its parsed JSON output.
+
+    Anything short of a clean, complete JSON answer is a refusal.
+    """
+    described = "gcloud compute " + " ".join(args)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Refused(f"ran out of time before {described}")
+    command = ["gcloud", "compute", *args, f"--project={PROJECT}", "--format=json"]
     try:
-        # gcloud's own error text goes to the job log untouched.
-        result = subprocess.run(command, stdout=subprocess.PIPE, text=True, timeout=TIMEOUT_SECONDS, check=False)
+        result = subprocess.run(command, capture_output=True, text=True, check=False,
+                                timeout=min(CALL_TIMEOUT_SECONDS, remaining))
     except (OSError, subprocess.SubprocessError) as exc:
-        raise Refused(f"could not run gcloud compute {' '.join(args)}: {type(exc).__name__}") from exc
+        raise Refused(f"could not run {described}: {type(exc).__name__}") from exc
+    # gcloud's own messages go to the job log untouched.
+    sys.stderr.write(result.stderr)
     if result.returncode != 0:
-        return False, None
+        raise Refused(f"{described} failed")
+    if INCOMPLETE_LISTING.search(result.stderr):
+        raise Refused(f"{described} reported an incomplete answer")
     try:
-        return True, json.loads(result.stdout)
+        return json.loads(result.stdout)
     except ValueError as exc:
-        raise Refused(f"gcloud compute {' '.join(args)} did not return JSON") from exc
+        raise Refused(f"{described} did not return JSON") from exc
 
 
-def read_proxy():
-    """Return the target TCP proxy, or None only when it certainly does not exist."""
-    succeeded, proxy = gcloud("target-tcp-proxies", "describe", PROXY)
-    if succeeded:
-        if not isinstance(proxy, dict) or proxy.get("name") != PROXY:
-            raise Refused(f"unexpected description of target TCP proxy {PROXY}")
-        return proxy
-    # The describe failed. Only a complete listing that lacks the name says the
-    # proxy is absent; a failed, denied or odd listing does not.
-    succeeded, proxies = gcloud("target-tcp-proxies", "list")
-    if not succeeded:
-        raise Refused(f"could not read target TCP proxy {PROXY}, nor list the project's target TCP proxies")
-    if not isinstance(proxies, list) or not all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in proxies):
-        raise Refused("unexpected listing of target TCP proxies")
-    if any(item["name"] == PROXY for item in proxies):
-        raise Refused(f"target TCP proxy {PROXY} exists but could not be read")
-    return None
+def scope_of(proxy):
+    """Where a listed proxy lives: "global", or its region's name."""
+    region = proxy.get("region")
+    if region is None:
+        return "global"
+    match = re.fullmatch(r"(?:.*/)?(" + NAME + r")", region) if isinstance(region, str) else None
+    if match is None:
+        raise Refused(f"target TCP proxy {proxy['name']} has a region this check cannot read")
+    return match.group(1)
 
 
-def check():
-    """Return why a rollout is allowed, or raise Refused."""
-    proxy = read_proxy()
-    if proxy is None:
-        return f"no target TCP proxy {PROXY}: no balancer reaches the gateways"
+def examine(deadline, proxy):
+    """Return why this proxy allows a rollout, or raise Refused naming it."""
+    name = proxy["name"]
+    where = scope_of(proxy)
+    label = f"target TCP proxy {name} ({where})"
     header = proxy.get("proxyHeader")
     if header == WRITES_THE_LINE:
-        return f"{PROXY} writes the PROXY line (proxyHeader={WRITES_THE_LINE})"
+        return f"{label} writes the PROXY line"
+    refusal = f"{label} does not write the PROXY line (proxyHeader={header!r})"
     link = proxy.get("service")
     match = SERVICE_LINK.fullmatch(link) if isinstance(link, str) else None
     if match is None:
-        raise Refused(f"{PROXY} does not write the PROXY line (proxyHeader={header!r}) and names no "
-                      "backend service this check can read")
-    name = match.group(1)
-    succeeded, service = gcloud("backend-services", "describe", name)
-    if not succeeded or not isinstance(service, dict) or service.get("name") != name:
-        raise Refused(f"{PROXY} does not write the PROXY line (proxyHeader={header!r}) and its backend "
-                      f"service {name} could not be read")
+        raise Refused(f"{refusal} and names no backend service this check can read")
+    service_name, region = match.group("name"), match.group("region")
+    scope = f"--region={region}" if region else "--global"
+    try:
+        service = gcloud(deadline, "backend-services", "describe", service_name, scope)
+    except Refused as exc:
+        raise Refused(f"{refusal} and its backend service {service_name} could not be read ({exc})") from exc
+    if not isinstance(service, dict) or service.get("name") != service_name:
+        raise Refused(f"{refusal} and its backend service {service_name} could not be read")
     backends = service.get("backends", [])
     if not isinstance(backends, list):
-        raise Refused(f"{PROXY} does not write the PROXY line (proxyHeader={header!r}) and the backends "
-                      f"of its backend service {name} could not be understood")
+        raise Refused(f"{refusal} and the backends of its backend service {service_name} could not be understood")
     if backends:
-        raise Refused(f"{PROXY} does not write the PROXY line (proxyHeader={header!r}) and its backend "
-                      f"service {name} has {len(backends)} backend(s): a gateway that reads the line "
-                      "would take a caller's own bytes for the balancer's")
-    return f"{PROXY} does not write the PROXY line, but its backend service {name} has no backends"
+        raise Refused(f"{refusal} and its backend service {service_name} has {len(backends)} backend(s): "
+                      "a gateway that reads the line would take a caller's own bytes for the balancer's")
+    return f"{label} does not write the PROXY line, but its backend service {service_name} has no backends"
+
+
+def check():
+    """Return why a rollout is allowed, one reason per proxy, or raise Refused."""
+    deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+    proxies = gcloud(deadline, "target-tcp-proxies", "list")
+    if not isinstance(proxies, list) or not all(
+            isinstance(proxy, dict) and isinstance(proxy.get("name"), str) and proxy["name"] for proxy in proxies):
+        raise Refused("unexpected listing of target TCP proxies")
+    if not proxies:
+        return ["the project has no target TCP proxy"]
+    reasons, refusals = [], []
+    for proxy in proxies:
+        try:
+            reasons.append(examine(deadline, proxy))
+        except Refused as exc:
+            refusals.append(str(exc))
+    if refusals:
+        raise Refused("; ".join(refusals))
+    return reasons
 
 
 if __name__ == "__main__":
     try:
-        reason = check()
+        allowed = check()
     except Refused as exc:
         sys.exit(f"balancer PROXY header preflight refused the rollout: {exc}. {REMEDY}")
-    print(f"balancer PROXY header preflight passed: {reason}; nothing was changed")
+    print(f"balancer PROXY header preflight passed: {'; '.join(allowed)}. Nothing was changed.")

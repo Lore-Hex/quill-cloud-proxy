@@ -653,9 +653,9 @@ jobs:
           IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
         run: python3 tools/check_gcp_tls_admission.py "$IMAGE_DIGEST"
       # The gateway believes the PROXY line on connections from the load
-      # balancer, so it must not roll while a balancer that reaches the
-      # gateways does not write that line. Read-only; it holds no lease.
-      - name: Check the balancer writes the PROXY line before reserving or draining GCP
+      # balancer, so it must not roll while any target TCP proxy that reaches
+      # a backend does not write that line. Read-only; it holds no lease.
+      - name: Check every balancer proxy writes the PROXY line before reserving or draining GCP
         run: python3 tools/check_gcp_balancer_proxy_header.py
       - name: Reserve GCP across both repositories
         id: admit
@@ -676,8 +676,8 @@ jobs:
     # GitHub ends a hosted job at 360 minutes; set our own limit below it.
     # Every step below has an enforced limit, and a failed step ends the job,
     # so at most one region recovers. Summed from those limits only, the worst
-    # case is US West failing after the wave: about 352 minutes, leaving about
-    # 8 under GitHub's 360. That is every step's timeout on the path, four
+    # case is US West failing after the wave: about 355 minutes, leaving about
+    # 5 under GitHub's 360. That is every step's timeout on the path, four
     # capped gate attempts with bounded reads, the wave's 55-minute forward
     # deadline plus its post-promotion tail (re-adding the region and
     # reconciling DNS, about 3 minutes, which runs after the deadline check),
@@ -729,6 +729,12 @@ jobs:
       - name: Verify shared cloud reservation before mutations
         timeout-minutes: 3
         run: python3 tools/cloud-rollout.py assert --cloud gcp
+      # Asked again with the lease held: hours can pass between admission and
+      # this job. A refusal here fails the job as any check before the first
+      # drain does, with no region drained or rolled.
+      - name: Check again that every balancer proxy writes the PROXY line before draining
+        timeout-minutes: 1
+        run: python3 tools/check_gcp_balancer_proxy_header.py
       - name: Verify independent settle-outbox paging before draining
         timeout-minutes: 2
         run: python3 tools/check_gcp_outbox_monitor.py

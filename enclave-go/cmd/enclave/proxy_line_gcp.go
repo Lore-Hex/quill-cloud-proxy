@@ -56,15 +56,21 @@ import (
 // that state safe. It only makes it loud: every honest connection starts with
 // TLS and is then refused. Two things carry the weight instead:
 //
-//   - The deploy refuses to roll this code unless the balancer writes the
-//     line (tools/check_gcp_balancer_proxy_header.py).
+//   - The deploy refuses to roll this code unless every target TCP proxy in
+//     the project writes the line (tools/check_gcp_balancer_proxy_header.py).
 //   - A caller named by a line is counted in a limiter namespace of its own
 //     (abuse.WithProxiedClientIP). Whatever a line says, it can only charge
 //     failed sign-ins inside that namespace, and can never refuse a caller
-//     who connects to a gateway directly. So before any customer uses the
-//     balancer, a setting that is off harms no one. After the cutover it is
-//     already an outage for the balancer's path, and the false charges it
-//     allows there end when the buckets refill.
+//     who connects to a gateway directly.
+//
+// What that leaves when the setting is off: before any customer uses the
+// balancer, no customer is refused. On the balancer's path, though, the
+// limiter is then ineffective against a caller who names a fresh address for
+// each attempt. And because both namespaces share one bounded table, enough
+// spoofed entries can evict direct callers' failure history (eviction forgets
+// failures; it cannot refuse anyone). After the cutover a setting that is off
+// is already an outage for the balancer's path, and the false charges it
+// allows there end when the buckets refill.
 //
 // These are constants on purpose. The measured launch profile admits no new
 // environment override (docs/runbooks/gcp-measured-launch-profile.md), and a

@@ -515,6 +515,33 @@ func TestProxyLineConnKeepsTheSocketsOwnAddresses(t *testing.T) {
 	}
 }
 
+// Bytes that arrive with the line are held by the line reader. A caller that
+// reads one byte at a time must get every one of them, in order, before the
+// wrapper starts handing Reads straight to the socket, and the bytes that
+// were still on the socket after them.
+func TestProxyLineConnReturnsEveryBufferedByteToOneByteReads(t *testing.T) {
+	payload := strings.Repeat("0123456789abcdefghijklmnopqrstuvwxyz", 8)
+	conn, _ := acceptScripted(t, peerAddr(proxyPeerIP), lineNamingCaller+payload)
+	var got []byte
+	one := make([]byte, 1)
+	for len(got) <= len(payload) {
+		n, err := conn.Read(one)
+		got = append(got, one[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Read after %d bytes: %v", len(got), err)
+		}
+	}
+	if string(got) != payload {
+		t.Fatalf("one byte reads returned %d bytes %q, want the %d bytes after the line unchanged", len(got), got, len(payload))
+	}
+	if caller := proxyLineCaller(conn); caller == nil || caller.String() != namedCallerIP+":56324" {
+		t.Fatalf("named caller = %v, want %s:56324", caller, namedCallerIP)
+	}
+}
+
 func TestProxyLineCallerIgnoresConnectionsWithoutALine(t *testing.T) {
 	for _, conn := range []net.Conn{
 		nil,

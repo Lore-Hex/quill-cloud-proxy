@@ -44,8 +44,9 @@ type RequestState struct {
 // imitate it or collide with it, and within each namespace one address has
 // one key (an IPv4-mapped IPv6 address is keyed as its IPv4 address in both).
 //
-// Both kinds of key live in the one bounded table. Eviction there only ever
-// forgets failures; it cannot refuse anyone.
+// Both kinds of key live in the one bounded table, so enough keys of one kind
+// can evict the other's. Eviction only ever forgets failures; it cannot
+// refuse anyone.
 const proxiedNamespace = "proxied/"
 
 // WithDirectClientIP makes the socket's peer the caller for the failed sign-in
