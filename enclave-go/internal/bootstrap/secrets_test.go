@@ -216,8 +216,8 @@ func TestSecretBindingsAssignDistinctFields(t *testing.T) {
 // TestSealerBindingTableMatchesSecretBindings enforce the other two corners of
 // that triangle.
 func TestSecretBindingsTableIsWellFormed(t *testing.T) {
-	if len(secretBindings) != 125 {
-		t.Errorf("secretBindings has %d entries, want 125", len(secretBindings))
+	if len(secretBindings) != 126 {
+		t.Errorf("secretBindings has %d entries, want 126", len(secretBindings))
 	}
 	providers := 0
 	envs := map[string]string{}
@@ -235,8 +235,8 @@ func TestSecretBindingsTableIsWellFormed(t *testing.T) {
 			envs[env] = binding.label
 		}
 	}
-	if providers != 113 {
-		t.Errorf("%d provider bindings, want 113 — the 'at least one provider' guard counts these", providers)
+	if providers != 114 {
+		t.Errorf("%d provider bindings, want 114 — the 'at least one provider' guard counts these", providers)
 	}
 	if envs["QUILL_DATABRICKS_UNITY_SECRET"] != "databricks unity token" {
 		t.Error("Databricks Unity secret binding is missing or mislabeled")
@@ -246,6 +246,9 @@ func TestSecretBindingsTableIsWellFormed(t *testing.T) {
 	}
 	if envs["QUILL_NEGBETA_SECRET"] != "Negbeta key" {
 		t.Error("Negbeta secret binding is missing or mislabeled")
+	}
+	if envs["QUILL_LYBER_SECRET"] != "Lyber key" {
+		t.Error("Lyber secret binding is missing or mislabeled")
 	}
 	if err := directproviders.Validate(); err != nil {
 		t.Errorf("direct provider secret specs: %v", err)
