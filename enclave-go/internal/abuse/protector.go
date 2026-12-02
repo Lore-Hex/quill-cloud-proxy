@@ -33,9 +33,10 @@ type RequestState struct {
 	definitiveRejected bool
 }
 
-// WithDirectClientIP records only RemoteAddr. X-Forwarded-For is deliberately
-// absent: no trusted hop sets it, so accepting it would give an attacker an
-// unlimited supply of spoofed limiter buckets.
+// WithDirectClientIP records the address it is given: the socket's RemoteAddr,
+// or on GCP the caller that Google's load balancer named in a PROXY line.
+// X-Forwarded-For is deliberately absent: no trusted hop sets it, so accepting
+// it would give an attacker an unlimited supply of spoofed limiter buckets.
 func WithDirectClientIP(ctx context.Context, address net.Addr) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
