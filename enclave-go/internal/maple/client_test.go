@@ -60,10 +60,12 @@ func TestWorkspaceCacheIsolation(t *testing.T) {
 
 func TestErgoCacheIsolation(t *testing.T) {
 	root := modelRoot(t, ErgoModel, "workspace-a")
+	firstAnonymous := modelRoot(t, ErgoModel, "")
+	secondAnonymous := modelRoot(t, ErgoModel, "")
 	if root != modelRoot(t, ErgoModel, "workspace-a") ||
 		root == modelRoot(t, ErgoModel, "workspace-b") ||
 		root == modelRoot(t, Model, "workspace-a") ||
-		modelRoot(t, ErgoModel, "") == modelRoot(t, ErgoModel, "") {
+		firstAnonymous == secondAnonymous {
 		t.Fatal("Ergo cache must be isolated by model and workspace; anonymous requests must not share it")
 	}
 }
