@@ -13,8 +13,10 @@
 // Only version 1 is read. The binary version 2 header is never parsed.
 //
 // This package does not decide whom to believe. The line is a claim made by
-// the peer, and anyone who can open a connection can send one. Use it only on
-// connections whose peer is a proxy trusted to state the client's address.
+// whoever wrote the first bytes of the stream, and anyone who can open a
+// connection can write one. Use it only on connections whose peer is a proxy
+// that is trusted to state the client's address and that writes the line
+// itself on every connection.
 //
 // The package depends on the standard library only.
 package proxyproto
@@ -67,6 +69,12 @@ var (
 
 func invalid(reason string) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, reason)
+}
+
+// Refused reports whether err says that a stream does not begin with a valid
+// line and never will: ErrAbsent, or any error that matches ErrInvalid.
+func Refused(err error) bool {
+	return errors.Is(err, ErrAbsent) || errors.Is(err, ErrInvalid)
 }
 
 // Header is the content of one version 1 line.
@@ -211,18 +219,18 @@ func parsePort(field string) (uint16, bool) {
 	return uint16(value), true // #nosec G115 -- bounded to 65535 above.
 }
 
-// Reader removes an optional version 1 line from the front of a stream.
+// Reader reads the version 1 line that a stream must begin with, and then
+// passes the rest of the stream through.
 //
-// The first Read decides, from at most MaxV1Len bytes of the source, whether
-// the stream begins with a line:
+// The first Read decides, from at most MaxV1Len bytes of the source, what the
+// stream begins with:
 //
-//   - It begins with a valid line: the line is consumed, Header reports it,
-//     and Read returns the bytes after it unchanged.
-//   - It does not begin with "PROXY ": nothing is consumed and Read returns
-//     the stream from its first byte.
-//   - It begins with "PROXY " but the line is malformed or too long: every
-//     Read returns the same error, which matches ErrInvalid, and no byte of
-//     the stream is ever returned.
+//   - A valid line: the line is consumed, Header reports it, and Read returns
+//     the bytes after it unchanged. Only this first line is ever read.
+//   - Anything else, whether bytes that are not a line at all (ErrAbsent) or a
+//     line that is malformed or too long (an error matching ErrInvalid): every
+//     Read returns that same error and no byte of the stream is ever
+//     returned. Refused reports such an error.
 //
 // While the decision is pending, an error from the source (a read deadline,
 // EOF) is returned unchanged with no data, and the next Read resumes. A
@@ -238,8 +246,8 @@ type Reader struct {
 	decided    bool
 	header     Header
 	present    bool
-	// invalid is set once the stream is known to begin with a bad line.
-	invalid error
+	// refused is set once the stream is known not to begin with a valid line.
+	refused error
 	// sourceErr is an error the source returned together with bytes. It is
 	// returned once those bytes have been dealt with.
 	sourceErr error
@@ -251,16 +259,16 @@ func NewReader(source io.Reader) *Reader {
 }
 
 // Header returns the line the stream began with. ok stays false until a Read
-// has consumed a valid line, and for a stream that has none.
+// has consumed a valid line, and for a stream that is refused.
 func (r *Reader) Header() (header Header, ok bool) {
 	return r.header, r.present
 }
 
-// Done reports whether the Reader has nothing left to do: the decision is
-// made, the stream had no invalid line, and every byte read while deciding
-// has been returned. From then on Read is the source's Read.
+// Done reports whether the Reader has nothing left to do: the line has been
+// consumed and every byte read along with it has been returned. From then on
+// Read is the source's Read. It is never true for a refused stream.
 func (r *Reader) Done() bool {
-	return r.decided && r.invalid == nil && r.start == r.end && r.sourceErr == nil
+	return r.decided && r.refused == nil && r.start == r.end && r.sourceErr == nil
 }
 
 func (r *Reader) Read(p []byte) (int, error) {
@@ -272,8 +280,8 @@ func (r *Reader) Read(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if r.invalid != nil {
-		return 0, r.invalid
+	if r.refused != nil {
+		return 0, r.refused
 	}
 	if r.start < r.end {
 		n := copy(p, r.buffer[r.start:r.end])
@@ -301,11 +309,9 @@ func (r *Reader) decide() error {
 			r.start = n
 			r.decided = true
 			return nil
-		case errors.Is(err, ErrAbsent):
-			r.decided = true
-			return nil
 		case !errors.Is(err, ErrIncomplete):
-			r.invalid = err
+			// No line, or a bad one. Nothing read so far is ever returned.
+			r.refused = err
 			r.start, r.end = 0, 0
 			r.sourceErr = nil
 			r.decided = true

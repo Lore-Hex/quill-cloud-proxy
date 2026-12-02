@@ -345,7 +345,10 @@ func TestReaderReadsOnlyTheFirstLine(t *testing.T) {
 	}
 }
 
-func TestReaderLeavesAStreamWithoutALineUntouched(t *testing.T) {
+// A stream that does not begin with a line is refused whole. None of it is
+// handed on, whatever it is: the reader exists for connections on which the
+// proxy always writes the line.
+func TestReaderRefusesAStreamWithoutALine(t *testing.T) {
 	tests := []struct {
 		name   string
 		stream string
@@ -356,41 +359,64 @@ func TestReaderLeavesAStreamWithoutALineUntouched(t *testing.T) {
 		{"lowercase line", "proxy tcp4 203.0.113.7 198.51.100.1 56324 443\r\n" + clientHello},
 		{"near miss", "PROXZ TCP4 203.0.113.7 198.51.100.1 56324 443\r\n"},
 		{"line inside the stream", clientHello + tcp4Line},
+		{"HTTP request", "POST /v1/chat/completions HTTP/1.1\r\nHost: example.test\r\n\r\n"},
 	}
 	for _, test := range tests {
 		for _, source := range []*scriptedReader{chunks(test.stream), everyByte(test.stream)} {
 			t.Run(test.name, func(t *testing.T) {
 				reader := NewReader(source)
-				got, err := io.ReadAll(reader)
-				if err != nil {
-					t.Fatalf("ReadAll: %v", err)
-				}
-				if string(got) != test.stream {
-					t.Fatalf("stream = %q, want it unchanged: %q", got, test.stream)
+				buffer := make([]byte, 4096)
+				for attempt := range 3 {
+					n, err := reader.Read(buffer)
+					if n != 0 || err != ErrAbsent {
+						t.Fatalf("Read %d = %d, %v; want 0, ErrAbsent", attempt, n, err)
+					}
 				}
 				if header, ok := reader.Header(); ok {
 					t.Fatalf("Header = %+v, true; want no line", header)
+				}
+				if reader.Done() {
+					t.Fatal("Done = true for a refused stream")
+				}
+				pulled := source.pulled
+				if pulled > MaxV1Len {
+					t.Fatalf("read %d bytes from the source to refuse the stream, want at most %d", pulled, MaxV1Len)
+				}
+				if _, err := reader.Read(buffer); err != ErrAbsent || source.pulled != pulled {
+					t.Fatalf("a refused stream was read again: err=%v pulled %d then %d", err, pulled, source.pulled)
 				}
 			})
 		}
 	}
 }
 
-func TestReaderDecidesOnAClientHelloFromItsFirstByte(t *testing.T) {
+func TestReaderRefusesAClientHelloFromItsFirstByte(t *testing.T) {
 	// The second step would block forever on a real socket. A TLS record must
 	// be recognized as "no line" without waiting for it.
 	source := chunks("\x16", "never read")
 	reader := NewReader(source)
-	buffer := make([]byte, 64)
-	n, err := reader.Read(buffer)
-	if n != 1 || err != nil || buffer[0] != 0x16 {
-		t.Fatalf("Read = %d, %v, first byte %#x; want the ClientHello byte", n, err, buffer[0])
+	n, err := reader.Read(make([]byte, 64))
+	if n != 0 || err != ErrAbsent {
+		t.Fatalf("Read = %d, %v; want 0, ErrAbsent", n, err)
 	}
 	if source.calls != 1 {
-		t.Fatalf("source was read %d times before the first byte was returned, want 1", source.calls)
+		t.Fatalf("source was read %d times before the stream was refused, want 1", source.calls)
 	}
 	if _, ok := reader.Header(); ok {
 		t.Fatal("a ClientHello produced a header")
+	}
+}
+
+func TestRefusedMatchesAbsentAndInvalidOnly(t *testing.T) {
+	for _, err := range append([]error{ErrAbsent, ErrInvalid, fmt.Errorf("wrapped: %w", ErrAbsent), fmt.Errorf("wrapped: %w", errBareLF)}, invalidErrors...) {
+		if !Refused(err) {
+			t.Errorf("Refused(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{nil, ErrIncomplete, io.EOF, io.ErrUnexpectedEOF, io.ErrNoProgress, deadlineError{}, errors.New("proxyproto: no PROXY line")} {
+		if Refused(err) {
+			t.Errorf("Refused(%v) = true, want false", err)
+		}
 	}
 }
 
@@ -431,6 +457,9 @@ func TestReaderReturnsNothingFromAStreamWithAnInvalidLine(t *testing.T) {
 			}
 			if reader.Done() {
 				t.Fatal("Done = true for a rejected stream")
+			}
+			if !Refused(test.want) {
+				t.Fatalf("Refused(%v) = false", test.want)
 			}
 		})
 	}
@@ -715,8 +744,8 @@ func FuzzParse(f *testing.F) {
 
 // FuzzReader feeds an arbitrary stream to a Reader in arbitrary pieces and
 // checks that the Reader never panics and never reads past the line: it
-// returns exactly the stream after a valid line, the whole stream when there
-// is no line, and nothing when the line is invalid or unfinished.
+// returns exactly the stream after a valid line, and nothing at all when the
+// stream begins with anything else or ends before the line does.
 func FuzzReader(f *testing.F) {
 	var chunk uint8
 	for _, seed := range fuzzSeeds {
@@ -764,20 +793,20 @@ func FuzzReader(f *testing.F) {
 			if !present || gotHeader != header {
 				t.Fatalf("Header = %+v, %v; want %+v, true", gotHeader, present, header)
 			}
-		case parseErr == ErrAbsent:
-			if readErr != io.EOF || !bytes.Equal(got, data) {
-				t.Fatalf("no line: %q, %v; want the stream unchanged and EOF", got, readErr)
-			}
 		case parseErr == ErrIncomplete:
 			if readErr != io.EOF || len(got) != 0 {
 				t.Fatalf("unfinished line: %q, %v; want no bytes and EOF", got, readErr)
 			}
 		default:
-			if readErr != parseErr || len(got) != 0 {
-				t.Fatalf("invalid line: %q, %v; want no bytes and %v", got, readErr, parseErr)
+			// No line, or an invalid one: refused with Parse's own answer.
+			if readErr != parseErr || !Refused(readErr) || len(got) != 0 {
+				t.Fatalf("stream without a valid line: %q, %v; want no bytes and %v", got, readErr, parseErr)
 			}
 			if source.pulled > MaxV1Len {
-				t.Fatalf("pulled %d bytes to reject a line, want at most %d", source.pulled, MaxV1Len)
+				t.Fatalf("pulled %d bytes to refuse a stream, want at most %d", source.pulled, MaxV1Len)
+			}
+			if reader.Done() {
+				t.Fatal("Done = true for a refused stream")
 			}
 		}
 		if parseErr != nil && present {

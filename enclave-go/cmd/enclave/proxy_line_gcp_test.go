@@ -192,7 +192,6 @@ func TestProxyPeerOverPlaintext(t *testing.T) {
 	}{
 		{"line naming the caller", lineNamingCaller, namedCallerIP, namedCallerIP + ":56324"},
 		{"TCP6 line", lineNamingCaller6, namedCallerIP6, "[" + namedCallerIP6 + "]:56324"},
-		{"no line", "", proxyPeerIP, ""},
 		{"PROXY UNKNOWN", "PROXY UNKNOWN\r\n", proxyPeerIP, ""},
 		{"PROXY UNKNOWN with ignored fields", "PROXY UNKNOWN " + namedCallerIP + " 198.51.100.1 56324 443\r\n", proxyPeerIP, ""},
 	}
@@ -219,28 +218,6 @@ func TestProxyPeerOverPlaintext(t *testing.T) {
 				t.Fatalf("named caller = %q, want %q", caller, test.caller)
 			}
 		})
-	}
-}
-
-// A version 2 header is not a version 1 line. It is never parsed, even from a
-// Google proxy: the bytes go on unchanged and fail as any other bad request.
-func TestProxyPeerSendingAVersion2HeaderIsNotBelieved(t *testing.T) {
-	gateway, limiter := newSignInLimiter(t)
-	stream := version2NamingCaller + wrongKeyRequest("Connection: close\r\n")
-	conn, scripted := acceptScripted(t, peerAddr(proxyPeerIP), stream)
-	serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
-	if status := parseHTTPStatus(scripted.writes.Bytes()); status != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400: %s", status, scripted.writes.String())
-	}
-	if caller := proxyLineCaller(&responseStatsConn{Conn: conn}); caller != nil {
-		t.Fatalf("a version 2 header named the caller %v", caller)
-	}
-	assertCharged(t, limiter)
-
-	conn, _ = acceptScripted(t, peerAddr(proxyPeerIP), stream)
-	got, err := io.ReadAll(conn)
-	if err != nil || string(got) != stream {
-		t.Fatalf("stream = %q, %v; want the version 2 header left in place", got, err)
 	}
 }
 
@@ -271,12 +248,23 @@ func TestOnlyTheFirstProxyLineIsRead(t *testing.T) {
 	assertCharged(t, served.limiter)
 }
 
-func TestProxyPeerSendingABadLineGetsNoResponse(t *testing.T) {
+// A connection from a Google proxy must begin with a valid line. Anything
+// else is closed with no response: the request behind it is never read, no
+// sign-in is attempted and nothing is charged.
+func TestProxyPeerWithoutAValidLineGetsNoResponse(t *testing.T) {
 	request := wrongKeyRequest("Connection: close\r\n")
 	tests := []struct {
 		name   string
 		stream string
 	}{
+		// No line at all.
+		{"request without a line", request},
+		{"TLS record without a line", "\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + request},
+		{"version 2 binary header", version2NamingCaller + request},
+		{"lowercase signature", "proxy tcp4 " + namedCallerIP + " 198.51.100.1 56324 443\r\n" + request},
+		{"line after a blank line", "\r\n" + lineNamingCaller + request},
+		{"line after a space", " " + lineNamingCaller + request},
+		// A line that is not valid.
 		{"LF only", "PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 443\n" + request},
 		{"108 bytes", "PROXY UNKNOWN " + strings.Repeat("x", 92) + "\r\n" + request},
 		{"no line ending", "PROXY " + strings.Repeat("x", 4096)},
@@ -294,45 +282,84 @@ func TestProxyPeerSendingABadLineGetsNoResponse(t *testing.T) {
 				serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
 			})
 			if scripted.writes.Len() != 0 {
-				t.Fatalf("wrote %q in answer to a bad PROXY line, want no bytes", scripted.writes.String())
+				t.Fatalf("wrote %q to a connection without a valid PROXY line, want no bytes", scripted.writes.String())
 			}
 			if caller := proxyLineCaller(&responseStatsConn{Conn: conn}); caller != nil {
-				t.Fatalf("a bad line named the caller %v", caller)
+				t.Fatalf("a connection without a valid line named the caller %v", caller)
 			}
 			assertCharged(t, limiter)
 			if got := strings.Count(logs, "enclave.proxy_line_rejected reason="); got != 1 {
 				t.Fatalf("logged %d rejections, want 1: %s", got, logs)
 			}
+			// The request behind the bad start was never read.
+			if strings.Contains(logs, "/v1/chat/completions") || strings.Contains(logs, `method="POST"`) {
+				t.Fatalf("the request was read on a refused connection: %s", logs)
+			}
 			if strings.Contains(logs, namedCallerIP) || strings.Contains(logs, "xxxx") {
 				t.Fatalf("the rejection log repeats the peer's bytes: %s", logs)
+			}
+			// Nothing of the stream is ever handed on.
+			if n, err := conn.Read(make([]byte, 64)); n != 0 || !proxyproto.Refused(err) {
+				t.Fatalf("Read after the refusal = %d, %v; want no bytes", n, err)
 			}
 		})
 	}
 }
 
-func TestProxyLineConnRefusesWritesAfterABadLine(t *testing.T) {
-	conn, scripted := acceptScripted(t, peerAddr(proxyPeerIP), "PROXY TCP4 "+namedCallerIP+" 198.51.100.1 56324 443\n")
-	var n int
-	var err error
-	logs := captureStderr(t, func() {
-		n, err = conn.Read(make([]byte, 64))
-		// A second failing Read is not a second rejection.
-		_, _ = conn.Read(make([]byte, 64))
-	})
-	if n != 0 || !errors.Is(err, proxyproto.ErrInvalid) {
-		t.Fatalf("Read = %d, %v; want no bytes and an invalid line error", n, err)
+// A Google proxy peer that sends nothing is closed as an idle connection
+// always was: quietly, and not as a rejected line.
+func TestProxyPeerThatSendsNothingIsClosedQuietly(t *testing.T) {
+	for _, stream := range []string{"", "PRO", "PROXY TCP4 " + namedCallerIP} {
+		gateway, limiter := newSignInLimiter(t)
+		conn, scripted := acceptScripted(t, peerAddr(proxyPeerIP), stream)
+		logs := captureStderr(t, func() {
+			serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
+		})
+		if scripted.writes.Len() != 0 {
+			t.Fatalf("stream %q: wrote %q, want no bytes", stream, scripted.writes.String())
+		}
+		if strings.Contains(logs, "enclave.proxy_line_rejected") {
+			t.Fatalf("stream %q: an unfinished start was logged as a rejected line: %s", stream, logs)
+		}
+		assertCharged(t, limiter)
 	}
-	if got := strings.Count(logs, "enclave.proxy_line_rejected"); got != 1 {
-		t.Fatalf("logged %d rejections for one connection, want 1: %s", got, logs)
+}
+
+func TestProxyLineConnRefusesWritesAfterARejectedStart(t *testing.T) {
+	tests := []struct {
+		name   string
+		stream string
+		want   error
+	}{
+		{"bad line", "PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 443\n", proxyproto.ErrInvalid},
+		{"no line", wrongKeyRequest(""), proxyproto.ErrAbsent},
 	}
-	if !closeWithoutReadErrorResponse(fmt.Errorf("wrapped by a layer above: %w", proxyproto.ErrInvalid)) {
-		t.Fatal("a bad PROXY line is not closed without a response")
-	}
-	if n, err := conn.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n")); n != 0 || !errors.Is(err, proxyproto.ErrInvalid) {
-		t.Fatalf("Write = %d, %v; want it refused", n, err)
-	}
-	if scripted.writes.Len() != 0 {
-		t.Fatalf("%q reached the socket after a bad PROXY line", scripted.writes.String())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conn, scripted := acceptScripted(t, peerAddr(proxyPeerIP), test.stream)
+			var n int
+			var err error
+			logs := captureStderr(t, func() {
+				n, err = conn.Read(make([]byte, 64))
+				// A second failing Read is not a second rejection.
+				_, _ = conn.Read(make([]byte, 64))
+			})
+			if n != 0 || !errors.Is(err, test.want) {
+				t.Fatalf("Read = %d, %v; want no bytes and %v", n, err, test.want)
+			}
+			if got := strings.Count(logs, "enclave.proxy_line_rejected"); got != 1 {
+				t.Fatalf("logged %d rejections for one connection, want 1: %s", got, logs)
+			}
+			if !closeWithoutReadErrorResponse(fmt.Errorf("wrapped by a layer above: %w", err)) {
+				t.Fatalf("%v is not closed without a response", err)
+			}
+			if n, err := conn.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n")); n != 0 || err != errProxyLineRejected {
+				t.Fatalf("Write = %d, %v; want it refused", n, err)
+			}
+			if scripted.writes.Len() != 0 {
+				t.Fatalf("%q reached the socket after a rejected start", scripted.writes.String())
+			}
+		})
 	}
 }
 
@@ -583,20 +610,54 @@ func TestProxyPeerWithALineIsServedAndChargedAsTheNamedCaller(t *testing.T) {
 	assertCharged(t, gateway.limiter, namedCallerIP, otherCallerIP, namedCallerIP6)
 }
 
-// (b) A Google proxy sends no line, as it does until proxy_header is switched
-// on: the connection is served as before and charged to the peer.
-func TestProxyPeerWithoutALineIsServedAndChargedAsThePeer(t *testing.T) {
-	for _, preface := range []string{"", "PROXY UNKNOWN\r\n"} {
-		t.Run(fmt.Sprintf("preface %q", preface), func(t *testing.T) {
-			gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
-			if status := gateway.signIn(t, preface); status != http.StatusUnauthorized {
-				t.Fatalf("first failed sign-in: status %d, want 401", status)
-			}
-			assertCharged(t, gateway.limiter, proxyPeerIP)
-			if status := gateway.signIn(t, preface); status != http.StatusTooManyRequests {
-				t.Fatalf("second failed sign-in from the same peer: status %d, want 429", status)
-			}
-		})
+// (b) A Google proxy peer whose connection does not begin with a line is
+// refused at once: nothing is written, TLS never starts, no request is read
+// and nothing is charged. The balancer writes the line on every connection,
+// so such a connection can only mean its header setting is off.
+func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
+	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
+
+	// A TLS ClientHello with no line in front of it.
+	started := time.Now()
+	if got := gateway.refusedHandshake(t, ""); len(got) != 0 {
+		t.Fatalf("server sent %q to a proxied connection without a line, want no bytes", got)
+	}
+	// The default read budget is ten seconds. A refusal does not wait for it.
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("refused only after %v, want at once", elapsed)
+	}
+	// A request in the clear with no line in front of it.
+	raw := gateway.dial(t)
+	if _, err := io.WriteString(raw, wrongKeyRequest("Connection: close\r\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	received, err := io.ReadAll(raw)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatal("server kept a proxied connection without a line open")
+	}
+	if len(received) != 0 {
+		t.Fatalf("server sent %q to a proxied request without a line, want no bytes", received)
+	}
+	assertCharged(t, gateway.limiter)
+
+	// The gateway still serves a connection that begins with the line.
+	if status := gateway.signIn(t, lineNamingCaller); status != http.StatusUnauthorized {
+		t.Fatalf("failed sign-in after the refusals: status %d, want 401", status)
+	}
+	assertCharged(t, gateway.limiter, namedCallerIP)
+}
+
+// PROXY UNKNOWN is a valid line that names nobody: the connection is served
+// and charged to the peer.
+func TestProxyPeerWithProxyUnknownIsServedAndChargedAsThePeer(t *testing.T) {
+	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
+	if status := gateway.signIn(t, "PROXY UNKNOWN\r\n"); status != http.StatusUnauthorized {
+		t.Fatalf("first failed sign-in: status %d, want 401", status)
+	}
+	assertCharged(t, gateway.limiter, proxyPeerIP)
+	if status := gateway.signIn(t, "PROXY UNKNOWN\r\n"); status != http.StatusTooManyRequests {
+		t.Fatalf("second failed sign-in from the same peer: status %d, want 429", status)
 	}
 }
 
@@ -629,17 +690,12 @@ func TestProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
 		"PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 443\n",
 		"PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 65536\r\n",
 		"PROXY UNKNOWN " + strings.Repeat("x", 92) + "\r\n",
+		// A version 2 header is not a version 1 line, and names nobody.
+		version2NamingCaller,
 	} {
 		if got := gateway.refusedHandshake(t, preface); len(got) != 0 {
 			t.Fatalf("server sent %q after preface %q, want no bytes", got, preface)
 		}
-	}
-	// A version 2 header is not a version 1 line. Even from a Google proxy it
-	// is left in place, and fails as it does on a gateway without this code.
-	before := startProxyLineGateway(t, peerAddr(proxyPeerIP), false)
-	got, want := gateway.refusedHandshake(t, version2NamingCaller), before.refusedHandshake(t, version2NamingCaller)
-	if !bytes.Equal(got, want) {
-		t.Fatalf("after a version 2 header the server sent %q; before this change it sent %q", got, want)
 	}
 	assertCharged(t, gateway.limiter)
 	// The gateway still serves.

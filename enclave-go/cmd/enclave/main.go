@@ -678,7 +678,7 @@ func serveOne(
 	// X-Forwarded-For, so the enclave never parses it; non-IP transports such as
 	// internal batch pipes cannot accidentally collapse into a shared bucket.
 	// The one exception is a GCP connection whose peer is Google's load
-	// balancer and which names the caller in a PROXY line: serveOneRequest
+	// balancer, which names the caller in a PROXY line: serveOneRequest
 	// applies that address once the line has been read.
 	if !isBatchExecutionContext(ctx) {
 		ctx = abuse.WithDirectClientIP(ctx, conn.RemoteAddr())
@@ -1676,9 +1676,9 @@ func closeWithoutReadErrorResponse(err error) bool {
 	if errors.Is(err, io.EOF) {
 		return true
 	}
-	// A load balancer's PROXY line that is malformed or too long gets the same
-	// answer as a connection that never sent a request: none.
-	if errors.Is(err, proxyproto.ErrInvalid) {
+	// A connection from the load balancer that does not begin with a valid
+	// PROXY line gets the same answer as one that never sent a request: none.
+	if proxyproto.Refused(err) {
 		return true
 	}
 	var netErr net.Error

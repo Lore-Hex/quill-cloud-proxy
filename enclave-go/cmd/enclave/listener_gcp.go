@@ -16,7 +16,7 @@ import (
 const EnclaveListenPort uint32 = 443
 
 // newRawListener binds the public port. A connection from one of Google's
-// load balancer proxies may begin with a PROXY line naming the caller, which
+// load balancer proxies must begin with a PROXY line naming the caller, which
 // is read before TLS; see proxy_line_gcp.go.
 func newRawListener() (net.Listener, error) {
 	return listenForProxyLines("tcp", ":443") // #nosec G102 -- public prompt endpoint must bind all interfaces in CSP.
