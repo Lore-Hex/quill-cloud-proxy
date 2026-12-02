@@ -23,7 +23,13 @@ func testBody() []byte {
 
 func rootOf(t *testing.T, scope string) string {
 	t.Helper()
-	data, err := encodeInput("synthetic-key", scope, testBody())
+	return modelRoot(t, Model, scope)
+}
+
+func modelRoot(t *testing.T, model, scope string) string {
+	t.Helper()
+	body := bytes.Replace(testBody(), []byte(Model), []byte(model), 1)
+	data, err := encodeInput("synthetic-key", scope, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +55,16 @@ func TestWorkspaceCacheIsolation(t *testing.T) {
 	secondAnonymousRoot := rootOf(t, "")
 	if firstAnonymousRoot == secondAnonymousRoot {
 		t.Fatal("anonymous requests share a root")
+	}
+}
+
+func TestErgoCacheIsolation(t *testing.T) {
+	root := modelRoot(t, ErgoModel, "workspace-a")
+	if root != modelRoot(t, ErgoModel, "workspace-a") ||
+		root == modelRoot(t, ErgoModel, "workspace-b") ||
+		root == modelRoot(t, Model, "workspace-a") ||
+		modelRoot(t, ErgoModel, "") == modelRoot(t, ErgoModel, "") {
+		t.Fatal("Ergo cache must be isolated by model and workspace; anonymous requests must not share it")
 	}
 }
 

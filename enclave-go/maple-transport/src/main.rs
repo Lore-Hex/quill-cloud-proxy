@@ -363,10 +363,14 @@ async fn probe_cache(client: &OpenSecretClient, key: &str) -> Check<()> {
 }
 
 async fn run(mode: &str) -> Check<()> {
-    if mode == "attest-serving" || mode == "attest-history" {
+    if matches!(mode, "attest-serving" | "attest-history" | "attest-ergo") {
         // No credentials and no inference: a front-enclave handshake only.
         let policy = if mode == "attest-serving" {
             serving_policy().map_err(|_| "invalid_serving_policy")?
+        } else if mode == "attest-ergo" {
+            trustedrouter_maple_pilot::ManagedModel::Ergo
+                .policy()
+                .map_err(|_| "invalid_ergo_policy")?
         } else {
             // An impossible static pin, so only an entry of Maple's signed
             // history can admit the live front enclave, as after a rotation.
@@ -480,6 +484,7 @@ async fn main() -> ExitCode {
         || !matches!(
             args[0].as_str(),
             "attest"
+                | "attest-ergo"
                 | "attest-serving"
                 | "attest-history"
                 | "reject-pin"
@@ -489,7 +494,7 @@ async fn main() -> ExitCode {
         )
     {
         eprintln!(
-            "usage: trustedrouter-maple-pilot attest|attest-serving|attest-history|reject-pin|reject-key|probe|cache"
+            "usage: trustedrouter-maple-pilot attest|attest-ergo|attest-serving|attest-history|reject-pin|reject-key|probe|cache"
         );
         return ExitCode::FAILURE;
     }

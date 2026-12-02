@@ -36,7 +36,7 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 	if strings.TrimSpace(key) == "" || option.ProviderAPIKey != "" || req == nil || body == nil {
 		return errors.New("llm/maple: managed encrypted route required")
 	}
-	if option.Provider != "maple" || option.UpstreamModel != maple.Model {
+	if option.Provider != "maple" || !maple.ManagedModel(option.UpstreamModel) {
 		return errors.New("llm/maple: model is not release-pinned")
 	}
 	if tier := strings.TrimSpace(req.ServiceTier); tier != "" && tier != "default" {
@@ -46,7 +46,7 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 	if err != nil {
 		return err
 	}
-	prepared, err := PrepareChatRequest("maple", maple.Model, req, body, messages, ChatPreparationOptions{})
+	prepared, err := PrepareChatRequest("maple", option.UpstreamModel, req, body, messages, ChatPreparationOptions{})
 	if err != nil {
 		return err
 	}
