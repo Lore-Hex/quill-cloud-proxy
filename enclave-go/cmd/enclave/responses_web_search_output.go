@@ -90,7 +90,7 @@ func responsesWebSearchProviderUsage(outcome responsesWebSearchOutcome) map[stri
 		"cost_microdollars":                     totalCost,
 		"total_cost_microdollars":               totalCost,
 		"web_search_cost_microdollars":          outcome.SearchCostMicrodollars,
-		"operator_web_search_cost_microdollars": outcome.SearchCostMicrodollars,
+		"operator_web_search_cost_microdollars": outcome.OperatorSearchCostMicrodollars,
 		"web_search_elapsed_ms":                 outcome.SearchElapsedMS,
 		"contains_prompt_or_completion":         false,
 	}
