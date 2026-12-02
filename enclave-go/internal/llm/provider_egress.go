@@ -108,6 +108,26 @@ func approvedProviderURL(u *url.URL) bool {
 
 const providerMetadataTokenURL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" // #nosec G101 -- URL, not a credential.
 
+// Toolcall has its own origin. It is not a general provider destination.
+const scaleDownToolcallHost = "api.scaledown.ai"
+const scaleDownToolcallURL = "https://" + scaleDownToolcallHost + "/v1/chat/completions"
+
+func approvedScaleDownToolcallRequest(req *http.Request) bool {
+	if req.Method != http.MethodPost || req.URL.Opaque != "" || req.URL.String() != scaleDownToolcallURL ||
+		len(req.Header.Values("X-Api-Key")) != 1 || req.Header.Get("X-Api-Key") == "" ||
+		req.Header.Get("Content-Type") != "application/json" {
+		return false
+	}
+	for header := range req.Header {
+		switch http.CanonicalHeaderKey(header) {
+		case "X-Api-Key", "Content-Type", "User-Agent":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Vertex's existing token bootstrap is the sole HTTP exception, restricted to
 // an exact read-only path. It cannot carry inference bodies or credentials.
 func approvedMetadataRequest(req *http.Request) bool {
@@ -124,7 +144,7 @@ func (t *providerEgressTransport) RoundTrip(req *http.Request) (*http.Response, 
 	// replaces CheckRedirect. Never log a URL, query, body, or credential here.
 	if req == nil || req.URL == nil || req.Response != nil ||
 		(req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host)) ||
-		(!approvedProviderURL(req.URL) && !approvedMetadataRequest(req)) {
+		(!approvedProviderURL(req.URL) && !approvedMetadataRequest(req) && !approvedScaleDownToolcallRequest(req)) {
 		if req != nil && req.Body != nil {
 			_ = req.Body.Close()
 		}
@@ -192,7 +212,7 @@ func providerDialWith(ctx context.Context, network, address string, resolver IPR
 	if host == "metadata.google.internal" && port == "80" {
 		return dial(ctx, network, address)
 	}
-	if port != "443" || !approvedProviderHost(host) {
+	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost) {
 		return nil, errProviderEgress
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

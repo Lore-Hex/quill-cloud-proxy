@@ -206,6 +206,56 @@ type providerResolver struct {
 	calls int
 }
 
+func TestScaleDownToolcallTransportScope(t *testing.T) {
+	for _, mutate := range []func(*http.Request){
+		func(r *http.Request) { r.Method = http.MethodGet },
+		func(r *http.Request) { r.Host = "other.example" },
+		func(r *http.Request) { r.URL.Host = "other.scaledown.ai" },
+		func(r *http.Request) { r.URL.Host = "api.scaledown.ai:8443" },
+		func(r *http.Request) { r.URL.Scheme = "http" },
+		func(r *http.Request) { r.URL.Path = "/v1/models" },
+		func(r *http.Request) { r.URL.RawQuery = "include=key" },
+		func(r *http.Request) { r.Response = &http.Response{} },
+		func(r *http.Request) { r.Header.Del("X-Api-Key") },
+		func(r *http.Request) { r.Header.Set("Authorization", "Bearer test") },
+	} {
+		req, _ := http.NewRequest(http.MethodPost, "https://api.scaledown.ai/v1/chat/completions", http.NoBody)
+		req.Header.Set("X-Api-Key", "test")
+		req.Header.Set("Content-Type", "application/json")
+		mutate(req)
+		guard := &providerEgressTransport{base: byokRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("unreviewed request reached transport")
+			return nil, nil
+		})}
+		if _, err := guard.RoundTrip(req); !errors.Is(err, errProviderEgress) {
+			t.Fatal("expected egress refusal", err)
+		}
+	}
+}
+
+func TestScaleDownToolcallDialPinsOnlyPublicAddress(t *testing.T) {
+	for _, tc := range []struct {
+		ips     []netip.Addr
+		allowed bool
+	}{
+		{[]netip.Addr{netip.MustParseAddr("8.8.8.8")}, true},
+		{[]netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("127.0.0.1")}, false},
+	} {
+		resolver := &providerResolver{ips: tc.ips}
+		dials := 0
+		_, err := providerDialWith(t.Context(), "tcp", "api.scaledown.ai:443", resolver, func(_ context.Context, _, addr string) (net.Conn, error) {
+			if addr != "8.8.8.8:443" {
+				t.Fatal("unvetted address")
+			}
+			dials++
+			return nil, nil
+		})
+		if resolver.calls != 1 || (tc.allowed && (err != nil || dials != 1)) || (!tc.allowed && (!errors.Is(err, errProviderEgress) || dials != 0)) {
+			t.Fatal("unexpected dial outcome", err, dials)
+		}
+	}
+}
+
 func (r *providerResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
 	r.calls++
 	return r.ips, nil
