@@ -103,6 +103,10 @@ Before `mixed`, these have to be measured or seen (none is yet):
 
 - how long a capacity change takes to stop new connections (the settle time
   below is a guess);
+- how `gcloud compute backend-services describe` shows a backend at capacity
+  0. The tooling reads `capacityScaler` and takes a missing value as unknown:
+  if the field is left out at 0, a drain does not read back and the drain
+  flag fails, so no rollout can start while the setting is on;
 - the standing probe reporting "ok" for days;
 - the page for the reconciler's EMERGENCY line arriving, from a test entry;
 - attestation through the balancer for every derived name;
