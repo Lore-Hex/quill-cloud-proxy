@@ -18,16 +18,23 @@ import (
 const mapleTestStream = "data: {\"choices\":[{\"delta\":{\"content\":\"PONG\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":4,\"total_tokens\":104,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\ndata: [DONE]\n\n"
 
 func TestMapleEncryptedAdapterPreservesUsage(t *testing.T) {
+	for _, native := range []string{maple.Model, maple.ErgoModel} {
+		t.Run(native, func(t *testing.T) { checkMapleEncryptedUsage(t, native) })
+	}
+}
+
+func checkMapleEncryptedUsage(t *testing.T, native string) {
+	t.Helper()
 	var out bytes.Buffer
-	err := invokeMapleWith(t.Context(), "synthetic-key", &qtypes.OpenAIChatRequest{Model: "maple/" + maple.Model},
+	err := invokeMapleWith(t.Context(), "synthetic-key", &qtypes.OpenAIChatRequest{Model: "maple/" + native},
 		&qtypes.AnthropicMessagesRequest{MaxTokens: 32, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "PONG"}}}, &out,
-		InvokeOptions{Provider: "maple", UpstreamModel: maple.Model, ProviderCacheScope: "authorized-workspace"},
+		InvokeOptions{Provider: "maple", UpstreamModel: native, ProviderCacheScope: "authorized-workspace"},
 		func(_ context.Context, key, scope string, body []byte) (int, io.ReadCloser, error) {
 			if key != "synthetic-key" || scope != "authorized-workspace" {
 				t.Fatal("lost managed identity")
 			}
 			var wire map[string]any
-			if json.Unmarshal(body, &wire) != nil || wire["model"] != maple.Model || wire["stream"] != true {
+			if json.Unmarshal(body, &wire) != nil || wire["model"] != native || wire["stream"] != true {
 				t.Fatalf("unexpected wire: %s", body)
 			}
 			return 200, io.NopCloser(strings.NewReader(mapleTestStream)), nil
@@ -46,6 +53,8 @@ func TestMapleEncryptedAdapterPreservesUsage(t *testing.T) {
 
 func TestMapleRefusesUnpinnedAndBYOKBeforeSend(t *testing.T) {
 	for _, option := range []InvokeOptions{
+		{Provider: "maple", UpstreamModel: maple.ErgoModel, ProviderAPIKey: "byok"},
+		{Provider: "maple", UpstreamModel: "amazon/ergo"},
 		{Provider: "maple", UpstreamModel: maple.Model, ProviderAPIKey: "byok"},
 		{Provider: "maple", UpstreamModel: "deepseek-v4-1-flash"},
 		{Provider: "maple", UpstreamModel: "auto"},
