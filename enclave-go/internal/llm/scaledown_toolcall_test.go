@@ -34,6 +34,8 @@ func TestScaleDownToolcallRoundTrip(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(toolcallReply)), Header: make(http.Header)}, nil
 	})}}
+	// Keep the real measured request guard; only replace the actual network.
+	client.httpc = lockProviderHTTPClient(client.httpc)
 	req := sampleScaleDownToolRequest()
 	req.Metadata = map[string]any{"internal": "must not be forwarded"}
 	var out bytes.Buffer
