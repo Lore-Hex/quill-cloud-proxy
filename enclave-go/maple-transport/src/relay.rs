@@ -8,6 +8,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Default)]
 pub struct Relay {
+    expected: crate::ManagedModel,
     line: Vec<u8>,
     data: Vec<u8>,
     bytes: usize,
@@ -18,6 +19,13 @@ pub struct Relay {
 }
 
 impl Relay {
+    pub fn for_model(expected: crate::ManagedModel) -> Self {
+        Self {
+            expected,
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, bytes: &[u8], out: &mut impl Write) -> Result<()> {
         self.bytes = self
             .bytes
@@ -82,10 +90,13 @@ impl Relay {
             return Err("upstream_stream_error");
         }
         if let Some(model) = value.get("model") {
-            if model.as_str() != Some(crate::MODEL) {
+            if model.as_str() != Some(self.expected.id()) {
                 return Err("model_identity_mismatch");
             }
             self.model = true;
+        }
+        if self.expected == crate::ManagedModel::Ergo && !self.model {
+            return Err("missing_model_identity");
         }
         let choices = value["choices"].as_array().ok_or("invalid_choices")?;
         if choices.len() > 1 {
@@ -174,6 +185,34 @@ mod tests {
 
     fn event() -> Vec<u8> {
         format!("data: {}\n\n", json!({"model":crate::MODEL,"choices":[{"delta":{"content":"PONG"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22,"prompt_tokens_details":{"cached_tokens":10}}})).into_bytes()
+    }
+
+    #[test]
+    fn each_route_only_accepts_frames_for_its_requested_model() {
+        use crate::ManagedModel::{DeepSeek, Ergo};
+        for (expected, received) in [(DeepSeek, Ergo), (Ergo, DeepSeek), (Ergo, Ergo)] {
+            let frame = String::from_utf8(event())
+                .unwrap()
+                .replace(crate::MODEL, received.id());
+            let mut relay = Relay::for_model(expected);
+            let mut out = vec![];
+            let result = relay.push(frame.as_bytes(), &mut out);
+            if expected == received {
+                result.unwrap();
+                relay.push(b"data: [DONE]\n\n", &mut out).unwrap();
+                relay.finish(&mut out).unwrap();
+            } else {
+                assert_eq!(result, Err("model_identity_mismatch"));
+                assert!(out.is_empty());
+            }
+        }
+        let mut relay = Relay::for_model(Ergo);
+        let mut out = vec![];
+        assert_eq!(
+            relay.push(b"data: {\"choices\":[]}\n\n", &mut out),
+            Err("missing_model_identity")
+        );
+        assert!(out.is_empty());
     }
 
     #[test]

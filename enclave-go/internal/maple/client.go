@@ -20,6 +20,7 @@ import (
 
 const (
 	Model         = "deepseek-v4-1-flash-1017-uncensored"
+	ErgoModel     = "ergo"
 	requestLimit  = 16 * 1024 * 1024
 	responseLimit = 64 * 1024 * 1024
 	lineLimit     = 1024 * 1024
@@ -28,6 +29,9 @@ const (
 )
 
 var slots = make(chan uint32, concurrency)
+
+// ManagedModel accepts only native IDs with a model-specific encrypted path.
+func ManagedModel(id string) bool { return id == Model || id == ErgoModel }
 
 // Start's failures before the helper answers. Each is a fixed string with no
 // request, credential or provider text. StartFailure recognises exactly these
@@ -250,13 +254,17 @@ func encodeInput(key, scope string, body []byte) ([]byte, error) {
 	}
 	var model string
 	var stream bool
-	if json.Unmarshal(request["model"], &model) != nil || model != Model ||
+	if json.Unmarshal(request["model"], &model) != nil || !ManagedModel(model) ||
 		json.Unmarshal(request["stream"], &stream) != nil || !stream {
 		return nil, errors.New("maple: model or transport is not release-pinned")
 	}
 	var root [32]byte
 	if scope = strings.TrimSpace(scope); scope != "" {
-		root = sha256.Sum256([]byte("maple-cache-v1\x00" + scope))
+		domain := "maple-cache-v1\x00"
+		if model == ErgoModel {
+			domain = "maple-ergo-cache-v1\x00"
+		}
+		root = sha256.Sum256([]byte(domain + scope))
 	} else if _, err := rand.Read(root[:]); err != nil {
 		return nil, errors.New("maple: cannot isolate prompt cache")
 	}

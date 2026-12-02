@@ -5,6 +5,40 @@ use maple_sdk::{Pcr0Environment, Pcr0TrustPolicy};
 
 pub const BACKEND: &str = "https://enclave.trymaple.ai";
 pub const MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
+// Reproduction 46799946602, source 88526b717d92: only this image is
+// qualified to select the dedicated i03 inference-ergo v0.2.0 worker.
+pub const ERGO_PCR0: &str = "a10b732188292a127655b1ad385fdc50faa4288386ff272512212e149d5f493fb7abe36b54672434cd93617880a61421";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManagedModel {
+    #[default]
+    DeepSeek,
+    Ergo,
+}
+
+impl ManagedModel {
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            MODEL => Some(Self::DeepSeek),
+            "ergo" => Some(Self::Ergo),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::DeepSeek => MODEL,
+            Self::Ergo => "ergo",
+        }
+    }
+
+    pub fn policy(self) -> maple_sdk::Result<Pcr0TrustPolicy> {
+        match self {
+            Self::DeepSeek => serving_policy(),
+            Self::Ergo => Pcr0TrustPolicy::from_static_allowlist([ERGO_PCR0]),
+        }
+    }
+}
 // Independently reproduced release; identity: ../verified-release.json.
 pub const PCR0: &str = "c0963d7af8aff8b65020ffddd8ed902a881838385073fb24d0d74b8b52eca7843a0288927a9eaa76e1193ac8cf767c95";
 /// Maple's canonical signed production PCR history, as the SDK fetches it.
@@ -32,6 +66,17 @@ mod tests {
     use std::collections::BTreeSet;
 
     const SDK_PCR: &str = include_str!("../.vendor-sdk/src/pcr.rs");
+
+    #[test]
+    fn ergo_trusts_only_the_reproduced_i03_front() {
+        let policy = format!("{:?}", super::ManagedModel::Ergo.policy().unwrap());
+        assert_eq!(
+            pcr0s_in(&policy),
+            BTreeSet::from([super::ERGO_PCR0.to_owned()])
+        );
+        assert!(!policy.contains("Url {"));
+        assert_ne!(super::ERGO_PCR0, PCR0);
+    }
 
     /// Every 96-hex-digit run in TEXT: the PCR0s it carries.
     fn pcr0s_in(text: &str) -> BTreeSet<String> {

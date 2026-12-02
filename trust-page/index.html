@@ -74,12 +74,12 @@
       <aside class="panel">
         <h2>GCP workload release</h2>
         <div class="kv">
-          <div><div class="label">Source commit</div><div class="value">abb7d4ca</div></div>
-          <div><div class="label">Image</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-abb7d4ca</div></div>
-          <div><div class="label">Accepted image references</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-cb610fbb, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-1ce507c4, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-0591975a, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-abb7d4ca</div></div>
-          <div><div class="label">Target digest</div><div class="value">sha256:a3a981460ad04c1a1c67cc92ea9440884a18cb964e2958c4c95b62878ccc7b05</div></div>
+          <div><div class="label">Source commit</div><div class="value">4f2a59c3</div></div>
+          <div><div class="label">Image</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-4f2a59c3</div></div>
+          <div><div class="label">Accepted image references</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-cb610fbb, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-1ce507c4, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-0591975a, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-abb7d4ca, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-4f2a59c3</div></div>
+          <div><div class="label">Target digest</div><div class="value">sha256:f32163e07d755659b705fa192e9bf89bbb52a16a8c497b9da086c7ecbeef0a2e</div></div>
           <div><div class="label">Release state</div><div class="value">rolling</div></div>
-          <div><div class="label">Accepted measured digests</div><div class="value">sha256:cdcab45e686159151a3efd1b36eb7e29cd12df09650f30493bc16d77cbbe4480, sha256:e67542bcad86417b16e799eeffcb056a08f6a949decc4cae54b93ac79458a440, sha256:0c4cbe1e2cb3ab43e2153cd95eb2a11a03e5948fea9534e03480d23a4b16edfd, sha256:a3a981460ad04c1a1c67cc92ea9440884a18cb964e2958c4c95b62878ccc7b05</div></div>
+          <div><div class="label">Accepted measured digests</div><div class="value">sha256:cdcab45e686159151a3efd1b36eb7e29cd12df09650f30493bc16d77cbbe4480, sha256:e67542bcad86417b16e799eeffcb056a08f6a949decc4cae54b93ac79458a440, sha256:0c4cbe1e2cb3ab43e2153cd95eb2a11a03e5948fea9534e03480d23a4b16edfd, sha256:a3a981460ad04c1a1c67cc92ea9440884a18cb964e2958c4c95b62878ccc7b05, sha256:f32163e07d755659b705fa192e9bf89bbb52a16a8c497b9da086c7ecbeef0a2e</div></div>
           <div><div class="label">Attested gateway repo</div><div class="value"><a href="https://github.com/Lore-Hex/quill-cloud-proxy">Lore-Hex/quill-cloud-proxy</a></div></div>
           <div><div class="label">API base</div><div class="value">https://api.trustedrouter.com/v1</div></div>
         </div>
@@ -145,7 +145,7 @@
       <p>A signature proves authorship, not recency. To confirm you have the <em>newest</em> record rather than an older one replayed at you, search the transparency log for that identity; the log is append-only, so a newer entry cannot be hidden from you. The bundle carries a Signed Entry Timestamp but no inclusion proof, so confirming log membership means querying Rekor rather than trusting the bundle alone.</p>
       <h3 id="gcp-launch-policy">What the GCP launch policy fixes</h3>
       <p>The production gateway image fixes the control-plane URL and TLS mode. An operator cannot change either at launch. The image sets <code>tee.launch_policy.log_redirect=never</code>: the Confidential Space launcher cannot forward the workload's stdout or stderr. This does not disable infrastructure audit logs or content-free usage metrics.</p>
-      <p>The image permits four environment overrides: <code>QUILL_GCP_REGION</code>, <code>QUILL_USAGE_HEARTBEAT</code>, <code>QUILL_API_HOST</code> and <code>QUILL_GCP_ACME_TASK</code>. The serving profile uses the region and usage heartbeat. The hostname and certificate-task overrides are for a separate certificate job that does not serve inference. The digest pins the policy, not the values supplied at launch. Inspect the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/abb7d4ca/enclave-go/Dockerfile.enclave.gcp.multi">image policy for the target release</a>; during a rollout, check the source for the digest your connection actually attests.</p>
+      <p>The image permits four environment overrides: <code>QUILL_GCP_REGION</code>, <code>QUILL_USAGE_HEARTBEAT</code>, <code>QUILL_API_HOST</code> and <code>QUILL_GCP_ACME_TASK</code>. The serving profile uses the region and usage heartbeat. The hostname and certificate-task overrides are for a separate certificate job that does not serve inference. The digest pins the policy, not the values supplied at launch. Inspect the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/4f2a59c3/enclave-go/Dockerfile.enclave.gcp.multi">image policy for the target release</a>; during a rollout, check the source for the digest your connection actually attests.</p>
       <p>And the log cannot tell you whether a measurement is still what is <em>running</em>. A deployment unchanged for months should carry a months-old signature, so age is not drift. Only comparing a published record against a live attestation distinguishes the two &mdash; which is what our own twice-daily check does, and what you can do yourself with the endpoints above.</p>
       <p>The whole verifier runs from a URL, with no clone and no install:</p>
       <pre>uv run https://raw.githubusercontent.com/Lore-Hex/quill-cloud-proxy/main/tools/verify-attestation.py --help</pre>
@@ -160,7 +160,7 @@
         <h2>Source repositories</h2>
         <div class="repo-list">
           <div><a href="https://github.com/Lore-Hex/quill-router">Lore-Hex/quill-router</a><p>Control plane, billing, keys, compatibility routes, dashboard, and trust page.</p></div>
-          <div><a href="https://github.com/Lore-Hex/quill-cloud-proxy">Lore-Hex/quill-cloud-proxy</a><p>The attested gateway is source-available under the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/abb7d4ca/LICENSE">Business Source License 1.1</a>.</p></div>
+          <div><a href="https://github.com/Lore-Hex/quill-cloud-proxy">Lore-Hex/quill-cloud-proxy</a><p>The attested gateway is source-available under the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/4f2a59c3/LICENSE">Business Source License 1.1</a>.</p></div>
           <div><a href="https://github.com/Lore-Hex/quill-cloud-infra">Lore-Hex/quill-cloud-infra</a><p>Cloud deployment scripts, measured workload bringup, and trust publication flow.</p></div>
           <div><a href="https://github.com/Lore-Hex/trusted-router-py">Lore-Hex/trusted-router-py</a><p>Python SDK repository for attestation-aware client helpers.</p></div>
           <div><a href="https://github.com/Lore-Hex/trusted-router-js">Lore-Hex/trusted-router-js</a><p>JavaScript SDK repository for browser and Node integrations.</p></div>
@@ -180,18 +180,20 @@
     &quot;sha256:cdcab45e686159151a3efd1b36eb7e29cd12df09650f30493bc16d77cbbe4480&quot;,
     &quot;sha256:e67542bcad86417b16e799eeffcb056a08f6a949decc4cae54b93ac79458a440&quot;,
     &quot;sha256:0c4cbe1e2cb3ab43e2153cd95eb2a11a03e5948fea9534e03480d23a4b16edfd&quot;,
-    &quot;sha256:a3a981460ad04c1a1c67cc92ea9440884a18cb964e2958c4c95b62878ccc7b05&quot;
+    &quot;sha256:a3a981460ad04c1a1c67cc92ea9440884a18cb964e2958c4c95b62878ccc7b05&quot;,
+    &quot;sha256:f32163e07d755659b705fa192e9bf89bbb52a16a8c497b9da086c7ecbeef0a2e&quot;
   ],
   &quot;accepted_image_references&quot;: [
     &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-cb610fbb&quot;,
     &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-1ce507c4&quot;,
     &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-0591975a&quot;,
-    &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-abb7d4ca&quot;
+    &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-abb7d4ca&quot;,
+    &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-4f2a59c3&quot;
   ],
   &quot;api_base_url&quot;: &quot;https://api.trustedrouter.com/v1&quot;,
   &quot;attestation_audience&quot;: &quot;quill-cloud&quot;,
   &quot;attestation_issuer&quot;: &quot;https://confidentialcomputing.googleapis.com&quot;,
-  &quot;commit&quot;: &quot;abb7d4ca&quot;,
+  &quot;commit&quot;: &quot;4f2a59c3&quot;,
   &quot;compliance&quot;: {
     &quot;hipaa_readiness&quot;: &quot;https://trustedrouter.com/legal/hipaa-readiness&quot;,
     &quot;hipaa_status&quot;: &quot;readiness_documentation_prepared_baa_required_for_phi&quot;,
@@ -207,8 +209,8 @@
     &quot;control_plane_prompt_access&quot;: false,
     &quot;prompt_output_storage&quot;: false
   },
-  &quot;image_digest&quot;: &quot;sha256:a3a981460ad04c1a1c67cc92ea9440884a18cb964e2958c4c95b62878ccc7b05&quot;,
-  &quot;image_reference&quot;: &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-abb7d4ca&quot;,
+  &quot;image_digest&quot;: &quot;sha256:f32163e07d755659b705fa192e9bf89bbb52a16a8c497b9da086c7ecbeef0a2e&quot;,
+  &quot;image_reference&quot;: &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-4f2a59c3&quot;,
   &quot;platform&quot;: &quot;gcp-confidential-space&quot;,
   &quot;receipts&quot;: {
     &quot;accepted_specs&quot;: [
@@ -228,7 +230,7 @@
   },
   &quot;release_state&quot;: &quot;rolling&quot;,
   &quot;released_by&quot;: &quot;github-actions:deploy-enclave-gcp&quot;,
-  &quot;source_commit&quot;: &quot;abb7d4ca&quot;,
+  &quot;source_commit&quot;: &quot;4f2a59c3&quot;,
   &quot;source_repo&quot;: &quot;https://github.com/Lore-Hex/quill-cloud-proxy&quot;,
   &quot;source_repositories&quot;: {
     &quot;attested_gateway&quot;: &quot;https://github.com/Lore-Hex/quill-cloud-proxy&quot;,

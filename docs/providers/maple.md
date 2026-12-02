@@ -1,6 +1,39 @@
 # Maple pilot qualification
 
-## Serving trust policy (2026-11-18)
+## Ergo release qualification (2026-12-02)
+
+The native `ergo` route uses Transport V2 and accepts exactly one front
+measurement, `ERGO_PCR0` in `enclave-go/maple-transport/src/lib.rs`.
+Unlike DeepSeek, it does not consult Maple's production history or accept
+the SDK's other production measurements. The reproduced front at
+`88526b717d92519cd8096154d8691ce9c5307141` selects the dedicated
+`i03.tfinf.maple.ai` Ergo worker using its pinned v0.2.0 manifest digest
+(`8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38`).
+See the [reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/46799946602)
+and [scoped review decision](https://github.com/Lore-Hex/quill-cloud-proxy/issues/970#issuecomment-7341613877).
+
+`trustedrouter-maple-pilot attest-ergo` checks the front without a key or
+inference request. It does not qualify a serving region. Before admitting
+traffic, verify the deployed gateway measurement, run encrypted inference
+with the route pinned to Maple, and check response identity, authenticated
+stream completion and billing. Ergo and DeepSeek use separate workspace
+cache roots. A new Ergo front or worker needs reviewed evidence before its
+measurement is admitted; a vendor signature alone is not sufficient.
+
+For the final public check, send this body to the production TrustedRouter
+`POST /v1/chat/completions` endpoint with a synthetic workspace API key:
+
+```json
+{"model":"amazon/ergo","provider":{"only":["maple"],"allow_fallbacks":false},"messages":[{"role":"user","content":"Reply with the single word PONG."}],"max_tokens":48,"stream":false}
+```
+
+Record the request ID. Check that the response completed, that the serving
+provider was Maple, and that metered input, cached input and output agree
+with the synthetic request's billing record. A router rejection with no
+matching candidates is not an upstream failure. A successful worker health
+check or a direct Maple completion is not a successful public route check.
+
+## DeepSeek serving trust policy (2026-11-18)
 
 The serving helper (`src/bin/maple-transport.rs`) now trusts Maple's front
 enclave the way Maple's own TypeScript and Rust SDK clients do.

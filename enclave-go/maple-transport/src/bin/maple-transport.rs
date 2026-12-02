@@ -15,7 +15,9 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::{timeout, Duration};
-use trustedrouter_maple_pilot::{relay::Relay, serving_policy, BACKEND, MODEL};
+#[cfg(test)]
+use trustedrouter_maple_pilot::MODEL;
+use trustedrouter_maple_pilot::{relay::Relay, ManagedModel, BACKEND};
 use zeroize::Zeroizing;
 
 const REQUEST_LIMIT: usize = 16 * 1024 * 1024;
@@ -94,6 +96,7 @@ fn send_failure(error: maple_sdk::Error) -> &'static str {
 }
 
 struct Input {
+    model: ManagedModel,
     key: Zeroizing<String>,
     root: TransportV2CacheNamespaceRoot,
     body: Bytes,
@@ -120,8 +123,12 @@ fn decode(bytes: &[u8]) -> Result<Input> {
     };
     let mut body = object.remove("body").ok_or("missing_body")?;
     let body_object = body.as_object_mut().ok_or("invalid_body")?;
-    if body_object.get("model").and_then(Value::as_str) != Some(MODEL)
-        || body_object.get("stream").and_then(Value::as_bool) != Some(true)
+    let model = body_object
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(ManagedModel::parse)
+        .ok_or("unsupported_request")?;
+    if body_object.get("stream").and_then(Value::as_bool) != Some(true)
         || body_object.get("n").is_some_and(|n| n.as_u64() != Some(1))
     {
         return Err("unsupported_request");
@@ -144,6 +151,7 @@ fn decode(bytes: &[u8]) -> Result<Input> {
     );
     let body = serde_json::to_vec(&body).map_err(|_| "encode_failed")?;
     Ok(Input {
+        model,
         key,
         root,
         body: Bytes::from(body),
@@ -154,8 +162,7 @@ async fn run(input: Input, out: &mut impl Write) -> Result<()> {
     let client = OpenSecretClient::new_with_api_key_and_pcr0_trust_policy(
         BACKEND,
         input.key.to_string(),
-        // Maple's signed history, as its SDK clients trust it (see serving_policy).
-        serving_policy().map_err(|_| "invalid_policy")?,
+        input.model.policy().map_err(|_| "invalid_policy")?,
     )
     .map_err(|_| "client_initialization_failed")?
     .with_cache_namespace_root(input.root);
@@ -194,7 +201,7 @@ async fn run(input: Input, out: &mut impl Write) -> Result<()> {
         return Ok(());
     }
     write_status(out, 200)?;
-    let mut relay = Relay::default();
+    let mut relay = Relay::for_model(input.model);
     while let Some(chunk) = timeout(Duration::from_secs(90), body.next())
         .await
         .map_err(|_| "response_idle_timeout")?
@@ -269,6 +276,18 @@ mod tests {
         let mut request = request();
         request["backend"] = json!("https://attacker.example");
         assert!(decode(&serde_json::to_vec(&request).unwrap()).is_err());
+    }
+
+    #[test]
+    fn binds_the_wire_model_to_the_selected_policy() {
+        for model in [ManagedModel::DeepSeek, ManagedModel::Ergo] {
+            let mut value = request();
+            value["body"]["model"] = json!(model.id());
+            let input = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(input.model, model);
+            let wire: Value = serde_json::from_slice(&input.body).unwrap();
+            assert_eq!(wire["model"], model.id());
+        }
     }
 
     #[test]
