@@ -16,6 +16,8 @@ regional lease that can clamp an overrun to the original caller estimate.
 
 The `scaledown/toolcall` adapter uses the same managed credential, but only
 at `https://api.scaledown.ai/v1/chat/completions` (AWS parent vsock 8142).
+The measured request guard permits only the adapter's JSON POST to that URL.
+The separate dial check still requires port 443 and public, DNS-pinned addresses.
 It sends the native model ID `toolcall`, text chat history and 1-64 function
 tools. It accepts one function result, not prose, streaming or parallel
 calls. The caller runs the tool. Unlike the four native tasks, this model

@@ -173,7 +173,7 @@ func (c *openAICompatibleClient) invokeScaleDown(ctx context.Context, req *qtype
 	var allowedTools map[string]bool
 	var err error
 	if operation == "toolcall" {
-		endpoint = "https://api.scaledown.ai/v1/chat/completions"
+		endpoint = scaleDownToolcallURL
 		payload, allowedTools, err = scaleDownToolRequest(req)
 	} else {
 		payload, err = scaleDownPayload(req, operation)
