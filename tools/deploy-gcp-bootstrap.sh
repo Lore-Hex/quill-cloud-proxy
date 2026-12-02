@@ -124,6 +124,7 @@ GREENFERENCE_SECRET="${GREENFERENCE_SECRET:-trustedrouter-greenference-api-key}"
 HIXTUBE_SECRET="${HIXTUBE_SECRET:-trustedrouter-hixtube-api-key}"
 MUNA_SECRET="${MUNA_SECRET:-trustedrouter-muna-api-key}"
 NEGBETA_SECRET="${NEGBETA_SECRET:-trustedrouter-negbeta-api-key}"
+LYBER_SECRET="${LYBER_SECRET:-trustedrouter-lyber-api-key}"
 ABLITERATION_SECRET="${ABLITERATION_SECRET:-trustedrouter-abliteration-api-key}"
 CORALBRICKS_SECRET="${CORALBRICKS_SECRET:-trustedrouter-coralbricks-api-key}"
 FORTANIX_SECRET="${FORTANIX_SECRET:-trustedrouter-fortanix-api-key}"
@@ -312,6 +313,7 @@ for secret in \
   "$HIXTUBE_SECRET" \
   "$MUNA_SECRET" \
   "$NEGBETA_SECRET" \
+  "$LYBER_SECRET" \
   "$ABLITERATION_SECRET" \
   "$CORALBRICKS_SECRET" \
   "$FORTANIX_SECRET" \

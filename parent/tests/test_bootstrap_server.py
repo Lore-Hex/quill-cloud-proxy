@@ -367,6 +367,7 @@ def test_build_payload_iterates_all_known_providers() -> None:
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
         "abliteration",
         "coralbricks",
         "fortanix",
