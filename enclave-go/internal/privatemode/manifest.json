@@ -1,62 +1,62 @@
 {
   "Policies": {
-    "0a055a7ab616cef445682a35b3e877f4327e461084792805ff1230927d903be6": {
-      "SANs": [
-        "continuum-etcd-client",
-        "workload-glm-5-3"
-      ],
-      "WorkloadSecretID": "apps/v1/Deployment/continuum-c26fa4/workload-glm-5-3"
-    },
-    "143eac8f6d930ff115740559f95e568b36426ece8820f22025992f49ff240219": {
-      "SANs": [
-        "coordinator"
-      ],
-      "WorkloadSecretID": "apps/v1/StatefulSet/continuum-c26fa4/coordinator",
-      "Role": "coordinator"
-    },
-    "149bba6298d9e25217140f07c7bf3071d0dfdc0de92dd6d35216bd7d471b55c9": {
-      "SANs": [
-        "continuum-etcd-client",
-        "workload-glm-5-3-flash"
-      ],
-      "WorkloadSecretID": "apps/v1/Deployment/continuum-c26fa4/workload-glm-5-3-flash"
-    },
-    "2a6e65bb95db3dc0281a37db618e509a82f9dcd53fa6053df47503a850f61f55": {
-      "SANs": [
-        "continuum-etcd-client",
-        "workload-deepseek-ocr-2"
-      ],
-      "WorkloadSecretID": "apps/v1/Deployment/continuum-c26fa4/workload-deepseek-ocr-2"
-    },
-    "5426a1e8f7600bc30baecdb83b3c411e1892941f194721435895fcb707aa1c28": {
-      "SANs": [
-        "continuum-etcd-client",
-        "workload-gpt-oss-120b"
-      ],
-      "WorkloadSecretID": "apps/v1/Deployment/continuum-c26fa4/workload-gpt-oss-120b"
-    },
-    "65d6e5543dfc1071704d545fd671c374148b2db933b06371042083e6cf44033c": {
-      "SANs": [
-        "root",
-        "secret-service",
-        "secret-service-internal.continuum-c26fa4.svc.cluster.local",
-        "*.secret-service-headless.continuum-c26fa4.svc.cluster.local"
-      ],
-      "WorkloadSecretID": "apps/v1/StatefulSet/continuum-c26fa4/secret-service"
-    },
-    "9d64d89afacf2e59b2809f21235b807a9254168836b939651a19962ae66a8528": {
-      "SANs": [
-        "continuum-etcd-client",
-        "workload-whisper-qwen3-voxtral"
-      ],
-      "WorkloadSecretID": "apps/v1/Deployment/continuum-c26fa4/workload-whisper-qwen3-voxtral"
-    },
-    "caa17f24f4698a41ff2dbf00496353cf0c3c79323b678f1dbd56315928f4cc61": {
+    "0b6baec2de1cca8949d2fd3a85bea59eed72cd7d959d813831be7f6be4f333e7": {
       "SANs": [
         "continuum-etcd-client",
         "unstructured-api"
       ],
-      "WorkloadSecretID": "apps/v1/Deployment/continuum-c26fa4/unstructured-api"
+      "WorkloadSecretID": "apps/v1/Deployment/continuum-18eefe/unstructured-api"
+    },
+    "4e6ad687c42f4a50f8d335562cc3e02fe6061c11e25dadd2e9c2efabf53ad10e": {
+      "SANs": [
+        "continuum-etcd-client",
+        "workload-whisper-qwen3-voxtral"
+      ],
+      "WorkloadSecretID": "apps/v1/Deployment/continuum-18eefe/workload-whisper-qwen3-voxtral"
+    },
+    "736110749b2e57404ba7e03e3cfe7de0d32bb0e9701c933ef48ddfa34c3c9b7e": {
+      "SANs": [
+        "continuum-etcd-client",
+        "workload-deepseek-ocr-2"
+      ],
+      "WorkloadSecretID": "apps/v1/Deployment/continuum-18eefe/workload-deepseek-ocr-2"
+    },
+    "74beeb9f809e93dac32ae8771c26eefdce3449e9a9ea870f72005cead03e6878": {
+      "SANs": [
+        "continuum-etcd-client",
+        "workload-gpt-oss-120b"
+      ],
+      "WorkloadSecretID": "apps/v1/Deployment/continuum-18eefe/workload-gpt-oss-120b"
+    },
+    "7d4c8bc2b5de9dd0a8b507cf58c0292c6bc3e7d051ae6d821c21ef63f0ba49f3": {
+      "SANs": [
+        "continuum-etcd-client",
+        "workload-glm-5-3-flash"
+      ],
+      "WorkloadSecretID": "apps/v1/Deployment/continuum-18eefe/workload-glm-5-3-flash"
+    },
+    "a7a2f6960c0806513fdea6f921c9c52bfe05679dd9ea2eeaf2afe67228c32634": {
+      "SANs": [
+        "continuum-etcd-client",
+        "workload-glm-5-3"
+      ],
+      "WorkloadSecretID": "apps/v1/Deployment/continuum-18eefe/workload-glm-5-3"
+    },
+    "ba3025e15306f546c9e159e78c977e085e1ac110d25d3c89d925355067b30fd6": {
+      "SANs": [
+        "coordinator"
+      ],
+      "WorkloadSecretID": "apps/v1/StatefulSet/continuum-18eefe/coordinator",
+      "Role": "coordinator"
+    },
+    "bcb9384995bebe68aa5c974e20a4417cb878e2c98a8cb840d0bad06a86c54873": {
+      "SANs": [
+        "root",
+        "secret-service",
+        "secret-service-internal.continuum-18eefe.svc.cluster.local",
+        "*.secret-service-headless.continuum-18eefe.svc.cluster.local"
+      ],
+      "WorkloadSecretID": "apps/v1/StatefulSet/continuum-18eefe/secret-service"
     }
   },
   "ReferenceValues": {
@@ -64,7 +64,7 @@
       {
         "Platform": "Metal-QEMU-SNP-GPU",
         "ProductName": "Genoa",
-        "TrustedMeasurement": "a25667a52d291e4595100ae13a57b334f2aa2dd218fd6328b7bb6db634b2e63b3540e87e2ee9540b2c00ebfdbd3c39b2",
+        "TrustedMeasurement": "2659c09dff68c5d4bf5dc69eeec8b9c4877ef10871b4624a98b21bb936b89cbf34d73a6584fbb4b20beb2b634ce75e4e",
         "APEIP": "0080b004",
         "MinimumTCB": {
           "BootloaderVersion": 12,
@@ -103,12 +103,12 @@
       {
         "Platform": "Metal-QEMU-TDX-GPU",
         "MinTCBEvaluationDataNumber": 21,
-        "MrTd": "4cbcbc26afb42fb85650ab12dfaa2de47a98c0a3603495c21901902afd907bcbb61a1fa035a5502c4f1726e458c3ca7a",
+        "MrTd": "30d33f01b74fcf106dfa0d34f49fdc59dcdff6a03c36ed9ba23409303fd09d45b58e0e166d60088506475d7396284502",
         "MrSeam": "ab62561a173acbd18ee50ff37750db44184c6cf5e886df74247cc575e163b04c34b9e18374757c235affa614d4127f6b",
         "Rtmrs": [
           "3a57ae743d61d8431a9996cfeb262ee920de9072295e53352959b96c6dee54b46bf251291efb428de418a571d11a5244",
-          "a79021d3cc13952efd0d1c2888269b7e7a21fd72a640f51530212e90a0aa4e2dfdafe177d599f928cdd508e38c6dec6b",
-          "3f935d9ee9a6bff4c997fef1b133ee4444bcb9fc1f0781f7e8026d9188c3f5c6d718c473510d8ed2303da3763636f1f3",
+          "e3aca2e8db79c718b12578f495a44d1e5eaeb620576cb0bf56400392c2fa1e6ee545ebdc53da8a69e4521dfb2a846c3f",
+          "c52f9c5a5a8b78a464e27188130c04d620653b2bb2a0b681505ab8776bd7044bde417574b6773ba20dfa37862bd06a87",
           "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         ],
         "Xfam": "e702060000000000",
@@ -124,6 +124,6 @@
     ]
   },
   "SeedshareOwnerPubKeys": [
-    "3082020a0282020100d96e9a06dae7812e230cd64d28de681664d43486de805fef2febf9d82eba6bdf033a3f52cf9887e371c903092c4d126e6d81093fcf3191081b1f7fe0f234ab5a89963db035117fdef7d1888fa6abf9048ae2d1b9092e19782b1eb817f99a18812ea37bd975c7f5c6c8950c09cf89159903b055212a26f794a36f6a7397c1a656e25c0def16ffa73c4eddc1bead0ba857afed2dbcf7201e3b164e02e3da2453d80e69a30e449ba0703d1a84930b8beb05aacd8b661544a140def656da7ca6acfdd63ee000e8e8d95a29ac41efdd5947f8fd6b6936e6ff2787888a3fbf6337510b260e5cbb4b7dd48f8fec0b80648fa6b5d4ee2547255d2a4c99929aa614720851affae79cd45fd1fbd6dd84c027ff6cd59466be133346c7d502148cd25683dc1a7ec25c3161083caecc5c16a315f39bc4ab8327a75362e6032739620afab2368a272b01db6f5d5484734d55c57b9c4a55a3fd905001d98ade280c0372ef8f21c26cbd9d46a0081f97bf0cfa443f295ea1f489ccae894b49a46c4da1ff5068eb919fb98fcedb76ebc5c2c00df10c3022036f2f74027533993be6465859bd0ba98958acb728a7e462a01914f6b82142179c14e36a5ba82b44aea0028c8b224444291f9246540062e9745dbda0275f7105e8fe0cb07faf4d889218a21ba39963647f550cdf05799efe3c81f7b944cee70a6ac80d822172eb67f60e3083d9e3ef91e90203010001"
+    "3082020a0282020100b90f35efcfe9bdb7c6f441f233752cb3dcd4339d1318f080744813ae00092724f8c2f0484f2c60192c44c737a6737478f8c601e5f878bd670263dcad535b45248b01494fc135585f42ed5c752e298970c8c3c3ad24939deb93f17ca356c3d70827e28f1ab70ebd45c14887ad5ec4835b1b336cdadc9eb43f5fedfd58c7e9fd4fb253312ec9d42b244e5dadf88aceadfd7c420c83420d848aad8ad725bc650226429d5c5d50f6d2dea2cac35a4645ddfc176d1663470f33a84e082392151c8bf82f860b224691ad10661d152b1e9dfd89d478d5f9ea73419b8245828a5cbd444c542995c323cba7b3e20ce59fcd5843af0a19089126dfb89eccc818d48e698aa8e1011590e85547f96006c01e4e54ae187e366c0ede82a8432122b6ce2450b4170b3955524265ee1479099ddd0bd13c6f16a1250fc6a1ba4601149412d5d86fc230ac577efdc5779dfb1ee589ad45338e855919126c7d37dff4f67dfbd96a81df43567c9f4beca913d5d8d928c76118fdbf89466f315e1428ff4def0c65b4447091b7c84c963f5b434d551a7939297fdf4df5fe2ebf745a0b65491451525addc797085eb520def09abb7ffe317762a597b6ddd6b68a6890981f5d3a8dfb12b70d5e65d19382a50805b318623cb596dc4a5fb6564206c9de09d7036a330ff328e029e5264ae220dfddbd669ad5ea6475192af62cace600507487bd1666ce564fa90203010001"
   ]
 }

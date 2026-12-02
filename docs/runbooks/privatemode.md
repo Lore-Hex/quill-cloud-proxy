@@ -144,6 +144,18 @@ plaintext provider to work around a failed verification or unavailable cloud.
 
 ## Pin Updates
 
+### 2026-12-02 v1.66 Deployment Drift
+
+[The v1.66 review](privatemode-v166-review-2026-12-02.md) pins the new remote
+manifest and keeps the reviewed v1.64 client. Contrast moves to v1.27.0, so
+the guest firmware and kernel measurements (SNP launch digest, TDX MRTD,
+RTMR1 and RTMR2) change, while every TCB floor and guest policy stays the
+same. The recovery identity rotated again. The announced rejection of
+logprob and beam-search fields did not ship in v1.66. Vendor-image
+reproduction (v1.65 gate 5) remains open. The GitHub `schedule` trigger for
+`Verify Privatemode manifest` ran only every few hours instead of hourly, so
+this drift went undetected for about ten hours.
+
 ### 2026-11-30 v1.65 Deployment Drift
 
 [The v1.65 review](privatemode-v165-review-2026-11-30.md) pins the new remote
