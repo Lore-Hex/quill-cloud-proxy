@@ -130,6 +130,7 @@ PROVIDER_KEY_ALIASES: dict[str, str] = {
     "HIXTUBE_API_KEY": "trustedrouter-hixtube-api-key",
     "MUNA_API_KEY": "trustedrouter-muna-api-key",
     "NEGBETA_API_KEY": "trustedrouter-negbeta-api-key",
+    "LYBER_API_KEY": "trustedrouter-lyber-api-key",
     "ABLITERATION_API_KEY": "trustedrouter-abliteration-api-key",
     "CORALBRICKS_API_KEY": "trustedrouter-coralbricks-api-key",
     "FORTANIX_API_KEY": "trustedrouter-fortanix-api-key",

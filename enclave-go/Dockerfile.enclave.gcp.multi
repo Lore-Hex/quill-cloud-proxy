@@ -192,6 +192,7 @@ ENV QUILL_MUNA_SECRET=trustedrouter-muna-api-key
 ENV QUILL_NEAR_AI_SECRET=trustedrouter-near-ai-api-key
 ENV QUILL_NEBIUS_SECRET=trustedrouter-nebius-api-key
 ENV QUILL_NEGBETA_SECRET=trustedrouter-negbeta-api-key
+ENV QUILL_LYBER_SECRET=trustedrouter-lyber-api-key
 ENV QUILL_NEUROMETRIC_SECRET=trustedrouter-neurometric-api-key
 ENV QUILL_NEXTBIT_EU_SECRET=trustedrouter-nextbit-eu-api-key
 ENV QUILL_NEXTBIT_SECRET=trustedrouter-nextbit-api-key
