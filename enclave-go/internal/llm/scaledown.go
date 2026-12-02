@@ -168,7 +168,16 @@ func (c *openAICompatibleClient) invokeScaleDown(ctx context.Context, req *qtype
 	if operation == "" && req != nil {
 		operation = strings.TrimPrefix(req.Model, "scaledown/")
 	}
-	payload, err := scaleDownPayload(req, operation)
+	endpoint := c.baseURL + scaleDownPaths[operation]
+	var payload []byte
+	var allowedTools map[string]bool
+	var err error
+	if operation == "toolcall" {
+		endpoint = "https://api.scaledown.ai/v1/chat/completions"
+		payload, allowedTools, err = scaleDownToolRequest(req)
+	} else {
+		payload, err = scaleDownPayload(req, operation)
+	}
 	if err != nil {
 		var contentErr *contentInputError
 		if errors.As(err, &contentErr) {
@@ -179,7 +188,7 @@ func (c *openAICompatibleClient) invokeScaleDown(ctx context.Context, req *qtype
 	if c.apiKey == "" {
 		return fmt.Errorf("llm/scaledown: missing api key")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+scaleDownPaths[operation], bytes.NewReader(payload))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("llm/scaledown: cannot construct request")
 	}
@@ -209,6 +218,9 @@ func (c *openAICompatibleClient) invokeScaleDown(ctx context.Context, req *qtype
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil || len(raw) > maxResponseBytes {
 		return fmt.Errorf("llm/scaledown: response unreadable or too large")
+	}
+	if operation == "toolcall" {
+		return writeScaleDownToolResult(out, raw, allowedTools)
 	}
 	var result struct {
 		InputTokens *int               `json:"input_tokens"`

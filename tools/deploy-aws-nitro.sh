@@ -942,6 +942,7 @@ allowlist:
   - {address: certificates.trustedservices.intel.com, port: 443}
   - {address: api.confidential.ai,             port: 443}
   - {address: api.scaledown.xyz,               port: 443}
+  - {address: api.scaledown.ai,                port: 443}
   - {address: api.perplexity.ai,                port: 443}
   - {address: api.krea.ai,                      port: 443}
   - {address: api.vultrinference.com,           port: 443}
@@ -1118,6 +1119,7 @@ write_vsock_unit 8101 kdsintf.amd.com
 write_vsock_unit 8102 certificates.trustedservices.intel.com
 write_vsock_unit 8085 api.confidential.ai
 write_vsock_unit 8086 api.scaledown.xyz
+write_vsock_unit 8142 api.scaledown.ai
 write_vsock_unit 8074 api.perplexity.ai
 write_vsock_unit 8075 api.krea.ai
 write_vsock_unit 8076 api.vultrinference.com
