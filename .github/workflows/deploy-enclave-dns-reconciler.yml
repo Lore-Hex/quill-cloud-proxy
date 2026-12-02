@@ -7,6 +7,12 @@ on:
       - "tools/reconcile-enclave-dns.py"
       - "tools/cloud_dns_records.py"
       - "tools/dns_geo_health.py"
+      # The reconciler imports both: the gateway load balancer's reads and
+      # probes, and the PROXY header check they repeat.
+      - "tools/gcp_gateway_balancer.py"
+      - "tools/check_gcp_balancer_proxy_header.py"
+      - "tools/test_gcp_gateway_balancer.py"
+      - "tools/test_reconcile_balancer.py"
       - "tools/gcp-enclave-migs.txt"
       # Baked into the image too: adding, promoting or dropping a pending
       # region has to reach the scheduled reconciler, not just the deploy's.
@@ -58,6 +64,8 @@ jobs:
           uv run --script tools/verify-attestation.py --help >/dev/null
           python3 tools/test_verify_attestation.py
           python3 tools/test_reconcile_enclave_dns.py
+          python3 tools/test_gcp_gateway_balancer.py
+          python3 tools/test_reconcile_balancer.py
           python3 tools/test_dns_reconciler_scheduler.py
 
       - name: Authenticate to GCP via WIF

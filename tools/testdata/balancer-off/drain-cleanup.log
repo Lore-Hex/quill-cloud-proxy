@@ -1,0 +1,8 @@
+uv run --script tools/reconcile-enclave-dns.py --list-drain-regions
+gcloud compute instance-groups managed wait-until quill-enclave-mig-us --region=us-central1 --project=quill-cloud-proxy --stable --timeout=30
+bash tools/wait-region-attested.sh quill-enclave-mig-us- us-central1 rollout-drain cleanup
+uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-central1
+gcloud compute instance-groups managed wait-until quill-enclave-mig-uswest1 --region=us-west1 --project=quill-cloud-proxy --stable --timeout=30
+bash tools/wait-region-attested.sh quill-enclave-mig-uswest1- us-west1 rollout-drain cleanup
+uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-west1
+uv run --script tools/reconcile-enclave-dns.py --apply

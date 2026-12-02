@@ -13,7 +13,8 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
 - Do not force push trust artifacts.
 - Do not run a second MIG update while the GitHub rollout is already updating the same MIG.
 - Do not wait passively on a stuck rollout. If the MIG is not stable after 2 minutes, run direct instance smoke checks from the monitoring checklist.
-- The serving path is reconciler-DNS, not a load balancer (there is no LB — a TCP:443 trial was torn down 2026-06-19; see README), and you do not hand-edit DNS: the `enclave-dns-reconciler` job publishes a region's instances automatically, but only once they pass `/attestation`. Don't try to force an IP into DNS that hasn't passed the verifier.
+- The serving path is reconciler-DNS: no API name resolves to a load balancer (one exists, unpublished; see README and [gateway-balancer.md](./gateway-balancer.md)), and you do not hand-edit DNS: the `enclave-dns-reconciler` job publishes a region's instances automatically, but only once they pass `/attestation`. Don't try to force an IP into DNS that hasn't passed the verifier.
+- If the reconciler's balancer setting is not `off` (`--balancer-mode` prints it), drain a region before you roll it by hand: `tools/deploy-gcp-mig.sh` refuses otherwise, because a new instance would take balancer traffic before any check.
 
 ## Fastest Safe Path
 
@@ -141,15 +142,13 @@ gcloud compute instance-groups managed wait-until quill-enclave-mig-uswest1 \
   --region=us-west1 --project=quill-cloud-proxy --stable
 ```
 
-After any manual roll, note that `deploy-gcp-mig.sh` **re-creates the retired LB
-stack** for that region — static IP `quill-lb-ip-<short>`, health check
-`quill-enclave-tcp-443-<short>`, backend service `quill-enclave-bes-<short>`, and
-forwarding rule `quill-enclave-fr-<short>` (the LB was deliberately torn down
-2026-06-19; the script just hasn't been stripped yet). None of it is in the
-serving path (DNS is reconciler-managed), so it's harmless, but tear it back down
-to keep the fleet clean (forwarding-rule → backend-service → health-check → IP).
-The script already self-clears MIG autohealing, so you do **not** need a manual
-`--clear-autohealing`.
+`deploy-gcp-mig.sh` creates no load balancer resource (the 2026-06 stack,
+`quill-enclave-bes/fr/tcp-443/lb-ip-*`, is gone and the script was stripped of
+it). There is nothing to tear down after a manual roll. **Never delete a
+`tr-gateway-*` resource**: that is the gateway load balancer of
+[gateway-balancer.md](./gateway-balancer.md), owned by quill-router's
+Terraform. The script self-clears MIG autohealing, so you do **not** need a
+manual `--clear-autohealing`, and it keeps the group's named port `tls:443`.
 
 ## Rollback
 
@@ -161,7 +160,9 @@ gcloud compute instance-groups managed describe quill-enclave-mig-us \
   --format='value(versions[0].instanceTemplate)'
 ```
 
-To roll back:
+To roll back (if the reconciler's balancer setting is not `off`, set an operator
+drain for the region first and clear it after the rollback is verified:
+[gateway-balancer.md](./gateway-balancer.md), "Manual rollback"):
 
 ```bash
 export PREV_TEMPLATE=quill-enclave-tpl-us-123

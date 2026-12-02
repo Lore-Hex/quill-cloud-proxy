@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Offline tests of tools/gcp_gateway_balancer.py and tools/tag-proxy-line-image.sh.
+
+gcloud is a function here (the module's one subprocess runner is replaced), the
+two probes run against real TLS servers on the loopback interface, and the tag
+script runs for real against stub git, skopeo and gcloud programs. Nothing
+reaches a network or a credential.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import gcp_gateway_balancer as balancer
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPUTE = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
+# A documentation address stands in for the balancer's (RFC 5737).
+ADDRESS = "203.0.113.9"
+GROUPS = {
+    "us-central1": "quill-enclave-mig-us",
+    "us-east4": "quill-enclave-mig-useast4",
+    "europe-west4": "quill-enclave-mig-eu",
+    "us-west1": "quill-enclave-mig-uswest1",
+}
+
+
+def group_url(region: str) -> str:
+    return f"{COMPUTE}/regions/{region}/instanceGroups/{GROUPS[region]}"
+
+
+def service(capacities: dict[str, float | None] | None = None, **changes: object) -> dict:
+    capacities = {region: 1.0 for region in GROUPS} if capacities is None else capacities
+    backends = []
+    for region, capacity in capacities.items():
+        backend: dict[str, object] = {"group": group_url(region), "balancingMode": "UTILIZATION"}
+        if capacity is not None:
+            backend["capacityScaler"] = capacity
+        backends.append(backend)
+    document: dict[str, object] = {
+        "name": balancer.BACKEND_SERVICE,
+        "description": f"gateways {balancer.CAPACITY_OWNER_MARKER}",
+        "backends": backends,
+    }
+    document.update(changes)
+    return document
+
+
+def completed(stdout: object = "", returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
+    text = stdout if isinstance(stdout, str) else json.dumps(stdout)
+    return subprocess.CompletedProcess([], returncode, text, stderr)
+
+
+class FakeGcloud:
+    """Answers the module's gcloud commands from a small model of the balancer."""
+
+    def __init__(self, capacities: dict[str, float | None] | None = None) -> None:
+        self.capacities = {region: 1.0 for region in GROUPS} if capacities is None else dict(capacities)
+        self.commands: list[list[str]] = []
+        self.state_values: list[str] = []
+        self.fail: dict[str, int] = {}
+        self.update_takes_effect = True
+        self.conflicts = 0
+
+    def __call__(self, command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        self.commands.append(command)
+        words = " ".join(command)
+        for needle, remaining in list(self.fail.items()):
+            if needle in words and remaining:
+                self.fail[needle] = remaining - 1
+                return completed("", 1, f"ERROR: {ADDRESS} is unavailable")
+        if "addresses describe" in words:
+            return completed({"name": balancer.ADDRESS, "address": ADDRESS})
+        if "backend-services describe" in words:
+            return completed(service(self.capacities))
+        if "backend-services update-backend" in words:
+            if self.conflicts:
+                self.conflicts -= 1
+                return completed("", 1, "ERROR: Invalid fingerprint (conditionNotMet)")
+            region = next(a.split("=", 1)[1] for a in command if a.startswith("--instance-group-region="))
+            value = next(a.split("=", 1)[1] for a in command if a.startswith("--capacity-scaler="))
+            if self.update_takes_effect:
+                self.capacities[region] = float(value)
+            return completed("")
+        if "dns record-sets list" in words:
+            rows = [{"name": balancer.STATE_RECORD, "type": "TXT", "rrdatas": self.state_values}]
+            return completed(rows if self.state_values else [])
+        raise AssertionError(f"unexpected gcloud command: {command}")
+
+    def mutations(self) -> list[list[str]]:
+        return [c for c in self.commands if "update-backend" in c]
+
+
+class ModuleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.gcloud = FakeGcloud()
+        for patch in (
+            mock.patch.object(balancer, "_run", side_effect=lambda c, t: self.gcloud(c, t)),
+            mock.patch.object(balancer, "_sleep"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+
+class SettingTests(unittest.TestCase):
+    def test_payloads_from_before_the_balancer_mean_off(self) -> None:
+        self.assertEqual(balancer.split_state_payload("v2"), ("off", []))
+        self.assertEqual(balancer.split_state_payload("v1;us-east4"), ("off", ["us-east4"]))
+        self.assertEqual(
+            balancer.split_state_payload("v2;us-east4=operator;us-central1=rollout:7"),
+            ("off", ["us-east4=operator", "us-central1=rollout:7"]),
+        )
+
+    def test_v3_names_a_mode_that_publishes_and_nothing_else(self) -> None:
+        self.assertEqual(balancer.split_state_payload("v3;balancer=mixed"), ("mixed", []))
+        self.assertEqual(
+            balancer.split_state_payload("v3;balancer=only;us-east4=operator"),
+            ("only", ["us-east4=operator"]),
+        )
+        for payload in ("v3", "v3;balancer=off", "v3;balancer=", "v3;us-east4=operator",
+                        "v3;balancer=mixed-ish", "v3;Balancer=mixed", "v4;balancer=mixed", "", "mixed"):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                balancer.split_state_payload(payload)
+
+    def test_off_is_written_as_the_payload_from_before_the_balancer(self) -> None:
+        self.assertEqual(balancer.state_version("off"), ["v2"])
+        self.assertEqual(balancer.state_version("mixed"), ["v3", "balancer=mixed"])
+        self.assertEqual(balancer.state_version("only"), ["v3", "balancer=only"])
+        with self.assertRaises(ValueError):
+            balancer.state_version("on")
+        for mode in balancer.MODES:
+            payload = ";".join([*balancer.state_version(mode), "us-east4=operator"])
+            self.assertEqual(balancer.split_state_payload(payload), (mode, ["us-east4=operator"]))
+
+
+class ReadTests(ModuleTest):
+    def test_the_setting_is_read_from_the_production_drain_record(self) -> None:
+        self.assertEqual(balancer.current_mode(), "off")
+        self.assertEqual(self.gcloud.commands, [[
+            "gcloud", "dns", "record-sets", "list", "--zone", "trustedrouter-com",
+            "--name", "_rollout-drain.api.trustedrouter.com.", "--type", "TXT",
+            "--project", "quill-cloud-proxy", "--format=json",
+        ]])
+        for values, expected in (
+            (['"v2"'], "off"),
+            (['"v2;us-east4=operator"'], "off"),
+            (['"v3;balancer=mixed;us-east4=operator"'], "mixed"),
+            (['"v3;balancer=only"'], "only"),
+        ):
+            self.gcloud.state_values = values
+            self.assertEqual(balancer.current_mode(), expected)
+
+    def test_an_unreadable_setting_is_never_off(self) -> None:
+        for values in (['"v3;balancer=sideways"'], ['"v2"', '"v3;balancer=mixed"'], ['"v9"']):
+            self.gcloud.state_values = values
+            with self.subTest(values=values), self.assertRaises(balancer.Unreadable):
+                balancer.current_mode()
+        self.gcloud.fail = {"dns record-sets list": 99}
+        with self.assertRaises(balancer.Unreadable):
+            balancer.current_mode()
+
+    def test_a_read_is_retried_and_then_gives_up_without_quoting_gcloud(self) -> None:
+        self.gcloud.fail = {"addresses describe": 2}
+        self.assertEqual(balancer.address(), ADDRESS)
+        self.assertEqual(len(self.gcloud.commands), 3)
+        self.gcloud.fail = {"addresses describe": 99}
+        with self.assertRaises(balancer.Unreadable) as failure:
+            balancer.address()
+        # gcloud's own message named the address; ours must not.
+        self.assertNotIn(ADDRESS, str(failure.exception))
+        self.assertIn("3 attempts", str(failure.exception))
+
+    def test_the_address_must_be_an_ipv4_address(self) -> None:
+        for value in (None, "", "2001:db8::1", "not-an-address", 7):
+            with self.subTest(value=value), mock.patch.object(
+                balancer, "gcloud_json", return_value={"address": value}
+            ), self.assertRaises(balancer.Unreadable):
+                balancer.address()
+
+    def test_backends_are_regional_groups_with_a_capacity_or_an_unknown_one(self) -> None:
+        found = balancer.backends(service({"us-central1": 1.0, "us-east4": 0.0, "us-west1": None}))
+        self.assertEqual(found, [
+            balancer.Backend("us-central1", "quill-enclave-mig-us", 1.0),
+            balancer.Backend("us-east4", "quill-enclave-mig-useast4", 0.0),
+            # No capacity in the answer is unknown, not 0 and not 1.
+            balancer.Backend("us-west1", "quill-enclave-mig-uswest1", None),
+        ])
+        self.assertEqual(balancer.backends({"name": balancer.BACKEND_SERVICE}), [])
+        for bad in (
+            {"backends": "none"},
+            {"backends": [{"group": f"{COMPUTE}/zones/us-central1-a/instanceGroups/x"}]},
+            {"backends": [{"group": f"{COMPUTE}/regions/us-central1/networkEndpointGroups/x"}]},
+            {"backends": [{}]},
+            {"backends": [{"group": group_url("us-east4")}, {"group": group_url("us-east4")}]},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(balancer.Unreadable):
+                balancer.backends(bad)
+        self.assertIsNone(balancer.backends(
+            {"backends": [{"group": group_url("us-east4"), "capacityScaler": True}]})[0].capacity)
+
+    def test_the_marker_says_terraform_leaves_the_backends_alone(self) -> None:
+        self.assertTrue(balancer.capacity_is_owned_by_the_rollout(service()))
+        for description in (None, "", "The GCP gateway fleet behind the gateway load balancer", 7):
+            self.assertFalse(balancer.capacity_is_owned_by_the_rollout({"description": description}))
+
+    def test_health_is_the_balancers_own_list_of_instances(self) -> None:
+        listing = [
+            {"backend": group_url("us-east4"), "status": {"healthStatus": [
+                {"instance": f"{COMPUTE}/zones/us-east4-a/instances/quill-enclave-mig-useast4-aaaa",
+                 "healthState": "HEALTHY", "ipAddress": "10.0.0.2", "port": 443},
+                {"instance": f"{COMPUTE}/zones/us-east4-a/instances/quill-enclave-mig-useast4-bbbb",
+                 "healthState": "UNHEALTHY"},
+            ]}},
+            {"backend": group_url("europe-west4"), "status": {}},
+        ]
+        with mock.patch.object(balancer, "gcloud_json", return_value=listing) as read:
+            self.assertEqual(balancer.health(), {
+                "us-east4": [("quill-enclave-mig-useast4-aaaa", "HEALTHY"),
+                             ("quill-enclave-mig-useast4-bbbb", "UNHEALTHY")],
+                "europe-west4": [],
+            })
+        read.assert_called_once_with(
+            ["compute", "backend-services", "get-health", balancer.BACKEND_SERVICE, "--global"])
+        with mock.patch.object(balancer, "gcloud_json", return_value=None):
+            self.assertEqual(balancer.health(), {})
+        for bad in ({}, [{"backend": "nowhere"}],
+                    [{"backend": group_url("us-east4"), "status": {"healthStatus": [{"instance": "x"}]}}],
+                    [{"backend": group_url("us-east4"), "status": {"healthStatus": [
+                        {"instance": f"{COMPUTE}/zones/z/instances/a"}]}}]):
+            with self.subTest(bad=bad), mock.patch.object(balancer, "gcloud_json", return_value=bad), \
+                    self.assertRaises(balancer.Unreadable):
+                balancer.health()
+
+    def test_capable_digests_are_the_tagged_ones(self) -> None:
+        digest_a, digest_b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        answer = completed(f"{digest_a}\n\nnot-a-digest\n{digest_b}\n")
+        with mock.patch.object(balancer, "_run", return_value=answer) as run:
+            self.assertEqual(balancer.capable_digests(), {digest_a, digest_b})
+        command = run.call_args.args[0]
+        self.assertEqual(command[:6], ["gcloud", "artifacts", "docker", "images", "list", balancer.AR_IMAGE])
+        self.assertIn("tags~gcp-proxy-line-", command)
+        self.assertIn("--include-tags", command)
+        with mock.patch.object(balancer, "_run", return_value=completed("", 1)), \
+                self.assertRaises(balancer.Unreadable):
+            balancer.capable_digests()
+        self.assertTrue(balancer.digest_is_capable(f"repo/image@{digest_a}", {digest_a}))
+        self.assertFalse(balancer.digest_is_capable(f"repo/image@{digest_b}", {digest_a}))
+        self.assertFalse(balancer.digest_is_capable("repo/image:gcp-release-abc", {digest_a}))
+
+
+class ProxyHeaderTests(unittest.TestCase):
+    """The pass repeats the deploy's own preflight and adds the named proxy."""
+
+    def proxy(self, **changes: object) -> dict:
+        document = {
+            "name": balancer.TARGET_PROXY, "proxyHeader": "PROXY_V1",
+            "service": f"{COMPUTE}/global/backendServices/{balancer.BACKEND_SERVICE}",
+        }
+        document.update(changes)
+        return document
+
+    def require(self, proxy: object, check: object = None) -> list:
+        import check_gcp_balancer_proxy_header as gate
+
+        with mock.patch.object(gate, "check", side_effect=check) as checked, \
+                mock.patch.object(balancer, "gcloud_json", return_value=proxy), \
+                mock.patch.object(balancer, "_sleep"):
+            try:
+                balancer.require_proxies_write_the_line()
+            finally:
+                self.calls = checked.call_count
+        return []
+
+    def test_passes_when_every_proxy_writes_the_line_and_ours_fronts_our_service(self) -> None:
+        self.require(self.proxy())
+        self.assertEqual(self.calls, 1)
+
+    def test_refuses_what_the_preflight_refuses_after_trying_again(self) -> None:
+        import check_gcp_balancer_proxy_header as gate
+
+        with self.assertRaises(balancer.Refused):
+            self.require(self.proxy(), check=gate.Refused("target TCP proxy x does not write the PROXY line"))
+        self.assertEqual(self.calls, balancer.READ_ATTEMPTS)
+        # One failed read does not withdraw the balancer.
+        self.require(self.proxy(), check=[gate.Refused("could not run gcloud"), ["ok"]])
+        self.assertEqual(self.calls, 2)
+
+    def test_refuses_our_proxy_without_the_line_or_in_front_of_another_service(self) -> None:
+        for proxy in (self.proxy(proxyHeader="NONE"), self.proxy(proxyHeader=None),
+                      self.proxy(service=f"{COMPUTE}/global/backendServices/other"),
+                      self.proxy(service=f"{COMPUTE}/regions/us-east4/backendServices/{balancer.BACKEND_SERVICE}")):
+            with self.subTest(proxy=proxy), self.assertRaises(balancer.Refused):
+                self.require(proxy)
+        for proxy in (None, [], {"name": "another"}):
+            with self.subTest(proxy=proxy), self.assertRaises(balancer.Unreadable):
+                self.require(proxy)
+
+
+class CapacityTests(ModuleTest):
+    def test_a_backend_is_set_to_0_and_read_back(self) -> None:
+        self.assertEqual(balancer.set_capacity("us-east4", 0), "changed")
+        self.assertEqual(self.gcloud.capacities["us-east4"], 0.0)
+        self.assertEqual(self.gcloud.mutations(), [[
+            "gcloud", "compute", "backend-services", "update-backend", "tr-gateway-backend",
+            "--global", "--instance-group=quill-enclave-mig-useast4",
+            "--instance-group-region=us-east4", "--capacity-scaler=0",
+            "--project", "quill-cloud-proxy", "--quiet",
+        ]])
+        # Read before, changed, read after: the other regions were not touched.
+        self.assertEqual({r: c for r, c in self.gcloud.capacities.items() if r != "us-east4"},
+                         {"us-central1": 1.0, "europe-west4": 1.0, "us-west1": 1.0})
+
+    def test_nothing_is_changed_when_it_already_reads_as_asked(self) -> None:
+        self.gcloud.capacities["us-east4"] = 0.0
+        self.assertEqual(balancer.set_capacity("us-east4", 0), "unchanged")
+        self.assertEqual(balancer.set_capacity("us-central1", 1), "unchanged")
+        self.assertEqual(self.gcloud.mutations(), [])
+
+    def test_a_region_that_is_not_a_backend_is_reported_and_left_alone(self) -> None:
+        self.gcloud.capacities.pop("us-west1")
+        self.assertEqual(balancer.set_capacity("us-west1", 0), "absent")
+        self.assertEqual(self.gcloud.mutations(), [])
+
+    def test_a_conflicting_writer_is_retried_from_a_fresh_read(self) -> None:
+        self.gcloud.conflicts = 2
+        self.assertEqual(balancer.set_capacity("us-east4", 0), "changed")
+        self.assertEqual(len(self.gcloud.mutations()), 3)
+
+    def test_a_change_that_does_not_read_back_is_a_failure(self) -> None:
+        self.gcloud.update_takes_effect = False
+        with self.assertRaises(balancer.Unreadable):
+            balancer.set_capacity("us-east4", 0)
+        self.gcloud.update_takes_effect = True
+        self.gcloud.capacities["us-east4"] = None
+        self.gcloud.fail = {"update-backend": 99}
+        with self.assertRaises(balancer.Unreadable):
+            balancer.set_capacity("us-east4", 0)
+
+    def test_an_unknown_capacity_is_never_taken_for_the_one_asked(self) -> None:
+        self.gcloud.capacities["us-east4"] = None
+        self.assertEqual(balancer.set_capacity("us-east4", 0), "changed")
+        self.assertEqual(len(self.gcloud.mutations()), 1)
+
+    def test_only_0_and_1_can_be_asked_for(self) -> None:
+        for value in (0.5, 2, -1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                balancer.set_capacity("us-east4", value)
+        self.assertEqual(self.gcloud.commands, [])
+
+
+class PrerollTests(ModuleTest):
+    def run_preroll(self, region: str = "us-east4") -> tuple[int, str]:
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = balancer.main(["preroll", region])
+        return code, err.getvalue()
+
+    def test_with_the_setting_off_it_reads_the_setting_and_nothing_else(self) -> None:
+        self.assertEqual(self.run_preroll(), (0, ""))
+        self.assertEqual(len(self.gcloud.commands), 1)
+        self.assertIn("record-sets", self.gcloud.commands[0])
+
+    def test_a_published_balancer_needs_the_region_at_capacity_0(self) -> None:
+        self.gcloud.state_values = ['"v3;balancer=mixed"']
+        code, message = self.run_preroll()
+        self.assertEqual(code, 1)
+        self.assertIn("not at capacity 0", message)
+        self.assertIn("--set-drain-region", message)
+        self.gcloud.capacities["us-east4"] = None
+        self.assertEqual(self.run_preroll()[0], 1)
+        self.gcloud.capacities["us-east4"] = 0.0
+        self.assertEqual(self.run_preroll(), (0, ""))
+        # A group that is no backend takes no balancer traffic.
+        self.gcloud.capacities.pop("us-west1")
+        self.assertEqual(self.run_preroll("us-west1"), (0, ""))
+        self.assertEqual(self.gcloud.mutations(), [])
+
+    def test_what_cannot_be_read_refuses_the_roll(self) -> None:
+        self.gcloud.fail = {"dns record-sets list": 99}
+        self.assertEqual(self.run_preroll()[0], 1)
+        self.gcloud.fail = {"backend-services describe": 99}
+        self.gcloud.state_values = ['"v3;balancer=only"']
+        self.assertEqual(self.run_preroll()[0], 1)
+
+    def test_mode_prints_the_setting(self) -> None:
+        self.gcloud.state_values = ['"v3;balancer=mixed"']
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(balancer.main(["mode"]), 0)
+        self.assertEqual(out.getvalue(), "mixed\n")
+        self.gcloud.fail = {"dns record-sets list": 99}
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(balancer.main(["mode"]), 1)
+        self.assertEqual(out.getvalue(), "")
+
+
+# Probes against real sockets ----------------------------------------------
+
+OPENSSL_CONFIG = """[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = localhost
+[ext]
+subjectAltName = DNS:localhost
+"""
+
+
+class Server:
+    """A TLS server on the loopback interface. `swallow_line` models a gateway
+    behind a balancer that does NOT write the PROXY line: it takes the first
+    line off the stream, whoever wrote it, and then speaks TLS."""
+
+    def __init__(self, cert: Path, key: Path, *, swallow_line: bool) -> None:
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(cert, key)
+        self.swallow_line = swallow_line
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                raw, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(raw,), daemon=True).start()
+
+    def handle(self, raw: socket.socket) -> None:
+        raw.settimeout(5)
+        try:
+            if self.swallow_line and raw.recv(6, socket.MSG_PEEK) == b"PROXY ":
+                line = b""
+                while not line.endswith(b"\r\n") and len(line) < 108:
+                    line += raw.recv(1)
+            with self.context.wrap_socket(raw, server_side=True) as tls:
+                tls.recv(1)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                raw.close()
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+class ProbeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if shutil.which("openssl") is None:
+            raise AssertionError("openssl is required to make the probe tests' certificate")
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.directory.cleanup)
+        folder = Path(cls.directory.name)
+        (folder / "openssl.cnf").write_text(OPENSSL_CONFIG)
+        cls.cert, cls.key = folder / "cert.pem", folder / "key.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+             "-keyout", str(cls.key), "-out", str(cls.cert), "-config", str(folder / "openssl.cnf")],
+            check=True, capture_output=True, timeout=60,
+        )
+        cls.trusting = ssl.create_default_context(cafile=str(cls.cert))
+        cls.writes_the_line = Server(cls.cert, cls.key, swallow_line=False)
+        cls.takes_any_line = Server(cls.cert, cls.key, swallow_line=True)
+        cls.addClassCleanup(cls.writes_the_line.close)
+        cls.addClassCleanup(cls.takes_any_line.close)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        cls.closed_port = closed.getsockname()[1]
+        closed.close()
+
+    def control(self, port: int, **kwargs: object) -> bool:
+        return balancer.control_handshake("127.0.0.1", "localhost", port=port, timeout=3,
+                                          context=kwargs.pop("context", self.trusting), **kwargs)
+
+    def spoof(self, port: int) -> bool:
+        return balancer.spoof_handshake("127.0.0.1", "localhost", port=port, timeout=3)
+
+    def test_a_gateway_that_expects_tls_first_refuses_our_line(self) -> None:
+        # What the balancer's own line makes of ours: bytes where TLS belongs.
+        self.assertTrue(self.control(self.writes_the_line.port))
+        self.assertFalse(self.spoof(self.writes_the_line.port))
+
+    def test_a_path_that_takes_our_line_for_the_balancers_completes_the_handshake(self) -> None:
+        self.assertTrue(self.control(self.takes_any_line.port))
+        self.assertTrue(self.spoof(self.takes_any_line.port))
+
+    def test_a_dead_path_refuses_both_which_is_why_the_control_exists(self) -> None:
+        self.assertFalse(self.control(self.closed_port))
+        self.assertFalse(self.spoof(self.closed_port))
+
+    def test_the_control_checks_the_certificate_and_the_spoof_does_not(self) -> None:
+        self.assertFalse(self.control(self.writes_the_line.port, context=ssl.create_default_context()))
+        self.assertTrue(self.spoof(self.takes_any_line.port))
+
+    def test_the_line_sent_is_one_valid_proxy_v1_line_of_documentation_addresses(self) -> None:
+        self.assertEqual(balancer.SPOOF_LINE, b"PROXY TCP4 192.0.2.1 192.0.2.2 12345 443\r\n")
+        self.assertLessEqual(len(balancer.SPOOF_LINE), 107)
+
+
+class StandingProbeTests(unittest.TestCase):
+    def run_probe(self, *, address: object = ADDRESS, spoof: bool = False, control: bool = True) -> tuple[int, str]:
+        side_effect = address if isinstance(address, Exception) else None
+        with mock.patch.object(balancer, "address", return_value=address, side_effect=side_effect), \
+                mock.patch.object(balancer, "spoof_handshake", return_value=spoof) as spoofed, \
+                mock.patch.object(balancer, "control_handshake", return_value=control), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = balancer.main(["spoof-probe"])
+        if not isinstance(address, Exception):
+            spoofed.assert_called_once_with(ADDRESS, "api.trustedrouter.com")
+        return code, out.getvalue() + err.getvalue()
+
+    def test_refused_with_the_control_passing_is_ok(self) -> None:
+        code, output = self.run_probe()
+        self.assertEqual(code, 0)
+        self.assertTrue(output.startswith("ok: "))
+
+    def test_a_completed_handshake_fails_with_one_generic_line(self) -> None:
+        code, output = self.run_probe(spoof=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(output, balancer.GENERIC_FAILURE + "\n")
+        # It names the runbook and says nothing about what was found.
+        for word in ("PROXY", "spoof", "header", "address", "handshake", "caller"):
+            self.assertNotIn(word, output)
+
+    def test_it_fails_even_when_the_control_does_not_pass(self) -> None:
+        self.assertEqual(self.run_probe(spoof=True, control=False)[0], 1)
+
+    def test_a_path_that_is_down_or_unreadable_is_inconclusive_not_ok(self) -> None:
+        for kwargs in ({"control": False}, {"address": balancer.Unreadable("no")}):
+            code, output = self.run_probe(**kwargs)
+            self.assertEqual(code, 0)
+            self.assertTrue(output.startswith("inconclusive: "), output)
+
+    def test_no_outcome_prints_the_address(self) -> None:
+        for kwargs in ({}, {"spoof": True}, {"control": False}, {"address": balancer.Unreadable(ADDRESS)}):
+            self.assertNotIn(ADDRESS, self.run_probe(**kwargs)[1])
+        self.assertEqual(balancer.redact(f"a {ADDRESS} b {ADDRESS}", ADDRESS), "a <balancer> b <balancer>")
+        self.assertEqual(balancer.redact("nothing", None), "nothing")
+
+
+# The build job's tag script --------------------------------------------------
+
+STUBS = {
+    "git": '#!/bin/bash\necho "git $*" >> "${COMMAND_LOG}"\nexit "${GIT_STATUS:-0}"\n',
+    "skopeo": '#!/bin/bash\necho "skopeo $*" >> "${COMMAND_LOG}"\n[ "${SKOPEO_STATUS:-0}" = 0 ] || exit 1\nprintf \'%s\' "${TAGS}"\n',
+    "gcloud": (
+        '#!/bin/bash\necho "gcloud $*" >> "${COMMAND_LOG}"\n'
+        'case "$*" in\n'
+        '  *"images describe"*) printf \'%s\\n\' "${TAG_NAMES:-}" ;;\n'
+        '  *"tags add"*) exit "${ADD_STATUS:-0}" ;;\n'
+        'esac\n'
+    ),
+    "sleep": "#!/bin/bash\nexit 0\n",
+}
+REPOSITORY = "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi"
+DIGEST = "sha256:" + "d" * 64
+OTHER = "sha256:" + "e" * 64
+
+
+class TagScriptTests(unittest.TestCase):
+    def tag(self, *, tags: list[str] | None = None, arguments: list[str] | None = None,
+            **environment: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        self.assertIsNotNone(shutil.which("jq"), "jq is required by the script under test")
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = Path(directory) / "bin"
+            bin_dir.mkdir()
+            for name, body in STUBS.items():
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o755)
+            (bin_dir / "python3").symlink_to(sys.executable)
+            (bin_dir / "jq").symlink_to(shutil.which("jq"))
+            log = Path(directory) / "commands.log"
+            result = subprocess.run(
+                ["/bin/bash", str(ROOT / "tools/tag-proxy-line-image.sh"),
+                 *(arguments or [REPOSITORY, DIGEST, "abc1234"])],
+                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "COMMAND_LOG": str(log),
+                     "TMPDIR": tempfile.gettempdir(),
+                     "TAGS": json.dumps({"Tags": tags if tags is not None else ["gcp-release-abc1234"]}),
+                     **environment},
+                capture_output=True, text=True, timeout=60,
+            )
+            return result, (log.read_text().splitlines() if log.exists() else [])
+
+    def test_an_image_whose_commit_descends_from_the_floor_is_tagged(self) -> None:
+        result, commands = self.tag()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, [
+            f"git merge-base --is-ancestor {balancer.FLOOR_COMMIT} HEAD",
+            f"skopeo list-tags docker://{REPOSITORY}",
+            f"gcloud artifacts docker tags add {REPOSITORY}@{DIGEST} {REPOSITORY}:gcp-proxy-line-abc1234 --quiet",
+        ])
+
+    def test_an_image_from_before_the_floor_is_left_unmarked(self) -> None:
+        result, commands = self.tag(GIT_STATUS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("is not marked", result.stdout)
+        self.assertEqual(len(commands), 1)
+
+    def test_history_that_cannot_answer_fails_the_build(self) -> None:
+        # A shallow checkout: unknown must not read as "older than the floor".
+        result, commands = self.tag(GIT_STATUS="128")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(commands), 1)
+
+    def test_an_existing_tag_is_kept_only_if_it_names_this_digest(self) -> None:
+        tags = ["gcp-release-abc1234", "gcp-proxy-line-abc1234"]
+        result, commands = self.tag(tags=tags, TAG_NAMES=DIGEST)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("tags add" in command for command in commands))
+        result, commands = self.tag(tags=tags, TAG_NAMES=OTHER)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to move it", result.stderr)
+        self.assertFalse(any("tags add" in command for command in commands))
+
+    def test_a_tag_that_cannot_be_written_fails_after_three_attempts(self) -> None:
+        result, commands = self.tag(ADD_STATUS="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(sum("tags add" in command for command in commands), 3)
+        result, commands = self.tag(SKOPEO_STATUS="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(any("tags add" in command for command in commands))
+
+    def test_malformed_arguments_are_refused_before_anything_runs(self) -> None:
+        for arguments in ([REPOSITORY, "sha256:short", "abc1234"], [REPOSITORY, DIGEST, "not-hex"],
+                          [REPOSITORY, DIGEST]):
+            result, commands = self.tag(arguments=arguments)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(commands, [])
+
+    def test_the_build_job_runs_it_with_the_released_digest(self) -> None:
+        workflow = (ROOT / ".github/workflows/deploy-enclave-gcp.yml").read_text()
+        step = ('      - name: Mark the image as reading the balancer\'s PROXY line\n'
+                '        run: bash tools/tag-proxy-line-image.sh "${IMAGE_REF%:*}" "${DIGEST}" "${SHA}"\n')
+        self.assertEqual(workflow.count(step), 1)
+        # After the digest is resolved and before any trust artifact names it;
+        # in the job that checks out the whole history.
+        self.assertLess(workflow.index("name: Resolve image digest"), workflow.index(step))
+        self.assertLess(workflow.index(step), workflow.index("name: Build verified transitional Stage D accepted set"))
+        build = workflow[workflow.index("  build-and-release:"):workflow.index(step)]
+        self.assertIn("fetch-depth: 0", build)
+        self.assertIn('      - "tools/tag-proxy-line-image.sh"\n', workflow)
+        self.assertEqual(len(balancer.FLOOR_COMMIT), 40)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -87,7 +87,7 @@ grep -Fq -- '--apply' "${command_log}"
 # The backticks are literal GitHub annotation text, not command substitutions.
 # shellcheck disable=SC2016
 grep -Fq \
-  '::error::us-central1 remains drained (origin rollout:33807667585): clear with `uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-central1` followed by `uv run --script tools/reconcile-enclave-dns.py --apply`' \
+  '::error::us-central1 remains drained (origin rollout:33807667585): clear with `QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-central1` followed by the same command with `--apply` in place of the flag' \
   "${cleanup_output}"
 
 : >"${command_log}"

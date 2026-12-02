@@ -20,6 +20,16 @@ The copy runs after every deploy-time drain/re-add and every five-minute health
 reconcile. It requires at least two public IPv4 addresses. On any discovery or
 validation failure it leaves Route53 unchanged, preserving the last-good set.
 
+The copy follows its source. The reconciler has a setting, `off` by default,
+that can publish the gateway load balancer's address under the canonical name
+([gateway-balancer.md](./gateway-balancer.md)); the backup names would then
+carry it too. One address is accepted only when it is the balancer's, which
+the script reads by resource name at that moment and never prints; any other
+single address is still refused. Whether the backup domains should instead
+stay on instance addresses once the canonical name is the balancer alone
+(`only`, which cannot be set yet) is an open choice: that would keep a path
+that does not depend on the balancer.
+
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates
 are issued and private keys remain inside Confidential Space.
 

@@ -1,0 +1,315 @@
+{
+ "env": {
+  "GH_TOKEN": "${{ secrets.TRUST_PUSH_TOKEN }}",
+  "STAGE_D_PROBE_API_KEY": "${{ secrets.STAGE_D_PROBE_API_KEY }}",
+  "TR_CP_HOLD_BUDGET_SECONDS": "1200",
+  "TR_CP_HOLD_MAX_SECONDS": "1200",
+  "TR_DEPLOY_MUTEX_CLOUD": "gcp",
+  "TR_DEPLOY_MUTEX_OPERATION": "${{ needs.admit-cloud.outputs.operation }}"
+ },
+ "if": "${{ needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' }}",
+ "needs": [
+  "build-and-release",
+  "grant-batch-image-access",
+  "verify-transition-trust-page",
+  "admit-cloud"
+ ],
+ "runs-on": "ubuntu-latest",
+ "steps": [
+  {
+   "timeout-minutes": 2,
+   "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+   "with": {
+    "persist-credentials": false,
+    "ref": "${{ github.sha }}"
+   }
+  },
+  {
+   "name": "Authenticate to GCP via WIF",
+   "timeout-minutes": 2,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1",
+   "with": {
+    "service_account": "tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com",
+    "workload_identity_provider": "projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github"
+   }
+  },
+  {
+   "timeout-minutes": 3,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1",
+   "with": {
+    "install_components": "beta"
+   }
+  },
+  {
+   "timeout-minutes": 2,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1"
+  },
+  {
+   "name": "Verify shared cloud reservation before mutations",
+   "run": "python3 tools/cloud-rollout.py assert --cloud gcp",
+   "timeout-minutes": 3
+  },
+  {
+   "name": "Check again that every balancer proxy writes the PROXY line before draining",
+   "run": "python3 tools/check_gcp_balancer_proxy_header.py",
+   "timeout-minutes": 1
+  },
+  {
+   "name": "Verify independent settle-outbox paging before draining",
+   "run": "python3 tools/check_gcp_outbox_monitor.py",
+   "timeout-minutes": 2
+  },
+  {
+   "name": "Authenticate to AWS for backup-domain DNS",
+   "timeout-minutes": 2,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1",
+   "with": {
+    "aws-region": "us-east-1",
+    "role-to-assume": "${{ secrets.AWS_DEPLOY_ROLE_ARN }}"
+   }
+  },
+  {
+   "env": {
+    "QUILL_API_HOST": "api.trustedrouter.com",
+    "QUILL_DNS_ZONE": "trustedrouter-com",
+    "QUILL_PUBLISH_REGIONAL": "1",
+    "QUILL_RECONCILE_APPLY": "1",
+    "QUILL_REGIONAL_SUFFIX": "quillrouter.com",
+    "QUILL_REGIONAL_ZONE": "quillrouter-com"
+   },
+   "name": "Reconcile enclave DNS",
+   "run": "uv run --script tools/reconcile-enclave-dns.py --apply\npython3 tools/sync-route53-api-aliases.py --apply\n",
+   "timeout-minutes": 3
+  },
+  {
+   "id": "prev",
+   "name": "Capture pre-rollout templates (for rollback)",
+   "run": "if ! drains=\"$(\n  QUILL_API_HOST=api.trustedrouter.com \\\n  QUILL_DNS_ZONE=trustedrouter-com \\\n    uv run --script tools/reconcile-enclave-dns.py --list-drain-regions\n)\"; then\n  echo \"could not read pre-rollout drain state; refusing to roll\" >&2\n  exit 1\nfi\ndeclare -A drain_origins=()\nwhile IFS=$'\\t' read -r drain_region drain_origin extra; do\n  [ -z \"${drain_region}\" ] && continue\n  if [ -n \"${extra}\" ] || \\\n      ! [[ \"${drain_region}\" =~ ^[a-z][a-z0-9-]{1,62}$ ]] || \\\n      ! [[ \"${drain_origin}\" =~ ^(operator|rollout:[1-9][0-9]*)$ ]]; then\n    echo \"invalid drain-list entry '${drain_region}' '${drain_origin}'; refusing to roll\" >&2\n    exit 1\n  fi\n  drain_origins[\"${drain_region}\"]=\"${drain_origin}\"\ndone <<<\"${drains}\"\n# List production again instead of trusting the build job's check:\n# this job starts long after it, and a re-run of only this job never\n# ran it. No pipes here, because this step has no pipefail; an empty\n# or partial listing cannot pass either way, since the tool refuses\n# when a main-inventory MIG is missing from it.\nmig_dir=\"$(mktemp -d \"${RUNNER_TEMP}/gcp-enclave-migs-XXXXXX\")\"\nif ! gcloud compute instance-groups managed list \\\n      --project=quill-cloud-proxy \\\n      --filter='name~^quill-enclave-mig-' \\\n      --format=json > \"${mig_dir}/actual.json\" || \\\n    ! jq -r '.[] | \"\\(.region | split(\"/\")[-1]):\\(.name)\"' \\\n      \"${mig_dir}/actual.json\" > \"${mig_dir}/actual.txt\" || \\\n    ! python3 tools/gcp_enclave_inventory.py list-all \\\n      --actual-file \"${mig_dir}/actual.txt\" > \"${mig_dir}/rollout.txt\"; then\n  echo \"production's enclave MIGs do not match the inventories; refusing to roll\" >&2\n  exit 1\nfi\nwhile IFS=: read -r region mig inventory_state; do\n  tmpl=\"\"\n  # A pending MIG that does not exist yet has no previous template.\n  # The empty value is what sends tools/roll-secondary-region.sh down\n  # its first-deployment path, and what makes recovery refuse to\n  # touch a region that has nothing to roll back to. Its drain state\n  # is still captured below like every other region's.\n  if [ \"${inventory_state}\" != \"absent\" ]; then\n    tmpl=$(gcloud compute instance-groups managed describe \"$mig\" \\\n      --region=\"$region\" --project=quill-cloud-proxy \\\n      --format='value(versions[0].instanceTemplate)' 2>/dev/null || true)\n  fi\n  tmpl_short=$(basename \"$tmpl\")\n  key=\"${region//-/_}_template\"\n  echo \"${key}=${tmpl_short}\" >> \"$GITHUB_OUTPUT\"\n  drain_state=\"active\"\n  drain_origin=\"${drain_origins[${region}]:-none}\"\n  if [ \"${drain_origin}\" != \"none\" ]; then\n    drain_state=\"drained\"\n  fi\n  echo \"${region//-/_}_drain_state=${drain_state}\" >> \"$GITHUB_OUTPUT\"\n  echo \"${region//-/_}_drain_origin=${drain_origin}\" >> \"$GITHUB_OUTPUT\"\n  echo \"  pre-rollout ${region}: ${tmpl_short:-<none>}\"\n  echo \"  pre-rollout ${region} drain state: ${drain_state}/${drain_origin}\"\ndone < \"${mig_dir}/rollout.txt\"\n",
+   "timeout-minutes": 2
+  },
+  {
+   "env": {
+    "QUILL_API_HOST": "api.trustedrouter.com",
+    "QUILL_DNS_ZONE": "trustedrouter-com",
+    "QUILL_PUBLISH_REGIONAL": "1",
+    "QUILL_RECONCILE_APPLY": "1",
+    "QUILL_REGIONAL_SUFFIX": "quillrouter.com",
+    "QUILL_REGIONAL_ZONE": "quillrouter-com"
+   },
+   "name": "Drain us-central1 from canonical API DNS",
+   "run": "uv run --script tools/reconcile-enclave-dns.py \\\n  --set-drain-region us-central1 \\\n  --drain-origin rollout \\\n  --github-run-id \"${GITHUB_RUN_ID}\"\nuv run --script tools/reconcile-enclave-dns.py --apply\npython3 tools/sync-route53-api-aliases.py --apply\nbash tools/wait-canonical-drained.sh us-central1\n",
+   "timeout-minutes": 8
+  },
+  {
+   "env": {
+    "API_HOST": "api.quillrouter.com,api-us-central1.quillrouter.com,api.trustedrouter.com,api.allyrouter.com,api.uptimerouter.com,api.nytokenexchange.com",
+    "IMAGE_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}",
+    "IMAGE_REF": "${{ needs.build-and-release.outputs.image_ref }}",
+    "QUILL_TERMINATE_AT_CAP": "on",
+    "QUILL_USAGE_HEARTBEAT": "on",
+    "REGION_SHORT": "us"
+   },
+   "name": "Roll the GCP MIG (us-central1)",
+   "run": "bash tools/deploy-gcp-mig.sh us-central1",
+   "timeout-minutes": 4
+  },
+  {
+   "env": {
+    "QUILL_API_HOST": "api.trustedrouter.com",
+    "QUILL_DNS_ZONE": "trustedrouter-com",
+    "QUILL_PUBLISH_REGIONAL": "1",
+    "QUILL_RECONCILE_APPLY": "1",
+    "QUILL_REGIONAL_SUFFIX": "quillrouter.com",
+    "QUILL_REGIONAL_ZONE": "quillrouter-com"
+   },
+   "name": "Wait for us-central1 MIG to be stable",
+   "run": "set -euo pipefail\nwait_rounds=120\nfor i in $(seq 1 \"${wait_rounds}\"); do\n  if gcloud compute instance-groups managed wait-until quill-enclave-mig-us \\\n    --region=us-central1 --project=quill-cloud-proxy --stable --timeout=10; then\n    uv run --script tools/reconcile-enclave-dns.py --apply\n    exit 0\n  fi\n  echo \"us-central1 still rolling; refreshing attested DNS membership (${i}/${wait_rounds})\"\n  uv run --script tools/reconcile-enclave-dns.py --apply || true\n  sleep 5\ndone\necho \"us-central1 MIG did not stabilize before timeout\" >&2\nexit 1\n",
+   "timeout-minutes": 40
+  },
+  {
+   "name": "Wait for us-central1 instances to attest healthy",
+   "run": "bash tools/wait-region-attested.sh quill-enclave-mig-us- us-central1",
+   "timeout-minutes": 14
+  },
+  {
+   "env": {
+    "TR_CP_HOLD_ATTEMPT_SECONDS": "720",
+    "TR_CP_HOLD_STATE_DIR": "${{ runner.temp }}/tr-cp-hold"
+   },
+   "name": "Blocking per-instance streaming gate (us-central1)",
+   "run": "source tools/gate-hold-lib.sh\ngate_hold pre-dns us-central1 bash tools/verify-region-before-dns.sh \\\n  us-central1 quill-enclave-mig-us- \\\n  \"${{ needs.build-and-release.outputs.image_digest }}\"\n",
+   "timeout-minutes": 40
+  },
+  {
+   "env": {
+    "QUILL_API_HOST": "api.trustedrouter.com",
+    "QUILL_DNS_ZONE": "trustedrouter-com",
+    "QUILL_PUBLISH_REGIONAL": "1",
+    "QUILL_RECONCILE_APPLY": "1",
+    "QUILL_REGIONAL_SUFFIX": "quillrouter.com",
+    "QUILL_REGIONAL_ZONE": "quillrouter-com"
+   },
+   "name": "Reconcile DNS before us-central1 canary",
+   "run": "uv run --script tools/reconcile-enclave-dns.py --apply",
+   "timeout-minutes": 3
+  },
+  {
+   "env": {
+    "TR_CP_HOLD_ATTEMPT_SECONDS": "720",
+    "TR_CP_HOLD_STATE_DIR": "${{ runner.temp }}/tr-cp-hold",
+    "WAIT_UP_ROUNDS": "72",
+    "WAIT_UP_SLEEP": "10"
+   },
+   "name": "Wait for us-central1 synthetic up",
+   "run": "source tools/gate-hold-lib.sh\n# Both monitors, once, so the gate does not wait for a stale peer row.\ntrigger_synthetic_workers\ngate_hold pong us-central1 bash tools/wait-region-synthetic-up.sh us-central1 us-central1\n",
+   "timeout-minutes": 40
+  },
+  {
+   "continue-on-error": true,
+   "env": {
+    "TR_CP_HOLD_ATTEMPT_SECONDS": "600",
+    "TR_CP_HOLD_STATE_DIR": "${{ runner.temp }}/tr-cp-hold"
+   },
+   "id": "canary_us",
+   "name": "Canary gate \u2014 watch us-central1 only (post-stable)",
+   "run": "source tools/gate-hold-lib.sh\nGATE_HOLD_BEFORE_ATTEMPT=trigger_synthetic_workers \\\n  gate_hold canary us-central1 python3 tools/watchdog.py --regions us-central1 --duration-min 3 --rollback-after 3 --skip-baseline --initial-grace-sec 60\n",
+   "timeout-minutes": 38
+  },
+  {
+   "if": "${{ steps.canary_us.outcome == 'success' }}",
+   "name": "Refresh AWS credentials before restoring us-central1",
+   "timeout-minutes": 2,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1",
+   "with": {
+    "aws-region": "us-east-1",
+    "role-to-assume": "${{ secrets.AWS_DEPLOY_ROLE_ARN }}"
+   }
+  },
+  {
+   "env": {
+    "PREV_DRAIN_ORIGIN": "${{ steps.prev.outputs.us_central1_drain_origin }}",
+    "PREV_DRAIN_STATE": "${{ steps.prev.outputs.us_central1_drain_state }}",
+    "QUILL_API_HOST": "api.trustedrouter.com",
+    "QUILL_DNS_ZONE": "trustedrouter-com",
+    "QUILL_PUBLISH_REGIONAL": "1",
+    "QUILL_RECONCILE_APPLY": "1",
+    "QUILL_REGIONAL_SUFFIX": "quillrouter.com",
+    "QUILL_REGIONAL_ZONE": "quillrouter-com"
+   },
+   "if": "${{ steps.canary_us.outcome == 'success' }}",
+   "name": "Restore us-central1 canonical drain state",
+   "run": "source tools/enclave-rollout-drain-lib.sh\ndrain_operation=\"$(rollout_restore_drain_operation \\\n  us-central1 \"${PREV_DRAIN_STATE}\" \"${PREV_DRAIN_ORIGIN}\")\"\nif [ \"${drain_operation}\" = \"set\" ]; then\n  uv run --script tools/reconcile-enclave-dns.py \\\n    --set-drain-region us-central1 --drain-origin operator\nelse\n  uv run --script tools/reconcile-enclave-dns.py \\\n    --clear-drain-region us-central1\nfi\nuv run --script tools/reconcile-enclave-dns.py --apply\npython3 tools/sync-route53-api-aliases.py --apply\n",
+   "timeout-minutes": 5
+  },
+  {
+   "if": "${{ always() && (failure() || steps.canary_us.outcome == 'failure') }}",
+   "name": "Refresh AWS credentials for primary recovery",
+   "timeout-minutes": 2,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1",
+   "with": {
+    "aws-region": "us-east-1",
+    "role-to-assume": "${{ secrets.AWS_DEPLOY_ROLE_ARN }}"
+   }
+  },
+  {
+   "env": {
+    "PREV_DRAIN_ORIGIN": "${{ steps.prev.outputs.us_central1_drain_origin }}",
+    "PREV_DRAIN_STATE": "${{ steps.prev.outputs.us_central1_drain_state }}",
+    "PREV_US": "${{ steps.prev.outputs.us_central1_template }}"
+   },
+   "if": "${{ always() && (failure() || steps.canary_us.outcome == 'failure') }}",
+   "name": "Recover us-central1 after any failed rollout step",
+   "run": "bash tools/recover-gcp-region.sh \\\n  us-central1 \\\n  quill-enclave-mig-us \\\n  quill-enclave-mig-us- \\\n  api.quillrouter.com,api-us-central1.quillrouter.com,api.trustedrouter.com,api.allyrouter.com,api.uptimerouter.com,api.nytokenexchange.com \\\n  \"${PREV_US}\" \\\n  \"${PREV_DRAIN_STATE}\" \\\n  \"${PREV_DRAIN_ORIGIN}\"\nexit 1\n",
+   "timeout-minutes": 80
+  },
+  {
+   "name": "Refresh AWS credentials for the Europe and US East wave",
+   "timeout-minutes": 2,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1",
+   "with": {
+    "aws-region": "us-east-1",
+    "role-to-assume": "${{ secrets.AWS_DEPLOY_ROLE_ARN }}"
+   }
+  },
+  {
+   "env": {
+    "EUROPE_WEST4_PREV_DRAIN_ORIGIN": "${{ steps.prev.outputs.europe_west4_drain_origin }}",
+    "EUROPE_WEST4_PREV_DRAIN_STATE": "${{ steps.prev.outputs.europe_west4_drain_state }}",
+    "EUROPE_WEST4_PREV_TEMPLATE": "${{ steps.prev.outputs.europe_west4_template }}",
+    "EUROPE_WEST4_QUILL_TERMINATE_AT_CAP": "on",
+    "EUROPE_WEST4_QUILL_USAGE_HEARTBEAT": "on",
+    "IMAGE_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}",
+    "IMAGE_REF": "${{ needs.build-and-release.outputs.image_ref }}",
+    "TR_CP_HOLD_STATE_DIR": "${{ runner.temp }}/tr-cp-hold",
+    "TR_ROLLOUT_STATE_DIR": "${{ runner.temp }}/tr-rollout-state",
+    "TR_SECONDARY_WORKER_TIMEOUT": "3300",
+    "US_EAST4_PREV_DRAIN_ORIGIN": "${{ steps.prev.outputs.us_east4_drain_origin }}",
+    "US_EAST4_PREV_DRAIN_STATE": "${{ steps.prev.outputs.us_east4_drain_state }}",
+    "US_EAST4_PREV_TEMPLATE": "${{ steps.prev.outputs.us_east4_template }}",
+    "US_EAST4_QUILL_TERMINATE_AT_CAP": "on",
+    "US_EAST4_QUILL_USAGE_HEARTBEAT": "on"
+   },
+   "name": "Roll Europe and US East GCP MIGs in parallel",
+   "run": "bash tools/roll-secondary-wave.sh \\\n  -- \\\n  europe-west4 \\\n  quill-enclave-mig-eu \\\n  quill-enclave-mig-eu- \\\n  eu \\\n  api.quillrouter.com,api-europe-west4.quillrouter.com,api.trustedrouter.com,api.allyrouter.com,api.uptimerouter.com,api.nytokenexchange.com \\\n  \"${EUROPE_WEST4_PREV_TEMPLATE}\" \\\n  c3-standard-4 \\\n  TDX \\\n  \"${EUROPE_WEST4_PREV_DRAIN_STATE}\" \\\n  \"${EUROPE_WEST4_PREV_DRAIN_ORIGIN}\" \\\n  -- \\\n  us-east4 \\\n  quill-enclave-mig-useast4 \\\n  quill-enclave-mig-useast4- \\\n  useast4 \\\n  api.quillrouter.com,api-us-east4.quillrouter.com,api.trustedrouter.com,api.allyrouter.com,api.uptimerouter.com,api.nytokenexchange.com \\\n  \"${US_EAST4_PREV_TEMPLATE}\" \\\n  c3-standard-4 \\\n  TDX \\\n  \"${US_EAST4_PREV_DRAIN_STATE}\" \\\n  \"${US_EAST4_PREV_DRAIN_ORIGIN}\"\n",
+   "timeout-minutes": 120
+  },
+  {
+   "name": "Refresh AWS credentials for US West backup-domain DNS",
+   "timeout-minutes": 2,
+   "uses": "Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1",
+   "with": {
+    "aws-region": "us-east-1",
+    "role-to-assume": "${{ secrets.AWS_DEPLOY_ROLE_ARN }}"
+   }
+  },
+  {
+   "env": {
+    "IMAGE_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}",
+    "IMAGE_REF": "${{ needs.build-and-release.outputs.image_ref }}",
+    "MIG_ZONES": "us-west1-a,us-west1-b",
+    "PREV_DRAIN_ORIGIN": "${{ steps.prev.outputs.us_west1_drain_origin }}",
+    "PREV_DRAIN_STATE": "${{ steps.prev.outputs.us_west1_drain_state }}",
+    "PREV_TEMPLATE": "${{ steps.prev.outputs.us_west1_template }}",
+    "QUILL_TERMINATE_AT_CAP": "on",
+    "QUILL_USAGE_HEARTBEAT": "on",
+    "TR_CP_HOLD_STATE_DIR": "${{ runner.temp }}/tr-cp-hold",
+    "TR_ROLLOUT_STATE_DIR": "${{ runner.temp }}/tr-rollout-state",
+    "TR_US_WEST_FORWARD_SECONDS": "3300"
+   },
+   "name": "Roll US West GCP MIG",
+   "run": "# roll-secondary-region.sh stops forward steps at this deadline and\n# then recovers; recovery is never bounded by it.\nTR_SECONDARY_DEADLINE=\"$(( $(date +%s) + TR_US_WEST_FORWARD_SECONDS ))\"\nexport TR_SECONDARY_DEADLINE\nbash tools/roll-secondary-region.sh \\\n  us-west1 \\\n  quill-enclave-mig-uswest1 \\\n  quill-enclave-mig-uswest1- \\\n  uswest1 \\\n  api.quillrouter.com,api-us-west1.quillrouter.com,api.trustedrouter.com,api.allyrouter.com,api.uptimerouter.com,api.nytokenexchange.com \\\n  \"${PREV_TEMPLATE}\" \\\n  c3-standard-4 \\\n  TDX \\\n  \"${PREV_DRAIN_STATE}\" \\\n  \"${PREV_DRAIN_ORIGIN}\"\n",
+   "timeout-minutes": 120
+  },
+  {
+   "env": {
+    "TR_CP_HOLD_ATTEMPT_SECONDS": "360",
+    "TR_CP_HOLD_STATE_DIR": "${{ runner.temp }}/tr-cp-hold"
+   },
+   "name": "Verify image discovery on attested origin",
+   "run": "image_discovery() {\n  local attempt models endpoints\n  for attempt in $(seq 1 6); do\n    models=$(curl -fsS --max-time 20 \\\n      https://api.trustedrouter.com/v1/images/models || true)\n    if python3 -c 'import json,sys; rows=json.load(sys.stdin)[\"data\"]; assert any(row[\"id\"] == \"google/gemini-3.1-flash-image\" and row[\"architecture\"][\"output_modalities\"] == [\"image\"] for row in rows)' <<<\"${models}\"; then\n      endpoints=$(curl -fsS --max-time 20 \\\n        https://api.trustedrouter.com/v1/images/models/google/gemini-3.1-flash-image/endpoints || true)\n      if python3 -c 'import json,sys; assert json.load(sys.stdin)[\"endpoints\"]' <<<\"${endpoints}\"; then\n        echo \"image discovery smoke ok on attested origin\"\n        return 0\n      fi\n    fi\n    sleep 5\n  done\n  echo \"image discovery did not become healthy\" >&2\n  return 1\n}\nsource tools/gate-hold-lib.sh\ngate_hold discovery all image_discovery\n",
+   "timeout-minutes": 32
+  },
+  {
+   "continue-on-error": true,
+   "name": "Smoke test enclave inference (non-blocking)",
+   "run": "if [ -z \"${STAGE_D_PROBE_API_KEY}\" ]; then\n  echo \"smoke skipped: STAGE_D_PROBE_API_KEY is not provisioned yet\"\n  exit 0\nfi\nfor attempt in $(seq 1 3); do\n  response=$(curl -sw \"\\n%{http_code}\" \\\n    --silent --show-error --max-time 60 \\\n    -H \"authorization: Bearer ${STAGE_D_PROBE_API_KEY}\" \\\n    -H \"content-type: application/json\" \\\n    -d '{\"model\":\"trustedrouter/monitor\",\"messages\":[{\"role\":\"user\",\"content\":\"reply exactly PONG\"}],\"max_tokens\":32}' \\\n    https://api.quillrouter.com/v1/chat/completions || true)\n  code=$(echo \"$response\" | tail -n1)\n  echo \"attempt ${attempt}: HTTP ${code}\"\n  if [ \"$code\" = \"200\" ]; then\n    echo \"smoke ok \u2014 synthetic monitor route live on prod\"\n    exit 0\n  fi\n  sleep 5\ndone\necho \"smoke didn't observe a 200 within bounded retry window\"\n# exit 0 \u2014 non-blocking\n",
+   "timeout-minutes": 5
+  },
+  {
+   "env": {
+    "QUILL_API_HOST": "api.trustedrouter.com",
+    "QUILL_DNS_ZONE": "trustedrouter-com",
+    "QUILL_PUBLISH_REGIONAL": "1",
+    "QUILL_REGIONAL_SUFFIX": "quillrouter.com",
+    "QUILL_REGIONAL_ZONE": "quillrouter-com",
+    "TR_ROLLOUT_SECONDARY_REGIONS": "europe-west4 us-east4 us-west1",
+    "TR_ROLLOUT_STATE_DIR": "${{ runner.temp }}/tr-rollout-state"
+   },
+   "if": "always()",
+   "name": "Clear healthy rollout-created canonical drains",
+   "run": "bash tools/cleanup-enclave-rollout-drains.sh",
+   "timeout-minutes": 5
+  }
+ ],
+ "timeout-minutes": 360
+}

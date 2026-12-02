@@ -1,0 +1,154 @@
+# Operator-dispatched. Changes the DNS reconciler's gateway load balancer
+# setting (tools/reconcile-enclave-dns.py, docs/runbooks/gateway-balancer.md):
+#
+#   off    the API names resolve to attested instance addresses, as they
+#          always have. Never refused.
+#   mixed  the balancer's address beside them. Refused unless the reconciler's
+#          own preflight passes (below).
+#   only   REFUSED here. See the first step.
+#
+# The way BACK does not need this workflow, and must not wait for it: it shares
+# the deploy's concurrency group, so behind a rollout it queues for hours.
+# `--set-balancer-mode off` from any checkout takes effect at the next
+# reconcile pass; the runbook has the command.
+#
+# It shares that concurrency group so that it never runs while a rollout, a
+# stockout relief or the scheduled DNS workflow is touching the same groups
+# and records.
+#
+# What `mixed` needs before the reconciler will write it (it checks all of
+# this itself, and leaves the setting as it was if any of it fails):
+#   - no rollout drain is set;
+#   - quill-router's Terraform leaves the balancer's backends alone (the
+#     backend service's description carries the marker that change adds);
+#   - every region's two newest instance templates carry an image marked as
+#     reading the balancer's PROXY line, so that a rollback cannot restore
+#     one that closes every balancer connection;
+#   - the balancer is publishable now: every proxy writes the PROXY line, a
+#     probe that sends its own line is refused, every instance behind it
+#     attests, and attestation through its address passes.
+#
+# After the write this run makes one reconcile pass, copies the result to the
+# backup domains, and waits for the scheduled reconciler job to report the new
+# setting. If any of that fails it sets `off` again.
+#
+# This workflow must be admitted by the workload identity provider before it
+# can authenticate (quill-router infra/gcp_wif.tf).
+name: Set gateway balancer mode
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "off (instance addresses), mixed (the balancer beside them), only (refused)"
+        required: true
+        type: choice
+        options: ["off", "mixed", "only"]
+
+concurrency:
+  group: deploy-enclave-gcp
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  id-token: write # Workload Identity Federation
+  contents: read
+
+env:
+  QUILL_NYTE_API_ALIASES_ENABLED: "1"
+  QUILL_CANONICAL_GEO: ${{ vars.QUILL_CANONICAL_GEO || '0' }}
+  QUILL_GEO_HEALTH_CHECK: ${{ vars.QUILL_GEO_HEALTH_CHECK }}
+  MODE: ${{ inputs.mode }}
+  QUILL_API_HOST: api.trustedrouter.com
+  QUILL_DNS_ZONE: trustedrouter-com
+
+jobs:
+  set-mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Before anything authenticates. Nothing in this repository may set
+      # `only` yet; lifting this is a reviewed change, not an input.
+      - name: Refuse only
+        if: ${{ inputs.mode == 'only' }}
+        timeout-minutes: 1
+        run: |
+          echo "::error::only is refused. Two things have to change first: (1) the control plane collects receipt keys from one target per address of the canonical name, so with the balancer's address alone it would collect one instance's key per run; (2) no region can be tested through the balancer before it takes balancer traffic. See docs/runbooks/gateway-balancer.md."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+      - name: Authenticate to GCP via WIF
+        timeout-minutes: 2
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        timeout-minutes: 3
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        timeout-minutes: 2
+      - name: Authenticate to AWS for backup-domain DNS
+        timeout-minutes: 2
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/aws-credentials@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      # Refuses, and leaves the setting as it was, unless every precondition
+      # above holds. `off` is never refused.
+      - name: Set the mode
+        id: set
+        timeout-minutes: 8
+        run: uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode "${MODE}"
+
+      - name: Reconcile DNS under the new setting
+        timeout-minutes: 5
+        env:
+          QUILL_RECONCILE_APPLY: "1"
+          QUILL_CANONICAL_DNS_MIRRORS: quillrouter-com:api.quillrouter.com.
+          QUILL_PUBLISH_REGIONAL: "1"
+          QUILL_REGIONAL_ZONE: quillrouter-com
+          QUILL_REGIONAL_SUFFIX: quillrouter.com
+        run: |
+          uv run --script tools/reconcile-enclave-dns.py --apply
+          python3 tools/sync-route53-api-aliases.py --apply
+
+      # The scheduled job is the writer that runs every two minutes from its
+      # own image. It must be reading the new setting, or the two writers
+      # would rewrite the records against each other. Its log line names the
+      # setting it read; an image from before the setting existed refuses the
+      # record and logs no such line.
+      - name: Wait for the scheduled reconciler to report the new setting
+        if: ${{ inputs.mode != 'off' }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for attempt in $(seq 1 12); do
+            found="$(gcloud logging read \
+              "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"enclave-dns-reconciler\" AND timestamp>=\"${since}\" AND (textPayload:\"reconcile: balancer setting is ${MODE}\" OR textPayload:\"reconcile: BALANCER WITHDRAWN (setting ${MODE})\")" \
+              --project=quill-cloud-proxy --limit=1 --format='value(timestamp)' || true)"
+            if [ -n "${found}" ]; then
+              echo "the scheduled reconciler read the setting ${MODE} at ${found}"
+              exit 0
+            fi
+            echo "no pass of the scheduled reconciler under ${MODE} yet (${attempt}/12)"
+            sleep 30
+          done
+          echo "::error::the scheduled reconciler did not report the setting ${MODE} within six minutes"
+          exit 1
+
+      - name: Set off again after a failure
+        if: ${{ failure() && inputs.mode != 'off' && steps.set.outcome == 'success' }}
+        timeout-minutes: 8
+        env:
+          QUILL_RECONCILE_APPLY: "1"
+          QUILL_CANONICAL_DNS_MIRRORS: quillrouter-com:api.quillrouter.com.
+          QUILL_PUBLISH_REGIONAL: "1"
+          QUILL_REGIONAL_ZONE: quillrouter-com
+          QUILL_REGIONAL_SUFFIX: quillrouter.com
+        run: |
+          uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off
+          uv run --script tools/reconcile-enclave-dns.py --apply
+          python3 tools/sync-route53-api-aliases.py --apply

@@ -40,7 +40,11 @@ Capture current traffic. The primary record is now **`api.trustedrouter.com`**
 (A, reconciler-managed, zone `trustedrouter-com`); `api.quillrouter.com` is its
 permanent A-record mirror in `quillrouter-com`. With `QUILL_CANONICAL_GEO=1`,
 both use GEO routing: `dig` shows only the resolver/client location's answer,
-not the whole fleet. Inspect `--format=json` for all GEO items.
+not the whole fleet. Inspect `--format=json` for all GEO items. The answers are
+the gateways' own addresses. They would include, or be, the gateway load
+balancer's address only if the reconciler's balancer setting were not `off`
+([gateway-balancer.md](./gateway-balancer.md)); then smoke the instances by the
+per-region names or by the instance list below, not by this answer.
 
 ```bash
 dig @8.8.8.8 +short api.trustedrouter.com A

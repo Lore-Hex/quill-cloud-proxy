@@ -43,7 +43,9 @@ clear_drain() {
 report_uncleared() {
   local region="$1"
   local origin="$2"
-  echo "::error::${region} remains drained (origin ${origin}): clear with \`uv run --script tools/reconcile-enclave-dns.py --clear-drain-region ${region}\` followed by \`uv run --script tools/reconcile-enclave-dns.py --apply\`"
+  # Both variables matter: without them the reconciler reads and writes the
+  # drain record of another name, which no production writer uses.
+  echo "::error::${region} remains drained (origin ${origin}): clear with \`QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com uv run --script tools/reconcile-enclave-dns.py --clear-drain-region ${region}\` followed by the same command with \`--apply\` in place of the flag"
   cleanup_failed=1
 }
 
@@ -128,6 +130,12 @@ while IFS=$'\t' read -r region origin extra; do
   fi
   if ! clear_drain "${region}"; then
     report_uncleared "${region}" "${origin}"
+    continue
+  fi
+  # The region serves again: let go of an autoscaler its rollout suspended.
+  # A group with no autoscaler is read once and left alone.
+  if ! PROJECT_ID="${project}" bash tools/gcp-mig-autoscaler.sh resume "${region}" "${mig}"; then
+    echo "::warning::${region}: drain cleared, but the autoscaler of ${mig} could not be resumed: run bash tools/gcp-mig-autoscaler.sh resume ${region} ${mig}"
   fi
 done <<<"${drains}"
 

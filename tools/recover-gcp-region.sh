@@ -121,6 +121,12 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Hold the group's size still through the rollback and its gates. Failing to
+# do so must not stop the rollback; a group with no autoscaler is read once.
+if ! PROJECT_ID="${project}" bash tools/gcp-mig-autoscaler.sh suspend "${region}" "${mig}"; then
+  echo "::warning::${region}: could not suspend the autoscaler of ${mig}; rolling back anyway" >&2
+fi
+
 echo "${region}: enforcing canonical drain before rollback"
 update_drain set rollout
 reconcile_gcp_dns
@@ -184,4 +190,8 @@ reconcile_gcp_dns
 # rollout's drain finalizer does not touch Route 53.
 sync_backup_dns || echo "::warning::${region}: backup-domain DNS sync failed after recovery; backup names keep excluding ${region} until the next sync" >&2
 recovery_complete=1
+# Only after the rollback is verified and the drain state restored.
+if ! PROJECT_ID="${project}" bash tools/gcp-mig-autoscaler.sh resume "${region}" "${mig}"; then
+  echo "::warning::${region}: rollback verified, but the autoscaler of ${mig} could not be resumed: run bash tools/gcp-mig-autoscaler.sh resume ${region} ${mig}" >&2
+fi
 echo "${region}: previous template restored, attested, and drain state restored to ${final_drain_state}/${final_drain_origin}"

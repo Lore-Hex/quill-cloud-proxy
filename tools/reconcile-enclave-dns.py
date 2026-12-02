@@ -4,18 +4,39 @@
 Why this exists
 ---------------
 The enclave terminates TLS *inside* the Confidential VM so the attestation
-document binds to the live cert. That forbids any L7/proxy load balancer, and
-GCP's L4 passthrough-NLB health check has proven unreliable against the enclave
-(see ENCLAVE_LB_TEARDOWN_HANDOFF). Confidential-VM capacity is also chronically
-scarce, so a design that assumes instant instance replacement is wrong.
+document binds to the live cert. Nothing that ends TLS may stand in front of
+it, and no cloud health check can say what an instance IS: only attestation
+can. Confidential-VM capacity is also chronically scarce, so a design that
+assumes instant instance replacement is wrong.
 
-So instead of a cloud LB, the control plane *is* the load balancer's brain:
-this reconciler probes every enclave instance with the REAL signal — a full
-attestation verification over its serving TLS socket — and publishes only the
-healthy instances into a low-TTL DNS record. Clients hit `api.quillrouter.com`,
-get healthy IPs, and connect directly to an enclave (TLS terminates in-enclave,
-attestation intact). A dead/unhealthy instance is dropped from DNS within a
-reconcile cycle + TTL; the MIG recreates dead VMs; other regions keep serving.
+So the control plane decides membership: this reconciler probes every enclave
+instance with the REAL signal (a full attestation verification over its
+serving TLS socket) and publishes only the healthy instances into a low-TTL
+DNS record. Clients hit `api.quillrouter.com`, get healthy IPs, and connect
+directly to an enclave (TLS terminates in-enclave, attestation intact). A
+dead/unhealthy instance is dropped from DNS within a reconcile cycle + TTL;
+the MIG recreates dead VMs; other regions keep serving.
+
+The gateway load balancer
+-------------------------
+A Google Cloud proxy Network Load Balancer also stands in front of the four
+gateway groups (quill-router infra/gateway_lb.tf and
+docs/design/gateway-load-balancer.md). It relays TCP and holds no key: TLS
+still ends in the workload. It is unpublished: no API name resolves to it, and
+clients are served as described above. Whether its address is ever published
+is this reconciler's setting, carried in the persistent drain record:
+
+  off    (the default, and what a missing record means) this reconciler takes
+         no balancer branch at all: no read, no probe, the records of the
+         paragraphs above.
+  mixed  the balancer's address beside the attested instance addresses.
+  only   the balancer's address alone.
+
+`mixed` and `only` apply to the canonical name and the names derived from it;
+per-region names always keep instance addresses. The balancer's address is
+published under a name only in a pass that verified it (evaluate_balancer and
+BalancerPublisher below); any failure publishes instance addresses, exactly as
+`off` would. Setting, drains and the way back: docs/runbooks/gateway-balancer.md.
 
 It is intentionally NOT in the serving path: if this reconciler stops, DNS
 freezes membership at the last-good set. In GEO mode Cloud DNS independently
@@ -59,6 +80,7 @@ import uuid
 from pathlib import Path
 from typing import Iterator, NamedTuple
 
+import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
 from dns_geo_health import verify_health_check
 
@@ -75,14 +97,26 @@ GCP_ENCLAVE_PENDING_INVENTORY = Path(__file__).with_name(
 )
 
 
-def _inventory_regions(path: Path) -> list[str]:
-    regions: list[str] = []
+def _inventory_entries(path: Path) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         region, separator, mig = line.partition(":")
         if not separator or not region or not mig:
             raise ValueError(f"invalid GCP enclave inventory entry: {line!r}")
-        regions.append(region)
-    return regions
+        entries.append((region, mig))
+    return entries
+
+
+def _inventory_regions(path: Path) -> list[str]:
+    return [region for region, _mig in _inventory_entries(path)]
+
+
+def gcp_enclave_groups() -> dict[str, str]:
+    """region -> managed instance group, for every region either inventory lists."""
+    entries = _inventory_entries(GCP_ENCLAVE_INVENTORY)
+    if GCP_ENCLAVE_PENDING_INVENTORY.exists():
+        entries += _inventory_entries(GCP_ENCLAVE_PENDING_INVENTORY)
+    return dict(entries)
 
 
 def gcp_enclave_regions() -> frozenset[str]:
@@ -282,10 +316,30 @@ _REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
 _DRAIN_VERSION = "v2"
 _LEGACY_DRAIN_VERSION = "v1"
 _DRAIN_ORIGIN_RE = re.compile(r"^(?:operator|rollout:[1-9][0-9]*)$")
+# The drain record also carries the balancer setting (module docstring). `off`
+# is the payload above, byte for byte; `mixed` and `only` are written as
+# `v3;balancer=<mode>;<region>=<origin>;...` (gcp_gateway_balancer.py
+# split_state_payload). Code from before `v3` refuses such a record, so a
+# writer that does not know the balancer writes nothing, and tooling that does
+# not know capacity drains rolls nothing, while the balancer is published.
+BALANCER_MODES = balancer.MODES
+# After a drain takes a region's backend to capacity 0, how long before the
+# drain is recorded and the roll may go on: time for the balancer to stop
+# handing that region new connections. Measured value pending
+# (docs/runbooks/gateway-balancer.md).
+BALANCER_DRAIN_SETTLE_SECONDS = float(
+    os.environ.get("QUILL_BALANCER_DRAIN_SETTLE_SECONDS", "90")
+)
+# Exit status of a pass that found the balancer taking a caller's own PROXY
+# line for its own. Distinct so a job log and a rollout step show it apart.
+BALANCER_EMERGENCY_STATUS = 3
+# Set once a pass has read the balancer's address; log() and the top-level
+# error path replace it in everything they print. Empty with the setting `off`.
+_BALANCER_ADDRESS: str | None = None
 
 
 def log(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
+    print(balancer.redact(msg, _BALANCER_ADDRESS), file=sys.stderr, flush=True)
 
 
 def _storage_access_token() -> str:
@@ -642,8 +696,21 @@ def recent_release_digests() -> list[str]:
     return []
 
 
-def attest(ip: str, digest: str, api_host: str = API_HOST, *, confidential_host: str | None = None) -> bool:
-    """True iff the instance at `ip` passes full attestation for `api_host`."""
+def attest(
+    ip: str,
+    digest: str,
+    api_host: str = API_HOST,
+    *,
+    confidential_host: str | None = None,
+    require_exporter: bool = False,
+) -> bool:
+    """True iff the instance at `ip` passes full attestation for `api_host`.
+
+    `require_exporter` keeps the verifier's exporter channel binding, which
+    instance probes waive (below). The balancer path sets it: there the
+    question is whether TLS ends in the workload or in something in front of
+    it, and a failure only returns the name to instance addresses.
+    """
     try:
         # DNS membership gates on image-digest attestation identity + liveness:
         # a relay cannot forge a Google-signed token carrying an accepted digest
@@ -656,7 +723,7 @@ def attest(ip: str, digest: str, api_host: str = API_HOST, *, confidential_host:
             ["uv", "run", "--script", str(VERIFIER),
              "--api-host", api_host, "--connect-ip", ip,
              "--expect-digest", digest, "--samples", str(ATTESTATION_SAMPLES),
-             "--no-require-exporter-binding",
+             *([] if require_exporter else ["--no-require-exporter-binding"]),
              *(["--require-confidential-host", confidential_host] if confidential_host else [])],
             capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
         )
@@ -732,28 +799,33 @@ def current_dns_txt(zone: str, record: str) -> list[str]:
     return []
 
 
-def parse_drain_rrdatas(rrdatas: list[str]) -> dict[str, str]:
-    """Decode the single versioned TXT value used for persistent drains.
+def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
+    """Decode the single versioned TXT value: (balancer setting, persistent drains).
 
     Version 1 carried only region names. Treat every such entry as an operator
     drain so upgrading this controller can never re-enable an existing drain.
+    Versions 1 and 2 mean the setting is `off`; version 3 names `mixed` or
+    `only`. A missing record is `off` with no drains.
     """
     if not rrdatas:
-        return {}
+        return "off", {}
     if len(rrdatas) != 1:
         raise RuntimeError(
             f"{DRAIN_RECORD} must contain exactly one TXT value, got {len(rrdatas)}"
         )
     payload = rrdatas[0].strip().strip('"')
-    parts = payload.split(";")
-    if not parts or parts[0] not in {_LEGACY_DRAIN_VERSION, _DRAIN_VERSION}:
-        raise RuntimeError(f"{DRAIN_RECORD} has unsupported payload {payload!r}")
+    try:
+        mode, entries = balancer.split_state_payload(payload)
+    except ValueError:
+        raise RuntimeError(
+            f"{DRAIN_RECORD} has unsupported payload {payload!r}"
+        ) from None
 
     drains: dict[str, str] = {}
-    if parts[0] == _LEGACY_DRAIN_VERSION:
-        drains = {part: "operator" for part in parts[1:] if part}
+    if payload.split(";")[0] == _LEGACY_DRAIN_VERSION:
+        drains = {part: "operator" for part in entries if part}
     else:
-        for entry in parts[1:]:
+        for entry in entries:
             if not entry:
                 continue
             region, separator, origin = entry.partition("=")
@@ -775,10 +847,16 @@ def parse_drain_rrdatas(rrdatas: list[str]) -> dict[str, str]:
         raise RuntimeError(
             f"{DRAIN_RECORD} has invalid drain origin(s): {invalid_origins}"
         )
-    return drains
+    return mode, drains
 
 
-def encode_drain_rrdatas(drains: dict[str, str]) -> list[str]:
+def parse_drain_rrdatas(rrdatas: list[str]) -> dict[str, str]:
+    """The persistent drains of the record, whatever setting it carries."""
+    return parse_drain_record(rrdatas)[1]
+
+
+def encode_drain_rrdatas(drains: dict[str, str], mode: str = "off") -> list[str]:
+    """The record's one TXT value. With `off` this is the pre-balancer payload."""
     invalid = sorted(region for region in drains if not _REGION_RE.fullmatch(region))
     if invalid:
         raise ValueError(f"invalid drain region(s): {invalid}")
@@ -790,7 +868,7 @@ def encode_drain_rrdatas(drains: dict[str, str]) -> list[str]:
     if invalid_origins:
         raise ValueError(f"invalid drain origin(s): {invalid_origins}")
     entries = [f"{region}={drains[region]}" for region in sorted(drains)]
-    payload = ";".join([_DRAIN_VERSION, *entries])
+    payload = ";".join([*balancer.state_version(mode), *entries])
     return [f'"{payload}"']
 
 
@@ -820,8 +898,22 @@ def set_dns_txt(zone: str, record: str, rrdatas: list[str]) -> None:
             )
 
 
+# The balancer setting that arrived with the drains persistent_drains() last
+# returned. One record carries both, so one read is one consistent snapshot;
+# a caller reads the drains and then asks observed_balancer_mode().
+_OBSERVED_BALANCER_MODE = "off"
+
+
 def persistent_drains() -> dict[str, str]:
-    return parse_drain_rrdatas(current_dns_txt(DNS_ZONE, DRAIN_RECORD))
+    global _OBSERVED_BALANCER_MODE
+    mode, drains = parse_drain_record(current_dns_txt(DNS_ZONE, DRAIN_RECORD))
+    _OBSERVED_BALANCER_MODE = mode
+    return drains
+
+
+def observed_balancer_mode() -> str:
+    """The setting read by the latest persistent_drains() call."""
+    return _OBSERVED_BALANCER_MODE
 
 
 def persistent_drain_regions() -> set[str]:
@@ -844,7 +936,7 @@ def _describe_drains(drains: dict[str, str]) -> str:
     return ", ".join(f"{region} ({drains[region]})" for region in sorted(drains))
 
 
-def require_drains_unchanged(snapshot: dict[str, str]) -> None:
+def require_drains_unchanged(snapshot: dict[str, str], *, mode: str | None = None) -> None:
     """Re-read the persistent drains and refuse if they differ from `snapshot`.
 
     A pass reads the drains once and then spends tens of seconds attesting
@@ -865,6 +957,11 @@ def require_drains_unchanged(snapshot: dict[str, str]) -> None:
     reading differs from the snapshot, in either direction, the pass writes
     nothing more: it does not know which of its inputs the change invalidated,
     and the next pass, normally the next two-minute tick, reads the new set.
+
+    The same record carries the balancer setting, and the same reasoning
+    holds for it: a pass that decided what to publish under one setting must
+    not write after the setting changed (most of all after an operator set it
+    back to `off`). With `mode` given, a different setting refuses as well.
     """
     current = persistent_drains()
     if current != snapshot:
@@ -872,27 +969,36 @@ def require_drains_unchanged(snapshot: dict[str, str]) -> None:
             "persistent drains changed during this pass: "
             f"{_describe_drains(snapshot)} -> {_describe_drains(current)}"
         )
+    if mode is not None and observed_balancer_mode() != mode:
+        raise DrainsChangedError(
+            "the balancer setting changed during this pass: "
+            f"{mode} -> {observed_balancer_mode()}"
+        )
 
 
 # The snapshot the current pass computed its membership from, while its
 # writes run; None outside a pass (the drain flags, direct callers).
 _PINNED_DRAINS: dict[str, str] | None = None
+# The balancer setting that came with that snapshot.
+_PINNED_MODE: str | None = None
 
 
 @contextlib.contextmanager
-def pinned_drains(snapshot: dict[str, str]) -> Iterator[None]:
+def pinned_drains(snapshot: dict[str, str], *, mode: str | None = None) -> Iterator[None]:
     """Make every membership write in this block re-check `snapshot` first."""
-    global _PINNED_DRAINS
+    global _PINNED_DRAINS, _PINNED_MODE
     _PINNED_DRAINS = dict(snapshot)
+    _PINNED_MODE = mode
     try:
         yield
     finally:
         _PINNED_DRAINS = None
+        _PINNED_MODE = None
 
 
 def _check_pinned_drains() -> None:
     if _PINNED_DRAINS is not None:
-        require_drains_unchanged(_PINNED_DRAINS)
+        require_drains_unchanged(_PINNED_DRAINS, mode=_PINNED_MODE)
 
 
 def update_persistent_drain(
@@ -906,6 +1012,7 @@ def update_persistent_drain(
     if not _DRAIN_ORIGIN_RE.fullmatch(origin):
         raise ValueError(f"invalid drain origin: {origin!r}")
     drains = persistent_drains()
+    mode = observed_balancer_mode()
     if enabled:
         # A rollout must never overwrite an operator's intentional drain.
         # An explicit operator drain, however, takes ownership from a stale
@@ -914,8 +1021,350 @@ def update_persistent_drain(
             drains[region] = origin
     else:
         drains.pop(region, None)
-    set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))
+    if mode == "off":
+        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))
+        return drains
+    # The balancer is published, so "drained" has to mean out of the balancer
+    # too. The order keeps an interruption on the safe side: a region is taken
+    # out of the balancer BEFORE its drain is recorded and put back only AFTER
+    # the drain is cleared, so what a crash can leave is "capacity 0, not
+    # marked drained" (less capacity), never "marked drained, still a target".
+    if enabled:
+        drain_balancer_backend(region)
+    set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains, mode))
+    if not enabled:
+        readmit_balancer_backend(region)
     return drains
+
+
+def drain_balancer_backend(region: str) -> None:
+    """Take `region` out of the balancer: its backend at capacity 0, read back.
+
+    Raises balancer.Unreadable if that cannot be done, before any drain is
+    recorded: the caller's rollout step then fails with nothing rolled.
+    """
+    outcome = balancer.set_capacity(region, 0)
+    if outcome == "absent":
+        log(f"balancer: {region}'s group is not a backend; nothing to take out")
+    elif outcome == "unchanged":
+        log(f"balancer: {region}'s backend is already at capacity 0")
+    else:
+        log(
+            f"balancer: {region}'s backend set to capacity 0; waiting "
+            f"{BALANCER_DRAIN_SETTLE_SECONDS:.0f}s for the balancer to stop "
+            "handing it new connections"
+        )
+        time.sleep(BALANCER_DRAIN_SETTLE_SECONDS)
+
+
+def _warn(message: str) -> None:
+    # A warning annotation in a workflow run; a plain line anywhere else.
+    prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "WARNING: "
+    log(prefix + message)
+
+
+def region_balancer_refusal(region: str) -> str | None:
+    """Why `region` may not take balancer traffic now, or None if it may.
+
+    Every instance the balancer could select there must be one this check
+    reached by address, and must attest an accepted image that CI marked as
+    reading the balancer's PROXY line. An image from before that floor closes
+    every connection from the balancer while its liveness check stays green,
+    so a region rolled back to one stays out of the balancer.
+    """
+    if region in canonical_excluded_regions():
+        return "the region is excluded from canonical traffic"
+    members = balancer.health().get(region)
+    if members is None:
+        return "the balancer reported no health for the region's backend"
+    fleet = {inst["name"]: inst for inst in discover_instances() if inst["region"] == region}
+    if not fleet:
+        return "no running instance with an address was found"
+    unreached = sorted(name for name, _state in members if name not in fleet)
+    if unreached:
+        return f"the balancer lists {unreached}, which could not be reached by address"
+    capable = balancer.capable_digests()
+    accepted = [
+        digest
+        for digest in dict.fromkeys([*trust_digests(), *recent_release_digests()])
+        if digest in capable
+    ]
+    if not accepted:
+        return "no accepted image is marked as reading the balancer's PROXY line"
+    failing = sorted(
+        inst["name"]
+        for inst, ok in _attest_instances(list(fleet.values()), ",".join(accepted))
+        if not ok
+    )
+    if failing:
+        return (
+            f"{failing} do not attest an image marked as reading the balancer's "
+            "PROXY line"
+        )
+    return None
+
+
+def readmit_balancer_backend(region: str) -> None:
+    """Return `region` to the balancer after its drain was cleared, if it may go.
+
+    Never raises: the drain is already cleared, the region is back in DNS by
+    instance address, and a backend left at capacity 0 is out of the balancer,
+    which is the safe side. Repeating --clear-drain-region tries again.
+    """
+    try:
+        refusal = region_balancer_refusal(region)
+        if refusal is None:
+            outcome = balancer.set_capacity(region, 1)
+            if outcome == "absent":
+                log(f"balancer: {region}'s group is not a backend; nothing to put back")
+            else:
+                log(f"balancer: {region}'s backend is at capacity 1")
+            return
+    except SystemExit as exc:
+        refusal = f"the check could not finish ({exc})"
+    except (balancer.Unreadable, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        refusal = f"the check or the change could not finish ({exc})"
+    _warn(
+        f"balancer: {region} stays OUT of the balancer (backend at capacity 0): "
+        f"{refusal}. It is served by instance address meanwhile. "
+        f"--clear-drain-region {region} tries again; see "
+        "docs/runbooks/gateway-balancer.md"
+    )
+
+
+class BalancerVerdict(NamedTuple):
+    """What one pass established about the balancer (preconditions P1 to P5)."""
+
+    eligible: bool
+    reasons: tuple[str, ...]
+    # The balancer completed a handshake that followed a caller's PROXY line.
+    emergency: bool
+    # A region that must not get canonical traffic is still a balancer target.
+    inconsistent: bool
+    address: str | None
+    # The instances the balancer may select, each attested by address this pass.
+    targets: tuple[dict, ...]
+    # The digests a balancer target may attest, comma separated.
+    capable: str
+
+
+def evaluate_balancer(
+    results: list[tuple[dict, bool]],
+    allowed: list[str],
+    excluded: set[str],
+) -> BalancerVerdict:
+    """Decide whether this pass may publish the balancer's address at all.
+
+    `results` is the fleet's attestation by address, `allowed` the digests it
+    was accepted against, `excluded` the regions that must get no canonical
+    traffic (drained, pending, excluded by configuration). Everything must
+    hold; any reason at all means instance addresses are published instead.
+
+      P1  GEO routing is off (the combination is refused, not designed).
+      P2  The address reads back; every target TCP proxy writes the PROXY
+          line and ours fronts our backend service; the backend service is
+          marked as one whose capacity the rollout owns.
+      P3  Every backend is a gateway group of the inventory, and a region in
+          `excluded` is at capacity 0.
+      P4  Every instance the balancer lists behind a backend with capacity
+          above 0 was reached by address and attests an image marked as
+          reading the PROXY line; at least MIN_HEALTHY of them are healthy.
+      P5  A plain handshake through the address completes, and one that
+          follows a PROXY line of our own does not.
+    """
+    global _BALANCER_ADDRESS
+    reasons: list[str] = []
+    emergency = inconsistent = False
+    address: str | None = None
+    targets: list[dict] = []
+    capable_list: list[str] = []
+
+    def verdict() -> BalancerVerdict:
+        return BalancerVerdict(
+            eligible=not reasons,
+            reasons=tuple(reasons),
+            emergency=emergency,
+            inconsistent=inconsistent,
+            address=address,
+            targets=tuple(targets),
+            capable=",".join(capable_list),
+        )
+
+    if CANONICAL_GEO:
+        reasons.append("GEO routing is on; the balancer is not published together with it")
+    try:
+        address = balancer.address()
+        _BALANCER_ADDRESS = address
+    except balancer.Unreadable as exc:
+        reasons.append(str(exc))
+    # The alarm first, so that no other read can keep it from being raised.
+    if address is not None:
+        if balancer.spoof_handshake(address, API_HOST.rstrip(".")):
+            emergency = True
+            reasons.append("the gateway path check failed (B7)")
+        elif not balancer.control_handshake(address, API_HOST.rstrip(".")):
+            reasons.append("a plain TLS handshake through the balancer did not complete")
+    try:
+        balancer.require_proxies_write_the_line()
+    except (balancer.Refused, balancer.Unreadable) as exc:
+        reasons.append(str(exc))
+    try:
+        service = balancer.backend_service()
+        backends = balancer.backends(service)
+        members = balancer.health()
+        capable = balancer.capable_digests()
+    except balancer.Unreadable as exc:
+        reasons.append(str(exc))
+        return verdict()
+    if not balancer.capacity_is_owned_by_the_rollout(service):
+        reasons.append(
+            "the backend service is not marked as one whose backends Terraform "
+            f"leaves alone ({balancer.CAPACITY_OWNER_MARKER} in its description)"
+        )
+
+    groups = gcp_enclave_groups()
+    known = known_enclave_regions()
+    serving: list[balancer.Backend] = []
+    for backend in backends:
+        if backend.region not in known or groups.get(backend.region) != backend.group:
+            reasons.append(
+                f"backend {backend.group} in {backend.region} is not a gateway group "
+                "of the inventory"
+            )
+        elif backend.capacity is None:
+            reasons.append(f"{backend.region}'s backend has no readable capacity")
+        elif backend.region in excluded:
+            if backend.capacity != 0:
+                inconsistent = True
+                reasons.append(
+                    f"{backend.region} must get no canonical traffic (drained, pending "
+                    f"or excluded) but its backend is at capacity {backend.capacity:g}"
+                )
+        elif backend.capacity > 0:
+            serving.append(backend)
+        else:
+            log(
+                f"reconcile: balancer: {backend.region} is not drained but its backend "
+                f"is at capacity 0, so it is out of the balancer; --clear-drain-region "
+                f"{backend.region} re-admits it"
+            )
+
+    attested = {inst["name"]: (inst, ok) for inst, ok in results}
+    healthy = 0
+    for backend in serving:
+        if backend.region not in members:
+            reasons.append(f"the balancer reported no health for {backend.region}'s backend")
+            continue
+        for name, state in members[backend.region]:
+            found = attested.get(name)
+            if found is None:
+                reasons.append(
+                    f"balancer target {name} in {backend.region} was not reached by "
+                    "address (not running, no external address, or not a gateway instance)"
+                )
+            elif not found[1]:
+                reasons.append(f"balancer target {name} in {backend.region} does not attest")
+            else:
+                targets.append(found[0])
+                healthy += state == "HEALTHY"
+
+    capable_list = [digest for digest in allowed if digest in capable]
+    if not capable_list:
+        reasons.append("no accepted image is marked as reading the balancer's PROXY line")
+    elif targets and capable_list != list(allowed):
+        # An accepted image predates the floor. Each target has to prove it
+        # runs one that does not.
+        for inst, ok in _attest_instances(targets, ",".join(capable_list)):
+            if not ok:
+                reasons.append(
+                    f"balancer target {inst['name']} in {inst['region']} runs an image "
+                    "from before the gateway read the balancer's PROXY line"
+                )
+    if healthy < MIN_HEALTHY:
+        reasons.append(
+            f"only {healthy} attested, healthy instance(s) stand behind the balancer "
+            f"(< MIN_HEALTHY={MIN_HEALTHY})"
+        )
+    return verdict()
+
+
+class BalancerPublisher:
+    """What a pass publishes of the balancer, name by name.
+
+    The balancer's address goes under a name only if the pass-wide verdict
+    holds and, for that name:
+
+      Q1  every balancer target is in the name's own qualified instance set
+          (the probe each name already has), and
+      Q2  attestation THROUGH the balancer's address passes for every server
+          name the verdict covers: the image is one marked as reading the
+          PROXY line, the certificate and nonce are bound, debug is off, and
+          the exporter channel binding holds (TLS ends in the workload).
+
+    Anything else returns the name's instance set unchanged, which is what
+    `off` publishes.
+    """
+
+    def __init__(self, mode: str, verdict: BalancerVerdict) -> None:
+        self.mode = mode
+        self.verdict = verdict
+        self.withdrawn: list[str] = list(verdict.reasons)
+        self.published: list[str] = []
+        self._through: dict[tuple[str, str | None], bool] = {}
+
+    @property
+    def eligible(self) -> bool:
+        return not self.withdrawn
+
+    def _attests_through(self, host: str, confidential_host: str | None) -> bool:
+        key = (host, confidential_host)
+        if key not in self._through:
+            assert self.verdict.address is not None
+            self._through[key] = attest(
+                self.verdict.address,
+                self.verdict.capable,
+                api_host=host,
+                confidential_host=confidential_host,
+                require_exporter=True,
+            )
+        return self._through[key]
+
+    def require_canonical(self, host: str) -> None:
+        """The canonical name's own check through the balancer decides for every name."""
+        if self.eligible and not self._attests_through(host, None):
+            self.withdrawn.append(f"attestation through the balancer failed for {host}")
+
+    def addresses(
+        self,
+        label: str,
+        hosts: list[str],
+        qualified_ips: list[str],
+        *,
+        confidential: bool = False,
+    ) -> list[str]:
+        """What to publish for a name whose attested instance set is `qualified_ips`."""
+        if not self.eligible:
+            return qualified_ips
+        outside = sorted({inst["name"] for inst in self.verdict.targets
+                          if inst["ip"] not in qualified_ips})
+        if outside:
+            log(
+                f"reconcile: balancer: not published under {label}: balancer "
+                f"target(s) {outside} did not qualify for it; publishing instance addresses"
+            )
+            return qualified_ips
+        for host in hosts:
+            if not self._attests_through(host, host if confidential else None):
+                log(
+                    f"reconcile: balancer: not published under {label}: attestation "
+                    f"through the balancer failed for {host}; publishing instance addresses"
+                )
+                return qualified_ips
+        self.published.append(label)
+        assert self.verdict.address is not None
+        if self.mode == "only":
+            return [self.verdict.address]
+        return sorted({*qualified_ips, self.verdict.address})
 
 
 def replace_cname_with_ips(
@@ -1224,7 +1673,13 @@ def provision_challenge_delegations(zone_hosts, *, apply: bool) -> None:
             )
 
 
-def reconcile_nyte(healthy: list[dict], digest: str, *, apply: bool) -> None:
+def reconcile_nyte(
+    healthy: list[dict],
+    digest: str,
+    *,
+    apply: bool,
+    publisher: BalancerPublisher | None = None,
+) -> None:
     """Qualify NYTE independently so its rollout cannot remove existing TR hosts.
 
     Each alias needs its own public certificate and channel-bound attestation;
@@ -1248,7 +1703,12 @@ def reconcile_nyte(healthy: list[dict], digest: str, *, apply: bool) -> None:
         ips = sorted({ip for name, ip, ok in results if name == host and ok})
         record = host + "."
         if ips:
-            reconcile_dns_record(NYTE_API_ZONE, record, ips, apply=apply, label="NYTE API")
+            publish = ips
+            if publisher is not None:
+                publish = publisher.addresses(
+                    f"NYTE {host}", [host], ips, confidential=host == NYTE_API_HOSTS[1],
+                )
+            reconcile_dns_record(NYTE_API_ZONE, record, publish, apply=apply, label="NYTE API")
         elif current_dns_ips(NYTE_API_ZONE, record):
             log(f"reconcile: NYTE {record} has no qualified instances; removing A record")
             if apply:
@@ -1282,7 +1742,14 @@ def provision_confidential_challenge_delegation(*, apply: bool) -> None:
         )
 
 
-def reconcile_confidential(healthy: list[dict], digest: str, *, apply: bool, trusted_only: bool = False) -> None:
+def reconcile_confidential(
+    healthy: list[dict],
+    digest: str,
+    *,
+    apply: bool,
+    trusted_only: bool = False,
+    publisher: BalancerPublisher | None = None,
+) -> None:
     """Never mirror old attested binaries that lack confidential-host enforcement.
 
     Rollout drains also apply here. Unlike the general liveness records, an
@@ -1308,10 +1775,15 @@ def reconcile_confidential(healthy: list[dict], digest: str, *, apply: bool, tru
     failed = {ip for ip, ok in eligible if not ok}
     ips = sorted({ip for ip, ok in eligible if ok} - failed)
     log(f"reconcile: {tier} readiness qualified={len(ips)}/{len(healthy)}")
+    publish = ips
+    if publisher is not None and ips:
+        # One verdict for the tier: a gateway qualifies only if it passes every
+        # host of the tier, and so does the balancer.
+        publish = publisher.addresses(f"{tier} names", list(hosts), ips, confidential=True)
     for zone, name in zones:
         record = name + "."
         if ips:
-            reconcile_dns_record(zone, record, ips, apply=apply, label=f"{tier}-only")
+            reconcile_dns_record(zone, record, publish, apply=apply, label=f"{tier}-only")
         elif current_dns_ips(zone, record):
             log(f"reconcile: {tier}-only {record} has no qualified instances; removing A record")
             if apply:
@@ -1325,12 +1797,19 @@ def reconcile_confidential(healthy: list[dict], digest: str, *, apply: bool, tru
         log(f"reconcile: ERROR: no policy-qualified {tier} gateway; {tier} DNS remains fail-closed")
 
 
-def reconcile_trusted(healthy: list[dict], signed_digests: list[str], *, apply: bool) -> None:
+def reconcile_trusted(
+    healthy: list[dict],
+    signed_digests: list[str],
+    *,
+    apply: bool,
+    publisher: BalancerPublisher | None = None,
+) -> None:
     if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
         return
     if not signed_digests:
         raise RuntimeError("no approved gateway digest available for Trusted API verification")
-    reconcile_confidential(healthy, ",".join(signed_digests), apply=apply, trusted_only=True)
+    extra = {} if publisher is None else {"publisher": publisher}
+    reconcile_confidential(healthy, ",".join(signed_digests), apply=apply, trusted_only=True, **extra)
 
 
 def provision_trusted_delegations(*, apply: bool) -> None:
@@ -1439,6 +1918,194 @@ def reconcile_regional(
             log(f"  regional {record} APPLIED")
 
 
+def log_balancer_verdict(publisher: BalancerPublisher) -> None:
+    """One line per pass for monitoring; alert policies match the two prefixes."""
+    verdict = publisher.verdict
+    if verdict.emergency:
+        # Terse on purpose: a rollout's and the five-minute workflow's logs
+        # are public. The runbook says what B7 is.
+        log(
+            "reconcile: EMERGENCY gateway path check failed (B7); see "
+            "docs/runbooks/gateway-balancer.md"
+        )
+    if publisher.eligible:
+        log(
+            f"reconcile: balancer setting is {publisher.mode}; verified with "
+            f"{len(verdict.targets)} attested instance(s) behind it"
+        )
+    else:
+        log(
+            f"reconcile: BALANCER WITHDRAWN (setting {publisher.mode}): "
+            + "; ".join(publisher.withdrawn)
+            + ". Publishing instance addresses."
+        )
+
+
+def assess_balancer(mode: str) -> BalancerPublisher:
+    """Attest the fleet and evaluate the balancer outside a pass. Writes nothing."""
+    trusted = trust_digests()
+    fleet = discover_instances()
+    if not fleet:
+        sys.exit("[FAIL] no running enclave instances discovered")
+    results, allowed = attest_fleet_with_release_fallback(fleet, trusted)
+    excluded = canonical_excluded_regions() | set(persistent_drains())
+    publisher = BalancerPublisher(mode, evaluate_balancer(results, allowed, excluded))
+    publisher.require_canonical(API_HOST.rstrip("."))
+    return publisher
+
+
+def report_balancer_status() -> int:
+    """--balancer-status: could the balancer be published now, and if not, why."""
+    persistent_drains()
+    mode = observed_balancer_mode()
+    publisher = assess_balancer("mixed" if mode == "off" else mode)
+    print(f"balancer setting: {mode}")
+    if publisher.eligible:
+        print(
+            "the balancer could be published under the canonical name now: "
+            f"{len(publisher.verdict.targets)} attested instance(s) behind it"
+        )
+        return 0
+    print("the balancer could not be published now:")
+    for reason in publisher.withdrawn:
+        print("  - " + balancer.redact(reason, _BALANCER_ADDRESS))
+    return 1
+
+
+# Why nothing in this change may set `only`. Lifting it is a reviewed change.
+ONLY_BLOCKERS = (
+    "refusing --set-balancer-mode only. Two things have to change first, in a "
+    "reviewed change: (1) the control plane collects receipt keys from one "
+    "target per address of the canonical name, so with the balancer's address "
+    "alone it would collect one instance's key per run; (2) no region can be "
+    "tested through the balancer before it takes balancer traffic. See "
+    "docs/runbooks/gateway-balancer.md."
+)
+_TEMPLATE_IMAGE_KEY = "tee-image-reference"
+
+
+def _template_image_digest(template: dict) -> str | None:
+    items = ((template.get("properties") or {}).get("metadata") or {}).get("items") or []
+    references = [item.get("value") for item in items
+                  if isinstance(item, dict) and item.get("key") == _TEMPLATE_IMAGE_KEY]
+    if len(references) != 1 or not isinstance(references[0], str):
+        return None
+    reference = references[0]
+    pinned = re.search(r"@(sha256:[0-9a-f]{64})$", reference)
+    if pinned:
+        return pinned.group(1)
+    described = balancer.gcloud_json(["artifacts", "docker", "images", "describe", reference])
+    digest = (described.get("image_summary") or {}).get("digest") if isinstance(described, dict) else None
+    return digest if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
+
+
+def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
+    """Regions where rolling back one release would restore an image from before the floor.
+
+    A region's two newest instance templates are what it runs and what the
+    runbooks' "previous template" rollback would restore. Both must carry an
+    image CI marked as reading the balancer's PROXY line.
+    """
+    capable = balancer.capable_digests()
+    refusals: list[str] = []
+    for backend in backends:
+        prefix = backend.group.replace("quill-enclave-mig-", "quill-enclave-tpl-", 1)
+        if prefix == backend.group:
+            refusals.append(f"{backend.region}: cannot name the templates of {backend.group}")
+            continue
+        templates = balancer.gcloud_json([
+            "compute", "instance-templates", "list",
+            "--filter", f"name~^{prefix}-[0-9]+$",
+            "--sort-by=~creationTimestamp", "--limit", "2",
+        ])
+        if not isinstance(templates, list) or not templates:
+            refusals.append(f"{backend.region}: no instance template was found")
+            continue
+        for template in templates:
+            name = template.get("name") if isinstance(template, dict) else None
+            digest = _template_image_digest(template) if isinstance(template, dict) else None
+            if digest is None or digest not in capable:
+                refusals.append(
+                    f"{backend.region}: template {name} carries an image that is not "
+                    "marked as reading the balancer's PROXY line, and a rollback "
+                    "could restore it"
+                )
+    return refusals
+
+
+def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
+    """--set-balancer-mode. `off` is never refused; the others must earn it."""
+    drains = persistent_drains()
+    current = observed_balancer_mode()
+    if target == "off":
+        # The way back. No precondition, no lease, no capacity change: the
+        # record becomes the pre-balancer payload and the next pass publishes
+        # instance addresses.
+        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))
+        log(
+            f"balancer setting: {current} -> off. The next pass publishes instance "
+            "addresses. Backend capacities were left as they are."
+        )
+        return 0
+    if target == "only" and not override_only:
+        log(ONLY_BLOCKERS)
+        return 1
+
+    refusals: list[str] = []
+    rolling = sorted(region for region, origin in drains.items() if origin != "operator")
+    if rolling:
+        refusals.append(
+            f"a rollout drain is set for {rolling}: a rollout is running, or left "
+            "a region unverified"
+        )
+    if CANONICAL_GEO:
+        refusals.append("GEO routing is on; the balancer is not published together with it")
+    backends: list[balancer.Backend] = []
+    try:
+        service = balancer.backend_service()
+        backends = balancer.backends(service)
+        if not balancer.capacity_is_owned_by_the_rollout(service):
+            refusals.append(
+                "the backend service is not marked as one whose backends Terraform "
+                f"leaves alone ({balancer.CAPACITY_OWNER_MARKER} in its description): "
+                "an apply of quill-router's infra root during a roll would put a "
+                "drained region's capacity back"
+            )
+        refusals += rollback_template_refusals(backends)
+    except balancer.Unreadable as exc:
+        refusals.append(str(exc))
+    if refusals:
+        log(f"balancer setting unchanged ({current}); nothing was changed:")
+        for refusal in refusals:
+            log(f"  - {refusal}")
+        return 1
+
+    # Capacities follow the drain set from here on. They may have drifted
+    # while the setting was `off`, when drains do not touch them.
+    excluded = canonical_excluded_regions() | set(drains)
+    try:
+        for backend in backends:
+            wanted = 0 if backend.region in excluded else 1
+            outcome = balancer.set_capacity(backend.region, wanted)
+            log(f"balancer: {backend.region}'s backend capacity {wanted} ({outcome})")
+    except balancer.Unreadable as exc:
+        log(f"balancer setting unchanged ({current}): {exc}")
+        return 1
+    publisher = assess_balancer(target)
+    log_balancer_verdict(publisher)
+    if not publisher.eligible:
+        log(f"balancer setting unchanged ({current}): the balancer is not publishable now")
+        return 1
+    try:
+        require_drains_unchanged(drains, mode=current)
+    except DrainsChangedError as exc:
+        log(f"balancer setting unchanged ({current}): {exc}")
+        return 1
+    set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains, target))
+    log(f"balancer setting: {current} -> {target}")
+    return 0
+
+
 def _main_unlocked() -> int:
     ap = argparse.ArgumentParser()
     g = ap.add_mutually_exclusive_group()
@@ -1459,6 +2126,26 @@ def _main_unlocked() -> int:
         "--list-drain-regions",
         action="store_true",
         help="print REGION<TAB>ORIGIN for the persistent drain set",
+    )
+    g.add_argument(
+        "--balancer-mode",
+        action="store_true",
+        help="print the balancer setting (off, mixed or only)",
+    )
+    g.add_argument(
+        "--balancer-status",
+        action="store_true",
+        help="evaluate whether the balancer could be published now; change nothing",
+    )
+    g.add_argument(
+        "--set-balancer-mode",
+        choices=BALANCER_MODES,
+        help="change the balancer setting (off is never refused)",
+    )
+    ap.add_argument(
+        "--override-only-blockers",
+        action="store_true",
+        help="with --set-balancer-mode only: proceed although its blockers stand",
     )
     ap.add_argument(
         "--drain-origin",
@@ -1490,11 +2177,17 @@ def _main_unlocked() -> int:
             if args.github_run_id:
                 ap.error("--github-run-id requires --drain-origin=rollout")
             origin = "operator"
-        drains = update_persistent_drain(
-            args.set_drain_region,
-            enabled=True,
-            origin=origin,
-        )
+        try:
+            drains = update_persistent_drain(
+                args.set_drain_region,
+                enabled=True,
+                origin=origin,
+            )
+        except balancer.Unreadable as exc:
+            sys.exit(
+                f"[FAIL] {args.set_drain_region} could not be taken out of the "
+                f"balancer, so its drain was not recorded: {exc}"
+            )
         log(
             "persistent canonical drains: "
             + ", ".join(f"{region} ({drains[region]})" for region in sorted(drains))
@@ -1532,6 +2225,18 @@ def _main_unlocked() -> int:
         ap.error("--regions-only requires --list-drain-regions")
     if args.drain_origin != "operator" or args.github_run_id:
         ap.error("--drain-origin/--github-run-id require --set-drain-region")
+    if args.override_only_blockers and args.set_balancer_mode != "only":
+        ap.error("--override-only-blockers requires --set-balancer-mode only")
+    if args.balancer_mode:
+        persistent_drains()
+        print(observed_balancer_mode())
+        return 0
+    if args.balancer_status:
+        return report_balancer_status()
+    if args.set_balancer_mode:
+        return set_balancer_mode(
+            args.set_balancer_mode, override_only=args.override_only_blockers
+        )
 
     # DNS membership is gated first on the signed trust digest set. Artifact
     # Registry is a recovery-only fallback: consult it only when a live instance
@@ -1578,12 +2283,23 @@ def _main_unlocked() -> int:
     # (pinned_drains -> _check_pinned_drains); a pass whose snapshot went
     # stale stops there.
     persistent = persistent_drains()
+    balancer_mode = observed_balancer_mode()
     persistent_excludes = set(persistent)
     canonical_excludes = canonical_excluded_regions() | persistent_excludes
     canonical_healthy = [
         i for i in healthy if i["region"] not in canonical_excludes
     ]
     healthy_ips = sorted({i["ip"] for i in canonical_healthy})
+    # With the setting `off` nothing below knows a balancer exists: no read,
+    # no probe, no extra argument, the records of every pass before it.
+    publisher: BalancerPublisher | None = None
+    if balancer_mode != "off":
+        publisher = BalancerPublisher(
+            balancer_mode, evaluate_balancer(results, allowed, canonical_excludes)
+        )
+        publisher.require_canonical(API_HOST.rstrip("."))
+        log_balancer_verdict(publisher)
+    with_publisher = {} if publisher is None else {"publisher": publisher}
     regions = sorted(by_region)
     log(f"reconcile: {len(healthy_ips)} healthy across {len(regions)} regions {regions}")
     if GCP_ENCLAVE_PENDING_REGIONS:
@@ -1606,20 +2322,20 @@ def _main_unlocked() -> int:
         )
 
     try:
-        with pinned_drains(persistent):
+        with pinned_drains(persistent, mode=balancer_mode):
             try:
-                reconcile_nyte(canonical_healthy, digest, apply=args.apply)
+                reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: NYTE membership update failed: {exc}")
             try:
-                reconcile_confidential(canonical_healthy, digest, apply=args.apply)
+                reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: confidential membership update failed: {exc}")
 
             try:
-                reconcile_trusted(canonical_healthy, trusted, apply=args.apply)
+                reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: Trusted membership update failed: {exc}")
@@ -1627,6 +2343,15 @@ def _main_unlocked() -> int:
             if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                          "refusing to shrink DNS — leaving last-good record in place")
+            # The floor above counts attested instances, not addresses in the
+            # record, so it holds in every setting: the balancer's address
+            # alone is a record of one, published only with MIN_HEALTHY
+            # attested, healthy instances behind it (evaluate_balancer).
+            canonical_ips = healthy_ips
+            if publisher is not None:
+                canonical_ips = publisher.addresses(
+                    "canonical", [API_HOST.rstrip(".")], healthy_ips,
+                )
 
             geo_degraded = False
             if CANONICAL_GEO:
@@ -1644,7 +2369,7 @@ def _main_unlocked() -> int:
             reconcile_canonical_record(
                 DNS_ZONE,
                 RECORD,
-                healthy_ips,
+                canonical_ips,
                 canonical_healthy,
                 apply=args.apply,
                 label="canonical",
@@ -1654,7 +2379,7 @@ def _main_unlocked() -> int:
                 reconcile_canonical_record(
                     mirror_zone,
                     mirror_record,
-                    healthy_ips,
+                    canonical_ips,
                     canonical_healthy,
                     apply=args.apply,
                     label="compatibility mirror",
@@ -1669,16 +2394,48 @@ def _main_unlocked() -> int:
                     drained_regions=persistent_excludes,
                 )
     except DrainsChangedError as exc:
-        log(
-            f"reconcile: REFUSED: {exc}. A drain was set or cleared after this "
-            "pass read the drain set, so nothing more is written from that "
-            "snapshot; the next pass reads the new set."
-        )
+        if "balancer setting" in str(exc):
+            log(
+                f"reconcile: REFUSED: {exc}. Nothing more is written from the "
+                "old setting; the next pass reads the new one."
+            )
+        else:
+            log(
+                f"reconcile: REFUSED: {exc}. A drain was set or cleared after this "
+                "pass read the drain set, so nothing more is written from that "
+                "snapshot; the next pass reads the new set."
+            )
         # Raised, not returned: main() turns it into exit 1 after the lease
         # has been released through its failure path.
         raise
     # Surface failures to monitoring, but only after ordinary DNS is reconciled.
+    if publisher is not None:
+        # A balancer that was not published is not a failed pass: instance
+        # addresses went out, as they would with `off`, and the withdrawal
+        # line above is what monitoring reads. Two findings do fail it, and
+        # with it a rollout step that ran it: the balancer taking a caller's
+        # PROXY line for its own, and a drained region that is still a target.
+        if publisher.verdict.emergency:
+            return BALANCER_EMERGENCY_STATUS
+        if publisher.verdict.inconsistent:
+            return 1
     return 1 if confidential_failed or geo_degraded else 0
+
+
+def _without_the_address(run):
+    """Run `run`; an error that would print the balancer's address is reworded.
+
+    log() already redacts. This covers what is not logged: an uncaught error
+    whose message quotes a record, in a job log that may be public.
+    """
+    try:
+        return run()
+    except DrainsChangedError:
+        raise
+    except Exception as exc:
+        if _BALANCER_ADDRESS and _BALANCER_ADDRESS in str(exc):
+            raise RuntimeError(balancer.redact(str(exc), _BALANCER_ADDRESS)) from None
+        raise
 
 
 def main() -> int:
@@ -1686,14 +2443,17 @@ def main() -> int:
         "--set-drain-region",
         "--clear-drain-region",
         "--list-drain-regions",
+        "--balancer-mode",
+        "--balancer-status",
+        "--set-balancer-mode",
     }
     if any(arg.split("=", 1)[0] in drain_flags for arg in sys.argv[1:]):
-        return _main_unlocked()
+        return _without_the_address(_main_unlocked)
     try:
         with reconcile_singleflight() as acquired:
             if not acquired:
                 return 0
-            return _main_unlocked()
+            return _without_the_address(_main_unlocked)
     except DrainsChangedError:
         # The lease was released with succeeded=False on the way out, so the
         # next execution may retry after the failure cooldown, not the

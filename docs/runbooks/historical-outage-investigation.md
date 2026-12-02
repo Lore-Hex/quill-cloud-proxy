@@ -119,10 +119,14 @@ anything.
 
 ## Step 3 — Reconciler + DNS history
 
-Since 2026-06-18 the **serving path is DNS, not a load balancer** — DNS membership
+Since 2026-06-18 the **serving path is DNS, not a load balancer**: DNS membership
 is owned by the `enclave-dns-reconciler` job. (A TCP:443 LB was briefly trialed
-2026-06-19 and torn down; for any bucket, ignore LB/backend health and use the
-reconciler + DNS history — see README.) For a recent bucket, reconstruct what was in DNS and
+2026-06-19 and torn down. Since 2026-12 a proxy load balancer exists,
+unpublished; it carries client traffic only in a bucket where the reconciler's
+log says `balancer setting is mixed` or `only`, see
+[gateway-balancer.md](./gateway-balancer.md). For any other bucket, ignore
+LB/backend health and use the reconciler + DNS history, see README.) For a
+recent bucket, reconstruct what was in DNS and
 what the reconciler decided:
 
 ```bash

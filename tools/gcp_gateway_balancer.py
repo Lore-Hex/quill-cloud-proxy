@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""The gateway load balancer, as the deploy tooling and the DNS reconciler see it.
+
+A Google Cloud proxy Network Load Balancer stands in front of the four GCP
+gateway groups (quill-router infra/gateway_lb.tf; the design note is
+quill-router docs/design/gateway-load-balancer.md). It relays TCP: TLS still
+ends inside the measured workload and the balancer holds no key. Whether any
+API name resolves to it is the DNS reconciler's setting
+(tools/reconcile-enclave-dns.py), which is `off` unless an operator changes
+it. With `off` no name points at the balancer and nothing here is called by a
+reconcile pass.
+
+This module holds every read of the balancer, the two probes of its path, and
+the one change the tooling makes to it (a backend's capacity). Standard library
+only: the reconciler's image carries it (tools/Dockerfile.reconciler).
+
+THE ADDRESS IS NEVER PRINTED. It is read at run time by resource name and
+handed to callers as a value; no function here logs it, and callers pass
+everything they print through redact().
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from typing import NamedTuple
+
+PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
+ADDRESS = "tr-gateway-lb"
+BACKEND_SERVICE = "tr-gateway-backend"
+TARGET_PROXY = "tr-gateway-tcp-proxy"
+WRITES_THE_LINE = "PROXY_V1"
+# quill-router writes this into the backend service's description in the same
+# change that makes its Terraform ignore the backends (ignore_changes =
+# [backend]). Without that change an apply of that root during a roll would
+# put a drained region's capacity back to 1, so the balancer is never
+# published unless the live description carries the marker.
+CAPACITY_OWNER_MARKER = "[gateway-rollout-owns-capacity]"
+# The persistent drain record every production writer uses, and which carries
+# the setting (reconcile-enclave-dns.py DRAIN_RECORD with
+# QUILL_API_HOST=api.trustedrouter.com). Fixed here for the callers that take
+# no reconciler environment (deploy-gcp-mig.sh, sync-route53-api-aliases.py).
+STATE_ZONE = "trustedrouter-com"
+STATE_RECORD = "_rollout-drain.api.trustedrouter.com."
+MODES = ("off", "mixed", "only")
+PUBLISHED_VERSION = "v3"
+# The gateway requires and reads the balancer's PROXY line from this commit on
+# (#977). An image from before it closes every connection from the balancer
+# while its liveness check stays green.
+FLOOR_COMMIT = "2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c"
+AR_IMAGE = os.environ.get(
+    "QUILL_AR_IMAGE",
+    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi",
+)
+# The deploy's build job adds this tag to a release image whose commit descends
+# from FLOOR_COMMIT (tools/tag-proxy-line-image.sh).
+CAPABILITY_TAG = "gcp-proxy-line-"
+CAPABLE_LISTING_LIMIT = 50
+# What the probe claims as its caller: documentation addresses (RFC 5737).
+SPOOF_LINE = b"PROXY TCP4 192.0.2.1 192.0.2.2 12345 443\r\n"
+PROBE_TIMEOUT_SECONDS = 8.0
+READ_ATTEMPTS = 3
+READ_TIMEOUT_SECONDS = 15.0
+_NAME = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
+_GROUP_URL = re.compile(
+    r"/regions/(?P<region>" + _NAME + r")/instanceGroups/(?P<group>" + _NAME + r")$"
+)
+_INSTANCE_URL = re.compile(r"/instances/(?P<name>" + _NAME + r")$")
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_REDACTED = "<balancer>"
+
+
+class Unreadable(Exception):
+    """A fact about the balancer could not be read. Never taken as good news."""
+
+
+class Refused(Exception):
+    """A fact about the balancer was read and does not allow what was asked."""
+
+
+class Backend(NamedTuple):
+    region: str
+    group: str
+    # None when the API's answer names no capacity for this backend: unknown,
+    # which is neither "drained" nor "serving".
+    capacity: float | None
+
+
+def redact(text: str, address: str | None) -> str:
+    """`text` with the balancer's address replaced, for anything printed."""
+    if not address:
+        return text
+    return text.replace(address, _REDACTED)
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _run(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command, capture_output=True, text=True, check=False, timeout=timeout
+    )
+
+
+def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
+    """One read-only gcloud command, with bounded retries, as parsed JSON.
+
+    The error never carries gcloud's output: an answer about the address
+    resource would carry the address.
+    """
+    command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
+    described = "gcloud " + " ".join(args[:3])
+    last = "no attempt was made"
+    for attempt in range(1, attempts + 1):
+        try:
+            result = _run(command, READ_TIMEOUT_SECONDS)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last = type(exc).__name__
+        else:
+            if result.returncode == 0:
+                try:
+                    return json.loads(result.stdout or "null")
+                except ValueError:
+                    last = "the answer was not JSON"
+            else:
+                last = f"exit status {result.returncode}"
+        if attempt < attempts:
+            _sleep(float(attempt))
+    raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
+
+
+# The setting -------------------------------------------------------------
+
+
+def split_state_payload(payload: str) -> tuple[str, list[str]]:
+    """(balancer mode, drain entries) of one drain-record payload.
+
+    `v1` and `v2` are the payloads from before the balancer and mean `off`.
+    `v3` names a mode that publishes the balancer:
+    `v3;balancer=<mixed|only>;<region>=<origin>;...`. `off` is never written
+    as `v3`, so code from before `v3` existed keeps reading every `off` record
+    and refuses every other one.
+    """
+    parts = payload.split(";")
+    version = parts[0]
+    if version in {"v1", "v2"}:
+        return "off", parts[1:]
+    if version == PUBLISHED_VERSION and len(parts) >= 2:
+        key, separator, mode = parts[1].partition("=")
+        if key == "balancer" and separator and mode in {"mixed", "only"}:
+            return mode, parts[2:]
+    raise ValueError(f"unsupported drain record payload {payload!r}")
+
+
+def state_version(mode: str) -> list[str]:
+    """The leading token(s) of a payload that carries `mode`."""
+    if mode == "off":
+        return ["v2"]
+    if mode in {"mixed", "only"}:
+        return [PUBLISHED_VERSION, f"balancer={mode}"]
+    raise ValueError(f"invalid balancer mode: {mode!r}")
+
+
+def current_mode() -> str:
+    """The setting, read from the production drain record."""
+    rows = gcloud_json(
+        ["dns", "record-sets", "list", "--zone", STATE_ZONE,
+         "--name", STATE_RECORD, "--type", "TXT"]
+    )
+    if not isinstance(rows, list):
+        raise Unreadable("the drain record listing was not a list")
+    values: list[str] = []
+    for row in rows:
+        if isinstance(row, dict) and row.get("name") == STATE_RECORD and row.get("type") == "TXT":
+            values = [str(value) for value in row.get("rrdatas", [])]
+    if not values:
+        return "off"
+    if len(values) != 1:
+        raise Unreadable("the drain record holds more than one value")
+    try:
+        return split_state_payload(values[0].strip().strip('"'))[0]
+    except ValueError as exc:
+        raise Unreadable(str(exc)) from exc
+
+
+# Reads -------------------------------------------------------------------
+
+
+def address() -> str:
+    """The balancer's address, by resource name. Never print the result."""
+    described = gcloud_json(["compute", "addresses", "describe", ADDRESS, "--global"])
+    value = described.get("address") if isinstance(described, dict) else None
+    if not isinstance(value, str):
+        raise Unreadable(f"address resource {ADDRESS} has no address")
+    try:
+        socket.inet_aton(value)
+    except OSError as exc:
+        raise Unreadable(f"address resource {ADDRESS} is not an IPv4 address") from exc
+    if value.count(".") != 3:
+        raise Unreadable(f"address resource {ADDRESS} is not an IPv4 address")
+    return value
+
+
+def backend_service() -> dict:
+    described = gcloud_json(
+        ["compute", "backend-services", "describe", BACKEND_SERVICE, "--global"]
+    )
+    if not isinstance(described, dict) or described.get("name") != BACKEND_SERVICE:
+        raise Unreadable(f"backend service {BACKEND_SERVICE} could not be read")
+    return described
+
+
+def backends(service: dict) -> list[Backend]:
+    """The service's backends. Anything not a regional instance group is unreadable."""
+    listed = service.get("backends", [])
+    if not isinstance(listed, list):
+        raise Unreadable("the backend service's backends could not be understood")
+    found: list[Backend] = []
+    for entry in listed:
+        url = entry.get("group") if isinstance(entry, dict) else None
+        match = _GROUP_URL.search(url) if isinstance(url, str) else None
+        if match is None:
+            raise Unreadable("a backend is not a regional instance group")
+        raw = entry.get("capacityScaler")
+        capacity: float | None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            capacity = None
+        else:
+            capacity = float(raw)
+        found.append(Backend(match.group("region"), match.group("group"), capacity))
+    regions = [backend.region for backend in found]
+    if len(regions) != len(set(regions)):
+        raise Unreadable("two backends share a region")
+    return found
+
+
+def capacity_is_owned_by_the_rollout(service: dict) -> bool:
+    """Has quill-router's Terraform been told to leave the backends alone?"""
+    description = service.get("description")
+    return isinstance(description, str) and CAPACITY_OWNER_MARKER in description
+
+
+def health() -> dict[str, list[tuple[str, str]]]:
+    """region -> [(instance name, health state)] for every backend the balancer has.
+
+    This is the balancer's own list of what it may select, which is why the
+    reconciler takes membership from here and not from its instance listing.
+    """
+    listed = gcloud_json(
+        ["compute", "backend-services", "get-health", BACKEND_SERVICE, "--global"]
+    )
+    if listed is None:
+        listed = []
+    if not isinstance(listed, list):
+        raise Unreadable("the health listing was not a list")
+    by_region: dict[str, list[tuple[str, str]]] = {}
+    for entry in listed:
+        url = entry.get("backend") if isinstance(entry, dict) else None
+        match = _GROUP_URL.search(url) if isinstance(url, str) else None
+        if match is None:
+            raise Unreadable("a health entry names no regional instance group")
+        status = entry.get("status") or {}
+        members: list[tuple[str, str]] = []
+        for row in status.get("healthStatus", []) or []:
+            instance = row.get("instance") if isinstance(row, dict) else None
+            named = _INSTANCE_URL.search(instance) if isinstance(instance, str) else None
+            state = row.get("healthState") if isinstance(row, dict) else None
+            if named is None or not isinstance(state, str):
+                raise Unreadable("a health entry names no instance or state")
+            members.append((named.group("name"), state))
+        by_region[match.group("region")] = members
+    return by_region
+
+
+def require_proxies_write_the_line() -> None:
+    """Every target TCP proxy writes the PROXY line, and ours fronts our service.
+
+    The first half is the deploy's own preflight
+    (tools/check_gcp_balancer_proxy_header.py), run again here. It makes one
+    attempt per call, so it is tried again before a refusal stands.
+    """
+    import check_gcp_balancer_proxy_header as gate
+
+    refusal = "unknown"
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        try:
+            gate.check()
+            break
+        except gate.Refused as exc:
+            refusal = str(exc)
+            if attempt < READ_ATTEMPTS:
+                _sleep(float(attempt))
+    else:
+        raise Refused(f"a target TCP proxy does not write the PROXY line, or could not be read: {refusal}")
+    proxy = gcloud_json(["compute", "target-tcp-proxies", "describe", TARGET_PROXY, "--global"])
+    if not isinstance(proxy, dict) or proxy.get("name") != TARGET_PROXY:
+        raise Unreadable(f"target TCP proxy {TARGET_PROXY} could not be read")
+    if proxy.get("proxyHeader") != WRITES_THE_LINE:
+        raise Refused(f"target TCP proxy {TARGET_PROXY} does not write the PROXY line")
+    service = proxy.get("service")
+    if not isinstance(service, str) or not service.endswith(f"/global/backendServices/{BACKEND_SERVICE}"):
+        raise Refused(f"target TCP proxy {TARGET_PROXY} does not front {BACKEND_SERVICE}")
+
+
+def capable_digests() -> set[str]:
+    """Digests of release images that CI marked as reading the PROXY line."""
+    command = [
+        "gcloud", "artifacts", "docker", "images", "list", AR_IMAGE,
+        "--include-tags",
+        "--filter", f"tags~{CAPABILITY_TAG}",
+        "--sort-by=~UPDATE_TIME",
+        "--limit", str(CAPABLE_LISTING_LIMIT),
+        "--format=value(version)",
+        "--project", PROJECT,
+    ]
+    last = "no attempt was made"
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        try:
+            result = _run(command, READ_TIMEOUT_SECONDS)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last = type(exc).__name__
+        else:
+            if result.returncode == 0:
+                return {
+                    line.strip()
+                    for line in result.stdout.splitlines()
+                    if _DIGEST.fullmatch(line.strip())
+                }
+            last = f"exit status {result.returncode}"
+        if attempt < READ_ATTEMPTS:
+            _sleep(float(attempt))
+    raise Unreadable(f"the capability tags could not be listed ({last})")
+
+
+def digest_is_capable(reference: str, capable: set[str]) -> bool:
+    """Does an image reference (by digest) name a digest CI marked capable?"""
+    found = _DIGEST.search(reference)
+    return found is not None and found.group(0) in capable
+
+
+# Probes ------------------------------------------------------------------
+
+
+def control_handshake(
+    target: str,
+    host: str,
+    *,
+    port: int = 443,
+    timeout: float = PROBE_TIMEOUT_SECONDS,
+    context: ssl.SSLContext | None = None,
+) -> bool:
+    """Does an ordinary TLS handshake for `host` complete at `target`, with a valid certificate?"""
+    context = context or ssl.create_default_context()
+    try:
+        with socket.create_connection((target, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=host):
+                return True
+    except (OSError, ssl.SSLError, ValueError):
+        return False
+
+
+def spoof_handshake(
+    target: str,
+    host: str,
+    *,
+    port: int = 443,
+    timeout: float = PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Send a PROXY line of our own, then try TLS. True means the handshake COMPLETED.
+
+    The balancer writes its own line ahead of ours, so a gateway reads ours as
+    a bad TLS record and closes. A completed handshake means our bytes were
+    taken for the balancer's: the balancer is not writing the line, and a
+    caller could name any address. The certificate is not checked: any
+    completed handshake after our line is the finding.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((target, port), timeout=timeout) as raw:
+            raw.sendall(SPOOF_LINE)
+            with context.wrap_socket(raw, server_hostname=host):
+                return True
+    except (OSError, ssl.SSLError, ValueError):
+        return False
+
+
+# The one change ----------------------------------------------------------
+
+
+def _capacity_argument(value: float) -> str:
+    if value == 0:
+        return "0"
+    if value == 1:
+        return "1"
+    raise ValueError(f"the tooling sets a backend's capacity to 0 or 1, not {value!r}")
+
+
+def set_capacity(region: str, value: float, *, attempts: int = 3) -> str:
+    """Set one region's backend to capacity `value` (0 or 1) and read it back.
+
+    Returns "absent" (the region's group is not a backend), "unchanged" or
+    "changed". A conflicting writer (another region's drain, a Terraform
+    apply) makes the update fail on the service's fingerprint; it is retried
+    from a fresh read.
+    """
+    argument = _capacity_argument(value)
+    last = "no attempt was made"
+    for attempt in range(1, attempts + 1):
+        found = [backend for backend in backends(backend_service()) if backend.region == region]
+        if not found:
+            return "absent"
+        backend = found[0]
+        if backend.capacity is not None and backend.capacity == value:
+            return "unchanged" if attempt == 1 else "changed"
+        try:
+            result = _run(
+                ["gcloud", "compute", "backend-services", "update-backend", BACKEND_SERVICE,
+                 "--global", f"--instance-group={backend.group}",
+                 f"--instance-group-region={region}", f"--capacity-scaler={argument}",
+                 "--project", PROJECT, "--quiet"],
+                120.0,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            last = type(exc).__name__
+        else:
+            if result.returncode == 0:
+                after = [b for b in backends(backend_service()) if b.region == region]
+                if after and after[0].capacity is not None and after[0].capacity == value:
+                    return "changed"
+                last = "the capacity did not read back"
+            else:
+                last = f"exit status {result.returncode}"
+        if attempt < attempts:
+            _sleep(float(2 * attempt))
+    raise Unreadable(f"could not set the capacity of {region}'s backend to {argument} ({last})")
+
+
+# Command line ------------------------------------------------------------
+
+# What the standing probe prints when it finds the balancer taking a caller's
+# line. Deliberately says nothing more: the job log is public.
+GENERIC_FAILURE = "gateway path check failed; see docs/runbooks/gateway-balancer.md"
+
+
+def standing_probe(host: str) -> int:
+    """The probe as a scheduled step runs it, in every mode. Prints no address."""
+    try:
+        target = address()
+    except Unreadable:
+        print("inconclusive: the balancer's address could not be read")
+        return 0
+    if spoof_handshake(target, host):
+        print(GENERIC_FAILURE)
+        return 1
+    if not control_handshake(target, host):
+        print("inconclusive: a plain handshake through the balancer did not complete, "
+              "so a refused probe proves nothing")
+        return 0
+    print("ok: a plain handshake completes through the balancer and one that follows "
+          "a caller's PROXY line does not")
+    return 0
+
+
+def preroll(region: str) -> int:
+    """Refuse to roll a region the balancer is still sending callers to.
+
+    With the setting `off` this reads the setting and nothing else.
+    """
+    try:
+        mode = current_mode()
+        if mode == "off":
+            return 0
+        found = [backend for backend in backends(backend_service()) if backend.region == region]
+    except Unreadable as exc:
+        print(f"balancer preroll check could not read production: {exc}", file=sys.stderr)
+        return 1
+    if not found:
+        return 0
+    if found[0].capacity is None or found[0].capacity != 0:
+        print(
+            f"the balancer is published ({mode}) and {region}'s backend is not at capacity 0: "
+            "a new instance would take callers before any gate. Drain the region first "
+            "(tools/reconcile-enclave-dns.py --set-drain-region); see "
+            "docs/runbooks/gateway-balancer.md",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    probe = commands.add_parser("spoof-probe", help="the standing PROXY line probe")
+    probe.add_argument("--host", default="api.trustedrouter.com")
+    commands.add_parser("mode", help="print the reconciler's balancer setting")
+    pre = commands.add_parser("preroll", help="refuse to roll a region that still takes balancer traffic")
+    pre.add_argument("region")
+    args = parser.parse_args(argv)
+    if args.command == "spoof-probe":
+        return standing_probe(args.host)
+    if args.command == "mode":
+        try:
+            print(current_mode())
+        except Unreadable as exc:
+            print(f"the balancer setting could not be read: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    return preroll(args.region)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

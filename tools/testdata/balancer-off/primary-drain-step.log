@@ -1,0 +1,4 @@
+uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-central1 --drain-origin rollout --github-run-id 33807667585
+uv run --script tools/reconcile-enclave-dns.py --apply
+python3 tools/sync-route53-api-aliases.py --apply
+bash tools/wait-canonical-drained.sh us-central1

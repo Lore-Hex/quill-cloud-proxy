@@ -67,6 +67,12 @@ on:
       - "tools/check_gcp_tls_admission.py"
       - "tools/check_gcp_balancer_proxy_header.py"
       - "tools/test_check_gcp_balancer_proxy_header.py"
+      - "tools/gcp_gateway_balancer.py"
+      - "tools/test_gcp_gateway_balancer.py"
+      - "tools/test_reconcile_balancer.py"
+      - "tools/gcp-mig-autoscaler.sh"
+      - "tools/tests/test-gcp-mig-autoscaler.sh"
+      - "tools/tag-proxy-line-image.sh"
       - "tools/superseded_rollout.py"
       - ".github/workflows/deploy-enclave-gcp.yml"
       - ".github/workflows/qualify-release-oci.yml"
@@ -172,6 +178,12 @@ jobs:
       - name: Test the balancer PROXY header preflight (offline)
         working-directory: .
         run: python3 -m unittest tools.test_check_gcp_balancer_proxy_header
+      - name: Test the balancer tooling, the reconciler's balancer setting and the autoscaler holds (offline)
+        working-directory: .
+        run: |
+          python3 tools/test_gcp_gateway_balancer.py
+          python3 tools/test_reconcile_balancer.py
+          tools/tests/test-gcp-mig-autoscaler.sh
       - run: go test -tags 'cloud_gcp,llm_multi' ./...
 
   # Release train. Each rollout holds the shared gcp lease for about 2.5 h,
@@ -342,6 +354,14 @@ jobs:
           [[ "${DIGEST}" =~ ^sha256:[a-f0-9]{64}$ && "${DIGEST}" == "$EXPECTED" ]] || { echo "release tag differs from the independently verified image"; exit 1; }
           echo "image_digest=${DIGEST}" >> "$GITHUB_OUTPUT"
           echo "DIGEST=${DIGEST}" >> "$GITHUB_ENV"
+
+      # The gateway reads the load balancer's PROXY line from one commit on,
+      # and an image from before it closes every connection from the balancer.
+      # Nothing at run time can tell the two apart, so this job, which has the
+      # whole history, marks the digest (tools/tag-proxy-line-image.sh).
+      # Nothing reads the mark while the reconciler's balancer setting is off.
+      - name: Mark the image as reading the balancer's PROXY line
+        run: bash tools/tag-proxy-line-image.sh "${IMAGE_REF%:*}" "${DIGEST}" "${SHA}"
 
       - id: stage-d-transition
         name: Build verified transitional Stage D accepted set
@@ -844,6 +864,7 @@ jobs:
           QUILL_REGIONAL_ZONE: quillrouter-com
           QUILL_REGIONAL_SUFFIX: quillrouter.com
         run: |
+          bash tools/gcp-mig-autoscaler.sh suspend us-central1 quill-enclave-mig-us
           uv run --script tools/reconcile-enclave-dns.py \
             --set-drain-region us-central1 \
             --drain-origin rollout \
@@ -1027,6 +1048,7 @@ jobs:
           fi
           uv run --script tools/reconcile-enclave-dns.py --apply
           python3 tools/sync-route53-api-aliases.py --apply
+          bash tools/gcp-mig-autoscaler.sh resume us-central1 quill-enclave-mig-us || echo "::warning::us-central1: promoted, but the autoscaler of quill-enclave-mig-us could not be resumed"
 
       - name: Refresh AWS credentials for primary recovery
         timeout-minutes: 2

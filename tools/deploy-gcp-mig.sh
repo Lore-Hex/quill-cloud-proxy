@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy (or refresh) one regional gateway MIG. NO load balancer.
+# Deploy (or refresh) one regional gateway MIG.
 #
 # What this script provisions, idempotently, in $REGION:
 #
@@ -7,20 +7,41 @@
 #                                          production image, metadata wired to
 #                                          the multi-provider workload)
 #   - quill-enclave-mig-${REGION}          regional MIG, NO autohealing,
-#                                          target size 2 (HA across zones)
+#                                          created at size 2 (HA across zones),
+#                                          with the named port tls:443
 #
-# There is NO GCP load balancer. A GCP health check cannot usefully validate a
-# Confidential Space enclave: an HTTP/L7 probe needs the in-VM TLS cert it can't
-# get, and a bare-TCP:443 probe only proves the socket accepts, not that the
-# instance attests (and us-central1 CVMs fail every GCP HC type regardless). An
-# L4 LB was trialed and torn down 2026-06-19 — do NOT re-add it here. Fleet
-# membership is owned by the attesting control-plane reconciler
+# Fleet membership is owned by the attesting control-plane reconciler
 # (tools/reconcile-enclave-dns.py), which attests every instance and publishes
 # only the healthy ones into the api.trustedrouter.com / api.quillrouter.com A
 # records. Each instance serves TLS directly on its own public IP:443 — TLS
 # terminates *inside* the attested workload (autocert on :443), with the ACME
 # cache shared across replicas via gs://quill-acme-cache so any replica can
-# answer Let's Encrypt's TLS-ALPN-01 challenge for the same hostname.
+# answer Let's Encrypt's TLS-ALPN-01 challenge for the same hostname. A cloud
+# health check cannot say what a Confidential Space instance IS: only
+# attestation can, so no health check decides membership or heals this group.
+#
+# THE GATEWAY LOAD BALANCER. This script creates no load balancer and never
+# will: the 2026-06 passthrough trials were torn down and stay that way. A
+# proxy Network Load Balancer over the gateway groups does exist, defined in
+# quill-router (infra/gateway_lb.tf, docs/design/gateway-load-balancer.md). It
+# relays TCP, holds no key, and is unpublished: no API name resolves to it, and
+# whether one ever does is the reconciler's setting, `off` by default
+# (docs/runbooks/gateway-balancer.md). What this script owes it:
+#
+#   - the named port. The balancer resolves each backend group's port by the
+#     name `tls`. A new group gets tls:443; an existing group that lacks it
+#     gets it; a group whose `tls` is another port refuses the roll.
+#   - no roll into live balancer traffic. If the reconciler's setting publishes
+#     the balancer and this region's backend is not at capacity 0, the roll is
+#     refused: a new instance would take callers as soon as its liveness port
+#     answers, before any gate. A drain (--set-drain-region) takes the region
+#     out first.
+#
+# AUTOSCALING. A group may carry an autoscaler (none does today; the policy
+# would be quill-router's). This script never resizes an autoscaled group, and
+# rolls a grown one with a surge that keeps it to two readiness holds per
+# zone. Suspending and resuming the autoscaler around a roll belongs to the
+# callers (tools/gcp-mig-autoscaler.sh).
 #
 # Per-region ACME account: each region's template sets
 # QUILL_ACME_EMAIL=acme-${REGION}@trustedrouter.com. Let's Encrypt's
@@ -72,8 +93,10 @@ REGION_SHORT="${REGION_SHORT:-${REGION//-/}}"
 TEMPLATE_PREFIX="${TEMPLATE_PREFIX:-quill-enclave-tpl-${REGION_SHORT}}"
 MIG_NAME="${MIG_NAME:-quill-enclave-mig-${REGION_SHORT}}"
 # The enclave binds a plaintext liveness listener on QUILL_HEALTH_PORT (image
-# default 8081) for manual/internal checks only — nothing health-checks it (there
-# is no LB). Fleet health is the reconciler's attestation, not a GCP HC.
+# default 8081): 200 while serving, 503 once told to stop. The gateway load
+# balancer's health check reads it (quill-router infra/gateway_lb.tf). It says
+# an instance is up, nothing more: fleet health is the reconciler's
+# attestation, and nothing here heals a group by it.
 HEALTH_PORT="${HEALTH_PORT:-8081}"
 TARGET_SIZE="${TARGET_SIZE:-2}"
 MAX_SURGE="${MAX_SURGE:-3}"
@@ -605,6 +628,68 @@ next_template_name() {
   fi
 }
 
+# What the group is now, read before anything is created, pruned or changed.
+# These reads are new with the gateway load balancer and autoscaled groups
+# (see the header). Each is retried, so that a transient read error does not
+# fail a rollout; one that keeps failing refuses the roll here.
+retry_read() {
+  local attempt output
+  for attempt in 1 2 3; do
+    if output="$("$@")"; then
+      printf '%s' "$output"
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 2))
+    fi
+  done
+  return 1
+}
+if ! mig_listing="$(retry_read gc compute instance-groups managed list \
+    --filter="name=${MIG_NAME}" --format=json)"; then
+  echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2
+  exit 1
+fi
+# exists(0/1) tls-port(-|N) autoscaled(0/1) size zones other-named-ports(-|a:1,b:2)
+mig_facts="$(python3 -c '
+import json, sys
+name, region = sys.argv[1], sys.argv[2]
+groups = [g for g in json.load(sys.stdin)
+          if g.get("name") == name and (g.get("region") or "").rsplit("/", 1)[-1] == region]
+if len(groups) > 1:
+    raise SystemExit("more than one group has this name and region")
+if not groups:
+    print("0 - 0 0 0 -")
+    raise SystemExit(0)
+group = groups[0]
+ports = [(p.get("name"), p.get("port")) for p in group.get("namedPorts") or []]
+tls = [port for port_name, port in ports if port_name == "tls"]
+if len(tls) > 1 or any(not isinstance(port, int) for _, port in ports):
+    raise SystemExit("unreadable named ports")
+others = ",".join(f"{port_name}:{port}" for port_name, port in ports if port_name != "tls")
+autoscaled = bool(group.get("autoscaler") or (group.get("status") or {}).get("autoscaler"))
+zones = (group.get("distributionPolicy") or {}).get("zones") or []
+print(1, tls[0] if tls else "-", int(autoscaled), int(group["targetSize"]), len(zones), others or "-")
+' "$MIG_NAME" "$REGION" <<<"$mig_listing")" || {
+  echo "could not understand the listing of ${MIG_NAME}; refusing to roll" >&2
+  exit 1
+}
+read -r mig_exists mig_tls_port mig_autoscaled mig_size mig_zone_count mig_other_ports <<<"$mig_facts"
+if ! [[ "$mig_exists" =~ ^[01]$ && "$mig_tls_port" =~ ^(-|[0-9]+)$ && "$mig_autoscaled" =~ ^[01]$ \
+    && "$mig_size" =~ ^[0-9]+$ && "$mig_zone_count" =~ ^[0-9]+$ ]]; then
+  echo "could not understand the listing of ${MIG_NAME}: '${mig_facts}'; refusing to roll" >&2
+  exit 1
+fi
+if [ "$mig_exists" = 1 ]; then
+  if [ "$mig_tls_port" != "-" ] && [ "$mig_tls_port" != "443" ]; then
+    echo "${MIG_NAME} has the named port tls:${mig_tls_port}; the gateway load balancer needs tls:443. Refusing to roll" >&2
+    exit 1
+  fi
+  # Refuses when the balancer is published and still sends this region
+  # callers. With the reconciler's setting off it reads the setting and stops.
+  python3 "${SCRIPT_DIR}/gcp_gateway_balancer.py" preroll "$REGION" || exit 1
+fi
+
 # Keep the project under its global instance-template quota before adding one.
 bash "${SCRIPT_DIR}/prune-gcp-instance-templates.sh" "$PROJECT_ID" "$TEMPLATE_PREFIX" 20 || true
 
@@ -639,17 +724,49 @@ gc compute instance-templates create "$TEMPLATE" \
   --metadata="${serving_metadata}" \
   >/dev/null
 
+# Read back after a set: configured is not the same as there.
+require_tls_named_port() {
+  local ports
+  if ! ports="$(retry_read gc compute instance-groups get-named-ports "$MIG_NAME" \
+      --region="$REGION" --format='value(name,port)')" || \
+      ! grep -q -x -E 'tls[[:space:]]+443' <<<"$ports"; then
+    echo "${MIG_NAME} does not read back the named port tls:443" >&2
+    exit 1
+  fi
+}
+
 # 2. Create or update the MIG.
 if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/dev/null 2>&1; then
   log "updating MIG $MIG_NAME -> template $TEMPLATE (target size $TARGET_SIZE)"
-  # NO MIG autohealing. The GCP passthrough-NLB health check cannot pass
-  # against the Confidential Space enclave (TLS terminates in-VM; both the
-  # :443 and the dedicated :8081 probes read UNHEALTHY on serving instances —
-  # see the ENCLAVE_LB_TEARDOWN findings). Fleet health is owned by the
-  # control-plane reconciler (tools/reconcile-enclave-dns.py), which attests
-  # every instance and publishes only healthy ones into api.quillrouter.com
-  # DNS. Actively CLEAR any autohealing a prior deploy attached so the broken
-  # HC can never kill-loop the (capacity-scarce) Confidential VMs.
+  if [ "$mig_tls_port" = "-" ]; then
+    # The balancer sends this group's connections to the port named `tls`.
+    named_ports="tls:443"
+    if [ "$mig_other_ports" != "-" ]; then
+      named_ports="${named_ports},${mig_other_ports}"
+    fi
+    log "setting the named port tls:443 on $MIG_NAME (it had none)"
+    gc compute instance-groups set-named-ports "$MIG_NAME" \
+      --region="$REGION" --named-ports="$named_ports" >/dev/null
+    require_tls_named_port
+  fi
+  # A regional group divides a fixed surge evenly among its zones. A group an
+  # autoscaler grew gets enough for every zone to replace half of it at once,
+  # so it still rolls in two readiness holds per zone, which is what the
+  # stable waits and tools/recover-gcp-region.sh budget for. A group with no
+  # autoscaler keeps MAX_SURGE, whatever its size.
+  ROLLOUT_SURGE="$MAX_SURGE"
+  if [ "$mig_autoscaled" = 1 ] && [[ "$MAX_SURGE" =~ ^[1-9][0-9]*$ ]] && \
+      [ $((mig_zone_count * ((mig_size + 1) / 2))) -gt "$MAX_SURGE" ]; then
+    ROLLOUT_SURGE=$((mig_zone_count * ((mig_size + 1) / 2)))
+    log "autoscaled group of $mig_size in $mig_zone_count zones: max surge $ROLLOUT_SURGE"
+  fi
+  # NO MIG autohealing. No cloud health check can say what a Confidential
+  # Space instance is, and one that misjudged a serving instance would
+  # kill-loop the (capacity-scarce) Confidential VMs. Fleet health is owned by
+  # the control-plane reconciler (tools/reconcile-enclave-dns.py), which
+  # attests every instance and publishes only healthy ones into
+  # api.quillrouter.com DNS. Actively CLEAR any autohealing a prior deploy
+  # attached.
   # minReadySec is currently exposed by the beta Compute API. It delays old-VM
   # deletion; it does not enable MIG autohealing or change the trust signal.
   gc beta compute instance-groups managed update "$MIG_NAME" \
@@ -657,7 +774,7 @@ if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/
     --clear-autohealing \
     --description="quill enclave gateway in $REGION (DNS via attestation reconciler; $MIN_READY rollout readiness hold; no MIG autohealing)." \
     --update-policy-type=proactive \
-    --update-policy-max-surge="$MAX_SURGE" \
+    --update-policy-max-surge="$ROLLOUT_SURGE" \
     --update-policy-max-unavailable="$MAX_UNAVAILABLE" \
     --update-policy-min-ready="$MIN_READY" \
     --update-policy-minimal-action=replace \
@@ -675,7 +792,11 @@ if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/
   # TARGET_SIZE is empty/unset or would drop the MIG below a safe floor (a bad
   # or empty TARGET_SIZE reaching here could scale a region to 0). Deferred with
   # the provider-loop DRY above; land both in the next deploy-script test-deploy.
-  if [ "$current_size" != "$TARGET_SIZE" ]; then
+  if [ "$mig_autoscaled" = 1 ]; then
+    # An autoscaled group's size is its autoscaler's. Its floor is the
+    # autoscaler's minimum, not TARGET_SIZE.
+    log "MIG $MIG_NAME is autoscaled: it keeps its size of ${current_size:-?}"
+  elif [ "$current_size" != "$TARGET_SIZE" ]; then
     log "resizing MIG $MIG_NAME: ${current_size:-?} -> $TARGET_SIZE"
     gc compute instance-groups managed resize "$MIG_NAME" \
       --region="$REGION" --size="$TARGET_SIZE" >/dev/null
@@ -715,11 +836,16 @@ else
     --update-policy-minimal-action=replace \
     --update-policy-replacement-method=substitute \
     --description="quill enclave gateway in $REGION (DNS via attestation reconciler; $MIN_READY rollout readiness hold; no MIG autohealing)." >/dev/null
+  # The port the gateway load balancer would send this group's connections
+  # to, should the group ever be made one of its backends.
+  gc compute instance-groups set-named-ports "$MIG_NAME" \
+    --region="$REGION" --named-ports=tls:443 >/dev/null
+  require_tls_named_port
 fi
 
 cat <<EOF
 
-quill-enclave gateway in $REGION is provisioned (no LB; DNS via reconciler).
+quill-enclave gateway in $REGION is provisioned (DNS via reconciler).
 
   hostname (SNI):   $API_HOST
   template:         $TEMPLATE

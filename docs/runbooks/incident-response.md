@@ -59,7 +59,9 @@ gcloud compute instance-groups managed describe quill-enclave-mig-us \
   --format="value(versions[0].instanceTemplate)"
 gcloud compute instance-templates list --project=quill-cloud-proxy \
   --filter="name~quill-enclave-tpl-us" --sort-by="~creationTimestamp" --limit=5
-# Pick the previous tpl, then:
+# Pick the previous tpl. If the reconciler's balancer setting is not off, set an
+# operator drain for the region first (docs/runbooks/gateway-balancer.md,
+# "Manual rollback"). Then:
 gcloud compute instance-groups managed set-instance-template quill-enclave-mig-us \
   --region=us-central1 --project=quill-cloud-proxy --template=<prev>
 gcloud compute instance-groups managed rolling-action replace quill-enclave-mig-us \
