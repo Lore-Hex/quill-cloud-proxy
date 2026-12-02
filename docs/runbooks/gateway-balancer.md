@@ -30,8 +30,7 @@ values:
 Derived names are the mirror (`api.quillrouter.com`), the confidential and
 trusted names, the NYTE names, and the backup domains' copies. The per-region
 names (`api-<region>.quillrouter.com`) keep instance addresses in every
-setting: the rollout's gates, the regional monitors and the control plane's
-receipt-key collector need them.
+setting: the rollout's gates and the regional monitors need them.
 
 The setting lives in the drain record,
 `_rollout-drain.api.trustedrouter.com` (TXT, zone `trustedrouter-com`), next to
@@ -232,8 +231,9 @@ older than the floor, whatever their commit.
   Terraform ignores the backend set, so adding one is an operator's
   `gcloud compute backend-services add-backend` (at capacity 0, with the
   balancing mode the others have), followed by the edit of
-  `local.gateway_groups` there. The region's next rollout clear restores its
-  capacity.
+  `local.gateway_groups` there. With the setting on, the clear at the end of
+  the region's next rollout restores its capacity; turning the setting on
+  brings every backend's capacity in line with the drain set.
 - No group has an autoscaler today. `tools/gcp-mig-autoscaler.sh` suspends one
   before a region is drained and resumes it after the region is promoted,
   recovered or cleaned up; the deploy script never resizes an autoscaled
