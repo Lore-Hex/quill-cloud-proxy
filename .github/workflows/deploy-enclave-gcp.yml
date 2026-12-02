@@ -65,6 +65,8 @@ on:
       - "tools/cleanup-enclave-rollout-drains.sh"
       - "tools/verify-gcp-runtime-secret-access.py"
       - "tools/check_gcp_tls_admission.py"
+      - "tools/check_gcp_balancer_proxy_header.py"
+      - "tools/test_check_gcp_balancer_proxy_header.py"
       - "tools/superseded_rollout.py"
       - ".github/workflows/deploy-enclave-gcp.yml"
       - ".github/workflows/qualify-release-oci.yml"
@@ -167,6 +169,9 @@ jobs:
         run: |
           python3 tools/test_reconcile_enclave_dns.py PersistentDrainTests
           tools/tests/test-enclave-rollout-drains.sh
+      - name: Test the balancer PROXY header preflight (offline)
+        working-directory: .
+        run: python3 -m unittest tools.test_check_gcp_balancer_proxy_header
       - run: go test -tags 'cloud_gcp,llm_multi' ./...
 
   # Release train. Each rollout holds the shared gcp lease for about 2.5 h,
@@ -647,6 +652,11 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
         run: python3 tools/check_gcp_tls_admission.py "$IMAGE_DIGEST"
+      # The gateway believes the PROXY line on connections from the load
+      # balancer, so it must not roll while a balancer that reaches the
+      # gateways does not write that line. Read-only; it holds no lease.
+      - name: Check the balancer writes the PROXY line before reserving or draining GCP
+        run: python3 tools/check_gcp_balancer_proxy_header.py
       - name: Reserve GCP across both repositories
         id: admit
         env:

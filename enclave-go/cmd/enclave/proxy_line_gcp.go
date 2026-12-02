@@ -48,10 +48,23 @@ import (
 // header setting must therefore be on before this release serves, and must
 // not be turned off while it serves.
 //
-// So the line is required from these peers and never read from any other. A
-// connection from these ranges that does not begin with a valid line is
-// closed with no response: it can only mean the balancer's setting is off,
-// and then the first bytes are the caller's.
+// So the line is required from these peers and never read from any other.
+//
+// Nothing in this process can check the balancer's setting. With it off, the
+// first bytes of a proxied connection are the caller's, and a line the caller
+// writes cannot be told from the balancer's. Requiring a line does not make
+// that state safe. It only makes it loud: every honest connection starts with
+// TLS and is then refused. Two things carry the weight instead:
+//
+//   - The deploy refuses to roll this code unless the balancer writes the
+//     line (tools/check_gcp_balancer_proxy_header.py).
+//   - A caller named by a line is counted in a limiter namespace of its own
+//     (abuse.WithProxiedClientIP). Whatever a line says, it can only charge
+//     failed sign-ins inside that namespace, and can never refuse a caller
+//     who connects to a gateway directly. So before any customer uses the
+//     balancer, a setting that is off harms no one. After the cutover it is
+//     already an outage for the balancer's path, and the false charges it
+//     allows there end when the buckets refill.
 //
 // These are constants on purpose. The measured launch profile admits no new
 // environment override (docs/runbooks/gcp-measured-launch-profile.md), and a
@@ -176,22 +189,18 @@ func (c *proxyLineConn) NetConn() net.Conn {
 	return c.Conn
 }
 
-// proxyLineCaller returns the caller's address that a Google proxy stated on
-// this connection, or nil: for a direct connection, for a proxied one whose
-// line is PROXY UNKNOWN or was rejected, and before the line has been read.
-// conn is what serveOne holds; the walk follows the same wrappers as the
-// client disconnect watcher.
-func proxyLineCaller(conn net.Conn) net.Addr {
+// findProxyLineConn returns the proxyLineConn under conn, or nil for a
+// connection that did not come from one of Google's proxies. conn is what
+// serveOne holds; the walk follows the same wrappers as the client disconnect
+// watcher.
+func findProxyLineConn(conn net.Conn) *proxyLineConn {
 	current := conn
 	for range 8 {
 		switch layer := current.(type) {
 		case nil:
 			return nil
 		case *proxyLineConn:
-			if caller := layer.caller.Load(); caller != nil {
-				return caller
-			}
-			return nil
+			return layer
 		case *responseStatsConn:
 			current = layer.Conn
 		case interface{ NetConn() net.Conn }:
@@ -203,16 +212,38 @@ func proxyLineCaller(conn net.Conn) net.Addr {
 	return nil
 }
 
-// withProxyLineCaller makes the failed sign-in limiter count against the
-// caller a Google proxy named, in place of the proxy's own address. It is
-// called once a request has been read, which is after any line: the line
-// precedes the first byte of TLS.
+// proxyLineCaller returns the caller's address that a Google proxy stated on
+// this connection, or nil: for a direct connection, for a proxied one whose
+// line is PROXY UNKNOWN or was rejected, and before the line has been read.
+func proxyLineCaller(conn net.Conn) net.Addr {
+	proxied := findProxyLineConn(conn)
+	if proxied == nil {
+		return nil
+	}
+	if caller := proxied.caller.Load(); caller != nil {
+		return caller
+	}
+	return nil
+}
+
+// withProxyLineCaller sets the failed sign-in limiter's key for a connection
+// from one of Google's proxies: the caller its line named, or for PROXY
+// UNKNOWN the proxy itself, and in either case in the limiter's proxied
+// namespace, apart from every caller who connects directly. A direct
+// connection is left as serveOne keyed it, on its socket peer.
+//
+// It is called once a request has been read, which is after the line: the
+// line precedes the first byte of TLS.
 func withProxyLineCaller(ctx context.Context, conn net.Conn) context.Context {
 	if isBatchExecutionContext(ctx) {
 		return ctx
 	}
-	if caller := proxyLineCaller(conn); caller != nil {
-		return abuse.WithDirectClientIP(ctx, caller)
+	proxied := findProxyLineConn(conn)
+	if proxied == nil {
+		return ctx
 	}
-	return ctx
+	if caller := proxied.caller.Load(); caller != nil {
+		return abuse.WithProxiedClientIP(ctx, caller)
+	}
+	return abuse.WithProxiedClientIP(ctx, proxied.Conn.RemoteAddr())
 }

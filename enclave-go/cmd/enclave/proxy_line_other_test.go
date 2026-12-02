@@ -32,7 +32,7 @@ func TestProxyLineIsNeverReadOutsideGCP(t *testing.T) {
 			if status := parseHTTPStatus(scripted.writes.Bytes()); status != http.StatusUnauthorized {
 				t.Fatalf("status = %d, want 401: %s", status, scripted.writes.String())
 			}
-			assertCharged(t, limiter, ip)
+			assertCharged(t, limiter, direct(ip))
 
 			ctx := context.Background()
 			if withProxyLineCaller(ctx, conn) != ctx {

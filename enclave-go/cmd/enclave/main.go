@@ -679,7 +679,8 @@ func serveOne(
 	// internal batch pipes cannot accidentally collapse into a shared bucket.
 	// The one exception is a GCP connection whose peer is Google's load
 	// balancer, which names the caller in a PROXY line: serveOneRequest
-	// applies that address once the line has been read.
+	// applies that address once the line has been read, in a limiter
+	// namespace apart from direct peers.
 	if !isBatchExecutionContext(ctx) {
 		ctx = abuse.WithDirectClientIP(ctx, conn.RemoteAddr())
 	}
@@ -814,7 +815,8 @@ func serveOneRequest(
 	processingStartedAt := time.Now()
 	// A load balancer's PROXY line precedes the first byte of TLS, so the read
 	// above has consumed it. From here on, and before any credential check,
-	// failed sign-ins count against the caller it named.
+	// failed sign-ins count against the caller it named. No request header
+	// ever changes that key.
 	ctx = withProxyLineCaller(ctx, conn)
 	// Also clear after header-read failures so an error response is not coupled
 	// to a stale read deadline. Response streaming has no total deadline.

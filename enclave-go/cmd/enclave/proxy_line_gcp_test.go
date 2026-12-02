@@ -24,6 +24,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/proxyproto"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 const (
@@ -180,20 +181,20 @@ func TestDirectPeerSendingAProxyLineOverPlaintextIsNotBelieved(t *testing.T) {
 	if status := parseHTTPStatus(scripted.writes.Bytes()); status != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401: %s", status, scripted.writes.String())
 	}
-	assertCharged(t, limiter, directPeerIP)
+	assertCharged(t, limiter, direct(directPeerIP))
 }
 
 func TestProxyPeerOverPlaintext(t *testing.T) {
 	tests := []struct {
 		name    string
 		preface string
-		charged string
+		charged limiterCaller
 		caller  string
 	}{
-		{"line naming the caller", lineNamingCaller, namedCallerIP, namedCallerIP + ":56324"},
-		{"TCP6 line", lineNamingCaller6, namedCallerIP6, "[" + namedCallerIP6 + "]:56324"},
-		{"PROXY UNKNOWN", "PROXY UNKNOWN\r\n", proxyPeerIP, ""},
-		{"PROXY UNKNOWN with ignored fields", "PROXY UNKNOWN " + namedCallerIP + " 198.51.100.1 56324 443\r\n", proxyPeerIP, ""},
+		{"line naming the caller", lineNamingCaller, viaBalancer(namedCallerIP), namedCallerIP + ":56324"},
+		{"TCP6 line", lineNamingCaller6, viaBalancer(namedCallerIP6), "[" + namedCallerIP6 + "]:56324"},
+		{"PROXY UNKNOWN", "PROXY UNKNOWN\r\n", viaBalancer(proxyPeerIP), ""},
+		{"PROXY UNKNOWN with ignored fields", "PROXY UNKNOWN " + namedCallerIP + " 198.51.100.1 56324 443\r\n", viaBalancer(proxyPeerIP), ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -219,6 +220,127 @@ func TestProxyPeerOverPlaintext(t *testing.T) {
 			}
 		})
 	}
+}
+
+// serveScripted passes one scripted connection from peerIP through the
+// production listener and serveOne, and returns the response status.
+func serveScripted(t *testing.T, gateway *trustedrouter.Client, peerIP, stream string) (int, net.Conn) {
+	t.Helper()
+	conn, scripted := acceptScripted(t, peerAddr(peerIP), stream)
+	serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
+	return parseHTTPStatus(scripted.writes.Bytes()), conn
+}
+
+// A line can only charge failed sign-ins inside the limiter's proxied
+// namespace. This is the case that matters if the balancer's header setting
+// is ever off: a caller on the balancer's path then writes the line itself
+// and can name anyone. Whoever it names, a caller who connects to a gateway
+// directly is not refused.
+func TestALineCannotRefuseADirectCaller(t *testing.T) {
+	gateway, limiter := newSignInLimiter(t)
+	const victim = directPeerIP
+	lineNamingVictim := "PROXY TCP4 " + victim + " 198.51.100.1 56324 443\r\n"
+	closing := "Connection: close\r\n"
+
+	// The victim connects directly with a good key and is served.
+	if status, _ := serveScripted(t, gateway, victim, goodKeyRequest(closing)); status != http.StatusOK {
+		t.Fatalf("victim's direct request before the attempt: status %d, want 200", status)
+	}
+	// Someone on the balancer's path names the victim and uses up the
+	// victim's failed sign-ins there.
+	if status, _ := serveScripted(t, gateway, proxyPeerIP, lineNamingVictim+wrongKeyRequest(closing)); status != http.StatusUnauthorized {
+		t.Fatalf("failed sign-in naming the victim: status %d, want 401", status)
+	}
+	if status, _ := serveScripted(t, gateway, proxyPeerIP, lineNamingVictim+goodKeyRequest(closing)); status != http.StatusTooManyRequests {
+		t.Fatalf("next request naming the victim: status %d, want 429 in the proxied namespace", status)
+	}
+	assertCharged(t, limiter, viaBalancer(victim))
+
+	// The victim's direct request with a good key is still served.
+	if status, _ := serveScripted(t, gateway, victim, goodKeyRequest(closing)); status != http.StatusOK {
+		t.Fatalf("victim's direct request after the attempt: status %d, want 200", status)
+	}
+	// And the victim's own direct allowance is untouched: its first failure
+	// is answered as a failure, not as a refusal.
+	if status, _ := serveScripted(t, gateway, victim, wrongKeyRequest(closing)); status != http.StatusUnauthorized {
+		t.Fatalf("victim's own first failed sign-in: status %d, want 401", status)
+	}
+	assertCharged(t, limiter, viaBalancer(victim), direct(victim))
+}
+
+// The converse: a direct caller that uses up its own failed sign-ins does not
+// refuse the same address when the balancer names it.
+func TestADirectCallersFailuresDoNotRefuseTheSameAddressThroughTheBalancer(t *testing.T) {
+	gateway, limiter := newSignInLimiter(t)
+	const address = directPeerIP
+	lineNamingAddress := "PROXY TCP4 " + address + " 198.51.100.1 56324 443\r\n"
+	closing := "Connection: close\r\n"
+
+	if status, _ := serveScripted(t, gateway, address, wrongKeyRequest(closing)); status != http.StatusUnauthorized {
+		t.Fatalf("direct failed sign-in: status %d, want 401", status)
+	}
+	if status, _ := serveScripted(t, gateway, address, goodKeyRequest(closing)); status != http.StatusTooManyRequests {
+		t.Fatalf("direct request after the failure: status %d, want 429", status)
+	}
+	assertCharged(t, limiter, direct(address))
+
+	if status, _ := serveScripted(t, gateway, proxyPeerIP, lineNamingAddress+goodKeyRequest(closing)); status != http.StatusOK {
+		t.Fatalf("the same address through the balancer: status %d, want 200", status)
+	}
+	if status, _ := serveScripted(t, gateway, proxyPeerIP, lineNamingAddress+wrongKeyRequest(closing)); status != http.StatusUnauthorized {
+		t.Fatalf("its first failed sign-in through the balancer: status %d, want 401", status)
+	}
+	assertCharged(t, limiter, direct(address), viaBalancer(address))
+}
+
+// A request header never changes the limiter's key for a proxied connection
+// either: it stays the caller the line named, or for PROXY UNKNOWN the proxy.
+func TestForwardingHeadersNeverChangeAProxiedCallersLimiterKey(t *testing.T) {
+	closing := "Connection: close\r\n"
+	tests := []struct {
+		name    string
+		line    string
+		charged limiterCaller
+	}{
+		{"line naming the caller", lineNamingCaller, viaBalancer(namedCallerIP)},
+		{"PROXY UNKNOWN", "PROXY UNKNOWN\r\n", viaBalancer(proxyPeerIP)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			gateway, limiter := newSignInLimiter(t)
+			if status, _ := serveScripted(t, gateway, proxyPeerIP, test.line+wrongKeyRequest(forwardingHeaders(otherCallerIP)+closing)); status != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", status)
+			}
+			assertCharged(t, limiter, test.charged)
+			// Naming a fresh caller, or a direct one, in the headers changes nothing.
+			for _, named := range []string{directPeerIP, namedCallerIP6} {
+				if status, _ := serveScripted(t, gateway, proxyPeerIP, test.line+goodKeyRequest(forwardingHeaders(named)+closing)); status != http.StatusTooManyRequests {
+					t.Fatalf("status = %d, want 429 whatever the headers say", status)
+				}
+			}
+			assertCharged(t, limiter, test.charged)
+		})
+	}
+}
+
+// A TCP6 line whose source is an IPv4-mapped address names the IPv4 caller:
+// it is counted in the same bucket as a TCP4 line for that address.
+func TestIPv4MappedCallerInATCP6LineIsKeyedAsItsIPv4Address(t *testing.T) {
+	gateway, limiter := newSignInLimiter(t)
+	closing := "Connection: close\r\n"
+	mapped := "PROXY TCP6 ::ffff:" + namedCallerIP + " ::ffff:198.51.100.1 56324 443\r\n"
+	status, conn := serveScripted(t, gateway, proxyPeerIP, mapped+wrongKeyRequest(closing))
+	if status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", status)
+	}
+	if caller := proxyLineCaller(conn); caller == nil || caller.String() != namedCallerIP+":56324" {
+		t.Fatalf("named caller = %v, want %s:56324", caller, namedCallerIP)
+	}
+	assertCharged(t, limiter, viaBalancer(namedCallerIP))
+	if status, _ := serveScripted(t, gateway, proxyPeerIP, lineNamingCaller+goodKeyRequest(closing)); status != http.StatusTooManyRequests {
+		t.Fatalf("the same caller named by a TCP4 line: status %d, want 429 from the shared bucket", status)
+	}
+	assertCharged(t, limiter, viaBalancer(namedCallerIP))
 }
 
 // Once the balancer sends its own line, a line the caller sends after it is
@@ -420,6 +542,8 @@ func TestProxyLineCallerIgnoresConnectionsWithoutALine(t *testing.T) {
 type peerListener struct {
 	net.Listener
 	peer net.Addr
+	// accepted, if set, receives each connection as the server sees it.
+	accepted chan *peerConn
 }
 
 func (l peerListener) Accept() (net.Conn, error) {
@@ -427,22 +551,64 @@ func (l peerListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return peerConn{Conn: conn, peer: l.peer}, nil
+	accepted := &peerConn{Conn: conn, peer: l.peer}
+	if l.accepted != nil {
+		select {
+		case l.accepted <- accepted:
+		default:
+		}
+	}
+	return accepted, nil
 }
 
+// peerConn is the server's end of a test connection. It records every read
+// deadline armed on the socket, which is how a test can tell one read budget
+// from two without watching a clock.
 type peerConn struct {
 	net.Conn
 	peer net.Addr
+
+	mu            sync.Mutex
+	readDeadlines []time.Time
 }
 
-func (c peerConn) RemoteAddr() net.Addr { return c.peer }
-func (c peerConn) NetConn() net.Conn    { return c.Conn }
+func (c *peerConn) RemoteAddr() net.Addr { return c.peer }
+func (c *peerConn) NetConn() net.Conn    { return c.Conn }
+
+func (c *peerConn) recordReadDeadline(deadline time.Time) {
+	if deadline.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	c.readDeadlines = append(c.readDeadlines, deadline)
+	c.mu.Unlock()
+}
+
+func (c *peerConn) SetReadDeadline(deadline time.Time) error {
+	c.recordReadDeadline(deadline)
+	return c.Conn.SetReadDeadline(deadline)
+}
+
+func (c *peerConn) SetDeadline(deadline time.Time) error {
+	c.recordReadDeadline(deadline)
+	return c.Conn.SetDeadline(deadline)
+}
+
+// armedReadDeadlines returns every read deadline armed so far, not counting
+// the calls that cleared it.
+func (c *peerConn) armedReadDeadlines() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.readDeadlines...)
+}
 
 type proxyLineGateway struct {
 	network string
 	addr    string
 	tls     *tls.Config
 	limiter *abuse.Limiter
+	// accepted yields the server's end of each connection, in accept order.
+	accepted chan *peerConn
 }
 
 // startProxyLineGateway serves real sockets through the production chain:
@@ -457,7 +623,8 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 		t.Fatalf("NewSelfSigned: %v", err)
 	}
 	network, inner := listenServeOneTestSocket(t)
-	var raw net.Listener = peerListener{Listener: inner, peer: peer}
+	accepted := make(chan *peerConn, 64)
+	var raw net.Listener = peerListener{Listener: inner, peer: peer, accepted: accepted}
 	if proxyLines {
 		raw = proxyLineListener{Listener: raw}
 	}
@@ -500,10 +667,11 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 	}
 	pool.AddCert(leaf)
 	return &proxyLineGateway{
-		network: network,
-		addr:    inner.Addr().String(),
-		limiter: limiter,
-		tls:     &tls.Config{RootCAs: pool, ServerName: "test.quill.local", MinVersion: tls.VersionTLS13},
+		network:  network,
+		addr:     inner.Addr().String(),
+		limiter:  limiter,
+		accepted: accepted,
+		tls:      &tls.Config{RootCAs: pool, ServerName: "test.quill.local", MinVersion: tls.VersionTLS13},
 	}
 }
 
@@ -592,7 +760,7 @@ func TestProxyPeerWithALineIsServedAndChargedAsTheNamedCaller(t *testing.T) {
 	if status := gateway.signIn(t, lineNamingCaller); status != http.StatusUnauthorized {
 		t.Fatalf("first failed sign-in: status %d, want 401", status)
 	}
-	assertCharged(t, gateway.limiter, namedCallerIP)
+	assertCharged(t, gateway.limiter, viaBalancer(namedCallerIP))
 
 	// The same caller, through the same proxy, is now refused.
 	if status := gateway.signIn(t, lineNamingCaller); status != http.StatusTooManyRequests {
@@ -602,12 +770,12 @@ func TestProxyPeerWithALineIsServedAndChargedAsTheNamedCaller(t *testing.T) {
 	if status := gateway.signIn(t, lineNamingOtherCaller); status != http.StatusUnauthorized {
 		t.Fatalf("failed sign-in from another caller behind the same proxy: status %d, want 401", status)
 	}
-	assertCharged(t, gateway.limiter, namedCallerIP, otherCallerIP)
+	assertCharged(t, gateway.limiter, viaBalancer(namedCallerIP), viaBalancer(otherCallerIP))
 
 	if status := gateway.signIn(t, lineNamingCaller6); status != http.StatusUnauthorized {
 		t.Fatalf("failed sign-in named by a TCP6 line: status %d, want 401", status)
 	}
-	assertCharged(t, gateway.limiter, namedCallerIP, otherCallerIP, namedCallerIP6)
+	assertCharged(t, gateway.limiter, viaBalancer(namedCallerIP), viaBalancer(otherCallerIP), viaBalancer(namedCallerIP6))
 }
 
 // (b) A Google proxy peer whose connection does not begin with a line is
@@ -645,7 +813,7 @@ func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
 	if status := gateway.signIn(t, lineNamingCaller); status != http.StatusUnauthorized {
 		t.Fatalf("failed sign-in after the refusals: status %d, want 401", status)
 	}
-	assertCharged(t, gateway.limiter, namedCallerIP)
+	assertCharged(t, gateway.limiter, viaBalancer(namedCallerIP))
 }
 
 // PROXY UNKNOWN is a valid line that names nobody: the connection is served
@@ -655,7 +823,7 @@ func TestProxyPeerWithProxyUnknownIsServedAndChargedAsThePeer(t *testing.T) {
 	if status := gateway.signIn(t, "PROXY UNKNOWN\r\n"); status != http.StatusUnauthorized {
 		t.Fatalf("first failed sign-in: status %d, want 401", status)
 	}
-	assertCharged(t, gateway.limiter, proxyPeerIP)
+	assertCharged(t, gateway.limiter, viaBalancer(proxyPeerIP))
 	if status := gateway.signIn(t, "PROXY UNKNOWN\r\n"); status != http.StatusTooManyRequests {
 		t.Fatalf("second failed sign-in from the same peer: status %d, want 429", status)
 	}
@@ -681,7 +849,7 @@ func TestDirectPeerSendingAProxyLineFailsAsABadTLSRecord(t *testing.T) {
 	if status := gateway.signIn(t, ""); status != http.StatusUnauthorized {
 		t.Fatalf("failed sign-in: status %d, want 401", status)
 	}
-	assertCharged(t, gateway.limiter, directPeerIP)
+	assertCharged(t, gateway.limiter, direct(directPeerIP))
 }
 
 func TestProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
@@ -702,7 +870,7 @@ func TestProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
 	if status := gateway.signIn(t, lineNamingCaller); status != http.StatusUnauthorized {
 		t.Fatalf("failed sign-in after the bad lines: status %d, want 401", status)
 	}
-	assertCharged(t, gateway.limiter, namedCallerIP)
+	assertCharged(t, gateway.limiter, viaBalancer(namedCallerIP))
 }
 
 // The line is outside the TLS session: the exporter the attestation binds is
@@ -745,14 +913,23 @@ func TestProxyLineCallerHoldsForLaterRequestsOnTheConnection(t *testing.T) {
 			t.Fatalf("request %d: status %d, want %d: %s", i+1, response.StatusCode, want, body)
 		}
 	}
-	assertCharged(t, gateway.limiter, namedCallerIP)
+	assertCharged(t, gateway.limiter, viaBalancer(namedCallerIP))
 }
 
 // The line has no deadline of its own. It is read inside the first request's
 // read budget, so a connection that stalls before, inside or after the line
-// is closed when that one budget runs out, with no response.
+// is closed when that one budget runs out, with no response. In particular a
+// line that arrives late, with or without a first byte of TLS behind it, does
+// not buy a second budget.
+//
+// The proof does not lean on the clock. The server's end of each connection
+// records every read deadline armed on its socket, and exactly one may be
+// armed: the first request's. The timing checks beside it are one-sided: a
+// loaded runner can only make a close look later, so the test waits out
+// anything short of a budget that was plainly started again.
 func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
 	const budget = 2 * time.Second
+	const late = budget * 8 / 10
 	previous := requestReadTimeout
 	requestReadTimeout = budget
 	t.Cleanup(func() { requestReadTimeout = previous })
@@ -766,12 +943,20 @@ func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
 	stalls := []stall{
 		{"nothing sent", 0, ""},
 		{"half a line", 0, "PROXY TCP4 " + namedCallerIP},
-		{"a whole line late, then nothing", budget * 8 / 10, lineNamingCaller},
+		{"a whole line late, then nothing", late, lineNamingCaller},
+		{"a whole line late and one byte of TLS, then nothing", late, lineNamingCaller + "\x16"},
+		{"a whole line late and half a TLS record header, then nothing", late, lineNamingCaller + "\x16\x03\x01"},
 	}
 	var wait sync.WaitGroup
 	for _, s := range stalls {
 		raw := gateway.dial(t)
 		started := time.Now()
+		var server *peerConn
+		select {
+		case server = <-gateway.accepted:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the gateway did not accept the connection", s.name)
+		}
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
@@ -790,9 +975,24 @@ func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
 			if len(received) != 0 {
 				t.Errorf("%s: server sent %q, want no bytes", s.name, received)
 			}
-			// A budget that restarted after the late line would end at 180%.
-			if elapsed < budget*9/10 || elapsed > budget*15/10 {
-				t.Errorf("%s: closed after %v, want about %v", s.name, elapsed, budget)
+			// Exactly one read deadline was ever armed on this socket.
+			armed := server.armedReadDeadlines()
+			if len(armed) != 1 {
+				t.Errorf("%s: %d read deadlines were armed on the socket, want only the first request's", s.name, len(armed))
+				return
+			}
+			// It is the first request's: one budget from when the connection
+			// was accepted, give or take how long the runner took to get there.
+			if armed[0].After(started.Add(budget + 5*time.Second)) {
+				t.Errorf("%s: the read deadline was armed %v after the connection opened, want one budget of %v", s.name, armed[0].Sub(started), budget)
+			}
+			// The server waited for its budget, and did not start another one
+			// when the late line arrived (that would end at late + budget).
+			if elapsed < budget*9/10 {
+				t.Errorf("%s: closed after %v, before the budget of %v ran out", s.name, elapsed, budget)
+			}
+			if elapsed >= late+budget {
+				t.Errorf("%s: closed after %v, as if the budget of %v had started again", s.name, elapsed, budget)
 			}
 		}()
 	}
