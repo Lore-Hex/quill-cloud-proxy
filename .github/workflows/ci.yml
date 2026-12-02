@@ -310,6 +310,7 @@ jobs:
           python3 -m unittest tools.test_aws_kms_admission
           python3 -m unittest tools.test_aws_tls_cache_policy
           python3 -m unittest tools.test_aws_rollout_tls_wait
+          python3 -m unittest tools.test_aws_ssm_forward
           python3 -m unittest tools.test_aws_tls_parent
           python3 -m unittest tools.test_gateway_rollout
           python3 -m unittest tools.test_azure_build_witness
