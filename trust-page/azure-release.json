@@ -1,8 +1,7 @@
 {
   "accepted_hostdata": [
     "ed9b29866867b2766ac6519cc2dc6bf807e35b628ce490c8c80d84549b98d4c2",
-    "225b37ac4000b1de218fe21b382055d4888c3b3e0b7e0d027f33da008a96b2da",
-    "c2dd6122f33ceee6f9a808ea0ac2aaef5b1aa32bdbb3774661c5fa333c3af3de"
+    "222cc8dd7ded258de97a2b2578c527d47b59bbf7f1c6d357f60cea4155cfb15f"
   ],
   "api_base_url": "https://api-azure.trustedrouter.com/v1",
   "attestation_format": "microsoft-azure-attestation-jwt",
@@ -39,16 +38,16 @@
       "attestation_url": "https://api-azure-syd.trustedrouter.com/attestation",
       "bundle_version": "8d45fbfbca0f456fb125360b5ce0d820",
       "compliance_status": "azure-compliant-uvm",
-      "hostdata": "225b37ac4000b1de218fe21b382055d4888c3b3e0b7e0d027f33da008a96b2da",
-      "image_build_commit": "96002b317480cb7108b748ea1c9b05affb938fab",
-      "image_digest": "sha256:d78084adcb6e8d1f35f67917c1f942fab49e193ca8be4b1f3beb487300149a24",
+      "hostdata": "222cc8dd7ded258de97a2b2578c527d47b59bbf7f1c6d357f60cea4155cfb15f",
+      "image_build_commit": "0591975a218ce44326d2a833c99bba8c493883dc",
+      "image_digest": "sha256:ffab6186623f8beaaa0cc4e0c4dd4b7675553b4edfaff60c4b62c949b31ec1e7",
       "launch_measurement": "dc3f5a934489232a9b1818f12a0a88d2324ced00f8ab370f40451a76b7880bc3e211849a0739642d3d6c3b2b4bfb9866",
       "origin_hostname": "quill-enclave-australiaeast.australiaeast.azurecontainer.io",
-      "source_commit": "96002b317480cb7108b748ea1c9b05affb938fab"
+      "source_commit": "0591975a218ce44326d2a833c99bba8c493883dc"
     }
   ],
   "release_state": "multi-region",
-  "source_commit": "96002b317480cb7108b748ea1c9b05affb938fab",
+  "source_commit": "0591975a218ce44326d2a833c99bba8c493883dc",
   "source_commit_provenance": "operator-asserted",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
   "tls": {
