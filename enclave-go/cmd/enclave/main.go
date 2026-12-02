@@ -45,6 +45,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/proxyproto"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/settleoutbox"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
@@ -582,7 +583,7 @@ func main() {
 	}
 
 	// LB health endpoint. The serving port (:443) terminates TLS inside the
-	// enclave, so the GCP passthrough-NLB's TCP/SSL health probe to :443 does
+	// enclave, so a GCP load balancer's TCP/SSL health probe to :443 does
 	// not give a clean signal against a serving instance (incident 2026-06-17).
 	// When QUILL_HEALTH_PORT is set we run a dedicated PLAINTEXT listener on a
 	// separate port that returns 200 off the TLS path. It is unauthenticated
@@ -676,6 +677,10 @@ func serveOne(
 	// Use only a literal IP from the direct socket peer. No trusted hop writes
 	// X-Forwarded-For, so the enclave never parses it; non-IP transports such as
 	// internal batch pipes cannot accidentally collapse into a shared bucket.
+	// The one exception is a GCP connection whose peer is Google's load
+	// balancer, which names the caller in a PROXY line: serveOneRequest
+	// applies that address once the line has been read, in a limiter
+	// namespace apart from direct peers.
 	if !isBatchExecutionContext(ctx) {
 		ctx = abuse.WithDirectClientIP(ctx, conn.RemoteAddr())
 	}
@@ -808,6 +813,11 @@ func serveOneRequest(
 		phases,
 	)
 	processingStartedAt := time.Now()
+	// A load balancer's PROXY line precedes the first byte of TLS, so the read
+	// above has consumed it. From here on, and before any credential check,
+	// failed sign-ins count against the caller it named. No request header
+	// ever changes that key.
+	ctx = withProxyLineCaller(ctx, conn)
 	// Also clear after header-read failures so an error response is not coupled
 	// to a stale read deadline. Response streaming has no total deadline.
 	_ = conn.SetReadDeadline(time.Time{})
@@ -1666,6 +1676,11 @@ func serveOneRequest(
 
 func closeWithoutReadErrorResponse(err error) bool {
 	if errors.Is(err, io.EOF) {
+		return true
+	}
+	// A connection from the load balancer that does not begin with a valid
+	// PROXY line gets the same answer as one that never sent a request: none.
+	if proxyproto.Refused(err) {
 		return true
 	}
 	var netErr net.Error

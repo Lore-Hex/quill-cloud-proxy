@@ -1,6 +1,9 @@
 // Package abuse contains bounded, in-enclave controls for failed credential
-// probes. It deliberately trusts only the socket's RemoteAddr; no component in
-// front of the enclave sets a trustworthy forwarding header.
+// probes. It keys on the caller address it is given and trusts no HTTP
+// forwarding header. That address is the socket's RemoteAddr
+// (WithDirectClientIP) or, on GCP for a connection from Google's load
+// balancer, the caller named in its PROXY line (WithProxiedClientIP). The two
+// are counted in separate namespaces and never share a bucket.
 package abuse
 
 import (

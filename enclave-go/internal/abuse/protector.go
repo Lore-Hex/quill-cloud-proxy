@@ -33,10 +33,45 @@ type RequestState struct {
 	definitiveRejected bool
 }
 
-// WithDirectClientIP records only RemoteAddr. X-Forwarded-For is deliberately
-// absent: no trusted hop sets it, so accepting it would give an attacker an
-// unlimited supply of spoofed limiter buckets.
+// proxiedNamespace begins the limiter key of a caller address that a load
+// balancer stated, so that it never shares a bucket with the same address
+// seen as a socket peer.
+//
+// A direct key is the canonical text of an IP address (net.IP.String), which
+// holds only hexadecimal digits, dots and colons. The prefix holds characters
+// outside that set, and every key is built from a parsed address, never from
+// text a caller chose. So no spelling of an address can produce the prefix,
+// imitate it or collide with it, and within each namespace one address has
+// one key (an IPv4-mapped IPv6 address is keyed as its IPv4 address in both).
+//
+// Both kinds of key live in the one bounded table, so enough keys of one kind
+// can evict the other's. Eviction only ever forgets failures; it cannot
+// refuse anyone.
+const proxiedNamespace = "proxied/"
+
+// WithDirectClientIP makes the socket's peer the caller for the failed sign-in
+// limiter. Pass only a socket's RemoteAddr. X-Forwarded-For and its relatives
+// are deliberately absent: no trusted hop sets them, so accepting one would
+// give an attacker an unlimited supply of spoofed limiter buckets.
 func WithDirectClientIP(ctx context.Context, address net.Addr) context.Context {
+	return withLimiterSource(ctx, "", address)
+}
+
+// WithProxiedClientIP makes an address that a load balancer stated the caller
+// for the failed sign-in limiter: on GCP, the source address in the PROXY line
+// of a connection from Google's load balancer (cmd/enclave/proxy_line_gcp.go).
+//
+// Its keys are in a namespace of their own. Failed sign-ins counted against a
+// stated address never touch the bucket of that same address connecting
+// directly, and the reverse. A stated address is only as good as the proxy's
+// word, so nothing learned this way may ever refuse a direct caller.
+func WithProxiedClientIP(ctx context.Context, address net.Addr) context.Context {
+	return withLimiterSource(ctx, proxiedNamespace, address)
+}
+
+// withLimiterSource stores namespace plus the canonical text of address as
+// the limiter key. An address that is not a literal IP leaves ctx unchanged.
+func withLimiterSource(ctx context.Context, namespace string, address net.Addr) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -51,7 +86,7 @@ func WithDirectClientIP(ctx context.Context, address net.Addr) context.Context {
 	if parsed == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, clientIPContextKey{}, parsed.String())
+	return context.WithValue(ctx, clientIPContextKey{}, namespace+parsed.String())
 }
 
 func WithRequestState(ctx context.Context, state *RequestState) context.Context {
