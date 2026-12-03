@@ -30,6 +30,13 @@ stay on instance addresses once the canonical name is the balancer alone
 (`only`, which cannot be set yet) is an open choice: that would keep a path
 that does not depend on the balancer.
 
+One gap is open and has to be closed before the setting is turned on. The copy
+runs after a reconcile pass that succeeds. A pass that fails because fewer
+than two instances attest takes the balancer's address out of the canonical
+record itself, but the copy does not run after it, so the backup names keep
+the address they had ([gateway-balancer.md](./gateway-balancer.md), "Below
+the floor").
+
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates
 are issued and private keys remain inside Confidential Space.
 

@@ -70,6 +70,10 @@ on:
       - "tools/gcp_gateway_balancer.py"
       - "tools/test_gcp_gateway_balancer.py"
       - "tools/test_reconcile_balancer.py"
+      - "tools/test_balancer_off_is_today.py"
+      - "tools/test_sync_route53_balancer.py"
+      - "tools/testdata/balancer-off/**"
+      - "tools/testdata/before-balancer/**"
       - "tools/gcp-mig-autoscaler.sh"
       - "tools/tests/test-gcp-mig-autoscaler.sh"
       - "tools/tag-proxy-line-image.sh"
@@ -184,6 +188,18 @@ jobs:
           python3 tools/test_gcp_gateway_balancer.py
           python3 tools/test_reconcile_balancer.py
           tools/tests/test-gcp-mig-autoscaler.sh
+      # The comparison with the tooling from before the balancer reads this
+      # workflow as YAML. Nothing else in this job needs a YAML parser, and the
+      # runner's own Python is not promised to have one, so the parser is the
+      # version ci.yml pins, in an environment of its own.
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        timeout-minutes: 2
+      - name: Test that the rollout tooling and the Route 53 copy are what they were while the balancer setting is off
+        working-directory: .
+        timeout-minutes: 10
+        run: |
+          python3 tools/test_sync_route53_balancer.py
+          uv run --no-project --with 'PyYAML==6.0.3' python3 tools/test_balancer_off_is_today.py
       - run: go test -tags 'cloud_gcp,llm_multi' ./...
 
   # Release train. Each rollout holds the shared gcp lease for about 2.5 h,
@@ -361,6 +377,7 @@ jobs:
       # whole history, marks the digest (tools/tag-proxy-line-image.sh).
       # Nothing reads the mark while the reconciler's balancer setting is off.
       - name: Mark the image as reading the balancer's PROXY line
+        timeout-minutes: 5
         run: bash tools/tag-proxy-line-image.sh "${IMAGE_REF%:*}" "${DIGEST}" "${SHA}"
 
       - id: stage-d-transition

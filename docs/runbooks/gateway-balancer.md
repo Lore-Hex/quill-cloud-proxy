@@ -60,6 +60,11 @@ addresses, and one record lifetime (60 s) later no resolver holds the
 balancer's. It changes no backend capacity. Do not use the workflow for this:
 it queues behind a rollout.
 
+It holds during a rollout too. A drain flag that is waiting out its settle
+time writes the record from what it reads after the wait, not from what it
+read before, so it records its drain under `off` and does not turn the
+setting back on.
+
 With no checkout at hand, edit the record directly: keep every
 `<region>=<origin>` entry and replace the leading `v3;balancer=<mode>` with
 `v2`.
@@ -90,8 +95,9 @@ The reconciler then brings every backend's capacity in line with the drain set
 refusal at that point leaves the capacities as it set them; with the setting
 `off` they decide nothing a client sees. Then it writes the setting, runs one
 pass, copies the result to the backup domains, and waits for the scheduled
-reconciler job to report the new setting. If any of that fails it sets `off`
-again.
+reconciler job to report the new setting. If any of that fails, or the run is
+cancelled, it sets `off` again. A run that refused wrote nothing, and leaves
+the setting as it was.
 
 `only` is refused by the workflow and by the flag. Two things have to change
 first, in a reviewed change: the control plane collects receipt keys from one
@@ -143,6 +149,25 @@ A withdrawal that lasts is alerted on. The usual cause is an instance that
 does not attest: the reasons name it. Either drain its region (below), after
 which the balancer is publishable on the others, or delete the instance.
 
+### Below the floor
+
+With fewer than two attested instances a pass refuses to shrink the canonical
+record and leaves the last-good one in place, as it always has, and fails.
+With the setting on, that record can still hold the balancer's address from
+an earlier pass, with nothing verified behind it. So such a pass does one
+thing first: it rewrites the canonical record and its mirror without the
+balancer's address, keeping the instance addresses that were there
+(`reconcile: floor: withdrawing the balancer's address from ...`). It still
+fails. Two things it does not do:
+
+- **The backup domains keep their last copy.** The Route 53 copy runs after a
+  pass that succeeds, so below the floor the backup names keep the balancer's
+  address if they had it. This is open, and has to be closed before `mixed`.
+- **A record that is the balancer's address alone is left as it is**
+  (`... is the balancer's address alone; left in place`). That is the setting
+  `only`: nothing attested can take the address's place. What a pass should
+  do then has to be decided before `only` can be set.
+
 ## B7: the balancer took a caller's PROXY line
 
 The gateway believes the PROXY line on a connection from the balancer, because
@@ -171,9 +196,13 @@ canonical records.
 
 With the setting on, `--set-drain-region` first takes the region's backend to
 capacity 0 (no new connections; open ones finish), waits 90 s for the balancer
-to stop sending, then records the drain. `--clear-drain-region` clears the
-drain and then puts the backend back to capacity 1, but only if every instance
-there attests an image marked as reading the PROXY line.
+to stop sending, then reads the record again and records the drain in it: a
+setting or a drain that someone changed during the wait is kept.
+`--clear-drain-region` clears the drain and then puts the backend back to
+capacity 1, but only if every instance there attests an image marked as
+reading the PROXY line, and only if the region was not drained again while
+that was being checked (`... was drained again while this clear was checking
+it`).
 
 - `balancer: <region> stays OUT of the balancer`: the drain was cleared, the
   region is served by instance address, and its backend is still at capacity

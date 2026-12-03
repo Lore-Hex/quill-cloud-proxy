@@ -649,7 +649,9 @@ class TagScriptTests(unittest.TestCase):
 
     def test_the_build_job_runs_it_with_the_released_digest(self) -> None:
         workflow = (ROOT / ".github/workflows/deploy-enclave-gcp.yml").read_text()
+        # Bounded: the script's registry calls have no timeout of their own.
         step = ('      - name: Mark the image as reading the balancer\'s PROXY line\n'
+                '        timeout-minutes: 5\n'
                 '        run: bash tools/tag-proxy-line-image.sh "${IMAGE_REF%:*}" "${DIGEST}" "${SHA}"\n')
         self.assertEqual(workflow.count(step), 1)
         # After the digest is resolved and before any trust artifact names it;

@@ -23,9 +23,13 @@ assert SPEC is not None and SPEC.loader is not None
 SYNC = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SYNC)
 
-# Made-up addresses: the copy refuses documentation ranges as not public.
-# BALANCER stands in for the balancer's and is not it.
-VM_ONE, VM_TWO, BALANCER = "1.2.3.4", "1.2.3.5", "5.6.7.8"
+# Nobody's hosts: the shared address space of RFC 6598 (100.64.0.0/10), which
+# is reserved and never routed on the Internet. The documentation ranges of
+# RFC 5737 cannot be used here: the copy refuses whatever `ipaddress` calls
+# private, which includes them, and this is the one reserved range it does
+# not (the library's documentation says so for is_private). BALANCER stands
+# in for the balancer's address and is not it.
+VM_ONE, VM_TWO, BALANCER = "100.64.0.11", "100.64.0.12", "100.64.0.200"
 STATE_RECORD = "_rollout-drain.api.trustedrouter.com."
 
 

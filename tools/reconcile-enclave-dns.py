@@ -1031,6 +1031,15 @@ def update_persistent_drain(
     # marked drained" (less capacity), never "marked drained, still a target".
     if enabled:
         drain_balancer_backend(region)
+        # Taking the region out can take a minute and a half (the settle
+        # wait), and the record can change in that time: an operator's way
+        # back (`off`), or another drain. So what is written is made from the
+        # record as it is NOW. The snapshot from before the wait would turn
+        # `off` back into the setting it replaced and erase the other drain.
+        drains = persistent_drains()
+        mode = observed_balancer_mode()
+        if origin == "operator" or drains.get(region) != "operator":
+            drains[region] = origin
     set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains, mode))
     if not enabled:
         readmit_balancer_backend(region)
@@ -1113,6 +1122,16 @@ def readmit_balancer_backend(region: str) -> None:
     """
     try:
         refusal = region_balancer_refusal(region)
+        # The check above attests the region, which takes tens of seconds. A
+        # drain recorded meanwhile (an operator's) must find the region still
+        # out of the balancer, so the record is read again right before the
+        # capacity is restored.
+        if refusal is None and region in persistent_drains():
+            _warn(
+                f"balancer: {region} was drained again while this clear was "
+                "checking it; its backend stays at capacity 0 and the new drain stands"
+            )
+            return
         if refusal is None:
             outcome = balancer.set_capacity(region, 1)
             if outcome == "absent":
@@ -1365,6 +1384,71 @@ class BalancerPublisher:
         if self.mode == "only":
             return [self.verdict.address]
         return sorted({*qualified_ips, self.verdict.address})
+
+
+def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bool) -> None:
+    """Below the floor nothing is reconciled, so the balancer's address is taken out here.
+
+    The floor leaves the last-good canonical records in place when fewer than
+    MIN_HEALTHY instances attest. With the setting on, such a record can hold
+    the balancer's address from an earlier pass, and this pass verified
+    nothing that stands behind it: fewer than MIN_HEALTHY attested instances
+    cannot satisfy P4, and the caller's-line finding (B7) ends here too. The
+    instance addresses stay, as the floor has always left them; the
+    balancer's goes.
+
+    A record that is the balancer's address alone (the setting `only`) is
+    left as it is: nothing attested can take its place. What a pass should do
+    then has to be decided before `only` can be set at all.
+
+    A failed read or write is logged and not raised: the caller exits
+    non-zero either way. A drain set or a setting that changed meanwhile
+    still stops the pass (DrainsChangedError, from the write's own re-check).
+    """
+    global _BALANCER_ADDRESS
+    address = publisher.verdict.address
+    if address is None:
+        try:
+            address = balancer.address()
+            _BALANCER_ADDRESS = address
+        except balancer.Unreadable as exc:
+            log(
+                "reconcile: floor: the last-good records were not checked for the "
+                f"balancer's address: {exc}"
+            )
+            return
+    records = [(DNS_ZONE, RECORD, "canonical")]
+    records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]
+    for zone, record, label in records:
+        try:
+            current = current_dns_record(zone, record, "A")
+            # A GEO policy is built from instances only and never holds it.
+            if current is None or "routingPolicy" in current:
+                continue
+            ips = record_ips(current)
+            if address not in ips:
+                continue
+            kept = sorted(ip for ip in ips if ip != address)
+            if not kept:
+                log(
+                    f"reconcile: floor: {label} {record} is the balancer's address "
+                    "alone; left in place, nothing attested can replace it"
+                )
+                continue
+            log(
+                f"reconcile: floor: withdrawing the balancer's address from {label} "
+                f"{record}; the last-good instance addresses {kept} stay"
+            )
+            if apply:
+                set_dns_ips(zone, record, kept)
+                log(f"reconcile: floor: APPLIED {label} {record}")
+            else:
+                log(f"reconcile: floor: DRY-RUN {label} {record} (pass --apply to change DNS)")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            log(
+                f"reconcile: floor: could not withdraw the balancer's address from "
+                f"{label} {record}: {exc}"
+            )
 
 
 def replace_cname_with_ips(
@@ -2341,6 +2425,8 @@ def _main_unlocked() -> int:
                 log(f"reconcile: Trusted membership update failed: {exc}")
 
             if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):
+                if publisher is not None:
+                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                          "refusing to shrink DNS — leaving last-good record in place")
             # The floor above counts attested instances, not addresses in the

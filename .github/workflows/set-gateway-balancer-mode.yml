@@ -30,7 +30,7 @@
 #
 # After the write this run makes one reconcile pass, copies the result to the
 # backup domains, and waits for the scheduled reconciler job to report the new
-# setting. If any of that fails it sets `off` again.
+# setting. If any of that fails, or the run is cancelled, it sets `off` again.
 #
 # This workflow must be admitted by the workload identity provider before it
 # can authenticate (quill-router infra/gcp_wif.tf).
@@ -65,7 +65,10 @@ env:
 jobs:
   set-mode:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # More than the steps' own limits added up (41), so that this limit can
+    # never cut the run before the last step, which is the one that sets `off`
+    # again, has had its turn. tools/test_reconcile_balancer.py adds them up.
+    timeout-minutes: 45
     steps:
       # Before anything authenticates. Nothing in this repository may set
       # `only` yet; lifting this is a reviewed change, not an input.
@@ -139,8 +142,13 @@ jobs:
           echo "::error::the scheduled reconciler did not report the setting ${MODE} within six minutes"
           exit 1
 
-      - name: Set off again after a failure
-        if: ${{ failure() && inputs.mode != 'off' && steps.set.outcome == 'success' }}
+      # After a failure and after a cancellation alike: a run that is stopped
+      # between the write and the checks that follow it must not leave the
+      # setting on. A set step that was itself cancelled may or may not have
+      # written, so it counts as written. A set step that refused wrote
+      # nothing, and the setting stays as it was.
+      - name: Set off again after a failure or a cancellation
+        if: ${{ (failure() || cancelled()) && inputs.mode != 'off' && (steps.set.outcome == 'success' || steps.set.outcome == 'cancelled') }}
         timeout-minutes: 8
         env:
           QUILL_RECONCILE_APPLY: "1"
