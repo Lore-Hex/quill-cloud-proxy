@@ -71,6 +71,7 @@ type Model struct {
 // Upstream records the verification mechanism applied to the upstream used
 // for this request. Tier-specific fields are omitted when they do not apply.
 type Upstream struct {
+	EvidenceSHA256        string `json:"evidence_sha256,omitempty"`
 	Tier                  string `json:"tier"`
 	Policy                string `json:"policy,omitempty"`
 	VerifiedAt            int64  `json:"verified_at,omitempty"`

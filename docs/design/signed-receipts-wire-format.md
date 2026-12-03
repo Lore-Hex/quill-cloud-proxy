@@ -284,3 +284,47 @@ jitter. Two conditions bound what the permanent log can miss:
   the next scheduled start to under five minutes; dispatch, fetch, validation and
   persistence add latency. Receipts signed in that gap verify only while the
   instance lives.
+# Provider evidence (opt-in receipt extension)
+
+Send both `X-Inference-Receipt: <fresh caller nonce>` and
+`X-Upstream-Attestation: true`. This requests evidence for the selected
+provider; it is not a routing constraint. Pin the provider and disable fallback
+separately if required. Existing receipt pricing and gateway key verification
+are unchanged. Ordinary receipts do not include provider evidence.
+
+For a supported public TEE route, non-streaming JSON carries
+`upstream_attestation` in the top-level response; streaming carries it beside
+`inference_receipt` in the terminal receipt event. This string is unpadded
+base64url of up to 1 MiB of JSON evidence. No large evidence travels in
+headers. The signed `upstream.evidence_sha256` is the unpadded base64url SHA-256
+of the **decoded bytes**, not reserialized JSON. The compact receipt hashes
+the complete response body including the extension. SSE's event-hash domain
+is unchanged; the digest in the signed claims binds the terminal attachment.
+
+1. Verify the gateway receipt as usual: signature, issuing gateway measurement,
+   receipt-key binding, request/response hashes, caller nonce, time and actual
+   provider. For streaming require the terminal event in the correct position.
+2. Require `tier=tee-verified`, the expected public provider and named policy,
+   and `verified_at <= iat < verification_expires_at`. Extract the policy and
+   digest from the **authenticated payload**, not an unsigned response field.
+3. Build the verifier with `cd enclave-go/sidecar && go build -o verify-provider .`.
+   Pipe the unchanged base64url string into
+   `./verify-provider verify-staple "$SIGNED_POLICY" "$SIGNED_EVIDENCE_SHA256"`.
+   This step checks the attachment and provider evidence, not the receipt
+   signature. It may contact attestation endorsement services; it does not send
+   a prompt, API credential or inference request. Hardware checks are not a
+   promise of perpetual offline verification.
+
+Tinfoil: the signed release measurement for `tinfoilsh/confidential-model-router`,
+the verified SNP report, and the TLS key pinned for this attempt. Chutes:
+the signed body (TDX quote and NVIDIA evidence), signing certificate and
+signature, the gateway's attestation challenge and the ML-KEM public key
+used for the attempt. The Chutes verifier independently checks the measurement,
+report-data bindings, signing key, nonce and GPU endorsements. Neither provider
+signs the caller's prompt, output or receipt nonce; attribution of this exchange
+to that upstream still depends on the attested gateway.
+
+Requiring clients must reject a missing or mismatched staple. WebPKI routes,
+hidden routes, oversized or expired evidence and unsupported policies do not
+get one. Neither a gateway verdict alone nor a fresh document downloaded from
+the provider after the request is a substitute.

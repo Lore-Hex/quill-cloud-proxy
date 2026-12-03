@@ -14,6 +14,37 @@ type UpstreamVerification struct {
 	Policy     string
 	VerifiedAt time.Time
 	ExpiresAt  time.Time
+	// Immutable exact verifier input bundle, for this attempt only.
+	Evidence string
+}
+
+const maxStapleBytes = 1 << 20
+
+type stapleRequestKey struct{}
+
+func WithStapleRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, stapleRequestKey{}, true)
+}
+func stapleRequested(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(stapleRequestKey{}) == true
+}
+
+// RecordProviderProof attaches only verification inputs for the active receipt attempt.
+func RecordProviderProof(ctx context.Context, policy string, verifiedAt, expiresAt time.Time, evidence string) {
+	if ctx == nil {
+		return
+	}
+	carrier, _ := ctx.Value(upstreamVerificationContextKey{}).(*upstreamVerificationCarrier)
+	if carrier == nil {
+		return
+	}
+	if !stapleRequested(ctx) || len(evidence) > maxStapleBytes {
+		evidence = ""
+	}
+	upstreamcert.Reset(ctx)
+	carrier.mu.Lock()
+	carrier.value = UpstreamVerification{Policy: policy, VerifiedAt: verifiedAt, ExpiresAt: expiresAt, Evidence: evidence}
+	carrier.mu.Unlock()
 }
 
 type upstreamVerificationContextKey struct{}

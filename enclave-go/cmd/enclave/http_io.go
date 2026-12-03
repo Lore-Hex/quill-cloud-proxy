@@ -347,6 +347,7 @@ type requestAttributionHeaders struct {
 	Lenient          bool
 	ClientContext    clientContextHeaders
 	InferenceReceipt string
+	UpstreamStaple   bool
 	httpVersion      string
 	connectionClose  bool
 	// acceptEncoding is the combined Accept-Encoding field. Only the public
@@ -477,6 +478,8 @@ func readRequestWithTiming(
 			attribution.AppCategories = splitAttributionCategories(v)
 		case "x-openrouter-metadata", "x-openrouter-experimental-metadata":
 			attribution.OpenRouterMetadata = strings.EqualFold(v, "enabled")
+		case "x-upstream-attestation":
+			attribution.UpstreamStaple = v == "true"
 		case "x-inference-receipt":
 			// Disabled receipt support is intentionally indistinguishable from
 			// the pre-receipt server, including for malformed opt-in values.

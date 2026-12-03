@@ -27,6 +27,7 @@ type chutesEvidenceEnvelope struct {
 }
 
 type chutesVerificationResult struct {
+	evidence   string
 	VerifiedAt time.Time `json:"verified_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	Policy     string    `json:"policy"`

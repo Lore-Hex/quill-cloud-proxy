@@ -335,13 +335,14 @@ func fetchExpectedTLSPubkeyFP(ctx context.Context) (string, error) {
 // (CodeDigest, ExpiresAt, ...) are kept here for future allowlist
 // pinning ("only accept code_digest == X").
 type sidecarPayload struct {
-	FP              string    `json:"fp"`
-	HPKEPubkey      string    `json:"hpke_pubkey"`
-	CodeDigest      string    `json:"code_digest"`
-	CodeFingerprint string    `json:"code_fp"`
-	EnclaveFP       string    `json:"enclave_fp"`
-	VerifiedAt      time.Time `json:"verified_at"`
-	ExpiresAt       time.Time `json:"expires_at"`
+	Evidence        json.RawMessage `json:"evidence,omitempty"`
+	FP              string          `json:"fp"`
+	HPKEPubkey      string          `json:"hpke_pubkey"`
+	CodeDigest      string          `json:"code_digest"`
+	CodeFingerprint string          `json:"code_fp"`
+	EnclaveFP       string          `json:"enclave_fp"`
+	VerifiedAt      time.Time       `json:"verified_at"`
+	ExpiresAt       time.Time       `json:"expires_at"`
 }
 
 // unixSocketHTTPClient builds an http.Client that talks HTTP over the
@@ -395,6 +396,10 @@ func unixSocketHTTPClient(socket string) *http.Client {
 // substitutes the independently parsed raw fingerprint for a missing full
 // verification result.
 func fetchSidecarVerifiedFP(ctx context.Context) (*sidecarPayload, error) {
+	return fetchTinfoilProof(ctx, false)
+}
+
+func fetchTinfoilProof(ctx context.Context, evidence bool) (*sidecarPayload, error) {
 	socket := strings.TrimSpace(tinfoilSidecarSocket)
 	if socket == "" {
 		return nil, errors.New("sidecar socket empty")
@@ -402,7 +407,13 @@ func fetchSidecarVerifiedFP(ctx context.Context) (*sidecarPayload, error) {
 	client := unixSocketHTTPClient(socket)
 	// host part is ignored by the unix dialer but Go's URL parser
 	// requires something.
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://attest-sidecar/verified-fp", nil)
+	endpoint := "http://attest-sidecar/verified-fp"
+	limit := int64(1 << 14)
+	if evidence {
+		endpoint += "?evidence=1"
+		limit += maxStapleBytes
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -416,7 +427,11 @@ func fetchSidecarVerifiedFP(ctx context.Context) (*sidecarPayload, error) {
 		return nil, fmt.Errorf("sidecar HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var v sidecarPayload
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<14)).Decode(&v); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(body)) > limit {
+		return nil, errors.New("incomplete or oversized Tinfoil proof")
+	}
+	if err := json.Unmarshal(body, &v); err != nil {
 		return nil, fmt.Errorf("sidecar decode: %w", err)
 	}
 	if err := validateSidecarPayload(&v, time.Now()); err != nil {
@@ -477,7 +492,7 @@ func validateSidecarPayload(v *sidecarPayload, now time.Time) error {
 // log dataset.
 func resolveExpectedAttestation(ctx context.Context) (*sidecarPayload, error) {
 	rawFP, rawErr := fetchExpectedTLSPubkeyFP(ctx)
-	verified, sidecarErr := fetchSidecarVerifiedFP(ctx)
+	verified, sidecarErr := fetchTinfoilProof(ctx, true)
 	if _, err := resolveExpectedFPFromResults(rawFP, rawErr, verified, sidecarErr); err != nil {
 		return nil, err
 	}
@@ -591,6 +606,7 @@ type attestedRoundTripper struct {
 	verifiedAt time.Time
 	expiresAt  time.Time
 	codeDigest string
+	evidence   string
 	resolve    func(context.Context) (*sidecarPayload, error)
 	check      func(context.Context) (*sidecarPayload, error)
 	now        func() time.Time
@@ -617,6 +633,7 @@ func newAttestedRoundTripperWithResolver(
 		verifiedAt: verified.VerifiedAt,
 		expiresAt:  verified.ExpiresAt,
 		codeDigest: verified.CodeDigest,
+		evidence:   string(verified.Evidence),
 		resolve:    resolver,
 		check:      fetchSidecarVerifiedFP,
 		now:        now,
@@ -650,11 +667,12 @@ func (r *attestedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	t := r.transport
 	verifiedAt := r.verifiedAt
 	expiresAt := r.expiresAt
+	evidence := r.evidence
 	r.mu.RUnlock()
 	if t == nil {
 		return nil, errors.New("tinfoil: verified transport unavailable")
 	}
-	_ = WithUpstreamVerification(req.Context(), tinfoilReceiptVerificationPolicy, verifiedAt, expiresAt)
+	RecordProviderProof(req.Context(), tinfoilReceiptVerificationPolicy, verifiedAt, expiresAt, evidence)
 	resp, err := t.RoundTrip(req)
 	if err == nil || !errors.Is(err, errCertFingerprintMismatch) {
 		return resp, err
@@ -667,8 +685,9 @@ func (r *attestedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	t = r.transport
 	verifiedAt = r.verifiedAt
 	expiresAt = r.expiresAt
+	evidence = r.evidence
 	r.mu.RUnlock()
-	_ = WithUpstreamVerification(req.Context(), tinfoilReceiptVerificationPolicy, verifiedAt, expiresAt)
+	RecordProviderProof(req.Context(), tinfoilReceiptVerificationPolicy, verifiedAt, expiresAt, evidence)
 	return t.RoundTrip(req)
 }
 
@@ -736,6 +755,7 @@ func (r *attestedRoundTripper) refresh(ctx context.Context, force bool) error {
 	r.verifiedAt = verified.VerifiedAt
 	r.expiresAt = verified.ExpiresAt
 	r.codeDigest = verified.CodeDigest
+	r.evidence = string(verified.Evidence)
 	r.mu.Unlock()
 	if old, ok := oldTransport.(*http.Transport); ok {
 		old.CloseIdleConnections()

@@ -165,7 +165,7 @@ func (c *chutesE2EEClient) InvokeStreaming(
 			failures = append(failures, "attestation")
 			continue
 		}
-		_ = WithUpstreamVerification(ctx, verification.Policy, verification.VerifiedAt, verification.ExpiresAt)
+		RecordProviderProof(ctx, verification.Policy, verification.VerifiedAt, verification.ExpiresAt, verification.evidence)
 		counted := &byteCountingWriter{writer: out}
 		err = c.invokeEncryptedStream(ctx, apiKey, chuteID, invocation, requestBody, counted)
 		if err == nil {
@@ -400,6 +400,11 @@ func (c *chutesE2EEClient) verifyInvocation(
 	apiKey, chuteID string,
 	invocation *chutesInvocation,
 ) (*chutesVerificationResult, error) {
+	// Don't put large evidence in the shared proof cache, or attach a new
+	// report to an old verification. The opt-in path verifies its own bundle.
+	if stapleRequested(ctx) {
+		return c.verifyFreshInvocation(ctx, apiKey, chuteID, invocation, true)
+	}
 	proofKey := chutesProofKey(invocation.instanceID, invocation.e2ePubkey)
 	c.proofMu.RLock()
 	cached := c.proofCache[proofKey]
@@ -414,24 +419,7 @@ func (c *chutesE2EEClient) verifyInvocation(
 		if c.now().Before(cachedResult.ExpiresAt) {
 			return &cachedResult, nil
 		}
-		nonceBytes := make([]byte, 32)
-		if _, err := rand.Read(nonceBytes); err != nil {
-			return nil, fmt.Errorf("llm/chutes: generate attestation nonce: %w", err)
-		}
-		attestationNonce := hex.EncodeToString(nonceBytes)
-		endpoint := c.apiBase + "/instances/" + url.PathEscape(invocation.instanceID) +
-			"/evidence?nonce=" + url.QueryEscape(attestationNonce)
-		evidence, err := c.getRawJSON(ctx, endpoint, apiKey, chutesEvidenceMaxBytes)
-		if err != nil {
-			return nil, fmt.Errorf("llm/chutes: fetch instance evidence: %w", err)
-		}
-		result, err := c.verifyEvidence(ctx, &chutesEvidenceEnvelope{
-			ChuteID:   chuteID,
-			Instance:  invocation.instanceID,
-			Nonce:     attestationNonce,
-			E2EPubkey: invocation.e2ePubkey,
-			Evidence:  evidence,
-		})
+		result, err := c.verifyFreshInvocation(ctx, apiKey, chuteID, invocation, false)
 		if err != nil {
 			return nil, err
 		}
@@ -448,6 +436,61 @@ func (c *chutesE2EEClient) verifyInvocation(
 		return nil, errors.New("llm/chutes: attestation verification returned no result")
 	}
 	return result, nil
+}
+
+func (c *chutesE2EEClient) verifyFreshInvocation(ctx context.Context, apiKey, chuteID string, invocation *chutesInvocation, staple bool) (*chutesVerificationResult, error) {
+	nonceBytes := make([]byte, 32)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return nil, fmt.Errorf("llm/chutes: generate attestation nonce: %w", err)
+	}
+	attestationNonce := hex.EncodeToString(nonceBytes)
+	endpoint := c.apiBase + "/instances/" + url.PathEscape(invocation.instanceID) +
+		"/evidence?nonce=" + url.QueryEscape(attestationNonce)
+	evidence, err := c.getRawJSON(ctx, endpoint, apiKey, chutesEvidenceMaxBytes)
+	if err != nil {
+		return nil, fmt.Errorf("llm/chutes: fetch instance evidence: %w", err)
+	}
+	result, err := c.verifyEvidence(ctx, &chutesEvidenceEnvelope{
+		ChuteID:   chuteID,
+		Instance:  invocation.instanceID,
+		Nonce:     attestationNonce,
+		E2EPubkey: invocation.e2ePubkey,
+		Evidence:  evidence,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, errors.New("llm/chutes: attestation verification returned no result")
+	}
+	if staple {
+		result.evidence = chutesStaple(evidence, invocation.instanceID, attestationNonce, invocation.e2ePubkey)
+	}
+	return result, nil
+}
+
+func chutesStaple(raw []byte, instance, nonce, pubkey string) string {
+	// Only export inputs actually used by the verifier. In particular never
+	// relay unsigned discovery metadata, API headers or invocation nonces.
+	var proof struct {
+		Certificate  string `json:"certificate"`
+		Signature    string `json:"signature"`
+		AttestedBody string `json:"attested_body"`
+	}
+	if len(raw) > chutesEvidenceMaxBytes || json.Unmarshal(raw, &proof) != nil || proof.Certificate == "" || proof.Signature == "" || proof.AttestedBody == "" ||
+		len(proof.Certificate)+len(proof.Signature)+len(proof.AttestedBody)+len(instance)+len(nonce)+len(pubkey) > maxStapleBytes {
+		return ""
+	}
+	b, err := json.Marshal(struct {
+		Instance  string `json:"instance_id"`
+		Nonce     string `json:"nonce"`
+		PublicKey string `json:"e2e_pubkey"`
+		Evidence  any    `json:"evidence"`
+	}{instance, nonce, pubkey, proof})
+	if err != nil || len(b) > maxStapleBytes {
+		return ""
+	}
+	return string(b)
 }
 
 func (c *chutesE2EEClient) invokeEncryptedStream(

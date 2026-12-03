@@ -158,13 +158,14 @@ const (
 )
 
 type verifiedPayload struct {
-	FP              string    `json:"fp"`          // hex sha256 of TLS pubkey DER
-	HPKEPubkey      string    `json:"hpke_pubkey"` // hex, REPORT_DATA[32:64]
-	CodeDigest      string    `json:"code_digest"` // GitHub release digest
-	CodeFingerprint string    `json:"code_fp"`     // tinfoil CodeFingerprint
-	EnclaveFP       string    `json:"enclave_fp"`  // tinfoil EnclaveFingerprint
-	VerifiedAt      time.Time `json:"verified_at"`
-	ExpiresAt       time.Time `json:"expires_at"`
+	Evidence        json.RawMessage `json:"evidence,omitempty"`
+	FP              string          `json:"fp"`          // hex sha256 of TLS pubkey DER
+	HPKEPubkey      string          `json:"hpke_pubkey"` // hex, REPORT_DATA[32:64]
+	CodeDigest      string          `json:"code_digest"` // GitHub release digest
+	CodeFingerprint string          `json:"code_fp"`     // tinfoil CodeFingerprint
+	EnclaveFP       string          `json:"enclave_fp"`  // tinfoil EnclaveFingerprint
+	VerifiedAt      time.Time       `json:"verified_at"`
+	ExpiresAt       time.Time       `json:"expires_at"`
 }
 
 type state struct {
@@ -212,7 +213,23 @@ func runVerify(enclaveHost, codeRepo string, reverifyInterval time.Duration) (*v
 		return nil, errors.New("verify returned no ground truth")
 	}
 	now := time.Now()
+	var evidence json.RawMessage
+	if gt.VerifiedReport != nil && len(gt.VerifiedReport.Body)+len(gt.VerifiedRelease) <= 1<<20 && len(gt.VerifiedRelease) > 0 {
+		evidence, err = json.Marshal(struct {
+			Report  any             `json:"report"`
+			Release json.RawMessage `json:"release"`
+			Digest  string          `json:"digest"`
+			TLSKey  string          `json:"tls_spki_sha256"`
+		}{gt.VerifiedReport, gt.VerifiedRelease, gt.Digest, gt.TLSPublicKey})
+		if err != nil {
+			return nil, fmt.Errorf("marshal verified Tinfoil report: %w", err)
+		}
+		if len(evidence) > 1<<20 {
+			evidence = nil
+		}
+	}
 	return &verifiedPayload{
+		Evidence:        evidence,
 		FP:              gt.TLSPublicKey,
 		HPKEPubkey:      gt.HPKEPublicKey,
 		CodeDigest:      gt.Digest,
@@ -262,6 +279,19 @@ func truncate(s string, n int) string {
 }
 
 func main() {
+	// Standalone verification never starts the enclave socket service.
+	if len(os.Args) > 1 && os.Args[1] == "verify-staple" {
+		if len(os.Args) != 4 {
+			log.Fatal("usage: verify-staple SIGNED_POLICY SIGNED_EVIDENCE_SHA256 < encoded-staple")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		if err := verifyStaple(ctx, os.Args[2], os.Args[3], os.Stdin); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Provider evidence and receipt digest match. Receipt signature must be verified separately.")
+		return
+	}
 	var (
 		flagEnclaveHost   = flag.String("host", defaultEnclaveHost, "tinfoil enclave hostname")
 		flagCodeRepo      = flag.String("repo", defaultCodeRepo, "tinfoil GitHub code repo")
@@ -338,6 +368,9 @@ func main() {
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
+		}
+		if r.URL.Query().Get("evidence") != "1" {
+			v.Evidence = nil
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)

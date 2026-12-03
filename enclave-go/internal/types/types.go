@@ -343,6 +343,7 @@ type ChatStreamOptions struct {
 // populated from the HTTP header and exact raw request bytes, never from JSON,
 // and therefore cannot be forwarded to a model provider by request marshaling.
 type InferenceReceiptRequest struct {
+	UpstreamStaple    bool
 	NonceEcho         string
 	RequestBodySHA256 [32]byte
 	Requested         bool

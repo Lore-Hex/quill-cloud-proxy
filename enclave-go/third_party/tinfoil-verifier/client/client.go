@@ -24,6 +24,9 @@ var embeddedTrustedRoot []byte
 
 // GroundTruth represents the "known good" state of the enclave
 type GroundTruth struct {
+	// Exact inputs from the successful verifier run, not a second network fetch.
+	VerifiedReport      *attestation.Document            `json:"-"`
+	VerifiedRelease     []byte                           `json:"-"`
 	EnclaveHost         string                           `json:"enclave_host,omitempty"`
 	TLSPublicKey        string                           `json:"tls_public_key,omitempty"`
 	HPKEPublicKey       string                           `json:"hpke_public_key,omitempty"`
@@ -147,6 +150,7 @@ func (s *SecureClient) getSigstoreClient() (*sigstore.Client, error) {
 func (s *SecureClient) Verify() (*GroundTruth, error) {
 	var codeMeasurement = s.codeMeasurement
 	var digest = pinnedNoDigest
+	var verifiedRelease []byte
 	if s.codeMeasurement == nil {
 		var err error
 		digest, err = github.FetchLatestDigest(s.repo)
@@ -168,6 +172,7 @@ func (s *SecureClient) Verify() (*GroundTruth, error) {
 		if err != nil {
 			return nil, fmt.Errorf("verifyCode: failed to verify attested measurements: %v", err)
 		}
+		verifiedRelease = sigstoreBundle
 	}
 
 	enclaveAttestation, err := attestation.Fetch(s.enclave)
@@ -218,6 +223,8 @@ func (s *SecureClient) Verify() (*GroundTruth, error) {
 	}
 
 	s.groundTruth = &GroundTruth{
+		VerifiedReport:      enclaveAttestation,
+		VerifiedRelease:     verifiedRelease,
 		EnclaveHost:         s.enclave,
 		TLSPublicKey:        enclaveVerification.TLSPublicKeyFP,
 		HPKEPublicKey:       enclaveVerification.HPKEPublicKey,
