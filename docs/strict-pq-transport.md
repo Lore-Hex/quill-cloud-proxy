@@ -1,5 +1,7 @@
 # Strict post-quantum transport (v1)
 
+Public guide: [Strict post-quantum transport](https://trust.trustedrouter.com/strict-pq.html).
+
 This policy requires hybrid key exchange on both TLS connections that carry
 inference data: client to enclave, and enclave to the selected provider's API.
 It is not a new confidentiality tier. The gateway and the chosen
