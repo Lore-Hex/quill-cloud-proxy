@@ -14,7 +14,7 @@ called `tls.Dial` directly and therefore attempted DNS inside the enclave.
 
 ## Exact upstream source change
 
-Only `client/enclave_other.go` differs from upstream code:
+The socket patch in `client/enclave_other.go` differs from upstream as follows:
 
 1. It exports a package-level `DialTLSContext` function variable whose default
    implementation calls `tls.Dial(network, addr, cfg)` unchanged.
@@ -31,6 +31,11 @@ the allowlisted parent vsock proxy, wraps that byte stream with `tls.Client`,
 preserves `tls.Dial`'s `tls.Config` and inferred `ServerName` behavior, and
 completes the TLS handshake inside the enclave before returning. The parent
 does not terminate TLS.
+
+For upstream receipt stapling, `client/client.go` also retains the exact provider
+report and Sigstore release bundle from a successful `Verify()` run in
+non-serialized GroundTruth fields. It does not fetch a replacement document,
+change a trust root, or treat a failed verification as success.
 
 To audit this fork against the cached upstream module, run:
 

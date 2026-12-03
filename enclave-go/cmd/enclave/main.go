@@ -873,6 +873,10 @@ func serveOneRequest(
 	receiptRequest := types.InferenceReceiptRequest{}
 	if inferenceReceiptsEnabled() && attribution.InferenceReceipt != "" {
 		receiptRequest.Requested = true
+		if attribution.UpstreamStaple {
+			receiptRequest.UpstreamStaple = true
+			ctx = llm.WithStapleRequest(ctx)
+		}
 		receiptRequest.RequestBodySHA256 = sha256.Sum256(body)
 		if attribution.InferenceReceipt != "true" {
 			receiptRequest.NonceEcho = attribution.InferenceReceipt

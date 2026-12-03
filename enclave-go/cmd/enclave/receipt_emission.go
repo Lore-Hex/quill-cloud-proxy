@@ -124,11 +124,28 @@ func writeJSONResponseWithReceipt(
 		writeJSONResponse(w, 200, body)
 		return
 	}
+	originalBody := body
 	responseDigest := sha256.Sum256(body)
 	claims := receiptClaims(ctx, req, route, responseID, generationID, requestedModel, selectedRoute, authorization, responseDigest, "body", nil, state.attestation)
+	if evidence := attachUpstreamStaple(ctx, req, &claims); evidence != "" {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(body, &fields) != nil || fields == nil {
+			claims.Upstream.EvidenceSHA256 = ""
+		} else {
+			fields["upstream_attestation"], _ = json.Marshal(evidence)
+			extended, err := json.Marshal(fields)
+			if err != nil {
+				claims.Upstream.EvidenceSHA256 = ""
+			} else {
+				body = extended
+				d := sha256.Sum256(body)
+				claims.Response.Hash = receiptBase64.EncodeToString(d[:])
+			}
+		}
+	}
 	serialized, err := state.signer.SignCompact(claims)
 	if err != nil {
-		writeJSONResponse(w, 200, body)
+		writeJSONResponse(w, 200, originalBody)
 		return
 	}
 	writeJSONResponseWithHeaders(w, 200, body, map[string]string{"x-inference-receipt": serialized})
@@ -151,6 +168,7 @@ func writeStreamingReceiptEvent(
 	created int64,
 ) error {
 	claims := receiptClaims(ctx, req, route, responseID, "", requestedModel, selectedRoute, authorization, responseDigest, responseDomain, &eventCount, nil)
+	evidence := attachUpstreamStaple(ctx, req, &claims)
 	serialized, err := state.signer.SignFlattened(claims, state.attestation, state.attKind)
 	if err != nil {
 		return nil
@@ -163,10 +181,35 @@ func writeStreamingReceiptEvent(
 		"choices":           []any{},
 		"inference_receipt": json.RawMessage(serialized),
 	}
+	if evidence != "" {
+		payload["upstream_attestation"] = evidence
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil
 	}
 	_, err = fmt.Fprintf(w, "data: %s\n\n", body)
 	return err
+}
+
+// A signed digest is authoritative; a body or terminal event field alone isn't.
+// Hidden routes have neither a provider identity nor a policy in the claims.
+func attachUpstreamStaple(ctx context.Context, req *types.OpenAIChatRequest, claims *receipt.Claims) string {
+	if !req.InferenceReceipt.UpstreamStaple || claims.Upstream.Tier != "tee-verified" {
+		return ""
+	}
+	okRoute := claims.Model.Provider == "tinfoil" && claims.Upstream.Policy == "tinfoil-snp-dual-source-v1" ||
+		claims.Model.Provider == "chutes" && claims.Upstream.Policy == "chutes-tdx-nvidia-e2e-v1"
+	if !okRoute || claims.IssuedAt < claims.Upstream.VerifiedAt || claims.IssuedAt >= claims.Upstream.VerificationExpiresAt {
+		return ""
+	}
+	proof, ok := llm.FromContext(ctx)
+	if !ok || proof.Policy != claims.Upstream.Policy || proof.VerifiedAt.Unix() != claims.Upstream.VerifiedAt ||
+		proof.ExpiresAt.Unix() != claims.Upstream.VerificationExpiresAt || proof.Evidence == "" {
+		return ""
+	}
+	b := []byte(proof.Evidence)
+	d := sha256.Sum256(b)
+	claims.Upstream.EvidenceSHA256 = receiptBase64.EncodeToString(d[:])
+	return receiptBase64.EncodeToString(b)
 }
