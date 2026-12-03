@@ -36,6 +36,7 @@ const trustedSyntheticApp = "TrustedRouter Synthetic"
 const imageOutputTokenEstimate = 1290
 
 const signedReceiptTotalFeeBasisPoints = 1200
+const rampartFeeBasisPoints = 550
 
 const (
 	publicModelsFreshTTL = 5 * time.Minute
@@ -681,6 +682,7 @@ type Authorization struct {
 	VideoTariffResolution                 string                             `json:"video_tariff_resolution,omitempty"`
 	EstimatedCostMicrodollars             int                                `json:"estimated_cost_microdollars"`
 	ReceiptFeeBasisPoints                 int                                `json:"receipt_fee_basis_points"`
+	RampartFeeBasisPoints                 int                                `json:"rampart_fee_basis_points,omitempty"`
 	NativeBatchEligible                   bool                               `json:"native_batch_eligible"`
 	SpendLease                            *spendlease.Response               `json:"spend_lease,omitempty"`
 	SpendLeaseAdmission                   *spendlease.AdmissionMarker        `json:"spend_lease_admission,omitempty"`
@@ -949,6 +951,9 @@ func chatAuthorizeBody(c *Client, lookupHash, idempotencyKey string, minted bool
 	if req.InferenceReceipt.Requested {
 		body["inference_receipt"] = true
 	}
+	if req.RampartApplied {
+		body["rampart_applied"] = true
+	}
 	if req.AdditionalCostReservationMicrodollars > 0 {
 		body["additional_cost_reservation_microdollars"] = req.AdditionalCostReservationMicrodollars
 	}
@@ -1092,6 +1097,12 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	if err := validateConfidentialAuthorization(ctx, decoded); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
+	}
+	if (req.RampartApplied && decoded.RampartFeeBasisPoints != rampartFeeBasisPoints) ||
+		(!req.RampartApplied && decoded.RampartFeeBasisPoints != 0) {
+		_ = c.Refund(ctx, decoded, 503, "rampart_billing_unavailable", 0.001, nil)
+		return nil, &ControlPlaneError{Path: "/internal/gateway/authorize", StatusCode: 503,
+			Type: "rampart_billing_unavailable", Message: "de-identification billing terms unavailable"}
 	}
 	if req.InferenceReceipt.Requested && decoded.ReceiptFeeBasisPoints != signedReceiptTotalFeeBasisPoints {
 		_ = c.Refund(ctx, decoded, 503, "receipt_billing_unavailable", 0.001, nil)

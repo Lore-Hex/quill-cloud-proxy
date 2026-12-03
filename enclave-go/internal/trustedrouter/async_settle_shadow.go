@@ -243,7 +243,7 @@ func (c *Client) retainShadowAuthorization(a *Authorization, req *qtypes.OpenAIC
 	requested.ToolCost = req.AdditionalCostReservationMicrodollars != 0 || req.AdditionalCostMicrodollars != 0
 	requested.Polyphemus = req.Polyphemus != nil
 	requested.ReceiptFee = int64(a.ReceiptFeeBasisPoints)
-	if req.InferenceReceipt.Requested || a.SpendLease != nil {
+	if req.InferenceReceipt.Requested || req.RampartApplied || a.RampartFeeBasisPoints != 0 || a.SpendLease != nil {
 		requested.ReceiptFee = 1
 	}
 	if req.ServiceTier != "" {

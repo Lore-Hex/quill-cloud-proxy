@@ -19,7 +19,7 @@ const priorityEligibilityMaxInputTokens = 32_768
 // be represented exactly here are ineligible and take synchronous authorize.
 func normalizedRoutingInputs(req *qtypes.OpenAIChatRequest, routeType, region string) ([]byte, bool) {
 	if req == nil || (routeType != "chat.completions" && routeType != "responses") || len(req.Models) != 0 ||
-		req.InferenceReceipt.Requested || req.AdditionalCostReservationMicrodollars != 0 ||
+		req.InferenceReceipt.Requested || req.RampartApplied || req.AdditionalCostReservationMicrodollars != 0 ||
 		req.ResponseModel != "" || strings.HasPrefix(req.Model, "trustedrouter/") {
 		return nil, false
 	}
