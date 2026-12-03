@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Strict post-quantum transport | TrustedRouter</title>
+  <link rel="canonical" href="https://trust.trustedrouter.com/strict-pq.html">
+  <style>
+    body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #172525; background: white; font: 1rem/1.6 system-ui, sans-serif }
+    h1, h2 { line-height: 1.2 } h2 { margin-top: 2rem } a { color: #075f57 }
+    pre { padding: 1rem; overflow: auto; background: #f2f5f4 } code { overflow-wrap: anywhere }
+  </style>
+</head>
+<body>
+  <nav aria-label="Breadcrumb"><a href="/">TrustedRouter Trust Center</a> / Transport</nav>
+  <main>
+    <h1>Strict post-quantum transport</h1>
+    <p>Strict mode requires hybrid key exchange on both connections carrying an inference request:
+      from your client to the enclave, and from the enclave to the selected provider's API.
+      If either connection cannot meet the policy, the request is refused rather than sent over ordinary TLS.</p>
+    <h2>Connect before sending credentials</h2>
+    <ol>
+      <li>Offer only TLS 1.3, the group <code>X25519MLKEM768</code>, and the application protocol
+        <code>tr-pq-http11-v1</code>. Verify the certificate chain and hostname, group and selected
+        protocol on the actual socket before writing HTTP headers or a body.</li>
+      <li>Use HTTP/1.1 on that same socket. A URL, header, or successful connection to a different
+        socket is not proof. Start with <code>GET /health</code> without an API key.</li>
+      <li>For inference, use the canonical route or its <code>/v1/pq/</code> alias. To select a provider
+        yourself, set <code>provider.only</code> to a single provider. Do not retry over ordinary TLS.</li>
+    </ol>
+    <p>The <a href="https://github.com/Lore-Hex/quill-cloud-proxy/tree/main/enclave-go/examples/strict-pq">Go reference client</a>
+      checks the socket before sending a request. From the repository's <code>enclave-go</code> directory:</p>
+    <pre><code>go run ./examples/strict-pq</code></pre>
+    <h2>Routes and tools</h2>
+    <p>Strict mode supports bounded text Chat Completions, Anthropic Messages, Responses, embeddings,
+      and rerank on compatible managed adapters. Older deployments may refuse strict mode entirely.
+      An eligible adapter is not a guarantee that the upstream endpoint supports the required group.</p>
+    <p>Gateway-executed tools such as web search and fetch would introduce another connection.
+      They are not covered. The original v1 build also rejects caller-executed function declarations
+      and idempotency keys; do not assume support from a successful health check. A function executed
+      by your application, and any network calls it makes, are your application's responsibility.</p>
+    <h2>What it does not prove</h2>
+    <p>The gateway and provider can read the request. This policy does not change certificate
+      signatures, hardware attestation roots, retention, or transport inside the provider.
+      For workload identity, verify fresh <a href="/">TLS-bound attestation</a> separately.</p>
+    <p><a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/strict-pq-transport.md">Protocol, coverage and vendor migration notes</a></p>
+  </main>
+</body>
+</html>
