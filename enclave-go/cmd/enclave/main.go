@@ -902,11 +902,15 @@ func serveOneRequest(
 		}
 	}
 	if strictRequest && !(method == "GET" && (routePath == "/attestation" || routePath == "/health")) {
+		if attribution.IdempotencyPresent && (idempotencyKey == "" || attribution.IdempotencyRepeated) {
+			writeOpenAIError(conn, 400, "supply one nonempty Idempotency-Key", "invalid_request_error", "invalid_idempotency_key", "")
+			return false
+		}
 		if strictAlias {
 			routePath = "/v1/" + strings.TrimPrefix(routePath, "/v1/pq/")
 		}
 		factory, ok := br.(pqClientFactory)
-		if method != "POST" || !ok || !trGateway.Enabled() || attribution.IdempotencyPresent {
+		if method != "POST" || !ok || !trGateway.Enabled() {
 			writeOpenAIError(conn, 400, "unsupported strict PQ request", "invalid_request_error", "pq_route_unsupported", "")
 			return false
 		}

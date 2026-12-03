@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -177,12 +180,20 @@ type replayPublicResponse struct {
 }
 
 func runReplayPublicRequest(gateway *trustedrouter.Client, provider llm.Client, key string) replayPublicResponse {
+	return runReplayRequest(gateway, provider, "Idempotency-Key: "+key, false)
+}
+
+func runReplayRequest(gateway *trustedrouter.Client, provider llm.Client, header string, strict bool) replayPublicResponse {
 	raw := fmt.Sprintf(
-		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer replay-bearer\r\nIdempotency-Key: %s\r\nX-Invocation-Nonce: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-		key, replayCallerNonce, len(replayTestRequestBody), replayTestRequestBody,
+		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer replay-bearer\r\n%s\r\nX-Invocation-Nonce: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		header, replayCallerNonce, len(replayTestRequestBody), replayTestRequestBody,
 	)
 	conn := newScriptedConn(raw, nil)
-	serveOne(context.Background(), conn, auth.New(nil), provider, nil, nil, gateway, nil)
+	var socket net.Conn = conn
+	if strict {
+		socket = pqTestConn{conn, tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13, NegotiatedProtocol: pqtransport.Protocol, CurveID: tls.X25519MLKEM768}}
+	}
+	serveOne(context.Background(), socket, auth.New(nil), provider, nil, nil, gateway, nil)
 	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(conn.writes.Bytes())), nil)
 	if err != nil {
 		return replayPublicResponse{err: err}
@@ -190,6 +201,44 @@ func runReplayPublicRequest(gateway *trustedrouter.Client, provider llm.Client, 
 	defer response.Body.Close()
 	body, err := io.ReadAll(response.Body)
 	return replayPublicResponse{status: response.StatusCode, body: body, err: err}
+}
+
+type replayPQFactory struct {
+	replayCountingProvider
+	strict replayCountingProvider
+}
+
+func (f *replayPQFactory) StrictPQClient(path, provider string) llm.Client { return &f.strict }
+
+func TestPQIdempotencyReplay(t *testing.T) {
+	for _, modes := range [][2]bool{{true, true}, {true, false}, {false, true}} {
+		if pqtransport.Required && !(modes[0] && modes[1]) {
+			continue
+		}
+		t.Run(fmt.Sprint(modes), func(t *testing.T) {
+			r := newReplayRouterDouble()
+			p := &replayPQFactory{}
+			const header = "Idempotency-Key: one-invocation"
+			a := runReplayRequest(r.client(), p, header, modes[0])
+			if a.err != nil || a.status != http.StatusOK {
+				t.Fatalf("first: %d %v %s", a.status, a.err, a.body)
+			}
+			assertReplayConflict(t, runReplayRequest(r.client(), p, header, modes[1]))
+			n, settled, nonces, problems := r.snapshot("one-invocation")
+			assertNoReplayRouterProblems(t, problems)
+			if n != 2 || settled != 1 || len(nonces) != 2 || nonces[0] == nonces[1] || p.strict.dispatches.Load()+p.dispatches.Load() != 1 || (p.strict.dispatches.Load() == 1) != modes[0] {
+				t.Fatalf("auth=%d settle=%d strict=%d ordinary=%d", n, settled, p.strict.dispatches.Load(), p.dispatches.Load())
+			}
+		})
+	}
+	for _, h := range []string{"Idempotency-Key: ", "Idempotency-Key: first\r\niDeMpOtEnCy-KeY: second"} {
+		r := newReplayRouterDouble()
+		p := &replayPQFactory{}
+		res := runReplayRequest(r.client(), p, h, true)
+		if res.err != nil || res.status != 400 || !strings.Contains(string(res.body), "invalid_idempotency_key") || len(r.authorizeAttempts) != 0 || p.strict.dispatches.Load() != 0 || p.dispatches.Load() != 0 {
+			t.Fatalf("ambiguous key: %d %s", res.status, res.body)
+		}
+	}
 }
 
 func assertReplayConflict(t *testing.T, response replayPublicResponse) {

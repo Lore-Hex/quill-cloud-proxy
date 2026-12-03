@@ -30,11 +30,11 @@ this feature; do not fall back to ordinary chat on an older build.
 
 | Route | Strict input and delivery |
 |---|---|
-| Chat Completions and Messages | Text messages with string content, optional stream and token limit. |
-| Responses | String input, optional instructions, stream and output token limit; no stored conversation or tools. |
+| Chat Completions and Messages | Text messages, caller-executed functions and their text results. JSON and streaming. |
+| Responses | String input or explicit text and function-call history; no stored conversation. |
 | Embeddings | Text or arrays of strings on a supported embedding adapter. |
 | Rerank | Text query and documents on Cohere or Voyage, when ordinary rerank is enabled. |
-| Everything else | Refused before provider dispatch, including BYOK, remote media, tools, web fetch/search, orchestration, batch, video, and unknown future paths. No ordinary retry. |
+| Everything else | Refused before provider dispatch, including BYOK, remote media, hosted tools, web fetch/search, orchestration, batch, video, and unknown future paths. No ordinary retry. |
 
 Eligible adapters include direct OpenAI, Anthropic, DeepSeek, Together,
 Fortanix and other managed HTTPS adapters. Tinfoil has its own strict pool:
@@ -44,6 +44,34 @@ currently negotiates the group. Specialized adapters without a verified
 strict path (including Maple, Privatemode and Chutes) are refused, not
 converted to generic HTTPS. Only GET /health and /attestation are available
 as diagnostics on the strict inference listener.
+
+### Caller-executed functions and retries
+
+On gateways with client-function support, a tool declaration and the model's
+requested arguments travel over the same two strict TLS connections as text.
+**Your application decides whether to run the function.** Connections made by
+your function are outside this guarantee. Use inline parameter schemas (local
+fragment references are supported). Hosted tools such as web search, MCP,
+and remote media remain blocked, even when mixed with client functions.
+
+For example, the Chat Completions declaration for a local clock is:
+
+```json
+{"type":"function","function":{"name":"read_clock","parameters":{"type":"object","properties":{}}}}
+```
+
+Put it in `tools`. When the model returns `tool_calls`, validate the name and
+arguments, run the function locally, and send its text result in a new turn
+with `role: "tool"` and the matching `tool_call_id`. Native Messages uses
+`tool_use` / `tool_result`; Responses uses `function_call` /
+`function_call_output` and the matching `call_id`. Supply the history explicitly.
+
+Supply one nonempty `Idempotency-Key` per logical inference request. Reuse
+the key if retrying that request after an ambiguous disconnect. A replay of an
+already authorized invocation returns HTTP 409 (`idempotency_replay`), not the
+previous output or a resumed stream. Use a **new key** for the next model turn
+that submits the tool result. Older gateways reject client functions and the
+header; do not remove the key or downgrade transport to get past that refusal.
 
 ### Require it for an entire gateway
 

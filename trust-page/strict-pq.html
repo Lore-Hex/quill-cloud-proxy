@@ -35,10 +35,17 @@
     <p>Strict mode supports bounded text Chat Completions, Anthropic Messages, Responses, embeddings,
       and rerank on compatible managed adapters. Older deployments may refuse strict mode entirely.
       An eligible adapter is not a guarantee that the upstream endpoint supports the required group.</p>
-    <p>Gateway-executed tools such as web search and fetch would introduce another connection.
-      They are not covered. The original v1 build also rejects caller-executed function declarations
-      and idempotency keys; do not assume support from a successful health check. A function executed
-      by your application, and any network calls it makes, are your application's responsibility.</p>
+    <p>On gateways with <a href="https://github.com/Lore-Hex/quill-cloud-proxy/pull/989">client-function support</a>,
+      your app can declare a function, receive the model's requested arguments, and send back a text
+      result in a new turn. Your app decides whether to execute the function. Network calls made
+      by your app are outside the guarantee. Hosted tools such as web search and fetch remain blocked.</p>
+    <h2>Retrying a request</h2>
+    <p>Send one nonempty <code>Idempotency-Key</code> per logical inference request. Reuse it if the
+      connection breaks and you retry the same turn. A replay of an already authorized request
+      returns <code>409 idempotency_replay</code> without another provider call. It does not recover
+      the original output. Use a new key for the next turn with the function result.</p>
+    <p>Older gateway builds refuse client functions and idempotency keys. A successful health
+      check alone does not prove support. Do not strip the key or retry over ordinary TLS.</p>
     <h2>What it does not prove</h2>
     <p>The gateway and provider can read the request. This policy does not change certificate
       signatures, hardware attestation roots, retention, or transport inside the provider.
