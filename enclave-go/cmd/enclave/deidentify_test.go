@@ -47,14 +47,16 @@ func (r *privacyTestRunner) Protect(_ context.Context, texts []string) (deidenti
 }
 
 type privacyEchoProvider struct {
-	seen  string
-	calls int
-	tool  bool
-	fail  int
+	scanned bool
+	seen    string
+	calls   int
+	tool    bool
+	fail    int
 }
 
 func (p *privacyEchoProvider) InvokeStreaming(_ context.Context, req *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
 	p.calls++
+	p.scanned = req.RampartApplied
 	b, _ := json.Marshal([]any{req, body})
 	p.seen = string(b)
 	if p.calls <= p.fail {
@@ -132,8 +134,9 @@ func testPrivacySurfaces(t *testing.T, enabled bool) {
 				if provider.calls != 1 || strings.Contains(provider.seen, "alice@example.com") == enabled {
 					t.Fatalf("provider input wrong: %s", provider.seen)
 				}
-				if strings.Contains(provider.seen, `"deidentify"`) {
-					t.Fatal("privacy flag forwarded upstream")
+				if provider.scanned != enabled || strings.Contains(provider.seen, `"deidentify"`) ||
+					strings.Contains(provider.seen, "rampart_applied") {
+					t.Fatal("scan marker was lost or leaked to the upstream JSON")
 				}
 				// Streaming deltas may separate original characters; parse their text.
 				if stream {
