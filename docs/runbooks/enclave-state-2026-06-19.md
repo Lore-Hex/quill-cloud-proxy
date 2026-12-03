@@ -49,8 +49,11 @@ live trust page == `a2394d67`.
 - **The eu canary watchdog over-triggers** during a surge (fresh-instance cert /
   regional-DNS lag reads as `down`). A *manual* region-by-region roll (verify
   each region's `/attestation` directly, no watchdog) avoids the false abort.
-- **No LB, ever.** Ignore any `gcloud compute backend-services get-health` step
-  in old notes — those resources are gone and the script no longer makes them.
+- **No passthrough LB.** Ignore any `gcloud compute backend-services
+  get-health` step in old notes: those `quill-enclave-*` resources are gone and
+  the script no longer makes them. (Since 2026-12 a different balancer exists,
+  unpublished: the proxy Network Load Balancer `tr-gateway-*`, see
+  [gateway-balancer.md](./gateway-balancer.md). This snapshot predates it.)
 - **Trust page publish is a manual step** after a manual roll:
   `gh workflow run publish-trust-page.yml --ref main` (the bot release commit
   does not trigger Pages).
@@ -89,7 +92,8 @@ curl -sS --max-time 45 -H "authorization: Bearer $K" -H "content-type: applicati
   -d '{"model":"trustedrouter/monitor","messages":[{"role":"user","content":"PONG"}],"max_tokens":8}' \
   https://api.trustedrouter.com/v1/chat/completions
 
-# 6) NO load balancer (expect every line empty)
+# 6) None of the 2026-06 passthrough LB is left (expect every line empty; the
+#    tr-gateway-* balancer of gateway-balancer.md is not matched by this filter)
 for r in backend-services forwarding-rules; do gcloud compute $r list --project=$P --account=$SA --filter='name~quill-enclave' --format='value(name)'; done
 gcloud compute health-checks list --project=$P --account=$SA --filter='name~quill-enclave' --format='value(name)'
 

@@ -1,6 +1,8 @@
 # Control-plane enclave-DNS reconciler — runs as a Cloud Run job on a schedule.
 # Probes every enclave instance with a full attestation check and publishes only
-# the healthy ones into api.quillrouter.com. See tools/reconcile-enclave-dns.py.
+# the healthy ones into api.quillrouter.com. See tools/reconcile-enclave-dns.py,
+# which also says what it does about the gateway load balancer (nothing, while
+# its balancer setting is off).
 #
 # Base has gcloud (instance discovery + Cloud DNS) and authenticates as the
 # job's service account via the metadata server (ADC). uv provides the
@@ -25,7 +27,7 @@ WORKDIR /app
 # Both inventories: the pending one names regions that get a regional record but
 # never canonical traffic. Without it this image would treat such a region as
 # unknown and leave its regional name on whatever the rollout last wrote.
-COPY verify-attestation.py aws-nitro-root.pem reconcile-enclave-dns.py cloud_dns_records.py dns_geo_health.py gcp-enclave-migs.txt gcp-enclave-migs-pending.txt /app/tools/
+COPY verify-attestation.py aws-nitro-root.pem reconcile-enclave-dns.py cloud_dns_records.py dns_geo_health.py gcp-enclave-migs.txt gcp-enclave-migs-pending.txt gcp_gateway_balancer.py check_gcp_balancer_proxy_header.py /app/tools/
 # Warm the uv dep cache into the image so each scheduled run is fast.
 RUN uv run --script /app/tools/verify-attestation.py --help >/dev/null 2>&1 || true
 

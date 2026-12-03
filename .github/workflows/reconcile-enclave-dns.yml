@@ -85,3 +85,11 @@ jobs:
 
       - name: Reconcile SES authentication DNS
         run: python3 tools/reconcile_ses_dns.py --apply
+
+      # Last, so that it can fail without skipping anything above. It checks,
+      # in every setting, that the gateway load balancer still writes its own
+      # PROXY line: it sends one of its own and expects the handshake that
+      # follows to be refused (docs/runbooks/gateway-balancer.md). It prints
+      # no address and, on a finding, only a generic line: this log is public.
+      - name: Check the gateway load balancer's path
+        run: python3 tools/gcp_gateway_balancer.py spoof-probe

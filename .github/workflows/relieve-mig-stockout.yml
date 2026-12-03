@@ -29,6 +29,13 @@
 # group is stable and whose VMs all attest. So a drain this run could not clear
 # (a dead runner) is cleared by the next run of this workflow or the next
 # deploy, and meanwhile the other regions serve, as they do during every deploy.
+#
+# AUTOSCALER. The tool resizes the group and deletes VMs by name. An attached
+# autoscaler, even one that only scales out, can add a VM back in the zone it
+# just left, so the run detaches it first (the group keeps its size). No group
+# has one today, and then that step reads the group and changes nothing. A
+# detached autoscaler comes back with the next apply of quill-router's infra
+# root, which is where its policy would live.
 name: Relieve enclave MIG zone stockout
 
 on:
@@ -122,6 +129,11 @@ jobs:
             echo "mode remove-vm needs the vm input" >&2
             exit 2
           fi
+
+      - name: Detach the autoscaler
+        env:
+          MIG: ${{ steps.group.outputs.mig }}
+        run: bash tools/gcp-mig-autoscaler.sh detach "${REGION}" "${MIG}"
 
       - name: Add the replacement and wait until it attests
         id: prepare

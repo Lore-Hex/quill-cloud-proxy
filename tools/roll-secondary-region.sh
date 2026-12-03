@@ -291,6 +291,12 @@ export CONF_COMPUTE_TYPE="${confidential_type}"
 echo "::group::secondary rollout ${region}"
 # A region whose peer already failed is never touched.
 check_not_aborted
+# Hold the group's size still through the roll and its every-instance gates.
+# A group with no autoscaler (every group today) is read once and left alone;
+# a first deployment has no group yet.
+if [ -n "${previous_template}" ]; then
+  rollout_step bash tools/gcp-mig-autoscaler.sh suspend "${region}" "${mig}"
+fi
 echo "draining ${region} from canonical API DNS"
 record_state started
 drain_started=1
@@ -368,5 +374,9 @@ promoted=1
 rollout_step reconcile_dns
 rollout_complete=1
 record_state promoted
+# The region is promoted: a failure to let its autoscaler go again must not
+# fail it or stop a peer. The group then keeps a fixed size, as it always had.
+bash tools/gcp-mig-autoscaler.sh resume "${region}" "${mig}" ||
+  echo "::warning::${region}: promoted, but the autoscaler of ${mig} could not be resumed: run bash tools/gcp-mig-autoscaler.sh resume ${region} ${mig}" >&2
 echo "${region} rollout healthy"
 echo "::endgroup::"

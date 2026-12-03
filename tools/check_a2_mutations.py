@@ -244,6 +244,8 @@ def main() -> None:
     files = {case[1] for case in MUTATIONS} | {
         TESTS, "tools/dns_geo_health.py", "tools/gcp-enclave-migs.txt", "tools/gcp-enclave-migs-pending.txt",
         "tools/wait-canonical-drained.sh",
+        # The reconciler imports it (and calls nothing in it while its balancer setting is off).
+        "tools/gcp_gateway_balancer.py",
     }
     with tempfile.TemporaryDirectory(prefix="a2-mutations-") as tmp:
         copy = Path(tmp)

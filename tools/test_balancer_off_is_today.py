@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""With the reconciler's balancer setting off, a rollout is the rollout it was.
+
+The rollout scripts are run for real against stub programs and a stateful fake
+gcloud, and every command they issue is recorded. The same harness, pointed at
+the tree from before the gateway load balancer tooling, produced the fixtures
+under tools/testdata/balancer-off/ (see its README; `--capture <commit>`
+regenerates them from git). Each test then requires:
+
+  * every command that changes anything is the fixture's, in the fixture's
+    order, with the fixture's arguments; and
+  * the only additions are read-only commands from an explicit list.
+
+The fixtures assume what production holds today: every gateway group carries
+the named port tls:443 and none has an autoscaler. The classes at the end test
+what the same scripts do when that is not so, and when the balancer is
+published.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tools/testdata/balancer-off"
+BEFORE = "2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c"
+TEST_BASH = os.environ.get("TR_TEST_BASH", "/bin/bash")
+RUN_ID = "33807667585"
+REGION, MIG, SHORT = "us-west1", "quill-enclave-mig-uswest1", "uswest1"
+DESCRIBE_GROUP = (
+    "gcloud --project quill-cloud-proxy compute instance-groups managed describe {mig} "
+    "--region={region} --format=json"
+)
+# Every read the balancer and autoscaler tooling adds to a roll. Nothing else
+# may differ from the fixtures, and none of these changes anything.
+LIST_GROUP = f"gcloud --project quill-cloud-proxy compute instance-groups managed list --filter=name={MIG} --format=json"
+READ_SETTING = (
+    "gcloud dns record-sets list --zone trustedrouter-com --name _rollout-drain.api.trustedrouter.com. "
+    "--type TXT --project quill-cloud-proxy --format=json"
+)
+READ_ONLY_VERBS = (" describe ", " list ", " get-named-ports ", " get-health ", " wait-until ")
+
+FAKE_GCLOUD = r'''
+import json, os, sys
+
+argv = sys.argv[1:]
+with open(os.environ["COMMAND_LOG"], "a", encoding="utf-8") as log:
+    log.write("gcloud " + " ".join(argv) + "\n")
+with open(os.environ["FAKE_STATE"], encoding="utf-8") as handle:
+    state = json.load(handle)
+words = " " + " ".join(argv) + " "
+API = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
+
+
+def save():
+    with open(os.environ["FAKE_STATE"], "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+
+
+def flag(name, default=None):
+    for arg in argv:
+        if arg.startswith(f"--{name}="):
+            return arg.split("=", 1)[1]
+    if f"--{name}" in argv:
+        return argv[argv.index(f"--{name}") + 1]
+    return default
+
+
+def group():
+    document = {
+        "name": state["mig"], "region": f"{API}/regions/{state['region']}",
+        "targetSize": state["size"],
+        "instanceTemplate": f"{API}/global/instanceTemplates/{state['template']}",
+        "namedPorts": state["named_ports"],
+        "distributionPolicy": {"zones": [{"zone": f"{API}/zones/{zone}"} for zone in state["zones"]]},
+        "status": {"isStable": True},
+    }
+    if state.get("autoscaler"):
+        document["status"]["autoscaler"] = f"{API}/regions/{state['region']}/autoscalers/a"
+        document["autoscaler"] = {"name": "a", "autoscalingPolicy": {"mode": state["autoscaler"]}}
+    return document
+
+
+failing = state.get("fail") or {}
+for needle in list(failing):
+    if needle in words and failing[needle]:
+        failing[needle] -= 1
+        save()
+        print("ERROR: (fake gcloud) transient failure", file=sys.stderr)
+        sys.exit(1)
+
+if " instance-groups managed describe " in words:
+    if not state["exists"]:
+        print("ERROR: (fake gcloud) the group was not found", file=sys.stderr)
+        sys.exit(1)
+    fmt = flag("format")
+    if fmt == "json":
+        print(json.dumps(group()))
+    elif fmt == "value(targetSize)":
+        print(state["size"])
+    elif fmt in ("value(instanceTemplate.basename())",):
+        print(state["template"])
+    elif fmt in ("value(instanceTemplate)", "value(versions[0].instanceTemplate)"):
+        print(f"{API}/global/instanceTemplates/{state['template']}")
+elif " instance-groups managed list " in words:
+    print(json.dumps([group()] if state["exists"] else []))
+elif " instance-groups get-named-ports " in words:
+    for port in state["named_ports"]:
+        print(f"{port['name']}\t{port['port']}")
+elif " instance-groups set-named-ports " in words:
+    if not state.get("named_ports_are_lost"):
+        state["named_ports"] = [
+            {"name": pair.split(":")[0], "port": int(pair.split(":")[1])}
+            for pair in flag("named-ports").split(",")]
+elif " instance-groups managed set-instance-template " in words:
+    state["template"] = flag("template")
+elif " instance-groups managed resize " in words:
+    state["size"] = int(flag("size"))
+elif " instance-groups managed create " in words:
+    state["exists"] = True
+    state["named_ports"] = []
+elif " instance-groups managed update-autoscaling " in words:
+    state["autoscaler"] = flag("mode").upper().replace("-", "_")
+elif " instance-templates list " in words:
+    print(state["template"])
+elif " instance-templates describe " in words:
+    print(json.dumps({"name": argv[argv.index("describe") + 1], "properties": {"metadata": {"items": [
+        {"key": "tee-image-reference", "value": "registry.example/enclave@sha256:" + "b" * 64}]}}}))
+elif " dns record-sets list " in words:
+    record = flag("name")
+    payload = state.get("setting")
+    print(json.dumps([{"name": record, "type": "TXT", "rrdatas": [payload]}] if payload else []))
+elif " backend-services describe " in words:
+    print(json.dumps({"name": "tr-gateway-backend", "backends": [
+        {"group": f"{API}/regions/{state['region']}/instanceGroups/{state['mig']}",
+         "capacityScaler": state.get("capacity", 1.0)}]}))
+elif " compute instances list " in words:
+    print("203.0.113.11\n203.0.113.12")
+save()
+'''
+
+# Children of the script under test are recorded and not run, except the one
+# this change adds, which runs for real against the fake gcloud so that what
+# it reads and changes is recorded too.
+BASH_STUB = r'''#!/bin/bash
+case "$1" in
+  tools/gcp-mig-autoscaler.sh) exec "${REAL_BASH}" "$@" ;;
+esac
+echo "bash $*" >> "${COMMAND_LOG}"
+case "$1" in
+  tools/verify-region-before-dns.sh) exit "${VERIFY_STATUS:-0}" ;;
+  tools/recover-gcp-region.sh) exit "${RECOVER_STATUS:-0}" ;;
+esac
+exit 0
+'''
+PYTHON_STUB = r'''#!/bin/bash
+case "$1" in
+  -c|*/gate_hold.py|*/gcp_gateway_balancer.py) exec "${REAL_PYTHON}" "$@" ;;
+esac
+echo "python3 $*" >> "${COMMAND_LOG}"
+case "$*" in
+  *"cloud-rollout.py lanes"*) cat "${LANES_FILE}" ;;
+esac
+exit 0
+'''
+UV_STUB = r'''#!/bin/bash
+echo "uv $*" >> "${COMMAND_LOG}"
+case "$*" in
+  *--list-drain-regions*) [ -z "${DRAIN_LIST_FIXTURE:-}" ] || cat "${DRAIN_LIST_FIXTURE}" ;;
+esac
+exit 0
+'''
+
+
+def iso(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def healthy_status(region: str) -> dict:
+    rows = []
+    at = iso(time.time() + 3600)
+    for monitor in ("us-central1", "europe-west4"):
+        for probe, target in (("gateway_authorize", None), ("gateway_settle", None), ("tls_health", region),
+                              ("attestation_nonce", region), ("openai_sdk_pong", region)):
+            rows.append({"probe_type": probe, "monitor_region": monitor, "status": "up",
+                         "target_region": target, "created_at": at})
+    return {"data": {"current": {"checks": rows}, "samples": []}}
+
+
+LANES = {"schema_version": 3, "cloud": "gcp", "journal_id": "j" * 32, "lanes": {
+    lane: {"held": lane == "gateway", "state": "active" if lane == "gateway" else None, "epoch": 4}
+    for lane in ("control-plane", "gateway", "public-surface")}}
+
+
+class Harness:
+    """One temporary directory of stubs and fake state for one run."""
+
+    def __init__(self, test: unittest.TestCase | None, root: Path = ROOT, **state: object) -> None:
+        self.root = root
+        self.temp = Path(tempfile.mkdtemp(prefix="balancer-off-"))
+        if test is not None:
+            test.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+        self.bin = self.temp / "bin"
+        self.bin.mkdir()
+        self.log = self.temp / "commands.log"
+        self.state_file = self.temp / "state.json"
+        full = {"exists": True, "mig": MIG, "region": REGION, "size": 2,
+                "template": f"quill-enclave-tpl-{SHORT}-041",
+                "named_ports": [{"name": "tls", "port": 443}], "autoscaler": None,
+                "zones": [f"{REGION}-a", f"{REGION}-b"], "setting": None}
+        full.update(state)
+        self.state_file.write_text(json.dumps(full))
+        (self.temp / "lanes.json").write_text(json.dumps(LANES))
+        (self.temp / "status.json").write_text(json.dumps(healthy_status(REGION)))
+        stubs = {
+            "gcloud": f"#!{sys.executable}\n" + FAKE_GCLOUD,
+            "bash": BASH_STUB, "python3": PYTHON_STUB, "uv": UV_STUB,
+            "flock": "#!/bin/bash\nexit 0\n",
+            "sleep": "#!/bin/bash\nexit 0\n",
+            "curl": '#!/bin/bash\ncat "${STATUS_FILE}"\n',
+        }
+        for name, body in stubs.items():
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        jq = shutil.which("jq")
+        assert jq is not None, "jq is required, as in CI"
+        self.path = f"{self.bin}:{Path(jq).parent}:/usr/bin:/bin"
+
+    def env(self, **extra: str) -> dict[str, str]:
+        return {
+            "PATH": self.path, "TMPDIR": str(self.temp), "HOME": str(self.temp),
+            "COMMAND_LOG": str(self.log), "FAKE_STATE": str(self.state_file),
+            "REAL_PYTHON": sys.executable, "REAL_BASH": TEST_BASH,
+            "LANES_FILE": str(self.temp / "lanes.json"), "STATUS_FILE": str(self.temp / "status.json"),
+            "GITHUB_RUN_ID": RUN_ID, "TR_DEPLOY_MUTEX_OPERATION": "a" * 32,
+            "IMAGE_REF": "registry.example/enclave:new", "IMAGE_DIGEST": "sha256:" + "a" * 64,
+            "TR_ROLLOUT_STATE_DIR": str(self.temp / "rollout-state"),
+            "TR_CP_HOLD_STATE_DIR": str(self.temp / "hold"), "TR_CP_HOLD_MAX_SECONDS": "3",
+            "TR_CP_HOLD_SLEEP_SECONDS": "1", "TR_CP_HOLD_BUDGET_SECONDS": "100",
+            "AUTOSCALER_READ_SLEEP_SECONDS": "0", "AUTOSCALER_READBACK_SLEEP_SECONDS": "0",
+            **extra,
+        }
+
+    def run(self, argv: list[str], **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(argv, cwd=self.root, env=self.env(**extra), capture_output=True,
+                              text=True, timeout=180)
+
+    def commands(self) -> list[str]:
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        # Where the tree and the temporary files are says nothing about the command.
+        for path, name in ((self.temp, "<tmp>"), (self.root, "<root>")):
+            for spelling in {str(path), str(path.resolve())}:
+                lines = [line.replace(spelling, name) for line in lines]
+        return lines
+
+    def state(self) -> dict:
+        return json.loads(self.state_file.read_text())
+
+
+def changes(commands: list[str]) -> list[str]:
+    """The gcloud commands that change something, in order."""
+    return [line for line in commands
+            if line.startswith("gcloud ") and not any(verb in line + " " for verb in READ_ONLY_VERBS)]
+
+
+# The scenarios ----------------------------------------------------------------
+
+SECONDARY_ARGS = [REGION, MIG, f"{MIG}-", SHORT, "api.quillrouter.com,api-us-west1.quillrouter.com",
+                  "{previous}", "c3-standard-4", "TDX", "active", "none"]
+
+
+def roll_secondary(harness: Harness, previous: str = f"quill-enclave-tpl-{SHORT}-041", **extra: str):
+    args = [previous if arg == "{previous}" else arg for arg in SECONDARY_ARGS]
+    return harness.run([TEST_BASH, str(harness.root / "tools/roll-secondary-region.sh"), *args], **extra)
+
+
+def recover(harness: Harness, state: str = "active", origin: str = "none"):
+    return harness.run([TEST_BASH, str(harness.root / "tools/recover-gcp-region.sh"), REGION, MIG, f"{MIG}-",
+                        "api.quillrouter.com,api-us-west1.quillrouter.com",
+                        f"quill-enclave-tpl-{SHORT}-040", state, origin])
+
+
+def cleanup(harness: Harness):
+    listing = harness.temp / "drains.txt"
+    listing.write_text(f"us-central1\trollout:{RUN_ID}\neurope-west4\toperator\nus-west1\trollout:1\n")
+    return harness.run([TEST_BASH, str(harness.root / "tools/cleanup-enclave-rollout-drains.sh")],
+                       DRAIN_LIST_FIXTURE=str(listing),
+                       QUILL_GCP_ENCLAVE_PENDING_INVENTORY=str(harness.temp / "no-pending.txt"))
+
+
+DEPLOY_PREAMBLE = r'''
+set -euo pipefail
+SCRIPT_DIR="${HARNESS_TOOLS}"
+REGION=us-west1
+PROJECT_ID=quill-cloud-proxy
+NETWORK=default
+SUBNET=default
+REGION_SHORT=uswest1
+TEMPLATE_PREFIX=quill-enclave-tpl-uswest1
+MIG_NAME=quill-enclave-mig-uswest1
+HEALTH_PORT=8081
+TARGET_SIZE="${TARGET_SIZE:-2}"
+MAX_SURGE="${MAX_SURGE:-3}"
+MAX_UNAVAILABLE=0
+MIN_READY=600s
+MIG_ZONES="${MIG_ZONES:-}"
+MIG_ZONE_ARGS=()
+if [ -n "${MIG_ZONES}" ]; then MIG_ZONE_ARGS+=(--zones="${MIG_ZONES}"); fi
+API_HOST=api.quillrouter.com
+MACHINE_TYPE=c3-standard-4
+CONF_COMPUTE_TYPE=TDX
+CPU_PLATFORM_ARGS=(--harness-cpu-platform)
+CSP_IMAGE_FAMILY=confidential-space
+CSP_IMAGE_PROJECT=confidential-space-images
+WORKLOAD_SA=quill-workload@quill-cloud-proxy.iam.gserviceaccount.com
+TEE_CONTAINER_LOG_REDIRECT=false
+log() { echo "[log] $*" >&2; }
+gc() { gcloud --project "$PROJECT_ID" "$@"; }
+'''
+
+
+def deploy_mig_block(harness: Harness, **extra: str):
+    """Everything deploy-gcp-mig.sh does once its configuration is settled:
+    from picking a template name to the end, with the real commands."""
+    source = (harness.root / "tools/deploy-gcp-mig.sh").read_text()
+    tail = source[source.index("# Pick the next template suffix"):]
+    head, rest = tail.split("requested_metadata() {", 1)
+    rest = rest[rest.index('serving_metadata="$(requested_metadata'):]
+    tools = harness.temp / "tools"
+    tools.mkdir(exist_ok=True)
+    (tools / "deploy-gcp-mig.sh").write_text(
+        DEPLOY_PREAMBLE + head
+        + 'requested_metadata() { printf "tee-image-reference=%s\\n" "${IMAGE_REF}"; }\n' + rest)
+    (tools / "gcp_serving_metadata.py").write_text("import sys\nsys.stdout.write(sys.stdin.read().strip())\n")
+    (tools / "prune-gcp-instance-templates.sh").write_text(
+        '#!/bin/bash\necho "prune-gcp-instance-templates $*" >> "${COMMAND_LOG}"\n')
+    module = harness.root / "tools/gcp_gateway_balancer.py"
+    if module.exists():
+        shutil.copyfile(module, tools / "gcp_gateway_balancer.py")
+    (harness.bin / "python3").unlink()
+    (harness.bin / "python3").symlink_to(sys.executable)
+    (harness.bin / "bash").unlink()
+    (harness.bin / "bash").symlink_to(TEST_BASH)
+    return harness.run([TEST_BASH, str(tools / "deploy-gcp-mig.sh")], HARNESS_TOOLS=str(tools), **extra)
+
+
+def workflow_step(root: Path, name: str) -> dict:
+    job = yaml.safe_load((root / ".github/workflows/deploy-enclave-gcp.yml").read_text())["jobs"]["rollout"]
+    return next(step for step in job["steps"] if step.get("name") == name)
+
+
+def primary_step(harness: Harness, name: str, **extra: str):
+    """Run one step of the rollout job as the runner would: bash -e on its text."""
+    script = harness.temp / "step.sh"
+    script.write_text(workflow_step(harness.root, name)["run"])
+    return harness.run([TEST_BASH, "-e", str(script)], **extra)
+
+
+DRAIN_STEP = "Drain us-central1 from canonical API DNS"
+RESTORE_STEP = "Restore us-central1 canonical drain state"
+SCENARIOS = {
+    "secondary-promoted": lambda h: roll_secondary(h),
+    "secondary-first-deployment": lambda h: roll_secondary(h, previous=""),
+    "secondary-gate-fails-and-recovers": lambda h: roll_secondary(h, VERIFY_STATUS="1"),
+    "recovery-to-active": lambda h: recover(h),
+    "recovery-to-operator-drain": lambda h: recover(h, "drained", "operator"),
+    "drain-cleanup": lambda h: cleanup(h),
+    "deploy-update": lambda h: deploy_mig_block(h),
+    "deploy-update-and-resize": lambda h: deploy_mig_block(h, TARGET_SIZE="3"),
+    "deploy-create": lambda h: deploy_mig_block(h, MIG_ZONES="us-west1-a,us-west1-b"),
+    "primary-drain-step": lambda h: primary_step(h, DRAIN_STEP),
+    "primary-restore-step": lambda h: primary_step(
+        h, RESTORE_STEP, PREV_DRAIN_STATE="active", PREV_DRAIN_ORIGIN="none"),
+    "primary-restore-step-operator-drain": lambda h: primary_step(
+        h, RESTORE_STEP, PREV_DRAIN_STATE="drained", PREV_DRAIN_ORIGIN="operator"),
+}
+STATE_FOR = {
+    "deploy-create": {"exists": False, "named_ports": []},
+    "primary-drain-step": {"mig": "quill-enclave-mig-us", "region": "us-central1"},
+    "primary-restore-step": {"mig": "quill-enclave-mig-us", "region": "us-central1"},
+    "primary-restore-step-operator-drain": {"mig": "quill-enclave-mig-us", "region": "us-central1"},
+    "drain-cleanup": {"mig": "quill-enclave-mig-us", "region": "us-central1"},
+}
+# What each scenario may add to the fixture, and nothing else: read-only, in
+# this order among themselves. The named port on a NEW group is the one
+# intended change to a rollout command sequence, and only on creation.
+SUSPEND = DESCRIBE_GROUP.format(mig=MIG, region=REGION)
+PRIMARY = DESCRIBE_GROUP.format(mig="quill-enclave-mig-us", region="us-central1")
+ADDED_READS = {
+    "secondary-promoted": [SUSPEND, SUSPEND],
+    "secondary-first-deployment": [SUSPEND],
+    "secondary-gate-fails-and-recovers": [SUSPEND],
+    "recovery-to-active": [SUSPEND, SUSPEND],
+    "recovery-to-operator-drain": [SUSPEND, SUSPEND],
+    "drain-cleanup": [PRIMARY, SUSPEND],
+    "deploy-update": [LIST_GROUP, READ_SETTING],
+    "deploy-update-and-resize": [LIST_GROUP, READ_SETTING],
+    "deploy-create": [LIST_GROUP],
+    "primary-drain-step": [PRIMARY],
+    "primary-restore-step": [PRIMARY],
+    "primary-restore-step-operator-drain": [PRIMARY],
+}
+NAMED_PORT_ON_CREATE = [
+    f"gcloud --project quill-cloud-proxy compute instance-groups set-named-ports {MIG} --region={REGION} "
+    "--named-ports=tls:443",
+    f"gcloud --project quill-cloud-proxy compute instance-groups get-named-ports {MIG} --region={REGION} "
+    "--format=value(name,port)",
+]
+
+
+def run_scenario(name: str, root: Path = ROOT, test: unittest.TestCase | None = None):
+    harness = Harness(test, root, **STATE_FOR.get(name, {}))
+    result = SCENARIOS[name](harness)
+    return harness, result
+
+
+def capture(revision: str) -> None:
+    """Regenerate the fixtures from the tree at `revision`."""
+    tree = Path(tempfile.mkdtemp(prefix="before-balancer-"))
+    try:
+        archive = subprocess.run(["git", "archive", revision, "tools", ".github"], cwd=ROOT,
+                                 check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(tree)], input=archive, check=True)
+        FIXTURES.mkdir(parents=True, exist_ok=True)
+        for name in SCENARIOS:
+            harness, result = run_scenario(name, tree)
+            (FIXTURES / f"{name}.log").write_text("\n".join(harness.commands()) + "\n")
+            (FIXTURES / f"{name}.exit").write_text(f"{result.returncode}\n")
+            shutil.rmtree(harness.temp, ignore_errors=True)
+        job = yaml.safe_load((tree / ".github/workflows/deploy-enclave-gcp.yml").read_text())["jobs"]["rollout"]
+        (FIXTURES / "rollout-job.json").write_text(json.dumps(job, indent=1, sort_keys=True) + "\n")
+        resolved = subprocess.run(["git", "rev-parse", revision], cwd=ROOT, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        (FIXTURES / "COMMIT").write_text(resolved + "\n")
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+
+
+class OffIsToday(unittest.TestCase):
+    maxDiff = None
+
+    def fixture(self, name: str) -> tuple[list[str], int]:
+        return ((FIXTURES / f"{name}.log").read_text().splitlines(),
+                int((FIXTURES / f"{name}.exit").read_text()))
+
+    def test_the_fixtures_are_from_the_commit_before_this_change(self) -> None:
+        self.assertEqual((FIXTURES / "COMMIT").read_text().strip(), BEFORE)
+        self.assertEqual({path.stem for path in FIXTURES.glob("*.log")}, set(SCENARIOS))
+
+    def test_every_scenario_issues_the_fixtures_commands_and_only_adds_listed_reads(self) -> None:
+        for name in SCENARIOS:
+            with self.subTest(scenario=name):
+                harness, result = run_scenario(name, test=self)
+                before, exit_before = self.fixture(name)
+                after = harness.commands()
+                self.assertEqual(result.returncode, exit_before, result.stderr[-2000:])
+                expected_extra = list(ADDED_READS[name])
+                if name == "deploy-create":
+                    expected_extra += NAMED_PORT_ON_CREATE
+                remaining = list(after)
+                for line in expected_extra:
+                    self.assertIn(line, remaining, f"{name} no longer makes the read {line}")
+                    remaining.remove(line)
+                self.assertEqual(remaining, before)
+                if name != "deploy-create":
+                    self.assertEqual(changes(after), changes(before))
+                    self.assertEqual(changes(expected_extra), [])
+
+    def test_the_fixtures_show_real_rollouts_not_empty_logs(self) -> None:
+        # The comparison above would pass on two empty logs.
+        promoted, _ = self.fixture("secondary-promoted")
+        self.assertIn(f"uv run --script tools/reconcile-enclave-dns.py --set-drain-region {REGION} "
+                      f"--drain-origin rollout --github-run-id {RUN_ID}", promoted)
+        self.assertIn(f"bash tools/deploy-gcp-mig.sh {REGION}", promoted)
+        self.assertIn(f"uv run --script tools/reconcile-enclave-dns.py --clear-drain-region {REGION}", promoted)
+        failed, status = self.fixture("secondary-gate-fails-and-recovers")
+        self.assertNotEqual(status, 0)
+        self.assertTrue(any(line.startswith("bash tools/recover-gcp-region.sh") for line in failed))
+        self.assertNotIn(f"uv run --script tools/reconcile-enclave-dns.py --clear-drain-region {REGION}", failed)
+        update, _ = self.fixture("deploy-update")
+        mutating = changes(update)
+        self.assertEqual([line.split(" compute ")[1].split(" ")[0:4] for line in mutating], [
+            ["instance-templates", "create", f"quill-enclave-tpl-{SHORT}-042", "--machine-type=c3-standard-4"],
+            ["instance-groups", "managed", "update", MIG],
+            ["instance-groups", "managed", "set-instance-template", MIG],
+        ])
+        self.assertIn("--update-policy-max-surge=3", mutating[1])
+        self.assertIn("--update-policy-min-ready=600s", mutating[1])
+        resized, _ = self.fixture("deploy-update-and-resize")
+        self.assertTrue(changes(resized)[-1].endswith(f"managed resize {MIG} --region={REGION} --size=3"))
+        created, _ = self.fixture("deploy-create")
+        self.assertTrue(any(" managed create " in line for line in changes(created)))
+        recovered, _ = self.fixture("recovery-to-active")
+        self.assertTrue(any("set-instance-template" in line for line in changes(recovered)))
+        cleaned, _ = self.fixture("drain-cleanup")
+        self.assertIn("uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-central1", cleaned)
+
+    def test_the_rollout_jobs_steps_and_gates_are_the_fixtures(self) -> None:
+        before = json.loads((FIXTURES / "rollout-job.json").read_text())
+        after = yaml.safe_load((ROOT / ".github/workflows/deploy-enclave-gcp.yml").read_text())["jobs"]["rollout"]
+        added = {
+            DRAIN_STEP: "bash tools/gcp-mig-autoscaler.sh suspend us-central1 quill-enclave-mig-us\n",
+            RESTORE_STEP: (
+                'bash tools/gcp-mig-autoscaler.sh resume us-central1 quill-enclave-mig-us || echo "::warning::'
+                'us-central1: promoted, but the autoscaler of quill-enclave-mig-us could not be resumed"\n'),
+        }
+        self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
+                         [step.get("name") or step.get("uses") for step in before["steps"]])
+        for step in after["steps"]:
+            line = added.get(step.get("name"))
+            if line is not None:
+                self.assertEqual(step["run"].count(line), 1, step["name"])
+                step["run"] = step["run"].replace(line, "")
+        # Every step: name, condition, limit, environment and text. Every gate
+        # is a step, so every gate is what it was.
+        self.assertEqual(after, before)
+        drain = workflow_step(ROOT, DRAIN_STEP)["run"]
+        self.assertTrue(drain.startswith(added[DRAIN_STEP]))
+        self.assertTrue(workflow_step(ROOT, RESTORE_STEP)["run"].endswith(added[RESTORE_STEP]))
+
+
+class AutoscaledGroups(unittest.TestCase):
+    """What the same scripts do for a group that has an autoscaler."""
+
+    def test_a_roll_suspends_before_the_drain_and_resumes_after_promotion(self) -> None:
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT")
+        result = roll_secondary(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        commands = harness.commands()
+        off = next(i for i, line in enumerate(commands) if "update-autoscaling" in line and "--mode=off" in line)
+        drain = next(i for i, line in enumerate(commands) if f"--set-drain-region {REGION}" in line)
+        deploy = commands.index(f"bash tools/deploy-gcp-mig.sh {REGION}")
+        clear = next(i for i, line in enumerate(commands) if f"--clear-drain-region {REGION}" in line)
+        back = next(i for i, line in enumerate(commands)
+                    if "update-autoscaling" in line and "--mode=only-scale-out" in line)
+        self.assertLess(off, drain)
+        self.assertLess(drain, deploy)
+        self.assertLess(deploy, clear)
+        self.assertLess(clear, back)
+        self.assertEqual(harness.state()["autoscaler"], "ONLY_SCALE_OUT")
+
+    def test_a_failed_roll_leaves_the_autoscaler_off_for_its_recovery(self) -> None:
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT")
+        result = roll_secondary(harness, VERIFY_STATUS="1", RECOVER_STATUS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(harness.state()["autoscaler"], "OFF")
+        self.assertFalse([line for line in harness.commands() if "--mode=only-scale-out" in line])
+
+    def test_a_suspend_that_fails_stops_the_roll_before_the_drain(self) -> None:
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT", fail={" managed describe ": 9})
+        result = roll_secondary(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse([line for line in harness.commands() if "--set-drain-region" in line])
+        self.assertFalse([line for line in harness.commands() if line.startswith("bash tools/")])
+
+    def test_a_resume_that_fails_does_not_fail_a_promoted_region(self) -> None:
+        # The setting cannot be read, so resume fails; the region is promoted all the same.
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT", fail={" dns record-sets list ": 9})
+        result = roll_secondary(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("could not be resumed", result.stderr)
+        self.assertEqual(harness.state()["autoscaler"], "OFF")
+
+    def test_recovery_suspends_first_and_resumes_only_after_it_is_verified(self) -> None:
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT")
+        result = recover(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        commands = harness.commands()
+        off = next(i for i, line in enumerate(commands) if "--mode=off" in line)
+        drain = next(i for i, line in enumerate(commands) if "--set-drain-region" in line)
+        clear = next(i for i, line in enumerate(commands) if "--clear-drain-region" in line)
+        back = next(i for i, line in enumerate(commands) if "--mode=only-scale-out" in line)
+        self.assertLess(off, drain)
+        self.assertLess(clear, back)
+        # A suspend that cannot be made must not stop a rollback.
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT", fail={" managed describe ": 3})
+        result = recover(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("rolling back anyway", result.stderr)
+
+    def test_cleanup_resumes_the_autoscaler_of_a_region_it_clears(self) -> None:
+        harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1", autoscaler="OFF")
+        result = cleanup(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        commands = harness.commands()
+        clear = next(i for i, line in enumerate(commands) if "--clear-drain-region us-central1" in line)
+        back = next(i for i, line in enumerate(commands) if "--mode=only-scale-out" in line)
+        self.assertLess(clear, back)
+
+    def test_the_deploy_script_never_resizes_an_autoscaled_group(self) -> None:
+        harness = Harness(self, autoscaler="OFF", size=6)
+        result = deploy_mig_block(harness, TARGET_SIZE="2")
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertFalse([line for line in harness.commands() if " resize " in line])
+        self.assertEqual(harness.state()["size"], 6)
+        self.assertIn("is autoscaled: it keeps its size of 6", result.stderr)
+
+    def test_a_grown_group_rolls_with_a_surge_of_half_of_it_per_zone(self) -> None:
+        for size, zones, surge in ((2, 2, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6)):
+            harness = Harness(self, autoscaler="OFF", size=size,
+                              zones=[f"{REGION}-{letter}" for letter in "abc"[:zones]])
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            update = next(line for line in harness.commands() if " managed update " in line)
+            self.assertIn(f"--update-policy-max-surge={surge} ", update, (size, zones))
+        # A group with no autoscaler keeps MAX_SURGE whatever its size.
+        harness = Harness(self, size=8)
+        deploy_mig_block(harness, TARGET_SIZE="8")
+        update = next(line for line in harness.commands() if " managed update " in line)
+        self.assertIn("--update-policy-max-surge=3 ", update)
+
+    def test_the_stockout_workflow_detaches_before_the_tool_touches_the_group(self) -> None:
+        workflow = (ROOT / ".github/workflows/relieve-mig-stockout.yml").read_text()
+        detach = workflow.index('run: bash tools/gcp-mig-autoscaler.sh detach "${REGION}" "${MIG}"')
+        self.assertLess(detach, workflow.index("python3 tools/relieve-mig-stockout.py relieve"))
+        self.assertLess(detach, workflow.index("python3 tools/relieve-mig-stockout.py remove-vm"))
+        self.assertLess(detach, workflow.index("--set-drain-region"))
+        step = workflow[workflow.rindex("      - name:", 0, detach):detach]
+        self.assertNotIn("if:", step)
+        self.assertNotIn("continue-on-error", workflow)
+
+
+class StockoutTool(unittest.TestCase):
+    def test_both_modes_refuse_an_autoscaled_group_and_say_how_to_detach(self) -> None:
+        import test_relieve_mig_stockout as stockout
+
+        relieve = stockout.relieve
+        cases = {
+            "relieve": lambda fake, group: relieve.relieve(
+                group, stockout.DEAD, 2, probe=fake.probe, poll_seconds=1, sleep=lambda _: None),
+            "remove-vm": lambda fake, group: relieve.remove_vm(group, "mig-us-cccc", 2, probe=fake.probe),
+        }
+        for label, call in cases.items():
+            with self.subTest(label):
+                fake = stockout.FakeGroup(autoscaled=True)
+                with self.assertRaises(relieve.Refused) as refused:
+                    call(fake, relieve.Group("quill-enclave-mig-us", "us-central1", run=fake))
+                self.assertIn("bash tools/gcp-mig-autoscaler.sh detach", str(refused.exception))
+                self.assertEqual(fake.calls, [])
+                # The same call on a group with no autoscaler is not refused for it.
+                fake = stockout.FakeGroup()
+                try:
+                    call(fake, relieve.Group("quill-enclave-mig-us", "us-central1", run=fake))
+                except relieve.Refused as other:
+                    self.assertNotIn("autoscal", str(other))
+
+
+class NamedPortAndBalancerGuard(unittest.TestCase):
+    """deploy-gcp-mig.sh: tls:443, and no roll into live balancer traffic."""
+
+    def test_a_group_without_the_port_gets_it_before_it_is_rolled(self) -> None:
+        harness = Harness(self, named_ports=[{"name": "http", "port": 8080}])
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        mutating = changes(harness.commands())
+        self.assertEqual(mutating[1], (
+            f"gcloud --project quill-cloud-proxy compute instance-groups set-named-ports {MIG} "
+            f"--region={REGION} --named-ports=tls:443,http:8080"))
+        self.assertIn(" managed update ", mutating[2])
+        self.assertEqual(harness.state()["named_ports"],
+                         [{"name": "tls", "port": 443}, {"name": "http", "port": 8080}])
+
+    def test_a_port_that_does_not_read_back_stops_the_roll(self) -> None:
+        harness = Harness(self, named_ports=[], named_ports_are_lost=True)
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not read back the named port tls:443", result.stderr)
+        self.assertFalse([line for line in harness.commands() if "set-instance-template" in line])
+
+    def test_tls_on_another_port_refuses_before_anything_is_created(self) -> None:
+        harness = Harness(self, named_ports=[{"name": "tls", "port": 8443}])
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("named port tls:8443", result.stderr)
+        self.assertEqual(changes(harness.commands()), [])
+        self.assertFalse([line for line in harness.commands() if line.startswith("prune-")])
+
+    def test_a_new_group_gets_the_port_and_it_is_read_back(self) -> None:
+        harness = Harness(self, exists=False, named_ports=[])
+        result = deploy_mig_block(harness, MIG_ZONES="us-west1-a,us-west1-b")
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        commands = harness.commands()
+        create = next(i for i, line in enumerate(commands) if " managed create " in line)
+        self.assertEqual(commands[create + 1:create + 3], NAMED_PORT_ON_CREATE)
+        # A new group is no backend yet: the balancer setting is not even read.
+        self.assertNotIn(READ_SETTING, commands)
+
+    def test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change(self) -> None:
+        harness = Harness(self, fail={" managed list ": 2})
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        for needle in (" managed list ", " dns record-sets list "):
+            harness = Harness(self, fail={needle: 9})
+            result = deploy_mig_block(harness)
+            self.assertNotEqual(result.returncode, 0, needle)
+            self.assertEqual(changes(harness.commands()), [], needle)
+            self.assertFalse([line for line in harness.commands() if line.startswith("prune-")])
+
+    def test_a_published_balancer_refuses_a_roll_into_a_region_it_still_serves(self) -> None:
+        for setting in ('"v3;balancer=mixed"', '"v3;balancer=only;us-east4=operator"'):
+            harness = Harness(self, setting=setting, capacity=1.0)
+            result = deploy_mig_block(harness)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not at capacity 0", result.stderr)
+            self.assertEqual(changes(harness.commands()), [])
+            harness = Harness(self, setting=setting, capacity=0.0)
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            self.assertEqual(len(changes(harness.commands())), 3)
+
+    def test_the_guard_reads_come_before_anything_is_pruned_or_created(self) -> None:
+        harness = Harness(self)
+        deploy_mig_block(harness)
+        commands = harness.commands()
+        first_effect = min(i for i, line in enumerate(commands)
+                           if line.startswith("prune-") or line in changes(commands))
+        self.assertLess(commands.index(LIST_GROUP), first_effect)
+        self.assertLess(commands.index(READ_SETTING), first_effect)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--capture":
+        capture(sys.argv[2])
+    else:
+        unittest.main()

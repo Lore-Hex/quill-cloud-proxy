@@ -9,24 +9,31 @@ start with [incident-response.md](./incident-response.md).
 
 ## Current architecture (DNS & health) — read this first
 
-The enclave fleet has **no GCP load balancer** — the serving path is **DNS,
-managed by the reconciler.** A GCP health check can't usefully validate a
-Confidential Space enclave: an HTTP/L7 probe needs the in-VM TLS cert it can't
-get, and a bare-TCP:443 probe only proves the socket accepts — not that the
-instance *attests*. Attestation is the only health signal that means anything
-here, so the reconciler owns membership. **Ignore any older step that runs
-`gcloud compute backend-services get-health` or waits on "backend health"; there
-is no LB.**
+The serving path is **DNS, managed by the reconciler**: clients resolve an API
+name to the gateways' own addresses and connect to a gateway directly. A cloud
+health check can't say what a Confidential Space enclave *is*: an HTTP/L7 probe
+needs the in-VM TLS cert it can't get, and a TCP or liveness probe only proves
+that something answers, not that the instance *attests*. Attestation is the
+only health signal that means anything here, so the reconciler owns membership.
+
+**A load balancer exists and is unpublished.** A proxy Network Load Balancer
+(`tr-gateway-*`, defined in quill-router `infra/gateway_lb.tf`) stands in front
+of the four gateway groups. It relays TCP and holds no key. No API name
+resolves to it and no client is served through it. Whether its address is ever
+published is the reconciler's setting, `off` by default:
+[gateway-balancer.md](./gateway-balancer.md). Its `get-health` output is the
+gateways' liveness answer, never a statement about attestation: **do not judge
+the fleet by it**, and do not delete any `tr-gateway-*` resource.
 
 > History (so git-log spelunkers aren't confused): an LB existed until
-> 2026-06-18, then a **bare-TCP:443** LB was briefly trialed 2026-06-19 to test
-> whether an L4 health check could pass a CS enclave (paired with a 30 s
-> handshake read-deadline in `serveOne` so an L4 probe closes cleanly). It
-> couldn't — every backend stayed `UNHEALTHY` even with the read-deadline image
-> live in us-east4 and europe-west4 — so the whole stack (`quill-enclave-bes-*`,
-> `-fr-*`, `quill-enclave-tcp-443-*`, `quill-lb-ip-*`) was torn down again the
-> same day. Don't recreate it. (`tools/deploy-gcp-mig.sh` still re-creates it on
-> a roll until that's stripped — see the deploy runbooks.)
+> 2026-06-18, then a **bare-TCP:443** passthrough LB was briefly trialed
+> 2026-06-19 to test whether an L4 health check could pass a CS enclave. It
+> couldn't: every backend stayed `UNHEALTHY`, so the whole stack
+> (`quill-enclave-bes-*`, `-fr-*`, `quill-enclave-tcp-443-*`, `quill-lb-ip-*`)
+> was torn down the same day, and `tools/deploy-gcp-mig.sh` creates none of
+> it. The cause was found later (quill-router's design note): a passthrough
+> balancer needs the guest agent, which the hardened Confidential Space image
+> disables. The proxy balancer above does not, which is why it works.
 
 - **Health authority = the control-plane reconciler**, `tools/reconcile-enclave-dns.py`,
   run as Cloud Run job **`enclave-dns-reconciler`** on Cloud Scheduler
@@ -37,10 +44,11 @@ is no LB.**
   newest `gcp-release-*` digest in Artifact Registry — so it tolerates a rollout
   window. It is **not** in the serving path: if it stops, DNS freezes at last-good
   and serving continues. Force a cycle with
-  `gcloud run jobs execute enclave-dns-reconciler --region=us-central1 --project=quill-cloud-proxy`.
+  `gcloud run jobs execute enclave-dns-reconciler --region=us-east4 --project=quill-cloud-proxy`.
 - **DNS:** primary is **`api.trustedrouter.com`** (A record, reconciler-managed,
-  Cloud DNS zone `trustedrouter-com`, TTL 60). `api.quillrouter.com` is a CNAME to
-  it. Per-region retry hostnames `api-<gcp-region>.quillrouter.com` are
+  Cloud DNS zone `trustedrouter-com`, TTL 60). `api.quillrouter.com` is its
+  permanent mirror, an A record with the same members in zone `quillrouter-com`.
+  Per-region retry hostnames `api-<gcp-region>.quillrouter.com` are
   reconciler-published A records pointing at **only that region's** VMs.
 - **4 GCP regions:** `quill-enclave-mig-us` (us-central1),
   `quill-enclave-mig-useast4` (us-east4), `quill-enclave-mig-eu`
@@ -59,7 +67,7 @@ is no LB.**
   canonical SNI (`tools/verify-attestation.py`, or its `--binding-stress` mode)
   plus the reconciler job logs
   (`gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="enclave-dns-reconciler"' --limit 20`),
-  **not** GCP backend health.
+  **not** GCP backend health (the balancer's `get-health` is liveness only).
 
 ## Adding a gateway region
 
@@ -118,6 +126,12 @@ Networking needed nothing for us-west1 (checked 2026-09-21): the `default`
 network has a subnet there, and the `quill-allow-public-tls` firewall rule
 (tcp/443, target tag `quill-enclave`) is global. Check the subnet for any other
 region.
+
+The gateway load balancer: `tools/deploy-gcp-mig.sh` gives the new group the
+named port `tls:443`, which the balancer needs of any backend. The group does
+not become a backend by itself; that is a separate, later step
+([gateway-balancer.md](./gateway-balancer.md), "Named port, new regions,
+autoscalers").
 
 **Commit 1: bootstrap (state 1).** One commit that
 

@@ -8,6 +8,15 @@ existing clients can still resolve and connect to the attested enclave fleet.
 The GCP reconciler remains the health authority: it publishes only instances
 that pass live attestation. This script copies that already-gated IP set into
 Route53 and freezes the last-good records if the source is missing or too small.
+
+The reconciler has a setting that can publish the gateway load balancer's
+address under the canonical names (tools/reconcile-enclave-dns.py; `off` by
+default, in which case nothing here differs from before the balancer existed).
+A copy follows its source, so two things are handled here. One address is
+enough only when it is the balancer's, read by resource name at that moment:
+any other single address is still "too small". And the balancer's address is
+never printed: with the setting on, or unreadable, addresses are redacted or
+replaced by a count.
 """
 
 from __future__ import annotations
@@ -17,8 +26,10 @@ import ipaddress
 import json
 import subprocess
 import sys
+import time
 from typing import Any, NamedTuple
 
+import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
 
 PROJECT = "quill-cloud-proxy"
@@ -90,7 +101,80 @@ def normalized_ipv4(
     return result
 
 
+class BalancerView(NamedTuple):
+    # The balancer's address, when the reconciler's setting may publish it.
+    address: str | None
+    # False when it may be published and could not be read: no address is
+    # printed then, because any one of them could be the balancer's.
+    printable: bool
+
+
+_NO_BALANCER = BalancerView(None, True)
+_VIEW: list[BalancerView] = []
+
+
+def _read_json_with_retries(command: list[str], attempts: int = 3) -> Any:
+    for attempt in range(1, attempts + 1):
+        try:
+            return run_json(command)
+        except RuntimeError:
+            if attempt == attempts:
+                raise
+            time.sleep(float(attempt))
+
+
+def _read_balancer_view() -> BalancerView:
+    mode: str | None
+    try:
+        rows = _read_json_with_retries(
+            ["gcloud", "dns", "record-sets", "list", "--project", PROJECT,
+             "--zone", SOURCE_ZONE, "--name", balancer.STATE_RECORD,
+             "--type", "TXT", "--format=json"]
+        )
+        values = [
+            str(value)
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and row.get("name") == balancer.STATE_RECORD
+            for value in row.get("rrdatas", [])
+        ]
+        if len(values) > 1:
+            raise ValueError("the drain record holds more than one value")
+        mode = balancer.split_state_payload(values[0].strip().strip('"'))[0] if values else "off"
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        mode = None
+    if mode == "off":
+        return _NO_BALANCER
+    try:
+        described = _read_json_with_retries(
+            ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
+             "--global", "--project", PROJECT, "--format=json"]
+        )
+        value = described.get("address") if isinstance(described, dict) else None
+        address = ipaddress.ip_address(str(value))
+        if address.version != 4:
+            raise ValueError("the balancer's address is not IPv4")
+        return BalancerView(str(address), True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return BalancerView(None, False)
+
+
+def balancer_view() -> BalancerView:
+    """Read once per run, by the first source read."""
+    if not _VIEW:
+        _VIEW.append(_read_balancer_view())
+    return _VIEW[0]
+
+
+def shown(ips: list[str]) -> str:
+    """An address list as it may be printed."""
+    view = _VIEW[0] if _VIEW else _NO_BALANCER
+    if not view.printable:
+        return f"<{len(ips)} address(es)>"
+    return balancer.redact(str(ips), view.address)
+
+
 def source_ips(record: str = SOURCE_RECORD) -> list[str]:
+    view = balancer_view()
     rows = run_json(
         [
             "gcloud",
@@ -119,7 +203,13 @@ def source_ips(record: str = SOURCE_RECORD) -> list[str]:
             # Copy the complete attested membership, not one GEO location.
             # Independent Route53 backups intentionally remain flat A records.
             values = record_ips(row)
-            return normalized_ipv4(values, minimum=0 if record in POLICY_SOURCES else MIN_HEALTHY)
+            minimum = 0 if record in POLICY_SOURCES else MIN_HEALTHY
+            # The balancer alone is enough: the reconciler publishes it only
+            # with MIN_HEALTHY attested instances behind it. Any other single
+            # address is one instance, and still refused.
+            if view.address is not None and {str(value).strip() for value in values} == {view.address}:
+                minimum = 1
+            return normalized_ipv4(values, minimum=minimum)
     if record in POLICY_SOURCES:
         return []
     raise ValueError(f"canonical A record {record} was not found")
@@ -265,7 +355,7 @@ def main() -> int:
             print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
             continue
         changed = True
-        print(f"{alias.name} {current} -> {ips}")
+        print(f"{alias.name} {shown(current)} -> {shown(ips)}")
         if args.apply:
             change_id = apply_alias(alias, ips)
             print(f"{alias.name} update submitted: {change_id}")

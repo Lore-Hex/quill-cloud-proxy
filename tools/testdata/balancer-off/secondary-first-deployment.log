@@ -1,0 +1,25 @@
+python3 <root>/tools/cloud-rollout.py assert --cloud gcp
+uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-west1 --drain-origin rollout --github-run-id 33807667585
+uv run --script tools/reconcile-enclave-dns.py --apply
+python3 tools/sync-route53-api-aliases.py --apply
+bash tools/wait-canonical-drained.sh us-west1
+bash tools/deploy-gcp-mig.sh us-west1
+gcloud compute instance-groups managed wait-until quill-enclave-mig-uswest1 --region=us-west1 --project=quill-cloud-proxy --stable --timeout=10
+uv run --script tools/reconcile-enclave-dns.py --apply
+python3 tools/sync-route53-api-aliases.py --apply
+bash tools/wait-region-attested.sh quill-enclave-mig-uswest1- us-west1
+bash tools/verify-region-before-dns.sh us-west1 quill-enclave-mig-uswest1- sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+uv run --script tools/reconcile-enclave-dns.py --apply
+python3 tools/sync-route53-api-aliases.py --apply
+gcloud scheduler jobs run trusted-router-synthetic-us-central1-every-three-minutes --location=us-central1 --project=quill-cloud-proxy
+gcloud scheduler jobs run trusted-router-synthetic-europe-west4-every-three-minutes --location=europe-west4 --project=quill-cloud-proxy
+python3 <root>/tools/cloud-rollout.py lanes --cloud gcp
+bash tools/wait-region-synthetic-up.sh us-west1 us-west1
+gcloud scheduler jobs run trusted-router-synthetic-us-central1-every-three-minutes --location=us-central1 --project=quill-cloud-proxy
+gcloud scheduler jobs run trusted-router-synthetic-europe-west4-every-three-minutes --location=europe-west4 --project=quill-cloud-proxy
+python3 <root>/tools/cloud-rollout.py lanes --cloud gcp
+python3 tools/watchdog.py --regions us-west1 --duration-min 3 --rollback-after 3 --skip-baseline --initial-grace-sec 120
+python3 <root>/tools/cloud-rollout.py lanes --cloud gcp
+uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-west1
+uv run --script tools/reconcile-enclave-dns.py --apply
+python3 tools/sync-route53-api-aliases.py --apply

@@ -1,0 +1,14 @@
+uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-west1 --drain-origin rollout --github-run-id 33807667585
+uv run --script tools/reconcile-enclave-dns.py --apply
+python3 tools/sync-route53-api-aliases.py --apply
+bash tools/wait-canonical-drained.sh us-west1
+gcloud compute instance-groups managed describe quill-enclave-mig-uswest1 --region=us-west1 --project=quill-cloud-proxy --format=value(instanceTemplate.basename())
+gcloud compute instance-groups managed set-instance-template quill-enclave-mig-uswest1 --region=us-west1 --project=quill-cloud-proxy --template=quill-enclave-tpl-uswest1-040 --quiet
+gcloud compute instance-groups managed wait-until quill-enclave-mig-uswest1 --region=us-west1 --project=quill-cloud-proxy --stable --timeout=2400
+bash tools/wait-region-attested.sh quill-enclave-mig-uswest1- us-west1 rollback
+gcloud compute instance-templates describe quill-enclave-tpl-uswest1-040 --project=quill-cloud-proxy --format=json
+bash tools/verify-region-before-dns.sh us-west1 quill-enclave-mig-uswest1- sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+uv run --script tools/reconcile-enclave-dns.py --apply
+uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-west1 --drain-origin operator
+uv run --script tools/reconcile-enclave-dns.py --apply
+python3 tools/sync-route53-api-aliases.py --apply

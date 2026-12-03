@@ -294,6 +294,11 @@ jobs:
           python3 tools/test_verify_gcp_runtime_secret_access.py
           python3 -m unittest tools.test_gcp_tls_admission
           python3 -m unittest tools.test_check_gcp_balancer_proxy_header
+          python3 tools/test_gcp_gateway_balancer.py
+          python3 tools/test_reconcile_balancer.py
+          python3 tools/test_balancer_off_is_today.py
+          python3 tools/test_sync_route53_balancer.py
+          bash tools/tests/test-gcp-mig-autoscaler.sh
           python3 -m unittest tools.test_gcp_launch_policy tools.test_gcp_deploy_admission
           python3 tools/test_verify_pcr0_build_args.py
           python3 tools/test_aws_iam_cmk_scope.py
