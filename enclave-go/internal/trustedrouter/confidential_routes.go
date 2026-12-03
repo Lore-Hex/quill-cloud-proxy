@@ -13,6 +13,7 @@ var confidentialRoutes = map[[3]string]bool{
 	{"chutes", "qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B-TEE"}:                                            true,
 	{"chutes", "z-ai/glm-5.1", "zai-org/GLM-5.1-TEE"}:                                                 true,
 	{"chutes", "z-ai/glm-5.2", "zai-org/GLM-5.2-TEE"}:                                                 true,
+	{"maple", "amazon/ergo", "ergo"}:                                                                  false, // Dedicated worker and front reviewed in #970; managed credentials only.
 	{"maple", "dealignai/deepseek-v4.1-flash-1017-uncensored", "deepseek-v4-1-flash-1017-uncensored"}: false,
 	{"privatemode", "deepseek/deepseek-ocr-2", "deepseek-ocr-2"}:                                      false,
 	{"privatemode", "mistralai/voxtral-mini-3b-2507", "voxtral-mini-3b"}:                              false,

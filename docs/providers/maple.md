@@ -24,14 +24,16 @@ For the final public check, send this body to the production TrustedRouter
 `POST /v1/chat/completions` endpoint with a synthetic workspace API key:
 
 ```json
-{"model":"amazon/ergo","provider":{"only":["maple"],"allow_fallbacks":false},"messages":[{"role":"user","content":"Reply with the single word PONG."}],"max_tokens":48,"stream":false}
+{"model":"amazon/ergo","provider":{"only":["maple"],"allow_fallbacks":false,"min_privacy":"confidential"},"messages":[{"role":"user","content":"Reply with the single word PONG."}],"max_tokens":48,"stream":false}
 ```
 
 Record the request ID. Check that the response completed, that the serving
 provider was Maple, and that metered input, cached input and output agree
 with the synthetic request's billing record. A router rejection with no
 matching candidates is not an upstream failure. A successful worker health
-check or a direct Maple completion is not a successful public route check.
+check, a direct Maple completion, or a provider pin without the Confidential
+floor is not a successful public route check. The gateway independently checks
+the exact provider/model/upstream tuple at authorization and dispatch.
 
 ## DeepSeek serving trust policy (2026-11-18)
 

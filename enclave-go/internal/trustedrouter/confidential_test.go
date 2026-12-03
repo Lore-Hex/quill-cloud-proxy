@@ -19,3 +19,46 @@ func TestConfidentialNeverUsesLocalSpendLeaseAdmission(t *testing.T) {
 		t.Fatal("lost policy not rejected")
 	}
 }
+
+func TestMapleErgoConfidentialFloor(t *testing.T) {
+	const model = "amazon/ergo"
+	good := RouteCandidate{Provider: "maple", Model: model, UpstreamModel: "ergo", UsageType: "Credits"}
+	noFallback := false
+	for _, tc := range []struct {
+		name  string
+		floor string
+		only  qtypes.StringList
+		route RouteCandidate
+		want  bool
+	}{
+		{"confidential", "confidential", nil, good, true},
+		{"pinned confidential", "confidential", qtypes.StringList{"maple"}, good, true},
+		{"not trusted", "trusted", nil, good, false},
+		{"not BYOK", "confidential", nil, RouteCandidate{Provider: "maple", Model: model, UpstreamModel: "ergo", UsageType: "BYOK", BYOKProvider: "maple", BYOKSecretRef: "test-ref"}, false},
+		{"different upstream", "confidential", nil, RouteCandidate{Provider: "maple", Model: model, UpstreamModel: "unreviewed", UsageType: "Credits"}, false},
+		{"different model ID", "confidential", nil, RouteCandidate{Provider: "maple", Model: "amazon-fmr/ergo", UpstreamModel: "ergo", UsageType: "Credits"}, false},
+		{"standard Morph", "confidential", nil, RouteCandidate{Provider: "morph", Model: model, UpstreamModel: "morph-ergo", UsageType: "Credits"}, false},
+		{"standard Boundless", "confidential", nil, RouteCandidate{Provider: "boundless", Model: model, UpstreamModel: model, UsageType: "Credits"}, false},
+		{"standard io-net", "confidential", nil, RouteCandidate{Provider: "io-net", Model: "amazon-fmr/ergo", UpstreamModel: "Amazon-FMR/Ergo", UsageType: "Credits"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &qtypes.ProviderRouting{MinPrivacy: tc.floor, Only: tc.only}
+			if len(tc.only) > 0 {
+				p.AllowFallbacks = &noFallback
+			}
+			ctx := WithRequestPrivacy(t.Context(), model, nil, p)
+			c := tc.route
+			a := &Authorization{Provider: c.Provider, Model: c.Model, UpstreamModel: c.UpstreamModel, UsageType: c.UsageType, BYOKProvider: c.BYOKProvider, BYOKSecretRef: c.BYOKSecretRef}
+			if err := validateConfidentialAuthorization(ctx, a); (err == nil) != tc.want {
+				t.Errorf("primary: want allowed=%v, got %v", tc.want, err)
+			}
+			a = &Authorization{Provider: good.Provider, Model: good.Model, UpstreamModel: good.UpstreamModel, UsageType: good.UsageType, RouteCandidates: []RouteCandidate{c}}
+			if err := validateConfidentialAuthorization(ctx, a); (err == nil) != tc.want {
+				t.Errorf("candidate: want allowed=%v, got %v", tc.want, err)
+			}
+			if got := PrivateDispatchAllowed(ctx, c.Provider, c.Model, c.UpstreamModel, c.UsageType, c.BYOKSecretRef != ""); got != tc.want {
+				t.Errorf("dispatch: want allowed=%v, got %v", tc.want, got)
+			}
+		})
+	}
+}
