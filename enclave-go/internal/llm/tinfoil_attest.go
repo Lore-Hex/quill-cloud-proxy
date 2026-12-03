@@ -180,6 +180,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -195,6 +196,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
 )
 
 const (
@@ -521,7 +524,11 @@ func resolveExpectedFPFromResults(
 // reject expired / wrong-domain certs the standard way), and we layer the
 // pin check on top in the same dial path — before any byte of HTTP
 // request data is sent.
-func pinnedTLSDial(expectedFP string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func pinnedTLSDial(expectedFP string, strict bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return pinnedTLSDialWith(expectedFP, strict, dialTinfoilTLS)
+}
+
+func pinnedTLSDialWith(expectedFP string, strict bool, dial func(context.Context, string, string, *tls.Config) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -530,7 +537,11 @@ func pinnedTLSDial(expectedFP string) func(ctx context.Context, network, addr st
 		if !strings.EqualFold(host, tinfoilEnclaveHost) {
 			return nil, fmt.Errorf("tinfoil pin: destination %q is not allowed", host)
 		}
-		conn, err := dialTinfoilTLS(ctx, network, addr)
+		cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+		if strict {
+			cfg = pqtransport.Restrict(cfg)
+		}
+		conn, err := dial(ctx, network, addr, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -540,6 +551,10 @@ func pinnedTLSDial(expectedFP string) func(ctx context.Context, network, addr st
 			return nil, errors.New("tinfoil pin: connection is not TLS")
 		}
 		state := tlsConn.ConnectionState()
+		if strict && !pqtransport.Accepted(state) {
+			conn.Close()
+			return nil, errors.New("tinfoil pin: strict TLS not negotiated")
+		}
 		if len(state.PeerCertificates) == 0 {
 			conn.Close()
 			return nil, errors.New("tinfoil pin: no peer certificates")
@@ -567,6 +582,7 @@ var errCertFingerprintMismatch = errors.New("tinfoil: cert fingerprint mismatch"
 // On second consecutive mismatch the request returns an error to the
 // caller — we never silently fall back to a non-pinned client.
 type attestedRoundTripper struct {
+	strict    bool // immutable; every replacement pool must keep the original policy
 	mu        sync.RWMutex
 	refreshMu sync.Mutex
 	transport http.RoundTripper
@@ -580,14 +596,11 @@ type attestedRoundTripper struct {
 	now        func() time.Time
 }
 
-func newAttestedRoundTripper(ctx context.Context) (*attestedRoundTripper, error) {
-	return newAttestedRoundTripperWithResolver(ctx, resolveExpectedAttestation, time.Now)
-}
-
 func newAttestedRoundTripperWithResolver(
 	ctx context.Context,
 	resolver func(context.Context) (*sidecarPayload, error),
 	now func() time.Time,
+	strict bool,
 ) (*attestedRoundTripper, error) {
 	verified, err := resolver(ctx)
 	if err != nil {
@@ -598,7 +611,8 @@ func newAttestedRoundTripperWithResolver(
 		return nil, fmt.Errorf("%w: %v", errTinfoilAttestationRequired, err)
 	}
 	return &attestedRoundTripper{
-		transport:  buildPinnedTransport(verified.FP),
+		strict:     strict,
+		transport:  buildPinnedTransport(verified.FP, strict),
 		expected:   verified.FP,
 		verifiedAt: verified.VerifiedAt,
 		expiresAt:  verified.ExpiresAt,
@@ -609,10 +623,10 @@ func newAttestedRoundTripperWithResolver(
 	}, nil
 }
 
-func buildPinnedTransport(fp string) *http.Transport {
+func buildPinnedTransport(fp string, strict bool) *http.Transport {
 	return &http.Transport{
 		Proxy:                 nil,
-		DialTLSContext:        pinnedTLSDial(fp),
+		DialTLSContext:        pinnedTLSDial(fp, strict),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          128,
 		MaxIdleConnsPerHost:   32,
@@ -714,7 +728,7 @@ func (r *attestedRoundTripper) refresh(ctx context.Context, force bool) error {
 	if err := validateSidecarPayload(verified, r.currentTime()); err != nil {
 		return fmt.Errorf("%w: %v", errTinfoilAttestationRequired, err)
 	}
-	newTransport := buildPinnedTransport(verified.FP)
+	newTransport := buildPinnedTransport(verified.FP, r.strict)
 	r.mu.Lock()
 	oldTransport := r.transport
 	r.transport = newTransport
@@ -737,11 +751,14 @@ func (r *attestedRoundTripper) refresh(ctx context.Context, force bool) error {
 // function returns nil + error; the caller MUST surface that error
 // rather than fall through to a plain http.Client (we never silently
 // drop the pin).
-var (
-	tinfoilCachedRT     *attestedRoundTripper
-	tinfoilCacheMu      sync.Mutex
-	tinfoilCachedClient *http.Client
-)
+type attestedClientCache struct {
+	strict bool
+	mu     sync.Mutex
+	client *http.Client
+}
+
+var ordinaryTinfoil attestedClientCache
+var strictTinfoil = attestedClientCache{strict: true}
 
 func refuseTinfoilRedirect(*http.Request, []*http.Request) error {
 	return errors.New("tinfoil: redirects are not allowed")
@@ -754,22 +771,25 @@ func TinfoilAttestedHTTPClient() (*http.Client, error) {
 }
 
 func tinfoilAttestedHTTPClient(timeout time.Duration) (*http.Client, error) {
-	tinfoilCacheMu.Lock()
-	defer tinfoilCacheMu.Unlock()
-	if tinfoilCachedClient != nil {
-		return tinfoilCachedClient, nil
+	return ordinaryTinfoil.get(timeout)
+}
+
+func (cache *attestedClientCache) get(timeout time.Duration) (*http.Client, error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.client != nil {
+		return cache.client, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	rt, err := newAttestedRoundTripper(ctx)
+	rt, err := newAttestedRoundTripperWithResolver(ctx, resolveExpectedAttestation, time.Now, cache.strict)
 	if err != nil {
 		return nil, err
 	}
-	tinfoilCachedRT = rt
-	tinfoilCachedClient = &http.Client{
+	cache.client = &http.Client{
 		Timeout:       timeout,
 		Transport:     rt,
 		CheckRedirect: refuseTinfoilRedirect,
 	}
-	return tinfoilCachedClient, nil
+	return cache.client, nil
 }

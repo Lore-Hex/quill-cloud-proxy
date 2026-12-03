@@ -216,6 +216,9 @@ func (m *multiClient) InvokeStreaming(
 	if client := m.direct[provider]; client != nil {
 		return client.InvokeStreaming(ctx, req, body, out, options...)
 	}
+	if client := m.standardChatAdapter(provider); client != nil {
+		return client.InvokeStreaming(ctx, req, body, out, options...)
+	}
 	switch provider {
 	case "anthropic", "":
 		// Empty provider falls through to anthropic for backward compatibility
@@ -224,8 +227,6 @@ func (m *multiClient) InvokeStreaming(
 		return m.anthropic.InvokeStreaming(ctx, req, body, out, options...)
 	case "vertex":
 		return m.vertex.InvokeStreaming(ctx, req, body, out, options...)
-	case "openai":
-		return m.openai.InvokeStreaming(ctx, req, body, out, options...)
 	case "openrouter", "openrouter-exclusive":
 		// The public catalog uses openrouter; older authorizations used the
 		// exclusive slug. Both share the same explicitly restricted adapter.
@@ -251,30 +252,10 @@ func (m *multiClient) InvokeStreaming(
 		// the old prepaid behavior (Vertex OAuth) for in-flight/replayed
 		// authorizations while new control planes emit google-vertex explicitly.
 		return m.googleVertex.InvokeStreaming(ctx, req, body, out, options...)
-	case "google-ai-studio":
-		return m.googleAIStudio.InvokeStreaming(ctx, req, body, out, options...)
-	case "cerebras":
-		return m.cerebras.InvokeStreaming(ctx, req, body, out, options...)
-	case "deepseek":
-		return m.deepseek.InvokeStreaming(ctx, req, body, out, options...)
-	case "mistral":
-		return m.mistral.InvokeStreaming(ctx, req, body, out, options...)
 	case "kimi":
 		return m.kimi.InvokeStreaming(ctx, req, body, out, options...)
 	case "zai":
 		return m.zai.InvokeStreaming(ctx, req, body, out, options...)
-	case "together":
-		return m.together.InvokeStreaming(ctx, req, body, out, options...)
-	case "fireworks":
-		return m.fireworks.InvokeStreaming(ctx, req, body, out, options...)
-	case "grok":
-		return m.grok.InvokeStreaming(ctx, req, body, out, options...)
-	case "novita":
-		return m.novita.InvokeStreaming(ctx, req, body, out, options...)
-	case "phala":
-		return m.phala.InvokeStreaming(ctx, req, body, out, options...)
-	case "siliconflow":
-		return m.siliconflow.InvokeStreaming(ctx, req, body, out, options...)
 	case "tinfoil":
 		// Tinfoil's TEE attestation verification happens once at boot
 		// in newOpenAICompatible(); the verified TLS session pool is
@@ -283,58 +264,10 @@ func (m *multiClient) InvokeStreaming(
 		return m.tinfoil.InvokeStreaming(ctx, req, body, out, options...)
 	case "near-ai":
 		return m.nearAI.InvokeStreaming(ctx, req, body, out, options...)
-	case "venice":
-		return m.venice.InvokeStreaming(ctx, req, body, out, options...)
-	case "parasail":
-		return m.parasail.InvokeStreaming(ctx, req, body, out, options...)
-	case "lightning":
-		return m.lightning.InvokeStreaming(ctx, req, body, out, options...)
-	case "gmi":
-		return m.gmi.InvokeStreaming(ctx, req, body, out, options...)
-	case "deepinfra":
-		return m.deepinfra.InvokeStreaming(ctx, req, body, out, options...)
-	case "friendli":
-		return m.friendli.InvokeStreaming(ctx, req, body, out, options...)
-	case "baseten":
-		return m.baseten.InvokeStreaming(ctx, req, body, out, options...)
-	case "telnyx":
-		return m.telnyx.InvokeStreaming(ctx, req, body, out, options...)
-	case "thinkingmachines":
-		return m.thinkingmachines.InvokeStreaming(ctx, req, body, out, options...)
-	case "wafer":
-		return m.wafer.InvokeStreaming(ctx, req, body, out, options...)
-	case "crusoe":
-		return m.crusoe.InvokeStreaming(ctx, req, body, out, options...)
-	case "makora":
-		return m.makora.InvokeStreaming(ctx, req, body, out, options...)
-	case "nebius":
-		return m.nebius.InvokeStreaming(ctx, req, body, out, options...)
-	case "minimax":
-		return m.minimax.InvokeStreaming(ctx, req, body, out, options...)
 	case "chutes":
 		return m.chutes.InvokeStreaming(ctx, req, body, out, options...)
-	case "digitalocean":
-		return m.digitalocean.InvokeStreaming(ctx, req, body, out, options...)
 	case "cloudflare-workers-ai":
 		return m.cloudflareWorkersAI.InvokeStreaming(ctx, req, body, out, options...)
-	case "inceptron":
-		return m.inceptron.InvokeStreaming(ctx, req, body, out, options...)
-	case "morph":
-		return m.morph.InvokeStreaming(ctx, req, body, out, options...)
-	case "atlas-cloud":
-		return m.atlasCloud.InvokeStreaming(ctx, req, body, out, options...)
-	case "streamlake":
-		return m.streamLake.InvokeStreaming(ctx, req, body, out, options...)
-	case "neurometric":
-		return m.neurometric.InvokeStreaming(ctx, req, body, out, options...)
-	case "pearl":
-		return m.pearl.InvokeStreaming(ctx, req, body, out, options...)
-	case "engy":
-		return m.engy.InvokeStreaming(ctx, req, body, out, options...)
-	case "stepfun":
-		return m.stepfun.InvokeStreaming(ctx, req, body, out, options...)
-	case "relace":
-		return m.relace.InvokeStreaming(ctx, req, body, out, options...)
 	case "databricks":
 		if service, ok := databricksUnityModel(option.UpstreamModel); ok && m.databricksUnity != nil {
 			option.UpstreamModel = service
@@ -343,17 +276,96 @@ func (m *multiClient) InvokeStreaming(
 		return m.databricks.InvokeStreaming(ctx, req, body, out, options...)
 	case "zero-g":
 		return m.zeroG.InvokeStreaming(ctx, req, body, out, options...)
-	case "alibaba":
-		return m.alibaba.InvokeStreaming(ctx, req, body, out, options...)
 	case "azure":
 		return m.azure.InvokeStreaming(ctx, req, body, out, options...)
-	case "xiaomi":
-		return m.xiaomi.InvokeStreaming(ctx, req, body, out, options...)
 	case "cohere":
 		// Embeddings-only; returns a clear "chat not supported" error.
 		return m.cohere.InvokeStreaming(ctx, req, body, out, options...)
 	default:
 		return fmt.Errorf("llm/multi: unsupported provider %q (provider is not compiled or its prepaid credential is unavailable)", provider)
+	}
+}
+
+// These managed text routes use their configured OpenAI-compatible client
+// without a second dispatcher. Both ordinary and strict selection use it.
+func (m *multiClient) standardChatAdapter(provider string) *openAICompatibleClient {
+	switch provider {
+	case "openai":
+		return m.openai
+	case "google-ai-studio":
+		return m.googleAIStudio
+	case "cerebras":
+		return m.cerebras
+	case "deepseek":
+		return m.deepseek
+	case "mistral":
+		return m.mistral
+	case "together":
+		return m.together
+	case "fireworks":
+		return m.fireworks
+	case "grok":
+		return m.grok
+	case "novita":
+		return m.novita
+	case "phala":
+		return m.phala
+	case "siliconflow":
+		return m.siliconflow
+	case "venice":
+		return m.venice
+	case "parasail":
+		return m.parasail
+	case "lightning":
+		return m.lightning
+	case "gmi":
+		return m.gmi
+	case "deepinfra":
+		return m.deepinfra
+	case "friendli":
+		return m.friendli
+	case "baseten":
+		return m.baseten
+	case "telnyx":
+		return m.telnyx
+	case "thinkingmachines":
+		return m.thinkingmachines
+	case "wafer":
+		return m.wafer
+	case "crusoe":
+		return m.crusoe
+	case "makora":
+		return m.makora
+	case "nebius":
+		return m.nebius
+	case "minimax":
+		return m.minimax
+	case "digitalocean":
+		return m.digitalocean
+	case "inceptron":
+		return m.inceptron
+	case "morph":
+		return m.morph
+	case "atlas-cloud":
+		return m.atlasCloud
+	case "streamlake":
+		return m.streamLake
+	case "neurometric":
+		return m.neurometric
+	case "pearl":
+		return m.pearl
+	case "engy":
+		return m.engy
+	case "stepfun":
+		return m.stepfun
+	case "relace":
+		return m.relace
+	case "alibaba":
+		return m.alibaba
+	case "xiaomi":
+		return m.xiaomi
+	default:
+		return nil
 	}
 }
 

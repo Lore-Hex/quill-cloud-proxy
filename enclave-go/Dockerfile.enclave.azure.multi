@@ -55,6 +55,7 @@ RUN go mod download
 COPY . .
 
 ARG SOURCE_REVISION
+ARG PQ_POLICY=optional
 
 # GOARCH=amd64 is not a default, it is a hardware requirement: AMD SEV-SNP is
 # x86-64 only, and Azure confidential containers run nowhere else. It is also
@@ -62,7 +63,8 @@ ARG SOURCE_REVISION
 # Docker's containerd image store reports platform "/" for a multi-arch
 # manifest and confcom refuses to generate a policy for it.
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
-RUN go build -trimpath -tags 'cloud_azure,llm_multi' \
+RUN case "$PQ_POLICY" in optional) pq='' ;; required) pq=',pq_required' ;; *) exit 2 ;; esac \
+    && go build -trimpath -tags "cloud_azure,llm_multi${pq}" \
       -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 

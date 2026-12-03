@@ -12,7 +12,7 @@ import (
 
 // dialTinfoilTLS keeps TLS termination and fingerprint verification inside
 // Nitro. The parent vsock proxy receives only encrypted TLS records.
-func dialTinfoilTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+func dialTinfoilTLS(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || host != tinfoilEnclaveHost || port != "443" {
 		return nil, errProviderEgress
@@ -22,10 +22,7 @@ func dialTinfoilTLS(ctx context.Context, network, addr string) (net.Conn, error)
 	if err != nil {
 		return nil, err
 	}
-	tlsConn := tls.Client(rawConn, &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: host,
-	})
+	tlsConn := tls.Client(rawConn, cfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = rawConn.Close()
 		return nil, err

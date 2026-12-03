@@ -143,6 +143,7 @@ func (c *trackedTLSConn) SelectedLeafDER() []byte {
 type trackingListener struct {
 	net.Listener
 	server *Server
+	config *tls.Config
 }
 
 type sniConfigSlot struct {
@@ -442,7 +443,7 @@ func splitDNSNames(value string) []string {
 // connections are TLS-terminated. The handshake happens lazily on first
 // read/write; callers should set their own deadlines.
 func (s *Server) Wrap(inner net.Listener) net.Listener {
-	return &trackingListener{Listener: inner, server: s}
+	return &trackingListener{Listener: inner, server: s, config: withPQProtocol(s.tlsConfig)}
 }
 
 func (l *trackingListener) Accept() (net.Conn, error) {
@@ -462,7 +463,7 @@ func (l *trackingListener) Accept() (net.Conn, error) {
 		}
 	}
 	return &trackedTLSConn{
-		Conn:     tls.Server(selected, l.server.tlsConfig),
+		Conn:     tls.Server(selected, l.config),
 		selected: selected,
 	}, nil
 }

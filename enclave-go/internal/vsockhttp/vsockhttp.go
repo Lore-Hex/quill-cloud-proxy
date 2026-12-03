@@ -39,21 +39,7 @@ func NewTransport(tunnels []Tunnel) *http.Transport {
 }
 
 func newTransport(tunnels []Tunnel) (*http.Transport, *upstreamcert.Registry) {
-	hostMap := make(map[string]Tunnel, len(tunnels))
-	for _, t := range tunnels {
-		hostMap[strings.ToLower(t.Host)] = t
-	}
-	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		t, ok := hostMap[strings.ToLower(host)]
-		if !ok {
-			return nil, &UnconfiguredHostError{Host: host}
-		}
-		return vsock.Dial(t.CID, t.Port, nil)
-	}
+	dialContext := TunnelDialer(tunnels)
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"h2", "http/1.1"},
@@ -66,6 +52,25 @@ func newTransport(tunnels []Tunnel) (*http.Transport, *upstreamcert.Registry) {
 		ForceAttemptHTTP2:   true,
 		TLSHandshakeTimeout: 10 * time.Second,
 	}, registry
+}
+
+// TunnelDialer exposes the same fixed Nitro tunnels to dedicated TLS pools.
+func TunnelDialer(tunnels []Tunnel) func(context.Context, string, string) (net.Conn, error) {
+	hostMap := make(map[string]Tunnel, len(tunnels))
+	for _, t := range tunnels {
+		hostMap[strings.ToLower(t.Host)] = t
+	}
+	return func(_ context.Context, _, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		t, ok := hostMap[strings.ToLower(host)]
+		if !ok {
+			return nil, &UnconfiguredHostError{Host: host}
+		}
+		return vsock.Dial(t.CID, t.Port, nil)
+	}
 }
 
 // NewClient returns an http.Client wrapping the vsock transport.
