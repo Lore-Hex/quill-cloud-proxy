@@ -333,14 +333,15 @@ func maxDurationSeconds(duration time.Duration, floor float64) float64 {
 }
 
 type requestAttributionHeaders struct {
-	ContentType        string
-	IdempotencyPresent bool
-	Host               string
-	SessionID          string
-	HTTPReferer        string
-	App                string
-	AppCategories      []string
-	OpenRouterMetadata bool
+	ContentType         string
+	IdempotencyPresent  bool
+	IdempotencyRepeated bool
+	Host                string
+	SessionID           string
+	HTTPReferer         string
+	App                 string
+	AppCategories       []string
+	OpenRouterMetadata  bool
 	// Lenient is the per-request opt-in to drop unknown and unsupported
 	// parameters instead of refusing the request.
 	Lenient          bool
@@ -451,6 +452,7 @@ func readRequestWithTiming(
 				bearer = strings.TrimSpace(v)
 			}
 		case "idempotency-key":
+			attribution.IdempotencyRepeated = attribution.IdempotencyPresent
 			attribution.IdempotencyPresent = true
 			idempotencyKey = strings.TrimSpace(v)
 		case "x-session-id":

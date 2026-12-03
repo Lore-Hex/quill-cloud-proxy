@@ -65,19 +65,20 @@ type pqPin struct {
 // Re-encode a closed request schema. Never pass the original bytes to a
 // second, more permissive parser or enable tool, media, or orchestration I/O.
 func pqRequestBody(path string, raw []byte) ([]byte, string, error) {
-	type msg struct {
-		Role    string  `json:"role"`
-		Content *string `json:"content"`
-	}
 	type target struct {
 		Model    string `json:"model"`
 		Provider *pqPin `json:"provider,omitempty"`
 	}
 	type chatInput struct {
 		*target
-		Messages  []msg `json:"messages"`
-		Stream    bool  `json:"stream,omitempty"`
-		MaxTokens *int  `json:"max_tokens,omitempty"`
+		Messages      []map[string]any `json:"messages"`
+		Tools         []map[string]any `json:"tools,omitempty"`
+		ToolChoice    any              `json:"tool_choice,omitempty"`
+		StreamOptions *struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options,omitempty"`
+		Stream    bool `json:"stream,omitempty"`
+		MaxTokens *int `json:"max_tokens,omitempty"`
 	}
 	t := &target{}
 	var input any
@@ -87,8 +88,11 @@ func pqRequestBody(path string, raw []byte) ([]byte, string, error) {
 		v := &chatInput{target: t}
 		input = v
 		validate = func() bool {
+			if !pqClientTools(path, v.Tools, v.ToolChoice) || (path == "/v1/messages" && v.StreamOptions != nil) {
+				return false
+			}
 			for _, m := range v.Messages {
-				if m.Content == nil || (m.Role != "system" && m.Role != "user" && m.Role != "assistant" && m.Role != "developer") {
+				if !pqClientMessage(path, m) {
 					return false
 				}
 			}
@@ -97,12 +101,14 @@ func pqRequestBody(path string, raw []byte) ([]byte, string, error) {
 	case "/v1/responses":
 		v := &struct {
 			*target
-			Input           *string `json:"input"`
-			Instructions    string  `json:"instructions,omitempty"`
-			Stream          bool    `json:"stream,omitempty"`
-			MaxOutputTokens *int    `json:"max_output_tokens,omitempty"`
+			Input           any              `json:"input"`
+			Tools           []map[string]any `json:"tools,omitempty"`
+			ToolChoice      any              `json:"tool_choice,omitempty"`
+			Instructions    string           `json:"instructions,omitempty"`
+			Stream          bool             `json:"stream,omitempty"`
+			MaxOutputTokens *int             `json:"max_output_tokens,omitempty"`
 		}{target: t}
-		input, validate = v, func() bool { return v.Input != nil }
+		input, validate = v, func() bool { return pqResponsesInput(v.Input) && pqClientTools(path, v.Tools, v.ToolChoice) }
 	case "/v1/embeddings":
 		v := &struct {
 			*target
@@ -138,6 +144,7 @@ func pqRequestBody(path string, raw []byte) ([]byte, string, error) {
 		return nil, "", errPQShape
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	if dec.Decode(input) != nil || dec.Decode(new(any)) != io.EOF || !pqModel.MatchString(t.Model) || !validate() {
 		return nil, "", errPQShape
