@@ -17,6 +17,50 @@ import (
 
 const mapleTestStream = "data: {\"choices\":[{\"delta\":{\"content\":\"PONG\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":4,\"total_tokens\":104,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\ndata: [DONE]\n\n"
 
+func TestMapleErgoToolStop(t *testing.T) {
+	const first = `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"record","arguments":""}}]}}]}`
+	const last = `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"value\":7}"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`
+	const done = "\n\ndata: [DONE]\n\n"
+	wire := first + "\n\n" + last + done
+	for _, tc := range []struct {
+		name, model, stream, want string
+	}{
+		{"named", maple.ErgoModel, wire, "tool_use"},
+		{"auto", maple.ErgoModel, strings.Replace(wire, `"finish_reason":"stop"`, `"finish_reason":"tool_calls"`, 1), "tool_use"},
+		{"text", maple.ErgoModel, mapleTestStream, "end_turn"},
+		{"truncated", maple.ErgoModel, strings.Replace(wire, `"stop"`, `"length"`, 1), "max_tokens"},
+		{"invalid-args", maple.ErgoModel, strings.Replace(wire, `:7}`, `:}`, 1), ""},
+		{"lost-eof", maple.ErgoModel, strings.TrimSuffix(wire, done), ""},
+		{"missing-usage", maple.ErgoModel, strings.Replace(wire, `"usage":`, `"unused":`, 1), ""},
+		{"no-call-id", maple.ErgoModel, strings.Replace(wire, `"id":"call_a"`, `"id":""`, 1), ""},
+		{"other-model", maple.Model, wire, "end_turn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &qtypes.OpenAIChatRequest{Tools: []any{map[string]any{"type": "function", "function": map[string]any{"name": "record"}}},
+				ToolChoice: map[string]any{"type": "function", "function": map[string]any{"name": "record"}}}
+			var out bytes.Buffer
+			err := invokeMapleWith(t.Context(), "test", req, &qtypes.AnthropicMessagesRequest{}, &out,
+				InvokeOptions{Provider: "maple", UpstreamModel: tc.model, ProviderCacheScope: "test-workspace"},
+				func(_ context.Context, _, _ string, body []byte) (int, io.ReadCloser, error) {
+					var request map[string]any
+					if json.Unmarshal(body, &request) != nil || request["tools"] == nil || request["tool_choice"] == nil {
+						t.Fatal("tool declaration or choice missing from encrypted request")
+					}
+					return 200, io.NopCloser(strings.NewReader(tc.stream)), nil
+				})
+			if tc.want == "" {
+				if err == nil || strings.Contains(out.String(), "message_stop") {
+					t.Fatal("invalid stream finalized")
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out.String(), `"stop_reason":"`+tc.want+`"`) {
+				t.Fatalf("wrong stop: %v %s", err, out.String())
+			}
+		})
+	}
+}
+
 func TestMapleEncryptedAdapterPreservesUsage(t *testing.T) {
 	for _, native := range []string{maple.Model, maple.ErgoModel} {
 		t.Run(native, func(t *testing.T) { checkMapleEncryptedUsage(t, native) })
