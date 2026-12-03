@@ -12,6 +12,9 @@ func withPQProtocol(base *tls.Config) *tls.Config {
 	config := base.Clone()
 	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		strict := slices.Contains(hello.SupportedProtos, pqtransport.Protocol)
+		if pqtransport.Required && !strict {
+			return nil, errors.New("this gateway requires strict PQ ALPN")
+		}
 		if strict && len(hello.SupportedProtos) != 1 {
 			return nil, errors.New("strict PQ ALPN must be offered alone")
 		}

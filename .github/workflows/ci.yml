@@ -136,6 +136,10 @@ jobs:
         # actually compiles in.
         run: go test -race -tags '${{ matrix.tags }}' ./...
 
+      - name: Test strict-only gateway and provider transport
+        if: contains(matrix.tags, 'llm_multi')
+        run: go test -race -tags '${{ matrix.tags }},pq_required' ./cmd/enclave ./internal/enclavetls ./internal/llm -run 'TestPQ|TestTinfoil'
+
       - name: Fuzz AWS sealed-bootstrap parsers
         if: matrix.tags == 'cloud_aws,llm_multi'
         env:

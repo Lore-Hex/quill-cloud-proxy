@@ -1,7 +1,8 @@
 # Strict post-quantum transport (v1)
 
-This is an opt-in key-exchange policy on the two TLS connections that carry
-prompt text. It is not a new confidentiality tier. The gateway and the chosen
+This policy requires hybrid key exchange on both TLS connections that carry
+inference data: client to enclave, and enclave to the selected provider's API.
+It is not a new confidentiality tier. The gateway and the chosen
 provider can still read the request, TLS authentication still uses WebPKI,
 and the TEE still depends on the cloud's attestation and firmware roots.
 It is not a claim about traffic inside the provider, the control plane, or
@@ -12,20 +13,58 @@ this feature; do not fall back to ordinary chat on an older build.
    only the ALPN identifier `tr-pq-http11-v1`. Verify the certificate and
    hostname. Confirm that exact ALPN and group **before writing any headers or
    body**. The HTTP path or a header alone cannot protect the first hop.
-2. On that connection, use HTTP/1.1 `POST /v1/pq/chat/completions`. The first
-   version accepts a direct `openai/...` or `anthropic/...` model, text-only
-   `messages`, and optional `stream` and `max_tokens`. It pins the matching
-   prepaid provider, disables fallbacks and uses normal authorization and
-   settlement. BYOK, tools, media, batch and idempotent replay are not supported.
-   The only diagnostic routes on this connection are GET /attestation and /health.
+2. Use HTTP/1.1 with the canonical route or its `/v1/pq/` alias. The alias
+   also rejects non-strict sockets. The gateway checks the actual provider
+   selected by authorization; to choose it yourself, set `provider.only` to
+   one provider. The original `/v1/pq/chat/completions` alias still defaults
+   to direct delivery for OpenAI and Anthropic model IDs. No fallback is permitted; normal authorization,
+   privacy policy, holds and settlement still apply.
 3. The enclave uses a separate, host-pinned upstream pool restricted to TLS
    1.3 and the same hybrid group. A classical-only peer, certificate failure,
    or wrong host cannot receive an HTTP request. Redirects are not followed.
    JSON and streaming responses use the same transport policy.
 
+### What can run
+
+| Route | Strict input and delivery |
+|---|---|
+| Chat Completions and Messages | Text messages with string content, optional stream and token limit. |
+| Responses | String input, optional instructions, stream and output token limit; no stored conversation or tools. |
+| Embeddings | Text or arrays of strings on a supported embedding adapter. |
+| Rerank | Text query and documents on Cohere or Voyage, when ordinary rerank is enabled. |
+| Everything else | Refused before provider dispatch, including BYOK, remote media, tools, web fetch/search, orchestration, batch, video, and unknown future paths. No ordinary retry. |
+
+Eligible adapters include direct OpenAI, Anthropic, DeepSeek, Together,
+Fortanix and other managed HTTPS adapters. Tinfoil has its own strict pool:
+its attested public-key pin, proof freshness and rotation checks still apply.
+An allowed adapter is **not** evidence that a vendor's production endpoint
+currently negotiates the group. Specialized adapters without a verified
+strict path (including Maple, Privatemode and Chutes) are refused, not
+converted to generic HTTPS. Only GET /health and /attestation are available
+as diagnostics on the strict inference listener.
+
+### Require it for an entire gateway
+
+Build the multi-provider enclave with the additional Go build tag
+`pq_required`. For the GCP and Azure multi Dockerfiles use
+`--build-arg PQ_POLICY=required`; for the generic Nitro Dockerfile use
+`--build-arg BUILD_TAGS=cloud_aws,llm_multi,pq_required`. This changes the
+measured binary. The default image still supports ordinary clients.
+
+A required build refuses to start without enclave TLS. Its serving listener
+rejects non-strict ALPN at handshake, even on ordinary API paths. Batch and
+video workers are not started. Before rollout, provision DNS-01 or an
+appropriate certificate source (ordinary TLS-ALPN-01 challenges cannot use
+this listener), and configure inference clients and serving probes for strict
+ALPN. The separate liveness port is not evidence of inference readiness.
+For a fleet-wide guarantee, **every** backend behind the advertised endpoint
+must be this measured build. Canary it separately and use the normal
+release, attestation and health gates; do not mix in optional backends as a
+fallback.
+
 The [Go example](../enclave-go/examples/strict-pq/main.go) makes a credential-free
 health check by default. From `enclave-go`, run `go run ./examples/strict-pq`.
-For inference, use `go run ./examples/strict-pq -chat < request.json` with
+For inference, use `go run ./examples/strict-pq -route chat/completions < request.json` with
 `TRUSTEDROUTER_API_KEY` supplied by your usual secret manager. Example input:
 
 ```json
@@ -35,9 +74,10 @@ For inference, use `go run ./examples/strict-pq -chat < request.json` with
 The example checks transport, not workload identity. For hardware assurance,
 verify the nonce, signed release measurement, TLS certificate and exporter on
 the same socket before inference, as described in the [trust guide](https://trust.trustedrouter.com/).
-Release acceptance should exercise both providers and both response modes on
-the attested build, reject classical-only peers without provider delivery, and
-confirm ordinary clients still work.
+Release acceptance should exercise each advertised route and provider on the
+attested build, including JSON and streaming where applicable. Check that
+classical-only peers receive no HTTP request, unsupported paths fail closed,
+and the optional gateway still accepts ordinary clients.
 
 ## Hardware attestation migration
 

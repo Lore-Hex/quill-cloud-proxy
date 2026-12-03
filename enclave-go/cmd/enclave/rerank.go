@@ -94,6 +94,11 @@ func serveRerank(ctx context.Context, conn io.Writer, br llm.Client, rawBody []b
 		writeGatewayAuthorizationError(conn, err)
 		return
 	}
+	if err := validatePQAuthorization(ctx, authorization); err != nil {
+		refundHold(ctx, trGateway, authorization, 502, "pq_authorization_mismatch", time.Since(requestStarted).Seconds(), nil)
+		writeError(conn, 502, "authorization does not match strict PQ route")
+		return
+	}
 	option, err := rerankAuthorizedOption(authorization)
 	if err != nil {
 		status := 400

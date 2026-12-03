@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 type pqTestConn struct {
@@ -87,8 +89,8 @@ type pqTestFactory struct {
 	strict providerCircuitTestUpstream
 }
 
-func (f *pqTestFactory) StrictPQClient(p string) llm.Client {
-	if p != "openai" {
+func (f *pqTestFactory) StrictPQClient(path, p string) llm.Client {
+	if p != "" && p != "openai" {
 		return nil
 	}
 	return &f.strict
@@ -105,13 +107,20 @@ func TestPQChatEntry(t *testing.T) {
 		{"strict", pqChatPath, pqtransport.Protocol, body, tls.X25519MLKEM768, 200},
 		{"ordinary pool on strict path", pqChatPath, "http/1.1", body, tls.X25519MLKEM768, 400},
 		{"wrong group", pqChatPath, pqtransport.Protocol, body, tls.X25519, 400},
-		{"ordinary route on strict socket", "/v1/chat/completions", pqtransport.Protocol, body, tls.X25519MLKEM768, 400},
+		{"canonical route on strict socket", "/v1/chat/completions", pqtransport.Protocol, body, tls.X25519MLKEM768, 200},
+		{"native messages", "/v1/messages", pqtransport.Protocol, body, tls.X25519MLKEM768, 200},
+		{"responses", "/v1/responses", pqtransport.Protocol, `{"model":"openai/gpt-5","input":"test"}`, tls.X25519MLKEM768, 200},
 		{"search on strict socket", "/v1/web/fetch", pqtransport.Protocol, body, tls.X25519MLKEM768, 400},
 		{"tools", pqChatPath, pqtransport.Protocol, strings.Replace(body, `"max_tokens":16`, `"tools":[]`, 1), tls.X25519MLKEM768, 400},
 		{"media", pqChatPath, pqtransport.Protocol, strings.Replace(body, `"synthetic"`, `[{"type":"image_url"}]`, 1), tls.X25519MLKEM768, 400},
 		{"fallback", pqChatPath, pqtransport.Protocol, strings.Replace(body, `"max_tokens":16`, `"provider":{"allow_fallbacks":true}`, 1), tls.X25519MLKEM768, 400},
-		{"unsupported provider", pqChatPath, pqtransport.Protocol, strings.Replace(body, model, "maple/model", 1), tls.X25519MLKEM768, 400},
+		{"unsupported pinned provider", pqChatPath, pqtransport.Protocol, strings.Replace(body, `"max_tokens":16`, `"provider":{"only":["maple"]}`, 1), tls.X25519MLKEM768, 400},
 		{"trailing input", pqChatPath, pqtransport.Protocol, body + "{}", tls.X25519MLKEM768, 400},
+		{"tools on responses", "/v1/responses", pqtransport.Protocol, `{"model":"openai/gpt-5","input":"test","tools":[{"type":"web_search"}]}`, tls.X25519MLKEM768, 400},
+		{"router primitive", pqChatPath, pqtransport.Protocol, strings.Replace(body, model, "trustedrouter/subagent", 1), tls.X25519MLKEM768, 400},
+		{"batch alias on normal TLS", "/v1/pq/batches", "http/1.1", body, tls.X25519MLKEM768, 400},
+		{"batch", "/v1/batches", pqtransport.Protocol, body, tls.X25519MLKEM768, 400},
+		{"new endpoint", "/v1/future", pqtransport.Protocol, body, tls.X25519MLKEM768, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newProviderCircuitControlPlane(t, model, providerCircuitTestCandidate{"openai", model + "@openai/prepaid"})
@@ -135,5 +144,64 @@ func TestPQChatEntry(t *testing.T) {
 				t.Fatal("refusal reached authorization or provider")
 			}
 		})
+	}
+}
+
+func TestPQModelPublisherIsNotProvider(t *testing.T) {
+	for path, fields := range map[string]string{
+		"/v1/chat/completions": `"messages":[{"role":"user","content":"fixture"}]`,
+		"/v1/messages":         `"messages":[{"role":"user","content":"fixture"}]`,
+		"/v1/responses":        `"input":"fixture"`,
+		"/v1/embeddings":       `"input":["one","two"]`,
+		"/v1/rerank":           `"query":"fixture","documents":["one","two"]`,
+	} {
+		b, provider, err := pqRequestBody(path, []byte(`{"model":"qwen/example","provider":{"only":["together"]},`+fields+`}`))
+		if err != nil || provider != "together" {
+			t.Fatalf("%s %q %v", path, provider, err)
+		}
+		var req struct {
+			Model    string
+			Provider struct {
+				Only           []string
+				UsageType      string `json:"usage_type"`
+				AllowFallbacks *bool  `json:"allow_fallbacks"`
+			}
+		}
+		if json.Unmarshal(b, &req) != nil || req.Model != "qwen/example" || len(req.Provider.Only) != 1 || req.Provider.Only[0] != "together" || req.Provider.UsageType != "prepaid" || req.Provider.AllowFallbacks == nil || *req.Provider.AllowFallbacks {
+			t.Fatalf("%s lost pin", path)
+		}
+	}
+}
+
+func TestPQAuthorizationBeforeCredentialResolution(t *testing.T) {
+	ctx := context.WithValue(t.Context(), pqProviderKey{}, "deepinfra")
+	base := trustedrouter.Authorization{Provider: "deepinfra", UsageType: "Credits"}
+	if err := validatePQAuthorization(ctx, &base); err != nil {
+		t.Fatal(err)
+	}
+	for _, candidates := range [][]trustedrouter.RouteCandidate{
+		{{}, {}}, {{Provider: "openai"}}, {{UsageType: "BYOK"}}, {{BYOKSecretRef: "env://fixture"}},
+	} {
+		a := base
+		a.RouteCandidates = candidates
+		if _, err := invokeOptionsForAuthorization(ctx, nil, &a); err == nil {
+			t.Fatal("accepted invalid route plan")
+		}
+	}
+}
+
+func TestPQRequiredRejectsUnwrappedCanonicalRequest(t *testing.T) {
+	if !pqtransport.Required {
+		t.Skip("strict-only image")
+	}
+	g := newProviderCircuitControlPlane(t, "openai/gpt-5", providerCircuitTestCandidate{"openai", "openai/gpt-5@openai/prepaid"})
+	for _, path := range []string{"/v1/chat/completions", "/v1/embeddings", "/v1/audio/transcriptions", "/v1/batches", "/v1/future"} {
+		conn := newScriptedConn("POST "+path+" HTTP/1.1\r\nAuthorization: Bearer fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", nil)
+		br := &pqTestFactory{}
+		serveOne(t.Context(), conn, auth.New(nil), br, nil, nil, g.gateway, nil)
+		res, body := readRawHTTPResponse(t, conn.writes.Bytes())
+		if res.StatusCode != 400 || !strings.Contains(string(body), "pq_transport_required") || g.authorizes.Load() != 0 || len(br.calls)+len(br.strict.calls) != 0 {
+			t.Fatalf("non-strict connection reached %s: %d", path, res.StatusCode)
+		}
 	}
 }

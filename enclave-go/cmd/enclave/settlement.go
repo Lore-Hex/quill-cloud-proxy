@@ -124,6 +124,9 @@ func invokeOptionsForAuthorization(
 	cache *byokcache.Cache,
 	authorization *trustedrouter.Authorization,
 ) ([]llm.InvokeOptions, error) {
+	if err := validatePQAuthorization(ctx, authorization); err != nil {
+		return nil, err
+	}
 	if authorization == nil {
 		return nil, nil
 	}

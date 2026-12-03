@@ -44,6 +44,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/proxyproto"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
@@ -186,6 +187,10 @@ func main() {
 		return
 	}
 	configureRerank()
+	if pqtransport.Required && os.Getenv("QUILL_ENCLAVE_TLS") != "true" {
+		fmt.Fprintln(os.Stderr, "strict PQ gateway requires enclave TLS termination")
+		os.Exit(1)
+	}
 	if maple.HelperEntrypoint() {
 		return
 	}
@@ -316,13 +321,15 @@ func main() {
 	authProtector.StartStats(ctx, os.Stderr, time.Minute)
 	startProviderCircuitStats(ctx, os.Stderr, time.Minute)
 	videoGateway = newVideoService(videoProviderKeys(boot), trGateway)
-	videoGateway.Start(ctx)
+	if !pqtransport.Required {
+		videoGateway.Start(ctx)
+	}
 	var byokSecrets *byokcache.Cache
 	if trGateway.Enabled() {
 		byokSecrets = newBYOKSecretCache()
 		settlementRetries.Start(settlementContext)
 		batchConfig, batchEnabled := productionBatchConfig()
-		if batchEnabled {
+		if batchEnabled && !pqtransport.Required {
 			kmsHTTP := byokcache.NewVsockKMSClient()
 			identity, identityErr := byokcache.NewConfidentialSpaceTokenSource(batchConfig.WIFProvider, kmsHTTP)
 			if identityErr != nil {
@@ -364,7 +371,7 @@ func main() {
 				}
 			}
 		} else {
-			fmt.Fprintln(os.Stderr, "batch.service_disabled reason=unsupported_cloud")
+			fmt.Fprintln(os.Stderr, "batch.service_disabled")
 		}
 	}
 
@@ -886,11 +893,17 @@ func serveOneRequest(
 		return
 	}
 	strictProtocol, hybrid := pqSocket(statsConn.Conn)
-	strictChat := routePath == pqChatPath
-	if strictChat {
+	strictAlias := strings.HasPrefix(routePath, "/v1/pq/")
+	strictRequest := pqtransport.Required || strictProtocol || strictAlias
+	if strictRequest {
 		if !strictProtocol || !hybrid {
 			writeOpenAIError(conn, 400, "strict hybrid TLS connection required", "invalid_request_error", "pq_transport_required", "")
 			return false
+		}
+	}
+	if strictRequest && !(method == "GET" && (routePath == "/attestation" || routePath == "/health")) {
+		if strictAlias {
+			routePath = "/v1/" + strings.TrimPrefix(routePath, "/v1/pq/")
 		}
 		factory, ok := br.(pqClientFactory)
 		if method != "POST" || !ok || !trGateway.Enabled() || attribution.IdempotencyPresent {
@@ -898,20 +911,21 @@ func serveOneRequest(
 			return false
 		}
 		var provider string
-		body, provider, err = pqChatBody(body)
+		inputPath := routePath
+		if requestRoute == pqChatPath {
+			inputPath = pqChatPath
+		}
+		body, provider, err = pqRequestBody(inputPath, body)
 		if err != nil {
 			writeOpenAIError(conn, 400, err.Error(), "invalid_request_error", "pq_route_unsupported", "")
 			return false
 		}
-		br = factory.StrictPQClient(provider)
+		br = factory.StrictPQClient(routePath, provider)
 		if br == nil {
 			writeOpenAIError(conn, 400, "no strict provider transport", "invalid_request_error", "pq_route_unsupported", "")
 			return false
 		}
-		routePath = "/v1/chat/completions"
-	} else if strictProtocol && !(method == "GET" && (routePath == "/attestation" || routePath == "/health")) {
-		writeOpenAIError(conn, 400, "unsupported path on strict PQ connection", "invalid_request_error", "pq_route_unsupported", "")
-		return false
+		ctx = context.WithValue(ctx, pqProviderKey{}, provider)
 	}
 	// Set before credential checks and cached billing denials so browser callers
 	// can read failures as well as successful JSON and streaming responses.
@@ -1531,7 +1545,7 @@ func serveOneRequest(
 		if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, routeType, req.Model, requestLogID) {
 			return
 		}
-		if !strictChat {
+		if !strictRequest {
 			spendLeasePlan, err = trGateway.PrepareSpendLeaseAdmission(ctx, bearer, &req, routeType, requestStarted)
 			if err != nil {
 				writeGatewayAuthorizationError(conn, err)
@@ -1543,7 +1557,7 @@ func serveOneRequest(
 			spendLeaseReserveRequest = &reserveRequest
 			authorization = spendLeasePlan.Local
 		} else {
-			if !strictChat {
+			if !strictRequest {
 				ctx = predecideSpeculation(ctx, trGateway, bearer, body, attribution.IdempotencyPresent, routeType, confidential, &req, false)
 			}
 			if execution := shadowobserve.FromContext(ctx); execution != nil {

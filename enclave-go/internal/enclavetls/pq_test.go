@@ -27,7 +27,8 @@ func TestPQHandshake(t *testing.T) {
 		{"strict", []string{pqtransport.Protocol}, tls.X25519MLKEM768, true},
 		{"strict classical", []string{pqtransport.Protocol}, tls.X25519, false},
 		{"mixed opt-in", []string{"http/1.1", pqtransport.Protocol}, tls.X25519MLKEM768, false},
-		{"ordinary classical", []string{"http/1.1"}, tls.X25519, true},
+		{"ordinary classical", []string{"http/1.1"}, tls.X25519, !pqtransport.Required},
+		{"ordinary hybrid", []string{"http/1.1"}, tls.X25519MLKEM768, !pqtransport.Required},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := net.Pipe()

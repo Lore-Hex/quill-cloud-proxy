@@ -218,7 +218,7 @@ func TestAttestedRoundTripperLatestSidecarFailureFailsBeforeUpstream(t *testing.
 func TestPinnedTLSDialRejectsNonTinfoilDestinationBeforeDial(t *testing.T) {
 	t.Parallel()
 
-	_, err := pinnedTLSDial(testTinfoilFP)(context.Background(), "tcp", "example.com:443")
+	_, err := pinnedTLSDial(testTinfoilFP, true)(context.Background(), "tcp", "example.com:443")
 	if err == nil || !strings.Contains(err.Error(), "not allowed") {
 		t.Fatalf("pinnedTLSDial() error = %v, want destination rejection", err)
 	}

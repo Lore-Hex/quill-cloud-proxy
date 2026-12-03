@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -27,43 +28,170 @@ func newPQHTTPClient(host string, roots *x509.CertPool, dial func(context.Contex
 	return client
 }
 
-var pqOpenAI = sync.OnceValue(func() *http.Client { return newPQHTTPClient("api.openai.com", nil, pqProviderDial) })
-var pqAnthropic = sync.OnceValue(func() *http.Client { return newPQHTTPClient("api.anthropic.com", nil, pqProviderDial) })
+var pqPools sync.Map // approved compiled hostname -> *http.Client
+
+func strictPool(endpoint string) *http.Client {
+	u, err := url.Parse(endpoint)
+	if err != nil || !approvedProviderURL(u) {
+		return nil
+	}
+	host := u.Hostname()
+	if c, ok := pqPools.Load(host); ok {
+		return c.(*http.Client)
+	}
+	c, _ := pqPools.LoadOrStore(host, newPQHTTPClient(host, nil, pqProviderDial))
+	return c.(*http.Client)
+}
 
 // Bind an ordinary adapter to a separate pool; never mutate a shared client
 // or allow a retry to re-enter the multi-provider or BYOK dispatcher.
-func (m *multiClient) StrictPQClient(provider string) Client {
-	switch provider {
-	case "openai":
-		c := *m.openai
-		c.httpc, c.httpcGetter = pqOpenAI(), nil
-		return pqClient{provider, &c}
-	case "anthropic":
-		c := *m.anthropic
-		c.httpc = pqAnthropic()
-		return pqClient{provider, &c}
+func (m *multiClient) StrictPQClient(path, provider string) Client {
+	switch path {
+	case "/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/embeddings", "/v1/rerank":
 	default:
 		return nil
 	}
+	selectAdapter := func(p string) Client { return m.strictPQAdapter(path, p) }
+	if provider != "" {
+		c := selectAdapter(provider)
+		if c == nil {
+			return nil
+		}
+		selectAdapter = func(string) Client { return c }
+	}
+	return pqClient{provider, selectAdapter}
+}
+
+func (m *multiClient) strictPQAdapter(path, provider string) Client {
+	chat := path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses"
+	embedding, rerank := path == "/v1/embeddings", path == "/v1/rerank"
+	if !chat && !embedding && !rerank {
+		return nil
+	}
+	if provider == "anthropic" && chat && m.anthropic != nil && m.anthropic.url == anthropicURL {
+		c := *m.anthropic
+		c.httpc = strictPool(anthropicURL)
+		if c.httpc == nil {
+			return nil
+		}
+		return &c
+	}
+	if provider == "cohere" && (embedding || rerank) && m.cohere != nil && m.cohere.baseURL == cohereBaseURL {
+		c := *m.cohere
+		c.httpc = strictPool(cohereBaseURL)
+		if c.httpc == nil {
+			return nil
+		}
+		return &c
+	}
+	var src *openAICompatibleClient
+	if provider == "tinfoil" && (embedding || chat) && m.tinfoil != nil {
+		c := *m.tinfoil
+		c.httpc = nil
+		c.httpcGetter = func() (*http.Client, error) { return strictTinfoil.get(defaultStreamingHTTPTimeout) }
+		return &c
+	}
+	if chat {
+		src = m.standardChatAdapter(provider)
+	}
+	if embedding {
+		switch provider {
+		case "openai", "together", "deepinfra", "google-ai-studio":
+			src = m.standardChatAdapter(provider)
+		}
+	}
+	if (embedding || rerank) && provider == "voyage" {
+		src = m.voyage
+	}
+	// Some bootstrap registry entries are actually delegating, encrypted,
+	// or cloud SDK adapters. Do not automatically enroll new entries.
+	if src == nil && !rerank {
+		switch provider {
+		case "meta", "system1models", "system1models-eu", "nextbit", "nextbit-eu", "aion-labs",
+			"sambanova", "inception", "akashml", "arcee", "upstage", "reka", "sail-research",
+			"mancer", "abliterate", "io-net", "scaleway", "featherless", "jina", "sakana",
+			"nvidia-nim", "wandb", "nscale", "regolo", "lyceum", "greenference", "negbeta",
+			"lyber", "abliteration", "coralbricks", "fortanix", "boundless", "zro",
+			"confidential-ai", "perplexity", "byteplus", "tencent", "vultr", "typesafe":
+			src = m.direct[provider]
+		}
+	}
+	if src == nil || src.provider != provider || src.httpcGetter != nil || src.baseURL != directBaseURL(provider) {
+		return nil
+	}
+	// Never replace an attested, pinned, or otherwise specialized transport.
+	if src.httpc == nil {
+		return nil
+	}
+	if _, ok := src.httpc.Transport.(*providerEgressTransport); !ok {
+		return nil
+	}
+	c := *src
+	c.httpc = strictPool(c.baseURL)
+	if c.httpc == nil {
+		return nil
+	}
+	return &c
 }
 
 type pqClient struct {
 	provider string
-	base     Client
+	adapter  func(provider string) Client
 }
 
-func (c pqClient) InvokeStreaming(ctx context.Context, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, out io.Writer, options ...InvokeOptions) error {
+func (c pqClient) resolve(ctx context.Context, options []InvokeOptions) (Client, error) {
 	o := firstOptions(options)
-	if len(options) != 1 || o.Provider != c.provider || o.ProviderAPIKey != "" ||
+	if len(options) != 1 || o.Provider == "" || (c.provider != "" && o.Provider != c.provider) || o.ProviderAPIKey != "" ||
 		(!strings.EqualFold(o.UsageType, "credits") && !strings.EqualFold(o.UsageType, "prepaid")) ||
 		!trustedrouter.PrivateDispatchAllowed(ctx, o.Provider, o.Model, o.UpstreamModel, o.UsageType, false) {
-		return errors.New("strict PQ transport: direct managed route required")
+		return nil, errors.New("strict PQ transport: direct managed route required")
 	}
-	err := c.base.InvokeStreaming(ctx, req, body, out, options...)
+	client := c.adapter(o.Provider)
+	if client == nil {
+		return nil, &upstreamerror.Local{Err: &upstreamHTTPError{status: http.StatusUnprocessableEntity, body: "no strict transport for authorized provider"}}
+	}
+	return client, nil
+}
+
+func pqSetupError(err error) error {
 	var setup *upstreamcert.SetupError
 	if errors.As(err, &setup) && setup.Phase == "tls" {
 		// Failing a strict handshake does not make the ordinary route unhealthy.
 		return &upstreamerror.Local{Err: &upstreamHTTPError{status: http.StatusUnprocessableEntity, body: "could not establish strict provider TLS"}}
 	}
 	return err
+}
+
+func (c pqClient) InvokeStreaming(ctx context.Context, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, out io.Writer, options ...InvokeOptions) error {
+	client, err := c.resolve(ctx, options)
+	if err != nil {
+		return err
+	}
+	return pqSetupError(client.InvokeStreaming(ctx, req, body, out, options...))
+}
+
+func (c pqClient) InvokeEmbedding(ctx context.Context, req *qtypes.EmbeddingRequest, options ...InvokeOptions) (*qtypes.EmbeddingResponse, error) {
+	base, err := c.resolve(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	client, ok := base.(EmbeddingClient)
+	if !ok {
+		return nil, errors.New("strict PQ embedding adapter unavailable")
+	}
+	r, err := client.InvokeEmbedding(ctx, req, options...)
+	return r, pqSetupError(err)
+}
+
+func (c pqClient) InvokeRerank(ctx context.Context, req *qtypes.RerankRequest, options ...InvokeOptions) (*qtypes.RerankResponse, error) {
+	base, err := c.resolve(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	client, ok := base.(RerankClient)
+	if !ok {
+		return nil, ErrRerankUnsupported
+	}
+	r, err := client.InvokeRerank(ctx, req, options...)
+	return r, pqSetupError(err)
 }

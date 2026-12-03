@@ -63,9 +63,11 @@ RUN go mod download
 COPY . .
 
 ARG SOURCE_REVISION
+ARG PQ_POLICY=optional
 
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
-RUN go build -trimpath -tags 'cloud_gcp,llm_multi' \
+RUN case "$PQ_POLICY" in optional) pq='' ;; required) pq=',pq_required' ;; *) exit 2 ;; esac \
+    && go build -trimpath -tags "cloud_gcp,llm_multi${pq}" \
       -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 
