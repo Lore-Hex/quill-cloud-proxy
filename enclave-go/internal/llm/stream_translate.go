@@ -73,10 +73,19 @@ func RelayOpenAIStream(r io.Reader, w io.Writer, provider string) error {
 }
 
 func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provider string) error {
-	return translateChatStream(r, w, provider, false)
+	return translateChatStream(r, w, provider, standardChatStream)
 }
 
-func translateChatStream(r io.Reader, w io.Writer, provider string, strict bool) error {
+type chatStreamPolicy uint8
+
+const (
+	standardChatStream chatStreamPolicy = iota
+	strictChatStream
+	mapleErgoToolStream
+)
+
+func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy) error {
+	strict := policy != standardChatStream
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 
@@ -317,6 +326,11 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, strict bool)
 	}
 	if (provider == "privatemode" || provider == "maple") && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
+	}
+	// Ergo's named choice can end in "stop" despite emitting a complete
+	// function call. Only upgrade a validated call after authenticated EOF.
+	if policy == mapleErgoToolStream && stopReason == "end_turn" && len(toolCalls) > 0 {
+		stopReason = "tool_use"
 	}
 	if provider == "tencent" && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Tencent TokenHub stream is incomplete or missing billable usage"}
