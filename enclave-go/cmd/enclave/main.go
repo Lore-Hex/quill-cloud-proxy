@@ -885,6 +885,34 @@ func serveOneRequest(
 		writeError(conn, 400, err.Error())
 		return
 	}
+	strictProtocol, hybrid := pqSocket(statsConn.Conn)
+	strictChat := routePath == pqChatPath
+	if strictChat {
+		if !strictProtocol || !hybrid {
+			writeOpenAIError(conn, 400, "strict hybrid TLS connection required", "invalid_request_error", "pq_transport_required", "")
+			return false
+		}
+		factory, ok := br.(pqClientFactory)
+		if method != "POST" || !ok || !trGateway.Enabled() || attribution.IdempotencyPresent {
+			writeOpenAIError(conn, 400, "unsupported strict PQ request", "invalid_request_error", "pq_route_unsupported", "")
+			return false
+		}
+		var provider string
+		body, provider, err = pqChatBody(body)
+		if err != nil {
+			writeOpenAIError(conn, 400, err.Error(), "invalid_request_error", "pq_route_unsupported", "")
+			return false
+		}
+		br = factory.StrictPQClient(provider)
+		if br == nil {
+			writeOpenAIError(conn, 400, "no strict provider transport", "invalid_request_error", "pq_route_unsupported", "")
+			return false
+		}
+		routePath = "/v1/chat/completions"
+	} else if strictProtocol && !(method == "GET" && (routePath == "/attestation" || routePath == "/health")) {
+		writeOpenAIError(conn, 400, "unsupported path on strict PQ connection", "invalid_request_error", "pq_route_unsupported", "")
+		return false
+	}
 	// Set before credential checks and cached billing denials so browser callers
 	// can read failures as well as successful JSON and streaming responses.
 	statsConn.SetBrowserCORS(isBearerCORSRoute(routePath))
@@ -1503,17 +1531,21 @@ func serveOneRequest(
 		if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, routeType, req.Model, requestLogID) {
 			return
 		}
-		spendLeasePlan, err = trGateway.PrepareSpendLeaseAdmission(ctx, bearer, &req, routeType, requestStarted)
-		if err != nil {
-			writeGatewayAuthorizationError(conn, err)
-			return
+		if !strictChat {
+			spendLeasePlan, err = trGateway.PrepareSpendLeaseAdmission(ctx, bearer, &req, routeType, requestStarted)
+			if err != nil {
+				writeGatewayAuthorizationError(conn, err)
+				return
+			}
 		}
 		if spendLeasePlan != nil {
 			reserveRequest := req
 			spendLeaseReserveRequest = &reserveRequest
 			authorization = spendLeasePlan.Local
 		} else {
-			ctx = predecideSpeculation(ctx, trGateway, bearer, body, attribution.IdempotencyPresent, routeType, confidential, &req, false)
+			if !strictChat {
+				ctx = predecideSpeculation(ctx, trGateway, bearer, body, attribution.IdempotencyPresent, routeType, confidential, &req, false)
+			}
 			if execution := shadowobserve.FromContext(ctx); execution != nil {
 				defer execution.Finish()
 				statsConn.mu.Lock()

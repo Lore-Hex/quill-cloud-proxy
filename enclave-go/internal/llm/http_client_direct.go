@@ -14,3 +14,5 @@ import "net/http"
 func defaultHTTPClient() *http.Client {
 	return pooledHTTPClient(defaultStreamingHTTPTimeout)
 }
+
+var pqProviderDial = providerDialContext

@@ -47,6 +47,9 @@ bypass an interrupted deployment.
 
 ## Trust property
 
+[Strict post-quantum transport](docs/strict-pq-transport.md) documents the
+opt-in two-hop key-exchange policy and the separate cloud attestation roadmaps.
+
 On AWS, the KMS keys needed to decrypt the device-key list are released only to
 an enclave whose `PCR0` measurement matches the published value. On GCP, Secret
 Manager access is gated by Confidential Space image attestation. Change a single

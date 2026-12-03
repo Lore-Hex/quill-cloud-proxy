@@ -1,7 +1,9 @@
 package llm
 
 import (
+	"context"
 	"crypto/tls"
+	"net"
 	"net/http"
 	"time"
 
@@ -15,11 +17,15 @@ func pooledHTTPClient(timeout time.Duration) *http.Client {
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"h2", "http/1.1"},
 	}
+	return providerClientWithTLS(timeout, tlsConfig, providerDialContext)
+}
+
+func providerClientWithTLS(timeout time.Duration, tlsConfig *tls.Config, dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
 	registry := &upstreamcert.Registry{}
 	transport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           providerDialContext,
-		DialTLSContext:        registry.DialTLSContext(providerDialContext, tlsConfig, 10*time.Second),
+		DialContext:           dial,
+		DialTLSContext:        registry.DialTLSContext(dial, tlsConfig, 10*time.Second),
 		TLSClientConfig:       tlsConfig,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          1024,
