@@ -11,8 +11,13 @@ tools/test_sync_route53_api_aliases.py is unchanged and covers the rest.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -155,6 +160,359 @@ class BalancerInTheSourceTests(unittest.TestCase):
 
     def test_a_run_that_never_read_a_source_prints_as_before(self) -> None:
         self.assertEqual(SYNC.shown([VM_ONE]), str([VM_ONE]))
+
+
+# The whole run: gcloud and Route 53 together ---------------------------------
+
+VM_THREE = "100.64.0.13"
+ORDINARY = ("api.allyrouter.com.", "api.uptimerouter.com.")
+CONFIDENTIAL = ("api.confidential.allyrouter.com.", "api.confidential.uptimerouter.com.")
+TRUSTED = ("api.trusted.allyrouter.com.", "api.trusted.uptimerouter.com.")
+BEFORE_SOURCE = Path(__file__).parent / "testdata/before-step4/sync-route53-api-aliases.py"
+# git rev-parse c9c9ca4ae10a370422569465cd9db8eac3574b3d:tools/sync-route53-api-aliases.py
+BEFORE_BLOB = "da3a669bef3e114ecd22b25632f8b5b7cdbf5dcd"
+
+
+def load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class World:
+    """What gcloud and the aws CLI answer, and every change Route 53 is sent."""
+
+    def __init__(self, state: object = None, address: object = BALANCER, *,
+                 sources: dict[str, object] | None = None, backups: dict[str, list[str]] | None = None) -> None:
+        self.state, self.address = state, address
+        self.sources: dict[str, object] = {SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO],
+                                           SYNC.CONFIDENTIAL_SOURCE_RECORD: [VM_ONE, VM_TWO],
+                                           SYNC.TRUSTED_SOURCE_RECORD: [VM_ONE, VM_TWO]}
+        self.sources.update(sources or {})
+        self.backups = {alias.name: [VM_ONE, VM_TWO] for alias in SYNC.ALIASES}
+        self.backups.update(backups or {})
+        self.commands: list[list[str]] = []
+        self.changes: dict[str, list[str] | None] = {}
+
+    def __call__(self, command: list[str]) -> object:
+        self.commands.append(list(command))
+        words = " ".join(command)
+        if command[:3] == ["gcloud", "dns", "record-sets"] and "TXT" in command:
+            if isinstance(self.state, Exception):
+                raise self.state
+            return [{"name": STATE_RECORD, "type": "TXT", "rrdatas": [self.state]}] if self.state else []
+        if "addresses describe" in words:
+            if isinstance(self.address, Exception):
+                raise self.address
+            return {"name": "tr-gateway-lb", "address": self.address}
+        if command[:3] == ["gcloud", "dns", "record-sets"]:
+            name = command[command.index("--name") + 1]
+            value = self.sources.get(name)
+            if isinstance(value, Exception):
+                raise value
+            return [] if value is None else [{"name": name, "type": "A", "ttl": 60, "rrdatas": list(value)}]
+        if command[:3] == ["aws", "route53", "list-resource-record-sets"]:
+            name = command[command.index("--start-record-name") + 1]
+            kind = command[command.index("--start-record-type") + 1]
+            if kind == "A" and self.backups.get(name):
+                return {"ResourceRecordSets": [{"Name": name, "Type": "A", "TTL": 60, "ResourceRecords": [
+                    {"Value": value} for value in self.backups[name]]}]}
+            if kind == "CNAME" and name.startswith("_acme-challenge."):
+                owner, tier = name.split(".")[-3], name.split(".")[2]
+                target = f"_acme-challenge.api-{tier}-{owner}.trustedrouter.com."
+                return {"ResourceRecordSets": [{"Name": name, "Type": "CNAME", "TTL": 60,
+                                                "ResourceRecords": [{"Value": target}]}]}
+            return {"ResourceRecordSets": []}
+        if command[:3] == ["aws", "route53", "change-resource-record-sets"]:
+            batch = json.loads(command[command.index("--change-batch") + 1])
+            for change in batch["Changes"]:
+                record = change["ResourceRecordSet"]
+                if change["Action"] == "UPSERT":
+                    self.changes[record["Name"]] = [item["Value"] for item in record["ResourceRecords"]]
+                    self.backups[record["Name"]] = self.changes[record["Name"]]
+                else:
+                    self.changes[record["Name"]] = None
+                    self.backups.pop(record["Name"], None)
+            return {"ChangeInfo": {"Id": f"/change/{len(self.changes)}"}}
+        raise AssertionError(f"unexpected command: {command}")
+
+    def reads(self, needle: str) -> int:
+        return sum(needle in " ".join(command) for command in self.commands)
+
+
+def run(module, world: World, *arguments: str) -> dict:
+    """main() of `module` against `world`: what it changed, printed and returned."""
+    module._VIEW.clear()
+    with mock.patch.object(module, "run_json", side_effect=world), \
+            mock.patch.object(module.time, "sleep"), \
+            mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", *arguments]), \
+            contextlib.redirect_stdout(io.StringIO()) as out, \
+            contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            outcome: object = module.main()
+        except Exception as exc:  # noqa: BLE001 - compared as the outcome
+            outcome = f"{type(exc).__name__}: {exc}"
+    module._VIEW.clear()
+    return {"outcome": outcome, "commands": world.commands, "changes": world.changes,
+            "stdout": out.getvalue(), "stderr": err.getvalue()}
+
+
+class WithdrawalTests(unittest.TestCase):
+    """Below the floor the reconciler takes the balancer's address out of the
+    canonical record and fails, and nothing is copied after a pass that
+    failed. The backup names must still lose the address with their source
+    (quill-router docs/design/gateway-load-balancer.md, step 4, "Before mixed")."""
+
+    @staticmethod
+    def withdrawn_world(state: object = '"v3;balancer=mixed"', **kwargs) -> World:
+        """The floor's aftermath: every source without the balancer's address,
+        every backup still holding it beside the instances that were there."""
+        backups = {alias.name: [VM_ONE, VM_TWO, BALANCER] for alias in SYNC.ALIASES}
+        backups.update(kwargs.pop("backups", {}))
+        return World(state, sources=kwargs.pop("sources", {SYNC.SOURCE_RECORD: [VM_ONE]}), backups=backups, **kwargs)
+
+    def test_after_a_failed_pass_the_address_leaves_every_backup_name_and_nothing_else_changes(self) -> None:
+        world = self.withdrawn_world()
+        result = run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(result["outcome"], 0, result["stderr"])
+        # Every other address the names had stays; the source's own set
+        # (a single address here) is not copied.
+        self.assertEqual(world.changes, {alias.name: [VM_ONE, VM_TWO] for alias in SYNC.ALIASES})
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+        self.assertIn(f"api.allyrouter.com. ['{VM_ONE}', '{VM_TWO}', '<balancer>'] -> ['{VM_ONE}', '{VM_TWO}']: "
+                      "its source no longer holds the balancer's address", result["stdout"])
+        # Nothing but reads and those six changes.
+        self.assertEqual(world.reads("change-resource-record-sets"), 6)
+        self.assertEqual(world.reads("_acme-challenge"), 0)
+
+    def test_it_never_adds_an_address_or_copies_the_source(self) -> None:
+        world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_THREE]},
+                                     backups={"api.allyrouter.com.": [VM_ONE, BALANCER],
+                                              "api.uptimerouter.com.": [VM_ONE, VM_TWO]})
+        run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(world.changes["api.allyrouter.com."], [VM_ONE])
+        self.assertNotIn("api.uptimerouter.com.", world.changes)
+
+    def test_a_name_whose_source_holds_the_address_keeps_it(self) -> None:
+        world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER],
+                                              SYNC.CONFIDENTIAL_SOURCE_RECORD: [VM_ONE, BALANCER]})
+        result = run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(result["outcome"], 0)
+        self.assertEqual(set(world.changes), set(TRUSTED))
+
+    def test_a_name_that_is_the_balancer_alone_is_left(self) -> None:
+        world = self.withdrawn_world(backups={name: [BALANCER] for name in ORDINARY})
+        result = run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(result["outcome"], 0)
+        self.assertFalse(set(ORDINARY) & set(world.changes))
+        self.assertIn("api.allyrouter.com. is the balancer's address alone; left in place", result["stdout"])
+
+    def test_an_absent_policy_source_holds_nothing(self) -> None:
+        world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER],
+                                              SYNC.CONFIDENTIAL_SOURCE_RECORD: None})
+        run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(set(world.changes), set(CONFIDENTIAL) | set(TRUSTED))
+
+    def test_a_dry_run_changes_nothing(self) -> None:
+        world = self.withdrawn_world()
+        result = run(SYNC, world, "--withdrawal-only")
+        self.assertEqual(result["outcome"], 0)
+        self.assertEqual(world.changes, {})
+        self.assertIn("its source no longer holds the balancer's address", result["stdout"])
+
+    def test_it_acts_in_every_setting_and_never_reads_the_setting(self) -> None:
+        # The way back (`off`) does not take the address out of a backup name
+        # by itself; a pass that fails under `off` must not leave it there.
+        for state in (None, '"v2"', '"v3;balancer=only"', RuntimeError("unreadable")):
+            with self.subTest(state=state):
+                world = self.withdrawn_world(state)
+                self.assertEqual(run(SYNC, world, "--apply", "--withdrawal-only")["outcome"], 0)
+                self.assertEqual(world.reads("TXT"), 0)
+                self.assertEqual(len(world.changes), 6)
+
+    def test_an_address_that_cannot_be_read_changes_nothing_and_fails(self) -> None:
+        for address in (RuntimeError("gcloud compute addresses failed"), None, "2001:db8::1"):
+            with self.subTest(address=address):
+                world = self.withdrawn_world(address=address)
+                result = run(SYNC, world, "--apply", "--withdrawal-only")
+                self.assertEqual(result["outcome"], 1)
+                self.assertEqual(world.changes, {})
+                self.assertEqual(world.reads("route53"), 0)
+                self.assertIn("the backup names were not checked", result["stderr"])
+
+    def test_a_source_that_cannot_be_read_leaves_its_names_and_fails(self) -> None:
+        for broken in (RuntimeError(f"gcloud dns record-sets failed: {BALANCER}"), None):
+            with self.subTest(broken=broken):
+                world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: broken})
+                result = run(SYNC, world, "--apply", "--withdrawal-only")
+                self.assertEqual(result["outcome"], 1)
+                self.assertEqual(set(world.changes), set(CONFIDENTIAL) | set(TRUSTED))
+                self.assertIn(f"copied from {SYNC.SOURCE_RECORD} were not checked", result["stderr"])
+                self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+
+    def test_a_copy_that_refuses_its_source_still_follows_the_withdrawal(self) -> None:
+        # The ordinary copy, run by hand or by a caller, below the floor.
+        world = self.withdrawn_world()
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], "ValueError: only 1 healthy API addresses; refusing to replace "
+                                            "last-good DNS")
+        self.assertEqual(world.changes["api.allyrouter.com."], [VM_ONE, VM_TWO])
+        self.assertEqual(world.changes["api.uptimerouter.com."], [VM_ONE, VM_TWO])
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+        # With `off` the same refusal reads no balancer and changes nothing.
+        world = self.withdrawn_world('"v2"')
+        result = run(SYNC, world, "--apply")
+        self.assertTrue(str(result["outcome"]).startswith("ValueError: only 1 healthy API addresses"))
+        self.assertEqual(world.reads("addresses describe"), 0)
+        self.assertFalse(set(ORDINARY) & set(world.changes))
+
+
+class TodaysCopyTests(unittest.TestCase):
+    """The ordinary copy against the script as it was before this change, kept
+    under tools/testdata/before-step4/. Same scenarios, same fake world: the
+    same commands, output and outcome, except where the copy refused its
+    source while a backup name still held the balancer's address."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.before = load(BEFORE_SOURCE, "sync_route53_api_aliases_before_step4")
+
+    def test_the_kept_script_is_the_one_before_this_change(self) -> None:
+        content = BEFORE_SOURCE.read_bytes()
+        self.assertEqual(hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest(), BEFORE_BLOB)
+        self.assertNotIn("withdrawal", content.decode())
+
+    SCENARIOS = {
+        "off, a copy": dict(state=None, backups={"api.allyrouter.com.": [VM_ONE]}),
+        "off, the names already match": dict(state='"v2;us-east4=operator"'),
+        "off, a source too small": dict(state='"v2"', sources={SYNC.SOURCE_RECORD: [VM_ONE]},
+                                        backups={name: [VM_ONE, VM_TWO, BALANCER] for name in ORDINARY}),
+        "off, a source missing": dict(state=None, sources={SYNC.SOURCE_RECORD: None}),
+        "off, a confidential source emptied": dict(state=None, sources={SYNC.CONFIDENTIAL_SOURCE_RECORD: None}),
+        "mixed, a copy": dict(state='"v3;balancer=mixed"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER]}),
+        "only, the balancer alone": dict(state='"v3;balancer=only"', sources={SYNC.SOURCE_RECORD: [BALANCER]}),
+        "mixed, withdrawn by a pass that succeeded": dict(
+            state='"v3;balancer=mixed"', backups={name: [VM_ONE, BALANCER] for name in ORDINARY}),
+        "mixed, a source too small that no name followed": dict(
+            state='"v3;balancer=mixed"', sources={SYNC.SOURCE_RECORD: [VM_ONE]}),
+        "mixed, an address that cannot be read": dict(
+            state='"v3;balancer=mixed"', address=RuntimeError("unreadable"),
+            sources={SYNC.SOURCE_RECORD: [VM_ONE]}, backups={name: [VM_ONE, VM_TWO, BALANCER] for name in ORDINARY}),
+        "a setting that cannot be read": dict(state=RuntimeError("unreadable"),
+                                              sources={SYNC.SOURCE_RECORD: [BALANCER]}),
+    }
+
+    # A refusal under a published setting now looks at the backup names before
+    # it stands: those reads, and nothing else, may be added.
+    READS = ("record-sets list", "list-resource-record-sets")
+
+    def test_every_scenario_is_todays(self) -> None:
+        for name, world in self.SCENARIOS.items():
+            for arguments in (("--apply",), ()):
+                with self.subTest(scenario=name, arguments=arguments):
+                    before = run(self.before, World(**world), *arguments)
+                    after = run(SYNC, World(**world), *arguments)
+                    added = list(after.pop("commands"))
+                    expected = before.pop("commands")
+                    for command in expected:
+                        self.assertIn(command, added)
+                        added.remove(command)
+                    self.assertEqual(after, before)
+                    self.assertTrue(all(any(read in " ".join(command) for read in self.READS)
+                                        for command in added), added)
+                    if name != "mixed, a source too small that no name followed":
+                        self.assertEqual(added, [], "only a refusal under a published setting may read more")
+                    # In order, too: the commands of before are a subsequence.
+                    rerun = run(SYNC, World(**world), *arguments)["commands"]
+                    positions = [rerun.index(command) for command in expected]
+                    self.assertEqual(positions, sorted(positions))
+
+    def test_the_scenarios_make_real_changes_and_real_refusals(self) -> None:
+        # A comparison of two runs that did nothing would pass too.
+        copied = run(SYNC, World(**self.SCENARIOS["off, a copy"]), "--apply")
+        self.assertEqual(copied["changes"], {"api.allyrouter.com.": [VM_ONE, VM_TWO]})
+        refused = run(SYNC, World(**self.SCENARIOS["off, a source too small"]), "--apply")
+        self.assertTrue(str(refused["outcome"]).startswith("ValueError"))
+        withdrawn = run(SYNC, World(**self.SCENARIOS["mixed, withdrawn by a pass that succeeded"]), "--apply")
+        self.assertEqual(withdrawn["changes"], {name: [VM_ONE, VM_TWO] for name in ORDINARY})
+
+    def test_the_one_difference_is_the_withdrawal_after_a_refusal(self) -> None:
+        world = dict(state='"v3;balancer=mixed"', sources={SYNC.SOURCE_RECORD: [VM_ONE]},
+                     backups={name: [VM_ONE, VM_TWO, BALANCER] for name in ORDINARY})
+        before = run(self.before, World(**world), "--apply")
+        after = run(SYNC, World(**world), "--apply")
+        self.assertEqual(after["outcome"], before["outcome"])
+        self.assertEqual(before["changes"], {})
+        self.assertEqual(after["changes"], {name: [VM_ONE, VM_TWO] for name in ORDINARY})
+
+
+# The callers that run the copy after a reconcile pass ---------------------------
+
+ROOT = Path(__file__).resolve().parents[1]
+STUB = '#!/bin/bash\necho "$(basename "$0") $*" >> "${COMMAND_LOG}"\n'
+UV_STUB = STUB + 'case "$*" in *" --apply"*) exit "${RECONCILE_STATUS:-0}" ;; esac\nexit 0\n'
+PYTHON_STUB = STUB + 'case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;; esac\nexit 0\n'
+# The step as it was before this change. A pass that succeeds must still run
+# exactly these commands.
+TODAYS_RECONCILE_STEP = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
+                         "python3 tools/sync-route53-api-aliases.py --apply\n")
+
+
+def step_script(workflow: str, step: str) -> str:
+    """The `run: |` block of one step, as the runner gets it."""
+    lines = (ROOT / ".github/workflows" / workflow).read_text().splitlines()
+    start = lines.index(f"      - name: {step}")
+    begin = next(i for i in range(start + 1, len(lines)) if lines[i] == "        run: |") + 1
+    body: list[str] = []
+    for line in lines[begin:]:
+        if line.strip() and not line.startswith("          "):
+            break
+        body.append(line[10:])
+    return "\n".join(body).rstrip() + "\n"
+
+
+def run_step(script: str, **env: str) -> tuple[int, list[str], str]:
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        for name, body in (("uv", UV_STUB), ("python3", PYTHON_STUB)):
+            (folder / name).write_text(body)
+            (folder / name).chmod(0o755)
+        (folder / "step.sh").write_text(script)
+        log = folder / "commands.log"
+        # As GitHub runs a bash step.
+        done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
+                              env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log), **env},
+                              capture_output=True, text=True, timeout=60)
+        commands = log.read_text().splitlines() if log.exists() else []
+    return done.returncode, commands, done.stdout + done.stderr
+
+
+RECONCILE = "uv run --script tools/reconcile-enclave-dns.py --apply"
+COPY = "python3 tools/sync-route53-api-aliases.py --apply"
+WITHDRAW = "python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only"
+
+
+class CallerTests(unittest.TestCase):
+    def test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure(self) -> None:
+        script = step_script("reconcile-enclave-dns.yml", "Reconcile canonical and regional DNS")
+        self.assertEqual(run_step(script)[:2], (0, [RECONCILE, COPY]))
+        self.assertEqual(run_step(script)[:2], run_step(TODAYS_RECONCILE_STEP)[:2])
+        for status in ("1", "3"):  # a failed pass, and the B7 emergency
+            code, commands, _ = run_step(script, RECONCILE_STATUS=status)
+            self.assertEqual((code, commands), (int(status), [RECONCILE, WITHDRAW]))
+            # Today's step stopped at the failure.
+            self.assertEqual(run_step(TODAYS_RECONCILE_STEP, RECONCILE_STATUS=status)[:2], (int(status), [RECONCILE]))
+        code, commands, output = run_step(script, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
+        self.assertEqual((code, commands), (1, [RECONCILE, WITHDRAW]))
+        self.assertIn("::warning::the backup domains could not be checked for the balancer's address", output)
+
+    def test_the_mode_workflows_way_back_does_the_same(self) -> None:
+        script = step_script("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation")
+        off = "uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off"
+        self.assertEqual(run_step(script)[:2], (0, [off, RECONCILE, COPY]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="1")[:2], (1, [off, RECONCILE, WITHDRAW]))
 
 
 if __name__ == "__main__":

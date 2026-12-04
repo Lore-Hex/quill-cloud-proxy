@@ -156,7 +156,17 @@ jobs:
           QUILL_PUBLISH_REGIONAL: "1"
           QUILL_REGIONAL_ZONE: quillrouter-com
           QUILL_REGIONAL_SUFFIX: quillrouter.com
+        # A pass that fails here (below the floor, say) copies nothing, so
+        # the backup domains are only checked for the balancer's address,
+        # which `off` must not leave there either.
         run: |
           uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off
-          uv run --script tools/reconcile-enclave-dns.py --apply
-          python3 tools/sync-route53-api-aliases.py --apply
+          status=0
+          uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
+          if [ "${status}" -eq 0 ]; then
+            python3 tools/sync-route53-api-aliases.py --apply
+          else
+            python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only ||
+              echo "::warning::the backup domains could not be checked for the balancer's address"
+            exit "${status}"
+          fi

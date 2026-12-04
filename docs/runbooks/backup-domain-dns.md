@@ -18,7 +18,8 @@ already-gated set into these Route53 records:
 
 The copy runs after every deploy-time drain/re-add and every five-minute health
 reconcile. It requires at least two public IPv4 addresses. On any discovery or
-validation failure it leaves Route53 unchanged, preserving the last-good set.
+validation failure it leaves Route53 unchanged, preserving the last-good set,
+except that the balancer's address follows its source out (below).
 
 The copy follows its source. The reconciler has a setting, `off` by default,
 that can publish the gateway load balancer's address under the canonical name
@@ -30,12 +31,18 @@ stay on instance addresses once the canonical name is the balancer alone
 (`only`, which cannot be set yet) is an open choice: that would keep a path
 that does not depend on the balancer.
 
-One gap is open and has to be closed before the setting is turned on. The copy
-runs after a reconcile pass that succeeds. A pass that fails because fewer
+The balancer's address also follows its source out. The full copy runs only
+after a reconcile pass that succeeds, and a pass that fails because fewer
 than two instances attest takes the balancer's address out of the canonical
-record itself, but the copy does not run after it, so the backup names keep
-the address they had ([gateway-balancer.md](./gateway-balancer.md), "Below
-the floor").
+record itself and then fails. So after a pass that fails, the five-minute
+workflow (and the mode workflow's way back) runs the script with
+`--withdrawal-only`: it copies nothing, and takes the balancer's address out
+of every backup name whose source record no longer holds it, keeping the
+name's other addresses. The ordinary copy does the same when it refuses a
+source that is too small. A rollout's own steps, and the stockout workflow's,
+still copy only after a pass that succeeds; see
+[gateway-balancer.md](./gateway-balancer.md), "Below the floor", for what that
+leaves open.
 
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates
 are issued and private keys remain inside Confidential Space.

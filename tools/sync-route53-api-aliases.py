@@ -12,11 +12,16 @@ Route53 and freezes the last-good records if the source is missing or too small.
 The reconciler has a setting that can publish the gateway load balancer's
 address under the canonical names (tools/reconcile-enclave-dns.py; `off` by
 default, in which case nothing here differs from before the balancer existed).
-A copy follows its source, so two things are handled here. One address is
+A copy follows its source, so three things are handled here. One address is
 enough only when it is the balancer's, read by resource name at that moment:
-any other single address is still "too small". And the balancer's address is
+any other single address is still "too small". The balancer's address is
 never printed: with the setting on, or unreadable, addresses are redacted or
-replaced by a count.
+replaced by a count. And the balancer's address follows its source OUT of a
+backup name even when nothing else is copied (follow_withdrawal): below the
+reconciler's floor the pass takes it out of the canonical record and fails,
+and a copy refuses a source that small, or does not run at all. The callers
+that run this after a reconcile pass run `--withdrawal-only` after one that
+failed (the five-minute workflow, the mode workflow's way back).
 """
 
 from __future__ import annotations
@@ -145,17 +150,22 @@ def _read_balancer_view() -> BalancerView:
     if mode == "off":
         return _NO_BALANCER
     try:
-        described = _read_json_with_retries(
-            ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
-             "--global", "--project", PROJECT, "--format=json"]
-        )
-        value = described.get("address") if isinstance(described, dict) else None
-        address = ipaddress.ip_address(str(value))
-        if address.version != 4:
-            raise ValueError("the balancer's address is not IPv4")
-        return BalancerView(str(address), True)
+        return BalancerView(_balancer_address(), True)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return BalancerView(None, False)
+
+
+def _balancer_address() -> str:
+    """The balancer's address, by resource name. Never print it."""
+    described = _read_json_with_retries(
+        ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
+         "--global", "--project", PROJECT, "--format=json"]
+    )
+    value = described.get("address") if isinstance(described, dict) else None
+    address = ipaddress.ip_address(str(value))
+    if address.version != 4:
+        raise ValueError("the balancer's address is not IPv4")
+    return str(address)
 
 
 def balancer_view() -> BalancerView:
@@ -173,25 +183,27 @@ def shown(ips: list[str]) -> str:
     return balancer.redact(str(ips), view.address)
 
 
+def _source_command(record: str) -> list[str]:
+    return [
+        "gcloud",
+        "dns",
+        "record-sets",
+        "list",
+        "--project",
+        PROJECT,
+        "--zone",
+        SOURCE_ZONE,
+        "--name",
+        record,
+        "--type",
+        "A",
+        "--format=json",
+    ]
+
+
 def source_ips(record: str = SOURCE_RECORD) -> list[str]:
     view = balancer_view()
-    rows = run_json(
-        [
-            "gcloud",
-            "dns",
-            "record-sets",
-            "list",
-            "--project",
-            PROJECT,
-            "--zone",
-            SOURCE_ZONE,
-            "--name",
-            record,
-            "--type",
-            "A",
-            "--format=json",
-        ]
-    )
+    rows = run_json(_source_command(record))
     if not isinstance(rows, list):
         raise ValueError("canonical DNS query returned a non-list response")
     for row in rows:
@@ -213,6 +225,81 @@ def source_ips(record: str = SOURCE_RECORD) -> list[str]:
     if record in POLICY_SOURCES:
         return []
     raise ValueError(f"canonical A record {record} was not found")
+
+
+def _same_address(value: object) -> str:
+    try:
+        return str(ipaddress.ip_address(str(value).strip()))
+    except ValueError:
+        return str(value).strip()
+
+
+def follow_withdrawal(source: str, address: str, *, apply: bool) -> None:
+    """Take the balancer's address out of the backup names copied from `source`,
+    unless `source` holds it now.
+
+    Nothing else is copied. Each name keeps every other address it has, as
+    the reconciler's floor keeps the canonical record's; a name that is the
+    balancer's address alone is left as it is (nothing attested can take its
+    place, and `only`, which writes that, cannot be set yet). A source that
+    is absent holds nothing, except the ordinary one, which then cannot be
+    judged and raises like any read that fails.
+    """
+    rows = run_json(_source_command(source))
+    if not isinstance(rows, list):
+        raise ValueError("canonical DNS query returned a non-list response")
+    published: list[str] | None = None
+    for row in rows:
+        if isinstance(row, dict) and row.get("name") == source and row.get("type") == "A":
+            published = [_same_address(value) for value in record_ips(row)]
+    if published is None:
+        if source not in POLICY_SOURCES:
+            raise ValueError(f"canonical A record {source} was not found")
+        published = []
+    if address in published:
+        return
+    for alias in ALIASES:
+        if alias.source != source:
+            continue
+        current = current_alias_ips(alias)
+        if address not in current:
+            continue
+        kept = [ip for ip in current if ip != address]
+        if not kept:
+            print(f"{alias.name} is the balancer's address alone; left in place, "
+                  "nothing attested can replace it")
+            continue
+        print(f"{alias.name} {balancer.redact(str(current), address)} -> "
+              f"{balancer.redact(str(kept), address)}: its source no longer holds "
+              "the balancer's address")
+        if apply:
+            change_id = apply_alias(alias, kept)
+            print(f"{alias.name} update submitted: {change_id}")
+
+
+def withdrawal_only(*, apply: bool) -> int:
+    """--withdrawal-only: what runs after a reconcile pass that failed.
+
+    In every setting: a backup name may hold the balancer's address from a
+    copy made while the setting was on, and the way back (`off`) does not
+    change that by itself. Reads the balancer's address by resource name,
+    each source and each backup name; writes only a withdrawal.
+    """
+    try:
+        address = _balancer_address()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        print("the balancer's address could not be read; the backup names were not "
+              "checked for it", file=sys.stderr)
+        return 1
+    failed = False
+    for source in dict.fromkeys(alias.source for alias in ALIASES):
+        try:
+            follow_withdrawal(source, address, apply=apply)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            failed = True
+            print(f"the backup names copied from {source} were not checked for the "
+                  f"balancer's address: {balancer.redact(str(exc), address)}", file=sys.stderr)
+    return 1 if failed else 0
 
 
 def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str, Any] | None:
@@ -308,6 +395,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="apply Route53 updates; otherwise report drift only",
     )
+    parser.add_argument(
+        "--withdrawal-only",
+        action="store_true",
+        help="after a reconcile pass that failed: copy nothing, only take the "
+        "balancer's address out of a backup name whose source no longer holds it",
+    )
     return parser.parse_args()
 
 
@@ -338,6 +431,10 @@ def provision_confidential_challenge_delegations(*, apply: bool) -> None:
 
 def main() -> int:
     args = parse_args()
+    # Exactly True, as argparse sets it: a caller that builds its own
+    # arguments without the flag gets the copy it always got.
+    if getattr(args, "withdrawal_only", False) is True:
+        return withdrawal_only(apply=args.apply)
     delegation_failed = False
     try:
         provision_confidential_challenge_delegations(apply=args.apply)
@@ -348,7 +445,16 @@ def main() -> int:
     changed = False
     for alias in ALIASES:
         if alias.source not in sources:
-            sources[alias.source] = source_ips(alias.source)
+            try:
+                sources[alias.source] = source_ips(alias.source)
+            except ValueError:
+                # Refused, and nothing is copied from this source. With the
+                # setting on, the balancer's address still follows it out.
+                # With `off` the balancer was never read, as before.
+                view = balancer_view()
+                if view.address is not None:
+                    follow_withdrawal(alias.source, view.address, apply=args.apply)
+                raise
         ips = sources[alias.source]
         current = current_alias_ips(alias)
         if current == ips:

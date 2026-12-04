@@ -10,9 +10,11 @@ API name resolves to it is the DNS reconciler's setting
 it. With `off` no name points at the balancer and nothing here is called by a
 reconcile pass.
 
-This module holds every read of the balancer, the two probes of its path, and
-the one change the tooling makes to it (a backend's capacity). Standard library
-only: the reconciler's image carries it (tools/Dockerfile.reconciler).
+This module holds every read of the balancer, the one read of the gateway
+groups a pass needs beside it (which instances a group is removing), the two
+probes of its path, and the one change the tooling makes to it (a backend's
+capacity). Standard library only: the reconciler's image carries it
+(tools/Dockerfile.reconciler).
 
 THE ADDRESS IS NEVER PRINTED. It is read at run time by resource name and
 handed to callers as a value; no function here logs it, and callers pass
@@ -73,6 +75,11 @@ _GROUP_URL = re.compile(
     r"/regions/(?P<region>" + _NAME + r")/instanceGroups/(?P<group>" + _NAME + r")$"
 )
 _INSTANCE_URL = re.compile(r"/instances/(?P<name>" + _NAME + r")$")
+# A managed instance group's actions under which an instance leaves the
+# group: the balancer gives it no new connection (the group drains it first,
+# or with draining 0 removes it at once), and it is about to stop answering
+# on its own address, or to stop being a gateway the group answers for.
+LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING"})
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REDACTED = "<balancer>"
 
@@ -278,6 +285,35 @@ def health() -> dict[str, list[tuple[str, str]]]:
             members.append((named.group("name"), state))
         by_region[match.group("region")] = members
     return by_region
+
+
+def instances_leaving(groups: dict[str, str]) -> set[str]:
+    """Names of the instances that these groups are deleting or abandoning.
+
+    `groups` is region -> managed instance group. One read per group. An
+    instance under one of LEAVING_ACTIONS takes no new balancer connection
+    and is about to stop answering on its own address. Raises Unreadable if
+    a group cannot be read, or names an instance or an action it cannot be
+    understood to: no answer is taken as "nothing is leaving".
+    """
+    leaving: set[str] = set()
+    for region, group in sorted(groups.items()):
+        listed = gcloud_json(
+            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region]
+        )
+        if listed is None:
+            listed = []
+        if not isinstance(listed, list):
+            raise Unreadable(f"the instances of {group} could not be listed")
+        for entry in listed:
+            url = entry.get("instance") if isinstance(entry, dict) else None
+            named = _INSTANCE_URL.search(url) if isinstance(url, str) else None
+            action = entry.get("currentAction") if isinstance(entry, dict) else None
+            if named is None or not isinstance(action, str) or not action:
+                raise Unreadable(f"an instance of {group} names no instance or action")
+            if action in LEAVING_ACTIONS:
+                leaving.add(named.group("name"))
+    return leaving
 
 
 def require_proxies_write_the_line() -> None:

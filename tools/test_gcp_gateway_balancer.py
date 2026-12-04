@@ -261,6 +261,56 @@ class ReadTests(ModuleTest):
         self.assertFalse(balancer.digest_is_capable("repo/image:gcp-release-abc", {digest_a}))
 
 
+def managed(name: str, action: str, zone: str = "us-east4-a") -> dict:
+    return {"currentAction": action, "instanceStatus": "RUNNING", "name": name,
+            "instance": f"{COMPUTE}/zones/{zone}/instances/{name}",
+            "version": {"instanceTemplate": f"{COMPUTE}/global/instanceTemplates/quill-enclave-tpl-useast4-009"}}
+
+
+class LeavingTests(unittest.TestCase):
+    def test_deleting_and_abandoning_are_leaving_and_nothing_else_is(self) -> None:
+        answers = {
+            "quill-enclave-mig-useast4": [managed("e-1", "DELETING"), managed("e-2", "NONE"),
+                                          managed("e-3", "ABANDONING"), managed("e-4", "CREATING")],
+            "quill-enclave-mig-us": [managed("c-1", "RECREATING", "us-central1-b"),
+                                     managed("c-2", "VERIFYING", "us-central1-b")],
+            "quill-enclave-mig-eu": None,  # an empty group answers nothing
+        }
+        asked: list[list[str]] = []
+
+        def read(args: list[str]) -> object:
+            asked.append(args)
+            return answers[args[4]]
+
+        with mock.patch.object(balancer, "gcloud_json", side_effect=read):
+            leaving = balancer.instances_leaving({
+                "us-east4": "quill-enclave-mig-useast4", "us-central1": "quill-enclave-mig-us",
+                "europe-west4": "quill-enclave-mig-eu"})
+        self.assertEqual(leaving, {"e-1", "e-3"})
+        self.assertEqual(balancer.LEAVING_ACTIONS, frozenset({"DELETING", "ABANDONING"}))
+        self.assertEqual(asked, [
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-eu",
+             "--region", "europe-west4"],
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-us",
+             "--region", "us-central1"],
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-useast4",
+             "--region", "us-east4"],
+        ])
+        with mock.patch.object(balancer, "gcloud_json", side_effect=AssertionError("read")):
+            self.assertEqual(balancer.instances_leaving({}), set())
+
+    def test_an_answer_that_cannot_be_understood_is_never_nothing_leaving(self) -> None:
+        for answer in ({}, "x", [{"currentAction": "DELETING"}], [{"instance": "nowhere", "currentAction": "NONE"}],
+                       [dict(managed("e-1", "DELETING"), currentAction=None)],
+                       [dict(managed("e-1", "DELETING"), currentAction="")], [7]):
+            with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", return_value=answer):
+                balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+        with self.assertRaises(balancer.Unreadable), mock.patch.object(
+                balancer, "gcloud_json", side_effect=balancer.Unreadable("failed after 3 attempts")):
+            balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+
+
 class ProxyHeaderTests(unittest.TestCase):
     """The pass repeats the deploy's own preflight and adds the named proxy."""
 

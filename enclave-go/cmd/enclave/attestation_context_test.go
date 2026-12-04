@@ -87,3 +87,44 @@ func TestAttestationIssuerUnavailableIsRetryableAndRedacted(t *testing.T) {
 		t.Fatal("issuer detail exposed")
 	}
 }
+
+// The health port's readiness answer turns on only when an attestation was
+// actually served over TLS: not for a connection without a certificate, not
+// for an issuer that failed, and only for a document that was minted.
+func TestOnlyAServedAttestationMakesTheGatewayReady(t *testing.T) {
+	old, oldIssuer := attestationServed.Load(), getAttestation
+	defer func() { attestationServed.Store(old); getAttestation = oldIssuer }()
+	attestationServed.Store(false)
+	failures := []func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error){
+		func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error) {
+			return nil, attestation.ErrIssuerUnavailable
+		},
+		func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error) {
+			return nil, errors.New("launcher refused")
+		},
+	}
+	for _, issuer := range failures {
+		getAttestation = issuer
+		var response bytes.Buffer
+		if serveAttestationContext(t.Context(), &response, []byte("leaf"), nil, []byte("nonce"), nil) {
+			t.Fatal("a failed issuer served a document")
+		}
+		if attestationServed.Load() {
+			t.Fatalf("a failed attestation made the gateway ready: %s", response.String())
+		}
+	}
+	getAttestation = func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error) {
+		return []byte("doc"), nil
+	}
+	var untls bytes.Buffer
+	if serveAttestationContext(t.Context(), &untls, nil, nil, []byte("nonce"), nil) || attestationServed.Load() {
+		t.Fatal("a connection without a certificate made the gateway ready")
+	}
+	var response bytes.Buffer
+	if !serveAttestationContext(t.Context(), &response, []byte("leaf"), nil, []byte("nonce"), nil) {
+		t.Fatalf("response: %s", response.String())
+	}
+	if !attestationServed.Load() {
+		t.Fatal("a served attestation did not make the gateway ready")
+	}
+}

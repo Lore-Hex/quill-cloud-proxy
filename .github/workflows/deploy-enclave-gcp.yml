@@ -74,6 +74,7 @@ on:
       - "tools/test_sync_route53_balancer.py"
       - "tools/testdata/balancer-off/**"
       - "tools/testdata/before-balancer/**"
+      - "tools/testdata/before-step4/**"
       - "tools/gcp-mig-autoscaler.sh"
       - "tools/tests/test-gcp-mig-autoscaler.sh"
       - "tools/tag-proxy-line-image.sh"

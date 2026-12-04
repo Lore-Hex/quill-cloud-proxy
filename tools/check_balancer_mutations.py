@@ -8,7 +8,9 @@ test is run on the untouched copy first (it must pass), then on the mutant (it
 must fail), then on the restored copy. A mutant that does not compile or that
 times out is build-broken, not killed. The checkout is never altered.
 
-Tests are named `<suite>:<Class.method>`, or just the suite for the shell one.
+Tests are named `<suite>:<Class.method>`, or just the suite for the shell one,
+or `go:<package>:<TestName>` for a Go test of enclave-go (run with the GCP
+production build tags).
 """
 from __future__ import annotations
 
@@ -39,6 +41,11 @@ T_MODULE = "tools/test_gcp_gateway_balancer.py"
 T_OFF = "tools/test_balancer_off_is_today.py"
 T_SYNC = "tools/test_sync_route53_balancer.py"
 T_AUTOSCALER = "tools/tests/test-gcp-mig-autoscaler.sh"
+T_TRUST = "tools/test_write_trust_artifacts.py"
+HEALTH = "enclave-go/cmd/enclave/shutdown.go"
+HTTPIO = "enclave-go/cmd/enclave/http_io.go"
+TRUST = "tools/write-trust-artifacts.py"
+GO_ENCLAVE = "go:./cmd/enclave"
 
 MUTATIONS = [
     # The setting and the record ------------------------------------------
@@ -136,16 +143,16 @@ MUTATIONS = [
      "        if publisher.verdict.inconsistent:\n            pass",
      f"{T_RECONCILE}:WithdrawnTests.test_p3_a_drained_region_that_is_still_a_target_fails_the_pass"),
     ("P4 a target the reconciler never reached is ignored", R,
-     "            if found is None:\n                reasons.append(",
-     "            if found is None:\n                continue\n                reasons.append(",
+     "            elif found is None:\n                reasons.append(",
+     "            elif False:\n                reasons.append(",
      f"{T_RECONCILE}:WithdrawnTests.test_p4_every_target_must_have_been_attested_by_address"),
     ("P4 a backend with no health answer is ignored", R,
      "        if backend.region not in members:\n            reasons.append(",
      "        if backend.region not in members:\n            continue\n            reasons.append(",
      f"{T_RECONCILE}:WithdrawnTests.test_p4_every_target_must_have_been_attested_by_address"),
     ("P4 a target that does not attest is ignored", R,
-     '            elif not found[1]:\n                reasons.append(f"balancer target {name} in {backend.region} does not attest")',
-     "            elif not found[1]:\n                pass",
+     '                reasons.append(f"balancer target {name} in {backend.region} does not attest")',
+     "                pass",
      f"{T_RECONCILE}:WithdrawnTests.test_p4_a_target_that_does_not_attest_withdraws_the_balancer"),
     ("P4 the capability tags are ignored", R,
      "    capable_list = [digest for digest in allowed if digest in capable]",
@@ -704,6 +711,144 @@ MUTATIONS = [
      '        run: bash tools/gcp-mig-autoscaler.sh detach "${REGION}" "${MIG}"',
      '        run: bash tools/gcp-mig-autoscaler.sh mode "${REGION}" "${MIG}"',
      f"{T_OFF}:AutoscaledGroups.test_the_stockout_workflow_detaches_before_the_tool_touches_the_group"),
+    # Readiness on the health port (enclave-go) ---------------------------------
+    ("a served attestation does not make the gateway ready", HTTPIO,
+     "\tmarkAttestationServed()\n",
+     "",
+     f"{GO_ENCLAVE}:TestOnlyAServedAttestationMakesTheGatewayReady"),
+    ("a failed attestation makes the gateway ready", HTTPIO,
+     "\tdoc, err := getAttestation(ctx, leafDER, deviceBlob, nonce, channelBinding, nil)\n",
+     "\tmarkAttestationServed()\n\tdoc, err := getAttestation(ctx, leafDER, deviceBlob, nonce, channelBinding, nil)\n",
+     f"{GO_ENCLAVE}:TestOnlyAServedAttestationMakesTheGatewayReady"),
+    ("readiness answers 200 before an attestation", HEALTH,
+     "\t\t\tif !ready() {",
+     "\t\t\tif false {",
+     f"{GO_ENCLAVE}:TestReadinessWaitsForAnAttestationAndDrainsLikeLiveness"),
+    ("readiness stays 200 while draining", HEALTH,
+     "\t\tif ctx.Err() != nil {\n\t\t\tw.WriteHeader(http.StatusServiceUnavailable)",
+     "\t\tif ctx.Err() != nil && r.URL.Path != readinessPath {\n\t\t\tw.WriteHeader(http.StatusServiceUnavailable)",
+     f"{GO_ENCLAVE}:TestReadinessWaitsForAnAttestationAndDrainsLikeLiveness"),
+    ("the not-ready answer contains the readiness body", HEALTH,
+     '_, _ = io.WriteString(w, "starting\\n")',
+     '_, _ = io.WriteString(w, "not ready\\n")',
+     f"{GO_ENCLAVE}:TestReadinessWaitsForAnAttestationAndDrainsLikeLiveness"),
+    ("liveness answers readiness", HEALTH,
+     "\t\tif r.URL.Path == readinessPath {",
+     "\t\tif true {",
+     f"{GO_ENCLAVE}:TestLivenessAnswersEveryOtherPathAsBeforeReadyOrNot"),
+    ("the health port reads no latch", HEALTH,
+     "\treturn healthHandler(ctx, attestationServed.Load)",
+     "\treturn healthHandler(ctx, func() bool { return true })",
+     f"{GO_ENCLAVE}:TestTheHealthPortReadsTheProcessWideAttestationLatch"),
+    # P4 judges what the balancer sends to (HEALTHY) ---------------------------------
+    ("an unhealthy instance that did not attest withdraws", R,
+     '            elif state != "HEALTHY":\n                # Not sent to',
+     "            elif False:\n                # Not sent to",
+     f"{T_RECONCILE}:SentToTests.test_a_new_instance_not_running_yet_keeps_the_balancer_published"),
+    ("a running instance not ready to attest withdraws", R,
+     '            elif state != "HEALTHY":\n                # Not sent to',
+     "            elif False:\n                # Not sent to",
+     f"{T_RECONCILE}:SentToTests.test_a_running_instance_not_ready_to_attest_keeps_the_balancer_published"),
+    ("a healthy instance that did not attest is not judged", R,
+     '            elif state != "HEALTHY":\n                # Not sent to',
+     "            elif True:\n                # Not sent to",
+     f"{T_RECONCILE}:SentToTests.test_a_healthy_instance_that_fails_attestation_still_withdraws"),
+    ("an instance the balancer sends nothing counts toward the minimum", R,
+     '                unsent.append(f"{name} in {backend.region}")\n',
+     '                unsent.append(f"{name} in {backend.region}")\n                healthy += 1\n',
+     f"{T_RECONCILE}:SentToTests.test_the_healthy_minimum_counts_only_healthy_attested_instances"),
+    ("an attested instance that is not healthy is no target", R,
+     "            if found is not None and found[1]:\n                targets.append(found[0])",
+     '            if found is not None and found[1] and state == "HEALTHY":\n                targets.append(found[0])',
+     f"{T_RECONCILE}:SentToTests.test_an_attested_instance_is_a_target_whatever_its_health"),
+    # Instances a group is removing ----------------------------------------------
+    ("a leaving balancer target must still attest", R,
+     "            if name in leaving:\n                log(",
+     "            if False:\n                log(",
+     f"{T_RECONCILE}:LeavingTests.test_a_leaving_target_need_not_attest"),
+    ("a leaving balancer target counts as healthy", R,
+     "            if name in leaving:\n                log(",
+     "            if False:\n                log(",
+     f"{T_RECONCILE}:LeavingTests.test_a_leaving_target_does_not_count_toward_the_healthy_floor"),
+    ("the verdict is not told which instances are leaving", R,
+     "evaluate_balancer(results, allowed, canonical_excludes, leaving)",
+     "evaluate_balancer(results, allowed, canonical_excludes)",
+     f"{T_RECONCILE}:LeavingTests.test_a_leaving_target_need_not_attest"),
+    ("leaving instances keep their names", R,
+     "            healthy = [inst for inst in healthy if inst[\"name\"] not in leaving]",
+     "            pass",
+     f"{T_RECONCILE}:LeavingTests.test_a_leaving_instance_leaves_every_name_the_regional_one_included"),
+    ("every inventory group is read", R,
+     "    regions = sorted({inst[\"region\"] for inst, _ok in results if inst[\"region\"] in groups})",
+     "    regions = sorted(groups)",
+     f"{T_RECONCILE}:LeavingTests.test_a_leaving_instance_leaves_every_name_the_regional_one_included"),
+    ("the groups are read with the setting off", R,
+     "    if balancer_mode != \"off\":\n        leaving = leaving_instances(results) or frozenset()",
+     "    if True:\n        leaving = leaving_instances(results) or frozenset()",
+     f"{T_RECONCILE}:OffIsTheReconcilerFromBeforeTheBalancer.test_every_scenario_is_identical_and_touches_no_balancer"),
+    ("a recreated instance is leaving", B,
+     'LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING"})',
+     'LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING", "RECREATING"})',
+     f"{T_MODULE}:LeavingTests.test_deleting_and_abandoning_are_leaving_and_nothing_else_is"),
+    ("an instance with no action is not leaving", B,
+     "            if named is None or not isinstance(action, str) or not action:",
+     "            if named is None:",
+     f"{T_MODULE}:LeavingTests.test_an_answer_that_cannot_be_understood_is_never_nothing_leaving"),
+    # The backup domains follow the withdrawal -----------------------------------
+    ("the withdrawal copies the source", SYNC,
+     "        kept = [ip for ip in current if ip != address]",
+     "        kept = [ip for ip in published if ip != address]",
+     f"{T_SYNC}:WithdrawalTests.test_it_never_adds_an_address_or_copies_the_source"),
+    ("the withdrawal changes nothing", SYNC,
+     "        if apply:\n            change_id = apply_alias(alias, kept)",
+     "        if False:\n            change_id = apply_alias(alias, kept)",
+     f"{T_SYNC}:WithdrawalTests.test_after_a_failed_pass_the_address_leaves_every_backup_name_and_nothing_else_changes"),
+    ("a backup name that is the balancer alone is emptied", SYNC,
+     "        if not kept:\n            print(",
+     "        if False:\n            print(",
+     f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_is_left"),
+    ("a name whose source holds the address loses it", SYNC,
+     "    if address in published:\n        return",
+     "    if False:\n        return",
+     f"{T_SYNC}:WithdrawalTests.test_a_name_whose_source_holds_the_address_keeps_it"),
+    ("the withdrawal acts only under a published setting", SYNC,
+     "    failed = False\n    for source in dict.fromkeys(alias.source for alias in ALIASES):",
+     "    if balancer_view().address is None:\n        return 0\n    failed = False\n"
+     "    for source in dict.fromkeys(alias.source for alias in ALIASES):",
+     f"{T_SYNC}:WithdrawalTests.test_it_acts_in_every_setting_and_never_reads_the_setting"),
+    ("the withdrawal prints the address", SYNC,
+     "        print(f\"{alias.name} {balancer.redact(str(current), address)} -> \"",
+     "        print(f\"{alias.name} {current} -> \"",
+     f"{T_SYNC}:WithdrawalTests.test_after_a_failed_pass_the_address_leaves_every_backup_name_and_nothing_else_changes"),
+    ("a failed withdrawal prints the address", SYNC,
+     "f\"balancer's address: {balancer.redact(str(exc), address)}\"",
+     "f\"balancer's address: {exc}\"",
+     f"{T_SYNC}:WithdrawalTests.test_a_source_that_cannot_be_read_leaves_its_names_and_fails"),
+    ("a copy that refuses its source leaves the address", SYNC,
+     "                    follow_withdrawal(alias.source, view.address, apply=args.apply)",
+     "                    pass",
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_that_refuses_its_source_still_follows_the_withdrawal"),
+    ("a refused copy looks at the backups with the setting off", SYNC,
+     "                if view.address is not None:\n                    follow_withdrawal(",
+     "                if True:\n                    follow_withdrawal(",
+     f"{T_SYNC}:TodaysCopyTests.test_every_scenario_is_todays"),
+    ("the five-minute workflow skips the withdrawal after a failed pass", SCHEDULED,
+     "            python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only ||\n",
+     "            true ||\n",
+     f"{T_SYNC}:CallerTests.test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure"),
+    ("the five-minute workflow passes a failed pass", SCHEDULED,
+     "            exit \"${status}\"\n",
+     "            exit 0\n",
+     f"{T_SYNC}:CallerTests.test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure"),
+    ("the way back skips the withdrawal after a failed pass", MODE,
+     "            python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only ||\n",
+     "            true ||\n",
+     f"{T_SYNC}:CallerTests.test_the_mode_workflows_way_back_does_the_same"),
+    # The trust page ---------------------------------------------------------
+    ("the trust page does not say a name may resolve to the balancer", TRUST,
+     "        <p>An API name may resolve to Google Cloud&rsquo;s TCP proxy load balancer.",
+     "        <p>An API name resolves to Google Cloud&rsquo;s TCP proxy load balancer.",
+     f"{T_TRUST}:TrustArtifactTests.test_both_static_pages_say_an_api_name_may_resolve_to_the_tcp_proxy"),
 ]
 
 
@@ -714,20 +859,37 @@ def main(names: set[str]) -> int:
         copy.mkdir()
         shutil.copytree(ROOT / "tools", copy / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / ".github", copy / ".github")
+        # The trust page tests read the published page; the readiness answer
+        # is the gateway's own Go code, tested in place.
+        shutil.copytree(ROOT / "trust-page", copy / "trust-page")
+        shutil.copytree(ROOT / "enclave-go", copy / "enclave-go",
+                        ignore=shutil.ignore_patterns("node_modules", "target"))
         passing: set[str] = set()
 
         def run(test: str) -> str:
             suite, _, case = test.partition(":")
-            command = ["/bin/bash", suite] if suite.endswith(".sh") else [sys.executable, suite, *([case] if case else [])]
+            cwd = copy
+            if suite == "go":
+                package, _, name = case.partition(":")
+                command = ["go", "test", "-count=1", "-tags", "cloud_gcp,llm_multi", "-run", f"^{name}$", package]
+                cwd = copy / "enclave-go"
+            elif suite.endswith(".sh"):
+                command = ["/bin/bash", suite]
+            else:
+                command = [sys.executable, suite, *([case] if case else [])]
             try:
                 completed = subprocess.run(  # noqa: S603 - fixed test command on the copy
-                    command, cwd=copy, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    command, cwd=cwd, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
                     capture_output=True, text=True, timeout=600, check=False,
                 )
             except subprocess.TimeoutExpired:
                 return "build-broken"
             output = completed.stdout + completed.stderr
             if "SyntaxError" in output or "ImportError" in output or "IndentationError" in output:
+                return "build-broken"
+            if suite == "go" and ("[build failed]" in output or "[setup failed]" in output):
+                return "build-broken"
+            if suite == "go" and completed.returncode == 0 and "no tests to run" in output:
                 return "build-broken"
             return "survived" if completed.returncode == 0 else "red"
 
