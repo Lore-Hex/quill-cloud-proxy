@@ -5,9 +5,9 @@ use maple_sdk::{Pcr0Environment, Pcr0TrustPolicy};
 
 pub const BACKEND: &str = "https://enclave.trymaple.ai";
 pub const MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
-// Reproduction 46799946602, source 88526b717d92: only this image is
+// Reproduction 47351938609, source 400b1f17994c: only this image is
 // qualified to select the dedicated i03 inference-ergo v0.2.0 worker.
-pub const ERGO_PCR0: &str = "a10b732188292a127655b1ad385fdc50faa4288386ff272512212e149d5f493fb7abe36b54672434cd93617880a61421";
+pub const ERGO_PCR0: &str = "8fb5ba923a58b45e8c796f3664f2fdb8a5d2bd607e82cdaae29ccc451edb76139a3f9532d9aae81f918c55043a6b23fc";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ManagedModel {

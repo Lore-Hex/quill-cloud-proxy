@@ -1,16 +1,24 @@
 # Maple pilot qualification
 
-## Ergo release qualification (2026-12-02)
+## Ergo release qualification (2026-12-02, re-pinned 2026-12-04)
 
 The native `ergo` route uses Transport V2 and accepts exactly one front
 measurement, `ERGO_PCR0` in `enclave-go/maple-transport/src/lib.rs`.
 Unlike DeepSeek, it does not consult Maple's production history or accept
 the SDK's other production measurements. The reproduced front at
-`88526b717d92519cd8096154d8691ce9c5307141` selects the dedicated
+`400b1f17994c815ce8a5260ffddc6419430e65ba` selects the dedicated
 `i03.tfinf.maple.ai` Ergo worker using its pinned v0.2.0 manifest digest
 (`8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38`).
-See the [reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/46799946602)
-and [scoped review decision](https://github.com/Lore-Hex/quill-cloud-proxy/issues/970#issuecomment-7341613877).
+See the [reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/47351938609)
+and [review record](https://github.com/Lore-Hex/quill-cloud-proxy/issues/998).
+
+Release history: `88526b717d92` was approved on 2026-12-02
+([reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/46799946602),
+[scoped review decision](https://github.com/Lore-Hex/quill-cloud-proxy/issues/970#issuecomment-7341613877)).
+Maple replaced that front with `400b1f17994c` on 2026-12-04, and Ergo failed
+closed until the re-pin. The worker binding (`maple_inference.rs`) is
+byte-identical between the two, and Ergo still routes only to i03 with no
+shared fallback.
 
 `trustedrouter-maple-pilot attest-ergo` checks the front without a key or
 inference request. It does not qualify a serving region. Before admitting
