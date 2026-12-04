@@ -3,3 +3,7 @@
 # Exact historical fingerprints only; no rule, file or path is exempted.
 6863e3849895c59f60e4677870f2fa422dff486e:enclave-go/internal/llm/provider_egress.go:generic-api-key:42
 6863e3849895c59f60e4677870f2fa422dff486e:enclave-go/internal/llm/provider_egress.go:generic-api-key:56
+# The first commit of the Maple release statement check named a public key's
+# SHA-256 digest PRODUCTION_KEY_SHA256 (since renamed). A digest of a public
+# key, not a credential.
+d244e06ab57a409b81273dbf644b029ef0d4f38e:tools/maple_release_statement.py:generic-api-key:74
