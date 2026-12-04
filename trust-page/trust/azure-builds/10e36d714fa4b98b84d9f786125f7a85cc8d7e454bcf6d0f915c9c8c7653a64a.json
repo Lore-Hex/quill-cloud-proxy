@@ -1,0 +1,6 @@
+{
+  "hostdata": "10e36d714fa4b98b84d9f786125f7a85cc8d7e454bcf6d0f915c9c8c7653a64a",
+  "image_digest": "sha256:e40bb59c259a1c9c9ecb593a5fc6eaf143e8aacd3699dae096018b030a619ac7",
+  "origin_hostname": "quill-enclave-australiaeast.australiaeast.azurecontainer.io",
+  "source_commit": "d930dd16caef50b8e75b93fab93e5319c59f8355"
+}
