@@ -208,6 +208,76 @@ a security-sensitive release under review no longer causes an outage there (the
 AWS standby still waits for the pin); the review still gates the reproduced
 static pin.
 
+## Sigstore release statements (2026-12-04)
+
+Maple now signs each production OpenSecret EIF it approves as an in-toto
+release statement (predicate `https://maple.ai/attestations/enclave-release/v1`)
+with its Production AWS KMS key through Cosign. The statement binds the EIF's
+SHA-256 to `environment: production`, its source commit and its PCR0, PCR1 and
+PCR2. It is recorded in Sigstore's public Rekor v2 log, timestamped by
+Sigstore's timestamp authority and published at
+`https://attestations.maple.ai/<PCR0>.json` (Maple's
+`services/opensecret/docs/release-statements.md`). The legacy history
+signature is still produced for the same approval. Maple's SDK clients read the
+statement without enforcing it, and so do we: serving trust is unchanged.
+
+Every `Verify Maple release` run (every 30 minutes) also runs the
+`release-statement` job, `tools/maple_release_statement.py check`. It sends no
+credentials and runs no vendor code:
+
+1. It takes three fresh attestations from `enclave.trymaple.ai` with its own
+   nonces, and verifies each COSE signature, certificate chain (with CA
+   constraints) and validity window to the pinned AWS Nitro root.
+2. It fetches the bundle for every live PCR0, with redirects refused and at
+   most 256 KiB (the SDK's limit).
+3. It requires Maple's evidence profile: a v0.3 bundle naming the pinned key
+   by hint (no certificate), one DSSE signature, exactly one Rekor v2
+   `hashedrekord` 0.0.2 entry with an inclusion proof and checkpoint and no
+   Rekor v1 fields, and exactly one RFC 3161 timestamp.
+4. On its own, without Cosign, it verifies the DSSE signature with the pinned
+   key, checks that the log entry binds that signature, key and payload
+   digest, and checks that the Merkle inclusion proof reaches the
+   checkpoint's root.
+5. Cosign v3.1.4 (pinned by checksum) verifies the signature, the log
+   checkpoint signature, the inclusion proof and the timestamp, against
+   Sigstore's trusted root from Cosign's TUF client. Cosign runs with a
+   minimal environment, so no `COSIGN_*` setting (such as a substitute trusted
+   root) can change what it checks. It must also reject five broken copies:
+   one whose payload differs by one PCR digit, one with no timestamp, one with
+   a corrupted timestamp signature, one with a corrupted inclusion proof, and
+   one with a corrupted log checkpoint signature. Then it must accept the
+   original re-encoded the same way, so each rejection is for what the copy
+   breaks rather than for its encoding or a failure partway through. These
+   controls make sure the check cannot pass without Cosign verifying each of
+   those properties.
+6. The statement must name production, Maple's repository and exactly the
+   live PCR0, PCR1 and PCR2.
+
+Maple's Production approval key is pinned at
+`tools/maple-release-production.pem`, identical to Maple's
+`scripts/ci/opensecret-release/prod-signing-key.pem` and the SDK's embedded
+copy. A key rotation fails the check closed until the new key is reviewed and
+pinned.
+
+When the check fails, the job opens one issue, "Maple release statement check
+failing". It comments when the reason changes, and the first pass closes it.
+The issue lists the likely causes: an outage, a statement published late, or a
+key rotation. A failure that is evidence of tampering instead opens "Maple
+release statement security alarm", which never closes itself. Such failures
+include a forged or replayed attestation, a signature, log binding or
+inclusion proof that does not verify, a statement for another environment or
+other measurements, or a Cosign that accepts broken evidence. A Cosign
+rejection of the published bundle is filed as an outage, because a Sigstore
+TUF or network failure looks the same. A forged checkpoint or timestamp
+signature that only Cosign can detect therefore opens the outage issue, and
+the reason in that issue tells which it is.
+Enforcing the statement (for example, requiring one before a front is accepted)
+should wait until Maple's own clients enforce it.
+
+On 2026-12-04 the live front (`7f0f2b82…`, source `4baf50f58ce4`) verified:
+Rekor v2 `log2025-1` index 232196045, and its PCR0 is also in the signed
+production history.
+
 ## Reviewed backend update (2026-11-18)
 
 The exact candidate tracked in [review #845](https://github.com/Lore-Hex/quill-cloud-proxy/issues/845)
