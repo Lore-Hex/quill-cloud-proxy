@@ -34,7 +34,8 @@ Maple's history signing key, and the front's code is what binds Ergo to the
 i03 worker. A future Maple front could change that binding without a review on
 our side. Older signed fronts are accepted for Ergo too: every entry in the
 signed history back to April 2025, and the SDK's two embedded production
-measurements (accepted even on AWS), all of which predate the i03 binding. The
+measurements (accepted even on AWS). Every one before `88526b717d92` predates
+the i03 binding. The
 `Verify Maple release` reviews and reproductions continue, as additional
 assurance rather than a precondition for serving.
 

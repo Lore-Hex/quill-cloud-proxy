@@ -94,6 +94,12 @@ mod tests {
             serde_json::from_str(include_str!("../verified-release.json")).unwrap();
         let evidence = &release["evidence"];
         for field in ["source_commit", "pcr0", "security_boundary_sha256"] {
+            assert!(
+                release[field]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "{field}"
+            );
             assert_eq!(release[field], evidence[field], "{field}");
         }
     }
