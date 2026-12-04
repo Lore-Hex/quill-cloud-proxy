@@ -417,10 +417,12 @@ type OpenAIChatRequest struct {
 	// asynchronous idempotency keys to content without exposing that content.
 	RequestFingerprint string                  `json:"-"`
 	InferenceReceipt   InferenceReceiptRequest `json:"-"`
-	App                string                  `json:"-"`
-	HTTPReferer        string                  `json:"-"`
-	AppCategories      []string                `json:"-"`
-	OpenRouterMetadata bool                    `json:"-"`
+	// Set only after the enclave successfully prepares the protected request.
+	RampartApplied     bool     `json:"-"`
+	App                string   `json:"-"`
+	HTTPReferer        string   `json:"-"`
+	AppCategories      []string `json:"-"`
+	OpenRouterMetadata bool     `json:"-"`
 	// RequestedParameters is derived by the enclave's strict request validator
 	// and sent only to the control plane for require_parameters routing.
 	RequestedParameters []string `json:"-"`

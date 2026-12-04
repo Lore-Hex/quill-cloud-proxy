@@ -1391,6 +1391,7 @@ func serveOneRequest(
 			originalInput = req.Messages
 		}
 		req.InferenceReceipt = receiptRequest
+		req.RampartApplied = true
 		req.NormalizeMaxTokens()
 		req.NormalizeRouterModelAliases()
 	}
@@ -2736,7 +2737,8 @@ func serveMessages(
 		writeAnthropicError(conn, 400, "invalid JSON")
 		return
 	}
-	if native.Deidentify {
+	rampartApplied := bool(native.Deidentify)
+	if rampartApplied {
 		var privacyErr error
 		body, br, privacyErr = prepareDeidentified(ctx, true, body, "messages", br)
 		if privacyErr != nil {
@@ -2770,6 +2772,7 @@ func serveMessages(
 		writeAnthropicError(conn, 400, "invalid messages request")
 		return
 	}
+	req.RampartApplied = rampartApplied
 	req.IdempotencyKey = idempotencyKey
 	applyAttributionHeaders(req, attribution)
 	ctx = trustedrouter.WithRequestPrivacy(ctx, req.Model, req.Models, req.Provider)

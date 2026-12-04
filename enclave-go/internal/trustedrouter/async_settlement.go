@@ -129,7 +129,7 @@ func (c *Client) bindAsyncAuthorization(a *Authorization, req *qtypes.OpenAIChat
 		tier := req.ServiceTier
 		requested.ServiceTier = &tier
 	}
-	if req.InferenceReceipt.Requested || a.ReceiptFeeBasisPoints != 0 || a.SpendLease != nil {
+	if req.InferenceReceipt.Requested || a.ReceiptFeeBasisPoints != 0 || req.RampartApplied || a.RampartFeeBasisPoints != 0 || a.SpendLease != nil {
 		return
 	}
 	if billingv1.RequireEligible(requested) != nil {

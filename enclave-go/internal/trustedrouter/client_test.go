@@ -233,6 +233,57 @@ func TestAuthorizeSendsAndRequiresSignedReceiptBilling(t *testing.T) {
 	}
 }
 
+func TestAuthorizeRequiresMatchingRampartTerms(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		scanned bool
+		rate    int
+		reject  bool
+	}{
+		{"scan", true, 550, false}, {"old server", true, 0, true},
+		{"wrong rate", true, 551, true}, {"unsolicited fee", false, 550, true},
+		{"standard", false, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refunds := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/internal/gateway/refund" {
+					refunds++
+					_, _ = io.WriteString(w, `{"data":{"status":"refunded"}}`)
+					return
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				value, present := body["rampart_applied"]
+				if present != tc.scanned || (present && value != true) {
+					t.Errorf("unexpected scan marker %v", value)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+					"authorization_id": "a", "workspace_id": "w", "api_key_hash": "k",
+					"model": "openai/gpt-4o-mini", "provider": "openai",
+					"endpoint_id": "openai/gpt-4o-mini@openai/prepaid", "usage_type": "Credits",
+					"limit_usage_type": "Credits", "rampart_fee_basis_points": tc.rate,
+				}})
+			}))
+			defer s.Close()
+			var req qtypes.OpenAIChatRequest
+			if err := json.Unmarshal([]byte(`{"model":"openai/gpt-4o-mini","rampart_applied":true}`), &req); err != nil {
+				t.Fatal(err)
+			}
+			if req.RampartApplied {
+				t.Fatal("accepted a client-supplied billing marker")
+			}
+			req.RampartApplied = tc.scanned
+			_, err := New(s.URL, "internal", s.Client()).Authorize(t.Context(), "sk-tr-v1-test", &req)
+			if (err != nil) != tc.reject || (refunds == 1) != tc.reject {
+				t.Fatalf("error=%v refunds=%d", err, refunds)
+			}
+		})
+	}
+}
+
 func TestGatewayRequestIDForwarding(t *testing.T) {
 	tests := []struct {
 		name string
