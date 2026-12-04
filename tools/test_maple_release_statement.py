@@ -227,8 +227,18 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_COSIGN_LOG"], "a") as log:
     log.write(json.dumps(args) + "\\n")
 bundle = json.load(open(args[args.index("--bundle") + 1]))
-payload = base64.b64decode(bundle["dsseEnvelope"]["payload"])
-ok = os.environ.get("FAKE_COSIGN_ACCEPT_ALL") == "1" or payload == base64.b64decode(os.environ["FAKE_COSIGN_GOOD"])
+good = json.load(open(os.environ["FAKE_COSIGN_GOOD"]))
+accepted = set(filter(None, os.environ.get("FAKE_COSIGN_ACCEPTS", "").split(",")))
+ok = bundle == good
+if not ok and "payload" in accepted:
+    ok = bundle["verificationMaterial"] == good["verificationMaterial"]
+if not ok and "timestamp" in accepted:
+    ok = not bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"]
+proof, good_proof = (b["verificationMaterial"]["tlogEntries"][0]["inclusionProof"] for b in (bundle, good))
+if not ok and "inclusion proof" in accepted:
+    ok = proof["hashes"] != good_proof["hashes"]
+if not ok and "checkpoint signature" in accepted:
+    ok = proof["checkpoint"] != good_proof["checkpoint"]
 sys.exit(0 if ok else 1)
 """
 
@@ -244,7 +254,7 @@ class Check(unittest.TestCase):
         self.log = root / "cosign.jsonl"
         self.raw = (FIXTURES / "bundle.json").read_bytes()
         self.live = dict(statement_of(load_bundle())["predicate"]["measurements"])
-        env = {"FAKE_COSIGN_LOG": str(self.log), "FAKE_COSIGN_GOOD": load_bundle()["dsseEnvelope"]["payload"]}
+        env = {"FAKE_COSIGN_LOG": str(self.log), "FAKE_COSIGN_GOOD": str(FIXTURES / "bundle.json")}
         patcher = patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -264,7 +274,7 @@ class Check(unittest.TestCase):
         self.assertEqual(result["status"], "verified")
         self.assertEqual(self.fetched, [f"https://attestations.maple.ai/{self.live['PCR0']}.json"])
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual(len(calls), 2)  # the bundle, then the tampered copy
+        self.assertEqual(len(calls), 5)  # the bundle, then four negative controls
         for call in calls:
             self.assertEqual(call[0], "verify-blob-attestation")
             self.assertEqual(call[call.index("--key") + 1], str(m.PRODUCTION_KEY))
@@ -273,13 +283,39 @@ class Check(unittest.TestCase):
             self.assertNotIn("--insecure-ignore-tlog", call)
             self.assertEqual(call[call.index("--digest") + 1], result["fronts"][0]["eif_sha256"])
 
-    def test_a_cosign_that_accepts_anything_proves_nothing(self):
-        with patch.dict(os.environ, {"FAKE_COSIGN_ACCEPT_ALL": "1"}):
-            with self.assertRaisesRegex(m.Refused, "tampered"):
-                m.check(str(self.cosign))
+    def test_a_cosign_that_skips_any_property_proves_nothing(self):
+        for name in ("payload", "timestamp", "inclusion proof", "checkpoint signature"):
+            with self.subTest(name), patch.dict(os.environ, {"FAKE_COSIGN_ACCEPTS": name}):
+                with self.assertRaisesRegex(m.Refused, f"broken {name}"):
+                    m.check(str(self.cosign))
+
+    def test_each_control_breaks_only_its_property(self):
+        good = load_bundle()
+        copies = {name: json.loads(raw) for name, raw in m.controls(encode(good)).items()}
+        self.assertNotEqual(copies["payload"]["dsseEnvelope"], good["dsseEnvelope"])
+        self.assertEqual(copies["payload"]["verificationMaterial"], good["verificationMaterial"])
+        for name in ("timestamp", "inclusion proof", "checkpoint signature"):
+            self.assertEqual(copies[name]["dsseEnvelope"], good["dsseEnvelope"], name)
+            self.assertNotEqual(copies[name]["verificationMaterial"], good["verificationMaterial"], name)
+        checkpoint = copies["checkpoint signature"]["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
+        good_checkpoint = good["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
+        self.assertEqual(checkpoint["hashes"], good_checkpoint["hashes"])
+        changed = [
+            (a, b) for a, b in zip(checkpoint["checkpoint"]["envelope"].split("\n"),
+                                   good_checkpoint["checkpoint"]["envelope"].split("\n"), strict=True)
+            if a != b
+        ]
+        self.assertEqual(len(changed), 1)
+        self.assertTrue(changed[0][0].startswith("\u2014 log2025-1.rekor.sigstore.dev "))
+        for raw in m.controls(encode(good)).values():
+            json.loads(raw)  # each is still a well-formed bundle
 
     def test_cosign_rejection_fails_the_check(self):
-        with patch.dict(os.environ, {"FAKE_COSIGN_GOOD": base64.b64encode(b"other").decode()}):
+        other = Path(self.temp.name) / "other.json"
+        bundle = load_bundle()
+        bundle["dsseEnvelope"]["signatures"][0]["sig"] = "AAAA"
+        other.write_text(json.dumps(bundle))
+        with patch.dict(os.environ, {"FAKE_COSIGN_GOOD": str(other)}):
             with self.assertRaisesRegex(m.Refused, "cosign rejected"):
                 m.check(str(self.cosign))
 

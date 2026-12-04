@@ -28,7 +28,9 @@ and without executing vendor code:
    its Merkle inclusion proof reaches the checkpoint's root;
 5. verify the signature, transparency log checkpoint, inclusion proof and
    timestamp with pinned Cosign against the pinned key and Sigstore's trusted
-   root, then require Cosign to reject a tampered copy (negative control);
+   root, then require Cosign to reject copies with a tampered payload, no
+   timestamp, a broken inclusion proof or a broken checkpoint signature
+   (negative controls);
 6. require the statement to name production, Maple's repository and exactly
    the live PCR0, PCR1 and PCR2.
 
@@ -441,6 +443,37 @@ def tampered(raw: bytes) -> bytes:
     return json.dumps(bundle).encode()
 
 
+def _flip(text: str, position: int) -> str:
+    """Change one base64 character (to another valid one) at position."""
+    char = text[position]
+    return text[:position] + ("B" if char != "B" else "C") + text[position + 1:]
+
+
+def controls(raw: bytes) -> dict[str, bytes]:
+    """Copies Cosign must reject, each breaking one property it is trusted to
+    check: the signed payload, the timestamp, the inclusion proof and the
+    log's checkpoint signature. A Cosign that accepts any of them is not
+    verifying that property, so the check fails rather than pass vacuously."""
+    out = {"payload": tampered(raw)}
+    bundle = json.loads(raw)
+    bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"] = []
+    out["timestamp"] = json.dumps(bundle).encode()
+    bundle = json.loads(raw)
+    proof = bundle["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
+    proof["hashes"][0] = _flip(proof["hashes"][0], 10)
+    out["inclusion proof"] = json.dumps(bundle).encode()
+    bundle = json.loads(raw)
+    checkpoint = bundle["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]["checkpoint"]
+    lines = checkpoint["envelope"].split("\n")
+    origin = lines[0]
+    signer = next(i for i, line in enumerate(lines) if line.startswith(f"\u2014 {origin} "))
+    head, _, signature = lines[signer].rpartition(" ")
+    lines[signer] = f"{head} {_flip(signature, len(signature) // 2)}"
+    checkpoint["envelope"] = "\n".join(lines)
+    out["checkpoint signature"] = json.dumps(bundle).encode()
+    return out
+
+
 def cosign_verify(cosign: str, bundle: Path, digest: str) -> subprocess.CompletedProcess[str]:
     # Sigstore's trusted root comes from Cosign's TUF client, anchored in the
     # pinned binary, so a new Rekor v2 shard or timestamp authority does not
@@ -475,10 +508,12 @@ def check(cosign: str, samples: int = SAMPLES) -> dict[str, Any]:
             verified = cosign_verify(cosign, good, statement["eif_sha256"])
             require(verified.returncode == 0,
                     "cosign rejected the bundle: " + (verified.stderr or verified.stdout).strip()[-800:])
-            bad = Path(tmp) / "tampered.json"
-            bad.write_bytes(tampered(raw))
-            rejected = cosign_verify(cosign, bad, statement["eif_sha256"])
-            require(rejected.returncode != 0, "cosign accepted a tampered bundle; the check proves nothing")
+            for name, copy in controls(raw).items():
+                bad = Path(tmp) / "control.json"
+                bad.write_bytes(copy)
+                rejected = cosign_verify(cosign, bad, statement["eif_sha256"])
+                require(rejected.returncode != 0,
+                        f"cosign accepted a bundle with a broken {name}; the check proves nothing")
         results.append({**statement, "bundle": url, "log": facts["log"], "log_index": facts["log_index"]})
     return {"status": "verified", "checked_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "fronts": results}

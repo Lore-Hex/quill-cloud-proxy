@@ -240,9 +240,11 @@ credentials and runs no vendor code:
    checkpoint's root.
 5. Cosign v3.1.4 (pinned by checksum) verifies the signature, the log
    checkpoint signature, the inclusion proof and the timestamp, against
-   Sigstore's trusted root from Cosign's TUF client. Cosign must also reject a
-   copy whose payload differs by one PCR digit. This negative control makes
-   sure the check cannot pass vacuously.
+   Sigstore's trusted root from Cosign's TUF client. Cosign must also reject
+   four broken copies: one whose payload differs by one PCR digit, one with no
+   timestamp, one with a corrupted inclusion proof, and one with a corrupted
+   log checkpoint signature. These negative controls make sure the check
+   cannot pass without Cosign verifying each of those properties.
 6. The statement must name production, Maple's repository and exactly the
    live PCR0, PCR1 and PCR2.
 
