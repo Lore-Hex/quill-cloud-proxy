@@ -1,19 +1,10 @@
 {
   "accepted_pcr0s": [
-    "a135427a5a49be5b94cde40a7c326a3d12bf112f4f411d86f69377afa640de9dec0e6aa16e8938a1ed835fd230f89476",
     "b9f18907eeaca6448dc78f30c41986900f21db014f29f10297c6e373756b8037667389312abab2ef8ed6ef022717f52f"
   ],
   "api_base_url": "https://api-aws.trustedrouter.com/v1",
   "attestation_format": "cose-sign1-nitro-attestation-document",
   "attestation_root": "https://aws-nitro-enclaves.amazonaws.com/AWS_NitroEnclaves_Root-G1.zip",
-  "candidate_eif": {
-    "manifest": "eif/d930dd16caef50b8e75b93fab93e5319c59f8355/c759952344dc8e92eca174b75cd0ed998b108b2e5ee564d668535408a7689d16/manifest.json",
-    "manifest_sha256": "bccde1910190cf1585034dff091018e8c898beb8010f67cd5e72ba3aa0c16990",
-    "observed_serving": false,
-    "pcr0": "b9f18907eeaca6448dc78f30c41986900f21db014f29f10297c6e373756b8037667389312abab2ef8ed6ef022717f52f",
-    "signing_identity": "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-aws-eif.yml@refs/heads/main",
-    "source_commit": "d930dd16caef50b8e75b93fab93e5319c59f8355"
-  },
   "data_policy": {
     "client_telemetry_content_free": true,
     "client_telemetry_disclosure": "https://trustedrouter.com/docs/telemetry",
@@ -21,12 +12,12 @@
     "prompt_output_storage": false
   },
   "measurement_type": "nitro-pcr0-sha384",
-  "observed_module_id": "i-0127406daf5da51b3-enc01a23980b44e5bc3",
-  "pcr0": "a135427a5a49be5b94cde40a7c326a3d12bf112f4f411d86f69377afa640de9dec0e6aa16e8938a1ed835fd230f89476",
+  "observed_module_id": "i-0291af5c0925d3d19-enc01a2401c93f4f3c5",
+  "pcr0": "b9f18907eeaca6448dc78f30c41986900f21db014f29f10297c6e373756b8037667389312abab2ef8ed6ef022717f52f",
   "platform": "aws-nitro-enclaves",
-  "release_state": "rolling",
+  "release_state": "current",
   "reproduce": "tools/verify-pcr0.sh",
-  "source_commit": "beae9c395ddad2fe9671996fcb43bf90fd5dfe43",
+  "source_commit": "d930dd16caef50b8e75b93fab93e5319c59f8355",
   "source_commit_provenance": "operator-asserted",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
   "tls": {
