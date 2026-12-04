@@ -7,9 +7,9 @@
   "approval_commit": "be858c41466d0c8b3e6758d768d1788e647b3591",
   "pcr0": "8fb5ba923a58b45e8c796f3664f2fdb8a5d2bd607e82cdaae29ccc451edb76139a3f9532d9aae81f918c55043a6b23fc",
   "eif_sha256": "aec62660c2944b0f13d65a55f65b6232fe2afa63e3bb05044a805f654aeceb14",
-  "security_boundary_sha256": "c9a7a7d95e83c31a06fa227dc009fc73251bd93cf76660ec5ac4b772310091d0",
+  "security_boundary_sha256": "4812376f332752ba4495fbd8c805c8d2ae49db9549284ba16057cca65ab22d49",
   "history_public_key_der": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEHiUY9kFWK1GqBGzczohhwEwElXzgWLDZa9R6wBx3JOBocgSt9+UIzZlJbPDjYeGBfDUXh7Z62BG2vVsh2NgclLB5S7A2ucBBtb1wd8vSQHP8jpdPhZX1slauPgbnROIP",
-  "review": "https://github.com/Lore-Hex/quill-cloud-proxy/issues/845",
+  "review": "https://github.com/Lore-Hex/quill-cloud-proxy/issues/998",
   "evidence": {
     "source_commit": "400b1f17994c815ce8a5260ffddc6419430e65ba",
     "build_commit": "400b1f17994c815ce8a5260ffddc6419430e65ba",

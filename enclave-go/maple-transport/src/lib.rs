@@ -66,11 +66,35 @@ mod tests {
     #[test]
     fn every_managed_model_trusts_the_front_like_makers_sdk_clients() {
         // One front serves every model: no model gets a narrower pin that fails
-        // closed on each Maple rotation, and none gets a wider one.
+        // closed on each Maple rotation, and none gets a wider one. Debug output
+        // orders the PCR0 set arbitrarily, so compare the sets and the history
+        // locations rather than the strings.
         let serving = format!("{:?}", serving_policy().unwrap());
+        let history = |policy: &str| policy.matches("Url {").count();
         for model in [super::ManagedModel::DeepSeek, super::ManagedModel::Ergo] {
-            assert_eq!(format!("{:?}", model.policy().unwrap()), serving, "{model:?}");
+            let policy = format!("{:?}", model.policy().unwrap());
+            assert_eq!(pcr0s_in(&policy), pcr0s_in(&serving), "{model:?}");
+            assert_eq!(history(&policy), 1, "{model:?}");
+            assert!(
+                policy.contains(
+                    "/MaplePrivacyLabs/Maple/master/services/opensecret/pcrProdHistory.json"
+                ),
+                "{model:?}"
+            );
             assert_eq!(super::ManagedModel::parse(model.id()), Some(model));
+        }
+    }
+
+    #[test]
+    fn baseline_identity_matches_its_reproduction_evidence() {
+        // tools/maple_policy.py stage rewrites the pin and evidence but not the
+        // reviewed boundary; discovery refuses a baseline whose boundary is not
+        // the one of its source, so a manual promotion must update both.
+        let release: serde_json::Value =
+            serde_json::from_str(include_str!("../verified-release.json")).unwrap();
+        let evidence = &release["evidence"];
+        for field in ["source_commit", "pcr0", "security_boundary_sha256"] {
+            assert_eq!(release[field], evidence[field], "{field}");
         }
     }
 
