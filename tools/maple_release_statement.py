@@ -29,13 +29,17 @@ and without executing vendor code:
 5. verify the signature, transparency log checkpoint, inclusion proof and
    timestamp with pinned Cosign against the pinned key and Sigstore's trusted
    root, then require Cosign to reject copies with a tampered payload, no
-   timestamp, a broken inclusion proof or a broken checkpoint signature
-   (negative controls);
+   timestamp, a corrupted timestamp signature, a broken inclusion proof or a
+   broken checkpoint signature, and to accept the re-serialized original
+   (controls). Cosign runs with a minimal environment, so no COSIGN_* setting
+   can change what it checks;
 6. require the statement to name production, Maple's repository and exactly
    the live PCR0, PCR1 and PCR2.
 
-``report`` keeps one tracking issue in step with the outcome: it opens (or
-comments on) the issue when the check fails and closes it when it passes.
+``report`` keeps the tracking issue in step with the outcome: it opens it (or
+comments when the reason changes) on failure and closes it on a pass. A
+failure that is evidence of tampering (an ``Alarm``) opens a separate security
+issue that never closes itself.
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
@@ -91,6 +96,13 @@ SAMPLES = 3
 ATTEMPTS = 3
 ISSUE_REPOSITORY = "Lore-Hex/quill-cloud-proxy"
 ISSUE_TITLE = "Maple release statement check failing"
+ALARM_TITLE = "Maple release statement security alarm"
+LOG_ENTRY_MEMBERS = {"logIndex", "logId", "kindVersion", "inclusionProof", "canonicalizedBody"}
+# Cosign reads COSIGN_* (and Sigstore/TUF) settings from the environment as
+# defaults for unset flags; COSIGN_TRUSTED_ROOT would silently replace the TUF
+# root. It runs with only these.
+COSIGN_ENV_PASSTHROUGH = ("PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+                          "https_proxy", "http_proxy", "no_proxy")
 HEX96 = re.compile(r"[0-9a-f]{96}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -100,9 +112,21 @@ class Refused(ValueError):
     pass
 
 
+class Alarm(Refused):
+    """A failure that is evidence of tampering or a wrong approval, not an
+    outage or a rotation: a forged or replayed attestation, a signature or log
+    entry that does not verify, a statement for other measurements, or a
+    Cosign that accepts broken evidence."""
+
+
 def require(value: object, reason: str) -> None:
     if not value:
         raise Refused(reason)
+
+
+def alarm_unless(value: object, reason: str) -> None:
+    if not value:
+        raise Alarm(reason)
 
 
 def strict_json(raw: bytes | str) -> Any:
@@ -165,7 +189,7 @@ def install_cosign(destination: Path) -> Path:
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
     require(arch is not None and sys.platform.startswith("linux"), "no pinned Cosign for this platform")
     url = f"https://github.com/sigstore/cosign/releases/download/{COSIGN_RELEASE}/cosign-linux-{arch}"
-    last: Exception | None = None
+    last: object = None
     for attempt in range(ATTEMPTS):
         try:
             # The release asset redirects to GitHub's object store; the pinned
@@ -173,14 +197,15 @@ def install_cosign(destination: Path) -> Path:
             with urllib.request.urlopen(url, timeout=120) as response:  # noqa: S310
                 require(response.geturl().startswith("https://"), "Cosign download left HTTPS")
                 data = response.read(MAX_COSIGN_BYTES + 1)
-            break
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            require(len(data) <= MAX_COSIGN_BYTES, "Cosign download is too large")
+            if hashlib.sha256(data).hexdigest() == COSIGN_SHA256[arch]:
+                break
+            last = "the download does not match its pin"  # a truncated transfer retries
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
             last = error
-            time.sleep(5 * (attempt + 1))
+        time.sleep(5 * (attempt + 1))
     else:
-        raise Refused(f"cannot download Cosign: {last}")
-    require(len(data) <= MAX_COSIGN_BYTES, "Cosign download is too large")
-    require(hashlib.sha256(data).hexdigest() == COSIGN_SHA256[arch], "Cosign download does not match its pin")
+        raise Refused(f"Cosign download does not match its pin or failed: {last}")
     destination.mkdir(parents=True, exist_ok=True)
     binary = destination / "cosign"
     binary.write_bytes(data)
@@ -218,7 +243,7 @@ def verify_attestation(document: bytes, nonce: str, now: dt.datetime) -> dict[st
     payload = cbor2.loads(payload_bytes)
     require(isinstance(payload, dict), "attestation payload is not a map")
     require(payload.get("digest") == "SHA384", "attestation digest is not SHA384")
-    require(payload.get("nonce") == nonce.encode(), "attestation nonce mismatch")
+    alarm_unless(payload.get("nonce") == nonce.encode(), "attestation nonce mismatch")
 
     leaf = x509.load_der_x509_certificate(payload["certificate"])
     bundle = payload.get("cabundle") or []
@@ -226,18 +251,24 @@ def verify_attestation(document: bytes, nonce: str, now: dt.datetime) -> dict[st
     chain = [x509.load_der_x509_certificate(item) for item in bundle]
     root = x509.load_pem_x509_certificate(pinned(NITRO_ROOT, NITRO_ROOT_SHA256))
     # cabundle runs root first; it must start with the pinned root itself.
-    require(chain[0].fingerprint(hashes.SHA256()) == root.fingerprint(hashes.SHA256()),
-            "attestation CA bundle does not start at the AWS Nitro root")
+    alarm_unless(chain[0].fingerprint(hashes.SHA256()) == root.fingerprint(hashes.SHA256()),
+                 "attestation CA bundle does not start at the AWS Nitro root")
     issuers = chain
     children = chain[1:] + [leaf]
     for parent, child in zip(issuers, children, strict=True):
         key = parent.public_key()
         require(isinstance(key, ec.EllipticCurvePublicKey), "Nitro chain key is not EC")
-        require(child.issuer == parent.subject, "Nitro certificate chain is out of order")
+        alarm_unless(child.issuer == parent.subject, "Nitro certificate chain is out of order")
+        try:
+            constraints = parent.extensions.get_extension_for_class(x509.BasicConstraints).value
+            usage = parent.extensions.get_extension_for_class(x509.KeyUsage).value
+        except x509.ExtensionNotFound as error:
+            raise Alarm("Nitro issuer certificate lacks CA constraints") from error
+        alarm_unless(constraints.ca and usage.key_cert_sign, "Nitro issuer certificate is not a CA")
         try:
             key.verify(child.signature, child.tbs_certificate_bytes, ec.ECDSA(child.signature_hash_algorithm))
         except InvalidSignature as error:
-            raise Refused("Nitro certificate chain does not verify") from error
+            raise Alarm("Nitro certificate chain does not verify") from error
     for cert in [root, *chain[1:], leaf]:
         require(cert.not_valid_before_utc <= now <= cert.not_valid_after_utc,
                 "Nitro certificate outside its validity window")
@@ -249,7 +280,7 @@ def verify_attestation(document: bytes, nonce: str, now: dt.datetime) -> dict[st
     try:
         leaf_key.verify(encode_dss_signature(r, s), structure, ec.ECDSA(hashes.SHA384()))
     except InvalidSignature as error:
-        raise Refused("attestation signature does not verify") from error
+        raise Alarm("attestation signature does not verify") from error
 
     pcrs = payload.get("pcrs")
     require(isinstance(pcrs, dict), "attestation has no PCRs")
@@ -263,6 +294,7 @@ def verify_attestation(document: bytes, nonce: str, now: dt.datetime) -> dict[st
 
 def live_measurements(samples: int = SAMPLES) -> list[dict[str, str]]:
     """Distinct PCR sets the front presents across a few fresh attestations."""
+    require(samples >= 1, "at least one attestation sample is required")
     seen: dict[str, dict[str, str]] = {}
     for _ in range(samples):
         nonce = str(uuid.uuid4())
@@ -343,8 +375,9 @@ def check_bundle(raw: bytes) -> dict[str, Any]:
     entry = entries[0]
     require(isinstance(entry, dict), "log entry is not an object")
     require(entry.get("kindVersion") == REKOR_KIND_VERSION, "log entry is not Rekor v2 hashedrekord 0.0.2")
-    require("integratedTime" not in entry and "inclusionPromise" not in entry,
-            "log entry carries Rekor v1 fields")
+    # Exactly the Rekor v2 members: no integrated time or inclusion promise in
+    # either JSON spelling Cosign accepts.
+    require(set(entry) == LOG_ENTRY_MEMBERS, "log entry carries members other than Rekor v2's")
 
     envelope = bundle["dsseEnvelope"]
     require(isinstance(envelope, dict) and set(envelope) == {"payload", "payloadType", "signatures"},
@@ -359,7 +392,7 @@ def check_bundle(raw: bytes) -> dict[str, Any]:
     try:
         key.verify(signature, signed, ec.ECDSA(hashes.SHA384()))
     except InvalidSignature as error:
-        raise Refused("DSSE signature does not verify with the pinned production key") from error
+        raise Alarm("DSSE signature does not verify with the pinned production key") from error
 
     body_bytes = b64(entry.get("canonicalizedBody"), "log entry body")
     body = strict_json(body_bytes)
@@ -368,14 +401,14 @@ def check_bundle(raw: bytes) -> dict[str, Any]:
     spec = (body.get("spec") or {}).get("hashedRekordV002") or {}
     data = spec.get("data") or {}
     verifier = (spec.get("signature") or {}).get("verifier") or {}
-    require(data.get("algorithm") == "SHA2_384"
-            and b64(data.get("digest"), "logged digest") == hashlib.sha384(signed).digest(),
-            "log entry does not bind this DSSE payload")
-    require(b64((spec.get("signature") or {}).get("content"), "logged signature") == signature,
-            "log entry does not bind this signature")
-    require(verifier.get("keyDetails") == KEY_DETAILS
-            and b64((verifier.get("publicKey") or {}).get("rawBytes"), "logged key") == der,
-            "log entry does not bind the pinned production key")
+    alarm_unless(data.get("algorithm") == "SHA2_384"
+                 and b64(data.get("digest"), "logged digest") == hashlib.sha384(signed).digest(),
+                 "log entry does not bind this DSSE payload")
+    alarm_unless(b64((spec.get("signature") or {}).get("content"), "logged signature") == signature,
+                 "log entry does not bind this signature")
+    alarm_unless(verifier.get("keyDetails") == KEY_DETAILS
+                 and b64((verifier.get("publicKey") or {}).get("rawBytes"), "logged key") == der,
+                 "log entry does not bind the pinned production key")
 
     proof = entry.get("inclusionProof")
     require(isinstance(proof, dict), "log entry has no inclusion proof")
@@ -384,12 +417,12 @@ def check_bundle(raw: bytes) -> dict[str, Any]:
     tree_size = int(proof.get("treeSize", 0))
     root = b64(proof.get("rootHash"), "inclusion root")
     hashes_ = [b64(item, "inclusion proof hash") for item in proof.get("hashes") or []]
-    require(merkle_root(log_index, tree_size, body_bytes, hashes_) == root,
-            "inclusion proof does not reach its root")
+    alarm_unless(merkle_root(log_index, tree_size, body_bytes, hashes_) == root,
+                 "inclusion proof does not reach its root")
     checkpoint = ((proof.get("checkpoint") or {}).get("envelope") or "").split("\n")
-    require(len(checkpoint) >= 5 and checkpoint[1] == str(tree_size)
-            and checkpoint[2] == base64.b64encode(root).decode() and checkpoint[3] == "",
-            "checkpoint does not commit to the proven root")
+    alarm_unless(len(checkpoint) >= 5 and checkpoint[1] == str(tree_size)
+                 and checkpoint[2] == base64.b64encode(root).decode() and checkpoint[3] == "",
+                 "checkpoint does not commit to the proven root")
     origin = checkpoint[0]
 
     statement = strict_json(payload)
@@ -410,9 +443,9 @@ def check_statement(statement: Any, live: dict[str, str]) -> dict[str, Any]:
             and set(subject["digest"]) == {"sha256"}, "statement subject is not one image.eif digest")
     predicate = statement.get("predicate")
     require(isinstance(predicate, dict), "statement has no predicate")
-    require(predicate.get("environment") == ENVIRONMENT, "statement does not approve production")
+    alarm_unless(predicate.get("environment") == ENVIRONMENT, "statement does not approve production")
     source = predicate.get("source") or {}
-    require(source.get("repository") == MAPLE_REPOSITORY, "statement source is not Maple's repository")
+    alarm_unless(source.get("repository") == MAPLE_REPOSITORY, "statement source is not Maple's repository")
     require(isinstance(source.get("commit"), str) and HEX40.fullmatch(source["commit"]),
             "statement source commit is malformed")
     measurements = predicate.get("measurements")
@@ -421,7 +454,7 @@ def check_statement(statement: Any, live: dict[str, str]) -> dict[str, Any]:
     for name in ("PCR0", "PCR1", "PCR2"):
         require(isinstance(measurements[name], str) and HEX96.fullmatch(measurements[name]),
                 f"statement {name} is malformed")
-        require(measurements[name] == live[name], f"statement {name} does not match the live front")
+        alarm_unless(measurements[name] == live[name], f"statement {name} does not match the live front")
     build = predicate.get("build") or {}
     return {
         "pcr0": live["PCR0"],
@@ -451,13 +484,19 @@ def _flip(text: str, position: int) -> str:
 
 def controls(raw: bytes) -> dict[str, bytes]:
     """Copies Cosign must reject, each breaking one property it is trusted to
-    check: the signed payload, the timestamp, the inclusion proof and the
-    log's checkpoint signature. A Cosign that accepts any of them is not
-    verifying that property, so the check fails rather than pass vacuously."""
+    check: the signed payload, the presence and the signature of the
+    timestamp, the inclusion proof and the log's checkpoint signature. A
+    Cosign that accepts any of them is not verifying that property, so the
+    check fails rather than pass vacuously."""
     out = {"payload": tampered(raw)}
     bundle = json.loads(raw)
     bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"] = []
     out["timestamp"] = json.dumps(bundle).encode()
+    bundle = json.loads(raw)
+    token = bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"][0]
+    # The TSA's ECDSA signature is the token's last DER element.
+    token["signedTimestamp"] = _flip(token["signedTimestamp"], len(token["signedTimestamp"]) - 12)
+    out["timestamp signature"] = json.dumps(bundle).encode()
     bundle = json.loads(raw)
     proof = bundle["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
     proof["hashes"][0] = _flip(proof["hashes"][0], 10)
@@ -474,7 +513,20 @@ def controls(raw: bytes) -> dict[str, bytes]:
     return out
 
 
-def cosign_verify(cosign: str, bundle: Path, digest: str) -> subprocess.CompletedProcess[str]:
+def round_trip(raw: bytes) -> bytes:
+    """The bundle re-serialized as the controls are, which Cosign must accept:
+    proof that the controls fail for what they break, not for the encoding."""
+    return json.dumps(json.loads(raw)).encode()
+
+
+def cosign_env(home: Path) -> dict[str, str]:
+    env = {name: os.environ[name] for name in COSIGN_ENV_PASSTHROUGH if name in os.environ}
+    env.setdefault("PATH", "/usr/bin:/bin")
+    env["HOME"] = str(home)  # a fresh TUF cache under the check's own directory
+    return env
+
+
+def cosign_verify(cosign: str, bundle: Path, digest: str, home: Path) -> subprocess.CompletedProcess[str]:
     # Sigstore's trusted root comes from Cosign's TUF client, anchored in the
     # pinned binary, so a new Rekor v2 shard or timestamp authority does not
     # need a change here. The EIF is not public, so the subject is checked by
@@ -489,7 +541,7 @@ def cosign_verify(cosign: str, bundle: Path, digest: str) -> subprocess.Complete
             "--digest", digest,
             "--digestAlg", "sha256",
         ],
-        capture_output=True, text=True, timeout=120, check=False,
+        capture_output=True, text=True, timeout=120, check=False, env=cosign_env(home),
     )
 
 
@@ -503,18 +555,28 @@ def check(cosign: str, samples: int = SAMPLES) -> dict[str, Any]:
         facts = check_bundle(raw)
         statement = check_statement(facts["statement"], live)
         with tempfile.TemporaryDirectory() as tmp:
-            good = Path(tmp) / "bundle.json"
-            good.write_bytes(raw)
-            verified = cosign_verify(cosign, good, statement["eif_sha256"])
-            require(verified.returncode == 0,
-                    "cosign rejected the bundle: " + (verified.stderr or verified.stdout).strip()[-800:])
+            home = Path(tmp) / "home"
+            home.mkdir()
+
+            def accepts(copy: bytes, what: str, digest: str = statement["eif_sha256"], home: Path = home) -> None:
+                path = home.parent / "bundle.json"
+                path.write_bytes(copy)
+                verified = cosign_verify(cosign, path, digest, home)
+                require(verified.returncode == 0,
+                        f"cosign rejected {what}: " + (verified.stderr or verified.stdout).strip()[-800:])
+
+            accepts(raw, "the bundle")
             for name, copy in controls(raw).items():
                 bad = Path(tmp) / "control.json"
                 bad.write_bytes(copy)
-                rejected = cosign_verify(cosign, bad, statement["eif_sha256"])
-                require(rejected.returncode != 0,
-                        f"cosign accepted a bundle with a broken {name}; the check proves nothing")
+                rejected = cosign_verify(cosign, bad, statement["eif_sha256"], home)
+                alarm_unless(rejected.returncode != 0,
+                             f"cosign accepted a bundle with a broken {name}; the check proves nothing")
+            # Last, so a Cosign or network failure partway through cannot pass
+            # for the rejections above.
+            accepts(round_trip(raw), "the re-serialized bundle")
         results.append({**statement, "bundle": url, "log": facts["log"], "log_index": facts["log_index"]})
+    require(results, "no live front was checked")
     return {"status": "verified", "checked_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "fronts": results}
 
@@ -526,15 +588,44 @@ def gh(*args: str) -> bytes:
     return subprocess.run(["gh", *args], capture_output=True, check=True, timeout=120).stdout
 
 
-def open_issue() -> dict[str, Any] | None:
+def open_issue(title: str) -> dict[str, Any] | None:
     rows = strict_json(gh("issue", "list", "--repo", ISSUE_REPOSITORY, "--state", "open",
-                          "--search", f"{ISSUE_TITLE} in:title", "--json", "number,title"))
-    return next((row for row in rows if row["title"] == ISSUE_TITLE), None)
+                          "--search", f"{title} in:title", "--json", "number,title"))
+    return next((row for row in rows if row["title"] == title), None)
+
+
+def last_reason(number: int) -> str:
+    issue = strict_json(gh("issue", "view", str(number), "--repo", ISSUE_REPOSITORY, "--json", "body,comments"))
+    comments = issue.get("comments") or []
+    return str(comments[-1].get("body", "") if comments else issue.get("body", ""))
+
+
+def fenced(reason: str) -> str:
+    fence = "`" * 3
+    return f"{fence}text\n" + reason.replace(fence, "'" * 3) + f"\n{fence}"
+
+
+ISSUE_BODY = (
+    "The scheduled check of Maple's Sigstore release statement for the live Maple front failed "
+    "(tools/maple_release_statement.py, docs/providers/maple.md). Serving trust is unchanged: "
+    "gateways still accept only measurements in Maple's signed production history or our reproduced "
+    "pin. This issue closes itself when the check passes again.\n\n"
+    "Likely causes, in order: Maple deployed a front before publishing its statement; Maple rotated its "
+    "Production approval key (review and re-pin tools/maple-release-production.pem); Sigstore or Maple's "
+    "attestation host is unreachable.\n"
+)
+ALARM_BODY = (
+    "The scheduled check of Maple's Sigstore release statement found evidence that does not verify, or "
+    "a statement for other measurements than the live Maple front (tools/maple_release_statement.py, "
+    "docs/providers/maple.md). This is a security event: investigate before anything else. It does not "
+    "close itself; close it by hand once explained. Serving trust is unchanged.\n"
+)
 
 
 def report(result: dict[str, Any], run_url: str) -> str:
-    issue = open_issue()
     if result.get("status") == "verified":
+        # A security alarm stays open for a human; only the outage issue closes.
+        issue = open_issue(ISSUE_TITLE)
         if issue is None:
             return "passing; no open issue"
         fronts = ", ".join(f"{row['pcr0'][:16]}… (log index {row['log_index']})" for row in result["fronts"])
@@ -542,23 +633,34 @@ def report(result: dict[str, Any], run_url: str) -> str:
            "--comment", f"Passing again: {fronts}. {run_url}")
         return f"closed #{issue['number']}"
     reason = str(result.get("reason") or "unknown failure")[:2000]
+    title, body = (ALARM_TITLE, ALARM_BODY) if result.get("alarm") else (ISSUE_TITLE, ISSUE_BODY)
+    issue = open_issue(title)
     if issue is not None:
+        # Comment when the reason changes, not on every run of a long outage.
+        if fenced(reason) in last_reason(issue["number"]):
+            return f"#{issue['number']} already records this reason"
         gh("issue", "comment", str(issue["number"]), "--repo", ISSUE_REPOSITORY,
-           "--body", f"Still failing: `{reason}`\n\n{run_url}")
+           "--body", f"Now failing with:\n\n{fenced(reason)}\n\n{run_url}")
         return f"commented on #{issue['number']}"
-    body = (
-        "The scheduled check of Maple's Sigstore release statement for the live Maple front failed "
-        "(tools/maple_release_statement.py, docs/providers/maple.md). Serving trust is unchanged: "
-        "gateways still accept only measurements in Maple's signed production history or our reproduced "
-        "pin. This issue closes itself when the check passes again.\n\n"
-        f"Reason: `{reason}`\n\nRun: {run_url}\n\n"
-        "Likely causes, in order: Maple deployed a front before publishing its statement; Maple rotated its "
-        "Production approval key (review and re-pin tools/maple-release-production.pem); Sigstore or Maple's "
-        "attestation host is unreachable. A statement that names other measurements than the live front, "
-        "or a signature that does not verify, is a security event: stop and investigate.\n"
-    )
-    return gh("issue", "create", "--repo", ISSUE_REPOSITORY, "--title", ISSUE_TITLE,
-              "--body", body).decode().strip()
+    return gh("issue", "create", "--repo", ISSUE_REPOSITORY, "--title", title,
+              "--body", f"{body}\nReason:\n\n{fenced(reason)}\n\nRun: {run_url}\n").decode().strip()
+
+
+def workflow_escape(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def run_check(cosign: str, samples: int) -> dict[str, Any]:
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    try:
+        return check(cosign, samples)
+    except Refused as error:
+        return {"status": "failed", "alarm": isinstance(error, Alarm), "reason": str(error), "checked_at": now}
+    except Exception as error:  # noqa: BLE001
+        # Anything unexpected still fails the run with its reason, rather than
+        # without a result file.
+        return {"status": "failed", "alarm": False, "reason": f"{type(error).__name__}: {error}",
+                "checked_at": now}
 
 
 def main() -> None:
@@ -575,20 +677,11 @@ def main() -> None:
     rep.add_argument("--run-url", required=True)
     args = parser.parse_args()
     if args.command == "check":
-        try:
-            result = check(args.cosign, args.samples)
-        except Refused as error:
-            result = {"status": "failed", "reason": str(error),
-                      "checked_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds")}
-        except (ValueError, KeyError, TypeError, IndexError, AttributeError, subprocess.SubprocessError) as error:
-            # A malformed response that slipped past a shape check still fails
-            # the run with its reason rather than without a result file.
-            result = {"status": "failed", "reason": f"{type(error).__name__}: {error}",
-                      "checked_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds")}
+        result = run_check(args.cosign, args.samples)
         args.output.write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2))
         if result["status"] != "verified":
-            print(f"::error title=Maple release statement::{result['reason']}")
+            print(f"::error title=Maple release statement::{workflow_escape(result['reason'])}")
             sys.exit(1)
         return
     if args.command == "install-cosign":

@@ -69,10 +69,99 @@ class Attestation(unittest.TestCase):
         with self.assertRaisesRegex(m.Refused, "signature does not verify"):
             m.verify_attestation(altered, nonce, at)
 
+    def rebuilt(self, mutate):
+        import cbor2
+
+        document, nonce, at = attestation()
+        protected, unprotected, payload, signature = cbor2.loads(document)
+        fields = cbor2.loads(payload)
+        mutate(fields)
+        return cbor2.dumps([protected, unprotected, cbor2.dumps(fields), signature]), nonce, at
+
+    def test_a_ca_bundle_not_starting_at_the_root_is_an_alarm(self):
+        document, nonce, at = self.rebuilt(lambda f: f.update(cabundle=f["cabundle"][1:]))
+        with self.assertRaisesRegex(m.Alarm, "does not start at the AWS Nitro root"):
+            m.verify_attestation(document, nonce, at)
+
+    def test_an_out_of_order_chain_is_an_alarm(self):
+        def swap(fields):
+            bundle = fields["cabundle"]
+            bundle[1], bundle[2] = bundle[2], bundle[1]
+        document, nonce, at = self.rebuilt(swap)
+        with self.assertRaisesRegex(m.Alarm, "out of order"):
+            m.verify_attestation(document, nonce, at)
+
     def test_garbage_is_refused(self):
         _, nonce, at = attestation()
         with self.assertRaises(m.Refused):
             m.verify_attestation(b"\xff\x00", nonce, at)
+
+
+def synthetic_attestation(nonce, intermediate_ca=True, intermediate_constraints=True):
+    """A Nitro-shaped document under a test root, for chain rules a real AWS
+    chain cannot be re-signed to exercise. Returns (document, root_pem)."""
+    import cbor2
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from cryptography.x509.oid import NameOID
+
+    now = dt.datetime.now(dt.UTC)
+
+    def cert(name, key, issuer_name, issuer_key, ca, constraints=True):
+        builder = (x509.CertificateBuilder()
+                   .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+                   .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer_name)]))
+                   .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - dt.timedelta(hours=1)).not_valid_after(now + dt.timedelta(hours=1)))
+        if constraints:
+            builder = builder.add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+            builder = builder.add_extension(x509.KeyUsage(
+                digital_signature=not ca, content_commitment=False, key_encipherment=False, data_encipherment=False,
+                key_agreement=False, key_cert_sign=ca, crl_sign=ca, encipher_only=False, decipher_only=False),
+                critical=True)
+        return builder.sign(issuer_key, hashes.SHA384())
+
+    keys = [ec.generate_private_key(ec.SECP384R1()) for _ in range(3)]
+    root = cert("root", keys[0], "root", keys[0], True)
+    intermediate = cert("intermediate", keys[1], "root", keys[0], intermediate_ca, intermediate_constraints)
+    leaf = cert("leaf", keys[2], "intermediate", keys[1], False)
+    der = serialization.Encoding.DER
+    payload = cbor2.dumps({
+        "module_id": "test", "digest": "SHA384", "timestamp": 1, "nonce": nonce.encode(),
+        "pcrs": {0: bytes(range(48)), 1: bytes(range(1, 49)), 2: bytes(range(2, 50))},
+        "certificate": leaf.public_bytes(der),
+        "cabundle": [root.public_bytes(der), intermediate.public_bytes(der)],
+        "public_key": None, "user_data": None,
+    })
+    protected = cbor2.dumps({1: -35})
+    r, s = decode_dss_signature(keys[2].sign(cbor2.dumps(["Signature1", protected, b"", payload]),
+                                             ec.ECDSA(hashes.SHA384())))
+    document = cbor2.dumps([protected, {}, payload, r.to_bytes(48, "big") + s.to_bytes(48, "big")])
+    return document, root.public_bytes(serialization.Encoding.PEM)
+
+
+class SyntheticChain(unittest.TestCase):
+    def verify(self, **kwargs):
+        document, root_pem = synthetic_attestation("n-1", **kwargs)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "root.pem"
+            root.write_bytes(root_pem)
+            with patch.object(m, "NITRO_ROOT", root), \
+                    patch.object(m, "NITRO_ROOT_SHA256", hashlib.sha256(root_pem).hexdigest()):
+                return m.verify_attestation(document, "n-1", dt.datetime.now(dt.UTC))
+
+    def test_a_well_formed_chain_verifies(self):
+        self.assertEqual(self.verify()["PCR0"], bytes(range(48)).hex())
+
+    def test_an_issuer_that_is_not_a_ca_is_an_alarm(self):
+        with self.assertRaisesRegex(m.Alarm, "not a CA"):
+            self.verify(intermediate_ca=False)
+
+    def test_an_issuer_without_constraints_is_an_alarm(self):
+        with self.assertRaisesRegex(m.Alarm, "lacks CA constraints"):
+            self.verify(intermediate_constraints=False)
 
 
 class Bundle(unittest.TestCase):
@@ -104,8 +193,33 @@ class Bundle(unittest.TestCase):
             entries.append(copy.deepcopy(entries[0]))
         self.refuses(mutate, "exactly one log entry")
 
-    def test_rekor_v1_fields_are_refused(self):
-        self.refuses(lambda b: b["verificationMaterial"]["tlogEntries"][0].update(integratedTime="1"), "Rekor v1")
+    def test_rekor_v1_fields_are_refused_in_either_spelling(self):
+        for field in ("integratedTime", "inclusionPromise", "integrated_time", "inclusion_promise"):
+            with self.subTest(field):
+                self.refuses(lambda b, f=field: b["verificationMaterial"]["tlogEntries"][0].update({f: "1"}),
+                             "other than Rekor v2")
+
+    def test_a_bundle_signed_by_another_key_is_refused(self):
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        other = ec.generate_private_key(ec.SECP384R1())
+        bundle = load_bundle()
+        payload = base64.b64decode(bundle["dsseEnvelope"]["payload"])
+        signature = other.sign(m.pae(m.PAYLOAD_TYPE, payload), ec.ECDSA(hashes.SHA384()))
+        bundle["dsseEnvelope"]["signatures"][0]["sig"] = base64.b64encode(signature).decode()
+        # Claiming the pinned key's hint: the signature itself must fail, as
+        # an alarm.
+        with self.assertRaisesRegex(m.Alarm, "DSSE signature does not verify"):
+            m.check_bundle(encode(bundle))
+        # Naming its own key: refused as a rotation (no alarm).
+        der = other.public_key().public_bytes(serialization.Encoding.DER,
+                                              serialization.PublicFormat.SubjectPublicKeyInfo)
+        bundle["verificationMaterial"]["publicKey"]["hint"] = base64.b64encode(hashlib.sha256(der).digest()).decode()
+        with self.assertRaises(m.Refused) as caught:
+            m.check_bundle(encode(bundle))
+        self.assertNotIsInstance(caught.exception, m.Alarm)
+        self.assertIn("pinned production key", str(caught.exception))
 
     def test_missing_timestamp_is_refused(self):
         self.refuses(lambda b: b["verificationMaterial"]["timestampVerificationData"].update(rfc3161Timestamps=[]),
@@ -234,11 +348,17 @@ if not ok and "payload" in accepted:
     ok = bundle["verificationMaterial"] == good["verificationMaterial"]
 if not ok and "timestamp" in accepted:
     ok = not bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"]
+tokens, good_tokens = (b["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"]
+                       for b in (bundle, good))
+if not ok and "timestamp signature" in accepted:
+    ok = bool(tokens) and tokens != good_tokens
 proof, good_proof = (b["verificationMaterial"]["tlogEntries"][0]["inclusionProof"] for b in (bundle, good))
 if not ok and "inclusion proof" in accepted:
     ok = proof["hashes"] != good_proof["hashes"]
 if not ok and "checkpoint signature" in accepted:
     ok = proof["checkpoint"] != good_proof["checkpoint"]
+with open(os.environ["FAKE_COSIGN_LOG"] + ".env", "a") as log:
+    log.write(json.dumps(sorted(os.environ)) + "\\n")
 sys.exit(0 if ok else 1)
 """
 
@@ -254,7 +374,15 @@ class Check(unittest.TestCase):
         self.log = root / "cosign.jsonl"
         self.raw = (FIXTURES / "bundle.json").read_bytes()
         self.live = dict(statement_of(load_bundle())["predicate"]["measurements"])
-        env = {"FAKE_COSIGN_LOG": str(self.log), "FAKE_COSIGN_GOOD": str(FIXTURES / "bundle.json")}
+        env = {"FAKE_COSIGN_LOG": str(self.log), "FAKE_COSIGN_GOOD": str(FIXTURES / "bundle.json"),
+               "COSIGN_TRUSTED_ROOT": "/tmp/attacker-root.json", "COSIGN_INSECURE_IGNORE_TLOG": "true",
+               "SIGSTORE_REKOR_PUBLIC_KEY": "/tmp/attacker.pem"}
+        # The fake reads its settings from the environment, which the check
+        # deliberately does not pass on; let these through for the fake only.
+        fake_settings = ("FAKE_COSIGN_LOG", "FAKE_COSIGN_GOOD", "FAKE_COSIGN_ACCEPTS")
+        patcher = patch.object(m, "COSIGN_ENV_PASSTHROUGH", (*m.COSIGN_ENV_PASSTHROUGH, *fake_settings))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -274,7 +402,7 @@ class Check(unittest.TestCase):
         self.assertEqual(result["status"], "verified")
         self.assertEqual(self.fetched, [f"https://attestations.maple.ai/{self.live['PCR0']}.json"])
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual(len(calls), 5)  # the bundle, then four negative controls
+        self.assertEqual(len(calls), 7)  # the bundle, five negative controls, the re-serialized bundle
         for call in calls:
             self.assertEqual(call[0], "verify-blob-attestation")
             self.assertEqual(call[call.index("--key") + 1], str(m.PRODUCTION_KEY))
@@ -282,21 +410,56 @@ class Check(unittest.TestCase):
             self.assertIn("--use-signed-timestamps", call)
             self.assertNotIn("--insecure-ignore-tlog", call)
             self.assertEqual(call[call.index("--digest") + 1], result["fronts"][0]["eif_sha256"])
+        for names in (json.loads(line) for line in Path(f"{self.log}.env").read_text().splitlines()):
+            self.assertFalse([n for n in names if n.startswith(("COSIGN_", "SIGSTORE_", "TUF_"))], names)
+            self.assertIn("HOME", names)
+
+    def test_cosign_gets_a_fresh_home_not_the_runner_home(self):
+        env = m.cosign_env(Path("/check/home"))
+        self.assertEqual(env["HOME"], "/check/home")
+        self.assertNotIn("COSIGN_TRUSTED_ROOT", env)
+
+    def test_zero_samples_cannot_pass(self):
+        with patch.object(m, "live_measurements", lambda samples: []):
+            with self.assertRaisesRegex(m.Refused, "no live front"):
+                m.check(str(self.cosign), samples=0)
 
     def test_a_cosign_that_skips_any_property_proves_nothing(self):
-        for name in ("payload", "timestamp", "inclusion proof", "checkpoint signature"):
+        for name in ("payload", "timestamp", "timestamp signature", "inclusion proof", "checkpoint signature"):
             with self.subTest(name), patch.dict(os.environ, {"FAKE_COSIGN_ACCEPTS": name}):
-                with self.assertRaisesRegex(m.Refused, f"broken {name}"):
+                with self.assertRaisesRegex(m.Alarm, f"broken {name}"):
                     m.check(str(self.cosign))
+
+    def test_a_cosign_that_rejects_the_reserialized_bundle_fails(self):
+        # Rejections only count if Cosign still accepts the original, encoded
+        # the way the controls are, after them.
+        real = m.cosign_verify
+        calls = []
+
+        def flaky(cosign, bundle, digest, home):
+            calls.append(bundle)
+            result = real(cosign, bundle, digest, home)
+            if len(calls) == 7:
+                result.returncode = 1
+            return result
+
+        with patch.object(m, "cosign_verify", flaky):
+            with self.assertRaisesRegex(m.Refused, "re-serialized"):
+                m.check(str(self.cosign))
 
     def test_each_control_breaks_only_its_property(self):
         good = load_bundle()
         copies = {name: json.loads(raw) for name, raw in m.controls(encode(good)).items()}
         self.assertNotEqual(copies["payload"]["dsseEnvelope"], good["dsseEnvelope"])
         self.assertEqual(copies["payload"]["verificationMaterial"], good["verificationMaterial"])
-        for name in ("timestamp", "inclusion proof", "checkpoint signature"):
+        for name in ("timestamp", "timestamp signature", "inclusion proof", "checkpoint signature"):
             self.assertEqual(copies[name]["dsseEnvelope"], good["dsseEnvelope"], name)
             self.assertNotEqual(copies[name]["verificationMaterial"], good["verificationMaterial"], name)
+        token = copies["timestamp signature"]["verificationMaterial"]["timestampVerificationData"]
+        good_token = good["verificationMaterial"]["timestampVerificationData"]
+        self.assertEqual(len(token["rfc3161Timestamps"]), 1)
+        self.assertNotEqual(token, good_token)
+        self.assertEqual(json.loads(m.round_trip(encode(good))), good)
         checkpoint = copies["checkpoint signature"]["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
         good_checkpoint = good["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
         self.assertEqual(checkpoint["hashes"], good_checkpoint["hashes"])
@@ -334,22 +497,28 @@ class Check(unittest.TestCase):
 
 
 class Report(unittest.TestCase):
-    def run_report(self, result, issue):
+    def run_report(self, result, issue, last=""):
         calls = []
 
         def gh(*args):
             calls.append(args)
             if args[:2] == ("issue", "list"):
-                return json.dumps([issue] if issue else []).encode()
+                title = args[args.index("--search") + 1].removesuffix(" in:title")
+                return json.dumps([issue] if issue and title.startswith(issue["title"][:20]) else []).encode()
+            if args[:2] == ("issue", "view"):
+                return json.dumps({"body": "body", "comments": [{"body": last}] if last else []}).encode()
             return b"https://github.com/Lore-Hex/quill-cloud-proxy/issues/1\n"
 
         with patch.object(m, "gh", gh):
             m.report(result, "https://run")
-        return [call[:2] for call in calls if call[:2] != ("issue", "list")], calls
+        actions = [call[:2] for call in calls if call[:2] not in {("issue", "list"), ("issue", "view")}]
+        return actions, calls
 
     passing = {"status": "verified", "fronts": [{"pcr0": "ab" * 48, "log_index": 7}]}
-    failing = {"status": "failed", "reason": "statement PCR0 does not match the live front"}
+    failing = {"status": "failed", "alarm": False, "reason": "https://attestations.maple.ai/x.json returned 404"}
+    alarming = {"status": "failed", "alarm": True, "reason": "statement PCR1 does not match the live front"}
     issue = {"number": 5, "title": m.ISSUE_TITLE}
+    alarm_issue = {"number": 6, "title": m.ALARM_TITLE}
 
     def test_passing_with_no_issue_does_nothing(self):
         self.assertEqual(self.run_report(self.passing, None)[0], [])
@@ -357,18 +526,151 @@ class Report(unittest.TestCase):
     def test_passing_closes_the_open_issue(self):
         self.assertEqual(self.run_report(self.passing, self.issue)[0], [("issue", "close")])
 
+    def test_passing_never_closes_a_security_alarm(self):
+        self.assertEqual(self.run_report(self.passing, self.alarm_issue)[0], [])
+
     def test_failing_opens_one_issue(self):
         actions, calls = self.run_report(self.failing, None)
         self.assertEqual(actions, [("issue", "create")])
         created = next(call for call in calls if call[:2] == ("issue", "create"))
         self.assertIn(m.ISSUE_TITLE, created)
+        self.assertIn(m.fenced(self.failing["reason"]), created[created.index("--body") + 1])
 
-    def test_failing_again_comments_instead_of_duplicating(self):
-        self.assertEqual(self.run_report(self.failing, self.issue)[0], [("issue", "comment")])
+    def test_an_alarm_opens_the_security_issue(self):
+        actions, calls = self.run_report(self.alarming, self.issue)
+        self.assertEqual(actions, [("issue", "create")])
+        created = next(call for call in calls if call[:2] == ("issue", "create"))
+        self.assertIn(m.ALARM_TITLE, created)
+        self.assertIn("does not close itself", created[created.index("--body") + 1])
+
+    def test_a_new_reason_comments_on_the_open_issue(self):
+        self.assertEqual(self.run_report(self.failing, self.issue, last="old")[0], [("issue", "comment")])
+
+    def test_the_same_reason_does_not_comment_every_run(self):
+        last = f"Now failing with:\n\n{m.fenced(self.failing['reason'])}\n\nhttps://run"
+        self.assertEqual(self.run_report(self.failing, self.issue, last=last)[0], [])
 
     def test_a_similarly_titled_issue_is_not_ours(self):
         other = {"number": 9, "title": m.ISSUE_TITLE + " (old)"}
         self.assertEqual(self.run_report(self.failing, other)[0], [("issue", "create")])
+
+    def test_reasons_cannot_break_out_of_their_fence(self):
+        self.assertNotIn("```", m.fenced("a ``` b")[7:-4])
+
+
+class Main(unittest.TestCase):
+    def run_main(self, outcome):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        output = Path(temp.name) / "result.json"
+
+        def check(cosign, samples):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        argv = ["maple_release_statement.py", "check", "--cosign", "cosign", "--output", str(output)]
+        code = 0
+        with patch.object(m, "check", check), patch.object(m.sys, "argv", argv), \
+                patch("builtins.print") as printed:
+            try:
+                m.main()
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, json.loads(output.read_text()), printed
+
+    def test_a_refusal_writes_its_reason_and_fails(self):
+        code, result, _ = self.run_main(m.Refused("x returned 404"))
+        self.assertEqual((code, result["status"], result["alarm"]), (1, "failed", False))
+        self.assertEqual(result["reason"], "x returned 404")
+
+    def test_an_alarm_is_marked(self):
+        code, result, _ = self.run_main(m.Alarm("statement PCR2 does not match the live front"))
+        self.assertEqual((code, result["alarm"]), (1, True))
+
+    def test_an_unexpected_error_still_writes_a_result(self):
+        code, result, _ = self.run_main(RecursionError("deep"))
+        self.assertEqual((code, result["status"], result["reason"]), (1, "failed", "RecursionError: deep"))
+
+    def test_the_workflow_error_line_is_escaped(self):
+        _, _, printed = self.run_main(m.Refused("cosign rejected the bundle: line one\nline two 100%"))
+        line = next(c.args[0] for c in printed.call_args_list if str(c.args[0]).startswith("::error"))
+        self.assertNotIn("\n", line)
+        self.assertIn("line one%0Aline two 100%25", line)
+
+    def test_a_pass_exits_zero(self):
+        code, result, _ = self.run_main({"status": "verified", "fronts": [{"pcr0": "ab"}]})
+        self.assertEqual((code, result["status"]), (0, "verified"))
+
+
+class Fetch(unittest.TestCase):
+    class Opener:
+        def __init__(self, outcomes):
+            self.outcomes = list(outcomes)
+            self.calls = 0
+
+        def open(self, request, timeout):
+            self.calls += 1
+            outcome = self.outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            body = outcome
+
+            class Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def read(self, limit):
+                    return body[:limit]
+
+            return Response()
+
+    def fetch(self, outcomes, limit=10):
+        opener = self.Opener(outcomes)
+        handlers = []
+
+        def build(*args):
+            handlers.extend(args)
+            return opener
+
+        with patch.object(m.urllib.request, "build_opener", build), patch.object(m.time, "sleep"):
+            try:
+                return m.fetch("https://attestations.maple.ai/x.json", limit), opener, handlers
+            except m.Refused as error:
+                return error, opener, handlers
+
+    def http_error(self, code):
+        return m.urllib.error.HTTPError("https://attestations.maple.ai/x.json", code, "x", {}, None)
+
+    def test_redirects_are_refused(self):
+        _, _, handlers = self.fetch([b"ok"])
+        self.assertIn(m.NoRedirect, handlers)
+        with self.assertRaisesRegex(m.Refused, "redirect"):
+            m.NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://elsewhere")
+
+    def test_an_oversize_body_is_refused(self):
+        error, _, _ = self.fetch([b"x" * 11])
+        self.assertIn("larger than 10 bytes", str(error))
+
+    def test_404_is_not_retried(self):
+        error, opener, _ = self.fetch([self.http_error(404)])
+        self.assertEqual((opener.calls, "404" in str(error)), (1, True))
+
+    def test_server_errors_are_retried_then_fail(self):
+        error, opener, _ = self.fetch([self.http_error(503)] * m.ATTEMPTS)
+        self.assertEqual(opener.calls, m.ATTEMPTS)
+        self.assertIn("cannot fetch", str(error))
+
+    def test_a_transient_error_then_success(self):
+        body, opener, _ = self.fetch([self.http_error(502), b"ok"])
+        self.assertEqual((body, opener.calls), (b"ok", 2))
+
+    def test_plain_http_is_refused(self):
+        with self.assertRaisesRegex(m.Refused, "non-HTTPS"):
+            m.fetch("http://attestations.maple.ai/x.json", 10)
 
 
 class Wiring(unittest.TestCase):
@@ -392,7 +694,8 @@ class Wiring(unittest.TestCase):
         self.assertIn('--cosign "$RUNNER_TEMP/cosign/cosign"', check["run"])
         report = next(s for s in steps if "maple_release_statement.py report" in s.get("run", ""))
         self.assertIn("always()", report["if"])
-        self.assertIn("pull_request", report["if"])
+        self.assertIn("github.event_name != 'pull_request'", report["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", report["if"])
         self.assertEqual(check.get("id"), "check")
 
     def test_cosign_is_a_patched_3x_pinned_to_the_release_checksums(self):
@@ -437,9 +740,10 @@ class InstallCosign(unittest.TestCase):
         binary = self.install(b"pinned", "GitVersion:    v3.1.4\n")
         self.assertEqual(binary.read_bytes(), b"pinned")
 
-    def test_other_bytes_are_refused(self):
-        with self.assertRaisesRegex(m.Refused, "does not match its pin"):
-            self.install(b"other", "GitVersion:    v3.1.4\n")
+    def test_other_bytes_are_refused_after_retries(self):
+        with patch.object(m.time, "sleep"):
+            with self.assertRaisesRegex(m.Refused, "does not match its pin"):
+                self.install(b"other", "GitVersion:    v3.1.4\n")
 
     def test_other_reported_release_is_refused(self):
         with self.assertRaisesRegex(m.Refused, "pinned release"):

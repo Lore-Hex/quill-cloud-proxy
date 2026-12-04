@@ -226,8 +226,8 @@ Every `Verify Maple release` run (every 30 minutes) also runs the
 credentials and runs no vendor code:
 
 1. It takes three fresh attestations from `enclave.trymaple.ai` with its own
-   nonces, and verifies each COSE signature, certificate chain and validity
-   window to the pinned AWS Nitro root.
+   nonces, and verifies each COSE signature, certificate chain (with CA
+   constraints) and validity window to the pinned AWS Nitro root.
 2. It fetches the bundle for every live PCR0, with redirects refused and at
    most 256 KiB (the SDK's limit).
 3. It requires Maple's evidence profile: a v0.3 bundle naming the pinned key
@@ -240,11 +240,16 @@ credentials and runs no vendor code:
    checkpoint's root.
 5. Cosign v3.1.4 (pinned by checksum) verifies the signature, the log
    checkpoint signature, the inclusion proof and the timestamp, against
-   Sigstore's trusted root from Cosign's TUF client. Cosign must also reject
-   four broken copies: one whose payload differs by one PCR digit, one with no
-   timestamp, one with a corrupted inclusion proof, and one with a corrupted
-   log checkpoint signature. These negative controls make sure the check
-   cannot pass without Cosign verifying each of those properties.
+   Sigstore's trusted root from Cosign's TUF client. Cosign runs with a
+   minimal environment, so no `COSIGN_*` setting (such as a substitute trusted
+   root) can change what it checks. It must also reject five broken copies:
+   one whose payload differs by one PCR digit, one with no timestamp, one with
+   a corrupted timestamp signature, one with a corrupted inclusion proof, and
+   one with a corrupted log checkpoint signature. Then it must accept the
+   original re-encoded the same way, so each rejection is for what the copy
+   breaks rather than for its encoding or a failure partway through. These
+   controls make sure the check cannot pass without Cosign verifying each of
+   those properties.
 6. The statement must name production, Maple's repository and exactly the
    live PCR0, PCR1 and PCR2.
 
@@ -255,9 +260,13 @@ copy. A key rotation fails the check closed until the new key is reviewed and
 pinned.
 
 When the check fails, the job opens one issue, "Maple release statement check
-failing". Later failures comment on it, and the first pass closes it. The
-issue lists the likely causes. A statement that names other measurements than
-the live front, or a signature that does not verify, is a security event.
+failing". It comments when the reason changes, and the first pass closes it.
+The issue lists the likely causes: an outage, a statement published late, or a
+key rotation. A failure that is evidence of tampering instead opens "Maple
+release statement security alarm", which never closes itself. Such failures
+include a forged or replayed attestation, a signature, log binding or
+inclusion proof that does not verify, a statement for other measurements, or
+a Cosign that accepts broken evidence.
 Enforcing the statement (for example, requiring one before a front is accepted)
 should wait until Maple's own clients enforce it.
 
