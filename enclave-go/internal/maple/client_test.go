@@ -70,6 +70,19 @@ func TestErgoCacheIsolation(t *testing.T) {
 	}
 }
 
+func TestInklingUncensoredCacheIsolation(t *testing.T) {
+	const model = InklingUncensoredModel
+	root := modelRoot(t, model, "workspace-a")
+	if root != modelRoot(t, model, "workspace-a") || root == modelRoot(t, model, "workspace-b") ||
+		root == modelRoot(t, ErgoModel, "workspace-a") || root == modelRoot(t, Model, "workspace-a") ||
+		modelRoot(t, model, "") == modelRoot(t, model, "") {
+		t.Fatal("Inkling cache root must be stable only within the exact model and workspace")
+	}
+	if ManagedModel("inkling-2-small") {
+		t.Fatal("shared stock Inkling is not the dedicated i02 model")
+	}
+}
+
 func TestRejectsRequestsBeforeLaunch(t *testing.T) {
 	for _, tc := range []struct {
 		key  string

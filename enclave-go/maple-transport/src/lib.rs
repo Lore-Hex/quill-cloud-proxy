@@ -11,6 +11,7 @@ pub enum ManagedModel {
     #[default]
     DeepSeek,
     Ergo,
+    InklingUncensored,
 }
 
 impl ManagedModel {
@@ -18,6 +19,7 @@ impl ManagedModel {
         match id {
             MODEL => Some(Self::DeepSeek),
             "ergo" => Some(Self::Ergo),
+            "inkling-2-small-uncensored" => Some(Self::InklingUncensored),
             _ => None,
         }
     }
@@ -26,6 +28,7 @@ impl ManagedModel {
         match self {
             Self::DeepSeek => MODEL,
             Self::Ergo => "ergo",
+            Self::InklingUncensored => "inkling-2-small-uncensored",
         }
     }
 
@@ -71,7 +74,11 @@ mod tests {
         // locations rather than the strings.
         let serving = format!("{:?}", serving_policy().unwrap());
         let history = |policy: &str| policy.matches("Url {").count();
-        for model in [super::ManagedModel::DeepSeek, super::ManagedModel::Ergo] {
+        for model in [
+            super::ManagedModel::DeepSeek,
+            super::ManagedModel::Ergo,
+            super::ManagedModel::InklingUncensored,
+        ] {
             let policy = format!("{:?}", model.policy().unwrap());
             assert_eq!(pcr0s_in(&policy), pcr0s_in(&serving), "{model:?}");
             assert_eq!(history(&policy), 1, "{model:?}");
