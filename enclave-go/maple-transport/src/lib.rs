@@ -5,9 +5,6 @@ use maple_sdk::{Pcr0Environment, Pcr0TrustPolicy};
 
 pub const BACKEND: &str = "https://enclave.trymaple.ai";
 pub const MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
-// Reproduction 47351938609, source 400b1f17994c: only this image is
-// qualified to select the dedicated i03 inference-ergo v0.2.0 worker.
-pub const ERGO_PCR0: &str = "8fb5ba923a58b45e8c796f3664f2fdb8a5d2bd607e82cdaae29ccc451edb76139a3f9532d9aae81f918c55043a6b23fc";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ManagedModel {
@@ -32,15 +29,14 @@ impl ManagedModel {
         }
     }
 
+    /// Every managed model is served by the same Maple front enclave, so each
+    /// trusts it exactly as Maple's SDK clients do: [`serving_policy`].
     pub fn policy(self) -> maple_sdk::Result<Pcr0TrustPolicy> {
-        match self {
-            Self::DeepSeek => serving_policy(),
-            Self::Ergo => Pcr0TrustPolicy::from_static_allowlist([ERGO_PCR0]),
-        }
+        serving_policy()
     }
 }
 // Independently reproduced release; identity: ../verified-release.json.
-pub const PCR0: &str = "c0963d7af8aff8b65020ffddd8ed902a881838385073fb24d0d74b8b52eca7843a0288927a9eaa76e1193ac8cf767c95";
+pub const PCR0: &str = "8fb5ba923a58b45e8c796f3664f2fdb8a5d2bd607e82cdaae29ccc451edb76139a3f9532d9aae81f918c55043a6b23fc";
 /// Maple's canonical signed production PCR history, as the SDK fetches it.
 pub const SIGNED_HISTORY_URL: &str = maple_sdk::pcr::OFFICIAL_PRODUCTION_PCR_HISTORY_URL;
 
@@ -68,14 +64,44 @@ mod tests {
     const SDK_PCR: &str = include_str!("../.vendor-sdk/src/pcr.rs");
 
     #[test]
-    fn ergo_trusts_only_the_reproduced_i03_front() {
-        let policy = format!("{:?}", super::ManagedModel::Ergo.policy().unwrap());
-        assert_eq!(
-            pcr0s_in(&policy),
-            BTreeSet::from([super::ERGO_PCR0.to_owned()])
-        );
-        assert!(!policy.contains("Url {"));
-        assert_ne!(super::ERGO_PCR0, PCR0);
+    fn every_managed_model_trusts_the_front_like_makers_sdk_clients() {
+        // One front serves every model: no model gets a narrower pin that fails
+        // closed on each Maple rotation, and none gets a wider one. Debug output
+        // orders the PCR0 set arbitrarily, so compare the sets and the history
+        // locations rather than the strings.
+        let serving = format!("{:?}", serving_policy().unwrap());
+        let history = |policy: &str| policy.matches("Url {").count();
+        for model in [super::ManagedModel::DeepSeek, super::ManagedModel::Ergo] {
+            let policy = format!("{:?}", model.policy().unwrap());
+            assert_eq!(pcr0s_in(&policy), pcr0s_in(&serving), "{model:?}");
+            assert_eq!(history(&policy), 1, "{model:?}");
+            assert!(
+                policy.contains(
+                    "/MaplePrivacyLabs/Maple/master/services/opensecret/pcrProdHistory.json"
+                ),
+                "{model:?}"
+            );
+            assert_eq!(super::ManagedModel::parse(model.id()), Some(model));
+        }
+    }
+
+    #[test]
+    fn baseline_identity_matches_its_reproduction_evidence() {
+        // tools/maple_policy.py stage rewrites the pin and evidence but not the
+        // reviewed boundary; discovery refuses a baseline whose boundary is not
+        // the one of its source, so a manual promotion must update both.
+        let release: serde_json::Value =
+            serde_json::from_str(include_str!("../verified-release.json")).unwrap();
+        let evidence = &release["evidence"];
+        for field in ["source_commit", "pcr0", "security_boundary_sha256"] {
+            assert!(
+                release[field]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "{field}"
+            );
+            assert_eq!(release[field], evidence[field], "{field}");
+        }
     }
 
     /// Every 96-hex-digit run in TEXT: the PCR0s it carries.
@@ -127,6 +153,8 @@ mod tests {
             "9d6ec6dbcdbb282aa80f48e39a497284f5b3d86a06b6a2ac401b14a43eb6632b3255d2fe82417c13109209f3b7b72bdb",
             "6eac0f156a3732f05a83de99cef6e429c8b67a43b4cea9af27b419bc3e979b4d6494e9625baff8a22327d60be235851a",
             "ada74c7aa10cbde75f83d7ec674cc4fc4a4cf9cc555e367189fbec332dffa985c6082ae4647fd50242a590bf9cd1d3f0",
+            "c0963d7af8aff8b65020ffddd8ed902a881838385073fb24d0d74b8b52eca7843a0288927a9eaa76e1193ac8cf767c95",
+            "a10b732188292a127655b1ad385fdc50faa4288386ff272512212e149d5f493fb7abe36b54672434cd93617880a61421",
         ] {
             assert_ne!(PCR0, retired);
         }
