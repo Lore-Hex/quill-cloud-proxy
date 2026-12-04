@@ -71,7 +71,7 @@ KEY_DETAILS = "PKIX_ECDSA_P384_SHA_384"
 # sdk/rust/assets/release/production/approval-key.pem). A rotation fails this
 # check closed until the new key is reviewed and pinned here.
 PRODUCTION_KEY = REPO / "tools/maple-release-production.pem"
-PRODUCTION_KEY_SHA256 = "f633c83b331482c4862450928958730d532c8e7b21d6431750648a2fd74b7f05"
+PRODUCTION_PEM_SHA256 = "f633c83b331482c4862450928958730d532c8e7b21d6431750648a2fd74b7f05"
 NITRO_ROOT = REPO / "tools/aws-nitro-root.pem"
 NITRO_ROOT_SHA256 = "6eb9688305e4bbca67f44b59c29a0661ae930f09b5945b5d1d9ae01125c8d6c0"
 MAX_BUNDLE_BYTES = 256 * 1024  # Maple's SDK limit
@@ -306,7 +306,7 @@ def production_key() -> tuple[Any, bytes]:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    key = serialization.load_pem_public_key(pinned(PRODUCTION_KEY, PRODUCTION_KEY_SHA256))
+    key = serialization.load_pem_public_key(pinned(PRODUCTION_KEY, PRODUCTION_PEM_SHA256))
     require(isinstance(key, ec.EllipticCurvePublicKey) and key.curve.name == "secp384r1",
             "pinned production key is not P-384")
     der = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -461,7 +461,7 @@ def cosign_verify(cosign: str, bundle: Path, digest: str) -> subprocess.Complete
 
 
 def check(cosign: str, samples: int = SAMPLES) -> dict[str, Any]:
-    pinned(PRODUCTION_KEY, PRODUCTION_KEY_SHA256)
+    pinned(PRODUCTION_KEY, PRODUCTION_PEM_SHA256)
     fronts = live_measurements(samples)
     results = []
     for live in fronts:

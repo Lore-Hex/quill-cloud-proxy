@@ -292,7 +292,7 @@ class Check(unittest.TestCase):
                 m.check(str(self.cosign))
 
     def test_a_rotated_production_key_fails_closed(self):
-        with patch.object(m, "PRODUCTION_KEY_SHA256", "0" * 64):
+        with patch.object(m, "PRODUCTION_PEM_SHA256", "0" * 64):
             with self.assertRaisesRegex(m.Refused, "pinned digest"):
                 m.check(str(self.cosign))
 
