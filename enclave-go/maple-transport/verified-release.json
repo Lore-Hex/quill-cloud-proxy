@@ -3,27 +3,27 @@
   "provider": "maple",
   "backend": "https://enclave.trymaple.ai",
   "model": "deepseek-v4-1-flash-1017-uncensored",
-  "source_commit": "c4b2cba57c0bd4184a2684ef999b63fb234c5f2f",
-  "approval_commit": "605e8618632ad55de54cf1e14084bbfae04f2020",
-  "pcr0": "c0963d7af8aff8b65020ffddd8ed902a881838385073fb24d0d74b8b52eca7843a0288927a9eaa76e1193ac8cf767c95",
-  "eif_sha256": "387567faabf0c4de580b719744d6f8f27d2ce6d79ccc01063ce84c7639cda99b",
+  "source_commit": "400b1f17994c815ce8a5260ffddc6419430e65ba",
+  "approval_commit": "be858c41466d0c8b3e6758d768d1788e647b3591",
+  "pcr0": "8fb5ba923a58b45e8c796f3664f2fdb8a5d2bd607e82cdaae29ccc451edb76139a3f9532d9aae81f918c55043a6b23fc",
+  "eif_sha256": "aec62660c2944b0f13d65a55f65b6232fe2afa63e3bb05044a805f654aeceb14",
   "security_boundary_sha256": "c9a7a7d95e83c31a06fa227dc009fc73251bd93cf76660ec5ac4b772310091d0",
   "history_public_key_der": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEHiUY9kFWK1GqBGzczohhwEwElXzgWLDZa9R6wBx3JOBocgSt9+UIzZlJbPDjYeGBfDUXh7Z62BG2vVsh2NgclLB5S7A2ucBBtb1wd8vSQHP8jpdPhZX1slauPgbnROIP",
   "review": "https://github.com/Lore-Hex/quill-cloud-proxy/issues/845",
   "evidence": {
-    "source_commit": "c4b2cba57c0bd4184a2684ef999b63fb234c5f2f",
-    "build_commit": "c4b2cba57c0bd4184a2684ef999b63fb234c5f2f",
-    "pcr0": "c0963d7af8aff8b65020ffddd8ed902a881838385073fb24d0d74b8b52eca7843a0288927a9eaa76e1193ac8cf767c95",
-    "security_boundary_sha256": "c9a7a7d95e83c31a06fa227dc009fc73251bd93cf76660ec5ac4b772310091d0",
+    "source_commit": "400b1f17994c815ce8a5260ffddc6419430e65ba",
+    "build_commit": "400b1f17994c815ce8a5260ffddc6419430e65ba",
+    "pcr0": "8fb5ba923a58b45e8c796f3664f2fdb8a5d2bd607e82cdaae29ccc451edb76139a3f9532d9aae81f918c55043a6b23fc",
+    "security_boundary_sha256": "4812376f332752ba4495fbd8c805c8d2ae49db9549284ba16057cca65ab22d49",
     "reproduction_verified": true,
     "provenance_verified": true,
     "history_verified": true,
     "review_only": true,
     "files": {
-      "image.eif": "387567faabf0c4de580b719744d6f8f27d2ce6d79ccc01063ce84c7639cda99b",
-      "pcr.json": "987da06b13f76682df94b5b272e6f5d9253d696faaee5970d3b30597f1c5592f",
-      "SHA256SUMS": "8e1ed7d66a0fbe5f5b132b5a4e4f935c25635819f888980a714256486c994751",
-      "handoff.json": "485334fd4cb6f7fd102595493a5258ef3da80856de09dfe056cd2c95f818b9bb"
+      "image.eif": "aec62660c2944b0f13d65a55f65b6232fe2afa63e3bb05044a805f654aeceb14",
+      "pcr.json": "f6ec45dc1d6734477f58ddd632d54bda392a2261e44d96f0adad77dfc05b23f1",
+      "SHA256SUMS": "3a856092c724762febe2e17f5fba961954d7c84223ff4e7aacfc696e1258b0e3",
+      "handoff.json": "29d1604fbb5c0df62f740a41f121553ac333c2b712437587c692abf13f231662"
     }
   }
 }

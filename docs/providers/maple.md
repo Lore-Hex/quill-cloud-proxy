@@ -1,32 +1,44 @@
 # Maple pilot qualification
 
-## Ergo release qualification (2026-12-02, re-pinned 2026-12-04)
+## Ergo release qualification (2026-12-02; serving trust 2026-12-04)
 
-The native `ergo` route uses Transport V2 and accepts exactly one front
-measurement, `ERGO_PCR0` in `enclave-go/maple-transport/src/lib.rs`.
-Unlike DeepSeek, it does not consult Maple's production history or accept
-the SDK's other production measurements. The reproduced front at
-`400b1f17994c815ce8a5260ffddc6419430e65ba` selects the dedicated
-`i03.tfinf.maple.ai` Ergo worker using its pinned v0.2.0 manifest digest
-(`8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38`).
-See the [reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/47351938609)
-and [review record](https://github.com/Lore-Hex/quill-cloud-proxy/issues/998).
+Since 2026-12-04 the native `ergo` route trusts Maple's front enclave exactly
+as the DeepSeek route does and as Maple's SDK clients do: `serving_policy()`,
+described under "Serving trust policy" below. Every managed model is served by
+the same front (`enclave.trymaple.ai`), so `ManagedModel::policy()` returns the
+same policy for each, and a unit test keeps it that way. A Maple front rotation
+is accepted once Maple signs it, instead of failing closed until we re-pin.
 
-Release history: `88526b717d92` was approved on 2026-12-02
-([reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/46799946602),
-[scoped review decision](https://github.com/Lore-Hex/quill-cloud-proxy/issues/970#issuecomment-7341613877)).
-Maple replaced that front with `400b1f17994c` on 2026-12-04, and Ergo failed
-closed until the re-pin. The worker binding (`maple_inference.rs`) is
-byte-identical between the two, and Ergo still routes only to i03 with no
-shared fallback.
+Before that, Ergo accepted exactly one reproduced front measurement. Maple's
+2026-12-04 rotation (source `400b1f17994c`) took the route down from about
+07:00Z until the re-pin (#999), and the operator then chose signed-history
+trust for every Maple model.
 
-`trustedrouter-maple-pilot attest-ergo` checks the front without a key or
-inference request. It does not qualify a serving region. Before admitting
-traffic, verify the deployed gateway measurement, run encrypted inference
-with the route pinned to Maple, and check response identity, authenticated
-stream completion and billing. Ergo and DeepSeek use separate workspace
-cache roots. A new Ergo front or worker needs reviewed evidence before its
-measurement is admitted; a vendor signature alone is not sufficient.
+Release history and evidence:
+
+- `88526b717d92`, 2026-12-02: [reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/46799946602)
+  and [scoped review decision](https://github.com/Lore-Hex/quill-cloud-proxy/issues/970#issuecomment-7341613877).
+  It selects the dedicated `i03.tfinf.maple.ai` Ergo worker using its pinned
+  v0.2.0 manifest digest
+  (`8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38`).
+- `400b1f17994c`, 2026-12-04: [reproduction](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/47351938609)
+  and [review record](https://github.com/Lore-Hex/quill-cloud-proxy/issues/998).
+  The worker binding (`maple_inference.rs`) is byte-identical to
+  `88526b717d92`, and Ergo still routes only to i03 with no shared fallback.
+  This is also the reproduced `PCR0` in `verified-release.json`.
+
+What signed-history trust means for Ergo: the trust root for a new front is
+Maple's history signing key, and the front's code is what binds Ergo to the
+i03 worker. A future Maple front could change that binding without a review on
+our side. The `Verify Maple release` reviews and reproductions continue, as
+additional assurance rather than a precondition for serving.
+
+`trustedrouter-maple-pilot attest-ergo` checks the front with Ergo's policy
+(now the serving policy) without a key or inference request. It does not
+qualify a serving region. Before admitting traffic, verify the deployed gateway
+measurement, run encrypted inference with the route pinned to Maple, and check
+response identity, authenticated stream completion and billing. Ergo and
+DeepSeek use separate workspace cache roots.
 
 For the final public check, send this body to the production TrustedRouter
 `POST /v1/chat/completions` endpoint with a synthetic workspace API key:
@@ -43,10 +55,11 @@ check, a direct Maple completion, or a provider pin without the Confidential
 floor is not a successful public route check. The gateway independently checks
 the exact provider/model/upstream tuple at authorization and dispatch.
 
-## DeepSeek serving trust policy (2026-11-18)
+## Serving trust policy (2026-11-18; every managed model since 2026-12-04)
 
-The serving helper (`src/bin/maple-transport.rs`) now trusts Maple's front
-enclave the way Maple's own TypeScript and Rust SDK clients do.
+The serving helper (`src/bin/maple-transport.rs`) trusts Maple's front
+enclave the way Maple's own TypeScript and Rust SDK clients do, for every
+managed model.
 `serving_policy()` in `src/lib.rs` is the SDK's official production policy,
 `Pcr0TrustPolicy::official_for(Pcr0Environment::Production)`, plus our
 independently reproduced `PCR0`.
