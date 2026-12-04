@@ -276,6 +276,15 @@ def reference_path(index: int, leaves: list[bytes]) -> list[bytes]:
     return reference_path(index - k, leaves[k:]) + [reference_root(leaves[:k])]
 
 
+class TimestampSignature(unittest.TestCase):
+    def test_a_token_with_anything_after_the_signature_is_refused_not_alarmed(self):
+        token = base64.b64decode(load_bundle()["verificationMaterial"]["timestampVerificationData"]
+                                 ["rfc3161Timestamps"][0]["signedTimestamp"])
+        with self.assertRaises(m.Refused) as caught:
+            m.timestamp_signature_span(token + b"\xa1\x00")  # e.g. unsigned attributes
+        self.assertNotIsInstance(caught.exception, m.Alarm)
+
+
 class Merkle(unittest.TestCase):
     def test_every_position_in_small_trees(self):
         for size in range(1, 18):
@@ -315,9 +324,20 @@ class Statement(unittest.TestCase):
     def test_development_statement_is_refused(self):
         self.refuses(lambda s: s["predicate"].update(environment="development"), "production")
 
-    def test_other_repository_is_refused(self):
+    def test_other_repository_is_refused_for_review_not_as_an_alarm(self):
         self.refuses(lambda s: s["predicate"]["source"].update(repository="https://github.com/x/Maple"),
                      "repository")
+        statement = copy.deepcopy(self.statement)
+        statement["predicate"]["source"]["repository"] = "https://github.com/x/Maple"
+        with self.assertRaises(m.Refused) as caught:
+            m.check_statement(statement, self.live)
+        self.assertNotIsInstance(caught.exception, m.Alarm)
+
+    def test_environment_and_measurement_mismatches_are_alarms(self):
+        statement = copy.deepcopy(self.statement)
+        statement["predicate"]["environment"] = "development"
+        with self.assertRaises(m.Alarm):
+            m.check_statement(statement, self.live)
 
     def test_extra_measurement_is_refused(self):
         self.refuses(lambda s: s["predicate"]["measurements"].update(PCR8="0" * 96), "exactly PCR0")
@@ -458,7 +478,12 @@ class Check(unittest.TestCase):
         token = copies["timestamp signature"]["verificationMaterial"]["timestampVerificationData"]
         good_token = good["verificationMaterial"]["timestampVerificationData"]
         self.assertEqual(len(token["rfc3161Timestamps"]), 1)
-        self.assertNotEqual(token, good_token)
+        broken = base64.b64decode(token["rfc3161Timestamps"][0]["signedTimestamp"])
+        original = base64.b64decode(good_token["rfc3161Timestamps"][0]["signedTimestamp"])
+        changed = [i for i, (a, b) in enumerate(zip(broken, original, strict=True)) if a != b]
+        start, end = m.timestamp_signature_span(original)
+        self.assertEqual(len(changed), 1)
+        self.assertTrue(start <= changed[0] < end, (start, changed, end))  # only the TSA's signature
         self.assertEqual(json.loads(m.round_trip(encode(good))), good)
         checkpoint = copies["checkpoint signature"]["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
         good_checkpoint = good["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
@@ -643,7 +668,9 @@ class Fetch(unittest.TestCase):
                 return error, opener, handlers
 
     def http_error(self, code):
-        return m.urllib.error.HTTPError("https://attestations.maple.ai/x.json", code, "x", {}, None)
+        import io
+
+        return m.urllib.error.HTTPError("https://attestations.maple.ai/x.json", code, "x", {}, io.BytesIO())
 
     def test_redirects_are_refused(self):
         _, _, handlers = self.fetch([b"ok"])
@@ -667,6 +694,16 @@ class Fetch(unittest.TestCase):
     def test_a_transient_error_then_success(self):
         body, opener, _ = self.fetch([self.http_error(502), b"ok"])
         self.assertEqual((body, opener.calls), (b"ok", 2))
+
+    def test_attestation_failures_do_not_carry_the_nonce(self):
+        def down(url, limit):
+            raise m.Refused(f"cannot fetch {url}: 503")
+
+        with patch.object(m, "fetch", down):
+            with self.assertRaises(m.Refused) as caught:
+                m.live_measurements(1)
+        self.assertEqual(str(caught.exception),
+                         "cannot fetch https://enclave.trymaple.ai/attestation/<nonce>: 503")
 
     def test_plain_http_is_refused(self):
         with self.assertRaisesRegex(m.Refused, "non-HTTPS"):

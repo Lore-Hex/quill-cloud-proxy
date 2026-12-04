@@ -265,8 +265,12 @@ The issue lists the likely causes: an outage, a statement published late, or a
 key rotation. A failure that is evidence of tampering instead opens "Maple
 release statement security alarm", which never closes itself. Such failures
 include a forged or replayed attestation, a signature, log binding or
-inclusion proof that does not verify, a statement for other measurements, or
-a Cosign that accepts broken evidence.
+inclusion proof that does not verify, a statement for another environment or
+other measurements, or a Cosign that accepts broken evidence. A Cosign
+rejection of the published bundle is filed as an outage, because a Sigstore
+TUF or network failure looks the same. A forged checkpoint or timestamp
+signature that only Cosign can detect therefore opens the outage issue, and
+the reason in that issue tells which it is.
 Enforcing the statement (for example, requiring one before a front is accepted)
 should wait until Maple's own clients enforce it.
 

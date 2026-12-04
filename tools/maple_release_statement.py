@@ -175,6 +175,7 @@ def fetch(url: str, limit: int) -> bytes:
             require(len(body) <= limit, f"{url} is larger than {limit} bytes")
             return body
         except urllib.error.HTTPError as error:
+            error.close()
             if error.code == 404:
                 raise Refused(f"{url} returned 404") from error
             last = error
@@ -298,7 +299,12 @@ def live_measurements(samples: int = SAMPLES) -> list[dict[str, str]]:
     seen: dict[str, dict[str, str]] = {}
     for _ in range(samples):
         nonce = str(uuid.uuid4())
-        response = strict_json(fetch(f"{BACKEND}/attestation/{nonce}", MAX_ATTESTATION_BYTES))
+        try:
+            body = fetch(f"{BACKEND}/attestation/{nonce}", MAX_ATTESTATION_BYTES)
+        except Refused as error:
+            # Keep the reason stable across runs so an outage comments once.
+            raise Refused(str(error).replace(nonce, "<nonce>")) from error
+        response = strict_json(body)
         require(isinstance(response, dict), "attestation response is not an object")
         document = b64(response.get("attestation_document"), "attestation document")
         pcrs = verify_attestation(document, nonce, dt.datetime.now(dt.UTC))
@@ -445,7 +451,9 @@ def check_statement(statement: Any, live: dict[str, str]) -> dict[str, Any]:
     require(isinstance(predicate, dict), "statement has no predicate")
     alarm_unless(predicate.get("environment") == ENVIRONMENT, "statement does not approve production")
     source = predicate.get("source") or {}
-    alarm_unless(source.get("repository") == MAPLE_REPOSITORY, "statement source is not Maple's repository")
+    # Signed audit data (Maple's SDK does not authorize on it): a rename or
+    # transfer is a review, not a security event.
+    require(source.get("repository") == MAPLE_REPOSITORY, "statement source is not Maple's repository")
     require(isinstance(source.get("commit"), str) and HEX40.fullmatch(source["commit"]),
             "statement source commit is malformed")
     measurements = predicate.get("measurements")
@@ -482,6 +490,27 @@ def _flip(text: str, position: int) -> str:
     return text[:position] + ("B" if char != "B" else "C") + text[position + 1:]
 
 
+def timestamp_signature_span(token: bytes) -> tuple[int, int]:
+    """Where the TSA's ECDSA signature sits in an RFC 3161 token: the signer
+    info's final OCTET STRING, a DER ECDSA-Sig-Value running to the token's
+    end (no unsigned attributes follow it). Returns (start, end) of the
+    signature value. Refuses (as an outage, not an alarm) a token shaped
+    otherwise, since the control could not be sure it broke the signature."""
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    for length in range(8, 128):  # short-form DER lengths only
+        start = len(token) - length - 2
+        if start >= 0 and token[start] == 0x04 and token[start + 1] == length:
+            value = token[start + 2:]
+            if value[0] == 0x30 and value[1] == length - 2:
+                try:
+                    decode_dss_signature(value)
+                except ValueError:
+                    continue
+                return start + 2, len(token)
+    raise Refused("cannot locate the timestamp authority's signature; the timestamp control needs review")
+
+
 def controls(raw: bytes) -> dict[str, bytes]:
     """Copies Cosign must reject, each breaking one property it is trusted to
     check: the signed payload, the presence and the signature of the
@@ -494,8 +523,10 @@ def controls(raw: bytes) -> dict[str, bytes]:
     out["timestamp"] = json.dumps(bundle).encode()
     bundle = json.loads(raw)
     token = bundle["verificationMaterial"]["timestampVerificationData"]["rfc3161Timestamps"][0]
-    # The TSA's ECDSA signature is the token's last DER element.
-    token["signedTimestamp"] = _flip(token["signedTimestamp"], len(token["signedTimestamp"]) - 12)
+    data = bytearray(base64.b64decode(token["signedTimestamp"]))
+    _, end = timestamp_signature_span(bytes(data))
+    data[end - 3] ^= 0x01  # inside s, the signature's last INTEGER; still valid DER
+    token["signedTimestamp"] = base64.b64encode(bytes(data)).decode()
     out["timestamp signature"] = json.dumps(bundle).encode()
     bundle = json.loads(raw)
     proof = bundle["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]
