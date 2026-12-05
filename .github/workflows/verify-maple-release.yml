@@ -277,11 +277,16 @@ jobs:
         run: |
           git clone --filter=blob:none --no-checkout https://github.com/MaplePrivacyLabs/Maple.git "$RUNNER_TEMP/maple"
           args=()
-          if [ "$REVIEW_ONLY" = true ]; then args+=(--review-only); fi
+          crate="$GITHUB_WORKSPACE/enclave-go/maple-transport"
+          if [ "$REVIEW_ONLY" = true ]; then
+            crate="$RUNNER_TEMP/maple-review-crate"
+            args+=(--review-only --review-dir "$crate")
+          fi
           python3 tools/maple_policy.py stage --vendor "$RUNNER_TEMP/maple" --candidate candidate.json --evidence evidence.json "${args[@]}"
+          echo "QUALIFICATION_CRATE=$crate" >> "$GITHUB_ENV"
       - name: Test and qualify with no credentials or inference
-        working-directory: enclave-go/maple-transport
         run: |
+          cd "$QUALIFICATION_CRATE"
           rustup toolchain install 1.94.1 --profile minimal --component rustfmt --component clippy
           sh prepare-sdk.sh
           cargo +1.94.1 test --locked --workspace --lib --bins

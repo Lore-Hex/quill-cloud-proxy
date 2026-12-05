@@ -229,6 +229,7 @@ class ReleaseTests(VendorRepo):
             "reproduction_verified": True,
             "provenance_verified": True,
             "history_verified": True,
+            "review_only": False,
             "files": {"image.eif": "4" * 64},
         }
         for field in (
@@ -256,6 +257,47 @@ class ReleaseTests(VendorRepo):
             updated["security_boundary_sha256"],
             self.baseline["security_boundary_sha256"],
         )
+
+    def test_changed_boundary_is_qualified_only_in_a_fresh_disposable_crate(self):
+        self.write("services/opensecret/src/provider_registry.rs", "new dedicated worker")
+        self.commit()
+        self.approve()
+        candidate = policy.discover(self.repo, self.baseline)
+        self.assertEqual(candidate["status"], "review_required")
+        evidence = {k: candidate[k] for k in ("source_commit", "pcr0", "security_boundary_sha256")}
+        evidence.update(build_commit=candidate["source_commit"], history_verified=True,
+                        reproduction_verified=True, provenance_verified=True, review_only=True,
+                        files={"image.eif": "4" * 64})
+        root = Path(self.temp.name) / "tr"
+        baseline = root / policy.BASELINE.relative_to(policy.REPO)
+        lib = baseline.parent / "src/lib.rs"
+        lib.parent.mkdir(parents=True)
+        lib.write_text('pub const PCR0: &str = "' + self.baseline["pcr0"] + '";\n')
+        baseline.write_text(json.dumps(self.baseline))
+        before = (baseline.read_bytes(), lib.read_bytes())
+        scratch = Path(self.temp.name) / "qualification"
+        for dest in (None, baseline.parent, root / "other"):
+            with self.subTest(dest=dest), self.assertRaises(policy.Refused):
+                policy.stage(self.repo, candidate, evidence, root, review_only=True, review_dir=dest)
+        with self.assertRaises(policy.Refused):
+            policy.stage(self.repo, candidate, evidence, root)
+        for field, value in (("security_boundary_sha256", "0" * 64), ("review_only", False),
+                             ("reproduction_verified", False)):
+            with self.subTest(field=field), self.assertRaises(policy.Refused):
+                policy.stage(self.repo, candidate, dict(evidence, **{field: value}), root,
+                             review_only=True, review_dir=scratch)
+            self.assertFalse(scratch.exists())
+        policy.stage(self.repo, candidate, evidence, root, review_only=True, review_dir=scratch)
+        record = json.loads((scratch / baseline.name).read_text())
+        for field in ("source_commit", "pcr0", "security_boundary_sha256"):
+            self.assertEqual(record[field], evidence[field])
+        self.assertIn(record["pcr0"], (scratch / "src/lib.rs").read_text())
+        self.assertNotIn("review", record)
+        self.assertEqual((baseline.read_bytes(), lib.read_bytes()), before)
+        with self.assertRaisesRegex(policy.Refused, "qualification"):
+            policy.discover(self.repo, record)
+        with self.assertRaises(policy.Refused):
+            policy.stage(self.repo, candidate, evidence, root, review_only=True, review_dir=scratch)
 
 
 class BuildCommitTests(VendorRepo):
