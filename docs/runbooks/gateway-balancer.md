@@ -11,8 +11,8 @@ are served the way they always were: the DNS reconciler attests every
 instance and publishes the instances' own addresses. `mixed` publishes the
 balancer beside them, and `only` publishes the balancer alone, which keeps
 every client in its nearest region. `mixed` and `only` are earned by the same
-checks; neither is ever published under a policy name. Read "Interim, until
-the follow-up change" before setting `only`.
+checks; neither is ever published under a policy name. Read "Entering
+`only`" and "The dark-path gate" before setting `only`.
 
 The public trust page says that an API name may resolve to the balancer, and
 what it can and cannot see (`tools/write-trust-artifacts.py`, "DNS
@@ -33,10 +33,15 @@ values:
 | `mixed` | the attested instances and the balancer |
 | `only` | the balancer alone |
 
-Derived names are the mirror (`api.quillrouter.com`), the plain NYTE name
-(`api.nytokenexchange.com`), and the backup domains' copies of them. The
-per-region names (`api-<region>.quillrouter.com`) keep instance addresses in
-every setting: the rollout's gates and the regional monitors need them.
+Derived names are the mirror (`api.quillrouter.com`) and the plain NYTE name
+(`api.nytokenexchange.com`). The per-region names
+(`api-<region>.quillrouter.com`) keep instance addresses in every setting: the
+rollout's gates and the regional monitors need them. So do the backup
+domains' copies in Route 53 (`tools/sync-route53-api-aliases.py`): a backup
+name never holds the balancer's address, and one whose source is the
+balancer's address alone (under `only`) gets the per-region records of the
+serving regions not drained instead, at least two addresses, or keeps what it
+has and the copy fails.
 
 The policy names keep instance addresses in every setting too, `mixed` and
 `only` included: the confidential and trusted names
@@ -89,17 +94,19 @@ balancer's: about 3 minutes in all, from `only` as from `mixed`. It changes no
 backend capacity. Do not use the workflow for this: it queues behind a
 rollout.
 
-The backup domains follow on the next copy after that pass (the five-minute
-workflow runs it). If they still hold the balancer's address once the
-canonical record no longer does, copy by hand, with Route 53 credentials:
+The backup domains never hold the balancer's address, so the way back
+changes nothing there by itself; the next copy after that pass (the
+five-minute workflow runs it) copies the attested instances, as before. To
+copy by hand, with Route 53 credentials:
 
 ```bash
 python3 tools/sync-route53-api-aliases.py           # what it would change
 python3 tools/sync-route53-api-aliases.py --apply
 ```
 
-Below the floor the next pass with `off` does not publish instance addresses;
-see "Below the floor, by hand".
+Below the floor the next pass with `off` replaces a canonical record that is
+the balancer's address alone with the per-region records of the regions not
+drained ("Below the floor", below).
 
 It holds during a rollout too. A drain flag that is waiting out its settle
 time writes the record from what it reads after the wait, not from what it
@@ -110,35 +117,54 @@ With no checkout at hand, edit the record directly: keep every
 `<region>=<origin>` entry and replace the leading `v3;balancer=<mode>` with
 `v2`.
 
-### Interim, until the follow-up change
+### The dark-path gate
 
-Two pieces of the `only` work land in a follow-up change. Until it does:
+Right before every clear of a region's drain (the primary region's restore
+step, `tools/roll-secondary-region.sh`, `tools/recover-gcp-region.sh` and
+`tools/cleanup-enclave-rollout-drains.sh`), the rollout tests the region
+through its own test listener:
 
-- **Nothing tests a region through the balancer before it takes balancer
-  traffic.** The rollout's gates verify each instance by its own address.
-  So the first region restored after a release (its drain cleared, its
-  backend back at capacity 1) is the canary for that release on the
-  balancer's path. Under `only` that path is every client's. Watch that
-  region's first minutes after its clear (the `reconcile:` lines of the
-  next pass, `--balancer-status`, the regional monitors) before the next
-  region rolls, and set `off` (below) at the first doubt. The follow-up
-  adds a gate before every clear that attests the region through its own
-  test listener.
-- **Below the floor with `off`, a canonical record that is the balancer's
-  address alone stays.** A pass with `off` never looks for the balancer, and
-  below the floor it never shrinks the last-good record, so after the way
-  back from `only` while fewer than two instances attest, the canonical
-  record and its mirror (`api.quillrouter.com`) keep the balancer's address
-  alone until the fleet is back above the floor. The way back then is a
-  hand publish of the union of the per-region records of the regions not
-  drained ("Below the floor, by hand", below). The follow-up makes the pass
-  do that. The NYTE names and the policy names are not part of it ("What
-  the other names do below the floor", below).
-- **The Route 53 backup names copy the balancer's address under `only`.**
-  `tools/sync-route53-api-aliases.py` copies a canonical record that is the
-  balancer's address alone as it is, so with `only` the backup names hold
-  the balancer's address too. The follow-up keeps them on attested instance
-  addresses in every setting.
+```bash
+QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
+  uv run --script tools/reconcile-enclave-dns.py --check-dark-path <region>
+```
+
+The test listener is quill-router's: a global forwarding rule and a global
+address, both named `tr-gateway-test-<key>` (the key is the group's name after
+`quill-enclave-mig-`, so `tr-gateway-test-useast4`), leading through a target
+TCP proxy that writes the PROXY line to a backend service that holds that
+region's group alone. No API name resolves to it, so the region's instances
+answer there while its drain still keeps the balancer from sending them
+callers. The check reads it by name (never a configured address, and never
+prints it), refuses one that leads anywhere else, and then, through it:
+
+- attestation for the canonical name, with the exporter binding required,
+  against the accepted images marked as reading the PROXY line;
+- the caller's-line probe: a handshake after a PROXY line of the probe's own
+  must fail, as for the balancer itself (B7).
+
+Either failing fails the step, and the drain stays: the rollout's own failure
+handling takes it from there (a secondary region is recovered; the cleanup
+reports the region as left drained and goes on to the next). It passes with a
+warning, and checks nothing, while the region has no test listener yet
+(`... has no test listener (tr-gateway-test-<key>) yet`) or no accepted image
+is marked as reading the line (the clear then leaves the region out of the
+balancer anyway). With the setting `off`, or for a region excluded from
+canonical traffic, it checks nothing: the clear puts nothing into the
+balancer.
+
+Until quill-router creates the test listeners, the warning is what every
+clear logs, and the first region restored after a release (its drain cleared,
+its backend back at capacity 1) is still the canary for that release on the
+balancer's path. Under `only` that path is every client's: watch that
+region's first minutes after its clear (the `reconcile:` lines of the next
+pass, `--balancer-status`, the regional monitors) before the next region
+rolls, and set `off` (above) at the first doubt. Check which listeners exist:
+
+```bash
+gcloud compute forwarding-rules list --global --project=quill-cloud-proxy \
+  --filter='name~^tr-gateway-test-' --format='value(name)'
+```
 
 ### Entering `only`
 
@@ -209,8 +235,9 @@ the setting as it was.
 
 `only` is held to the same checks and to nothing more; there is no override
 and no separate step. The two reasons it was refused before are in "Entering
-`only`" (receipt keys, quill-router's) and "Interim, until the follow-up
-change" (no test through the balancer before a region takes its traffic).
+`only`" (receipt keys, quill-router's) and "The dark-path gate" (a region is
+tested through the balancer's path before it takes its traffic, once
+quill-router has its test listener).
 
 Before `mixed`, these had to be measured or seen. Measured on 2026-12-04:
 
@@ -371,21 +398,30 @@ which the balancer is publishable on the others, or delete the instance.
 
 With fewer than two attested instances a pass refuses to shrink the canonical
 record and leaves the last-good one in place, as it always has, and fails.
-With the setting on, that record can still hold the balancer's address from
-an earlier pass, with nothing verified behind it. So such a pass does one
-thing first: it rewrites the canonical record and its mirror without the
-balancer's address, keeping the instance addresses that were there
-(`reconcile: floor: withdrawing the balancer's address from ...`). It still
-fails. Two more records to know about:
+That record can still hold the balancer's address from an earlier pass, with
+nothing verified behind it. So such a pass first looks at the canonical
+record and its mirror (`canonical_below_the_floor`):
+
+| Setting | A record that holds the balancer's address beside instances | A record that is the balancer's address alone |
+|---|---|---|
+| `only` | not looked at | kept |
+| `mixed` | rewritten without it, the instance addresses kept | replaced by the per-region records |
+| `off` | left, as the floor always left it | replaced by the per-region records |
+
+`reconcile: floor: withdrawing the balancer's address from ...` and
+`reconcile: floor: ... is the balancer's address alone; replacing it with the
+per-region records of [...]` say what was done. The pass still fails. Two
+more records to know about:
 
 - **The backup domains follow the withdrawal.** The full Route 53 copy runs
   only after a pass that succeeds. After a pass that fails, or a full copy
   that fails, the caller runs
   `tools/sync-route53-api-aliases.py --withdrawal-only`, which copies
-  nothing and makes one change: a backup name whose source record no longer
-  holds the balancer's address loses it, keeping its other addresses. It
-  does that in every setting (after the way back, `off`, a backup name must
-  not keep the address either) and never prints the address. The ordinary
+  nothing and makes one change: a backup name that holds the balancer's
+  address loses it, whatever its source holds (the source is not read),
+  keeping its other addresses. It does that in every setting (after the way
+  back, `off`, a backup name must not keep the address either) and never
+  prints the address. The ordinary
   copy, with the setting on, does the same when it refuses any one source
   or stops part way for any other reason (a read or a write that fails, a
   cancelled run: the names after it would otherwise keep the address), then
@@ -395,9 +431,8 @@ fails. Two more records to know about:
   own. A name that cannot be read or changed, for any reason (`<name>
   could not be read or changed: ...; it may still hold the balancer's
   address`, naming the error's kind if its own text cannot be made), keeps
-  what it holds, and a source that cannot be read keeps all of its names
-  (`the backup names copied from <source> were not checked ...`); either
-  fails the run, and every other backup name still loses the address.
+  what it holds and fails the run, and every other backup name still loses
+  the address.
   Only a cancellation stops it part way. If the balancer's address cannot
   be read, no backup name is checked: both say so (`the balancer's address
   could not be read; the backup names were not checked for it`) and fail,
@@ -409,7 +444,11 @@ fails. Two more records to know about:
   prints for every backup name) is printed as counts; so is an instance
   leaving a backup name in a routine roll, whose address the reconciler's
   own log still names. A backup name that is the balancer's address alone
-  is left, for the reason below.
+  gets the per-region records of the serving regions not drained, if they
+  hold two addresses or more between them; otherwise it is left (`... is the
+  balancer's address alone; left in place: ...`) and the run fails. A policy
+  name that is the balancer's address alone is never given them, and is left
+  so too: an address its probe did not qualify has no place there.
   With the setting on, two lines can still print the address in clear:
   - the certificate delegation's failure
     (`confidential certificate delegation failed: ...`), printed before the
@@ -470,13 +509,18 @@ fails. Two more records to know about:
   - A failed recovery runs the withdrawal on its way out and still fails.
   - The stockout workflow's last step copies after a failed pass as it
     always did; the copy then follows the withdrawal itself.
-- **A record that is the balancer's address alone is left as it is**
-  (`... is the balancer's address alone; left in place`). That is the setting
-  `only`, and keeping it is the decision: nothing attested can take the
+- **A record that is the balancer's address alone.** Under `only` it is
+  kept, and that is the decision: nothing attested in this pass can take the
   address's place, and the balancer itself still sends connections only to
-  instances its health check passes. The way back is `off` (above); below
-  the floor that needs a hand publish until the follow-up change ("Below the
-  floor, by hand").
+  instances its readiness check passes (`reconcile: floor: setting only: the
+  canonical records are left as they are ...`). The way back is `off`
+  (above). Under `off` or `mixed` it is replaced by the union of the
+  per-region records of the serving regions that are not drained, pending
+  or excluded, the balancer's address left out: those names keep each
+  region's last-good attested instances in every setting. If they hold
+  fewer than two addresses between them, the record is left as it is and
+  that is logged as an error (`... (fewer than 2); left in place`): see
+  "Below the floor, by hand".
 
 ### What the other names do below the floor
 
@@ -500,25 +544,29 @@ attestation, and for a policy name its tier's policy probe):
 So no hand step is needed for them, and none should be taken: an address
 another name holds has not passed their checks.
 
-A pass with the setting `off` never looks for the balancer, below the floor
-included. So if the canonical record still holds the balancer's address when
+A pass with the setting `off` reads the balancer's address below the floor
+only for a canonical record of one address, and nowhere else. So if the
+canonical record still holds the balancer's address beside instances when
 `off` is set (a pass under `mixed` that published it, with no pass since that
 could withdraw it), an `off` pass below the floor leaves it there with the
-rest of the last-good record, until the fleet is back above the floor. Setting
-`off` while below the floor does not by itself take the address out; a pass
-under `mixed` below the floor does (above), and so does the first `off` pass
-above it. After `only`, the record is the balancer's address alone, and only
-a hand publish takes it out below the floor.
+rest of the last-good record, until the fleet is back above the floor. A pass
+under `mixed` below the floor takes it out (above), and so does the first
+`off` pass above it. After `only`, the record is the balancer's address
+alone, and the first `off` pass, below the floor or not, replaces it.
 
 ### Below the floor, by hand
 
-Until the follow-up change, for a canonical record that is the balancer's
-address alone with the setting `off` and fewer than two attested instances.
-Set `off` first (above), so that no pass puts the address back. Never paste
-an address into a ticket or a log; the commands below do not print the
-balancer's. Only the canonical record and its mirror are published by hand;
-the NYTE names and the policy names qualify their own instances in every
-pass ("What the other names do below the floor", above).
+A pass does this itself (above). By hand is for when it cannot: it logged
+`... is the balancer's address alone, and the per-region records of [...]
+hold N address(es) between them (fewer than 2); left in place`, or its write
+failed (`reconcile: floor: could not withdraw ...`). Then which regions to
+trust is the operator's call: the pass counts only regions not drained,
+pending or excluded, and a hand publish may add a drained region that is
+known to serve. Set `off` first (above), so that no pass puts the address
+back. Never paste an address into a ticket or a log; the commands below do
+not print the balancer's. Only the canonical record and its mirror are
+published by hand; the NYTE names and the policy names qualify their own
+instances in every pass ("What the other names do below the floor", above).
 
 ```bash
 export CLOUDSDK_CORE_PROJECT=quill-cloud-proxy
@@ -541,9 +589,9 @@ gcloud dns record-sets update api.quillrouter.com. --zone=quillrouter-com \
 python3 tools/sync-route53-api-aliases.py --apply
 ```
 
-A pass below the floor with `off` never writes these two records, so they
-stay as published by hand; the first pass above the floor publishes the
-attested instances in their place. The per-region records hold what each
+A pass below the floor with `off` leaves a record of two addresses or more as
+it is, so these stay as published by hand; the first pass above the floor
+publishes the attested instances in their place. The per-region records hold what each
 region's last-good pass left, which can include an instance that no longer
 attests; that is why the floor is what it is, and why this is a last resort
 to take the balancer's address out, not a health statement.
@@ -718,10 +766,10 @@ and the clear after its gates puts it back.
   its reconciler refuses the `v3` record, so it stops before its first drain.
   Do not re-run such a run. Cancel one that is queued before turning the
   setting on.
-- The gates verify each instance by its own address. Nothing can test a region
-  through the balancer before its capacity is restored; the first region
-  restored is the canary for a release on that path ("Interim, until the
-  follow-up change", above).
+- The gates verify each instance by its own address. Right before the clear
+  restores a region's capacity, the dark-path gate tests it through its own
+  test listener ("The dark-path gate", above); a region with no test listener
+  yet is still the canary for a release on the balancer's path.
 
 ### Manual rollback
 

@@ -182,6 +182,7 @@ if [ "${restore_drain_operation}" = "set" ]; then
   update_drain set operator
 else
   echo "${region}: rollback verified; clearing rollout drain"
+  check_dark_path_before_clear "${region}"
   update_drain clear
 fi
 reconcile_gcp_dns

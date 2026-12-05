@@ -12,7 +12,8 @@ reconcile pass.
 
 This module holds every read of the balancer (its health check included), the
 one read of the gateway groups a pass needs beside it (which instances a group is removing), the two
-probes of its path, and the one change the tooling makes to it (a backend's
+probes of its path, the read of each region's test listener (the rollout's
+dark-path check), and the one change the tooling makes to it (a backend's
 capacity). Standard library only: the reconciler's image carries it
 (tools/Dockerfile.reconciler).
 
@@ -225,19 +226,23 @@ def current_mode() -> str:
 # Reads -------------------------------------------------------------------
 
 
-def address() -> str:
-    """The balancer's address, by resource name. Never print the result."""
-    described = gcloud_json(["compute", "addresses", "describe", ADDRESS, "--global"])
-    value = described.get("address") if isinstance(described, dict) else None
+def _ipv4(value: object, what: str) -> str:
     if not isinstance(value, str):
-        raise Unreadable(f"address resource {ADDRESS} has no address")
+        raise Unreadable(f"{what} has no address")
     try:
         socket.inet_aton(value)
     except OSError as exc:
-        raise Unreadable(f"address resource {ADDRESS} is not an IPv4 address") from exc
+        raise Unreadable(f"{what} is not an IPv4 address") from exc
     if value.count(".") != 3:
-        raise Unreadable(f"address resource {ADDRESS} is not an IPv4 address")
+        raise Unreadable(f"{what} is not an IPv4 address")
     return value
+
+
+def address() -> str:
+    """The balancer's address, by resource name. Never print the result."""
+    described = gcloud_json(["compute", "addresses", "describe", ADDRESS, "--global"])
+    return _ipv4(described.get("address") if isinstance(described, dict) else None,
+                 f"address resource {ADDRESS}")
 
 
 def backend_service() -> dict:
@@ -370,6 +375,77 @@ def instances_leaving(groups: dict[str, str]) -> set[str]:
             if action in LEAVING_ACTIONS:
                 leaving.add(named.group("name"))
     return leaving
+
+
+# A test listener per gateway region (quill-router): a global forwarding rule
+# and a global address, both named TEST_LISTENER_PREFIX + the region's key,
+# leading through a target TCP proxy to a backend service that holds only
+# that region's group. No API name resolves to it.
+TEST_LISTENER_PREFIX = "tr-gateway-test-"
+GROUP_PREFIX = "quill-enclave-mig-"
+_TCP_PROXY_URL = re.compile(r"/global/targetTcpProxies/(?P<name>" + _NAME + r")$")
+_SERVICE_URL = re.compile(r"/global/backendServices/(?P<name>" + _NAME + r")$")
+
+
+def dark_listener_name(group: str) -> str:
+    """`tr-gateway-test-<key>` for a gateway group `quill-enclave-mig-<key>`."""
+    key = group[len(GROUP_PREFIX):] if group.startswith(GROUP_PREFIX) else ""
+    if not re.fullmatch(_NAME, TEST_LISTENER_PREFIX + key) or not key:
+        raise Refused(f"cannot name the test listener of {group}")
+    return TEST_LISTENER_PREFIX + key
+
+
+def dark_listener(region: str, group: str) -> str | None:
+    """The address of `region`'s test listener, or None if it does not exist yet.
+
+    Read by name, never configured: the forwarding rule `tr-gateway-test-<key>`
+    must sit on the global address of the same name and lead, through a target
+    TCP proxy that writes the PROXY line, to a backend service whose only
+    backend is `group` in `region`. Anything else raises Refused, and what
+    cannot be read raises Unreadable: a check through a listener that may
+    lead elsewhere proves nothing about the region. Never print the result.
+    """
+    name = dark_listener_name(group)
+    rules = gcloud_json(["compute", "forwarding-rules", "list", "--global", f"--filter=name={name}"])
+    if rules is None:
+        rules = []
+    if not isinstance(rules, list):
+        raise Unreadable(f"the forwarding rules named {name} could not be listed")
+    rules = [rule for rule in rules if isinstance(rule, dict) and rule.get("name") == name]
+    if not rules:
+        return None
+    if len(rules) != 1:
+        raise Unreadable(f"more than one forwarding rule is named {name}")
+    rule = rules[0]
+    described = gcloud_json(["compute", "addresses", "describe", name, "--global"])
+    address_value = _ipv4(described.get("address") if isinstance(described, dict) else None,
+                          f"address resource {name}")
+    if rule.get("IPAddress") != address_value:
+        raise Refused(f"forwarding rule {name} is not on the address {name}")
+    target = rule.get("target")
+    proxy_match = _TCP_PROXY_URL.search(target) if isinstance(target, str) else None
+    if proxy_match is None:
+        raise Refused(f"forwarding rule {name} does not lead to a target TCP proxy")
+    proxy_name = proxy_match.group("name")
+    proxy = gcloud_json(["compute", "target-tcp-proxies", "describe", proxy_name, "--global"])
+    if not isinstance(proxy, dict) or proxy.get("name") != proxy_name:
+        raise Unreadable(f"target TCP proxy {proxy_name} could not be read")
+    if proxy.get("proxyHeader") != WRITES_THE_LINE:
+        raise Refused(f"target TCP proxy {proxy_name} does not write the PROXY line")
+    service_url = proxy.get("service")
+    service_match = _SERVICE_URL.search(service_url) if isinstance(service_url, str) else None
+    if service_match is None:
+        raise Refused(f"target TCP proxy {proxy_name} does not front a global backend service")
+    service_name = service_match.group("name")
+    if service_name == BACKEND_SERVICE:
+        raise Refused(f"test listener {name} leads to the balancer's own backend service")
+    service = gcloud_json(["compute", "backend-services", "describe", service_name, "--global"])
+    if not isinstance(service, dict) or service.get("name") != service_name:
+        raise Unreadable(f"backend service {service_name} could not be read")
+    held = [(backend.region, backend.group) for backend in backends(service)]
+    if held != [(region, group)]:
+        raise Refused(f"backend service {service_name} does not hold {group} in {region} alone")
+    return address_value
 
 
 def require_proxies_write_the_line() -> None:

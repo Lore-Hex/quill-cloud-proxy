@@ -810,6 +810,119 @@ class ProxyHeaderTests(unittest.TestCase):
                 self.require(proxy)
 
 
+class DarkListenerTests(unittest.TestCase):
+    """A region's test listener is read by name and must lead to that region
+    alone, or it is refused: a check through it would prove nothing."""
+
+    NAME = "tr-gateway-test-useast4"
+    TEST_IP = "198.51.100.77"
+
+    def resources(self, **changes: object) -> dict[str, object]:
+        found: dict[str, object] = {
+            "rules": [{"name": self.NAME, "IPAddress": self.TEST_IP,
+                       "target": f"{COMPUTE}/global/targetTcpProxies/{self.NAME}"}],
+            "address": {"name": self.NAME, "address": self.TEST_IP},
+            "proxy": {"name": self.NAME, "proxyHeader": "PROXY_V1",
+                      "service": f"{COMPUTE}/global/backendServices/{self.NAME}"},
+            "service": service({"us-east4": 1.0}, name=self.NAME),
+        }
+        found.update(changes)
+        return found
+
+    def listener(self, found: dict[str, object], region: str = "us-east4",
+                 group: str = "quill-enclave-mig-useast4") -> tuple[object, list[list[str]]]:
+        asked: list[list[str]] = []
+
+        def read(args: list[str], **_: object) -> object:
+            asked.append(args)
+            kind = {("forwarding-rules", "list"): "rules", ("addresses", "describe"): "address",
+                    ("target-tcp-proxies", "describe"): "proxy",
+                    ("backend-services", "describe"): "service"}[(args[1], args[2])]
+            answer = found[kind]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(balancer, "gcloud_json", side_effect=read):
+            return balancer.dark_listener(region, group), asked
+
+    def test_the_name_comes_from_the_groups_key(self) -> None:
+        self.assertEqual(balancer.dark_listener_name("quill-enclave-mig-useast4"), self.NAME)
+        self.assertEqual(balancer.dark_listener_name("quill-enclave-mig-us"), "tr-gateway-test-us")
+        for group in ("quill-enclave-mig-", "other-group", "quill-enclave-mig-Bad_Name"):
+            with self.subTest(group=group), self.assertRaises(balancer.Refused):
+                balancer.dark_listener_name(group)
+
+    def test_a_listener_that_leads_to_the_region_alone_gives_its_address(self) -> None:
+        found, asked = self.listener(self.resources())
+        self.assertEqual(found, self.TEST_IP)
+        self.assertEqual(asked[0], ["compute", "forwarding-rules", "list", "--global", f"--filter=name={self.NAME}"])
+        self.assertEqual([args[:4] for args in asked[1:]], [
+            ["compute", "addresses", "describe", self.NAME],
+            ["compute", "target-tcp-proxies", "describe", self.NAME],
+            ["compute", "backend-services", "describe", self.NAME],
+        ])
+
+    def test_no_rule_by_that_name_is_none_and_nothing_else_is_read(self) -> None:
+        for rules in (None, [], [{"name": self.NAME + "-other", "IPAddress": self.TEST_IP}]):
+            with self.subTest(rules=rules):
+                found, asked = self.listener(self.resources(rules=rules))
+                self.assertIsNone(found)
+                self.assertEqual(len(asked), 1)
+
+    def test_a_listener_that_may_lead_elsewhere_is_refused(self) -> None:
+        proxy = self.resources()["proxy"]
+        refused = {
+            "rule on another address": {"rules": [{**self.resources()["rules"][0], "IPAddress": "198.51.100.78"}]},
+            "rule to a non-TCP proxy": {"rules": [{**self.resources()["rules"][0],
+                                                   "target": f"{COMPUTE}/global/targetHttpProxies/{self.NAME}"}]},
+            "proxy without the line": {"proxy": {**proxy, "proxyHeader": "NONE"}},
+            "proxy line missing": {"proxy": {key: value for key, value in proxy.items() if key != "proxyHeader"}},
+            "regional service": {"proxy": {**proxy, "service": f"{COMPUTE}/regions/us-east4/backendServices/{self.NAME}"}},
+            "the balancer's own service": {"proxy": {**proxy, "service": f"{COMPUTE}/global/backendServices/{balancer.BACKEND_SERVICE}"}},
+            "another region": {"service": service({"us-central1": 1.0}, name=self.NAME)},
+            "this region and another": {"service": service({"us-east4": 1.0, "us-central1": 1.0}, name=self.NAME)},
+            "no backend": {"service": service({}, name=self.NAME)},
+        }
+        for label, changes in refused.items():
+            with self.subTest(label), self.assertRaises(balancer.Refused):
+                self.listener(self.resources(**changes))
+        other_group = {"name": self.NAME, "backends": [
+            {"group": f"{COMPUTE}/regions/us-east4/instanceGroups/quill-enclave-mig-other"}]}
+        with self.subTest("another group in the region"), self.assertRaises(balancer.Refused):
+            self.listener(self.resources(service=other_group))
+
+    def test_what_cannot_be_read_is_unreadable_never_none(self) -> None:
+        rule = self.resources()["rules"][0]
+        unreadable = {
+            "listing failed": {"rules": balancer.Unreadable("gcloud compute forwarding-rules failed")},
+            "listing not a list": {"rules": {"name": self.NAME}},
+            "two rules": {"rules": [rule, dict(rule)]},
+            "address unreadable": {"address": balancer.Unreadable("gcloud compute addresses failed")},
+            "address not IPv4": {"address": {"name": self.NAME, "address": "2001:db8::1"}},
+            "address missing": {"address": {"name": self.NAME}},
+            "proxy another name": {"proxy": {"name": "another"}},
+            "service another name": {"service": {"name": "another"}},
+            "service backend not a group": {"service": {"name": self.NAME, "backends": [{"group": "x"}]}},
+        }
+        for label, changes in unreadable.items():
+            with self.subTest(label), self.assertRaises(balancer.Unreadable):
+                self.listener(self.resources(**changes))
+
+    def test_errors_never_carry_the_address(self) -> None:
+        rule = self.resources()["rules"][0]
+        for changes in ({"rules": [{**rule, "IPAddress": "198.51.100.78"}]},
+                        {"address": {"name": self.NAME, "address": "not-an-address"}}):
+            with self.subTest(changes=changes):
+                try:
+                    self.listener(self.resources(**changes))
+                except (balancer.Refused, balancer.Unreadable) as exc:
+                    self.assertNotIn(self.TEST_IP, str(exc))
+                    self.assertNotIn("198.51.100.78", str(exc))
+                else:
+                    self.fail("no error")
+
+
 class CapacityTests(ModuleTest):
     def test_a_backend_is_set_to_0_and_read_back(self) -> None:
         self.assertEqual(balancer.set_capacity("us-east4", 0), "changed")

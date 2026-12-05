@@ -7,11 +7,8 @@
 #          own preflight passes (below).
 #   only   the balancer's address alone, for the canonical name and the names
 #          derived from it. Held to exactly what `mixed` is held to. The
-#          policy names (confidential, trusted, NYTE confidential) keep
-#          instance addresses in every setting. Until a follow-up change, the
-#          Route 53 backup names copy the canonical record, so under `only`
-#          they hold the balancer's address too (docs/runbooks/
-#          gateway-balancer.md, "Interim, until the follow-up change").
+#          policy names (confidential, trusted, NYTE confidential) and the
+#          Route 53 backup names keep instance addresses in every setting.
 #
 # The way BACK does not need this workflow, and must not wait for it: it shares
 # the deploy's concurrency group, so behind a rollout it queues for hours.

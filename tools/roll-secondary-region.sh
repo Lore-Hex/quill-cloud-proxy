@@ -370,6 +370,9 @@ if [ "${restore_drain_operation}" = "set" ]; then
   rollout_step update_drain set "${region}" operator
 else
   echo "re-adding ${region} to canonical API DNS"
+  # Through the region's own test listener first: the clear gives its
+  # backend capacity, and the balancer then sends it callers.
+  rollout_step check_dark_path_before_clear "${region}"
   rollout_step update_drain clear "${region}"
 fi
 promoted=1

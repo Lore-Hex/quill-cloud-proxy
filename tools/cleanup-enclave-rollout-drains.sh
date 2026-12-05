@@ -40,6 +40,16 @@ clear_drain() {
       --clear-drain-region "${region}"
 }
 
+# The rollout gate before a clear (tools/enclave-rollout-drain-lib.sh,
+# check_dark_path_before_clear): the region through its own test listener.
+check_dark_path() {
+  local region="$1"
+  QUILL_API_HOST="${QUILL_API_HOST:-api.trustedrouter.com}" \
+  QUILL_DNS_ZONE="${QUILL_DNS_ZONE:-trustedrouter-com}" \
+    uv run --script tools/reconcile-enclave-dns.py \
+      --check-dark-path "${region}"
+}
+
 report_uncleared() {
   local region="$1"
   local origin="$2"
@@ -127,6 +137,11 @@ while IFS=$'\t' read -r region origin extra; do
 
   if [ "${origin}" != "rollout:${current_run_id}" ]; then
     echo "::warning::clearing stale ${origin} drain for healthy ${region}"
+  fi
+  if ! check_dark_path "${region}"; then
+    echo "::error::${region} failed its check through its test listener; keeping its drain"
+    report_uncleared "${region}" "${origin}"
+    continue
   fi
   if ! clear_drain "${region}"; then
     report_uncleared "${region}" "${origin}"

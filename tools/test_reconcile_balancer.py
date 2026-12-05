@@ -317,6 +317,13 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
             for command in values["commands"]]
         return values
 
+    # The one thing `off` adds, and only below the floor: one read of the
+    # canonical record and one of its mirror, to see whether either is the
+    # balancer's address alone (the way back from `only`,
+    # canonical_below_the_floor). With neither, nothing more is read, written
+    # or logged.
+    BELOW_THE_FLOOR = {"below the floor", "a drain below the floor"}
+
     def test_every_scenario_is_identical_and_touches_no_balancer(self) -> None:
         for name, kwargs in self.SCENARIOS.items():
             with self.subTest(scenario=name):
@@ -324,6 +331,11 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
                     before = self.comparable(base.run_reconcile(**kwargs))
                 with untouched():
                     after = self.comparable(base.run_reconcile(**kwargs))
+                if name in self.BELOW_THE_FLOOR:
+                    added = {record: count - before["a_reads"].get(record, 0)
+                             for record, count in after["a_reads"].items()}
+                    self.assertEqual({record: n for record, n in added.items() if n}, {CANONICAL: 1, MIRROR: 1})
+                    after["a_reads"] = before["a_reads"]
                 self.assertEqual(json.dumps(after["commands"]).encode(), json.dumps(before["commands"]).encode())
                 self.assertEqual(after["log"].encode(), before["log"].encode())
                 self.assertEqual(after, before)
@@ -660,15 +672,73 @@ class WithdrawnTests(unittest.TestCase):
             self.assertNotIn(MIRROR, result.writes)
             self.assertNotIn("reconcile: floor:", result.log)
 
-    def test_below_the_floor_a_record_that_is_the_balancer_alone_is_left(self) -> None:
-        # `only` below the floor: nothing attested can replace the address,
-        # and keeping it is the decision (the way back is `off`).
-        result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
+    def test_below_the_floor_only_keeps_the_balancer_alone(self) -> None:
+        # `only` below the floor: the decision is to keep the balancer's
+        # address (the balancer itself sends only to instances its readiness
+        # check passes); the way back is `off`. Not even the per-region
+        # records are read.
+        result = run_pass("only", Balancer(), unhealthy=(EAST,),
+                          initial_dns={**self.published(ADDRESS), **self.regional(CENTRAL, EAST)})
         self.assertIn("refusing to shrink DNS", str(result.code))
         self.assertNotIn(CANONICAL, result.writes)
         self.assertNotIn(MIRROR, result.writes)
-        self.assertIn(f"reconcile: floor: canonical {CANONICAL} is the balancer's address alone; "
-                      "left in place", result.log)
+        self.assertIn("reconcile: floor: setting only: the canonical records are left as they are, "
+                      "the balancer's address included", result.log)
+        self.assertNotIn(ADDRESS, result.log)
+
+    @staticmethod
+    def regional(*addresses: str, regions: tuple[str, ...] = ("us-central1", "us-east4")) -> dict:
+        """Per-region records, the addresses dealt out over `regions` in turn."""
+        records: dict[str, dict] = {}
+        for index, address in enumerate(addresses):
+            name = f"api-{regions[index % len(regions)]}.quillrouter.com."
+            records.setdefault(name, {"name": name, "type": "A", "ttl": 60, "rrdatas": []})["rrdatas"].append(address)
+        return records
+
+    def test_below_the_floor_off_and_mixed_replace_the_balancer_alone_with_the_per_region_records(self) -> None:
+        # The way back from `only` while fewer than MIN_HEALTHY instances
+        # attest: the record `only` left is replaced by what the per-region
+        # records of the regions not drained hold between them.
+        for mode in ("off", "mixed"):
+            with self.subTest(mode=mode):
+                result = run_pass(mode, Balancer(), unhealthy=(EAST,),
+                                  initial_dns={**self.published(ADDRESS), **self.regional(CENTRAL, EAST)})
+                self.assertIn("refusing to shrink DNS", str(result.code))
+                self.assertEqual(result.writes[CANONICAL], [CENTRAL, EAST])
+                self.assertEqual(result.writes[MIRROR], [CENTRAL, EAST])
+                self.assertIn(f"reconcile: floor: canonical {CANONICAL} is the balancer's address alone; "
+                              "replacing it with the per-region records of", result.log)
+                self.assertNotIn(ADDRESS, result.log)
+
+    def test_below_the_floor_a_drained_regions_record_does_not_stand_in(self) -> None:
+        result = run_pass("off", Balancer(), unhealthy=(EAST,), drains={"us-east4": "operator"},
+                          initial_dns={**self.published(ADDRESS),
+                                       **self.regional(CENTRAL, EAST, "203.0.113.9")})
+        # us-central1 holds CENTRAL and 203.0.113.9; us-east4 is drained.
+        self.assertEqual(result.writes[CANONICAL], [CENTRAL, "203.0.113.9"])
+
+    def test_below_the_floor_a_union_of_one_address_is_left_and_said(self) -> None:
+        # One address would put every caller on one instance: the record is
+        # left, and that is logged as an error.
+        for regional in (self.regional(CENTRAL), self.regional(CENTRAL, ADDRESS), {}):
+            with self.subTest(regional=sorted(regional)):
+                result = run_pass("off", Balancer(), unhealthy=(EAST,),
+                                  initial_dns={**self.published(ADDRESS), **regional})
+                self.assertIn("refusing to shrink DNS", str(result.code))
+                self.assertNotIn(CANONICAL, result.writes)
+                self.assertNotIn(MIRROR, result.writes)
+                self.assertIn(f"ERROR: reconcile: floor: canonical {CANONICAL} is the balancer's address alone, "
+                              "and the per-region records of", result.log)
+                self.assertIn("(fewer than 2); left in place", result.log)
+                self.assertNotIn(ADDRESS, result.log)
+
+    def test_off_below_the_floor_reads_the_address_only_for_a_record_of_one(self) -> None:
+        # A record of one address that is an instance's: the address is
+        # read, nothing changes. One of several is never even checked.
+        result = run_pass("off", Balancer(), unhealthy=(EAST,),
+                          initial_dns={**self.published(CENTRAL), **self.regional(CENTRAL, EAST)})
+        self.assertNotIn(CANONICAL, result.writes)
+        self.assertNotIn("floor:", result.log)
 
     def test_below_the_floor_a_write_that_fails_still_fails_the_pass(self) -> None:
         # Every DNS change command fails.
@@ -702,7 +772,7 @@ class WithdrawnTests(unittest.TestCase):
         self.assertNotIn(CANONICAL, result.writes)
         self.assertIn("the balancer setting changed during this pass: mixed -> off", result.log)
 
-    def test_off_below_the_floor_never_looks_for_a_balancer(self) -> None:
+    def test_off_below_the_floor_looks_for_no_balancer_in_a_record_of_several(self) -> None:
         with untouched():
             result = base.run_reconcile(pending=frozenset(), unhealthy=(EAST,),
                                         initial_dns=self.published(CENTRAL, EAST, ADDRESS))
@@ -1775,6 +1845,111 @@ class SetModeTests(unittest.TestCase):
                 [balancer.Backend("us-east4", "some-group", 1.0)])[0])
 
 
+class DarkPathTests(unittest.TestCase):
+    """--check-dark-path: the rollout gate right before a region's drain is
+    cleared. Through the region's own test listener (quill-router's
+    `tr-gateway-test-<key>`), the caller's-line probe and attestation for the
+    canonical name with the exporter binding required. A missing listener
+    warns and passes; any check that fails, or a listener that cannot be
+    used, fails. Everything outside the reconciler is a fake."""
+
+    TEST_IP = "198.51.100.77"
+    DIGEST = "sha256:" + "c" * 64
+
+    def check(self, region: str = "us-east4", *, mode: str = "only", listener: object = TEST_IP,
+              spoof: bool = False, attests: bool = True, capable: object = None,
+              excluded: frozenset[str] = frozenset(), attest_log: str | None = None):
+        calls: list[tuple] = []
+
+        def dark_listener(region_: str, group: str) -> str | None:
+            calls.append(("listener", region_, group))
+            if isinstance(listener, Exception):
+                raise listener
+            return listener  # type: ignore[return-value]
+
+        def spoof_handshake(target: str, host: str) -> bool:
+            calls.append(("spoof", target, host))
+            return spoof
+
+        def attest(target: str, digests: str, **kwargs: object) -> bool:
+            calls.append(("attest", target, digests, kwargs))
+            if attest_log:
+                reconciler.log(attest_log)
+            return attests
+
+        with mock.patch.object(reconciler, "persistent_drains", return_value={}), \
+                mock.patch.object(reconciler, "observed_balancer_mode", return_value=mode), \
+                mock.patch.object(reconciler, "canonical_excluded_regions", return_value=set(excluded)), \
+                mock.patch.object(reconciler, "trust_digests", return_value=[self.DIGEST]), \
+                mock.patch.object(reconciler, "recent_release_digests", return_value=[]), \
+                mock.patch.object(reconciler, "attest", side_effect=attest), \
+                mock.patch.object(reconciler, "_TEST_LISTENER_ADDRESS", None), \
+                mock.patch.object(balancer, "dark_listener", side_effect=dark_listener), \
+                mock.patch.object(balancer, "spoof_handshake", side_effect=spoof_handshake), \
+                mock.patch.object(balancer, "capable_digests",
+                                  return_value={self.DIGEST} if capable is None else capable), \
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            code = reconciler.check_dark_path(region)
+        return code, calls, log.getvalue()
+
+    def test_a_region_that_passes_both_checks_through_its_listener_passes(self) -> None:
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                code, calls, log = self.check(mode=mode)
+                self.assertEqual(code, 0, log)
+                host = reconciler.API_HOST.rstrip(".")
+                self.assertEqual(calls, [
+                    ("listener", "us-east4", "quill-enclave-mig-useast4"),
+                    ("spoof", self.TEST_IP, host),
+                    ("attest", self.TEST_IP, self.DIGEST, {"api_host": host, "require_exporter": True}),
+                ])
+                self.assertIn("dark path: us-east4 passed through tr-gateway-test-useast4", log)
+                self.assertNotIn(self.TEST_IP, log)
+
+    def test_a_check_that_fails_fails_the_gate(self) -> None:
+        code, calls, log = self.check(spoof=True)
+        self.assertEqual(code, 1)
+        self.assertIn("the gateway path check failed through tr-gateway-test-useast4 (B7)", log)
+        self.assertFalse([call for call in calls if call[0] == "attest"])
+        code, _, log = self.check(attests=False)
+        self.assertEqual(code, 1)
+        self.assertIn("with the exporter binding required, failed", log)
+
+    def test_a_listener_that_cannot_be_used_fails_the_gate(self) -> None:
+        for failure in (balancer.Unreadable("forwarding rules could not be listed"),
+                        balancer.Refused("backend service x does not hold quill-enclave-mig-useast4 alone")):
+            with self.subTest(failure=type(failure).__name__):
+                code, calls, log = self.check(listener=failure)
+                self.assertEqual(code, 1)
+                self.assertIn("its test listener could not be used", log)
+                self.assertEqual([call[0] for call in calls], ["listener"])
+
+    def test_a_missing_listener_warns_and_passes(self) -> None:
+        code, calls, log = self.check(listener=None)
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: dark path: us-east4 has no test listener (tr-gateway-test-useast4) yet", log)
+        self.assertEqual([call[0] for call in calls], ["listener"])
+
+    def test_nothing_is_checked_with_the_setting_off_or_for_a_region_without_canonical_traffic(self) -> None:
+        for kwargs in ({"mode": "off"}, {"excluded": frozenset({"us-east4"})}, {"region": "us-south9"}):
+            with self.subTest(**{key: str(value) for key, value in kwargs.items()}):
+                code, calls, _ = self.check(**kwargs)
+                self.assertEqual((code, calls), (0, []))
+
+    def test_no_capable_image_leaves_the_region_out_and_is_said(self) -> None:
+        code, calls, log = self.check(capable=set())
+        self.assertEqual(code, 0)
+        self.assertIn("no accepted image is marked as reading the balancer's PROXY line", log)
+        self.assertEqual([call[0] for call in calls], ["listener"])
+
+    def test_the_listeners_address_is_never_printed(self) -> None:
+        code, _, log = self.check(attests=False, attest_log=f"verify: could not reach {self.TEST_IP}:443")
+        self.assertEqual(code, 1)
+        self.assertNotIn(self.TEST_IP, log)
+        self.assertIn("could not reach <test listener>:443", log)
+
+
 class CommandLineTests(unittest.TestCase):
     def run_main(self, *arguments: str, **patches: object):
         with contextlib.ExitStack() as stack:
@@ -1809,6 +1984,19 @@ class CommandLineTests(unittest.TestCase):
         code, _, _, _ = self.run_main("--balancer-status", reconcile_singleflight=lease,
                                       report_balancer_status={"return_value": 1})
         self.assertEqual(code, 1)
+
+    def test_the_dark_path_check_takes_no_lease_and_a_region_name(self) -> None:
+        lease = {"side_effect": AssertionError("took the lease")}
+        code, _, _, mocks = self.run_main("--check-dark-path", "us-east4", reconcile_singleflight=lease,
+                                          check_dark_path={"return_value": 1})
+        self.assertEqual(code, 1)
+        mocks["check_dark_path"].assert_called_once_with("us-east4")
+        for arguments in (("--check-dark-path", "US_EAST4"), ("--check-dark-path", "us-east4", "--apply"),
+                          ("--check-dark-path", "us-east4", "--set-balancer-mode", "off")):
+            with self.subTest(arguments=arguments):
+                code, _, _, _ = self.run_main(*arguments, reconcile_singleflight=lease,
+                                              check_dark_path={"side_effect": AssertionError("ran")})
+                self.assertEqual(code, 2)
 
     def test_the_setting_takes_the_three_values_and_the_old_override_is_gone(self) -> None:
         override = "--override-" + "only-blockers"  # spelled in two parts: see WiringTests
@@ -2118,6 +2306,54 @@ class WiringTests(unittest.TestCase):
             and (override in path.read_text(errors="replace")
                  or "ONLY_" + "BLOCKERS" in path.read_text(errors="replace")))
         self.assertEqual(spelled, [])
+
+    # What was true before `only` could be set, and was then left behind in
+    # prose (the review of #1016 found five such sentences): that it cannot
+    # be set, is refused, or that what it does is still to be decided. Read
+    # per sentence, comment markers and line breaks removed, so a claim that
+    # wraps is still one sentence; only a sentence that names `only` counts.
+    STALE_ONLY = re.compile(
+        r"can(?:not|'t|\s+not)\s+be\s+set|not\s+(?:yet\s+)?settable|\bis\s+(?:still\s+)?(?:refused|unpublished)\b"
+        r"|\b(?:has|is\s+still|still)\s+to\s+be\s+decided\b|\bopen\s+choice\b|\bundecided\b"
+        r"|\brefuses\s+`only`|scale[\s-]?in\b[^.]{0,40}\bunder\s+`only`", re.IGNORECASE)
+    STALE_REFUSAL = re.compile(r"refusing\s+--set-balancer-mode\s+only\b")
+
+    @classmethod
+    def stale_only_sentences(cls, text: str) -> list[str]:
+        text = re.sub(r"(?m)^\s*(?:#+|//+|\*)[ \t]?", " ", text)
+        text = re.sub(r"\s+", " ", text)
+        found = [sentence for sentence in re.split(r"(?<=[.!?;:])\s+", text)
+                 if "`only`" in sentence and cls.STALE_ONLY.search(sentence)]
+        return found + [match.group(0) for match in cls.STALE_REFUSAL.finditer(text)]
+
+    def test_no_doc_workflow_or_tool_says_only_cannot_be_set(self) -> None:
+        # The check itself, on the sentences the review found (split here so
+        # that this file does not spell them).
+        for sentence in (
+            "A record that is the balancer's address alone (`only`) is left: what a pass "
+            "should do then has to be " "decided before `only` can be set at all.",
+            "nothing attested can take its place, and `only`, which writes that, cannot be " "set yet.",
+            "# `only`, which cannot be\n# " "set yet: nothing attested can replace the address.",
+            "Scale-in happens only then (the tooling lets an autoscaler scale " "in only under `only`).",
+            "Whether the backup domains should stay on instance addresses (`only`) is an open " "choice.",
+            "refusing --set-balancer-mode " "only. Two things have to change first",
+        ):
+            with self.subTest(sentence=sentence[:40]):
+                self.assertTrue(self.stale_only_sentences(sentence))
+        # And what is true now passes.
+        for sentence in ("That was one of the two reasons `only` was refused here.",
+                         "`only` is held to the same checks and to nothing more.",
+                         "A stale number is " "refused only at the candidate."):
+            with self.subTest(sentence=sentence[:40]):
+                self.assertFalse(self.stale_only_sentences(sentence))
+        stale = {
+            str(path.relative_to(ROOT)): found
+            for folder in (".github", "tools", "docs") for path in (ROOT / folder).rglob("*")
+            if path.is_file() and path.suffix in {".yml", ".yaml", ".sh", ".py", ".md"}
+            and "testdata" not in path.parts
+            for found in [self.stale_only_sentences(path.read_text(errors="replace"))] if found
+        }
+        self.assertEqual(stale, {})
 
 
 if __name__ == "__main__":

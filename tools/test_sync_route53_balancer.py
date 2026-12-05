@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """The Route 53 copy and the gateway load balancer's address.
 
-The copy follows the canonical record. Two things must hold when the
-reconciler's balancer setting publishes the balancer there: one address is
-accepted only if it is the balancer's, and the balancer's address is never
-printed. With the setting off the copy behaves, and prints, as it always did.
-tools/test_sync_route53_api_aliases.py is unchanged and covers the rest.
+The copy follows the canonical record, with one rule for the balancer: a
+backup name never holds its address, in any setting. A source that holds it
+beside instance addresses is copied without it; a source that is the
+balancer's address alone (`only`) is replaced by the union of the per-region
+records of the serving regions not drained, or refused if that union is too
+small; and the address is never printed. With the setting off the copy
+behaves, and prints, as it always did. tools/test_sync_route53_api_aliases.py
+covers the rest.
 """
 
 from __future__ import annotations
@@ -37,13 +40,26 @@ SPEC.loader.exec_module(SYNC)
 # in for the balancer's address and is not it.
 VM_ONE, VM_TWO, BALANCER = "100.64.0.11", "100.64.0.12", "100.64.0.200"
 STATE_RECORD = "_rollout-drain.api.trustedrouter.com."
+# The per-region records, by region (tools/gcp-enclave-migs.txt).
+REGIONAL = {"us-central1": ["100.64.1.1", "100.64.1.2"], "us-east4": ["100.64.2.1"],
+            "us-west1": ["100.64.3.1"], "europe-west4": ["100.64.4.1", "100.64.4.2"]}
+
+
+def regional_name(region: str) -> str:
+    return f"api-{region}.quillrouter.com."
+
+
+def regional_sources(regional: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+    return {regional_name(region): addresses for region, addresses in (regional or REGIONAL).items()}
 
 
 class Cloud:
     """What gcloud answers: the drain record, the balancer's address, a source record."""
 
-    def __init__(self, state: object = None, address: object = BALANCER, source: list[str] | None = None) -> None:
+    def __init__(self, state: object = None, address: object = BALANCER, source: list[str] | None = None,
+                 regional: dict[str, list[str]] | None = None) -> None:
         self.state, self.address, self.source = state, address, source or [VM_ONE, VM_TWO]
+        self.regional = regional_sources(regional)
         self.commands: list[list[str]] = []
 
     def __call__(self, command: list[str]) -> object:
@@ -59,6 +75,9 @@ class Cloud:
             return {"name": "tr-gateway-lb", "address": self.address}
         if "record-sets list" in words:
             name = command[command.index("--name") + 1]
+            if name.startswith("api-"):
+                assert command[command.index("--zone") + 1] == "quillrouter-com", command
+                return [{"name": name, "type": "A", "ttl": 60, "rrdatas": self.regional[name]}]
             return [{"name": name, "type": "A", "ttl": 60, "rrdatas": self.source}]
         raise AssertionError(f"unexpected command: {command}")
 
@@ -95,23 +114,64 @@ class BalancerInTheSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
             self.source(Cloud('"v2"', source=[BALANCER]))
 
-    def test_the_balancer_alone_is_enough_when_the_setting_publishes_it(self) -> None:
-        for state in ('"v3;balancer=only"', '"v3;balancer=mixed;us-east4=operator"'):
-            SYNC._VIEW.clear()
-            cloud = Cloud(state, source=[BALANCER])
-            self.assertEqual(self.source(cloud), [BALANCER])
-            self.assertEqual(cloud.reads("addresses describe"), 1)
-            self.assertEqual(cloud.commands[1], [
-                "gcloud", "compute", "addresses", "describe", "tr-gateway-lb", "--global",
-                "--project", "quill-cloud-proxy", "--format=json"])
+    def test_the_balancer_alone_is_replaced_by_the_per_region_records_not_drained(self) -> None:
+        # The backup names stay on attested instance addresses under `only`:
+        # the per-region records keep them in every setting.
+        everything = sorted({ip for addresses in REGIONAL.values() for ip in addresses},
+                            key=lambda ip: tuple(int(part) for part in ip.split(".")))
+        for state, drained in (('"v3;balancer=only"', set()),
+                               ('"v3;balancer=only;us-east4=operator;europe-west4=rollout:7"',
+                                {"us-east4", "europe-west4"})):
+            with self.subTest(state=state):
+                SYNC._VIEW.clear()
+                cloud = Cloud(state, source=[BALANCER])
+                expected = [ip for ip in everything
+                            if not any(ip in REGIONAL[region] for region in drained)]
+                self.assertEqual(self.source(cloud), expected)
+                self.assertNotIn(BALANCER, expected)
+                self.assertEqual(cloud.reads("addresses describe"), 1)
+                self.assertEqual(cloud.commands[1], [
+                    "gcloud", "compute", "addresses", "describe", "tr-gateway-lb", "--global",
+                    "--project", "quill-cloud-proxy", "--format=json"])
+                read = {command[command.index("--name") + 1] for command in cloud.commands
+                        if "quillrouter-com" in command}
+                self.assertEqual(read, {regional_name(region) for region in REGIONAL if region not in drained})
+
+    def test_a_per_region_union_too_small_is_refused(self) -> None:
+        # One address would put every caller of a backup domain on one instance.
+        for regional, state in (({"us-central1": ["100.64.1.1"], "us-east4": [], "us-west1": [],
+                                  "europe-west4": []}, '"v3;balancer=only"'),
+                                (REGIONAL, '"v3;balancer=only;us-central1=operator;europe-west4=operator;'
+                                           'us-west1=operator"'),
+                                # The balancer's address in a per-region record is not one of the two.
+                                ({**REGIONAL, "us-east4": ["100.64.2.1", BALANCER]},
+                                 '"v3;balancer=only;us-central1=operator;europe-west4=operator;'
+                                 'us-west1=operator"')):
+            with self.subTest(state=state):
+                SYNC._VIEW.clear()
+                with self.assertRaises(SYNC.UnionTooSmall):
+                    self.source(Cloud(state, source=[BALANCER], regional=regional))
+        # An excluded region (as the reconciler excludes it) does not stand in either.
+        SYNC._VIEW.clear()
+        with mock.patch.dict("os.environ", {"QUILL_EXCLUDE_CANONICAL_REGIONS": "us-central1,europe-west4"}), \
+                self.assertRaises(SYNC.UnionTooSmall):
+            self.source(Cloud('"v3;balancer=only;us-west1=operator"', source=[BALANCER]))
 
     def test_any_other_single_address_is_one_instance_and_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
             self.source(Cloud('"v3;balancer=only"', source=[VM_ONE]))
 
-    def test_mixed_copies_the_instances_and_the_balancer(self) -> None:
+    def test_mixed_copies_the_instances_without_the_balancer(self) -> None:
         cloud = Cloud('"v3;balancer=mixed"', source=[VM_TWO, BALANCER, VM_ONE])
-        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO, BALANCER])
+        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
+        # What is left must still be MIN_HEALTHY.
+        SYNC._VIEW.clear()
+        with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
+            self.source(Cloud('"v3;balancer=mixed"', source=[VM_ONE, BALANCER]))
+        # A policy source never passes it on either.
+        SYNC._VIEW.clear()
+        self.assertEqual(self.source(Cloud('"v3;balancer=mixed"', source=[VM_ONE, BALANCER]),
+                                     SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE])
 
     def test_the_setting_and_the_address_are_read_once_per_run(self) -> None:
         cloud = Cloud('"v3;balancer=mixed"', source=[VM_ONE, VM_TWO, BALANCER])
@@ -133,31 +193,45 @@ class BalancerInTheSourceTests(unittest.TestCase):
             self.assertEqual(SYNC.main(), 0)
         printed = out.getvalue() + err.getvalue()
         self.assertNotIn(BALANCER, printed)
-        self.assertIn(f"api.allyrouter.com. ['{VM_ONE}', '<balancer>'] -> ['{VM_ONE}', '{VM_TWO}', '<balancer>']",
+        self.assertIn(f"api.allyrouter.com. ['{VM_ONE}', '<balancer>'] -> ['{VM_ONE}', '{VM_TWO}']",
                       printed)
-        # It is copied, of course.
-        self.assertEqual(publish.call_args.args[1], [VM_ONE, VM_TWO, BALANCER])
+        # It is not copied: a backup name never holds it.
+        self.assertEqual(publish.call_args.args[1], [VM_ONE, VM_TWO])
 
     def test_a_setting_that_cannot_be_read_never_reads_as_off(self) -> None:
+        # The address is read and left out, as with the setting on. With no
+        # drain record, no region is known to stand in for it.
         cloud = Cloud(RuntimeError("gcloud dns record-sets failed with exit 1"), source=[BALANCER])
-        self.assertEqual(self.source(cloud), [BALANCER])
+        with self.assertRaisesRegex(SYNC.UnionTooSmall, "drain record could not be read"):
+            self.source(cloud)
         self.assertEqual(cloud.reads("TXT"), 3)  # tried three times before giving up on it
+        self.assertEqual(cloud.reads("addresses describe"), 1)
         for state in ('"v3;balancer=sideways"', '"v9"'):
             SYNC._VIEW.clear()
-            self.assertEqual(self.source(Cloud(state, source=[BALANCER])), [BALANCER])
+            with self.assertRaises(SYNC.UnionTooSmall):
+                self.source(Cloud(state, source=[BALANCER]))
+            SYNC._VIEW.clear()
+            self.assertEqual(self.source(Cloud(state, source=[VM_ONE, BALANCER, VM_TWO])), [VM_ONE, VM_TWO])
 
     def test_when_the_address_cannot_be_read_no_address_is_printed_or_trusted_alone(self) -> None:
         for address in (RuntimeError("gcloud compute addresses failed with exit 1"), None, "2001:db8::1"):
             SYNC._VIEW.clear()
             cloud = Cloud('"v3;balancer=mixed"', address=address, source=[VM_ONE, VM_TWO, BALANCER])
             with self.subTest(address=address):
-                # Three addresses are still copied: the reconciler gated them.
-                self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO, BALANCER])
-                self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
+                # Any of them could be the balancer's, which a backup name
+                # never holds: the ordinary source is refused.
+                with self.assertRaisesRegex(ValueError, "is not copied: the balancer's address could not be read"):
+                    self.source(cloud)
+                self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False, frozenset()))
                 self.assertEqual(SYNC.shown([VM_ONE, VM_TWO, BALANCER]), "<3 address(es)>")
                 SYNC._VIEW.clear()
-                with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
+                with self.assertRaisesRegex(ValueError, "is not copied"):
                     self.source(Cloud('"v3;balancer=only"', address=address, source=[BALANCER]))
+                # A policy source holds instances its probe qualified, and is copied.
+                SYNC._VIEW.clear()
+                self.assertEqual(self.source(Cloud('"v3;balancer=mixed"', address=address,
+                                                   source=[VM_ONE, VM_TWO]), SYNC.CONFIDENTIAL_SOURCE_RECORD),
+                                 [VM_ONE, VM_TWO])
 
     def test_a_run_that_never_read_a_source_prints_as_before(self) -> None:
         self.assertEqual(SYNC.shown([VM_ONE]), str([VM_ONE]))
@@ -261,10 +335,12 @@ def run(module, world: World, *arguments: str) -> dict:
 
 
 class WithdrawalTests(unittest.TestCase):
-    """Below the floor the reconciler takes the balancer's address out of the
-    canonical record and fails, and nothing is copied after a pass that
-    failed. The backup names must still lose the address with their source
-    (quill-router docs/design/gateway-load-balancer.md, step 4, "Before mixed")."""
+    """A backup name never holds the balancer's address. One copied before
+    that rule, or one a refused or failed copy did not reach, loses it even
+    when nothing else is copied: after a pass that failed, after a copy that
+    failed, and whatever its source holds now. One that is the balancer's
+    address alone gets the per-region records of the serving regions not
+    drained, or is left and fails."""
 
     @staticmethod
     def withdrawn_world(state: object = '"v3;balancer=mixed"', **kwargs) -> World:
@@ -283,7 +359,7 @@ class WithdrawalTests(unittest.TestCase):
         self.assertEqual(world.changes, {alias.name: [VM_ONE, VM_TWO] for alias in SYNC.ALIASES})
         self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
         self.assertIn(f"api.allyrouter.com. ['{VM_ONE}', '{VM_TWO}', '<balancer>'] -> ['{VM_ONE}', '{VM_TWO}']: "
-                      "its source no longer holds the balancer's address", result["stdout"])
+                      "a backup name never holds the balancer's address", result["stdout"])
         # Nothing but reads and those six changes.
         self.assertEqual(world.reads("change-resource-record-sets"), 6)
         self.assertEqual(world.reads("_acme-challenge"), 0)
@@ -296,32 +372,106 @@ class WithdrawalTests(unittest.TestCase):
         self.assertEqual(world.changes["api.allyrouter.com."], [VM_ONE])
         self.assertNotIn("api.uptimerouter.com.", world.changes)
 
-    def test_a_name_whose_source_holds_the_address_keeps_it(self) -> None:
-        world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER],
-                                              SYNC.CONFIDENTIAL_SOURCE_RECORD: [VM_ONE, BALANCER]})
-        result = run(SYNC, world, "--apply", "--withdrawal-only")
-        self.assertEqual(result["outcome"], 0)
-        self.assertEqual(set(world.changes), set(TRUSTED))
+    def test_a_name_loses_the_address_whatever_its_source_holds(self) -> None:
+        # Before, a name kept the address while its source held it. Now no
+        # backup name holds it in any setting, so the source is not even read.
+        for sources in ({SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER],
+                         SYNC.CONFIDENTIAL_SOURCE_RECORD: [VM_ONE, BALANCER]},
+                        {SYNC.SOURCE_RECORD: None, SYNC.CONFIDENTIAL_SOURCE_RECORD: None},
+                        {SYNC.SOURCE_RECORD: RuntimeError(f"gcloud dns record-sets failed: {BALANCER}")}):
+            with self.subTest(sources=sources):
+                world = self.withdrawn_world(sources=sources)
+                result = run(SYNC, world, "--apply", "--withdrawal-only")
+                self.assertEqual(result["outcome"], 0, result["stderr"])
+                self.assertEqual(world.changes, {alias.name: [VM_ONE, VM_TWO] for alias in SYNC.ALIASES})
+                self.assertEqual(world.reads("trustedrouter-com --name api."), 0)
 
-    def test_a_name_that_is_the_balancer_alone_is_left(self) -> None:
-        world = self.withdrawn_world(backups={name: [BALANCER] for name in ORDINARY})
+    def test_a_name_that_is_the_balancer_alone_gets_the_per_region_records(self) -> None:
+        union = sorted({ip for addresses in REGIONAL.values() for ip in addresses},
+                       key=lambda ip: tuple(int(part) for part in ip.split(".")))
+        world = self.withdrawn_world('"v3;balancer=only"', backups={name: [BALANCER] for name in ORDINARY},
+                                     sources=regional_sources())
         result = run(SYNC, world, "--apply", "--withdrawal-only")
-        self.assertEqual(result["outcome"], 0)
-        self.assertFalse(set(ORDINARY) & set(world.changes))
-        self.assertIn("api.allyrouter.com. is the balancer's address alone; left in place", result["stdout"])
+        self.assertEqual(result["outcome"], 0, result["stderr"])
+        for name in ORDINARY:
+            self.assertEqual(world.changes[name], union)
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+        # The per-region records were read once for both names.
+        self.assertEqual(world.reads(f"--name {regional_name('us-central1')}"), 1)
 
-    def test_an_absent_policy_source_holds_nothing(self) -> None:
-        world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER],
-                                              SYNC.CONFIDENTIAL_SOURCE_RECORD: None})
-        run(SYNC, world, "--apply", "--withdrawal-only")
-        self.assertEqual(set(world.changes), set(CONFIDENTIAL) | set(TRUSTED))
+    def test_a_name_that_is_the_balancer_alone_is_left_when_nothing_can_stand_in(self) -> None:
+        for regional, state in (({"us-central1": ["100.64.1.1"]}, '"v3;balancer=only"'),
+                                (REGIONAL, '"v3;balancer=only;us-central1=operator;us-east4=operator;'
+                                           'us-west1=operator;europe-west4=operator"'),
+                                (REGIONAL, RuntimeError("the drain record could not be read"))):
+            with self.subTest(state=state):
+                world = self.withdrawn_world(state, backups={name: [BALANCER] for name in ORDINARY},
+                                             sources=regional_sources(regional))
+                result = run(SYNC, world, "--apply", "--withdrawal-only")
+                self.assertEqual(result["outcome"], 1)
+                self.assertFalse(set(ORDINARY) & set(world.changes))
+                self.assertIn("api.allyrouter.com. is the balancer's address alone; left in place",
+                              result["stderr"])
+                self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+                # Every other name still lost it.
+                self.assertEqual(set(world.changes), set(CONFIDENTIAL) | set(TRUSTED))
+
+    def test_a_policy_name_that_is_the_balancer_alone_never_gets_the_union(self) -> None:
+        world = self.withdrawn_world('"v3;balancer=only"', backups={name: [BALANCER] for name in CONFIDENTIAL},
+                                     sources=regional_sources())
+        result = run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(result["outcome"], 1)
+        self.assertFalse(set(CONFIDENTIAL) & set(world.changes))
+        self.assertIn("a policy name is never given addresses its own probe did not qualify", result["stderr"])
+        self.assertEqual(world.reads("quillrouter-com"), 0)
+
+    def test_a_refused_copy_gives_a_name_that_is_the_balancer_alone_the_per_region_records(self) -> None:
+        # The confidential source comes first and is refused, so the copy
+        # never reaches the ordinary names; the withdrawal after it gives
+        # them the per-region records as --withdrawal-only does.
+        union = sorted({ip for addresses in REGIONAL.values() for ip in addresses},
+                       key=lambda ip: tuple(int(part) for part in ip.split(".")))
+        world = self.withdrawn_world('"v3;balancer=only"', backups={name: [BALANCER] for name in ORDINARY},
+                                     sources={**regional_sources(), SYNC.CONFIDENTIAL_SOURCE_RECORD: ["10.0.0.5"]})
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], "ValueError: API address must be public IPv4: 10.0.0.5")
+        for name in ORDINARY:
+            self.assertEqual(world.changes[name], union)
+        self.assertTrue(all(BALANCER not in world.backups[alias.name] for alias in SYNC.ALIASES), world.backups)
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+
+    def test_a_source_whose_names_cannot_be_followed_does_not_stop_the_others(self) -> None:
+        # follow_withdrawal takes each name on its own and reads no source,
+        # so nothing ordinary raises out of it; should anything ever, the
+        # other sources are still followed and the address is not printed.
+        class Unprintable(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("cannot be put into words")
+
+        sources = list(dict.fromkeys(alias.source for alias in SYNC.ALIASES))
+        for failure in (RuntimeError(f"could not follow {BALANCER}"), KeyError("rrdatas"), Unprintable()):
+            followed: list[str] = []
+
+            def follow(source: str, address: str, **_: object) -> bool:
+                followed.append(source)
+                if source == sources[0]:
+                    raise failure
+                return True
+
+            with self.subTest(failure=type(failure).__name__), \
+                    mock.patch.object(SYNC, "follow_withdrawal", side_effect=follow), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(SYNC.follow_withdrawal_everywhere(BALANCER, apply=True))
+                self.assertEqual(followed, sources)
+                self.assertIn(f"the backup names copied from {sources[0]} were not checked", err.getvalue())
+                self.assertNotIn(BALANCER, err.getvalue())
 
     def test_a_dry_run_changes_nothing(self) -> None:
         world = self.withdrawn_world()
         result = run(SYNC, world, "--withdrawal-only")
         self.assertEqual(result["outcome"], 0)
         self.assertEqual(world.changes, {})
-        self.assertIn("its source no longer holds the balancer's address", result["stdout"])
+        self.assertIn("a backup name never holds the balancer's address", result["stdout"])
 
     def test_it_acts_in_every_setting_and_never_reads_the_setting(self) -> None:
         # The way back (`off`) does not take the address out of a backup name
@@ -342,16 +492,6 @@ class WithdrawalTests(unittest.TestCase):
                 self.assertEqual(world.changes, {})
                 self.assertEqual(world.reads("route53"), 0)
                 self.assertIn("the backup names were not checked", result["stderr"])
-
-    def test_a_source_that_cannot_be_read_leaves_its_names_and_fails(self) -> None:
-        for broken in (RuntimeError(f"gcloud dns record-sets failed: {BALANCER}"), None):
-            with self.subTest(broken=broken):
-                world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: broken})
-                result = run(SYNC, world, "--apply", "--withdrawal-only")
-                self.assertEqual(result["outcome"], 1)
-                self.assertEqual(set(world.changes), set(CONFIDENTIAL) | set(TRUSTED))
-                self.assertIn(f"copied from {SYNC.SOURCE_RECORD} were not checked", result["stderr"])
-                self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
 
     def test_a_copy_that_refuses_its_source_still_follows_the_withdrawal(self) -> None:
         # The ordinary copy, run by hand or after a failed pass (a secondary
@@ -396,7 +536,8 @@ class WithdrawalTests(unittest.TestCase):
             with self.subTest(address=address):
                 world = self.withdrawn_world(address=address)
                 result = run(SYNC, world, "--apply")
-                self.assertTrue(str(result["outcome"]).startswith("ValueError: only 1 healthy API addresses"))
+                self.assertEqual(result["outcome"], f"ValueError: {SYNC.SOURCE_RECORD} is not copied: "
+                                                    f"{SYNC.ADDRESS_UNREAD_FOR_COPY}")
                 self.assertIn(SYNC.ADDRESS_UNREAD, result["stderr"])
                 # Only what the copy itself reached before the refusal.
                 self.assertEqual(set(world.changes), set(CONFIDENTIAL))
@@ -424,12 +565,18 @@ class TodaysCopyTests(unittest.TestCase):
                                         backups={name: [VM_ONE, VM_TWO, BALANCER] for name in ORDINARY}),
         "off, a source missing": dict(state=None, sources={SYNC.SOURCE_RECORD: None}),
         "off, a confidential source emptied": dict(state=None, sources={SYNC.CONFIDENTIAL_SOURCE_RECORD: None}),
-        "mixed, a copy": dict(state='"v3;balancer=mixed"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER]}),
-        "only, the balancer alone": dict(state='"v3;balancer=only"', sources={SYNC.SOURCE_RECORD: [BALANCER]}),
         "mixed, withdrawn by a pass that succeeded": dict(
             state='"v3;balancer=mixed"', backups={name: [VM_ONE, BALANCER] for name in ORDINARY}),
         "mixed, a source too small that no name followed": dict(
             state='"v3;balancer=mixed"', sources={SYNC.SOURCE_RECORD: [VM_ONE]}),
+    }
+    # Where the copy differs by design, now that a backup name never holds
+    # the balancer's address: what the copy did before, and what it does now
+    # (OnSettingsTests below).
+    CHANGED = {
+        "mixed, a copy": dict(state='"v3;balancer=mixed"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER]}),
+        "only, the balancer alone": dict(state='"v3;balancer=only"',
+                                         sources={SYNC.SOURCE_RECORD: [BALANCER], **regional_sources()}),
         "mixed, an address that cannot be read": dict(
             state='"v3;balancer=mixed"', address=RuntimeError("unreadable"),
             sources={SYNC.SOURCE_RECORD: [VM_ONE]}, backups={name: [VM_ONE, VM_TWO, BALANCER] for name in ORDINARY}),
@@ -449,10 +596,6 @@ class TodaysCopyTests(unittest.TestCase):
                     after = run(SYNC, World(**world), *arguments)
                     added = list(after.pop("commands"))
                     expected = before.pop("commands")
-                    if name == "mixed, an address that cannot be read":
-                        # A refusal that could not check the backup names says so.
-                        self.assertEqual(after["stderr"], before["stderr"] + SYNC.ADDRESS_UNREAD + "\n")
-                        after["stderr"] = before["stderr"]
                     for command in expected:
                         self.assertIn(command, added)
                         added.remove(command)
@@ -474,6 +617,35 @@ class TodaysCopyTests(unittest.TestCase):
         self.assertTrue(str(refused["outcome"]).startswith("ValueError"))
         withdrawn = run(SYNC, World(**self.SCENARIOS["mixed, withdrawn by a pass that succeeded"]), "--apply")
         self.assertEqual(withdrawn["changes"], {name: [VM_ONE, VM_TWO] for name in ORDINARY})
+
+    def test_the_changed_scenarios_differ_only_as_designed(self) -> None:
+        union = sorted({ip for addresses in REGIONAL.values() for ip in addresses},
+                       key=lambda ip: tuple(int(part) for part in ip.split(".")))
+        expected = {
+            # Before: every name got the balancer beside the instances. Now
+            # the names already hold the instances, and nothing is written.
+            "mixed, a copy": ([VM_ONE, VM_TWO, BALANCER], 0, None, 0),
+            # Before: every ordinary name got the balancer alone.
+            "only, the balancer alone": ([BALANCER], 0, union, 0),
+        }
+        for name, (old, old_outcome, new, new_outcome) in expected.items():
+            with self.subTest(scenario=name):
+                before = run(self.before, World(**self.CHANGED[name]), "--apply")
+                after = run(SYNC, World(**self.CHANGED[name]), "--apply")
+                self.assertEqual((before["outcome"], after["outcome"]), (old_outcome, new_outcome), after["stderr"])
+                self.assertEqual([before["changes"].get(alias) for alias in ORDINARY], [old, old])
+                self.assertEqual([after["changes"].get(alias) for alias in ORDINARY], [new, new])
+                self.assertNotIn(BALANCER, after["stdout"] + after["stderr"])
+        # An address that cannot be read: before, a source of one address was
+        # refused as too small; now any ordinary source is refused, since any
+        # of its addresses could be the balancer's, and the names it would
+        # have copied are left (the address could not be read to withdraw).
+        for name in ("mixed, an address that cannot be read", "a setting that cannot be read"):
+            with self.subTest(scenario=name):
+                after = run(SYNC, World(**self.CHANGED[name]), "--apply")
+                self.assertTrue(str(after["outcome"]).startswith(("ValueError", "UnionTooSmall")), after)
+                self.assertFalse(set(ORDINARY) & set(after["changes"]))
+                self.assertNotIn(BALANCER, after["stdout"] + after["stderr"])
 
     def test_the_one_difference_is_the_withdrawal_after_a_refusal(self) -> None:
         world = dict(state='"v3;balancer=mixed"', sources={SYNC.SOURCE_RECORD: [VM_ONE]},

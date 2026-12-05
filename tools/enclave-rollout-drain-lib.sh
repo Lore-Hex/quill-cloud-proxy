@@ -29,6 +29,19 @@ rollout_restore_drain_operation() {
   esac
 }
 
+# The rollout gate right before a region's drain is cleared: the region is
+# tested through its own test listener (`tr-gateway-test-<key>`, quill-router),
+# with attestation for the canonical name (the exporter binding required) and
+# the caller's-line probe, before the clear gives its backend capacity and the
+# balancer sends it callers (tools/reconcile-enclave-dns.py, check_dark_path).
+# Fails if either check fails; warns and passes while the region has no test
+# listener yet. Checks nothing with the setting `off`. Changes nothing.
+check_dark_path_before_clear() {
+  QUILL_API_HOST="${QUILL_API_HOST:-api.trustedrouter.com}" \
+  QUILL_DNS_ZONE="${QUILL_DNS_ZONE:-trustedrouter-com}" \
+    uv run --script tools/reconcile-enclave-dns.py --check-dark-path "$1"
+}
+
 # After a reconcile pass that failed, nothing is copied to the backup domains,
 # but the gateway load balancer's address still follows the canonical record
 # out of them: below the floor, or after the B7 emergency, the pass takes it

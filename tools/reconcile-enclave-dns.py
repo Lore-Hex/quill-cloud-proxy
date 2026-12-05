@@ -27,16 +27,21 @@ reconciler's setting, carried in the persistent drain record:
 
   off    (the default, and what a missing record means) this reconciler takes
          no balancer branch at all: no read, no probe, the records of the
-         paragraphs above.
+         paragraphs above, save one read below the floor (next paragraph).
   mixed  the balancer's address beside the attested instance addresses.
   only   the balancer's address alone.
 
 `mixed` and `only` apply to the canonical name and the names derived from it;
 per-region names and policy names (confidential, trusted, NYTE confidential)
-always keep instance addresses. The balancer's address is
-published under a name only in a pass that verified it (evaluate_balancer and
-BalancerPublisher below); any failure publishes instance addresses, exactly as
-`off` would, less what the next sentence leaves out. With the setting on, an
+always keep instance addresses, and so do the Route 53 backup names
+(tools/sync-route53-api-aliases.py). Below the floor, `mixed` takes the
+balancer's address out of the last-good canonical records, `off` and `mixed`
+replace a record that is the balancer's address alone with the per-region
+records' addresses, and `only` keeps it (canonical_below_the_floor). The
+balancer's address is published under a name only in a pass that verified it
+(evaluate_balancer and BalancerPublisher below); any failure publishes
+instance addresses, exactly as `off` would, less what the next sentence
+leaves out. With the setting on, an
 instance its group is deleting or abandoning is left out of every name, and
 an instance the balancer reports not healthy is judged only if it attested
 (evaluate_balancer, P4). Setting, drains and the way back:
@@ -341,10 +346,20 @@ BALANCER_EMERGENCY_STATUS = 3
 # Set once a pass has read the balancer's address; log() and the top-level
 # error path replace it in everything they print. Empty with the setting `off`.
 _BALANCER_ADDRESS: str | None = None
+# Set once --check-dark-path has read a test listener's address; redacted the
+# same way. Nothing prints it either.
+_TEST_LISTENER_ADDRESS: str | None = None
+
+
+def _redacted(text: str) -> str:
+    text = balancer.redact(text, _BALANCER_ADDRESS)
+    if _TEST_LISTENER_ADDRESS:
+        text = text.replace(_TEST_LISTENER_ADDRESS, "<test listener>")
+    return text
 
 
 def log(msg: str) -> None:
-    print(balancer.redact(msg, _BALANCER_ADDRESS), file=sys.stderr, flush=True)
+    print(_redacted(msg), file=sys.stderr, flush=True)
 
 
 def _storage_access_token() -> str:
@@ -1510,28 +1525,102 @@ class BalancerPublisher:
         return sorted({*qualified_ips, self.verdict.address})
 
 
-def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bool) -> None:
-    """Below the floor nothing is reconciled, so the balancer's address is taken out here.
+# Below the floor, the fewest addresses the per-region records must hold
+# between them to take the place of a canonical record that is the balancer's
+# address alone. One address would put every caller on one instance.
+FLOOR_UNION_MINIMUM = 2
+
+
+def _error(message: str) -> None:
+    # An error annotation in a workflow run; a plain line anywhere else.
+    prefix = "::error::" if os.environ.get("GITHUB_ACTIONS") == "true" else "ERROR: "
+    log(prefix + message)
+
+
+def regional_union(excluded: set[str], address: str) -> tuple[list[str], list[str]]:
+    """(addresses, regions): what the per-region records of the serving regions
+    not in `excluded` hold between them, the balancer's address left out.
+
+    The per-region names keep instance addresses in every setting, so this is
+    the last-good set of attested instances of every region that may get
+    canonical traffic. A read that fails raises.
+    """
+    regions = sorted(GCP_ENCLAVE_REGIONS - excluded)
+    found: set[str] = set()
+    for region in regions:
+        found.update(current_dns_ips(REGIONAL_ZONE, regional_host(region) + "."))
+    found.discard(address)
+    return sorted(found), regions
+
+
+def canonical_below_the_floor(
+    mode: str,
+    verdict: BalancerVerdict | None,
+    *,
+    apply: bool,
+    excluded: set[str],
+) -> None:
+    """Below the floor nothing is reconciled, so the balancer's address is handled here.
 
     The floor leaves the last-good canonical records in place when fewer than
-    MIN_HEALTHY instances attest. With the setting on, such a record can hold
-    the balancer's address from an earlier pass, and this pass verified
-    nothing that stands behind it: fewer than MIN_HEALTHY attested instances
-    cannot satisfy P4, and the caller's-line finding (B7) ends here too. The
-    instance addresses stay, as the floor has always left them; the
-    balancer's goes.
+    MIN_HEALTHY instances attest. Such a record can hold the balancer's
+    address from an earlier pass, and this pass verified nothing that stands
+    behind it: fewer than MIN_HEALTHY attested instances cannot satisfy P4,
+    and the caller's-line finding (B7) ends here too.
 
-    A record that is the balancer's address alone (the setting `only`) is
-    left as it is: nothing attested can take its place, and keeping it is
-    what `only` does below the floor. The way back is `off`
-    (docs/runbooks/gateway-balancer.md, "Below the floor").
+      only   The records are left as they are, the balancer's address
+             included: it is what the setting publishes, and the balancer
+             itself sends connections only to instances its readiness check
+             reports ready. The way back is `off`.
+      mixed  The balancer's address goes. A record that holds instance
+             addresses beside it keeps them, as the floor has always left
+             them. A record that is the balancer's address alone (left by
+             `only`) gets the union of the per-region records of the regions
+             not in `excluded` (drained, pending or excluded by
+             configuration), if they hold at least FLOOR_UNION_MINIMUM
+             addresses between them; otherwise it is left as it is, and that
+             is logged as an error.
+      off    The same for a record that is the balancer's address alone (the
+             way back from `only`). Only a record of one address can be, so
+             the balancer's address is read only when a record holds one
+             address, and a record of more is left as the floor has always
+             left it, even one that still holds the balancer's address beside
+             instance addresses (from `mixed`): the first `off` pass above
+             the floor replaces it.
 
     A failed read or write is logged and not raised: the caller exits
     non-zero either way. A drain set or a setting that changed meanwhile
     still stops the pass (DrainsChangedError, from the write's own re-check).
     """
     global _BALANCER_ADDRESS
-    address = publisher.verdict.address
+    if mode == "only":
+        log(
+            "reconcile: floor: setting only: the canonical records are left as they "
+            "are, the balancer's address included; `--set-balancer-mode off` is the "
+            "way back (docs/runbooks/gateway-balancer.md, \"Below the floor\")"
+        )
+        return
+    records = [(DNS_ZONE, RECORD, "canonical")]
+    records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]
+    # The plain NYTE name is not here: reconcile_nyte qualifies its own
+    # instances in every pass, below the floor included, and never keeps the
+    # balancer's address there (it needs a publishable balancer).
+    published: list[tuple[str, str, str, list[str]]] = []
+    for zone, record, label in records:
+        try:
+            current = current_dns_record(zone, record, "A")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            log(f"reconcile: floor: {label} {record} could not be read: {exc}")
+            continue
+        # A GEO policy is built from instances only and never holds it.
+        if current is None or "routingPolicy" in current:
+            continue
+        ips = record_ips(current)
+        if ips and (mode != "off" or len(ips) == 1):
+            published.append((zone, record, label, ips))
+    if not published:
+        return
+    address = verdict.address if verdict is not None else None
     if address is None:
         try:
             address = balancer.address()
@@ -1542,28 +1631,32 @@ def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bo
                 f"balancer's address: {exc}"
             )
             return
-    records = [(DNS_ZONE, RECORD, "canonical")]
-    records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]
-    for zone, record, label in records:
+    for zone, record, label, ips in published:
+        if address not in ips:
+            continue
         try:
-            current = current_dns_record(zone, record, "A")
-            # A GEO policy is built from instances only and never holds it.
-            if current is None or "routingPolicy" in current:
-                continue
-            ips = record_ips(current)
-            if address not in ips:
-                continue
             kept = sorted(ip for ip in ips if ip != address)
-            if not kept:
+            if kept:
                 log(
-                    f"reconcile: floor: {label} {record} is the balancer's address "
-                    "alone; left in place, nothing attested can replace it"
+                    f"reconcile: floor: withdrawing the balancer's address from {label} "
+                    f"{record}; the last-good instance addresses {kept} stay"
                 )
-                continue
-            log(
-                f"reconcile: floor: withdrawing the balancer's address from {label} "
-                f"{record}; the last-good instance addresses {kept} stay"
-            )
+            else:
+                union, regions = regional_union(excluded, address)
+                if len(union) < FLOOR_UNION_MINIMUM:
+                    _error(
+                        f"reconcile: floor: {label} {record} is the balancer's address "
+                        f"alone, and the per-region records of {regions} hold "
+                        f"{len(union)} address(es) between them (fewer than "
+                        f"{FLOOR_UNION_MINIMUM}); left in place. See "
+                        "docs/runbooks/gateway-balancer.md, \"Below the floor\""
+                    )
+                    continue
+                kept = union
+                log(
+                    f"reconcile: floor: {label} {record} is the balancer's address alone; "
+                    f"replacing it with the per-region records of {regions}: {kept}"
+                )
             if apply:
                 set_dns_ips(zone, record, kept)
                 log(f"reconcile: floor: APPLIED {label} {record}")
@@ -2324,6 +2417,94 @@ def set_balancer_mode(target: str) -> int:
     return 0
 
 
+def check_dark_path(region: str) -> int:
+    """--check-dark-path: the rollout gate run right before `region`'s drain is cleared.
+
+    A clear puts a region's backend back to capacity 1, after which the
+    balancer sends it callers. Nothing before that goes through the balancer
+    to it: the gates verify each instance by its own address. quill-router
+    gives every gateway region a test listener that callers never see: a
+    global forwarding rule `tr-gateway-test-<key>` (us, uswest1, useast4,
+    eu: the group's name less `quill-enclave-mig-`) on a global address of
+    the same name, leading to a backend service that holds only that
+    region's group (gcp_gateway_balancer.dark_listener). Through it this
+    runs the two checks every pass runs through the balancer itself:
+
+      1. the caller's-line probe: a handshake that follows a PROXY line of
+         our own must not complete (B7);
+      2. attestation for the canonical name with the exporter channel binding
+         required, against the accepted images marked as reading the PROXY
+         line (TLS ends in the region's workload).
+
+    Returns 1 if either fails or what they need cannot be read: the caller
+    fails its gate and the drain stays. Returns 0, with a warning, when the
+    region has no test listener yet, or no accepted image is marked as
+    reading the PROXY line (the clear then leaves the region out of the
+    balancer anyway: region_balancer_refusal). With the setting `off`, or for
+    a region that gets no canonical traffic or is no gateway region, it
+    checks nothing and returns 0: the clear puts nothing into the balancer.
+    The test listener's address is read by name at run time and never
+    printed.
+    """
+    global _TEST_LISTENER_ADDRESS
+    persistent_drains()
+    mode = observed_balancer_mode()
+    if mode == "off":
+        log(f"dark path: the balancer setting is off; {region} is not checked through it")
+        return 0
+    if region in canonical_excluded_regions():
+        log(f"dark path: {region} gets no canonical traffic; it is not checked")
+        return 0
+    group = gcp_enclave_groups().get(region)
+    if region not in GCP_ENCLAVE_REGIONS or group is None:
+        _warn(f"dark path: {region} is not a serving gateway region of the inventory; it is not checked")
+        return 0
+    host = API_HOST.rstrip(".")
+    try:
+        name = balancer.dark_listener_name(group)
+        target = balancer.dark_listener(region, group)
+    except (balancer.Unreadable, balancer.Refused) as exc:
+        _error(f"dark path: {region}: its test listener could not be used: {exc}")
+        return 1
+    if target is None:
+        _warn(
+            f"dark path: {region} has no test listener ({name}) yet, so it is not "
+            "tested through the balancer before its drain is cleared"
+        )
+        return 0
+    _TEST_LISTENER_ADDRESS = target
+    try:
+        capable = balancer.capable_digests()
+        candidates = [*trust_digests(), *recent_release_digests()]
+    except (balancer.Unreadable, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        _error(f"dark path: {region}: the accepted images could not be read: {exc}")
+        return 1
+    accepted = [digest for digest in dict.fromkeys(candidates) if digest in capable]
+    if not accepted:
+        _warn(
+            f"dark path: {region} is not checked: no accepted image is marked as "
+            "reading the balancer's PROXY line, so the clear leaves it out of the balancer"
+        )
+        return 0
+    if balancer.spoof_handshake(target, host):
+        _error(
+            f"dark path: {region}: the gateway path check failed through {name} (B7); "
+            "see docs/runbooks/gateway-balancer.md"
+        )
+        return 1
+    if not attest(target, ",".join(accepted), api_host=host, require_exporter=True):
+        _error(
+            f"dark path: {region}: attestation for {host} through {name}, with the "
+            "exporter binding required, failed"
+        )
+        return 1
+    log(
+        f"dark path: {region} passed through {name}: attestation for {host} with the "
+        "exporter binding, and a caller's PROXY line was refused"
+    )
+    return 0
+
+
 def _main_unlocked() -> int:
     ap = argparse.ArgumentParser()
     g = ap.add_mutually_exclusive_group()
@@ -2359,6 +2540,12 @@ def _main_unlocked() -> int:
         "--set-balancer-mode",
         choices=BALANCER_MODES,
         help="change the balancer setting (off is never refused)",
+    )
+    g.add_argument(
+        "--check-dark-path",
+        metavar="REGION",
+        help="before REGION's drain is cleared: test it through its own test "
+        "listener (tr-gateway-test-<key>); change nothing",
     )
     ap.add_argument(
         "--drain-origin",
@@ -2438,6 +2625,10 @@ def _main_unlocked() -> int:
         ap.error("--regions-only requires --list-drain-regions")
     if args.drain_origin != "operator" or args.github_run_id:
         ap.error("--drain-origin/--github-run-id require --set-drain-region")
+    if args.check_dark_path:
+        if not _REGION_RE.fullmatch(args.check_dark_path):
+            ap.error(f"invalid region {args.check_dark_path!r}")
+        return check_dark_path(args.check_dark_path)
     if args.balancer_mode:
         persistent_drains()
         print(observed_balancer_mode())
@@ -2519,7 +2710,11 @@ def _main_unlocked() -> int:
     ]
     healthy_ips = sorted({i["ip"] for i in canonical_healthy})
     # With the setting `off` nothing below knows a balancer exists: no read,
-    # no probe, no extra argument, the records of every pass before it.
+    # no probe, no extra argument, the records of every pass before it. The
+    # one exception is below the floor, where a last-good canonical record of
+    # one address is checked against the balancer's address
+    # (canonical_below_the_floor): the way back from `only` must not leave
+    # the balancer alone there.
     publisher: BalancerPublisher | None = None
     if balancer_mode != "off":
         publisher = BalancerPublisher(
@@ -2569,8 +2764,12 @@ def _main_unlocked() -> int:
                 log(f"reconcile: Trusted membership update failed: {exc}")
 
             if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):
-                if publisher is not None:
-                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)
+                canonical_below_the_floor(
+                    balancer_mode,
+                    None if publisher is None else publisher.verdict,
+                    apply=args.apply,
+                    excluded=canonical_excludes,
+                )
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                          "refusing to shrink DNS — leaving last-good record in place")
             # The floor above counts attested instances, not addresses in the
@@ -2663,8 +2862,8 @@ def _without_the_address(run):
     except DrainsChangedError:
         raise
     except Exception as exc:
-        if _BALANCER_ADDRESS and _BALANCER_ADDRESS in str(exc):
-            raise RuntimeError(balancer.redact(str(exc), _BALANCER_ADDRESS)) from None
+        if _redacted(str(exc)) != str(exc):
+            raise RuntimeError(_redacted(str(exc))) from None
         raise
 
 
@@ -2676,6 +2875,7 @@ def main() -> int:
         "--balancer-mode",
         "--balancer-status",
         "--set-balancer-mode",
+        "--check-dark-path",
     }
     if any(arg.split("=", 1)[0] in drain_flags for arg in sys.argv[1:]):
         return _without_the_address(_main_unlocked)
