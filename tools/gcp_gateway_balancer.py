@@ -32,6 +32,7 @@ import queue
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -39,7 +40,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import NamedTuple
+from pathlib import Path
+from typing import Iterable, NamedTuple
 
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
 ADDRESS = "tr-gateway-lb"
@@ -169,6 +171,46 @@ def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
 
+def describe_or_none(args: list[str], resource: str, *, attempts: int = READ_ATTEMPTS) -> dict | None:
+    """One gcloud describe of the global resource `resource` (for example
+    `forwardingRules/<name>`): its JSON, or None when gcloud says it does not
+    exist.
+
+    Only that answer is absence: a failing exit status with gcloud's own
+    not-found line for exactly this resource in this project. Anything else
+    that fails (a permission refusal, a quota, a timeout, an answer that is
+    not a JSON object) raises Unreadable after the retries, as gcloud_json
+    does. A filtered list cannot be used for this: with gcloud's default
+    handling of partial errors it can exit 0 with an empty answer and the
+    refusal only on standard error, which would read as "absent".
+    """
+    command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
+    described = "gcloud " + " ".join(args[:3])
+    not_found = f"The resource 'projects/{PROJECT}/global/{resource}' was not found"
+    last = "no attempt was made"
+    for attempt in range(1, attempts + 1):
+        try:
+            result = _run(command, READ_TIMEOUT_SECONDS)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last = type(exc).__name__
+        else:
+            if result.returncode != 0:
+                if not_found in (result.stderr or ""):
+                    return None
+                last = f"exit status {result.returncode}"
+            else:
+                try:
+                    answer = json.loads(result.stdout or "null")
+                except ValueError:
+                    answer = None
+                if isinstance(answer, dict):
+                    return answer
+                last = "the answer was not a JSON object"
+        if attempt < attempts:
+            _sleep(float(attempt))
+    raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
+
+
 # The setting -------------------------------------------------------------
 
 
@@ -221,6 +263,108 @@ def current_mode() -> str:
         return split_state_payload(values[0].strip().strip('"'))[0]
     except ValueError as exc:
         raise Unreadable(str(exc)) from exc
+
+
+# The attested membership, handed to the Route 53 copy ----------------------
+#
+# The copy (tools/sync-route53-api-aliases.py) has no verifier of its own, and
+# under `only` the canonical record is the balancer's address alone, which a
+# backup name never holds. What the backup names get instead is what the
+# reconcile pass run before the copy, in the same job, found in that pass:
+# the canonical instances (running, attested, not in an excluded or drained
+# region, and not being removed by their group), handed over in this file.
+# A pass removes it before it reads anything, and writes it, with the
+# setting on (where the instances a group is removing are known), only once
+# it has published the canonical record above the floor; so a pass that
+# fails before that, or stops below the floor, leaves none. The copy takes
+# it only while it is fresh and the drains it was computed under are still
+# the drains (read_membership, and the copy's own check before each write).
+
+MEMBERSHIP_VERSION = 1
+MEMBERSHIP_MAX_AGE_SECONDS = 600.0
+
+
+class Membership(NamedTuple):
+    addresses: list[str]
+    drained: frozenset[str]
+
+
+def membership_file() -> Path | None:
+    """QUILL_MEMBERSHIP_FILE, or a file in the workflow job's own RUNNER_TEMP;
+    None outside a workflow run when the variable is not set (nothing is
+    handed over then)."""
+    explicit = os.environ.get("QUILL_MEMBERSHIP_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    return Path(runner_temp) / "quill-canonical-membership.json" if runner_temp else None
+
+
+def clear_membership() -> None:
+    path = membership_file()
+    if path is not None:
+        path.unlink(missing_ok=True)
+
+
+def write_membership(addresses: Iterable[str], drained: Iterable[str], *, now: float | None = None) -> None:
+    path = membership_file()
+    if path is None:
+        return
+    document = {
+        "version": MEMBERSHIP_VERSION,
+        "written_at": time.time() if now is None else now,
+        "drained": sorted(drained),
+        "addresses": sorted(addresses),
+    }
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump(document, handle)
+    os.replace(temporary, path)
+
+
+def read_membership(*, now: float | None = None) -> Membership:
+    """The membership a reconcile pass handed over. Raises ValueError, saying
+    why, for anything but a fresh, well-formed file of this user's that no
+    other user can write. Says nothing of the addresses it holds."""
+    path = membership_file()
+    if path is None:
+        raise ValueError("no membership file is configured (QUILL_MEMBERSHIP_FILE, or RUNNER_TEMP in a "
+                         "workflow run)")
+    try:
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            raise ValueError("the attested membership file is a link")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            status = os.fstat(handle.fileno())
+            text = handle.read()
+    except FileNotFoundError:
+        raise ValueError("no reconcile pass in this job handed over its attested membership "
+                         "(it failed, stopped below the floor, ran with the setting off, or did "
+                         "not run)") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"the attested membership could not be read ({type(exc).__name__})") from None
+    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+        raise ValueError("the attested membership file is not a plain file of this user's that "
+                         "no one else can write")
+    try:
+        document = json.loads(text)
+    except ValueError:
+        raise ValueError("the attested membership is not JSON") from None
+    if not isinstance(document, dict) or document.get("version") != MEMBERSHIP_VERSION:
+        raise ValueError("the attested membership is not of a version this reads")
+    written = document.get("written_at")
+    if isinstance(written, bool) or not isinstance(written, (int, float)):
+        raise ValueError("the attested membership has no time")
+    age = (time.time() if now is None else now) - float(written)
+    if not -60.0 <= age <= MEMBERSHIP_MAX_AGE_SECONDS:
+        raise ValueError(f"the attested membership is {age:.0f} s old (at most "
+                         f"{MEMBERSHIP_MAX_AGE_SECONDS:.0f} s)")
+    addresses, drained = document.get("addresses"), document.get("drained")
+    if not (isinstance(addresses, list) and all(isinstance(item, str) for item in addresses)
+            and isinstance(drained, list) and all(isinstance(item, str) for item in drained)):
+        raise ValueError("the attested membership cannot be understood")
+    return Membership(list(addresses), frozenset(drained))
 
 
 # Reads -------------------------------------------------------------------
@@ -383,6 +527,9 @@ def instances_leaving(groups: dict[str, str]) -> set[str]:
 # that region's group. No API name resolves to it.
 TEST_LISTENER_PREFIX = "tr-gateway-test-"
 GROUP_PREFIX = "quill-enclave-mig-"
+# The port both checks through a test listener connect to (spoof_handshake,
+# and the verifier's default).
+TLS_PORT = 443
 _TCP_PROXY_URL = re.compile(r"/global/targetTcpProxies/(?P<name>" + _NAME + r")$")
 _SERVICE_URL = re.compile(r"/global/backendServices/(?P<name>" + _NAME + r")$")
 
@@ -395,28 +542,39 @@ def dark_listener_name(group: str) -> str:
     return TEST_LISTENER_PREFIX + key
 
 
+def _covers_port(port_range: object, port: int) -> bool:
+    """Does a forwarding rule's `portRange` ("443-443", or "443") include `port`?"""
+    if not isinstance(port_range, str):
+        return False
+    low, _, high = port_range.partition("-")
+    try:
+        return int(low) <= port <= int(high or low)
+    except ValueError:
+        return False
+
+
 def dark_listener(region: str, group: str) -> str | None:
     """The address of `region`'s test listener, or None if it does not exist yet.
 
     Read by name, never configured: the forwarding rule `tr-gateway-test-<key>`
-    must sit on the global address of the same name and lead, through a target
-    TCP proxy that writes the PROXY line, to a backend service whose only
-    backend is `group` in `region`. Anything else raises Refused, and what
-    cannot be read raises Unreadable: a check through a listener that may
-    lead elsewhere proves nothing about the region. Never print the result.
+    must be TCP on a port range that includes TLS_PORT (the port both checks
+    use), sit on the global address of the same name, and lead, through a
+    target TCP proxy that writes the PROXY line, to a backend service whose
+    only backend is `group` in `region`. Anything else raises Refused, and
+    what cannot be read raises Unreadable: a check through a listener that may
+    lead elsewhere proves nothing about the region. None only when gcloud
+    says the forwarding rule does not exist (describe_or_none). Never print
+    the result.
     """
     name = dark_listener_name(group)
-    rules = gcloud_json(["compute", "forwarding-rules", "list", "--global", f"--filter=name={name}"])
-    if rules is None:
-        rules = []
-    if not isinstance(rules, list):
-        raise Unreadable(f"the forwarding rules named {name} could not be listed")
-    rules = [rule for rule in rules if isinstance(rule, dict) and rule.get("name") == name]
-    if not rules:
+    rule = describe_or_none(["compute", "forwarding-rules", "describe", name, "--global"],
+                            f"forwardingRules/{name}")
+    if rule is None:
         return None
-    if len(rules) != 1:
-        raise Unreadable(f"more than one forwarding rule is named {name}")
-    rule = rules[0]
+    if rule.get("name") != name:
+        raise Unreadable(f"forwarding rule {name} could not be read")
+    if rule.get("IPProtocol") != "TCP" or not _covers_port(rule.get("portRange"), TLS_PORT):
+        raise Refused(f"forwarding rule {name} does not listen on TCP port {TLS_PORT}")
     described = gcloud_json(["compute", "addresses", "describe", name, "--global"])
     address_value = _ipv4(described.get("address") if isinstance(described, dict) else None,
                           f"address resource {name}")

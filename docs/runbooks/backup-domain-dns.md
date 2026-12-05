@@ -24,19 +24,31 @@ except that the balancer's address leaves every backup name (below).
 The backup names never carry the gateway load balancer's address, in any
 setting. The reconciler has a setting, `off` by default, that can publish it
 under the canonical name, `mixed` beside the instances and `only` alone
-([gateway-balancer.md](./gateway-balancer.md)). With the setting on, the copy
-reads the balancer's address by resource name, never prints it, and leaves
-it out: a source that holds it beside instance addresses is copied without it
-and must still hold two, and a source that is the balancer's address alone
-(`only`) is replaced by the union of the per-region records
-(`api-<region>.quillrouter.com`, which keep instance addresses in every
-setting) of the serving regions not drained, if they hold at least two
-addresses between them, and refused otherwise. So a client of a backup domain
-reaches the attested instances without the balancer, which is what the backup
-domains are for. Any other single address is still refused. A backup name
-that still holds the balancer's address alone, from a copy made under `only`
-before the copy left it out, gets the per-region records at the next copy or
-withdrawal.
+([gateway-balancer.md](./gateway-balancer.md)). In every setting, `off`
+included (a canonical record can still hold the address after the way back),
+the copy reads the balancer's address by resource name, never prints it, and
+leaves it out: a source that holds it beside instance addresses is copied
+without it and must still hold two. A source that is the balancer's address
+alone (`only`) is replaced by the attested membership that the reconcile
+pass run just before the copy, in the same job, handed over: the instances
+that attested in that pass, less drained, pending and excluded regions and
+instances their group is removing. A pass writes it only with the setting
+on, once it has published the canonical record above the floor, to
+`QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`; it removes it
+first thing, so a pass that fails or stops below the floor hands over
+nothing. The copy takes it only if it is a plain file of the runner's own
+that no one else can write, at most ten minutes old, holding at least two
+addresses, and computed under the drains that are still the drains; it reads
+the drains again before each write it makes from it, and stops if they
+changed. Otherwise the source is refused: the backup names keep their
+last-good set and the run fails. No older list of addresses stands in (the
+per-region records can hold instances that no longer attest). So a client of
+a backup domain reaches the attested instances without the balancer, which
+is what the backup domains are for. Any other single address is still
+refused. If the balancer's address cannot be read, the ordinary source is
+refused, since any of its addresses could be the balancer's. To run the
+copy by hand under `only`, run a pass first with the same
+`QUILL_MEMBERSHIP_FILE=<a file of your own>` in front of both.
 
 The balancer's address also leaves a backup name when nothing else is
 copied. The full copy runs only after a reconcile pass that succeeds, and a
@@ -46,14 +58,14 @@ fails. So after a pass that fails, each caller runs the script with
 `--withdrawal-only`: it copies nothing and reads no source, and takes the
 balancer's address out of every backup name that holds it, keeping the
 name's other addresses. A name that is the balancer's address alone gets the
-per-region records, or is left and the run fails; a policy name (confidential,
-trusted) is never given them. The ordinary copy does the same, for every
-backup name, when it refuses any source or stops part way. Every rollout
-step, recovery and stockout step that copies after a pass does the same
-through one shared library; a secondary roll goes on with the copy after a
-failed pass, as it always has, and the copy
-follows the withdrawal itself. See
-[gateway-balancer.md](./gateway-balancer.md), "Below the floor".
+attested membership on the same terms, or is left and the run fails; a
+policy name (confidential, trusted) is never given it. The ordinary copy
+does the same, for every backup name, when it refuses any source or stops
+part way. Every rollout step, recovery and stockout step that copies after a
+pass does the same through one shared library; a secondary roll goes on with
+the copy after a failed pass, as it always has, and the copy follows the
+withdrawal itself. See [gateway-balancer.md](./gateway-balancer.md), "Below
+the floor".
 
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates
 are issued and private keys remain inside Confidential Space.

@@ -38,10 +38,21 @@ Derived names are the mirror (`api.quillrouter.com`) and the plain NYTE name
 (`api-<region>.quillrouter.com`) keep instance addresses in every setting: the
 rollout's gates and the regional monitors need them. So do the backup
 domains' copies in Route 53 (`tools/sync-route53-api-aliases.py`): a backup
-name never holds the balancer's address, and one whose source is the
-balancer's address alone (under `only`) gets the per-region records of the
-serving regions not drained instead, at least two addresses, or keeps what it
-has and the copy fails.
+name never holds the balancer's address, in any setting, and the copy reads
+the address and leaves it out under `off` too. One whose source is the
+balancer's address alone (under `only`) gets instead the attested membership
+that the reconcile pass before the copy, in the same job, handed over: the
+instances that attested in that pass, less drained, pending and excluded
+regions and instances their group is removing. It is taken only if it is at
+most ten minutes old, holds at least two addresses, and was computed under
+the drains that are still the drains, which the copy reads again before each
+write it makes from it; otherwise the backup name keeps what it has and the
+copy fails. The pass writes it only with the setting on, to
+`QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`, and removes
+it at the start of every pass, so a pass that fails, or stops below the
+floor, hands over nothing. By hand, put the same
+`QUILL_MEMBERSHIP_FILE=<a file of your own>` in front of the pass and the
+copy, and run the copy within ten minutes.
 
 The policy names keep instance addresses in every setting too, `mixed` and
 `only` included: the confidential and trusted names
@@ -104,9 +115,11 @@ python3 tools/sync-route53-api-aliases.py           # what it would change
 python3 tools/sync-route53-api-aliases.py --apply
 ```
 
-Below the floor the next pass with `off` replaces a canonical record that is
-the balancer's address alone with the per-region records of the regions not
-drained ("Below the floor", below).
+Below the floor a pass with `off` keeps a canonical record that is the
+balancer's address alone, and says so as an error: fewer than two instances
+attest, so nothing current can take its place ("Below the floor", below).
+The copy still reads the balancer's address under `off` and leaves it out,
+so no backup name takes it from a record the way back left.
 
 It holds during a rollout too. A drain flag that is waiting out its settle
 time writes the record from what it reads after the wait, not from what it
@@ -136,7 +149,11 @@ TCP proxy that writes the PROXY line to a backend service that holds that
 region's group alone. No API name resolves to it, so the region's instances
 answer there while its drain still keeps the balancer from sending them
 callers. The check reads it by name (never a configured address, and never
-prints it), refuses one that leads anywhere else, and then, through it:
+prints it) with `gcloud compute forwarding-rules describe`: only gcloud's
+own not-found answer for that rule means there is no listener, and any other
+failure (a permission refusal, a timeout, an answer that cannot be read)
+fails the step. It refuses a rule that is not TCP on a port range that
+includes 443, or that leads anywhere else, and then, through it:
 
 - attestation for the canonical name, with the exporter binding required,
   against the accepted images marked as reading the PROXY line;
@@ -405,13 +422,14 @@ record and its mirror (`canonical_below_the_floor`):
 | Setting | A record that holds the balancer's address beside instances | A record that is the balancer's address alone |
 |---|---|---|
 | `only` | not looked at | kept |
-| `mixed` | rewritten without it, the instance addresses kept | replaced by the per-region records |
-| `off` | left, as the floor always left it | replaced by the per-region records |
+| `mixed` | rewritten without it, the instance addresses kept | kept, and reported as an error |
+| `off` | left, as the floor always left it | kept, and reported as an error |
 
-`reconcile: floor: withdrawing the balancer's address from ...` and
-`reconcile: floor: ... is the balancer's address alone; replacing it with the
-per-region records of [...]` say what was done. The pass still fails. Two
-more records to know about:
+`reconcile: floor: withdrawing the balancer's address from ...` says what was
+done, and `reconcile: floor: ... is the balancer's address alone (setting
+<off|mixed>), and fewer than 2 instances attest, so nothing current can take
+its place; left in place` what was not. The pass still fails, and hands the
+Route 53 copy no attested membership. Two more records to know about:
 
 - **The backup domains follow the withdrawal.** The full Route 53 copy runs
   only after a pass that succeeds. After a pass that fails, or a full copy
@@ -422,7 +440,7 @@ more records to know about:
   keeping its other addresses. It does that in every setting (after the way
   back, `off`, a backup name must not keep the address either) and never
   prints the address. The ordinary
-  copy, with the setting on, does the same when it refuses any one source
+  copy, in every setting, does the same when it refuses any one source
   or stops part way for any other reason (a read or a write that fails, a
   cancelled run: the names after it would otherwise keep the address), then
   fails as before. The error the copy fails with is printed with the
@@ -439,20 +457,19 @@ more records to know about:
   and the copy redacts every IPv4 address written in dotted decimal, with
   octets of at most three digits, in the error it fails with, glued to
   other digits or not, since any of them could be the balancer's (what it
-  misses is below). With `off` the copy reads no balancer, so a name that
-  loses an address and keeps others (what the first copy after the way back
-  prints for every backup name) is printed as counts; so is an instance
-  leaving a backup name in a routine roll, whose address the reconciler's
-  own log still names. A backup name that is the balancer's address alone
-  gets the per-region records of the serving regions not drained, if they
-  hold two addresses or more between them; otherwise it is left (`... is the
-  balancer's address alone; left in place: ...`) and the run fails. A policy
-  name that is the balancer's address alone is never given them, and is left
-  so too: an address its probe did not qualify has no place there.
-  With the setting on, two lines can still print the address in clear:
+  misses is below). The address is read in every setting, `off` included,
+  and redacted wherever it is printed. A backup name that is the balancer's
+  address alone gets the attested membership the pass before handed over
+  (above), if there is one that is fresh, holds two addresses or more, and
+  was computed under the drains that are still the drains when it is
+  written; otherwise it is left (`... is the balancer's address alone; left
+  in place: ...`, saying why) and the run fails. A policy name that is the
+  balancer's address alone is never given it, and is left so too: an address
+  its probe did not qualify has no place there.
+  Two lines can still print the address in clear:
   - the certificate delegation's failure
     (`confidential certificate delegation failed: ...`), printed before the
-    setting is read; its records are CNAMEs, so only a CLI's message could
+    address is read; its records are CNAMEs, so only a CLI's message could
     name an address there;
   - an address that a CLI's message writes other than as it was read.
     With the address read, redaction replaces that exact text, so any
@@ -465,16 +482,6 @@ more records to know about:
     in clear: dotted with octets zero-padded to four digits, dotted with
     octets in hex, or not dotted at all.
 
-  With `off`, three lines can still print the address in clear:
-  - a backup name that its policy source empties;
-  - a backup name that only gains addresses, from a last-good canonical
-    record that an `off` pass below the floor left holding the address;
-  - a copy that read `off` when it started, if `mixed` is set while it
-    runs. The setting is read once per run, before the first source, so a
-    source read after a pass under `mixed` can hold the address: a name
-    that only gains addresses is printed with it, and an error that names
-    it is not redacted.
-
   Every step and script that copies after a pass goes through
   `tools/enclave-rollout-drain-lib.sh`, and each fails, or not, exactly
   where it did before:
@@ -484,8 +491,8 @@ more records to know about:
     they always did, after the withdrawal. After a pass that succeeded and
     a full copy that failed, they run the withdrawal too and still fail
     with the copy's status. The copy withdraws on its own only with the
-    setting on and the address read, and only when it stops inside its
-    loop over the names; with `off`, with the address unreadable, when it
+    address read, and only when it stops inside its loop over the names;
+    with the address unreadable, when it
     fails before that loop (a cancellation in the certificate delegations,
     say), or when the copy's own process is killed and the step goes on,
     the names it did not reach would keep the address. A kill of the whole
@@ -495,11 +502,10 @@ more records to know about:
     `tools/roll-secondary-region.sh`). Failing the roll would send a healthy
     region to recovery over a transient DNS error, in every setting. It
     runs the full copy after the pass whatever its status, exactly as
-    before, and returns the copy's status; with `off` nothing about it has
-    changed. The copy is what follows the withdrawal there: it copies a
-    canonical record that lost the balancer's address, or, with the setting
-    on, refuses a source that is too small and takes the address out of
-    the backup names. No withdrawal follows a copy that fails there, and
+    before, and returns the copy's status. The copy is what follows the
+    withdrawal there: it copies a canonical record that lost the balancer's
+    address, or refuses a source that is too small and takes the address
+    out of the backup names. No withdrawal follows a copy that fails there, and
     not every failed copy fails the roll: the wait for the group to become
     stable ignores it, as it always has. What covers the names such a copy
     did not reach is the next copy: the wait's next round, the roll's next
@@ -514,13 +520,15 @@ more records to know about:
   address's place, and the balancer itself still sends connections only to
   instances its readiness check passes (`reconcile: floor: setting only: the
   canonical records are left as they are ...`). The way back is `off`
-  (above). Under `off` or `mixed` it is replaced by the union of the
-  per-region records of the serving regions that are not drained, pending
-  or excluded, the balancer's address left out: those names keep each
-  region's last-good attested instances in every setting. If they hold
-  fewer than two addresses between them, the record is left as it is and
-  that is logged as an error (`... (fewer than 2); left in place`): see
-  "Below the floor, by hand".
+  (above). Under `off` or `mixed` it is kept too, and that is logged as an
+  error: fewer than two instances attest in this pass, so nothing current
+  can take its place. An older list of addresses is not used. The
+  per-region records, say, keep what each region's last-good pass left,
+  which can be an instance that no longer attests, or one its group is
+  deleting, and publishing them would replace a working balancer with
+  addresses that may not answer. The first pass above the floor publishes
+  the attested instances in its place; see "Below the floor, by hand" for
+  when that cannot wait.
 
 ### What the other names do below the floor
 
@@ -552,49 +560,57 @@ could withdraw it), an `off` pass below the floor leaves it there with the
 rest of the last-good record, until the fleet is back above the floor. A pass
 under `mixed` below the floor takes it out (above), and so does the first
 `off` pass above it. After `only`, the record is the balancer's address
-alone, and the first `off` pass, below the floor or not, replaces it.
+alone: the first `off` pass above the floor replaces it, and one below the
+floor keeps it and reports it (above).
 
 ### Below the floor, by hand
 
-A pass does this itself (above). By hand is for when it cannot: it logged
-`... is the balancer's address alone, and the per-region records of [...]
-hold N address(es) between them (fewer than 2); left in place`, or its write
-failed (`reconcile: floor: could not withdraw ...`). Then which regions to
-trust is the operator's call: the pass counts only regions not drained,
-pending or excluded, and a hand publish may add a drained region that is
-known to serve. Set `off` first (above), so that no pass puts the address
-back. Never paste an address into a ticket or a log; the commands below do
-not print the balancer's. Only the canonical record and its mirror are
-published by hand; the NYTE names and the policy names qualify their own
+A pass does what it can itself (above). By hand is for a canonical record
+that is the balancer's address alone below the floor, which a pass keeps
+(`... is the balancer's address alone (setting off), and fewer than 2
+instances attest, so nothing current can take its place; left in place`),
+when waiting for the fleet to come back above the floor is worse; or for a
+write that failed (`reconcile: floor: could not withdraw ...`). Do not
+publish an older list of addresses, the per-region records included: they
+can hold instances that no longer attest, or that their group is deleting.
+Publish only instances checked now, each of them: running, in a region not
+drained, pending or excluded, not being removed by its group, and attesting
+by its own address. Set `off` first (above), so that no pass puts the
+address back. Never paste an address into a ticket or a log; the commands
+below do not print the balancer's. Only the canonical record and its mirror
+are published by hand; the NYTE names and the policy names qualify their own
 instances in every pass ("What the other names do below the floor", above).
 
 ```bash
 export CLOUDSDK_CORE_PROJECT=quill-cloud-proxy
-# 1. The drained regions: leave these out.
+# 1. The drained regions: leave their instances out, and the pending ones
+#    (tools/gcp-enclave-migs-pending.txt).
 QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
   uv run --script tools/reconcile-enclave-dns.py --list-drain-regions --regions-only
-# 2. The union of the per-region records of the others. Edit the list to the
-#    regions not drained.
-union="$(for region in us-central1 us-east4 us-west1 europe-west4; do
-  gcloud dns record-sets list --zone=quillrouter-com \
-    --name="api-${region}.quillrouter.com." --type=A --format='value(rrdatas)'
-done | tr ';,' '\n\n' | sed '/^$/d' | sort -u | paste -sd, -)"
-echo "${union}" | tr ',' '\n' | wc -l    # at least 2, or stop and do not publish
-# 3. The canonical record and its mirror.
+# 2. The running enclave instances, and what each group is doing to them:
+#    leave out any whose current action is not NONE.
+gcloud compute instances list --filter='tags.items=quill-enclave AND status=RUNNING' \
+  --format='table(name,zone.basename(),networkInterfaces[0].accessConfigs[0].natIP)'
+gcloud compute instance-groups managed list-instances <group> --region=<region> \
+  --format='table(instance.basename(),currentAction)'
+# 3. Each one left, by its own address: it must attest for the canonical name.
+uv run --script tools/verify-attestation.py --api-host api.trustedrouter.com \
+  --connect-ip <address> --expect-digest "$(cat trust-page/image-digest-gcp.txt)"
+# 4. At least two that attest, or stop and do not publish.
+ips=<address>,<address>
 gcloud dns record-sets update api.trustedrouter.com. --zone=trustedrouter-com \
-  --type=A --ttl=60 --rrdatas="${union}"
+  --type=A --ttl=60 --rrdatas="${ips}"
 gcloud dns record-sets update api.quillrouter.com. --zone=quillrouter-com \
-  --type=A --ttl=60 --rrdatas="${union}"
-# 4. The backup domains, with Route 53 credentials.
+  --type=A --ttl=60 --rrdatas="${ips}"
+# 5. The backup domains, with Route 53 credentials.
 python3 tools/sync-route53-api-aliases.py --apply
 ```
 
 A pass below the floor with `off` leaves a record of two addresses or more as
 it is, so these stay as published by hand; the first pass above the floor
-publishes the attested instances in their place. The per-region records hold what each
-region's last-good pass left, which can include an instance that no longer
-attests; that is why the floor is what it is, and why this is a last resort
-to take the balancer's address out, not a health statement.
+publishes the attested instances in their place. What was checked by hand is
+true when it was checked: this is a last resort to take the balancer's
+address out, not a health statement.
 
 ## Readiness and new instances
 

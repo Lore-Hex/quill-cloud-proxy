@@ -812,19 +812,31 @@ class ProxyHeaderTests(unittest.TestCase):
 
 class DarkListenerTests(unittest.TestCase):
     """A region's test listener is read by name and must lead to that region
-    alone, or it is refused: a check through it would prove nothing."""
+    alone, on the port the checks use, or it is refused: a check through it
+    would prove nothing. Only gcloud's own not-found answer means it does not
+    exist yet. gcloud is the module's subprocess runner, faked here."""
 
     NAME = "tr-gateway-test-useast4"
     TEST_IP = "198.51.100.77"
+    NOT_FOUND = ("ERROR: (gcloud.compute.forwarding-rules.describe) Could not fetch resource:\n"
+                 " - The resource 'projects/quill-cloud-proxy/global/forwardingRules/tr-gateway-test-useast4' "
+                 "was not found\n")
+    DENIED = ("ERROR: (gcloud.compute.forwarding-rules.describe) Could not fetch resource:\n"
+              " - Required 'compute.forwardingRules.get' permission for "
+              "'projects/quill-cloud-proxy/global/forwardingRules/tr-gateway-test-useast4'\n")
 
     def resources(self, **changes: object) -> dict[str, object]:
         found: dict[str, object] = {
-            "rules": [{"name": self.NAME, "IPAddress": self.TEST_IP,
-                       "target": f"{COMPUTE}/global/targetTcpProxies/{self.NAME}"}],
+            "rule": {"name": self.NAME, "IPAddress": self.TEST_IP, "IPProtocol": "TCP", "portRange": "443-443",
+                     "target": f"{COMPUTE}/global/targetTcpProxies/{self.NAME}"},
             "address": {"name": self.NAME, "address": self.TEST_IP},
             "proxy": {"name": self.NAME, "proxyHeader": "PROXY_V1",
                       "service": f"{COMPUTE}/global/backendServices/{self.NAME}"},
             "service": service({"us-east4": 1.0}, name=self.NAME),
+            # What a filtered list answers when the caller may not read the
+            # rules: exit 0, nothing listed, the refusal on standard error.
+            "list": completed([], stderr="WARNING: Some requests did not succeed:\n - Required "
+                                         "'compute.forwardingRules.list' permission\n"),
         }
         found.update(changes)
         return found
@@ -833,17 +845,18 @@ class DarkListenerTests(unittest.TestCase):
                  group: str = "quill-enclave-mig-useast4") -> tuple[object, list[list[str]]]:
         asked: list[list[str]] = []
 
-        def read(args: list[str], **_: object) -> object:
+        def run(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            args = command[1:command.index("--project")]
             asked.append(args)
-            kind = {("forwarding-rules", "list"): "rules", ("addresses", "describe"): "address",
-                    ("target-tcp-proxies", "describe"): "proxy",
+            kind = {("forwarding-rules", "describe"): "rule", ("forwarding-rules", "list"): "list",
+                    ("addresses", "describe"): "address", ("target-tcp-proxies", "describe"): "proxy",
                     ("backend-services", "describe"): "service"}[(args[1], args[2])]
             answer = found[kind]
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
+            if isinstance(answer, subprocess.CompletedProcess):
+                return answer
+            return completed(answer)
 
-        with mock.patch.object(balancer, "gcloud_json", side_effect=read):
+        with mock.patch.object(balancer, "_run", side_effect=run), mock.patch.object(balancer, "_sleep"):
             return balancer.dark_listener(region, group), asked
 
     def test_the_name_comes_from_the_groups_key(self) -> None:
@@ -854,28 +867,48 @@ class DarkListenerTests(unittest.TestCase):
                 balancer.dark_listener_name(group)
 
     def test_a_listener_that_leads_to_the_region_alone_gives_its_address(self) -> None:
-        found, asked = self.listener(self.resources())
-        self.assertEqual(found, self.TEST_IP)
-        self.assertEqual(asked[0], ["compute", "forwarding-rules", "list", "--global", f"--filter=name={self.NAME}"])
-        self.assertEqual([args[:4] for args in asked[1:]], [
-            ["compute", "addresses", "describe", self.NAME],
-            ["compute", "target-tcp-proxies", "describe", self.NAME],
-            ["compute", "backend-services", "describe", self.NAME],
-        ])
+        for port_range in ("443-443", "443", "1-65535"):
+            with self.subTest(port_range=port_range):
+                rule = {**self.resources()["rule"], "portRange": port_range}
+                found, asked = self.listener(self.resources(rule=rule))
+                self.assertEqual(found, self.TEST_IP)
+                self.assertEqual([args[:4] for args in asked], [
+                    ["compute", "forwarding-rules", "describe", self.NAME],
+                    ["compute", "addresses", "describe", self.NAME],
+                    ["compute", "target-tcp-proxies", "describe", self.NAME],
+                    ["compute", "backend-services", "describe", self.NAME],
+                ])
 
-    def test_no_rule_by_that_name_is_none_and_nothing_else_is_read(self) -> None:
-        for rules in (None, [], [{"name": self.NAME + "-other", "IPAddress": self.TEST_IP}]):
-            with self.subTest(rules=rules):
-                found, asked = self.listener(self.resources(rules=rules))
-                self.assertIsNone(found)
-                self.assertEqual(len(asked), 1)
+    def test_only_gclouds_not_found_answer_means_there_is_no_listener(self) -> None:
+        found, asked = self.listener(self.resources(rule=completed("", returncode=1, stderr=self.NOT_FOUND)))
+        self.assertIsNone(found)
+        self.assertEqual(len(asked), 1)
+        # Not found for another resource, or in another project, is no answer.
+        for stderr in (self.NOT_FOUND.replace("tr-gateway-test-useast4", "tr-gateway-test-us"),
+                       self.NOT_FOUND.replace("projects/quill-cloud-proxy", "projects/other")):
+            with self.subTest(stderr=stderr[-60:]), self.assertRaises(balancer.Unreadable):
+                self.listener(self.resources(rule=completed("", returncode=1, stderr=stderr)))
+
+    def test_a_refusal_to_read_the_rule_is_never_no_listener(self) -> None:
+        # With a filtered list, a refusal read as "no listener": the list
+        # exited 0 with nothing in it, and the gate warned and passed.
+        for answer in (completed("", returncode=1, stderr=self.DENIED), completed("[]"), completed("null"),
+                       completed("not json"), completed("", returncode=1)):
+            with self.subTest(answer=(answer.returncode, answer.stdout, answer.stderr[-40:])), \
+                    self.assertRaises(balancer.Unreadable):
+                self.listener(self.resources(rule=answer))
 
     def test_a_listener_that_may_lead_elsewhere_is_refused(self) -> None:
-        proxy = self.resources()["proxy"]
+        rule, proxy = self.resources()["rule"], self.resources()["proxy"]
         refused = {
-            "rule on another address": {"rules": [{**self.resources()["rules"][0], "IPAddress": "198.51.100.78"}]},
-            "rule to a non-TCP proxy": {"rules": [{**self.resources()["rules"][0],
-                                                   "target": f"{COMPUTE}/global/targetHttpProxies/{self.NAME}"}]},
+            "rule on another address": {"rule": {**rule, "IPAddress": "198.51.100.78"}},
+            "rule to a non-TCP proxy": {"rule": {**rule, "target": f"{COMPUTE}/global/targetHttpProxies/{self.NAME}"}},
+            "rule on another port": {"rule": {**rule, "portRange": "8443-8443"}},
+            "rule below the port": {"rule": {**rule, "portRange": "80-442"}},
+            "rule without a port": {"rule": {key: value for key, value in rule.items() if key != "portRange"}},
+            "rule with a port that cannot be read": {"rule": {**rule, "portRange": "https"}},
+            "rule not TCP": {"rule": {**rule, "IPProtocol": "UDP"}},
+            "rule without a protocol": {"rule": {key: value for key, value in rule.items() if key != "IPProtocol"}},
             "proxy without the line": {"proxy": {**proxy, "proxyHeader": "NONE"}},
             "proxy line missing": {"proxy": {key: value for key, value in proxy.items() if key != "proxyHeader"}},
             "regional service": {"proxy": {**proxy, "service": f"{COMPUTE}/regions/us-east4/backendServices/{self.NAME}"}},
@@ -883,22 +916,17 @@ class DarkListenerTests(unittest.TestCase):
             "another region": {"service": service({"us-central1": 1.0}, name=self.NAME)},
             "this region and another": {"service": service({"us-east4": 1.0, "us-central1": 1.0}, name=self.NAME)},
             "no backend": {"service": service({}, name=self.NAME)},
+            "another group in the region": {"service": {"name": self.NAME, "backends": [
+                {"group": f"{COMPUTE}/regions/us-east4/instanceGroups/quill-enclave-mig-other"}]}},
         }
         for label, changes in refused.items():
             with self.subTest(label), self.assertRaises(balancer.Refused):
                 self.listener(self.resources(**changes))
-        other_group = {"name": self.NAME, "backends": [
-            {"group": f"{COMPUTE}/regions/us-east4/instanceGroups/quill-enclave-mig-other"}]}
-        with self.subTest("another group in the region"), self.assertRaises(balancer.Refused):
-            self.listener(self.resources(service=other_group))
 
     def test_what_cannot_be_read_is_unreadable_never_none(self) -> None:
-        rule = self.resources()["rules"][0]
         unreadable = {
-            "listing failed": {"rules": balancer.Unreadable("gcloud compute forwarding-rules failed")},
-            "listing not a list": {"rules": {"name": self.NAME}},
-            "two rules": {"rules": [rule, dict(rule)]},
-            "address unreadable": {"address": balancer.Unreadable("gcloud compute addresses failed")},
+            "rule of another name": {"rule": {**self.resources()["rule"], "name": "another"}},
+            "address unreadable": {"address": completed("", returncode=1)},
             "address not IPv4": {"address": {"name": self.NAME, "address": "2001:db8::1"}},
             "address missing": {"address": {"name": self.NAME}},
             "proxy another name": {"proxy": {"name": "another"}},
@@ -910,10 +938,11 @@ class DarkListenerTests(unittest.TestCase):
                 self.listener(self.resources(**changes))
 
     def test_errors_never_carry_the_address(self) -> None:
-        rule = self.resources()["rules"][0]
-        for changes in ({"rules": [{**rule, "IPAddress": "198.51.100.78"}]},
-                        {"address": {"name": self.NAME, "address": "not-an-address"}}):
-            with self.subTest(changes=changes):
+        rule = self.resources()["rule"]
+        for changes in ({"rule": {**rule, "IPAddress": "198.51.100.78"}},
+                        {"address": {"name": self.NAME, "address": "not-an-address"}},
+                        {"rule": completed("", returncode=1, stderr=f"denied for {self.TEST_IP}")}):
+            with self.subTest(changes=str(changes)[:60]):
                 try:
                     self.listener(self.resources(**changes))
                 except (balancer.Refused, balancer.Unreadable) as exc:
@@ -921,6 +950,101 @@ class DarkListenerTests(unittest.TestCase):
                     self.assertNotIn("198.51.100.78", str(exc))
                 else:
                     self.fail("no error")
+
+
+class MembershipTests(unittest.TestCase):
+    """The attested membership a reconcile pass hands the Route 53 copy: where
+    it is kept, what is written, and every way a file is refused."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.path = self.directory / "membership.json"
+        patch = mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": str(self.path)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def document(self, **changes: object) -> None:
+        document = {"version": 1, "written_at": time.time(), "drained": ["us-east4"],
+                    "addresses": ["203.0.113.1", "203.0.113.2"], **changes}
+        self.path.write_text(json.dumps(document), encoding="utf-8")
+        self.path.chmod(0o600)
+
+    def test_where_it_is_kept(self) -> None:
+        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/somewhere/m.json", "RUNNER_TEMP": "/runner"}):
+            self.assertEqual(balancer.membership_file(), Path("/somewhere/m.json"))
+        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "", "RUNNER_TEMP": "/runner"}):
+            self.assertEqual(balancer.membership_file(), Path("/runner/quill-canonical-membership.json"))
+        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": " ", "RUNNER_TEMP": ""}):
+            self.assertIsNone(balancer.membership_file())
+            # Nothing is written or removed then, and nothing can be read.
+            balancer.write_membership(["203.0.113.1"], [])
+            balancer.clear_membership()
+            with self.assertRaisesRegex(ValueError, "no membership file is configured"):
+                balancer.read_membership()
+
+    def test_what_is_written_is_read_back(self) -> None:
+        balancer.write_membership(["203.0.113.2", "203.0.113.1"], {"us-east4": "rollout:7"}, now=1000.0)
+        self.assertEqual(json.loads(self.path.read_text()), {
+            "version": 1, "written_at": 1000.0, "drained": ["us-east4"],
+            "addresses": ["203.0.113.1", "203.0.113.2"]})
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(item.name for item in self.directory.iterdir()), ["membership.json"])
+        self.assertEqual(balancer.read_membership(now=1600.0),
+                         balancer.Membership(["203.0.113.1", "203.0.113.2"], frozenset({"us-east4"})))
+        # As fresh as allowed both ways: ten minutes old, a minute ahead.
+        balancer.read_membership(now=940.0)
+        balancer.clear_membership()
+        self.assertFalse(self.path.exists())
+        balancer.clear_membership()  # nothing there: nothing happens
+
+    def test_every_other_file_is_refused(self) -> None:
+        now = time.time()
+        cases = {
+            "it is not there": (lambda: None, "no reconcile pass in this job handed over"),
+            "it is too old": (lambda: self.document(written_at=now - 601), "601 s old"),
+            "it is from the future": (lambda: self.document(written_at=now + 61), "-61 s old"),
+            "it has no time": (lambda: self.document(written_at=None), "has no time"),
+            "its time is a truth value": (lambda: self.document(written_at=True), "has no time"),
+            "it is of another version": (lambda: self.document(version=2), "not of a version this reads"),
+            "it has no version": (lambda: self.document(version=None), "not of a version this reads"),
+            "it is not JSON": (lambda: self.path.write_text("{", encoding="utf-8"), "is not JSON"),
+            "it is not an object": (lambda: self.path.write_text("[]", encoding="utf-8"),
+                                    "not of a version this reads"),
+            "its addresses are not a list": (lambda: self.document(addresses="203.0.113.1"), "cannot be understood"),
+            "an address is not text": (lambda: self.document(addresses=["203.0.113.1", 7]), "cannot be understood"),
+            "its drains are not a list": (lambda: self.document(drained=None), "cannot be understood"),
+            "others can write it": (lambda: (self.document(), self.path.chmod(0o620)), "no one else can write"),
+            "anyone can write it": (lambda: (self.document(), self.path.chmod(0o602)), "no one else can write"),
+            "it is a directory": (lambda: self.path.mkdir(), "could not be read"),
+            "it is not text": (lambda: self.path.write_bytes(b"\xff\xfe"), "could not be read"),
+        }
+        for name, (make, reason) in cases.items():
+            with self.subTest(name):
+                if self.path.is_dir():
+                    self.path.rmdir()
+                else:
+                    self.path.unlink(missing_ok=True)
+                make()
+                with self.assertRaisesRegex(ValueError, reason) as refused:
+                    balancer.read_membership(now=now)
+                # It says why, never what the file holds.
+                self.assertNotIn("203.0.113", str(refused.exception))
+
+    def test_a_link_or_a_file_of_another_user_is_refused(self) -> None:
+        self.document()
+        target = self.directory / "elsewhere.json"
+        self.path.rename(target)
+        self.path.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "is a link"):
+            balancer.read_membership()
+        self.path.unlink()
+        target.rename(self.path)
+        balancer.read_membership()
+        with mock.patch.object(balancer.os, "getuid", return_value=os.getuid() + 1), \
+                self.assertRaisesRegex(ValueError, "not a plain file of this user's"):
+            balancer.read_membership()
 
 
 class CapacityTests(ModuleTest):

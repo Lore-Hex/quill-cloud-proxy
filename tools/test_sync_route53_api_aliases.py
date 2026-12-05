@@ -20,14 +20,6 @@ SPEC = importlib.util.spec_from_file_location("sync_route53_api_aliases", MODULE
 assert SPEC is not None and SPEC.loader is not None
 SYNC = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SYNC)
-# The script before the gateway balancer's step 4: with the setting off the
-# copy still behaves as it did (tools/test_sync_route53_balancer.py,
-# TodaysCopyTests, checks that this file is that script).
-BEFORE_PATH = Path(__file__).parent / "testdata/before-step4/sync-route53-api-aliases.py"
-BEFORE_SPEC = importlib.util.spec_from_file_location("sync_route53_api_aliases_before_step4_here", BEFORE_PATH)
-assert BEFORE_SPEC is not None and BEFORE_SPEC.loader is not None
-BEFORE = importlib.util.module_from_spec(BEFORE_SPEC)
-BEFORE_SPEC.loader.exec_module(BEFORE)
 
 # Nobody's hosts, as in tools/test_sync_route53_balancer.py: the shared address
 # space of RFC 6598. The copy refuses the documentation ranges of RFC 5737,
@@ -43,7 +35,7 @@ class Route53AliasSyncTests(unittest.TestCase):
         with (
             mock.patch.object(SYNC, "parse_args", return_value=mock.Mock(apply=True)),
             mock.patch.object(SYNC, "provision_confidential_challenge_delegations", side_effect=RuntimeError("DNS unavailable")),
-            mock.patch.object(SYNC, "source_ips", return_value=["34.1.1.1", "34.1.1.2"]),
+            mock.patch.object(SYNC, "source_copy", return_value=(["34.1.1.1", "34.1.1.2"], None)),
             mock.patch.object(SYNC, "current_alias_ips", return_value=[]),
             mock.patch.object(SYNC, "apply_alias") as publish,
         ):
@@ -282,8 +274,8 @@ class Unprintable(Exception):
 
 class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
     """A pass took the balancer's address out of every canonical record; every
-    backup name still holds it. Whatever stops the copy part way, with the
-    setting on, must not leave a backup name publishing it."""
+    backup name still holds it. Whatever stops the copy part way, in any
+    setting, must not leave a backup name publishing it."""
 
     # Each fails once, then answers: the withdrawal that follows can complete.
     FAILURES: dict[str, tuple[str, object]] = {
@@ -300,38 +292,21 @@ class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
         "the run is cancelled": (FIRST_CHANGE, KeyboardInterrupt()),
     }
 
-    def test_every_failure_withdraws_the_balancer_from_every_backup_name_and_off_is_unchanged(self) -> None:
+    def test_every_failure_withdraws_the_balancer_from_every_backup_name_in_every_setting(self) -> None:
+        # `off` too: the way back leaves the address in every backup name a
+        # copy under `mixed` wrote, and the address is read in every setting.
         for name, (needle, answer) in self.FAILURES.items():
-            with self.subTest(failure=name, setting="mixed"):
-                fleet = Fleet(MIXED, once={needle: answer})
-                outcome, out, err = copy(fleet, "--apply")
-                # It still fails, with what stopped it.
-                self.assertIsInstance(outcome, BaseException)
-                if isinstance(answer, BaseException):
-                    self.assertIs(outcome, answer)
-                self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
-                self.assertNotIn(LB, out + err)
-            with self.subTest(failure=name, setting="off"):
-                # The names the copy never reached are left and nothing more
-                # is read: the same commands, output and outcome as the
-                # script from before step 4.
-                backups = {alias.name: [VM_A] for alias in SYNC.ALIASES}
-                before = Fleet(OFF, backups=backups, once={needle: answer})
-                after = Fleet(OFF, backups=backups, once={needle: answer})
-                was, now = copy(before, "--apply", module=BEFORE), copy(after, "--apply")
-                self.assertEqual(repr(now[0]), repr(was[0]))
-                self.assertEqual(now[1:], was[1:])
-                self.assertEqual(after.commands, before.commands)
-                self.assertEqual(after.changes, before.changes)
-                self.assertEqual(after.reads("addresses describe"), 0)
-                # It did stop part way.
-                self.assertLess(len(after.changes), len(SYNC.ALIASES))
-        # Under `off`, names that still hold the address from `mixed` keep it
-        # after a failure: nothing is withdrawn.
-        fleet = Fleet(OFF, once={FIRST_CHANGE: RuntimeError("throttled")})
-        self.assertIsInstance(copy(fleet, "--apply")[0], RuntimeError)
-        self.assertEqual(fleet.changes, {})
-        self.assertTrue(all(LB in fleet.backups[alias.name] for alias in SYNC.ALIASES))
+            for setting in (MIXED, OFF):
+                with self.subTest(failure=name, setting=setting):
+                    fleet = Fleet(setting, once={needle: answer})
+                    outcome, out, err = copy(fleet, "--apply")
+                    # It still fails, with what stopped it.
+                    self.assertIsInstance(outcome, BaseException)
+                    if isinstance(answer, BaseException):
+                        self.assertIs(outcome, answer)
+                    self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
+                    self.assertNotIn(LB, out + err)
+                    self.assertEqual(fleet.reads("addresses describe"), 1)
 
     def test_a_failure_that_lasts_still_withdraws_from_every_name(self) -> None:
         # The ordinary record cannot be read at all. The withdrawal does not
@@ -716,12 +691,19 @@ class RaisedAgainRedactedTests(unittest.TestCase):
                 self.assertEqual(SYNC._redact(f"value {written} was rejected", None),
                                  f"value {redacted} was rejected")
 
-    def test_with_the_setting_off_the_failure_is_raised_as_it_is(self) -> None:
-        # `off` reads no balancer and redacts nothing, as before step 4.
-        refused = RuntimeError(f"aws route53 change-resource-record-sets failed with exit 254: value {VM_B}")
-        fleet = Fleet(OFF, once={FIRST_CHANGE: refused})
-        self.assertIs(copy(fleet, "--apply")[0], refused)
-        self.assertEqual(fleet.reads("addresses describe"), 0)
+    def test_with_the_setting_off_the_failure_is_redacted_too(self) -> None:
+        # The address is read in every setting, so `off` redacts as `mixed`
+        # does; a failure that does not name it is raised as it is.
+        names_it = RuntimeError(f"aws route53 change-resource-record-sets failed with exit 254: value {LB}")
+        outcome, out, err = copy(Fleet(OFF, once={FIRST_CHANGE: names_it}), "--apply")
+        self.assertIs(type(outcome), RuntimeError)
+        self.assertIn("value <balancer>", str(outcome))
+        printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertNotIn(LB, printed + out + err)
+        names_another = RuntimeError(f"aws route53 change-resource-record-sets failed with exit 254: value {VM_B}")
+        fleet = Fleet(OFF, once={FIRST_CHANGE: names_another})
+        self.assertIs(copy(fleet, "--apply")[0], names_another)
+        self.assertEqual(fleet.reads("addresses describe"), 1)
 
     def test_a_chained_exception_that_names_the_address_is_not_printed(self) -> None:
         # Python prints the exceptions chained to a failure too.
@@ -741,13 +723,13 @@ class RaisedAgainRedactedTests(unittest.TestCase):
         self.assertIs(copy(fleet, "--apply")[0], failure)
 
 
-class OffNeverPrintsTheBalancerTests(unittest.TestCase):
-    """With the setting off the copy never reads the balancer. But the way back
-    (`off`) leaves its address in every backup name a copy under `mixed`
-    wrote, and the first copy after it takes it out, in a workflow log that
-    is public. Any one address of that line could be the balancer's."""
+class OffLeavesTheBalancerOutTests(unittest.TestCase):
+    """With the setting off the copy still reads the balancer's address. The
+    way back (`off`) leaves it in every backup name a copy under `mixed`
+    wrote, and in the canonical record when a pass stops below the floor;
+    the first copy after it takes it out, in a workflow log that is public."""
 
-    def test_the_way_back_prints_counts_and_still_reads_nothing(self) -> None:
+    def test_the_way_back_takes_the_address_out_and_redacts_it(self) -> None:
         for arguments in (("--apply",), ()):
             with self.subTest(arguments=arguments):
                 fleet = Fleet(OFF)
@@ -755,42 +737,35 @@ class OffNeverPrintsTheBalancerTests(unittest.TestCase):
                 self.assertEqual(outcome, 0, err)
                 self.assertNotIn(LB, out + err)
                 for alias in SYNC.ALIASES:
-                    self.assertIn(f"{alias.name} <3 address(es)> -> <2 address(es)>\n", out)
-                self.assertEqual(fleet.reads("addresses describe"), 0)
+                    self.assertIn(f"{alias.name} ['{VM_A}', '{VM_B}', '<balancer>'] -> ['{VM_A}', '{VM_B}']\n", out)
+                self.assertEqual(fleet.reads("addresses describe"), 1)
+                self.assertNotIn("address(es)", out)
                 expected = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES} if arguments else {}
                 self.assertEqual(fleet.changes, expected)
-        with self.subTest(setting="mixed"):
-            # The same names under `mixed`: the address is known, and only it
-            # is replaced, as before.
-            fleet = Fleet(MIXED)
-            outcome, out, err = copy(fleet, "--apply")
-            self.assertEqual(outcome, 0, err)
-            self.assertIn(f"api.allyrouter.com. ['{VM_A}', '{VM_B}', '<balancer>'] -> ['{VM_A}', '{VM_B}']\n", out)
-            self.assertNotIn(LB, out + err)
-            self.assertNotIn("address(es)", out)
 
-    def test_a_name_that_loses_an_address_to_a_record_that_still_holds_it_is_counted(self) -> None:
+    def test_a_record_that_still_holds_the_address_is_copied_without_it(self) -> None:
         # An `off` pass below the floor leaves the last-good record, which can
-        # still hold the balancer's address. Only a name that loses an address
-        # is counted: one that only gains addresses from that record is
-        # printed as before step 4, the address included (printed_view).
-        fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [VM_A, LB]})
+        # still hold the balancer's address beside the instances (mixed ->
+        # off). The copy leaves it out.
+        fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
+                      backups={"api.allyrouter.com.": [VM_A], "api.uptimerouter.com.": [VM_A, LB]})
         outcome, out, err = copy(fleet, "--apply")
         self.assertEqual(outcome, 0, err)
         self.assertNotIn(LB, out + err)
-        self.assertIn("api.allyrouter.com. <3 address(es)> -> <2 address(es)>\n", out)
-        self.assertEqual(fleet.changes["api.allyrouter.com."], [VM_A, LB])
+        self.assertEqual(fleet.changes["api.allyrouter.com."], [VM_A, VM_B])
+        self.assertEqual(fleet.changes["api.uptimerouter.com."], [VM_A, VM_B])
+        self.assertTrue(all(LB not in backups for backups in fleet.backups.values()), fleet.backups)
 
-    def test_the_counts_decide_nothing_copied_and_withdraw_nothing(self) -> None:
-        # With `off` the balancer alone is still one address too few, and a
-        # refusal withdraws nothing from the names after it.
-        fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]})
-        outcome, out, err = copy(fleet, "--apply")
-        self.assertIsInstance(outcome, ValueError)
-        self.assertIn("only 1 healthy API addresses", str(outcome))
-        self.assertEqual(fleet.reads("addresses describe"), 0)
-        self.assertEqual(set(fleet.changes), {"api.confidential.allyrouter.com.", "api.confidential.uptimerouter.com."})
-        self.assertEqual(fleet.backups["api.trusted.allyrouter.com."], [VM_A, VM_B, LB])
+    def test_the_balancer_alone_under_off_is_refused_and_withdrawn(self) -> None:
+        # With nothing handed over, the copy turns the balancer alone down
+        # under `off` just as under `only`, and the refusal takes the address
+        # out of every name after it, as with the setting on.
+        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/nonexistent/membership.json"}):
+            fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]})
+            outcome, out, err = copy(fleet, "--apply")
+        self.assertIsInstance(outcome, SYNC.NoMembership)
+        self.assertEqual(fleet.reads("addresses describe"), 1)
+        self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
         self.assertNotIn(LB, out + err)
 
 
@@ -799,12 +774,9 @@ class FailedCommandTracebackTests(unittest.TestCase):
     is printed too, chained exceptions included."""
 
     def test_a_failed_write_never_prints_its_change_batch(self) -> None:
-        # With `off` a last-good canonical record can still hold the
-        # balancer's address, and the copy, which reads no balancer, carries
-        # it in its change batch; the line that copies it prints it (a known
-        # line, printed_view), but the command line, and its change batch,
-        # stay out of the traceback all the same. Under `mixed` no change
-        # batch carries it any more (a backup name never holds it).
+        # No change batch carries the balancer's address any more, in any
+        # setting (a backup name never holds it), but the command line, and
+        # its change batch, stay out of the traceback all the same.
         for state, address in ((OFF, LB), (MIXED, LB)):
             with self.subTest(state=state, address=address):
                 backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES
@@ -831,18 +803,13 @@ class FailedCommandTracebackTests(unittest.TestCase):
                     SYNC.main()
                 SYNC._VIEW.clear()
                 batch = failed[0][failed[0].index("--change-batch") + 1]
-                if state == OFF:
-                    self.assertIn(LB, batch)  # what is not to be printed
-                else:
-                    self.assertNotIn(LB, batch)
+                self.assertNotIn(LB, batch)
                 printed = "".join(traceback.format_exception(type(raised.exception), raised.exception,
                                                              raised.exception.__traceback__))
                 self.assertIn("change-resource-record-sets failed with exit 254: An error occurred (Throttling)",
                               printed)
                 self.assertNotIn("--change-batch", printed)
-                self.assertNotIn(LB, printed + err.getvalue())
-                if state == MIXED:
-                    self.assertNotIn(LB, out.getvalue())
+                self.assertNotIn(LB, printed + err.getvalue() + out.getvalue())
 
 
 if __name__ == "__main__":

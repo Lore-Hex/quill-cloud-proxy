@@ -373,6 +373,7 @@ def run_reconcile(
     lease: bool = False,
     attested: list[tuple[str, str, tuple, dict]] | None = None,
     refuses_policy: tuple[str, ...] = (),
+    handed_over: str | None = None,
 ) -> SimpleNamespace:
     """Drive the real main() over FLEET_ROWS with --apply. Only gcloud reads,
     attestation and the gcloud subprocesses that change DNS are faked: the
@@ -405,7 +406,12 @@ def run_reconcile(
     `attested`, if given, receives every attestation the pass asks for, as
     (ip, digest, positional arguments, keyword arguments). An address in
     `refuses_policy` attests but fails every policy probe (an attestation
-    with `confidential_host`), as a release that lost enforcement would."""
+    with `confidential_host`), as a release that lost enforcement would.
+    The membership the pass hands the Route 53 copy goes to a file of the
+    test's own (QUILL_MEMBERSHIP_FILE), never a workflow's RUNNER_TEMP, and
+    is returned as `membership` (its JSON, or None if there is no file);
+    `handed_over` is what that file holds before the pass (one left by an
+    earlier pass)."""
     scripted = list(drain_reads) if drain_reads is not None else [dict(drains or {})]
     reads: list[dict[str, str]] = []
     flipped: list[dict[str, str]] = []
@@ -538,6 +544,10 @@ def run_reconcile(
         "provision_confidential_challenge_delegation": lambda **kwargs: None,
     }
     with contextlib.ExitStack() as stack:
+        handover = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "membership.json"
+        if handed_over is not None:
+            handover.write_text(handed_over, encoding="utf-8")
+        stack.enter_context(mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": str(handover)}))
         stack.enter_context(mock.patch.object(sys, "argv", [str(SCRIPT), "--apply" if apply else "--dry-run"]))
         stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
         for name, value in constants.items():
@@ -562,7 +572,9 @@ def run_reconcile(
             code: object = reconciler.main()
         except SystemExit as exc:
             code = exc.code
+        membership = json.loads(handover.read_text(encoding="utf-8")) if handover.exists() else None
     return SimpleNamespace(
+        membership=membership,
         code=code,
         writes=writes,
         commands=commands,
@@ -2180,7 +2192,11 @@ class GeoReaderTests(unittest.TestCase):
             row = shape(sync.SOURCE_RECORD)
             # Route53 additionally requires public (not documentation) IPv4.
             row = json.loads(json.dumps(row).replace(CENTRAL, "34.1.1.1").replace(EAST, "34.2.2.2"))
-            with mock.patch.object(sync, "run_json", return_value=[row]):
+            # The gateway balancer's address is read in every setting and left
+            # out of the copy; here it is in no record.
+            sync._VIEW.clear()
+            with mock.patch.object(sync, "run_json", side_effect=lambda command: (
+                    {"address": "34.9.9.9"} if "addresses" in command else [row])):
                 self.assertEqual(sync.source_ips(), ["34.1.1.1", "34.2.2.2"])
 
     def test_unknown_or_malformed_policies_fail_closed(self):

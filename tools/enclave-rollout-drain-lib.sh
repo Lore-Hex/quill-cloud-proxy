@@ -57,11 +57,10 @@ follow_backup_dns_withdrawal() {
 # One reconcile pass, then the backup domains: the full copy after a pass that
 # succeeded, only the withdrawal after one that failed. A full copy that fails
 # is followed by the withdrawal too. The copy withdraws on its own only with
-# the setting on and the address read, and only for a failure inside its loop
-# over the names: with `off` (a backup name can still hold the address from
-# before the way back), with the address unreadable, for a failure before the
-# loop, or when the copy's own process is killed, the names it did not reach
-# would keep the address. (A kill of the whole step or job runs nothing after
+# the address read, in any setting, and only for a failure inside its loop
+# over the names: with the address unreadable, for a failure before the loop,
+# or when the copy's own process is killed, the names it did not reach would
+# keep the address. (A kill of the whole step or job runs nothing after
 # it, this included.) Returns the pass's own status when it failed, and the
 # copy's when it did not. Variables the caller puts in front of the call
 # reach the pass.
@@ -88,7 +87,7 @@ reconcile_and_copy_backup_dns() {
 # itself follows a withdrawal of the balancer's address: it copies a canonical
 # record that lost it, or refuses a source that is too small and takes the
 # address out of the backup names (sync-route53-api-aliases.py,
-# follow_withdrawal). With the setting `off` it is what it always was.
+# follow_withdrawal), in every setting.
 # No withdrawal follows a copy that fails here. Not every failed copy fails
 # the roll: wait_region_stable_with_dns_refresh ignores it, as it always has.
 # What covers the names such a copy did not reach is the next copy: the

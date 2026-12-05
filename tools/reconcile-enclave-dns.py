@@ -34,16 +34,18 @@ reconciler's setting, carried in the persistent drain record:
 `mixed` and `only` apply to the canonical name and the names derived from it;
 per-region names and policy names (confidential, trusted, NYTE confidential)
 always keep instance addresses, and so do the Route 53 backup names
-(tools/sync-route53-api-aliases.py). Below the floor, `mixed` takes the
-balancer's address out of the last-good canonical records, `off` and `mixed`
-replace a record that is the balancer's address alone with the per-region
-records' addresses, and `only` keeps it (canonical_below_the_floor). The
-balancer's address is published under a name only in a pass that verified it
-(evaluate_balancer and BalancerPublisher below); any failure publishes
-instance addresses, exactly as `off` would, less what the next sentence
-leaves out. With the setting on, an
-instance its group is deleting or abandoning is left out of every name, and
-an instance the balancer reports not healthy is judged only if it attested
+(tools/sync-route53-api-aliases.py), which take the attested membership a
+pass with the setting on hands over (balancer.write_membership) where the
+canonical record is the balancer's address alone. Below the floor, `mixed`
+takes the balancer's address out of a last-good canonical record that holds
+instances beside it, and a record that is the balancer's address alone is
+kept in every setting, as an error under `off` and `mixed`
+(canonical_below_the_floor). The balancer's address is published under a
+name only in a pass that verified it (evaluate_balancer and BalancerPublisher
+below); any failure publishes instance addresses, exactly as `off` would,
+less what the next sentence leaves out. With the setting on, an instance its
+group is deleting or abandoning is left out of every name, and an instance
+the balancer reports not healthy is judged only if it attested
 (evaluate_balancer, P4). Setting, drains and the way back:
 docs/runbooks/gateway-balancer.md.
 
@@ -1525,32 +1527,10 @@ class BalancerPublisher:
         return sorted({*qualified_ips, self.verdict.address})
 
 
-# Below the floor, the fewest addresses the per-region records must hold
-# between them to take the place of a canonical record that is the balancer's
-# address alone. One address would put every caller on one instance.
-FLOOR_UNION_MINIMUM = 2
-
-
 def _error(message: str) -> None:
     # An error annotation in a workflow run; a plain line anywhere else.
     prefix = "::error::" if os.environ.get("GITHUB_ACTIONS") == "true" else "ERROR: "
     log(prefix + message)
-
-
-def regional_union(excluded: set[str], address: str) -> tuple[list[str], list[str]]:
-    """(addresses, regions): what the per-region records of the serving regions
-    not in `excluded` hold between them, the balancer's address left out.
-
-    The per-region names keep instance addresses in every setting, so this is
-    the last-good set of attested instances of every region that may get
-    canonical traffic. A read that fails raises.
-    """
-    regions = sorted(GCP_ENCLAVE_REGIONS - excluded)
-    found: set[str] = set()
-    for region in regions:
-        found.update(current_dns_ips(REGIONAL_ZONE, regional_host(region) + "."))
-    found.discard(address)
-    return sorted(found), regions
 
 
 def canonical_below_the_floor(
@@ -1558,7 +1538,6 @@ def canonical_below_the_floor(
     verdict: BalancerVerdict | None,
     *,
     apply: bool,
-    excluded: set[str],
 ) -> None:
     """Below the floor nothing is reconciled, so the balancer's address is handled here.
 
@@ -1572,21 +1551,22 @@ def canonical_below_the_floor(
              included: it is what the setting publishes, and the balancer
              itself sends connections only to instances its readiness check
              reports ready. The way back is `off`.
-      mixed  The balancer's address goes. A record that holds instance
-             addresses beside it keeps them, as the floor has always left
-             them. A record that is the balancer's address alone (left by
-             `only`) gets the union of the per-region records of the regions
-             not in `excluded` (drained, pending or excluded by
-             configuration), if they hold at least FLOOR_UNION_MINIMUM
-             addresses between them; otherwise it is left as it is, and that
-             is logged as an error.
-      off    The same for a record that is the balancer's address alone (the
-             way back from `only`). Only a record of one address can be, so
-             the balancer's address is read only when a record holds one
-             address, and a record of more is left as the floor has always
-             left it, even one that still holds the balancer's address beside
-             instance addresses (from `mixed`): the first `off` pass above
-             the floor replaces it.
+      mixed  The balancer's address goes from a record that holds instance
+             addresses beside it; they stay, as the floor has always left
+             them.
+      off    Nothing is taken out: a record of more than one address is left
+             as the floor has always left it, even one that still holds the
+             balancer's address beside instance addresses (from `mixed`), and
+             the first `off` pass above the floor replaces it. So the
+             balancer's address is read only for a record of one address.
+
+    In both, a record that is the balancer's address alone (the way back from
+    `only`) is left as it is, and that is logged as an error: nothing
+    current can take its place. Fewer than MIN_HEALTHY instances attest in
+    this pass, and an older list of addresses (the per-region records, say)
+    can hold instances that no longer attest or are being deleted, which
+    would replace a working balancer with dead addresses. The first pass
+    above the floor publishes the attested instances in its place.
 
     A failed read or write is logged and not raised: the caller exits
     non-zero either way. A drain set or a setting that changed meanwhile
@@ -1634,29 +1614,20 @@ def canonical_below_the_floor(
     for zone, record, label, ips in published:
         if address not in ips:
             continue
+        kept = sorted(ip for ip in ips if ip != address)
+        if not kept:
+            _error(
+                f"reconcile: floor: {label} {record} is the balancer's address alone "
+                f"(setting {mode}), and fewer than {MIN_HEALTHY} instances attest, so "
+                "nothing current can take its place; left in place. See "
+                "docs/runbooks/gateway-balancer.md, \"Below the floor\""
+            )
+            continue
         try:
-            kept = sorted(ip for ip in ips if ip != address)
-            if kept:
-                log(
-                    f"reconcile: floor: withdrawing the balancer's address from {label} "
-                    f"{record}; the last-good instance addresses {kept} stay"
-                )
-            else:
-                union, regions = regional_union(excluded, address)
-                if len(union) < FLOOR_UNION_MINIMUM:
-                    _error(
-                        f"reconcile: floor: {label} {record} is the balancer's address "
-                        f"alone, and the per-region records of {regions} hold "
-                        f"{len(union)} address(es) between them (fewer than "
-                        f"{FLOOR_UNION_MINIMUM}); left in place. See "
-                        "docs/runbooks/gateway-balancer.md, \"Below the floor\""
-                    )
-                    continue
-                kept = union
-                log(
-                    f"reconcile: floor: {label} {record} is the balancer's address alone; "
-                    f"replacing it with the per-region records of {regions}: {kept}"
-                )
+            log(
+                f"reconcile: floor: withdrawing the balancer's address from {label} "
+                f"{record}; the last-good instance addresses {kept} stay"
+            )
             if apply:
                 set_dns_ips(zone, record, kept)
                 log(f"reconcile: floor: APPLIED {label} {record}")
@@ -2638,6 +2609,10 @@ def _main_unlocked() -> int:
     if args.set_balancer_mode:
         return set_balancer_mode(args.set_balancer_mode)
 
+    # Before anything is read: a pass that fails from here on, or stops below
+    # the floor, hands the Route 53 copy no membership (balancer.membership_file).
+    balancer.clear_membership()
+
     # DNS membership is gated first on the signed trust digest set. Artifact
     # Registry is a recovery-only fallback: consult it only when a live instance
     # fails the signed set, rather than scanning release history every two
@@ -2713,8 +2688,8 @@ def _main_unlocked() -> int:
     # no probe, no extra argument, the records of every pass before it. The
     # one exception is below the floor, where a last-good canonical record of
     # one address is checked against the balancer's address
-    # (canonical_below_the_floor): the way back from `only` must not leave
-    # the balancer alone there.
+    # (canonical_below_the_floor): a record that the way back from `only`
+    # leaves as the balancer alone is reported as an error.
     publisher: BalancerPublisher | None = None
     if balancer_mode != "off":
         publisher = BalancerPublisher(
@@ -2768,7 +2743,6 @@ def _main_unlocked() -> int:
                     balancer_mode,
                     None if publisher is None else publisher.verdict,
                     apply=args.apply,
-                    excluded=canonical_excludes,
                 )
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                          "refusing to shrink DNS — leaving last-good record in place")
@@ -2814,6 +2788,18 @@ def _main_unlocked() -> int:
                     label="compatibility mirror",
                     force_flat=geo_degraded,
                 )
+            # The canonical record is published above the floor: hand the
+            # copy that runs next what attested in this pass, less the
+            # instances leaving their group (balancer.write_membership).
+            # With the setting on only, where those are known; `off` never
+            # publishes the balancer's address alone.
+            if args.apply and publisher is not None:
+                try:
+                    balancer.write_membership(healthy_ips, persistent)
+                except OSError as exc:
+                    _error(f"reconcile: the attested membership was not handed to the Route 53 "
+                           f"copy ({type(exc).__name__}); a backup name that would take it is left "
+                           "as it is")
 
             if PUBLISH_REGIONAL:
                 regional_by_region = attest_regional_instances(healthy, digest)

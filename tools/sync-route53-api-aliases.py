@@ -11,33 +11,34 @@ Route53 and freezes the last-good records if the source is missing or too small.
 
 The reconciler has a setting that can publish the gateway load balancer's
 address under the canonical names (tools/reconcile-enclave-dns.py: `off`,
-`mixed` or `only`; with `off` nothing here differs from before the balancer
-existed). The backup names never take that address, in any setting: they stay
-on attested instance addresses, so that a client of a backup domain reaches
-the enclave fleet without Google's front end, which is what they are for.
-With the setting on, the address is read by resource name at the start of the
-run and left out of every copy: a source that holds it beside instance
-addresses is copied without it (and must still hold MIN_HEALTHY), and a
-source that is the balancer's address alone (`only`) is replaced by the union
-of the per-region records of the serving regions not drained
-(`api-<region>.quillrouter.com`, which keep instance addresses in every
-setting), if that union holds at least UNION_MINIMUM addresses, and refused
-otherwise. A setting that cannot be read is never taken for `off`: the
-address is read and left out as with the setting on, and a source that is the
-balancer's address alone is refused, since the drained regions are not known.
-If the address cannot be read, the ordinary source is refused, since any of
-its addresses could be the balancer's. Any other single address is still "too
-small".
+`mixed` or `only`). The backup names never take that address, in any
+setting: they stay on attested instance addresses, so that a client of a
+backup domain reaches the enclave fleet without Google's front end, which is
+what they are for. The address is read by resource name at the start of
+every run, whatever the setting (a canonical record can still hold it after
+the way back to `off`), and left out of every copy. A source that holds it
+beside instance addresses is copied without it, and must still hold
+MIN_HEALTHY. A source that is the balancer's address alone (`only`, or what
+the way back leaves below the floor) is replaced by the attested membership
+that the reconcile pass run before the copy, in the same job, handed over
+(gcp_gateway_balancer.read_membership): the instances that attested in that
+pass, less excluded and drained regions and instances their group is
+removing. It is taken only while it is fresh, holds MIN_HEALTHY addresses,
+and was computed under the drains that are still the drains, and the drains
+are read again before each write made from it (attested_membership,
+check_drains). Otherwise the source is refused: the backup names keep what
+they hold, and the run fails. If the address cannot be read, the ordinary
+source is refused, since any of its addresses could be the balancer's. Any
+other single address is still "too small".
 
-The balancer's address is never printed: with the setting on, or unreadable,
-addresses are redacted or replaced by a count, and with it off a name that
-loses an address and keeps others is printed as counts (printed_view). And
-the balancer's address leaves every backup name that still holds it even
-when nothing else is copied (follow_withdrawal): a name copied while the copy
-still carried it, or one a refused or failed copy did not reach. Every caller
-that runs this after a reconcile pass runs `--withdrawal-only` after one that
-failed, and after a full copy that failed (tools/enclave-rollout-drain-lib.sh,
-reconcile_and_copy_backup_dns).
+The balancer's address is never printed: it is redacted where it appears,
+and with it unreadable every address list is replaced by a count (shown).
+And the balancer's address leaves every backup name that still holds it
+even when nothing else is copied (follow_withdrawal): a name copied while
+the copy still carried it, or one a refused or failed copy did not reach.
+Every caller that runs this after a reconcile pass runs `--withdrawal-only`
+after one that failed, and after a full copy that failed
+(tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
 """
 
 from __future__ import annotations
@@ -45,13 +46,11 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
-import os
 import re
 import subprocess
 import sys
 import time
 import traceback
-from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 import gcp_gateway_balancer as balancer
@@ -65,17 +64,6 @@ TRUSTED_SOURCE_RECORD = "api.trusted.trustedrouter.com."
 POLICY_SOURCES = {CONFIDENTIAL_SOURCE_RECORD, TRUSTED_SOURCE_RECORD}
 TTL = 60
 MIN_HEALTHY = 2
-# The per-region names, which keep instance addresses in every balancer
-# setting (tools/reconcile-enclave-dns.py, regional_host), and the regions
-# that serve canonical traffic (the reconciler's own inventory).
-REGIONAL_ZONE = "quillrouter-com"
-REGIONAL_SUFFIX = "quillrouter.com"
-SERVING_INVENTORY = Path(__file__).with_name("gcp-enclave-migs.txt")
-# The fewest addresses the per-region records must hold between them to take
-# the place of a source, or a backup name, that is the balancer's address
-# alone. One would put every caller of a backup domain on one instance.
-UNION_MINIMUM = 2
-_REGION = re.compile(r"[a-z][a-z0-9-]{1,62}")
 
 
 class AliasRecord(NamedTuple):
@@ -141,21 +129,19 @@ def normalized_ipv4(
 
 
 class BalancerView(NamedTuple):
-    # The balancer's address, when the reconciler's setting may publish it.
+    # The balancer's address, read in every setting; None when it could not
+    # be read (or, before the first source is read, not yet read).
     address: str | None
-    # False when it may be published and could not be read: no address is
-    # printed then, because any one of them could be the balancer's.
+    # False when it could not be read: no address is printed then, because
+    # any one of them could be the balancer's.
     printable: bool
-    # The drained regions, read with the setting; None when not read.
-    drained: frozenset[str] | None = None
 
 
-class UnionTooSmall(ValueError):
-    """The per-region records hold too few addresses to stand in for the balancer's."""
+class NoMembership(ValueError):
+    """No current attested membership can take the place of the balancer's address."""
 
 
 _NO_BALANCER = BalancerView(None, True)
-_UNPRINTABLE = BalancerView(None, False)
 _VIEW: list[BalancerView] = []
 
 
@@ -169,8 +155,8 @@ def _read_json_with_retries(command: list[str], attempts: int = 3) -> Any:
             time.sleep(float(attempt))
 
 
-def _read_state() -> tuple[str, frozenset[str]]:
-    """The reconciler's setting and its drained regions, from the drain record."""
+def current_drains() -> frozenset[str]:
+    """The drained regions, from the drain record, read now."""
     rows = _read_json_with_retries(
         ["gcloud", "dns", "record-sets", "list", "--project", PROJECT,
          "--zone", SOURCE_ZONE, "--name", balancer.STATE_RECORD,
@@ -185,31 +171,19 @@ def _read_state() -> tuple[str, frozenset[str]]:
     if len(values) > 1:
         raise ValueError("the drain record holds more than one value")
     if not values:
-        return "off", frozenset()
-    mode, entries = balancer.split_state_payload(values[0].strip().strip('"'))
-    return mode, frozenset(entry.partition("=")[0] for entry in entries)
+        return frozenset()
+    _, entries = balancer.split_state_payload(values[0].strip().strip('"'))
+    return frozenset(entry.partition("=")[0] for entry in entries if entry)
 
 
 def _read_balancer_view() -> BalancerView:
-    mode: str | None
-    drained: frozenset[str] | None
+    # In every setting: after the way back to `off`, a canonical record can
+    # still hold the address (a pass below the floor leaves it), and a copy
+    # under `off` that did not look for it would pass it on.
     try:
-        mode, drained = _read_state()
+        return BalancerView(_balancer_address(), True)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        mode, drained = None, None
-    if mode == "off":
-        return _NO_BALANCER
-    try:
-        return BalancerView(_balancer_address(), True, drained)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return BalancerView(None, False, drained)
-
-
-def _drained_or_none() -> frozenset[str] | None:
-    try:
-        return _read_state()[1]
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return None
+        return BalancerView(None, False)
 
 
 def _balancer_address() -> str:
@@ -241,37 +215,6 @@ def shown(ips: list[str], view: BalancerView | None = None) -> str:
     return balancer.redact(str(ips), view.address)
 
 
-def printed_view(current: list[str], ips: list[str]) -> BalancerView:
-    """The view a copy prints `current -> ips` with.
-
-    With the setting off the balancer is never read. A backup name can still
-    hold its address from a copy made while the setting was on, and the
-    first copy after the way back (`off`) takes it out of every such name,
-    keeping the instances, in a log that may be public. Any one address of
-    that line could be the balancer's, so with `off` a name that loses an
-    address and keeps others is printed as counts, as when the address cannot
-    be read; a routine scale-down is printed so too.
-
-    Every other `off` line is printed as before, and two of them can still
-    hold the address: a name its (policy) source empties, and a name that
-    only gains addresses from a last-good canonical record an `off` pass
-    below the floor left. tools/test_sync_route53_balancer.py
-    (TodaysCopyTests) holds both lines, and their reads, to the script from
-    before step 4.
-
-    A third way: the view is read once per run, before the first source
-    (balancer_view). If the setting goes from `off` to `mixed` during the
-    run, a source read after a pass under `mixed` can hold the balancer's
-    address. It is copied under the `off` view: a name that only gains
-    addresses, the balancer's among them, is printed in clear, and an
-    error that names it is raised again unredacted.
-    """
-    view = balancer_view()
-    if view.address is None and view.printable and ips and not set(current) <= set(ips):
-        return _UNPRINTABLE
-    return view
-
-
 def _source_command(record: str) -> list[str]:
     return [
         "gcloud",
@@ -296,45 +239,50 @@ ADDRESS_UNREAD_FOR_COPY = (
 )
 
 
-def serving_regions() -> frozenset[str]:
-    """The regions that serve canonical traffic, less any the reconciler's
-    QUILL_EXCLUDE_CANONICAL_REGIONS would keep out of it."""
-    regions = {line.partition(":")[0] for line in SERVING_INVENTORY.read_text(encoding="utf-8").splitlines()
-               if line.strip()}
-    if not regions or not all(_REGION.fullmatch(region) for region in regions):
-        raise ValueError(f"{SERVING_INVENTORY.name} lists no region, or one that cannot be read")
-    excluded = {region.strip() for region in os.environ.get("QUILL_EXCLUDE_CANONICAL_REGIONS", "").split(",")}
-    return frozenset(regions - excluded)
-
-
-def regional_addresses(address: str | None, drained: frozenset[str] | None) -> list[str]:
-    """What the per-region records of the serving regions not drained hold
-    between them, the balancer's address left out: the stand-in for a record
-    that is the balancer's address alone. Raises UnionTooSmall below
-    UNION_MINIMUM, or when the drained regions are not known, and like any
-    read that fails otherwise."""
-    if drained is None:
-        raise UnionTooSmall("the drain record could not be read, so the regions whose "
-                            "per-region records could stand in are not known")
-    regions = sorted(serving_regions() - drained)
-    found: set[str] = set()
-    for region in regions:
-        name = f"api-{region}.{REGIONAL_SUFFIX}."
-        rows = run_json(["gcloud", "dns", "record-sets", "list", "--project", PROJECT,
-                         "--zone", REGIONAL_ZONE, "--name", name, "--type", "A", "--format=json"])
-        if not isinstance(rows, list):
-            raise ValueError("regional DNS query returned a non-list response")
-        for row in rows:
-            if isinstance(row, dict) and row.get("name") == name and row.get("type") == "A":
-                found.update(_same_address(value) for value in record_ips(row))
-    found.discard(address or "")
+def check_drains(drained: frozenset[str]) -> None:
+    """Raise NoMembership unless the drains are still `drained`, the drains
+    the attested membership was computed under. Read again for every use: a
+    deploy or an operator can set or clear a drain at any time, and a drained
+    region's instances must not be handed to a backup name."""
     try:
-        return normalized_ipv4(sorted(found), minimum=UNION_MINIMUM)
+        current = current_drains()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        raise NoMembership("the drain record could not be read, so whether the attested "
+                           "membership is still current is not known") from None
+    if current != drained:
+        raise NoMembership("the drains changed after the reconcile pass computed the attested "
+                           "membership")
+
+
+def attested_membership(address: str) -> tuple[list[str], frozenset[str]]:
+    """(addresses, drains): what a source or a backup name that is the
+    balancer's address alone gets instead. The attested membership the
+    reconcile pass before this run handed over, the balancer's address left
+    out, and the drains it was computed under (to be checked again before
+    each write). Raises NoMembership when there is none, when it is not
+    fresh, when the drains changed since, or when it holds fewer than
+    MIN_HEALTHY addresses: one would put every caller of a backup domain on
+    one instance."""
+    try:
+        membership = balancer.read_membership()
     except ValueError as exc:
-        raise UnionTooSmall(f"the per-region records of {regions} do not stand in: {exc}") from None
+        raise NoMembership(_text(exc)) from None
+    check_drains(membership.drained)
+    kept = [value for value in membership.addresses if _same_address(value) != address]
+    try:
+        return normalized_ipv4(kept, minimum=MIN_HEALTHY), membership.drained
+    except ValueError as exc:
+        raise NoMembership(f"the attested membership does not stand in: {exc}") from None
 
 
 def source_ips(record: str = SOURCE_RECORD) -> list[str]:
+    return source_copy(record)[0]
+
+
+def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], frozenset[str] | None]:
+    """(addresses, drains): what the backup names copied from `record` get,
+    and the drains to check before each write, when they come from the
+    attested membership (None otherwise)."""
     view = balancer_view()
     rows = run_json(_source_command(record))
     if not isinstance(rows, list):
@@ -352,20 +300,18 @@ def source_ips(record: str = SOURCE_RECORD) -> list[str]:
                 # A policy name never holds the balancer's address; one that
                 # did would still not pass it on.
                 return normalized_ipv4(
-                    [value for value in values if _same_address(value) != view.address], minimum=0)
+                    [value for value in values if _same_address(value) != view.address], minimum=0), None
             if view.address is None:
-                if not view.printable:
-                    raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")
-                return normalized_ipv4(values, minimum=MIN_HEALTHY)
+                raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")
             # A backup name never holds the balancer's address (module docstring).
             kept = [value for value in values if _same_address(value) != view.address]
             if values and not kept:
-                print(f"{record} is the balancer's address alone; copying the per-region records "
-                      "of the serving regions not drained instead")
-                return regional_addresses(view.address, view.drained)
-            return normalized_ipv4(kept, minimum=MIN_HEALTHY)
+                print(f"{record} is the balancer's address alone; copying the attested membership "
+                      "the reconcile pass handed over instead")
+                return attested_membership(view.address)
+            return normalized_ipv4(kept, minimum=MIN_HEALTHY), None
     if record in POLICY_SOURCES:
-        return []
+        return [], None
     raise ValueError(f"canonical A record {record} was not found")
 
 
@@ -385,11 +331,14 @@ def _text(exc: BaseException) -> str:
         return type(exc).__name__
 
 
-def _once(make: Callable[[], list[str]]) -> Callable[[], list[str]]:
+Union = Callable[[], tuple[list[str], frozenset[str]]]
+
+
+def _once(make: Union) -> Union:
     """`make`, asked at most once: its answer, or its failure, every time."""
     kept: list[object] = []
 
-    def answer() -> list[str]:
+    def answer() -> tuple[list[str], frozenset[str]]:
         if not kept:
             try:
                 kept.append(make())
@@ -397,17 +346,18 @@ def _once(make: Callable[[], list[str]]) -> Callable[[], list[str]]:
                 kept.append(exc)
         if isinstance(kept[0], Exception):
             raise kept[0]
-        return list(kept[0])  # type: ignore[arg-type]
+        addresses, drained = kept[0]  # type: ignore[misc]
+        return list(addresses), drained
 
     return answer
 
 
-def _no_union() -> list[str]:
-    raise UnionTooSmall("no per-region records were read")
+def _no_union() -> tuple[list[str], frozenset[str]]:
+    raise NoMembership("no attested membership was read")
 
 
 def follow_withdrawal(
-    source: str, address: str, *, apply: bool, union: Callable[[], list[str]] = _no_union,
+    source: str, address: str, *, apply: bool, union: Union = _no_union,
 ) -> bool:
     """Take the balancer's address out of every backup name copied from
     `source` that holds it, whatever `source` holds now: a backup name never
@@ -416,10 +366,11 @@ def follow_withdrawal(
     Nothing else is copied, and the source is not read. Each name keeps every
     other address it has, as the reconciler's floor keeps the canonical
     record's. A name that is the balancer's address alone gets `union()`
-    (the per-region records of the serving regions not drained) if it is an
-    ordinary name and the union holds UNION_MINIMUM addresses; otherwise it
-    is left as it is, said, and counts as a failure. A policy name never
-    gets addresses its own probe did not qualify.
+    (the attested membership, attested_membership) if it is an ordinary name
+    and there is one, and if the drains it was computed under are still the
+    drains when it is written; otherwise it is left as it is, said, and
+    counts as a failure. A policy name never gets addresses its own probe
+    did not qualify.
 
     Each name on its own: one that cannot be read or changed, for any
     reason (a zone that refuses access, an address no copy writes, an
@@ -435,6 +386,7 @@ def follow_withdrawal(
             if address not in current:
                 continue
             kept = [ip for ip in current if ip != address]
+            drained: frozenset[str] | None = None
             if not kept:
                 if source in POLICY_SOURCES:
                     failed = True
@@ -442,8 +394,8 @@ def follow_withdrawal(
                           "name is never given addresses its own probe did not qualify", file=sys.stderr)
                     continue
                 try:
-                    kept = union()
-                except UnionTooSmall as exc:
+                    kept, drained = union()
+                except NoMembership as exc:
                     failed = True
                     print(f"{alias.name} is the balancer's address alone; left in place: "
                           f"{balancer.redact(_text(exc), address)}", file=sys.stderr)
@@ -452,6 +404,14 @@ def follow_withdrawal(
                   f"{balancer.redact(str(kept), address)}: a backup name never holds "
                   "the balancer's address")
             if apply:
+                if drained is not None:
+                    try:
+                        check_drains(drained)
+                    except NoMembership as exc:
+                        failed = True
+                        print(f"{alias.name} is the balancer's address alone; left in place: "
+                              f"{balancer.redact(_text(exc), address)}", file=sys.stderr)
+                        continue
                 change_id = apply_alias(alias, kept)
                 print(f"{alias.name} update submitted: {change_id}")
         except Exception as exc:  # noqa: BLE001 - one name never stops its siblings
@@ -478,7 +438,7 @@ def withdrawal_only(*, apply: bool) -> int:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         print(ADDRESS_UNREAD, file=sys.stderr)
         return 1
-    union = _once(lambda: regional_addresses(address, _drained_or_none()))
+    union = _once(lambda: attested_membership(address))
     try:
         withdrawn = follow_withdrawal_everywhere(address, apply=apply, union=union)
     except BaseException as during:
@@ -491,7 +451,7 @@ ADDRESS_UNREAD = "the balancer's address could not be read; the backup names wer
 
 
 def follow_withdrawal_everywhere(
-    address: str, *, apply: bool, union: Callable[[], list[str]] = _no_union,
+    address: str, *, apply: bool, union: Union = _no_union,
 ) -> bool:
     """follow_withdrawal for every source, each on its own: one that fails,
     for any reason, does not keep the others' names from being checked.
@@ -608,7 +568,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="after a reconcile pass or a full copy that failed: copy nothing, "
         "only take the balancer's address out of every backup name that holds it "
-        "(one that is the balancer's address alone gets the per-region records)",
+        "(one that is the balancer's address alone gets the attested membership "
+        "the reconcile pass handed over)",
     )
     return parser.parse_args()
 
@@ -726,40 +687,43 @@ def main() -> int:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         delegation_failed = True
         print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
-    sources: dict[str, list[str]] = {}
+    sources: dict[str, tuple[list[str], frozenset[str] | None]] = {}
     changed = False
     try:
         for alias in ALIASES:
             if alias.source not in sources:
-                sources[alias.source] = source_ips(alias.source)
-            ips = sources[alias.source]
+                sources[alias.source] = source_copy(alias.source)
+            ips, drained = sources[alias.source]
             current = current_alias_ips(alias)
             if current == ips:
                 print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
                 continue
             changed = True
-            view = printed_view(current, ips)
-            print(f"{alias.name} {shown(current, view)} -> {shown(ips, view)}")
+            print(f"{alias.name} {shown(current)} -> {shown(ips)}")
             if args.apply:
+                if drained is not None:
+                    # From the attested membership: stop if a drain was set
+                    # or cleared since it was computed (check_drains).
+                    check_drains(drained)
                 change_id = apply_alias(alias, ips)
                 print(f"{alias.name} update submitted: {change_id}")
     except BaseException as exc:
         # Stopped part way, by a refused source or by anything else (a read
         # or a write that failed, a cancelled run), and nothing more is
         # copied: the names not yet reached would keep whatever they hold,
-        # the balancer's address included. With the setting on, the address
+        # the balancer's address included. In every setting the address
         # still follows every source out of every name before the failure
         # stands, and the failure is raised again with the address redacted
         # if what Python prints for it names it. A cancellation during the
         # withdrawal is raised so too: it is raised while this failure is
         # handled, so it would print it. If the address could not be read,
         # nothing can be checked, that is said, and every IPv4 address in
-        # the failure is redacted. The run fails either way. With `off` the
-        # balancer was never read, as before. A view that was never read
-        # means no source was, and nothing was copied.
+        # the failure is redacted. The run fails either way. A view that was
+        # never read means no source was, and nothing was copied.
         view = _VIEW[0] if _VIEW else _NO_BALANCER
         if view.address is not None:
-            union = _once(lambda: regional_addresses(view.address, view.drained))
+            address = view.address
+            union = _once(lambda: attested_membership(address))
             try:
                 follow_withdrawal_everywhere(view.address, apply=args.apply, union=union)
             except BaseException as during:
