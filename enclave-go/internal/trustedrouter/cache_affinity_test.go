@@ -67,3 +67,73 @@ func TestPerformancePreferencesPreservedAndCannotUseLocalLease(t *testing.T) {
 		t.Fatal("local admission ignored performance preferences")
 	}
 }
+
+func TestCacheAffinityHashesTextPartListsAndSkipsMedia(t *testing.T) {
+	partsRequest := func(raw string) *qtypes.OpenAIChatRequest {
+		t.Helper()
+		var r qtypes.OpenAIChatRequest
+		if err := json.Unmarshal([]byte(raw), &r); err != nil {
+			t.Fatal(err)
+		}
+		return &r
+	}
+	cached := partsRequest(`{"model":"m","messages":[
+		{"role":"system","content":[{"type":"text","text":"private instructions","cache_control":{"type":"ephemeral"}}]},
+		{"role":"user","content":[{"type":"text","text":"private first question"}]}]}`)
+	key, explicit := cacheAffinity("tenant-one", cached, "chat.completions")
+	if len(key) != 64 || explicit {
+		t.Fatal("text-part list must get an implicit key")
+	}
+	cached.Messages = append(cached.Messages, qtypes.OpenAIChatMessage{Role: "assistant", Content: "answer"})
+	if next, _ := cacheAffinity("tenant-one", cached, "chat.completions"); next != key {
+		t.Fatal("later turns changed the affinity")
+	}
+	// cache_control markers are not part of the key; only the texts are.
+	unmarked := partsRequest(`{"model":"m","messages":[
+		{"role":"system","content":[{"type":"text","text":"private instructions"}]},
+		{"role":"user","content":[{"type":"text","text":"private first question"}]}]}`)
+	if next, _ := cacheAffinity("tenant-one", unmarked, "chat.completions"); next != key {
+		t.Fatal("cache_control marker changed the affinity")
+	}
+	asStrings := &qtypes.OpenAIChatRequest{Model: "m", Messages: []qtypes.OpenAIChatMessage{
+		{Role: "system", Content: "private instructions"}, {Role: "user", Content: "private first question"},
+	}}
+	if next, _ := cacheAffinity("tenant-one", asStrings, "chat.completions"); next == key {
+		t.Fatal("string and part-list content must not share a key")
+	}
+	typed := &qtypes.OpenAIChatRequest{Model: "m", Messages: []qtypes.OpenAIChatMessage{
+		{Role: "user", Content: []qtypes.ChatContentPart{{Type: "text", Text: "a"}, {Type: "text", Text: "b"}}},
+	}}
+	if next, _ := cacheAffinity("tenant-one", typed, "chat.completions"); len(next) != 64 {
+		t.Fatal("typed text parts must get a key")
+	}
+	for _, raw := range []string{
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"q"},{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"text"}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"q","image_url":{"url":"https://example.com/a.png"}}]}]}`,
+	} {
+		if next, _ := cacheAffinity("tenant-one", partsRequest(raw), "chat.completions"); next != "" {
+			t.Fatalf("no implicit key expected for %s", raw)
+		}
+	}
+	typedImage := &qtypes.OpenAIChatRequest{Model: "m", Messages: []qtypes.OpenAIChatMessage{
+		{Role: "user", Content: []qtypes.ChatContentPart{{Type: "text", Text: "a"}, {Type: "image_url", ImageURL: &qtypes.ChatImageURL{URL: "https://example.com/a.png"}}}},
+	}}
+	if next, _ := cacheAffinity("tenant-one", typedImage, "chat.completions"); next != "" {
+		t.Fatal("media parts must disable implicit affinity")
+	}
+	manyEmpty := make([]qtypes.ChatContentPart, cacheAffinityPartLimit+1)
+	for i := range manyEmpty {
+		manyEmpty[i] = qtypes.ChatContentPart{Type: "text"}
+	}
+	if next, _ := cacheAffinity("tenant-one", &qtypes.OpenAIChatRequest{Model: "m", Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: manyEmpty}}}, "chat.completions"); next != "" {
+		t.Fatal("too many parts must not be hashed")
+	}
+	huge := &qtypes.OpenAIChatRequest{Model: "m", Messages: []qtypes.OpenAIChatMessage{
+		{Role: "user", Content: []qtypes.ChatContentPart{{Type: "text", Text: strings.Repeat("x", cacheAffinityTextLimit)}, {Type: "text", Text: "y"}}},
+	}}
+	if next, _ := cacheAffinity("tenant-one", huge, "chat.completions"); next != "" {
+		t.Fatal("oversized text parts must not be hashed")
+	}
+}
