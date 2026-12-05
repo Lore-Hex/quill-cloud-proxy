@@ -35,6 +35,7 @@ import json
 import subprocess
 import sys
 import time
+import traceback
 from typing import Any, NamedTuple
 
 import gcp_gateway_balancer as balancer
@@ -208,6 +209,13 @@ def printed_view(current: list[str], ips: list[str]) -> BalancerView:
     below the floor left. tools/test_sync_route53_balancer.py
     (TodaysCopyTests) holds both lines, and their reads, to the script from
     before step 4.
+
+    A third way: the view is read once per run, before the first source
+    (balancer_view). If the setting goes from `off` to `mixed` during the
+    run, a source read after a pass under `mixed` can hold the balancer's
+    address. It is copied under the `off` view: a name that only gains
+    addresses, the balancer's among them, is printed in clear, and an
+    error that names it is raised again unredacted.
     """
     view = balancer_view()
     if view.address is None and view.printable and ips and not set(current) <= set(ips):
@@ -266,7 +274,7 @@ def _same_address(value: object) -> str:
         return str(value).strip()
 
 
-def follow_withdrawal(source: str, address: str, *, apply: bool) -> None:
+def follow_withdrawal(source: str, address: str, *, apply: bool) -> bool:
     """Take the balancer's address out of the backup names copied from `source`,
     unless `source` holds it now.
 
@@ -276,6 +284,10 @@ def follow_withdrawal(source: str, address: str, *, apply: bool) -> None:
     place, and `only`, which writes that, cannot be set yet). A source that
     is absent holds nothing, except the ordinary one, which then cannot be
     judged and raises like any read that fails.
+
+    Each name on its own: one that cannot be read or changed (a zone that
+    refuses access, an address no copy writes) is printed, redacted, and
+    its siblings are still taken care of. False if any name failed.
     """
     rows = run_json(_source_command(source))
     if not isinstance(rows, list):
@@ -289,24 +301,31 @@ def follow_withdrawal(source: str, address: str, *, apply: bool) -> None:
             raise ValueError(f"canonical A record {source} was not found")
         published = []
     if address in published:
-        return
+        return True
+    failed = False
     for alias in ALIASES:
         if alias.source != source:
             continue
-        current = current_alias_ips(alias)
-        if address not in current:
-            continue
-        kept = [ip for ip in current if ip != address]
-        if not kept:
-            print(f"{alias.name} is the balancer's address alone; left in place, "
-                  "nothing attested can replace it")
-            continue
-        print(f"{alias.name} {balancer.redact(str(current), address)} -> "
-              f"{balancer.redact(str(kept), address)}: its source no longer holds "
-              "the balancer's address")
-        if apply:
-            change_id = apply_alias(alias, kept)
-            print(f"{alias.name} update submitted: {change_id}")
+        try:
+            current = current_alias_ips(alias)
+            if address not in current:
+                continue
+            kept = [ip for ip in current if ip != address]
+            if not kept:
+                print(f"{alias.name} is the balancer's address alone; left in place, "
+                      "nothing attested can replace it")
+                continue
+            print(f"{alias.name} {balancer.redact(str(current), address)} -> "
+                  f"{balancer.redact(str(kept), address)}: its source no longer holds "
+                  "the balancer's address")
+            if apply:
+                change_id = apply_alias(alias, kept)
+                print(f"{alias.name} update submitted: {change_id}")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            failed = True
+            print(f"{alias.name} could not be read or changed: {balancer.redact(str(exc), address)}; "
+                  "it may still hold the balancer's address", file=sys.stderr)
+    return not failed
 
 
 def withdrawal_only(*, apply: bool) -> int:
@@ -331,11 +350,13 @@ ADDRESS_UNREAD = "the balancer's address could not be read; the backup names wer
 def follow_withdrawal_everywhere(address: str, *, apply: bool) -> bool:
     """follow_withdrawal for every source, each on its own: one that cannot be
     read or written does not keep the others' names from being checked.
-    False if any of them failed (each failure is printed, redacted)."""
+    False if any source, or any one backup name, failed (each failure is
+    printed, redacted)."""
     failed = False
     for source in dict.fromkeys(alias.source for alias in ALIASES):
         try:
-            follow_withdrawal(source, address, apply=apply)
+            if not follow_withdrawal(source, address, apply=apply):
+                failed = True
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             failed = True
             print(f"the backup names copied from {source} were not checked for the "
@@ -470,6 +491,26 @@ def provision_confidential_challenge_delegations(*, apply: bool) -> None:
         print(f"certificate delegation {name} -> {target} ({'applied' if apply else 'dry run'})")
 
 
+def without_address(exc: BaseException, address: str) -> BaseException:
+    """`exc` if nothing Python prints for it names `address`; otherwise one of
+    its kind (a RuntimeError if the kind cannot be made from a message) whose
+    message is redacted, with the same frames, to be raised `from None`.
+
+    A failed command's message carries what the CLI printed (run_json), and
+    that can name the balancer's address; the traceback of a failure that
+    main() raises again prints every exception chained to it as well.
+    """
+    printed = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    if address not in printed:
+        return exc
+    message = balancer.redact(str(exc), address)
+    try:
+        replacement = type(exc)(message)
+    except Exception:  # noqa: BLE001 - a kind made from other arguments
+        replacement = RuntimeError(message)
+    return replacement.with_traceback(exc.__traceback__)
+
+
 def main() -> int:
     args = parse_args()
     # Exactly True, as argparse sets it: a caller that builds its own
@@ -499,19 +540,25 @@ def main() -> int:
             if args.apply:
                 change_id = apply_alias(alias, ips)
                 print(f"{alias.name} update submitted: {change_id}")
-    except BaseException:
+    except BaseException as exc:
         # Stopped part way, by a refused source or by anything else (a read
         # or a write that failed, a cancelled run), and nothing more is
         # copied: the names not yet reached would keep whatever they hold,
         # the balancer's address included. With the setting on, the address
         # still follows every source out of every name before the failure
-        # stands. If the address could not be read, nothing can be checked,
-        # and that is said. The run fails either way. With `off` the
-        # balancer was never read, as before. A view that was never read
-        # means no source was, and nothing was copied.
+        # stands, and the failure is raised again with the address redacted
+        # if what Python prints for it names it. If the address could not
+        # be read, nothing can be checked, and that is said. The run fails
+        # either way. With `off` the balancer was never read, as before. A
+        # view that was never read means no source was, and nothing was
+        # copied.
         view = _VIEW[0] if _VIEW else _NO_BALANCER
         if view.address is not None:
             follow_withdrawal_everywhere(view.address, apply=args.apply)
+            redacted = without_address(exc, view.address)
+            if redacted is not exc:
+                # Not chained: the traceback would print the original too.
+                raise redacted from None
         elif not view.printable:
             print(ADDRESS_UNREAD, file=sys.stderr)
         raise
