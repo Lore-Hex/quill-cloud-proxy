@@ -1,14 +1,16 @@
 {
   "accepted_image_digests": [
-    "sha256:ddab1dbf89ee81dc00bbfdeedced63d14eb74d3eda586e13ce05ded99415eb1b"
+    "sha256:ddab1dbf89ee81dc00bbfdeedced63d14eb74d3eda586e13ce05ded99415eb1b",
+    "sha256:52d44965ac7e30466658ac36b8b36313f101926f3c12458c52977f743f95f993"
   ],
   "accepted_image_references": [
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-dd2f3f16"
+    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-dd2f3f16",
+    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-dc627dc2"
   ],
   "api_base_url": "https://api.trustedrouter.com/v1",
   "attestation_audience": "quill-cloud",
   "attestation_issuer": "https://confidentialcomputing.googleapis.com",
-  "commit": "dd2f3f16",
+  "commit": "dc627dc2",
   "compliance": {
     "hipaa_readiness": "https://trustedrouter.com/legal/hipaa-readiness",
     "hipaa_status": "readiness_documentation_prepared_baa_required_for_phi",
@@ -24,8 +26,8 @@
     "control_plane_prompt_access": false,
     "prompt_output_storage": false
   },
-  "image_digest": "sha256:ddab1dbf89ee81dc00bbfdeedced63d14eb74d3eda586e13ce05ded99415eb1b",
-  "image_reference": "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-dd2f3f16",
+  "image_digest": "sha256:52d44965ac7e30466658ac36b8b36313f101926f3c12458c52977f743f95f993",
+  "image_reference": "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-dc627dc2",
   "platform": "gcp-confidential-space",
   "receipts": {
     "accepted_specs": [
@@ -43,9 +45,9 @@
     "key_log": "https://trustedrouter.com/.well-known/inference-receipt-keys",
     "spec": "inference-receipt/1"
   },
-  "release_state": "current",
+  "release_state": "rolling",
   "released_by": "github-actions:deploy-enclave-gcp",
-  "source_commit": "dd2f3f16",
+  "source_commit": "dc627dc2",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
   "source_repositories": {
     "attested_gateway": "https://github.com/Lore-Hex/quill-cloud-proxy",
