@@ -10,6 +10,8 @@ reaches a network or a credential.
 from __future__ import annotations
 
 import contextlib
+import http.client
+import http.server
 import io
 import json
 import os
@@ -20,7 +22,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -244,21 +248,234 @@ class ReadTests(ModuleTest):
                     self.assertRaises(balancer.Unreadable):
                 balancer.health()
 
-    def test_capable_digests_are_the_tagged_ones(self) -> None:
+    TAGS = ("projects/quill-cloud-proxy/locations/us-central1/repositories/quill"
+            "/packages/enclave-multi/tags")
+
+    def tag(self, name: str, digest: str) -> dict:
+        return {"name": f"{self.TAGS}/{name}", "version": f"{self.TAGS[:-5]}/versions/{digest}"}
+
+    def test_the_tags_collection_is_named_from_the_image_path(self) -> None:
+        self.assertEqual(balancer._ar_package_tags_path(balancer.AR_IMAGE), self.TAGS)
+        self.assertEqual(
+            balancer._ar_package_tags_path("europe-docker.pkg.dev/p/r/a/b"),
+            "projects/p/locations/europe/repositories/r/packages/a%2Fb/tags")
+        for bad in ("gcr.io/p/r/i", "us-central1-docker.pkg.dev/p/r", "us-central1-docker.pkg.dev/p//i"):
+            with self.subTest(bad=bad), self.assertRaises(balancer.Unreadable):
+                balancer._ar_package_tags_path(bad)
+
+    def test_capable_digests_are_the_tagged_ones_filtered_by_the_api(self) -> None:
         digest_a, digest_b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
-        answer = completed(f"{digest_a}\n\nnot-a-digest\n{digest_b}\n")
-        with mock.patch.object(balancer, "_run", return_value=answer) as run:
+        pages = [
+            {"tags": [self.tag("gcp-proxy-line-1", digest_a)], "nextPageToken": "next"},
+            {"tags": [self.tag("gcp-proxy-line-2", digest_b),
+                      {"name": f"{self.TAGS}/gcp-proxy-line-3", "version": "not-a-digest"}]},
+        ]
+        token = completed("token-value\n")
+        with mock.patch.object(balancer, "_run", return_value=token) as run, \
+                mock.patch.object(balancer, "_get_json", side_effect=pages) as get, \
+                mock.patch.object(balancer, "_sleep"):
             self.assertEqual(balancer.capable_digests(), {digest_a, digest_b})
-        command = run.call_args.args[0]
-        self.assertEqual(command[:6], ["gcloud", "artifacts", "docker", "images", "list", balancer.AR_IMAGE])
-        self.assertIn("tags~gcp-proxy-line-", command)
-        self.assertIn("--include-tags", command)
-        with mock.patch.object(balancer, "_run", return_value=completed("", 1)), \
-                self.assertRaises(balancer.Unreadable):
-            balancer.capable_digests()
+        # One token, and never the whole-repository image listing.
+        self.assertEqual([c.args[0][:3] for c in run.call_args_list], [["gcloud", "auth", "print-access-token"]])
+        first, second = (c.args[0] for c in get.call_args_list)
+        self.assertTrue(first.startswith(f"{balancer.ARTIFACT_REGISTRY_API}/{self.TAGS}?"))
+        self.assertIn(urllib.parse.quote(f'name="{self.TAGS}/gcp-proxy-line-*"', safe=""), first)
+        self.assertNotIn("pageToken", first)
+        self.assertIn("pageToken=next", second)
+        self.assertEqual({c.args[1] for c in get.call_args_list}, {"token-value"})
+
+    def test_no_capability_tag_is_an_empty_set_not_an_error(self) -> None:
+        with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                mock.patch.object(balancer, "_get_json", return_value={}), \
+                mock.patch.object(balancer, "_sleep"):
+            self.assertEqual(balancer.capable_digests(), set())
+
+    def test_a_listing_that_cannot_be_trusted_is_unreadable(self) -> None:
+        digest = "sha256:" + "c" * 64
+        outside = {"tags": [self.tag("gcp-release-1", digest)]}
+        runaway = {"tags": [], "nextPageToken": "again"}
+        for name, run, get in (
+            ("no token", completed("", 1), None),
+            ("empty token", completed("\n"), None),
+            ("transport", completed("t\n"), OSError("down")),
+            ("timeout", completed("t\n"), TimeoutError()),
+            ("not an object", completed("t\n"), ["tags"]),
+            ("tags not a list", completed("t\n"), {"tags": {}}),
+            ("a tag outside the filter", completed("t\n"), outside),
+            ("runaway pages", completed("t\n"), runaway),
+            ("truncated answer", completed("t\n"), http.client.IncompleteRead(b'{"tags": [', 100)),
+            ("garbled status line", completed("t\n"), http.client.BadStatusLine("garbage")),
+            ("not JSON", completed("t\n"), json.JSONDecodeError("Expecting value", "<", 0)),
+            ("nested past the recursion limit", completed("t\n"), RecursionError()),
+        ):
+            side = get if isinstance(get, BaseException) else None
+            with self.subTest(name), \
+                    mock.patch.object(balancer, "_run", return_value=run), \
+                    mock.patch.object(balancer, "_get_json", side_effect=side, return_value=get) as fetch, \
+                    mock.patch.object(balancer, "_sleep"):
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.capable_digests()
+                self.assertIn("the capability tags could not be listed", str(raised.exception))
+                if name == "runaway pages":
+                    self.assertEqual(fetch.call_count, balancer.READ_ATTEMPTS * balancer.CAPABLE_LISTING_MAX_PAGES)
+
+    def test_only_a_digest_of_this_package_counts(self) -> None:
+        """A version that is not exactly a digest of the image's own package
+        is left out, which can only refuse, never admit."""
+        digest = "sha256:" + "d" * 64
+        package = self.TAGS[:-5]
+        listed = {"tags": [
+            {"name": f"{self.TAGS}/gcp-proxy-line-1", "version": f"{package}/versions/{digest}"},
+            {"name": f"{self.TAGS}/gcp-proxy-line-2", "version": f"{package}-other/versions/{'sha256:' + 'e' * 64}"},
+            {"name": f"{self.TAGS}/gcp-proxy-line-3", "version": f"{package}/versions/{'sha256:' + 'f' * 64}x"},
+            {"name": f"{self.TAGS}/gcp-proxy-line-4", "version": f"x{package}/versions/{'sha256:' + '1' * 64}"},
+            {"name": f"{self.TAGS}/gcp-proxy-line-5", "version": f"{package}/versions/{'sha256:' + 'A' * 64}"},
+            {"name": f"{self.TAGS}/gcp-proxy-line-6"},
+            {"name": f"{self.TAGS}/gcp-proxy-line-7", "version": "sha256:" + "2" * 64},
+            # The API's filter ignores case: such a tag is answered, and left out.
+            {"name": f"{self.TAGS}/GCP-Proxy-Line-8", "version": f"{package}/versions/{'sha256:' + '3' * 64}"},
+        ]}
+        with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                mock.patch.object(balancer, "_get_json", return_value=listed), \
+                mock.patch.object(balancer, "_sleep"):
+            self.assertEqual(balancer.capable_digests(), {digest})
+
+    def test_every_page_shares_the_one_deadline(self) -> None:
+        clock = iter([100.0])
+        pages = [{"tags": [], "nextPageToken": "a"}, {"tags": [], "nextPageToken": "b"}, {"tags": []}]
+        with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                mock.patch.object(balancer, "_get_json", side_effect=pages) as get, \
+                mock.patch.object(balancer, "_monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(balancer._capability_tag_digests(), set())
+        self.assertEqual([c.args[2] for c in get.call_args_list], [100.0 + balancer.READ_TIMEOUT_SECONDS] * 3)
+
+    def test_a_page_asked_for_past_the_deadline_is_a_timeout_and_not_sent(self) -> None:
+        with mock.patch.object(balancer, "_monotonic", return_value=50.0), \
+                mock.patch.object(balancer.urllib.request, "urlopen") as urlopen, \
+                self.assertRaises(TimeoutError):
+            balancer._get_json("http://127.0.0.1:9/v1/x", "t", 50.0)
+        urlopen.assert_not_called()
+
+    def test_digest_is_capable(self) -> None:
+        digest_a, digest_b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
         self.assertTrue(balancer.digest_is_capable(f"repo/image@{digest_a}", {digest_a}))
         self.assertFalse(balancer.digest_is_capable(f"repo/image@{digest_b}", {digest_a}))
         self.assertFalse(balancer.digest_is_capable("repo/image:gcp-release-abc", {digest_a}))
+
+
+class ListingOverHttpTests(unittest.TestCase):
+    """The listing through the real urllib path, against a loopback server
+    that answers as Artifact Registry does, or breaks the way a network can."""
+
+    TAGS = ReadTests.TAGS
+    DIGEST = "sha256:" + "9" * 64
+
+    def setUp(self) -> None:
+        self.answer: tuple[str, object] = ("json", {})
+        self.seen: list[tuple[str, str | None]] = []
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - the stdlib's name
+                test.seen.append((self.path, self.headers.get("Authorization")))
+                kind, body = test.answer
+                if kind == "json":
+                    raw = json.dumps(body).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif kind == "truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "4096")
+                    self.end_headers()
+                    self.wfile.write(b'{"tags": [')
+                    self.wfile.flush()
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                elif kind == "trickle":
+                    raw = json.dumps({"tags": []}).encode() + b" " * 400
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    for byte in raw:
+                        try:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        time.sleep(0.01)
+                elif kind == "redirect":
+                    if self.path.startswith("/elsewhere"):
+                        raw = json.dumps({"tags": []}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                    else:
+                        self.send_response(302)
+                        self.send_header("Location", "/elsewhere")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                elif kind == "garbled":
+                    self.wfile.write(b"NOT-HTTP\r\n\r\n")
+                    self.wfile.flush()
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                else:
+                    self.send_error(int(kind))
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        api = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+        for patch in (
+            mock.patch.object(balancer, "ARTIFACT_REGISTRY_API", api),
+            mock.patch.object(balancer, "_run", return_value=completed("loopback-token\n")),
+            mock.patch.object(balancer, "_sleep"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_good_answer_is_read(self) -> None:
+        self.answer = ("json", {"tags": [{"name": f"{self.TAGS}/gcp-proxy-line-1",
+                                          "version": f"{self.TAGS[:-5]}/versions/{self.DIGEST}"}]})
+        self.assertEqual(balancer.capable_digests(), {self.DIGEST})
+        ((path, authorization),) = self.seen
+        self.assertTrue(path.startswith(f"/v1/{self.TAGS}?"))
+        self.assertEqual(authorization, "Bearer loopback-token")
+
+    def test_an_answer_that_trickles_in_is_a_timeout_at_the_deadline(self) -> None:
+        """Each byte comes well inside urlopen's per-operation timeout, so only
+        the deadline between receives ends it."""
+        self.answer = ("trickle", None)
+        with mock.patch.object(balancer, "READ_TIMEOUT_SECONDS", 0.5):
+            began = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                balancer._capability_tag_digests()
+            self.assertLess(time.monotonic() - began, 2.0)
+
+    def test_a_redirect_does_not_carry_the_token(self) -> None:
+        self.answer = ("redirect", None)
+        self.assertEqual(balancer.capable_digests(), set())
+        (first, second) = self.seen
+        self.assertEqual(first[1], "Bearer loopback-token")
+        self.assertTrue(second[0].startswith("/elsewhere"))
+        self.assertIsNone(second[1])
+
+    def test_a_broken_answer_is_unreadable_after_every_attempt(self) -> None:
+        for kind, name in (("truncated", "IncompleteRead"), ("garbled", "BadStatusLine"),
+                           ("403", "HTTPError"), ("503", "HTTPError")):
+            self.answer = (kind, None)
+            self.seen.clear()
+            with self.subTest(kind):
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.capable_digests()
+                self.assertEqual(str(raised.exception), f"the capability tags could not be listed ({name})")
+                self.assertEqual(len(self.seen), balancer.READ_ATTEMPTS)
 
 
 HEALTH_CHECK_URL = f"{COMPUTE}/global/healthChecks/tr-gateway-liveness"
