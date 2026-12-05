@@ -425,14 +425,38 @@ def _access_token() -> str:
     return token
 
 
-def _get_json(url: str, token: str, timeout: float) -> object:
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+CAPABLE_LISTING_READ_BYTES = 65536
+
+
+def _get_json(url: str, token: str, deadline: float) -> object:
+    """GET a JSON answer that must be whole by `deadline` (a _monotonic time).
+
+    urlopen's timeout bounds each socket operation, not the answer, so the
+    body is read one receive at a time (read1) and the deadline is checked
+    between them: an answer that trickles in is a TimeoutError, not a read
+    without end, and one cut short is an IncompleteRead. Name resolution is the resolver's to bound. The token is an
+    unredirected header, so a redirect never carries it to another host.
+    """
+    left = deadline - _monotonic()
+    if left <= 0:
+        raise TimeoutError("the tag listing ran past its deadline")
+    request = urllib.request.Request(url)
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
+        with urllib.request.urlopen(request, timeout=left) as response:
+            body = bytearray()
+            while chunk := response.read1(CAPABLE_LISTING_READ_BYTES):
+                body += chunk
+                if _monotonic() >= deadline:
+                    raise TimeoutError("the tag listing ran past its deadline")
+            # read1, unlike read, ends quietly where a body stops short of
+            # its Content-Length; what is still owed says it did.
+            if response.length:
+                raise http.client.IncompleteRead(bytes(body), response.length)
     except urllib.error.HTTPError as exc:
         exc.close()  # an error status's body is not read
         raise
+    return json.loads(bytes(body))
 
 
 def _capability_tag_digests() -> set[str]:
@@ -443,32 +467,37 @@ def _capability_tag_digests() -> set[str]:
     that alone takes longer than a read may. The API's own `filter` on the tag
     name (a trailing `*`) answers with only the capability tags.
 
-    The whole listing, every page, gets READ_TIMEOUT_SECONDS, as one read
-    does. A tag whose version is not a digest of this very package is left
-    out: it can only make fewer images capable, which refuses, never admits.
+    The whole listing, every page, must be read within READ_TIMEOUT_SECONDS
+    of the token, as one read must (_get_json checks it between receives). A
+    tag whose version is not a digest of this very package is left out, as
+    is one whose name matches the filter only when case is ignored (the
+    API's filter ignores case): either can only make fewer images capable,
+    which refuses, never admits. A name the filter should never have
+    answered means the filter was not applied, and the listing is not
+    trusted.
     """
     tags = _ar_package_tags_path(AR_IMAGE)
+    prefix = f"{tags}/{CAPABILITY_TAG}"
     versions_of = f"{tags.removesuffix('/tags')}/versions/"
-    query = {"filter": f'name="{tags}/{CAPABILITY_TAG}*"', "pageSize": "1000"}
+    query = {"filter": f'name="{prefix}*"', "pageSize": "1000"}
     token = _access_token()
     deadline = _monotonic() + READ_TIMEOUT_SECONDS
     digests: set[str] = set()
     for _page in range(CAPABLE_LISTING_MAX_PAGES):
-        left = deadline - _monotonic()
-        if left <= 0:
-            raise TimeoutError("the tag listing ran past its deadline")
         url = f"{ARTIFACT_REGISTRY_API}/{tags}?{urllib.parse.urlencode(query)}"
-        answer = _get_json(url, token, left)
+        answer = _get_json(url, token, deadline)
         if not isinstance(answer, dict):
             raise TypeError("the tag listing was not an object")
         listed = answer.get("tags", [])
         if not isinstance(listed, list):
             raise TypeError("the tag listing's tags were not a list")
         for tag in listed:
-            if not isinstance(tag, dict) or not str(tag.get("name", "")).startswith(f"{tags}/{CAPABILITY_TAG}"):
+            name = str(tag.get("name", "")) if isinstance(tag, dict) else ""
+            if not name.lower().startswith(prefix.lower()):
                 raise ValueError("the tag listing named a tag outside the filter")
             version = str(tag.get("version", ""))
-            if version.startswith(versions_of) and _DIGEST.fullmatch(version.removeprefix(versions_of)):
+            if (name.startswith(prefix) and version.startswith(versions_of)
+                    and _DIGEST.fullmatch(version.removeprefix(versions_of))):
                 digests.add(version.removeprefix(versions_of))
         page_token = answer.get("nextPageToken")
         if not page_token:
@@ -483,11 +512,15 @@ def capable_digests() -> set[str]:
     for attempt in range(1, READ_ATTEMPTS + 1):
         try:
             return _capability_tag_digests()
-        except (OSError, http.client.HTTPException, subprocess.SubprocessError, TypeError, ValueError) as exc:
+        except (OSError, http.client.HTTPException, subprocess.SubprocessError, TypeError, ValueError,
+                RuntimeError) as exc:
             # urllib's transport errors (URLError, HTTPError, a timeout) are
             # OSErrors; a truncated or garbled answer (IncompleteRead,
-            # BadStatusLine) is an http.client.HTTPException, which is not.
-            # Only the class name is kept: a message can carry the URL.
+            # BadStatusLine) is an http.client.HTTPException, which is not;
+            # JSON nested past the recursion limit is a RecursionError, a
+            # RuntimeError. Each must be Unreadable: a reconcile pass under
+            # mixed catches only that. Only the class name is kept: a message
+            # can carry the URL.
             last = type(exc).__name__
         if attempt < READ_ATTEMPTS:
             _sleep(float(attempt))

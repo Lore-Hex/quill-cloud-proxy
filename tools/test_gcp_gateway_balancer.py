@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -305,17 +306,18 @@ class ReadTests(ModuleTest):
             ("truncated answer", completed("t\n"), http.client.IncompleteRead(b'{"tags": [', 100)),
             ("garbled status line", completed("t\n"), http.client.BadStatusLine("garbage")),
             ("not JSON", completed("t\n"), json.JSONDecodeError("Expecting value", "<", 0)),
+            ("nested past the recursion limit", completed("t\n"), RecursionError()),
         ):
             side = get if isinstance(get, BaseException) else None
             with self.subTest(name), \
                     mock.patch.object(balancer, "_run", return_value=run), \
                     mock.patch.object(balancer, "_get_json", side_effect=side, return_value=get) as fetch, \
-                    mock.patch.object(balancer, "_sleep"), \
-                    self.assertRaises(balancer.Unreadable) as raised:
-                balancer.capable_digests()
-            self.assertIn("the capability tags could not be listed", str(raised.exception))
-            if name == "runaway pages":
-                self.assertEqual(fetch.call_count, balancer.READ_ATTEMPTS * balancer.CAPABLE_LISTING_MAX_PAGES)
+                    mock.patch.object(balancer, "_sleep"):
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.capable_digests()
+                self.assertIn("the capability tags could not be listed", str(raised.exception))
+                if name == "runaway pages":
+                    self.assertEqual(fetch.call_count, balancer.READ_ATTEMPTS * balancer.CAPABLE_LISTING_MAX_PAGES)
 
     def test_only_a_digest_of_this_package_counts(self) -> None:
         """A version that is not exactly a digest of the image's own package
@@ -329,24 +331,30 @@ class ReadTests(ModuleTest):
             {"name": f"{self.TAGS}/gcp-proxy-line-4", "version": f"x{package}/versions/{'sha256:' + '1' * 64}"},
             {"name": f"{self.TAGS}/gcp-proxy-line-5", "version": f"{package}/versions/{'sha256:' + 'A' * 64}"},
             {"name": f"{self.TAGS}/gcp-proxy-line-6"},
+            {"name": f"{self.TAGS}/gcp-proxy-line-7", "version": "sha256:" + "2" * 64},
+            # The API's filter ignores case: such a tag is answered, and left out.
+            {"name": f"{self.TAGS}/GCP-Proxy-Line-8", "version": f"{package}/versions/{'sha256:' + '3' * 64}"},
         ]}
         with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
                 mock.patch.object(balancer, "_get_json", return_value=listed), \
                 mock.patch.object(balancer, "_sleep"):
             self.assertEqual(balancer.capable_digests(), {digest})
 
-    def test_the_whole_listing_gets_one_reads_time(self) -> None:
-        """Every page shares one READ_TIMEOUT_SECONDS: each page is given what
-        is left, and a listing that runs past it is a timeout."""
-        clock = iter([0.0, 0.0, 10.0, 16.0])
-        pages = [{"tags": [], "nextPageToken": "a"}, {"tags": [], "nextPageToken": "b"}]
+    def test_every_page_shares_the_one_deadline(self) -> None:
+        clock = iter([100.0])
+        pages = [{"tags": [], "nextPageToken": "a"}, {"tags": [], "nextPageToken": "b"}, {"tags": []}]
         with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
                 mock.patch.object(balancer, "_get_json", side_effect=pages) as get, \
                 mock.patch.object(balancer, "_monotonic", side_effect=lambda: next(clock)):
-            with self.assertRaises(TimeoutError):
-                balancer._capability_tag_digests()
-        self.assertEqual([c.args[2] for c in get.call_args_list],
-                         [balancer.READ_TIMEOUT_SECONDS, balancer.READ_TIMEOUT_SECONDS - 10.0])
+            self.assertEqual(balancer._capability_tag_digests(), set())
+        self.assertEqual([c.args[2] for c in get.call_args_list], [100.0 + balancer.READ_TIMEOUT_SECONDS] * 3)
+
+    def test_a_page_asked_for_past_the_deadline_is_a_timeout_and_not_sent(self) -> None:
+        with mock.patch.object(balancer, "_monotonic", return_value=50.0), \
+                mock.patch.object(balancer.urllib.request, "urlopen") as urlopen, \
+                self.assertRaises(TimeoutError):
+            balancer._get_json("http://127.0.0.1:9/v1/x", "t", 50.0)
+        urlopen.assert_not_called()
 
     def test_digest_is_capable(self) -> None:
         digest_a, digest_b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
@@ -385,6 +393,30 @@ class ListingOverHttpTests(unittest.TestCase):
                     self.wfile.write(b'{"tags": [')
                     self.wfile.flush()
                     self.connection.shutdown(socket.SHUT_RDWR)
+                elif kind == "trickle":
+                    raw = json.dumps({"tags": []}).encode() + b" " * 400
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    for byte in raw:
+                        try:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        time.sleep(0.01)
+                elif kind == "redirect":
+                    if self.path.startswith("/elsewhere"):
+                        raw = json.dumps({"tags": []}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                    else:
+                        self.send_response(302)
+                        self.send_header("Location", "/elsewhere")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
                 elif kind == "garbled":
                     self.wfile.write(b"NOT-HTTP\r\n\r\n")
                     self.wfile.flush()
@@ -416,15 +448,34 @@ class ListingOverHttpTests(unittest.TestCase):
         self.assertTrue(path.startswith(f"/v1/{self.TAGS}?"))
         self.assertEqual(authorization, "Bearer loopback-token")
 
+    def test_an_answer_that_trickles_in_is_a_timeout_at_the_deadline(self) -> None:
+        """Each byte comes well inside urlopen's per-operation timeout, so only
+        the deadline between receives ends it."""
+        self.answer = ("trickle", None)
+        with mock.patch.object(balancer, "READ_TIMEOUT_SECONDS", 0.5):
+            began = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                balancer._capability_tag_digests()
+            self.assertLess(time.monotonic() - began, 2.0)
+
+    def test_a_redirect_does_not_carry_the_token(self) -> None:
+        self.answer = ("redirect", None)
+        self.assertEqual(balancer.capable_digests(), set())
+        (first, second) = self.seen
+        self.assertEqual(first[1], "Bearer loopback-token")
+        self.assertTrue(second[0].startswith("/elsewhere"))
+        self.assertIsNone(second[1])
+
     def test_a_broken_answer_is_unreadable_after_every_attempt(self) -> None:
         for kind, name in (("truncated", "IncompleteRead"), ("garbled", "BadStatusLine"),
                            ("403", "HTTPError"), ("503", "HTTPError")):
             self.answer = (kind, None)
             self.seen.clear()
-            with self.subTest(kind), self.assertRaises(balancer.Unreadable) as raised:
-                balancer.capable_digests()
-            self.assertEqual(str(raised.exception), f"the capability tags could not be listed ({name})")
-            self.assertEqual(len(self.seen), balancer.READ_ATTEMPTS)
+            with self.subTest(kind):
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.capable_digests()
+                self.assertEqual(str(raised.exception), f"the capability tags could not be listed ({name})")
+                self.assertEqual(len(self.seen), balancer.READ_ATTEMPTS)
 
 
 HEALTH_CHECK_URL = f"{COMPUTE}/global/healthChecks/tr-gateway-liveness"
