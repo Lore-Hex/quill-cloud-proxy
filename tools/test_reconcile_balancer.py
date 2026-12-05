@@ -318,15 +318,57 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         return values
 
     def test_every_scenario_is_identical_and_touches_no_balancer(self) -> None:
+        # The membership records (reconcile_membership) are the one thing
+        # `off` adds, in every setting; they are left out here and compared
+        # on their own below.
         for name, kwargs in self.SCENARIOS.items():
             with self.subTest(scenario=name):
                 with mock.patch.object(base, "reconciler", self.old):
                     before = self.comparable(base.run_reconcile(**kwargs))
                 with untouched():
-                    after = self.comparable(base.run_reconcile(**kwargs))
+                    after = self.comparable(base.run_reconcile(**kwargs, membership=False))
                 self.assertEqual(json.dumps(after["commands"]).encode(), json.dumps(before["commands"]).encode())
                 self.assertEqual(after["log"].encode(), before["log"].encode())
                 self.assertEqual(after, before)
+
+    def test_the_membership_records_are_all_that_off_adds(self) -> None:
+        # Every scenario again, the membership step real: with its records,
+        # their reads and their log lines taken out, the pass is the one from
+        # before the balancer. Each record holds what the canonical name got,
+        # and only where the canonical name was written.
+        def is_membership(name: str) -> bool:
+            return name.startswith(reconciler.MEMBERSHIP_PREFIX)
+
+        for name, kwargs in self.SCENARIOS.items():
+            with self.subTest(scenario=name):
+                with mock.patch.object(base, "reconciler", self.old):
+                    before = self.comparable(base.run_reconcile(**kwargs))
+                with untouched():
+                    result = base.run_reconcile(**kwargs)
+                after = self.comparable(result)
+                changes = [argv for argv in after["commands"] if is_membership(argv[4])]
+                after["commands"] = [argv for argv in after["commands"] if not is_membership(argv[4])]
+                after["log"] = "".join(line for line in after["log"].splitlines(keepends=True)
+                                       if reconciler.MEMBERSHIP_PREFIX not in line)
+                for field in ("writes", "dns", "a_reads"):
+                    after[field] = {key: value for key, value in after[field].items()
+                                    if not is_membership(key)}
+                # A membership change re-reads the drains first, as every change does.
+                self.assertEqual(len(after["drain_reads"]), len(before["drain_reads"]) + len(changes))
+                after["drain_reads"] = before["drain_reads"]
+                self.assertEqual(after, before)
+                membership = {key: value for key, value in result.writes.items() if is_membership(key)}
+                # What the canonical name holds after the pass: written by it,
+                # or already right before it.
+                published = before["writes"].get(CANONICAL) or (
+                    sorted(base.record_ips(result.dns[CANONICAL])) if kwargs.get("initial_dns") else None)
+                if published is not None and kwargs.get("apply", True):
+                    self.assertEqual(membership, {
+                        reconciler.membership_record(CANONICAL): published,
+                        reconciler.membership_record(MIRROR): published,
+                    })
+                else:
+                    self.assertEqual(changes, [], "no canonical write, no membership write")
 
     def test_the_scenarios_cover_both_outcomes_and_real_writes(self) -> None:
         # A differential that compared nothing would pass too.
@@ -363,6 +405,52 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         for mode in ("mixed", "only"):
             result = run_pass(mode, fake)
             self.assertEqual({n: i for n, i in result.writes.items() if n.startswith("api-")}, regional)
+
+
+class MembershipTests(unittest.TestCase):
+    """The membership records (reconcile_membership) hold the instances the
+    canonical name would get with `off`, in every setting: never the
+    balancer's address, never an instance its group is removing."""
+
+    MEMBERSHIP = tuple(reconciler.membership_record(record) for record in (CANONICAL, MIRROR))
+
+    def test_the_membership_is_the_attested_instances_in_every_setting(self) -> None:
+        off = base.run_reconcile(pending=frozenset())
+        withdrawn = Balancer()
+        withdrawn.spoof = False
+        withdrawn.control = False
+        for mode, fake, canonical in (
+            ("mixed", Balancer(), sorted([CENTRAL, EAST, ADDRESS])),
+            ("only", Balancer(), [ADDRESS]),
+            ("only", withdrawn, [CENTRAL, EAST]),
+        ):
+            with self.subTest(mode=mode, canonical=canonical):
+                result = run_pass(mode, fake)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual(result.writes[CANONICAL], canonical)
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], [CENTRAL, EAST])
+                    self.assertEqual(result.writes[record], off.writes[record])
+                self.assertNotIn(ADDRESS, result.log)
+
+    def test_an_instance_its_group_is_removing_is_no_member(self) -> None:
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+        for record in self.MEMBERSHIP:
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+
+    def test_below_the_floor_under_only_the_membership_keeps_its_last_good_value(self) -> None:
+        last_good = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, EAST]}
+                     for name in self.MEMBERSHIP}
+        last_good[CANONICAL] = {"name": CANONICAL, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]}
+        result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=last_good)
+        self.assertIn("refusing to shrink DNS", str(result.code))
+        self.assertEqual([argv for argv in result.commands
+                          if argv[4].startswith(reconciler.MEMBERSHIP_PREFIX)], [])
+        self.assertEqual(result.dns, last_good)
 
 
 class PublishedTests(unittest.TestCase):

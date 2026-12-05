@@ -1846,6 +1846,45 @@ def reconcile_canonical_record(
         log(f"reconcile: DRY-RUN {label} {record} (pass --apply to change DNS)")
 
 
+# The attested membership, published as a record of its own beside the
+# canonical name and each of its mirrors: _gateway-vms.api.trustedrouter.com
+# and _gateway-vms.api.quillrouter.com. It holds the instances this pass would
+# publish under the canonical name with the balancer `off` (attested, of a
+# region that gets canonical traffic, and, with the setting on, not leaving
+# their group), in every setting, so it never holds the balancer's address.
+# quill-router's receipt-key collector reads it to reach every instance once:
+# under `only` the canonical name is the balancer's address alone, and the
+# per-region names neither list every member nor only members.
+MEMBERSHIP_PREFIX = "_gateway-vms."
+
+
+def membership_record(record: str) -> str:
+    """The membership record of the canonical or mirror record `record`."""
+    return MEMBERSHIP_PREFIX + record.rstrip(".") + "."
+
+
+def reconcile_membership(healthy_ips: list[str], *, apply: bool) -> bool:
+    """Reconcile the membership records to `healthy_ips`; False if a write failed.
+
+    Called after the floor, so below it the records keep their last-good
+    value, as the canonical name does. Called before the canonical record, so
+    an instance joins the membership no later than the name and leaves it no
+    later either. A failed write is logged and the caller exits non-zero after
+    reconciling the canonical record as usual; a drain or setting that changed
+    meanwhile still stops the pass (DrainsChangedError, from set_dns_ips).
+    """
+    if not healthy_ips:
+        raise ValueError("refusing to publish an empty membership")
+    ok = True
+    for zone, record in [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]:
+        name = membership_record(record)
+        try:
+            reconcile_dns_record(zone, name, healthy_ips, apply=apply, label="membership")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            ok = False
+            log(f"reconcile: ERROR: membership {name} not reconciled: {exc}")
+    return ok
+
 CONFIDENTIAL_HOSTS = tuple(
     f"api.confidential.{domain}.com"
     for domain in ("trustedrouter", "quillrouter", "allyrouter", "uptimerouter")
@@ -2452,6 +2491,7 @@ def _main_unlocked() -> int:
     # fails the signed set, rather than scanning release history every two
     # minutes during steady state.
     confidential_failed = False
+    membership_failed = False
     try:
         provision_nyte_challenge_delegation(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -2596,6 +2636,8 @@ def _main_unlocked() -> int:
             if CANONICAL_GEO and not geo_degraded:
                 verify_geo_zones(canonical_healthy)
 
+            membership_failed = not reconcile_membership(healthy_ips, apply=args.apply)
+
             reconcile_canonical_record(
                 DNS_ZONE,
                 RECORD,
@@ -2649,7 +2691,7 @@ def _main_unlocked() -> int:
             return BALANCER_EMERGENCY_STATUS
         if publisher.verdict.inconsistent:
             return 1
-    return 1 if confidential_failed or geo_degraded else 0
+    return 1 if confidential_failed or geo_degraded or membership_failed else 0
 
 
 def _without_the_address(run):

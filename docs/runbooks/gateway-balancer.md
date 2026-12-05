@@ -158,7 +158,8 @@ Before it:
   from one target per address of the canonical name. With the balancer's
   address alone, a per-address collection reaches one instance per run. That
   was one of the two reasons `only` was refused here; it is quill-router's to
-  confirm.
+  confirm. The membership record ("The membership record", below) is what a
+  collector can read for the instances.
 
 After it:
 
@@ -629,6 +630,41 @@ judged by attestation like any other.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no group is read and every name is what it was.
+
+## The membership record
+
+Every pass that writes the canonical name first writes the attested
+membership beside it, in every setting, as an A record of its own:
+`_gateway-vms.api.trustedrouter.com` (zone `trustedrouter-com`) and, for the
+mirror, `_gateway-vms.api.quillrouter.com` (zone `quillrouter-com`). It holds
+exactly the instances the canonical name would get with `off`: attested this
+pass, in a region that gets canonical traffic (not drained, pending or
+excluded) and, with the setting on, not leaving their group. It never holds
+the balancer's address. Its lifetime is the canonical record's (`TTL`, 60 s).
+quill-router's receipt-key collector reads it, so that under `only`, when the
+canonical name is the balancer's address alone, it still reaches every
+instance once.
+
+- Below the floor the pass writes neither the canonical name nor this record:
+  both keep their last-good value.
+- It is written just before the canonical record, so an instance joins it no
+  later than the name, and leaves it no later either.
+- A write that fails is logged (`reconcile: ERROR: membership ... not
+  reconciled`), the canonical record is still reconciled, and the pass exits
+  1. A drain or setting that changed meanwhile stops it like any other write.
+- No client connects to it and no certificate names it.
+- A reconciler from before this record does not write it. If the reconciler
+  is ever rolled back to one, delete the record (both names) so that its
+  readers fail loudly instead of reading a frozen set, and put it back by
+  rolling forward.
+
+Read it:
+
+```bash
+dig +short _gateway-vms.api.trustedrouter.com A | wc -l   # the instance count
+```
+
+Count the answers; there is no need to paste them.
 
 ## Open interleavings
 
