@@ -6,11 +6,13 @@ design note is `docs/design/gateway-load-balancer.md` there). It relays TCP:
 TLS still ends inside the measured workload, the certificate a client sees is
 the one the attestation binds, and the balancer holds no key.
 
-**It is unpublished.** No API name resolves to it, and clients are served the
-way they always were: the DNS reconciler attests every instance and publishes
-the instances' own addresses. Nothing in this runbook changes that until an
-operator changes the setting below, and one value of it (`only`) cannot be set
-at all yet.
+Whether an API name resolves to it is the setting below. With `off` clients
+are served the way they always were: the DNS reconciler attests every
+instance and publishes the instances' own addresses. `mixed` publishes the
+balancer beside them, and `only` publishes the balancer alone, which keeps
+every client in its nearest region. `mixed` and `only` are earned by the same
+checks; neither is ever published under a policy name. Read "Interim, until
+the follow-up change" before setting `only`.
 
 The public trust page says that an API name may resolve to the balancer, and
 what it can and cannot see (`tools/write-trust-artifacts.py`, "DNS
@@ -83,8 +85,21 @@ QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
 Never refused, no lease, no precondition, from any checkout, by anyone who can
 write the zone. The next pass (two minutes at most) publishes instance
 addresses, and one record lifetime (60 s) later no resolver holds the
-balancer's. It changes no backend capacity. Do not use the workflow for this:
-it queues behind a rollout.
+balancer's: about 3 minutes in all, from `only` as from `mixed`. It changes no
+backend capacity. Do not use the workflow for this: it queues behind a
+rollout.
+
+The backup domains follow on the next copy after that pass (the five-minute
+workflow runs it). If they still hold the balancer's address once the
+canonical record no longer does, copy by hand, with Route 53 credentials:
+
+```bash
+python3 tools/sync-route53-api-aliases.py           # what it would change
+python3 tools/sync-route53-api-aliases.py --apply
+```
+
+Below the floor the next pass with `off` does not publish instance addresses;
+see "Below the floor, by hand".
 
 It holds during a rollout too. A drain flag that is waiting out its settle
 time writes the record from what it reads after the wait, not from what it
@@ -95,11 +110,74 @@ With no checkout at hand, edit the record directly: keep every
 `<region>=<origin>` entry and replace the leading `v3;balancer=<mode>` with
 `v2`.
 
+### Interim, until the follow-up change
+
+Two pieces of the `only` work land in a follow-up change. Until it does:
+
+- **Nothing tests a region through the balancer before it takes balancer
+  traffic.** The rollout's gates verify each instance by its own address.
+  So the first region restored after a release (its drain cleared, its
+  backend back at capacity 1) is the canary for that release on the
+  balancer's path. Under `only` that path is every client's. Watch that
+  region's first minutes after its clear (the `reconcile:` lines of the
+  next pass, `--balancer-status`, the regional monitors) before the next
+  region rolls, and set `off` (below) at the first doubt. The follow-up
+  adds a gate before every clear that attests the region through its own
+  test listener.
+- **Below the floor with `off`, a canonical record that is the balancer's
+  address alone stays.** A pass with `off` never looks for the balancer, and
+  below the floor it never shrinks the last-good record, so after the way
+  back from `only` while fewer than two instances attest, the canonical
+  record and its mirror (`api.quillrouter.com`) keep the balancer's address
+  alone until the fleet is back above the floor. The way back then is a
+  hand publish of the union of the per-region records of the regions not
+  drained ("Below the floor, by hand", below). The follow-up makes the pass
+  do that. The NYTE names and the policy names are not part of it ("What
+  the other names do below the floor", below).
+- **The Route 53 backup names copy the balancer's address under `only`.**
+  `tools/sync-route53-api-aliases.py` copies a canonical record that is the
+  balancer's address alone as it is, so with `only` the backup names hold
+  the balancer's address too. The follow-up keeps them on attested instance
+  addresses in every setting.
+
+### Entering `only`
+
+Run the workflow **Set gateway balancer mode** with `only`, from `off` or from
+`mixed`. It is held to exactly what `mixed` is ("Turning it on", below) and
+does the same: it brings every backend's capacity in line with the drain set,
+writes the setting, runs one pass, copies the result to the backup domains,
+waits for the scheduled reconciler job to report `only`, and sets `off` again
+if any of that fails or the run is cancelled.
+
+Before it:
+
+- `mixed` has been live with no withdrawal you cannot explain (the
+  `reconcile:` lines in "When a pass withdraws", below).
+- `--balancer-status` reports it publishable.
+- quill-router's control plane collects receipt keys from each instance, not
+  from one target per address of the canonical name. With the balancer's
+  address alone, a per-address collection reaches one instance per run. That
+  was one of the two reasons `only` was refused here; it is quill-router's to
+  confirm.
+
+After it:
+
+```bash
+QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
+  uv run --script tools/reconcile-enclave-dns.py --balancer-mode   # prints only
+dig +short api.trustedrouter.com | wc -l                              # 1
+```
+
+Count the answers; do not paste them. The per-region names
+(`api-<region>.quillrouter.com`) and the policy names keep instance
+addresses.
+
 ### Turning it on
 
-Run the workflow **Set gateway balancer mode** with `mixed`. It shares the
-deploy's concurrency group, so it never runs beside a rollout. The reconciler
-refuses, and leaves the setting as it was, unless all of this holds:
+Run the workflow **Set gateway balancer mode** with `mixed` or `only`. It
+shares the deploy's concurrency group, so it never runs beside a rollout. The
+reconciler refuses, and leaves the setting as it was, unless all of this
+holds:
 
 1. No rollout drain is set.
 2. quill-router's Terraform leaves the balancer's backends alone. Check:
@@ -129,11 +207,10 @@ reconciler job to report the new setting. If any of that fails, or the run is
 cancelled, it sets `off` again. A run that refused wrote nothing, and leaves
 the setting as it was.
 
-`only` is refused by the workflow and by the flag. Two things have to change
-first, in a reviewed change: the control plane collects receipt keys from one
-target per address of the canonical name, so with one address it would
-collect one instance's key per run; and no region can be tested through the
-balancer before it takes balancer traffic.
+`only` is held to the same checks and to nothing more; there is no override
+and no separate step. The two reasons it was refused before are in "Entering
+`only`" (receipt keys, quill-router's) and "Interim, until the follow-up
+change" (no test through the balancer before a region takes its traffic).
 
 Before `mixed`, these had to be measured or seen. Measured on 2026-12-04:
 
@@ -196,9 +273,10 @@ region's backend to capacity 0 and waits the settle time before the drain is
 recorded, and all of these set one before they replace, delete or stop
 anything: the deploy's roll (the primary region and
 `tools/roll-secondary-region.sh`), the stockout relief's `relieve` and
-`remove-vm` modes, and `tools/recover-gcp-region.sh`. Scale-in stays off
-(the autoscalers of the design note's step 5 scale out only), and no group
-has autohealing.
+`remove-vm` modes, and `tools/recover-gcp-region.sh`. Scale-in stays off in
+every setting, `only` included (`tools/gcp-mig-autoscaler.sh resume` sets
+`ONLY_SCALE_OUT`, and sets an autoscaler it finds `ON` back to it), and no
+group has autohealing.
 
 Stops nothing drains remain, and none of them is new with the balancer:
 
@@ -207,10 +285,19 @@ Stops nothing drains remain, and none of them is new with the balancer:
 - a VM that fails (the groups'
   `instanceLifecyclePolicy.defaultActionOnFailure: REPAIR` recreates it
   afterwards);
-- `quill-enclave-mig-eu`'s redistribution, still `PROACTIVE` with the `EVEN`
+- `quill-enclave-mig-eu`'s redistribution, `PROACTIVE` with the `EVEN`
   shape from before `tools/deploy-gcp-mig.sh` created groups `BALANCED` with
   redistribution off; with two instances it moves one only when both sit in
-  one zone;
+  one zone. `tools/deploy-gcp-mig.sh` now sets an existing group's
+  redistribution to `NONE` on its next roll and reads it back before it
+  rolls (gcloud sets the type only on a group with no autoscaler; an
+  autoscaled group that has it is left and logged), so this ends with the
+  EU group's next roll. Check:
+  ```bash
+  gcloud compute instance-groups managed describe quill-enclave-mig-eu \
+    --region=europe-west4 --project=quill-cloud-proxy \
+    --format='value(updatePolicy.instanceRedistributionType)'
+  ```
 - a hand deletion (don't).
 
 Each already cuts the direct path: callers that resolved the stopped
@@ -222,8 +309,10 @@ stopped instance's share of its own new connections. So `mixed` costs less
 than the direct path already does. The kind of failure differs: through the
 balancer the connection is accepted and then closed, so a client cannot
 fall back to another address at connect time, as it can from a dead
-address. Raising connection draining (owed before `only`) covers a
-deletion, not a host-maintenance stop.
+address. Raising connection draining would cover a deletion, not a
+host-maintenance stop; it is not done. Under `only` the direct path is gone
+from the canonical name, so these stops cost about 11 s of the stopped
+instance's share of new connections, and no dead address lingers there.
 
 ## What a pass checks before it publishes the balancer
 
@@ -383,8 +472,33 @@ fails. Two more records to know about:
     always did; the copy then follows the withdrawal itself.
 - **A record that is the balancer's address alone is left as it is**
   (`... is the balancer's address alone; left in place`). That is the setting
-  `only`: nothing attested can take the address's place. What a pass should
-  do then has to be decided before `only` can be set.
+  `only`, and keeping it is the decision: nothing attested can take the
+  address's place, and the balancer itself still sends connections only to
+  instances its health check passes. The way back is `off` (above); below
+  the floor that needs a hand publish until the follow-up change ("Below the
+  floor, by hand").
+
+### What the other names do below the floor
+
+The floor holds back the canonical record and its mirror only. Every pass,
+below the floor included and in every setting, `only` too, first reconciles
+the plain NYTE name (`api.nytokenexchange.com`) and the policy names (the
+confidential and trusted names, and NYTE's confidential name), each from the
+instances that pass that name's own checks (its own certificate and
+attestation, and for a policy name its tier's policy probe):
+
+- such a name holds exactly those instances, by their own addresses, even
+  one;
+- a name none of them qualifies for has its record deleted (`... has no
+  qualified instances; removing A record`), and it comes back with the first
+  pass in which one qualifies;
+- none of them holds the balancer's address below the floor: a policy name
+  never does, and the plain NYTE name takes it only in a pass that finds the
+  balancer publishable, which needs at least two attested instances behind
+  it.
+
+So no hand step is needed for them, and none should be taken: an address
+another name holds has not passed their checks.
 
 A pass with the setting `off` never looks for the balancer, below the floor
 included. So if the canonical record still holds the balancer's address when
@@ -393,7 +507,46 @@ could withdraw it), an `off` pass below the floor leaves it there with the
 rest of the last-good record, until the fleet is back above the floor. Setting
 `off` while below the floor does not by itself take the address out; a pass
 under `mixed` below the floor does (above), and so does the first `off` pass
-above it.
+above it. After `only`, the record is the balancer's address alone, and only
+a hand publish takes it out below the floor.
+
+### Below the floor, by hand
+
+Until the follow-up change, for a canonical record that is the balancer's
+address alone with the setting `off` and fewer than two attested instances.
+Set `off` first (above), so that no pass puts the address back. Never paste
+an address into a ticket or a log; the commands below do not print the
+balancer's. Only the canonical record and its mirror are published by hand;
+the NYTE names and the policy names qualify their own instances in every
+pass ("What the other names do below the floor", above).
+
+```bash
+export CLOUDSDK_CORE_PROJECT=quill-cloud-proxy
+# 1. The drained regions: leave these out.
+QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
+  uv run --script tools/reconcile-enclave-dns.py --list-drain-regions --regions-only
+# 2. The union of the per-region records of the others. Edit the list to the
+#    regions not drained.
+union="$(for region in us-central1 us-east4 us-west1 europe-west4; do
+  gcloud dns record-sets list --zone=quillrouter-com \
+    --name="api-${region}.quillrouter.com." --type=A --format='value(rrdatas)'
+done | tr ';,' '\n\n' | sed '/^$/d' | sort -u | paste -sd, -)"
+echo "${union}" | tr ',' '\n' | wc -l    # at least 2, or stop and do not publish
+# 3. The canonical record and its mirror.
+gcloud dns record-sets update api.trustedrouter.com. --zone=trustedrouter-com \
+  --type=A --ttl=60 --rrdatas="${union}"
+gcloud dns record-sets update api.quillrouter.com. --zone=quillrouter-com \
+  --type=A --ttl=60 --rrdatas="${union}"
+# 4. The backup domains, with Route 53 credentials.
+python3 tools/sync-route53-api-aliases.py --apply
+```
+
+A pass below the floor with `off` never writes these two records, so they
+stay as published by hand; the first pass above the floor publishes the
+attested instances in their place. The per-region records hold what each
+region's last-good pass left, which can include an instance that no longer
+attests; that is why the floor is what it is, and why this is a last resort
+to take the balancer's address out, not a health statement.
 
 ## Readiness and new instances
 
@@ -464,7 +617,7 @@ ones whose current action is `DELETING` or `ABANDONING`
 the per-region names included, and are no balancer target. One the balancer
 still reports `HEALTHY` may still be sent connections, so it must have
 attested, or the pass withdraws. Scale-in, which
-the tooling turns on only under `only`, deletes instances with no drain
+the tooling never turns on, deletes instances with no drain
 before it; with connection draining raised (step 5), such an instance keeps
 running for the draining time, and this is what takes it out of its
 region's name at the start of that time and not at its end. Other actions
@@ -567,7 +720,8 @@ and the clear after its gates puts it back.
   setting on.
 - The gates verify each instance by its own address. Nothing can test a region
   through the balancer before its capacity is restored; the first region
-  restored is the canary for a release on that path.
+  restored is the canary for a release on that path ("Interim, until the
+  follow-up change", above).
 
 ### Manual rollback
 
@@ -609,5 +763,6 @@ older than the floor, whatever their commit.
   brings every backend's capacity in line with the drain set.
 - No group has an autoscaler today. `tools/gcp-mig-autoscaler.sh` suspends one
   before a region is drained and resumes it after the region is promoted,
-  recovered or cleaned up; the deploy script never resizes an autoscaled
+  recovered or cleaned up, always to `ONLY_SCALE_OUT`, whatever the setting
+  (it does not read it); the deploy script never resizes an autoscaled
   group; the stockout workflow detaches it first.

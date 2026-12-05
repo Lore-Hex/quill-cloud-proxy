@@ -380,6 +380,20 @@ class PublishedTests(unittest.TestCase):
         self.assertEqual(result.writes[CANONICAL], [ADDRESS])
         self.assertEqual(result.writes[MIRROR], [ADDRESS])
 
+    def test_the_way_back_from_only_republishes_the_attested_instances(self) -> None:
+        # After `--set-balancer-mode off`, the next pass above the floor
+        # replaces the record `only` left (the balancer's address alone) with
+        # the attested instances' addresses, reading no balancer at all.
+        only = run_pass("only", Balancer())
+        self.assertEqual(only.writes[CANONICAL], [ADDRESS])
+        left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]} for name in (CANONICAL, MIRROR)}
+        with untouched():
+            back = run_pass("off", initial_dns=left)
+        self.assertEqual(back.code, 0, back.log)
+        self.assertEqual(back.writes[CANONICAL], [CENTRAL, EAST])
+        self.assertEqual(back.writes[MIRROR], [CENTRAL, EAST])
+        self.assertIn(f"canonical {CANONICAL} ['{ADDRESS}'] -> ['{CENTRAL}', '{EAST}']", back.log)
+
     def test_the_address_is_never_printed(self) -> None:
         for mode in ("mixed", "only"):
             result = run_pass(mode, Balancer())
@@ -647,8 +661,8 @@ class WithdrawnTests(unittest.TestCase):
             self.assertNotIn("reconcile: floor:", result.log)
 
     def test_below_the_floor_a_record_that_is_the_balancer_alone_is_left(self) -> None:
-        # `only`, which cannot be set yet: nothing attested can replace the
-        # address, and what a pass should do then is still to be decided.
+        # `only` below the floor: nothing attested can replace the address,
+        # and keeping it is the decision (the way back is `off`).
         result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
         self.assertIn("refusing to shrink DNS", str(result.code))
         self.assertNotIn(CANONICAL, result.writes)
@@ -1651,25 +1665,25 @@ class SetModeTests(unittest.TestCase):
             set_dns_txt.assert_called_once_with(
                 reconciler.DNS_ZONE, reconciler.DRAIN_RECORD, ['"v2;us-east4=rollout:7"'])
 
-    def test_only_is_refused_naming_its_two_blockers(self) -> None:
-        with untouched():
-            code, events, log = self.set_mode("only")
-        self.assertEqual((code, events), (1, []))
-        self.assertIn("receipt keys from one target per address", log)
-        self.assertIn("no region can be tested through the balancer before it takes balancer traffic", log)
-
-    def test_only_with_the_explicit_override_is_held_to_everything_mixed_is(self) -> None:
-        code, events, _ = self.set_mode("only", override_only=True)
+    def test_only_is_held_to_everything_mixed_is_and_needs_no_override(self) -> None:
+        # The refusal of `only` (and the flag that overrode it) is gone: `only`
+        # earns the setting by the checks `mixed` does, and nothing more.
+        fake = Balancer()
+        fake.capacities.update({"us-central1": 0.0, "us-east4": 1.0})
+        code, events, _ = self.set_mode("only", fake=fake, drains={"us-east4": "operator"})
         self.assertEqual(code, 0)
-        self.assertEqual(events[-1], ("txt", ['"v3;balancer=only"']))
-        code, events, _ = self.set_mode("only", override_only=True, eligible=False)
+        self.assertEqual(events, [
+            ("assess", "only", {"us-central1": 1.0, "us-east4": 0.0, "europe-west4": 1.0}),
+            ("txt", ['"v3;balancer=only;us-east4=operator"']),
+        ])
+        code, events, log = self.set_mode("only", eligible=False)
+        self.assertEqual(code, 1)
+        self.assertEqual([event[0] for event in events], ["assess"])
+        self.assertIn("balancer setting unchanged (off)", log)
+        code, events, log = self.set_mode("only", later_drains={"us-east4": "rollout:7"})
         self.assertEqual(code, 1)
         self.assertFalse([event for event in events if event[0] == "txt"])
-        liveness = Balancer()
-        liveness.readiness = False
-        code, events, log = self.set_mode("only", override_only=True, fake=liveness)
-        self.assertEqual((code, events), (1, []))
-        self.assertIn("not the gateway's readiness answer", log)
+        self.assertIn("persistent drains changed", log)
 
     def test_mixed_normalizes_capacities_verifies_and_then_writes(self) -> None:
         fake = Balancer()
@@ -1707,13 +1721,14 @@ class SetModeTests(unittest.TestCase):
                 "templates": unpinned},
             "us-east4: no instance template was found": {"templates": {"us-east4": []}},
         }
-        for message, kwargs in cases.items():
-            with self.subTest(message=message):
-                code, events, log = self.set_mode("mixed", **kwargs)
-                self.assertEqual((code, events), (1, []))
-                self.assertIn(message, log)
-                self.assertIn("nothing was changed", log)
-                self.assertFalse([call for call in self.fake.calls if call[0] == "set_capacity"])
+        for target in ("mixed", "only"):
+            for message, kwargs in cases.items():
+                with self.subTest(target=target, message=message):
+                    code, events, log = self.set_mode(target, **kwargs)
+                    self.assertEqual((code, events), (1, []))
+                    self.assertIn(message, log)
+                    self.assertIn("nothing was changed", log)
+                    self.assertFalse([call for call in self.fake.calls if call[0] == "set_capacity"])
 
     def test_a_balancer_that_is_not_publishable_now_leaves_the_setting_alone(self) -> None:
         code, events, log = self.set_mode("mixed", eligible=False)
@@ -1785,19 +1800,20 @@ class CommandLineTests(unittest.TestCase):
             "--set-balancer-mode", "off", reconcile_singleflight=lease,
             set_balancer_mode={"return_value": 0})
         self.assertEqual(code, 0)
-        mocks["set_balancer_mode"].assert_called_once_with("off", override_only=False)
+        mocks["set_balancer_mode"].assert_called_once_with("off")
         code, _, _, mocks = self.run_main(
-            "--set-balancer-mode=only", "--override-only-blockers", reconcile_singleflight=lease,
+            "--set-balancer-mode=only", reconcile_singleflight=lease,
             set_balancer_mode={"return_value": 1})
         self.assertEqual(code, 1)
-        mocks["set_balancer_mode"].assert_called_once_with("only", override_only=True)
+        mocks["set_balancer_mode"].assert_called_once_with("only")
         code, _, _, _ = self.run_main("--balancer-status", reconcile_singleflight=lease,
                                       report_balancer_status={"return_value": 1})
         self.assertEqual(code, 1)
 
-    def test_the_override_belongs_to_only_and_the_setting_to_the_three_values(self) -> None:
-        for arguments in (("--set-balancer-mode", "mixed", "--override-only-blockers"),
-                          ("--override-only-blockers",), ("--set-balancer-mode", "on"),
+    def test_the_setting_takes_the_three_values_and_the_old_override_is_gone(self) -> None:
+        override = "--override-" + "only-blockers"  # spelled in two parts: see WiringTests
+        for arguments in (("--set-balancer-mode", "only", override),
+                          (override,), ("--set-balancer-mode", "on"),
                           ("--set-balancer-mode", "mixed", "--apply"),
                           ("--balancer-mode", "--balancer-status")):
             with mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]), \
@@ -2053,19 +2069,16 @@ class WiringTests(unittest.TestCase):
                       scheduled)
         self.assertNotIn("continue-on-error", scheduled)
 
-    def test_the_mode_workflow_cannot_set_only_and_cannot_run_beside_a_rollout(self) -> None:
+    def test_the_mode_workflow_sets_every_value_alike_and_cannot_run_beside_a_rollout(self) -> None:
         mode = self.workflow("set-gateway-balancer-mode.yml")
         self.assertIn("concurrency:\n  group: deploy-enclave-gcp\n  cancel-in-progress: false\n", mode)
         self.assertIn('        options: ["off", "mixed", "only"]\n', mode)
-        refuse = mode.index("      - name: Refuse only\n        if: ${{ inputs.mode == 'only' }}\n")
-        block = mode[refuse:mode.index("\n\n", refuse)]
-        self.assertIn("          exit 1", block)
-        self.assertIn("receipt keys from one target per address", block)
-        self.assertIn("no region can be tested through the balancer", block)
-        # Before any identity is taken, and nothing can skip or soften it.
-        self.assertLess(refuse, mode.index("Authenticate to GCP via WIF"))
+        # `only` takes the path `mixed` does: no step of its own, no condition
+        # on it but the revert's (which skips `off`), and no override.
+        self.assertNotIn("Refuse only", mode)
+        self.assertNotIn("inputs.mode == 'only'", mode)
+        self.assertNotIn("inputs.mode == 'mixed'", mode)
         self.assertNotIn("continue-on-error", mode)
-        # The override that the flag would need is never passed.
         self.assertNotIn("override", mode)
         self.assertEqual(mode.count('--set-balancer-mode "${MODE}"'), 1)
         self.assertEqual(mode.count("reconcile-enclave-dns.py --set-balancer-mode off"), 1)
@@ -2081,10 +2094,10 @@ class WiringTests(unittest.TestCase):
         # the job's limit cannot end the run before that last step has run.
         steps = re.findall(r"^      - (?:name|uses): .*\n(?:(?!      - )(?:.*\n))*", mode, re.MULTILINE)
         limits = [re.findall(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE) for step in steps]
-        self.assertEqual(len(steps), 10)
+        self.assertEqual(len(steps), 9)
         self.assertTrue(all(len(limit) == 1 for limit in limits), limits)
         total = sum(int(limit[0]) for limit in limits)
-        self.assertEqual(total, 41)
+        self.assertEqual(total, 40)
         job_limit = re.findall(r"^    timeout-minutes: (\d+)$", mode, re.MULTILINE)
         self.assertEqual(len(job_limit), 1)
         self.assertGreater(int(job_limit[0]), total)
@@ -2093,14 +2106,18 @@ class WiringTests(unittest.TestCase):
                      "QUILL_API_HOST: api.trustedrouter.com", "QUILL_DNS_ZONE: trustedrouter-com"):
             self.assertIn(line, mode)
 
-    def test_no_workflow_or_tool_spells_the_override_but_the_reconciler_and_its_docs(self) -> None:
+    def test_no_workflow_or_tool_spells_the_old_override(self) -> None:
+        # The flag that overrode the refusal of `only` went with it. Nothing
+        # may pass it, and nothing may bring the refusal back by its name.
+        override = "--override-" + "only-blockers"
         spelled = sorted(
             str(path.relative_to(ROOT))
-            for folder in (".github", "tools") for path in (ROOT / folder).rglob("*")
-            if path.is_file() and path.suffix in {".yml", ".sh", ".py"}
-            and "testdata" not in path.parts and "--override-only-blockers" in path.read_text(errors="replace"))
-        self.assertEqual(spelled, ["tools/check_balancer_mutations.py", "tools/reconcile-enclave-dns.py",
-                                   "tools/test_reconcile_balancer.py"])
+            for folder in (".github", "tools", "docs") for path in (ROOT / folder).rglob("*")
+            if path.is_file() and path.suffix in {".yml", ".sh", ".py", ".md"}
+            and "testdata" not in path.parts
+            and (override in path.read_text(errors="replace")
+                 or "ONLY_" + "BLOCKERS" in path.read_text(errors="replace")))
+        self.assertEqual(spelled, [])
 
 
 if __name__ == "__main__":
