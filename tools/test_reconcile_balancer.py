@@ -30,15 +30,22 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import test_reconcile_enclave_dns as base
+# The verifier itself, loaded as its own tests load it.
+import test_verify_attestation as verifier_tests
 
 reconciler = base.reconciler
 balancer = reconciler.balancer
+# The harness's setUpModule replaces the trusted phase with a mock for every
+# pass; the tests that run every command a pass builds put this one back.
+RECONCILE_TRUSTED = reconciler.reconcile_trusted
+assert isinstance(RECONCILE_TRUSTED, types.FunctionType), "loaded after the harness replaced it"
 ROOT = Path(__file__).resolve().parents[1]
 OLD_SOURCE = ROOT / "tools/testdata/before-balancer/reconcile-enclave-dns.py"
 # git rev-parse 2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c:tools/reconcile-enclave-dns.py
@@ -730,21 +737,44 @@ class PublisherTests(unittest.TestCase):
             "api_host": "api.example", "confidential_host": None, "require_exporter": True})])
         self.assertEqual(publisher.published, ["canonical"])
 
-    def test_the_verifier_keeps_its_exporter_check_only_when_asked(self) -> None:
-        done = mock.Mock(returncode=0, stdout="", stderr="")
-        with mock.patch.object(reconciler.subprocess, "run", return_value=done) as run:
-            self.assertTrue(reconciler.attest(ADDRESS, "sha256:new", api_host="api.example",
-                                              confidential_host="api.confidential.trustedrouter.com",
-                                              require_exporter=True))
-            through = run.call_args.args[0]
-            reconciler.attest(CENTRAL, "sha256:new")
-            direct = run.call_args.args[0]
-        self.assertNotIn("--no-require-exporter-binding", through)
-        self.assertIn("--no-require-exporter-binding", direct)
-        self.assertEqual(through[through.index("--connect-ip") + 1], ADDRESS)
-        self.assertEqual(through[through.index("--require-confidential-host") + 1],
-                         "api.confidential.trustedrouter.com")
-        self.assertEqual(through[through.index("--expect-digest") + 1], "sha256:new")
+    def test_instance_probes_are_unchanged_and_a_policy_name_is_two_runs_through_the_balancer(self) -> None:
+        prefix = ["uv", "run", "--script", str(reconciler.VERIFIER)]
+        samples = ["--samples", str(reconciler.ATTESTATION_SAMPLES)]
+        host = "api.confidential.trustedrouter.com"
+        # By address, exactly the commands from before the balancer.
+        self.assertEqual(reconciler.verifier_command(CENTRAL, "sha256:new"), prefix + [
+            "--api-host", reconciler.API_HOST, "--connect-ip", CENTRAL, "--expect-digest", "sha256:new",
+            *samples, "--no-require-exporter-binding"])
+        self.assertEqual(reconciler.verifier_command(CENTRAL, "sha256:new", api_host=host, confidential_host=host),
+                         prefix + ["--api-host", host, "--connect-ip", CENTRAL, "--expect-digest", "sha256:new",
+                                   *samples, "--no-require-exporter-binding", "--require-confidential-host", host])
+        # Through the balancer: the attestation with the exporter binding,
+        # then the policy probe as an instance probe runs it.
+        verdict = reconciler.BalancerVerdict(
+            eligible=True, reasons=(), emergency=False, inconsistent=False,
+            address=ADDRESS, targets=self.TARGETS, capable="sha256:new")
+        runs: list[list[str]] = []
+        with mock.patch.object(reconciler.subprocess, "run",
+                               side_effect=lambda argv, **kw: runs.append(argv) or mock.Mock(returncode=0)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            published = reconciler.BalancerPublisher("mixed", verdict).addresses(
+                "confidential names", [host], [CENTRAL, EAST], confidential=True)
+        self.assertEqual(published, sorted([CENTRAL, EAST, ADDRESS]))
+        self.assertEqual(runs, [
+            prefix + ["--api-host", host, "--connect-ip", ADDRESS, "--expect-digest", "sha256:new", *samples],
+            prefix + ["--api-host", host, "--connect-ip", ADDRESS, "--expect-digest", "sha256:new", *samples,
+                      "--no-require-exporter-binding", "--require-confidential-host", host],
+        ])
+
+    def test_attest_runs_exactly_the_command_that_is_built(self) -> None:
+        host = "api.trusted.trustedrouter.com"
+        for args, kwargs in (((CENTRAL, "d"), {}), ((CENTRAL, "d", "api-us-central1.quillrouter.com"), {}),
+                             ((CENTRAL, "d"), {"api_host": host, "confidential_host": host}),
+                             ((ADDRESS, "d"), {"api_host": host, "require_exporter": True})):
+            with self.subTest(args=args, kwargs=kwargs), \
+                    mock.patch.object(reconciler.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                self.assertTrue(reconciler.attest(*args, **kwargs))
+                self.assertEqual(run.call_args.args[0], reconciler.verifier_command(*args, **kwargs))
 
     def test_q1_every_target_must_be_in_the_names_own_qualified_set(self) -> None:
         publisher = self.publisher()
@@ -762,12 +792,13 @@ class PublisherTests(unittest.TestCase):
                                     [CENTRAL, EAST], confidential=True),
                 [CENTRAL, EAST])
         self.assertIn("attestation through the balancer failed for b.example", log.getvalue())
-        self.assertEqual([call[2]["confidential_host"] for call in self.attested], ["a.example", "b.example"])
-        # Another name is judged on its own hosts, and a host is asked once.
+        # a.example: the attestation and the probe; b.example: the attestation, which failed.
+        self.assertEqual([call[2]["confidential_host"] for call in self.attested], [None, "a.example", None])
+        # Another name is judged on its own hosts, and each run is made once.
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(publisher.addresses("other", ["a.example"], [CENTRAL, EAST], confidential=True),
                              [ADDRESS])
-        self.assertEqual(len(self.attested), 2)
+        self.assertEqual(len(self.attested), 3)
 
     def test_a_confidential_verdict_is_not_reused_for_a_plain_name(self) -> None:
         publisher = self.publisher()
@@ -821,9 +852,11 @@ class DerivedNameTests(PublisherTests):
         writes, _ = self.confidential(self.publisher("only"))
         self.assertEqual(writes, {"api.confidential.trustedrouter.com.": [ADDRESS],
                                   "api.confidential.quillrouter.com.": [ADDRESS]})
-        self.assertEqual([call[2]["api_host"] for call in self.attested], list(reconciler.CONFIDENTIAL_HOSTS))
-        self.assertTrue(all(call[2]["confidential_host"] == call[2]["api_host"] and call[2]["require_exporter"]
-                            for call in self.attested))
+        # Each host: the attestation with the exporter binding, then its policy probe.
+        self.assertEqual(
+            [(call[2]["api_host"], call[2]["confidential_host"], call[2]["require_exporter"])
+             for call in self.attested],
+            [run for host in reconciler.CONFIDENTIAL_HOSTS for run in ((host, None, True), (host, host, False))])
         self.failing = (reconciler.CONFIDENTIAL_HOSTS[3],)
         writes, log = self.confidential(self.publisher("only"))
         self.assertEqual(set(map(tuple, writes.values())), {(CENTRAL, EAST)})
@@ -845,7 +878,10 @@ class DerivedNameTests(PublisherTests):
         self.failing = ()
         writes, _ = self.confidential(self.publisher("mixed"), trusted=True)
         self.assertEqual(set(map(tuple, writes.values())), {tuple(sorted([CENTRAL, EAST, ADDRESS]))})
-        self.assertEqual([call[2]["api_host"] for call in self.attested], list(reconciler.TRUSTED_HOSTS))
+        self.assertEqual([call[2]["api_host"] for call in self.attested],
+                         [host for host in reconciler.TRUSTED_HOSTS for _run in ("attestation", "probe")])
+        self.assertEqual([call[2]["confidential_host"] for call in self.attested],
+                         [run for host in reconciler.TRUSTED_HOSTS for run in (None, host)])
 
     def test_each_nyte_name_is_judged_alone(self) -> None:
         self.failing = (reconciler.NYTE_API_HOSTS[1],)
@@ -863,6 +899,191 @@ class DerivedNameTests(PublisherTests):
             reconciler.reconcile_nyte(healthy, "sha256:new", apply=True, publisher=publisher)
         self.assertEqual(writes, {"api.nytokenexchange.com.": [ADDRESS],
                                   "api.confidential.nytokenexchange.com.": [CENTRAL, EAST]})
+
+
+class Dialed(Exception):
+    """The verifier got as far as opening its connection."""
+
+
+_VERIFIER_RUNS = threading.Lock()
+
+
+def through_the_verifier(argv: list[str]) -> tuple[tuple | None, dict, str | None]:
+    """`argv`, a command the reconciler built, through the verifier's own
+    main() up to its first connection, which is refused here.
+
+    Returns what it dialed, the checks main() asked its live fetch for (the
+    keyword arguments of fetch_attestation_same_tls_socket, and the host),
+    and None; or, if the verifier refused the command before connecting,
+    (None, {}, why). Nothing of the verifier is changed: its parser, its
+    checks before the fetch and the fetch's own check before the socket all
+    run. One run at a time, since the patches are process-wide.
+    """
+    verifier = verifier_tests.VERIFIER
+    assert verifier is not None, f"the verifier could not be loaded: {verifier_tests.LOAD_ERROR}"
+    assert argv[:3] == ["uv", "run", "--script"], argv
+    assert Path(argv[3]).resolve() == Path(verifier.__file__).resolve(), argv[3]
+    dialed: list[tuple] = []
+    asked: dict = {}
+    real_fetch = verifier.fetch_attestation_same_tls_socket
+
+    def fetch(host, *args, **kwargs):
+        asked.update(kwargs, host=host)
+        return real_fetch(host, *args, **kwargs)
+
+    def connect(address, *_args, **_kwargs):
+        dialed.append(tuple(address))
+        raise Dialed
+
+    with _VERIFIER_RUNS, \
+            mock.patch.object(sys, "argv", [argv[3], *argv[4:]]), \
+            mock.patch.object(verifier, "fetch_attestation_same_tls_socket", side_effect=fetch), \
+            mock.patch.object(verifier.socket, "create_connection", side_effect=connect), \
+            contextlib.redirect_stdout(io.StringIO()):
+        try:
+            verifier.main()
+        except Dialed:
+            return dialed[0], asked, None
+        except SystemExit as exc:
+            return None, {}, f"exits {exc.code!r}"
+        except ValueError as exc:
+            return None, {}, f"raises ValueError({exc})"
+    return None, {}, "finished without connecting"
+
+
+def kind_of(host: str) -> str:
+    return "trusted" if ".trusted." in host else "confidential" if ".confidential." in host else "plain"
+
+
+class VerifierContractTests(unittest.TestCase):
+    """Every verifier command the reconciler builds is one the verifier accepts.
+
+    The publisher's tests fake attest(), so a command that the verifier
+    refuses before it connects passed them and failed in production on every
+    pass: the balancer check of every confidential and trusted name asked for
+    the policy probe with the exporter binding required, which the verifier
+    refuses, and those names kept instance addresses. Here a whole pass under
+    `mixed`, every derived name included, records each attestation it asks
+    for; each becomes its command (verifier_command, which attest() runs
+    exactly) and goes through the verifier's own main() up to its socket."""
+
+    REQUIRED = {
+        # The instance probes, by address.
+        ("instance", "liveness", "plain"), ("instance", "policy", "confidential"),
+        ("instance", "policy", "trusted"),
+        # Through the balancer: the canonical name, and both runs of each policy name.
+        ("balancer", "exporter", "plain"), ("balancer", "exporter", "confidential"),
+        ("balancer", "policy", "confidential"), ("balancer", "exporter", "trusted"),
+        ("balancer", "policy", "trusted"),
+    }
+
+    def test_every_command_a_pass_builds_is_accepted_by_the_verifier(self) -> None:
+        calls: list[tuple[str, str, tuple, dict]] = []
+        with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED):
+            result = run_pass("mixed", Balancer(), real_confidential=True, attested=calls)
+        self.assertEqual(result.code, 0, result.log)
+        commands = sorted({tuple(reconciler.verifier_command(ip, digest, *args, **kwargs))
+                           for ip, digest, args, kwargs in calls})
+        seen = set()
+        for command in commands:
+            with self.subTest(command=command[4:]):
+                dialed, asked, refused = through_the_verifier(list(command))
+                self.assertIsNone(refused, f"the verifier refuses {list(command[4:])} before it connects")
+                self.assertEqual(dialed, (command[command.index("--connect-ip") + 1], 443))
+                self.assertEqual(asked["host"], command[command.index("--api-host") + 1])
+                check = ("policy" if asked["confidential_host"]
+                         else "exporter" if asked["require_exporter"] else "liveness")
+                seen.add(("balancer" if dialed[0] == ADDRESS else "instance", check, kind_of(asked["host"])))
+        # Each way the reconciler builds a command was there to be checked.
+        self.assertEqual(self.REQUIRED - seen, set())
+        # And the balancer was published under the policy names, so their
+        # commands are the ones a publishing pass runs.
+        self.assertIn(ADDRESS, result.writes["api.confidential.trustedrouter.com."])
+        self.assertIn(ADDRESS, result.writes["api.trusted.trustedrouter.com."])
+
+    def test_a_refused_command_is_seen_as_refused(self) -> None:
+        # The check above would pass if nothing were ever refused.
+        host = "api.confidential.trustedrouter.com"
+        command = reconciler.verifier_command(ADDRESS, DIGEST, api_host=host, confidential_host=host,
+                                              require_exporter=True)
+        dialed, _asked, refused = through_the_verifier(command)
+        self.assertIsNone(dialed)
+        self.assertIn("--require-confidential-host requires live --no-require-exporter-binding mode", refused)
+
+
+class PolicyNamesThroughTheBalancerTests(unittest.TestCase):
+    """A confidential or trusted name gets the balancer's address only if,
+    through it, both hold: the attestation with the exporter binding
+    required, and the name's policy probe.
+
+    Real code from each tier's reconcile function to the verifier's main();
+    what answers the verifier's connection is modelled. Instances answer
+    every check by address. The path through the balancer fails a run that
+    asked for what it lacks: the binding, if the run required it; the
+    policy, if the run probed it."""
+
+    TARGETS = PublisherTests.TARGETS
+
+    def reconcile(self, tier: str, *, binding: bool, policy: bool) -> tuple[dict[str, list[str]], str]:
+        writes: dict[str, list[str]] = {}
+        verdict = reconciler.BalancerVerdict(
+            eligible=True, reasons=(), emergency=False, inconsistent=False,
+            address=ADDRESS, targets=self.TARGETS, capable=DIGEST)
+        publisher = reconciler.BalancerPublisher("mixed", verdict)
+
+        def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            dialed, asked, refused = through_the_verifier(argv)
+            ok = refused is None and (dialed[0] != ADDRESS or (
+                (binding or not asked["require_exporter"]) and (policy or not asked["confidential_host"])))
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
+
+        healthy = [dict(inst) for inst in self.TARGETS]
+        with mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"), \
+                mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                mock.patch.object(reconciler, "reconcile_dns_record",
+                                  side_effect=lambda zone, record, ips, **kw: writes.__setitem__(record, ips)), \
+                mock.patch.object(reconciler, "current_dns_ips", return_value=[]), \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            if tier == "canonical":
+                publisher.require_canonical("api.trustedrouter.com")
+                writes["api.trustedrouter.com."] = publisher.addresses(
+                    "canonical", ["api.trustedrouter.com"], [CENTRAL, EAST])
+            elif tier == "confidential":
+                reconciler.reconcile_confidential(healthy, DIGEST, apply=True, publisher=publisher)
+            elif tier == "trusted":
+                RECONCILE_TRUSTED(healthy, [DIGEST], apply=True, publisher=publisher)
+            else:
+                reconciler.reconcile_nyte(healthy, DIGEST, apply=True, publisher=publisher)
+        return writes, log.getvalue()
+
+    def test_a_policy_name_needs_both_the_binding_and_the_probe_through_the_balancer(self) -> None:
+        names = {
+            "confidential": ["api.confidential.trustedrouter.com.", "api.confidential.quillrouter.com."],
+            "trusted": [f"{host}." for host in reconciler.TRUSTED_HOSTS[:2]] + [f"{reconciler.TRUSTED_HOSTS[-1]}."],
+            "nyte": ["api.confidential.nytokenexchange.com."],
+        }
+        instances = [CENTRAL, EAST]
+        for tier, records in names.items():
+            for binding, policy in ((True, True), (False, True), (True, False), (False, False)):
+                with self.subTest(tier=tier, binding=binding, policy=policy):
+                    writes, log = self.reconcile(tier, binding=binding, policy=policy)
+                    expected = sorted([*instances, ADDRESS]) if binding and policy else instances
+                    for record in records:
+                        self.assertEqual(writes[record], expected, record)
+                    if not binding:
+                        self.assertIn("attestation through the balancer failed for", log)
+                    elif not policy:
+                        self.assertIn("the policy probe through the balancer failed for", log)
+
+    def test_a_plain_name_needs_the_binding_and_no_probe(self) -> None:
+        for tier, record in (("canonical", "api.trustedrouter.com."), ("nyte", "api.nytokenexchange.com.")):
+            for binding, policy in ((True, False), (False, True)):
+                with self.subTest(tier=tier, binding=binding, policy=policy):
+                    writes, _log = self.reconcile(tier, binding=binding, policy=policy)
+                    self.assertEqual(writes[record],
+                                     sorted([CENTRAL, EAST, ADDRESS]) if binding else [CENTRAL, EAST])
 
 
 def four_regions() -> Balancer:

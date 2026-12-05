@@ -701,6 +701,31 @@ def recent_release_digests() -> list[str]:
     return []
 
 
+def verifier_command(
+    ip: str,
+    digest: str,
+    api_host: str = API_HOST,
+    *,
+    confidential_host: str | None = None,
+    require_exporter: bool = False,
+) -> list[str]:
+    """The verifier command attest() runs, argument for argument.
+
+    The verifier runs the confidential policy probe only in its liveness
+    mode, and refuses `--require-confidential-host` together with the
+    exporter binding before it connects. So `confidential_host` with
+    `require_exporter` is never asked for: a balancer check that needs both
+    is two runs (BalancerPublisher). tools/test_reconcile_balancer.py
+    (VerifierContractTests) feeds every command a pass builds through the
+    verifier's own parser and checks, up to its first connection.
+    """
+    return ["uv", "run", "--script", str(VERIFIER),
+            "--api-host", api_host, "--connect-ip", ip,
+            "--expect-digest", digest, "--samples", str(ATTESTATION_SAMPLES),
+            *([] if require_exporter else ["--no-require-exporter-binding"]),
+            *(["--require-confidential-host", confidential_host] if confidential_host else [])]
+
+
 def attest(
     ip: str,
     digest: str,
@@ -725,11 +750,8 @@ def attest(
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
         p = subprocess.run(
-            ["uv", "run", "--script", str(VERIFIER),
-             "--api-host", api_host, "--connect-ip", ip,
-             "--expect-digest", digest, "--samples", str(ATTESTATION_SAMPLES),
-             *([] if require_exporter else ["--no-require-exporter-binding"]),
-             *(["--require-confidential-host", confidential_host] if confidential_host else [])],
+            verifier_command(ip, digest, api_host, confidential_host=confidential_host,
+                             require_exporter=require_exporter),
             capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
         )
         return p.returncode == 0
@@ -1402,7 +1424,21 @@ class BalancerPublisher:
       Q2  attestation THROUGH the balancer's address passes for every server
           name the verdict covers: the image is one marked as reading the
           PROXY line, the certificate and nonce are bound, debug is off, and
-          the exporter channel binding holds (TLS ends in the workload).
+          the exporter channel binding holds (TLS ends in the workload). For
+          a confidential or trusted name, its policy probe through the
+          balancer's address passes too.
+
+    For a confidential or trusted name Q2 is two verifier runs. The verifier
+    runs the policy probe only in its liveness mode, with the exporter
+    binding waived, and refuses the probe with the binding required (the
+    probe's answer may close the connection, so the binding's follow-up
+    request cannot come after it). So the first run is the attestation
+    above, exactly as for any name; the second is the probe, exactly as the
+    instance probes run it by address. They are two connections, which the
+    balancer may hand to two different targets, and that loses nothing one
+    connection would show: Q1 has already required every target to pass
+    that very probe by its own address, so both runs check the path through
+    the balancer for that server name, not one target.
 
     Anything else returns the name's instance set unchanged, which is what
     `off` publishes.
@@ -1419,7 +1455,13 @@ class BalancerPublisher:
     def eligible(self) -> bool:
         return not self.withdrawn
 
-    def _attests_through(self, host: str, confidential_host: str | None) -> bool:
+    def _run_through(self, host: str, confidential_host: str | None) -> bool:
+        """One verifier run through the balancer's address, at most once a pass.
+
+        Without `confidential_host`: attestation with the exporter binding
+        required. With it: that name's policy probe, in the liveness mode
+        the verifier requires for the probe.
+        """
         key = (host, confidential_host)
         if key not in self._through:
             assert self.verdict.address is not None
@@ -1428,14 +1470,23 @@ class BalancerPublisher:
                 self.verdict.capable,
                 api_host=host,
                 confidential_host=confidential_host,
-                require_exporter=True,
+                require_exporter=confidential_host is None,
             )
         return self._through[key]
 
+    def _refused_through(self, host: str, *, confidential: bool) -> str | None:
+        """Why Q2 fails for the server name `host`, or None if it holds."""
+        if not self._run_through(host, None):
+            return f"attestation through the balancer failed for {host}"
+        if confidential and not self._run_through(host, host):
+            return f"the policy probe through the balancer failed for {host}"
+        return None
+
     def require_canonical(self, host: str) -> None:
         """The canonical name's own check through the balancer decides for every name."""
-        if self.eligible and not self._attests_through(host, None):
-            self.withdrawn.append(f"attestation through the balancer failed for {host}")
+        refusal = self._refused_through(host, confidential=False) if self.eligible else None
+        if refusal is not None:
+            self.withdrawn.append(refusal)
 
     def addresses(
         self,
@@ -1457,10 +1508,11 @@ class BalancerPublisher:
             )
             return qualified_ips
         for host in hosts:
-            if not self._attests_through(host, host if confidential else None):
+            refusal = self._refused_through(host, confidential=confidential)
+            if refusal is not None:
                 log(
-                    f"reconcile: balancer: not published under {label}: attestation "
-                    f"through the balancer failed for {host}; publishing instance addresses"
+                    f"reconcile: balancer: not published under {label}: {refusal}; "
+                    "publishing instance addresses"
                 )
                 return qualified_ips
         self.published.append(label)

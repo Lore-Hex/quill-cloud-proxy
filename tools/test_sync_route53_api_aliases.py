@@ -654,6 +654,23 @@ class RaisedAgainRedactedTests(unittest.TestCase):
                     if isinstance(then, SystemExit):
                         self.assertEqual(outcome.code, 2)  # its status is kept
 
+    def test_a_cancelled_withdrawal_only_that_names_no_address_is_raised_as_it_is(self) -> None:
+        # --withdrawal-only cancelled at a backup name's read or at its write,
+        # with nothing in what Python prints for the cancellation naming the
+        # address: it is raised as it is, not turned into a failed run. A
+        # KeyboardInterrupt stays one, and SystemExit(2) still exits 2.
+        for at in (BACKUP_READ, FIRST_CHANGE):
+            for then in (KeyboardInterrupt(), SystemExit(2)):
+                with self.subTest(at=at, then=type(then).__name__):
+                    fleet = Fleet(MIXED, once={at: type(then)(*then.args)})
+                    outcome, out, err = copy(fleet, "--apply", "--withdrawal-only")
+                    self.assertIs(type(outcome), type(then))
+                    self.assertNotIn(at, fleet.once)  # cancelled where it was meant to be
+                    printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+                    self.assertNotIn(LB, printed + out + err)
+                    if isinstance(then, SystemExit):
+                        self.assertEqual(outcome.code, 2)  # its status is kept
+
     def test_a_failure_that_cannot_be_put_into_words_is_still_redacted(self) -> None:
         # The copy's own failure has a __str__ that fails, and the exception
         # chained to it names the address.

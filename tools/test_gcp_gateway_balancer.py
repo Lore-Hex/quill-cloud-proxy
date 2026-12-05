@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from unittest import mock
@@ -351,10 +352,36 @@ class ReadTests(ModuleTest):
 
     def test_a_page_asked_for_past_the_deadline_is_a_timeout_and_not_sent(self) -> None:
         with mock.patch.object(balancer, "_monotonic", return_value=50.0), \
-                mock.patch.object(balancer.urllib.request, "urlopen") as urlopen, \
+                mock.patch.object(balancer, "_read_answer") as read, \
                 self.assertRaises(TimeoutError):
             balancer._get_json("http://127.0.0.1:9/v1/x", "t", 50.0)
-        urlopen.assert_not_called()
+        read.assert_not_called()
+
+    def test_the_call_ends_at_the_deadline_whatever_the_request_is_doing(self) -> None:
+        """A request stuck anywhere (here before it has any answer at all)
+        ends the call at the deadline; the worker it leaves is let go."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck(*_args: object) -> bytes:
+            release.wait(30)
+            return b"{}"
+
+        with mock.patch.object(balancer, "_read_answer", side_effect=stuck):
+            began = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                balancer._get_json("http://127.0.0.1:9/v1/x", "t", balancer._monotonic() + 0.3)
+            self.assertLess(time.monotonic() - began, 1.5)
+
+    def test_what_the_worker_raises_is_raised_and_what_it_reads_is_decoded_here(self) -> None:
+        for failure in (urllib.error.URLError("down"), http.client.IncompleteRead(b"", 3), ValueError("big")):
+            with self.subTest(type(failure).__name__), \
+                    mock.patch.object(balancer, "_read_answer", side_effect=failure), \
+                    self.assertRaises(type(failure)):
+                balancer._get_json("http://127.0.0.1:9/v1/x", "t", balancer._monotonic() + 5)
+        with mock.patch.object(balancer, "_read_answer", return_value=b'{"tags": []}'):
+            self.assertEqual(balancer._get_json("http://127.0.0.1:9/v1/x", "t", balancer._monotonic() + 5),
+                             {"tags": []})
 
     def test_digest_is_capable(self) -> None:
         digest_a, digest_b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
@@ -393,6 +420,31 @@ class ListingOverHttpTests(unittest.TestCase):
                     self.wfile.write(b'{"tags": [')
                     self.wfile.flush()
                     self.connection.shutdown(socket.SHUT_RDWR)
+                elif kind == "slow headers":
+                    # Each byte of a header well inside urlopen's
+                    # per-operation timeout, for longer than the deadline.
+                    self.send_response(200)
+                    self.wfile.flush()
+                    for byte in b"X-Slow: " + b"a" * 400 + b"\r\n":
+                        try:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        time.sleep(0.01)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                elif kind == "sized":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif kind == "unsized":
+                    # No Content-Length: the body ends where the connection does.
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif kind == "trickle":
                     raw = json.dumps({"tags": []}).encode() + b" " * 400
                     self.send_response(200)
@@ -458,13 +510,41 @@ class ListingOverHttpTests(unittest.TestCase):
                 balancer._capability_tag_digests()
             self.assertLess(time.monotonic() - began, 2.0)
 
-    def test_a_redirect_does_not_carry_the_token(self) -> None:
+    def test_status_and_headers_that_trickle_in_are_a_timeout_at_the_deadline(self) -> None:
+        """Before any body: each header byte comes well inside urlopen's
+        per-operation timeout, and only the call's own deadline ends it."""
+        self.answer = ("slow headers", None)
+        with mock.patch.object(balancer, "READ_TIMEOUT_SECONDS", 0.5):
+            began = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                balancer._capability_tag_digests()
+            self.assertLess(time.monotonic() - began, 2.0)
+
+    def test_an_answer_over_the_cap_is_refused(self) -> None:
+        cap = 64
+        exactly = b'{"tags": []}'.ljust(cap)
+        with mock.patch.object(balancer, "CAPABLE_LISTING_MAX_BYTES", cap):
+            for kind in ("sized", "unsized"):
+                with self.subTest(kind=kind):
+                    # At the cap it is read; one byte over it is not.
+                    self.answer = (kind, exactly)
+                    self.assertEqual(balancer.capable_digests(), set())
+                    self.answer = (kind, exactly + b" ")
+                    self.seen.clear()
+                    with self.assertRaises(balancer.Unreadable) as raised:
+                        balancer.capable_digests()
+                    self.assertEqual(str(raised.exception), "the capability tags could not be listed (ValueError)")
+                    self.assertEqual(len(self.seen), balancer.READ_ATTEMPTS)
+
+    def test_a_redirect_is_refused_and_never_followed(self) -> None:
         self.answer = ("redirect", None)
-        self.assertEqual(balancer.capable_digests(), set())
-        (first, second) = self.seen
-        self.assertEqual(first[1], "Bearer loopback-token")
-        self.assertTrue(second[0].startswith("/elsewhere"))
-        self.assertIsNone(second[1])
+        with self.assertRaises(balancer.Unreadable) as raised:
+            balancer.capable_digests()
+        self.assertEqual(str(raised.exception), "the capability tags could not be listed (HTTPError)")
+        # One request an attempt, each to the API, none to where it pointed.
+        self.assertEqual(len(self.seen), balancer.READ_ATTEMPTS)
+        self.assertFalse([path for path, _ in self.seen if path.startswith("/elsewhere")])
+        self.assertEqual({authorization for _, authorization in self.seen}, {"Bearer loopback-token"})
 
     def test_a_broken_answer_is_unreadable_after_every_attempt(self) -> None:
         for kind, name in (("truncated", "IncompleteRead"), ("garbled", "BadStatusLine"),

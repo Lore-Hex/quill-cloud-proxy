@@ -490,7 +490,8 @@ class TodaysCopyTests(unittest.TestCase):
 ROOT = Path(__file__).resolve().parents[1]
 STUB = '#!/bin/bash\necho "$(basename "$0") $*" >> "${COMMAND_LOG}"\n'
 UV_STUB = STUB + 'case "$*" in *" --apply"*) exit "${RECONCILE_STATUS:-0}" ;; esac\nexit 0\n'
-PYTHON_STUB = STUB + 'case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;; esac\nexit 0\n'
+PYTHON_STUB = STUB + ('case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;;\n'
+                      '  *"sync-route53-api-aliases.py --apply") exit "${COPY_STATUS:-0}" ;; esac\nexit 0\n')
 BASH_STUB = STUB + 'case "$*" in *cleanup-enclave-rollout-drains.sh*) exit "${CLEANUP_STATUS:-0}" ;; esac\nexit 0\n'
 # The step as it was before this change. A pass that succeeds must still run
 # exactly these commands.
@@ -548,6 +549,31 @@ class CallerTests(unittest.TestCase):
         code, commands, output = run_step(script, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
         self.assertEqual((code, commands), (1, [RECONCILE, WITHDRAW]))
         self.assertIn("::warning::the backup domains could not be checked for the balancer's address", output)
+
+    def test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_by_the_withdrawal(self) -> None:
+        # Today's step stopped at the failed copy. The copy withdraws the
+        # balancer's address on its own only under a published setting with
+        # the address read; the withdrawal follows it in every setting, and
+        # the step still fails with the copy's status.
+        self.assertEqual(run_step(TODAYS_RECONCILE_STEP, COPY_STATUS="2")[:2], (2, [RECONCILE, COPY]))
+        off = "uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off"
+        drain = ("uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-east4 "
+                 "--drain-origin rollout --github-run-id 7")
+        for workflow, step, before in (
+                ("reconcile-enclave-dns.yml", "Reconcile canonical and regional DNS", []),
+                ("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation", [off]),
+                ("relieve-mig-stockout.yml", "Drain the region from canonical API DNS", [drain])):
+            script = step_script(workflow, step)
+            for status in ("1", "2"):
+                with self.subTest(workflow=workflow, status=status):
+                    code, commands, _ = run_step(script, COPY_STATUS=status)
+                    # Nothing after it runs: the stockout drain does not wait.
+                    self.assertEqual((code, commands), (int(status), [*before, RECONCILE, COPY, WITHDRAW]))
+            with self.subTest(workflow=workflow, withdrawal="fails"):
+                code, commands, output = run_step(script, COPY_STATUS="2", WITHDRAWAL_STATUS="1")
+                self.assertEqual((code, commands), (2, [*before, RECONCILE, COPY, WITHDRAW]))
+                self.assertIn("::warning::the backup domains could not be checked for the balancer's address",
+                              output)
 
     def test_the_stockout_drain_follows_and_its_final_pass_always_copies(self) -> None:
         script = step_script("relieve-mig-stockout.yml", "Drain the region from canonical API DNS")
