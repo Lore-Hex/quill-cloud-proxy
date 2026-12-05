@@ -212,9 +212,14 @@ fails. Two more records to know about:
   does that in every setting (after the way back, `off`, a backup name must
   not keep the address either) and never prints the address. The ordinary
   copy, with the setting on, does the same for every backup name, of every
-  source, when it refuses any one source (it stops at the refusal, so the
-  names after it would otherwise keep the address); if it cannot read the
-  balancer's address then, it says so and fails. A backup name that is the
+  source, when it refuses any one source or stops part way for any other
+  reason (a read or a write that fails, a cancelled run: the names after it
+  would otherwise keep the address), then fails as before; if it cannot read
+  the balancer's address then, it says so. With `off` it reads no balancer,
+  so a name that loses an address and keeps others (what the first copy
+  after the way back prints for every backup name) is printed as counts;
+  so is an instance leaving a backup name in a routine roll, whose address
+  the reconciler's own log still names. A backup name that is the
   balancer's address alone is left, for the reason below.
   Every step and script that copies after a pass goes through
   `tools/enclave-rollout-drain-lib.sh`, and each fails, or not, exactly
