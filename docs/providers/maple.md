@@ -222,6 +222,9 @@ require their shared rollout guard, measured-image publication and regional
 canaries; this workflow does not claim a merge has deployed those fleets.
 Rebuilds run only for eligible changes or an explicitly dispatched review-only
 qualification. Review-only evidence can never authorize automatic publication.
+Review-only staging builds and tests a disposable crate with the independently
+verified candidate's source, image pin and protected boundary. It leaves the
+approved baseline untouched; its qualification record cannot seed discovery.
 Large image artifacts are transferred between isolated jobs, deleted after
 verification, and expire after one day if cleanup fails. Small evidence records
 are retained for one day and included in the generated pin PR.
