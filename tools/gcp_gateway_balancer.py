@@ -24,6 +24,7 @@ everything they print through redact().
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -32,6 +33,9 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import NamedTuple
 
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
@@ -64,7 +68,10 @@ AR_IMAGE = os.environ.get(
 # The deploy's build job adds this tag to a release image whose commit descends
 # from FLOOR_COMMIT (tools/tag-proxy-line-image.sh).
 CAPABILITY_TAG = "gcp-proxy-line-"
-CAPABLE_LISTING_LIMIT = 50
+# Pages of capability tags read at most (1000 tags a page). One tag is added
+# per release, so this is a bound on a runaway answer, not a window.
+CAPABLE_LISTING_MAX_PAGES = 10
+ARTIFACT_REGISTRY_API = "https://artifactregistry.googleapis.com/v1"
 # What the probe claims as its caller: documentation addresses (RFC 5737).
 SPOOF_LINE = b"PROXY TCP4 192.0.2.1 192.0.2.2 12345 443\r\n"
 PROBE_TIMEOUT_SECONDS = 8.0
@@ -116,6 +123,10 @@ def redact(text: str, address: str | None) -> str:
     if not address:
         return text
     return text.replace(address, _REDACTED)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
 
 
 def _sleep(seconds: float) -> None:
@@ -389,31 +400,128 @@ def require_proxies_write_the_line() -> None:
         raise Refused(f"target TCP proxy {TARGET_PROXY} does not front {BACKEND_SERVICE}")
 
 
+def _ar_package_tags_path(image: str) -> str:
+    """The Artifact Registry tags collection of a Docker image path.
+
+    `<location>-docker.pkg.dev/<project>/<repository>/<package...>` becomes
+    `projects/<project>/locations/<location>/repositories/<repository>/packages/<package>/tags`,
+    with any `/` inside the package name escaped, as the API names it.
+    """
+    host, _, rest = image.partition("/")
+    location = host.removesuffix("-docker.pkg.dev")
+    parts = rest.split("/")
+    if location == host or not location or len(parts) < 3 or not all(parts):
+        raise Unreadable(f"cannot name the Artifact Registry package of {image}")
+    project, repository, package = parts[0], parts[1], "/".join(parts[2:])
+    return (f"projects/{project}/locations/{location}/repositories/{repository}"
+            f"/packages/{urllib.parse.quote(package, safe='')}/tags")
+
+
+def _access_token() -> str:
+    result = _run(["gcloud", "auth", "print-access-token", "--project", PROJECT], READ_TIMEOUT_SECONDS)
+    token = result.stdout.strip() if result.returncode == 0 else ""
+    if not token:
+        raise subprocess.SubprocessError(f"no access token (exit status {result.returncode})")
+    return token
+
+
+CAPABLE_LISTING_READ_BYTES = 65536
+
+
+def _get_json(url: str, token: str, deadline: float) -> object:
+    """GET a JSON answer that must be whole by `deadline` (a _monotonic time).
+
+    urlopen's timeout bounds each socket operation, not the answer, so the
+    body is read one receive at a time (read1) and the deadline is checked
+    between them: an answer that trickles in is a TimeoutError, not a read
+    without end, and one cut short is an IncompleteRead. Name resolution is the resolver's to bound. The token is an
+    unredirected header, so a redirect never carries it to another host.
+    """
+    left = deadline - _monotonic()
+    if left <= 0:
+        raise TimeoutError("the tag listing ran past its deadline")
+    request = urllib.request.Request(url)
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=left) as response:
+            body = bytearray()
+            while chunk := response.read1(CAPABLE_LISTING_READ_BYTES):
+                body += chunk
+                if _monotonic() >= deadline:
+                    raise TimeoutError("the tag listing ran past its deadline")
+            # read1, unlike read, ends quietly where a body stops short of
+            # its Content-Length; what is still owed says it did.
+            if response.length:
+                raise http.client.IncompleteRead(bytes(body), response.length)
+    except urllib.error.HTTPError as exc:
+        exc.close()  # an error status's body is not read
+        raise
+    return json.loads(bytes(body))
+
+
+def _capability_tag_digests() -> set[str]:
+    """Every capability tag's digest, filtered by the API, not on this side.
+
+    The tag listing of `gcloud artifacts docker images list --filter` reads
+    the whole repository and filters here; with a few thousand release images
+    that alone takes longer than a read may. The API's own `filter` on the tag
+    name (a trailing `*`) answers with only the capability tags.
+
+    The whole listing, every page, must be read within READ_TIMEOUT_SECONDS
+    of the token, as one read must (_get_json checks it between receives). A
+    tag whose version is not a digest of this very package is left out, as
+    is one whose name matches the filter only when case is ignored (the
+    API's filter ignores case): either can only make fewer images capable,
+    which refuses, never admits. A name the filter should never have
+    answered means the filter was not applied, and the listing is not
+    trusted.
+    """
+    tags = _ar_package_tags_path(AR_IMAGE)
+    prefix = f"{tags}/{CAPABILITY_TAG}"
+    versions_of = f"{tags.removesuffix('/tags')}/versions/"
+    query = {"filter": f'name="{prefix}*"', "pageSize": "1000"}
+    token = _access_token()
+    deadline = _monotonic() + READ_TIMEOUT_SECONDS
+    digests: set[str] = set()
+    for _page in range(CAPABLE_LISTING_MAX_PAGES):
+        url = f"{ARTIFACT_REGISTRY_API}/{tags}?{urllib.parse.urlencode(query)}"
+        answer = _get_json(url, token, deadline)
+        if not isinstance(answer, dict):
+            raise TypeError("the tag listing was not an object")
+        listed = answer.get("tags", [])
+        if not isinstance(listed, list):
+            raise TypeError("the tag listing's tags were not a list")
+        for tag in listed:
+            name = str(tag.get("name", "")) if isinstance(tag, dict) else ""
+            if not name.lower().startswith(prefix.lower()):
+                raise ValueError("the tag listing named a tag outside the filter")
+            version = str(tag.get("version", ""))
+            if (name.startswith(prefix) and version.startswith(versions_of)
+                    and _DIGEST.fullmatch(version.removeprefix(versions_of))):
+                digests.add(version.removeprefix(versions_of))
+        page_token = answer.get("nextPageToken")
+        if not page_token:
+            return digests
+        query["pageToken"] = str(page_token)
+    raise ValueError(f"the tag listing ran past {CAPABLE_LISTING_MAX_PAGES} pages")
+
+
 def capable_digests() -> set[str]:
     """Digests of release images that CI marked as reading the PROXY line."""
-    command = [
-        "gcloud", "artifacts", "docker", "images", "list", AR_IMAGE,
-        "--include-tags",
-        "--filter", f"tags~{CAPABILITY_TAG}",
-        "--sort-by=~UPDATE_TIME",
-        "--limit", str(CAPABLE_LISTING_LIMIT),
-        "--format=value(version)",
-        "--project", PROJECT,
-    ]
     last = "no attempt was made"
     for attempt in range(1, READ_ATTEMPTS + 1):
         try:
-            result = _run(command, READ_TIMEOUT_SECONDS)
-        except (OSError, subprocess.SubprocessError) as exc:
+            return _capability_tag_digests()
+        except (OSError, http.client.HTTPException, subprocess.SubprocessError, TypeError, ValueError,
+                RuntimeError) as exc:
+            # urllib's transport errors (URLError, HTTPError, a timeout) are
+            # OSErrors; a truncated or garbled answer (IncompleteRead,
+            # BadStatusLine) is an http.client.HTTPException, which is not;
+            # JSON nested past the recursion limit is a RecursionError, a
+            # RuntimeError. Each must be Unreadable: a reconcile pass under
+            # mixed catches only that. Only the class name is kept: a message
+            # can carry the URL.
             last = type(exc).__name__
-        else:
-            if result.returncode == 0:
-                return {
-                    line.strip()
-                    for line in result.stdout.splitlines()
-                    if _DIGEST.fullmatch(line.strip())
-                }
-            last = f"exit status {result.returncode}"
         if attempt < READ_ATTEMPTS:
             _sleep(float(attempt))
     raise Unreadable(f"the capability tags could not be listed ({last})")
