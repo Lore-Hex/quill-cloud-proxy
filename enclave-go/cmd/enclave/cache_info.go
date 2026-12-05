@@ -24,7 +24,12 @@ import (
 //
 // Lifetimes are stated only for Anthropic-style explicit breakpoints
 // (cache_control), where the provider documents them: 5 minutes by default,
-// 1 hour with ttl "1h", refreshed by every read. The estimate is anchored at
+// 1 hour with ttl "1h", refreshed by every read. They are stated only for
+// entries the request wrote: a read refreshes an existing entry for the
+// lifetime it was written with, which the reading request's cache_control
+// does not reveal (a 5-minute entry read by a request now marked ttl "1h"
+// still lives 5 minutes), so a read-only hit states no lifetime or expiry.
+// The estimate is anchored at
 // the time the enclave finished reading the request (cacheEstimateAnchor),
 // before any preprocessing, and is labelled an estimate. The provider starts
 // or refreshes an entry when it processes the prompt, which is later, so
@@ -253,11 +258,15 @@ func buildCacheInfo(usage trustedrouter.Usage, hints cacheRequestHints) map[stri
 	info["best_effort"] = false
 	info["ttl_seconds"] = nil
 	info["estimated_expires_at"] = nil
+	if cacheWrite == 0 {
+		// Nothing written: a read-only hit refreshed an entry whose lifetime
+		// was set by the request that wrote it, and none means no entry.
+		return info
+	}
 	if ttl, source := explicitCacheTTL(usage, hints); ttl == cacheTTL5m || ttl == cacheTTL1h {
 		info["ttl_seconds"] = ttl
 		info["ttl_source"] = source
-		// Only a request that read or wrote the cache refreshed an entry.
-		if status != "none" && !hints.Started.IsZero() {
+		if !hints.Started.IsZero() {
 			info["estimated_expires_at"] = hints.Started.UTC().Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
 		}
 	}

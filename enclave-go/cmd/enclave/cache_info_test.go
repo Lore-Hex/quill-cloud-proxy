@@ -195,7 +195,7 @@ func TestBuildCacheInfoPrefersProviderReportedWriteTTL(t *testing.T) {
 		{"count above the writes is bounded", 0, 2000, 9000, cacheTTL5m, cacheTTL1h, "provider", "2026-12-05T16:00:00Z"},
 		{"provider reports a mix", 0, 2000, 800, cacheTTL1h, nil, nil, nil},
 		{"no one-hour count keeps the request", 0, 2000, 0, cacheTTL1h, cacheTTL1h, "request", "2026-12-05T16:00:00Z"},
-		{"a hit has no write split", 900, 0, 0, cacheTTL5m, cacheTTL5m, "request", "2026-12-05T15:05:00Z"},
+		{"a read-only hit states no lifetime", 900, 0, 0, cacheTTL5m, nil, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := buildCacheInfo(
@@ -206,6 +206,33 @@ func TestBuildCacheInfoPrefersProviderReportedWriteTTL(t *testing.T) {
 				t.Fatalf("info = %v, want ttl=%v source=%v expiry=%v", info, tc.wantTTL, tc.wantSource, tc.wantExpiry)
 			}
 		})
+	}
+}
+
+// A read refreshes an existing entry for the lifetime it was written with,
+// which the reading request does not reveal: a 5-minute entry read by a
+// request that now says ttl "1h" still lives 5 minutes. A read-only hit
+// therefore states no lifetime and no expiry, whatever the request's TTL; a
+// request that also wrote states the lifetime of what it wrote.
+func TestBuildCacheInfoReadOnlyHitStatesNoLifetime(t *testing.T) {
+	for _, requestTTL := range []int{cacheTTL5m, cacheTTL1h} {
+		info := buildCacheInfo(trustedrouter.Usage{CacheReadInputTokens: 6000, SelectedModel: "anthropic/claude-sonnet-4.6"}, cacheRequestHints{HasBreakpoints: true, TTLSeconds: requestTTL, Started: cacheInfoNow})
+		want := map[string]any{"status": "hit", "cached_tokens": 6000, "cache_write_tokens": 0, "mode": "explicit", "best_effort": false, "ttl_seconds": nil, "estimated_expires_at": nil}
+		if !reflect.DeepEqual(info, want) {
+			t.Fatalf("request ttl %d: read-only hit info = %v, want %v", requestTTL, info, want)
+		}
+	}
+	info := buildCacheInfo(trustedrouter.Usage{CacheReadInputTokens: 6000, CacheCreationInputTokens: 300, SelectedModel: "anthropic/claude-sonnet-4.6"}, cacheRequestHints{HasBreakpoints: true, TTLSeconds: cacheTTL1h, Started: cacheInfoNow})
+	if info["status"] != "hit_and_write" || info["ttl_seconds"] != cacheTTL1h || info["estimated_expires_at"] != "2026-12-05T16:00:00Z" {
+		t.Fatalf("hit_and_write info = %v", info)
+	}
+	// No cache use states no lifetime either.
+	info = buildCacheInfo(trustedrouter.Usage{SelectedModel: "anthropic/claude-sonnet-4.6"}, cacheRequestHints{HasBreakpoints: true, TTLSeconds: cacheTTL1h, Started: cacheInfoNow})
+	if info["status"] != "none" || info["ttl_seconds"] != nil || info["estimated_expires_at"] != nil {
+		t.Fatalf("no cache use info = %v", info)
+	}
+	if _, ok := info["ttl_source"]; ok {
+		t.Fatalf("no lifetime must not name a source: %v", info)
 	}
 }
 
