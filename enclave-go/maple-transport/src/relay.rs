@@ -95,7 +95,7 @@ impl Relay {
             }
             self.model = true;
         }
-        if self.expected == crate::ManagedModel::Ergo && !self.model {
+        if self.expected != crate::ManagedModel::DeepSeek && !self.model {
             return Err("missing_model_identity");
         }
         let choices = value["choices"].as_array().ok_or("invalid_choices")?;
@@ -189,8 +189,16 @@ mod tests {
 
     #[test]
     fn each_route_only_accepts_frames_for_its_requested_model() {
-        use crate::ManagedModel::{DeepSeek, Ergo};
-        for (expected, received) in [(DeepSeek, Ergo), (Ergo, DeepSeek), (Ergo, Ergo)] {
+        use crate::ManagedModel::{DeepSeek, Ergo, InklingUncensored};
+        for (expected, received) in [
+            (DeepSeek, Ergo),
+            (Ergo, DeepSeek),
+            (Ergo, Ergo),
+            (InklingUncensored, InklingUncensored),
+            (InklingUncensored, DeepSeek),
+            (InklingUncensored, Ergo),
+            (Ergo, InklingUncensored),
+        ] {
             let frame = String::from_utf8(event())
                 .unwrap()
                 .replace(crate::MODEL, received.id());
@@ -206,11 +214,22 @@ mod tests {
                 assert!(out.is_empty());
             }
         }
-        let mut relay = Relay::for_model(Ergo);
+        for expected in [Ergo, InklingUncensored] {
+            let mut relay = Relay::for_model(expected);
+            let mut out = vec![];
+            assert_eq!(
+                relay.push(b"data: {\"choices\":[]}\n\n", &mut out),
+                Err("missing_model_identity")
+            );
+            assert!(out.is_empty());
+        }
+        let stock = String::from_utf8(event())
+            .unwrap()
+            .replace(crate::MODEL, "inkling-2-small");
         let mut out = vec![];
         assert_eq!(
-            relay.push(b"data: {\"choices\":[]}\n\n", &mut out),
-            Err("missing_model_identity")
+            Relay::for_model(InklingUncensored).push(stock.as_bytes(), &mut out),
+            Err("model_identity_mismatch")
         );
         assert!(out.is_empty());
     }

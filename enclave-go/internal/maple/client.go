@@ -19,19 +19,22 @@ import (
 )
 
 const (
-	Model         = "deepseek-v4-1-flash-1017-uncensored"
-	ErgoModel     = "ergo"
-	requestLimit  = 16 * 1024 * 1024
-	responseLimit = 64 * 1024 * 1024
-	lineLimit     = 1024 * 1024
-	concurrency   = 32
-	childUID      = 65200
+	Model                  = "deepseek-v4-1-flash-1017-uncensored"
+	ErgoModel              = "ergo"
+	InklingUncensoredModel = "inkling-2-small-uncensored"
+	requestLimit           = 16 * 1024 * 1024
+	responseLimit          = 64 * 1024 * 1024
+	lineLimit              = 1024 * 1024
+	concurrency            = 32
+	childUID               = 65200
 )
 
 var slots = make(chan uint32, concurrency)
 
 // ManagedModel accepts only native IDs with a model-specific encrypted path.
-func ManagedModel(id string) bool { return id == Model || id == ErgoModel }
+func ManagedModel(id string) bool {
+	return id == Model || id == ErgoModel || id == InklingUncensoredModel
+}
 
 // Start's failures before the helper answers. Each is a fixed string with no
 // request, credential or provider text. StartFailure recognises exactly these
@@ -261,8 +264,11 @@ func encodeInput(key, scope string, body []byte) ([]byte, error) {
 	var root [32]byte
 	if scope = strings.TrimSpace(scope); scope != "" {
 		domain := "maple-cache-v1\x00"
-		if model == ErgoModel {
+		switch model {
+		case ErgoModel:
 			domain = "maple-ergo-cache-v1\x00"
+		case InklingUncensoredModel:
+			domain = "maple-inkling-2-small-uncensored-cache-v1\x00"
 		}
 		root = sha256.Sum256([]byte(domain + scope))
 	} else if _, err := rand.Read(root[:]); err != nil {

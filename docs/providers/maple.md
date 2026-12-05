@@ -1,5 +1,33 @@
 # Maple pilot qualification
 
+## Inkling 2 Small Uncensored: dedicated i02
+
+The [signed front source](https://github.com/MaplePrivacyLabs/Maple/blob/4baf50f58ce4a96bc46d32aafb38a62bf2acfa0a/services/opensecret/src/provider_registry.rs)
+routes native `inkling-2-small-uncensored` only to dedicated i02. The stock
+`inkling-2-small` routes only to shared Tinfoil; it is not a fallback.
+The [i02 v0.9.0 manifest](https://github.com/MaplePrivacyLabs/inference-inkling-2-small-uncensored/releases/tag/v0.9.0)
+matches the front's SHA-256 `125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959`
+and all three pinned registers. It declares the Ben Carman weights at
+`71d34fecf8627cb6bb747574141aebb3141933fb`.
+
+Adapter support is scoped to the exact native ID with its own workspace cache
+namespace, measured Transport V2 and response-model checks. Gateway admission
+is limited to `benthecarman/inkling-2-small-uncensored@maple/prepaid` at the
+Confidential floor. It does not authorize Trusted, BYOK, stock Inkling, or a
+different author's weights. Serving uses the signed-history policy below; the
+static front baseline is unchanged.
+
+The [review build](https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/47427030896)
+verified the reproduced image, source provenance and signed history; its
+qualification job stopped before live checks due to the mixed review record.
+Using the [repaired review checker](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1004)
+with the same evidence, the full locked qualification suite, live pin and
+wrong-pin controls passed in the disposable crate. One synthetic encrypted
+adapter call returned the expected text, exact native model, authenticated
+stream end, and 24 input / 0 cached / 60 output tokens. This is not a production
+TrustedRouter receipt. Verify the deployed image and regions before catalog
+activation, then verify the public no-fallback route and actual billing.
+
 ## Ergo release qualification (2026-12-02; serving trust 2026-12-04)
 
 Since 2026-12-04 the native `ergo` route trusts Maple's front enclave exactly
