@@ -36,7 +36,11 @@ is this reconciler's setting, carried in the persistent drain record:
 per-region names always keep instance addresses. The balancer's address is
 published under a name only in a pass that verified it (evaluate_balancer and
 BalancerPublisher below); any failure publishes instance addresses, exactly as
-`off` would. Setting, drains and the way back: docs/runbooks/gateway-balancer.md.
+`off` would, less what the next sentence leaves out. With the setting on, an
+instance its group is deleting or abandoning is left out of every name, and
+an instance the balancer reports not healthy is judged only if it attested
+(evaluate_balancer, P4). Setting, drains and the way back:
+docs/runbooks/gateway-balancer.md.
 
 It is intentionally NOT in the serving path: if this reconciler stops, DNS
 freezes membership at the last-good set. In GEO mode Cloud DNS independently
@@ -325,8 +329,9 @@ _DRAIN_ORIGIN_RE = re.compile(r"^(?:operator|rollout:[1-9][0-9]*)$")
 BALANCER_MODES = balancer.MODES
 # After a drain takes a region's backend to capacity 0, how long before the
 # drain is recorded and the roll may go on: time for the balancer to stop
-# handing that region new connections. Measured value pending
-# (docs/runbooks/gateway-balancer.md).
+# handing that region new connections. Measured on 2026-12-04: new
+# connections stopped within 69 s of the write beginning, the write itself
+# taking 38 s (docs/runbooks/gateway-balancer.md).
 BALANCER_DRAIN_SETTLE_SECONDS = float(
     os.environ.get("QUILL_BALANCER_DRAIN_SETTLE_SECONDS", "90")
 )
@@ -1165,29 +1170,75 @@ class BalancerVerdict(NamedTuple):
     targets: tuple[dict, ...]
     # The digests a balancer target may attest, comma separated.
     capable: str
+    # Instances the balancer lists, reports not HEALTHY and that did not
+    # attest: it sends them nothing, so they were not judged (P4), as
+    # "<name> in <region>".
+    unsent: tuple[str, ...] = ()
+
+
+def leaving_instances(results: list[tuple[dict, bool]]) -> frozenset[str] | None:
+    """Instances that their group is deleting or abandoning, or None if unknown.
+
+    Only the groups of regions with an instance in `results` are read: an
+    instance outside them is not one this pass could publish. None means a
+    group could not be read; the caller then leaves nothing out, which is
+    what every pass did before groups were read at all.
+    """
+    groups = gcp_enclave_groups()
+    regions = sorted({inst["region"] for inst, _ok in results if inst["region"] in groups})
+    try:
+        return frozenset(balancer.instances_leaving({region: groups[region] for region in regions}))
+    except (balancer.Unreadable, ValueError) as exc:
+        log(
+            "reconcile: could not read which instances their groups are deleting "
+            f"({exc}); none is left out this pass"
+        )
+        return None
 
 
 def evaluate_balancer(
     results: list[tuple[dict, bool]],
     allowed: list[str],
     excluded: set[str],
+    leaving: frozenset[str] = frozenset(),
 ) -> BalancerVerdict:
     """Decide whether this pass may publish the balancer's address at all.
 
     `results` is the fleet's attestation by address, `allowed` the digests it
     was accepted against, `excluded` the regions that must get no canonical
-    traffic (drained, pending, excluded by configuration). Everything must
-    hold; any reason at all means instance addresses are published instead.
+    traffic (drained, pending, excluded by configuration), `leaving` the
+    instances their group is deleting or abandoning. Everything must hold;
+    any reason at all means instance addresses are published instead.
 
       P1  GEO routing is off (the combination is refused, not designed).
       P2  The address reads back; every target TCP proxy writes the PROXY
           line and ours fronts our backend service; the backend service is
-          marked as one whose capacity the rollout owns.
+          marked as one whose capacity the rollout owns, and its health check
+          is the gateway's readiness answer (so that HEALTHY, below, means
+          an instance that can attest).
       P3  Every backend is a gateway group of the inventory, and a region in
           `excluded` is at capacity 0.
-      P4  Every instance the balancer lists behind a backend with capacity
-          above 0 was reached by address and attests an image marked as
-          reading the PROXY line; at least MIN_HEALTHY of them are healthy.
+      P4  Every instance the balancer sends to, behind a backend with
+          capacity above 0, was reached by address and attests an image
+          marked as reading the PROXY line, and at least MIN_HEALTHY of them
+          do. "Sends to" is what the balancer's own list (`get-health`)
+          reports HEALTHY: an instance it reports otherwise gets no new
+          connection, so if it did not attest it is not judged, and it never
+          counts toward MIN_HEALTHY. That is what lets a new instance, which
+          answers its health check before it can attest, come up beside the
+          others without withdrawing the balancer. Once the balancer's check
+          is the gateway's readiness answer (`/ready`, which turns healthy
+          only after the instance has served an attestation), HEALTHY means
+          an instance that can attest. An instance in `leaving` that the
+          balancer reports not HEALTHY is not judged either (its group is
+          deleting or abandoning it); one it still reports HEALTHY must have
+          attested, and is neither a target nor counted. A listed instance that attested is a target whatever
+          its health, so every name it does not qualify for keeps instance
+          addresses (Q1). A backend with no health answer, or a health list
+          that cannot be read, withdraws. Because P2 requires the readiness
+          check, HEALTHY here means an instance that has served an
+          attestation; under the liveness check it would only mean one that
+          is up.
       P5  A plain handshake through the address completes, and one that
           follows a PROXY line of our own does not.
     """
@@ -1197,6 +1248,7 @@ def evaluate_balancer(
     address: str | None = None
     targets: list[dict] = []
     capable_list: list[str] = []
+    unsent: list[str] = []
 
     def verdict() -> BalancerVerdict:
         return BalancerVerdict(
@@ -1207,6 +1259,7 @@ def evaluate_balancer(
             address=address,
             targets=tuple(targets),
             capable=",".join(capable_list),
+            unsent=tuple(unsent),
         )
 
     if CANONICAL_GEO:
@@ -1240,6 +1293,11 @@ def evaluate_balancer(
             "the backend service is not marked as one whose backends Terraform "
             f"leaves alone ({balancer.CAPACITY_OWNER_MARKER} in its description)"
         )
+    try:
+        if not balancer.health_check_requires_readiness(service):
+            reasons.append(READINESS_REFUSAL)
+    except balancer.Unreadable as exc:
+        reasons.append(str(exc))
 
     groups = gcp_enclave_groups()
     known = known_enclave_regions()
@@ -1276,16 +1334,42 @@ def evaluate_balancer(
             continue
         for name, state in members[backend.region]:
             found = attested.get(name)
-            if found is None:
+            if name in leaving:
+                # Its group is deleting or abandoning it, and no name keeps
+                # it. Not judged while the balancer reports it not HEALTHY;
+                # while it reports it HEALTHY it may still be sent connections,
+                # so it must have attested, and it is still no target and
+                # never counts toward MIN_HEALTHY.
+                if state == "HEALTHY" and not (found is not None and found[1]):
+                    reasons.append(
+                        f"balancer target {name} in {backend.region} is leaving its group, "
+                        "the balancer still reports it HEALTHY, and it did not attest"
+                    )
+                else:
+                    log(
+                        f"reconcile: balancer: {name} in {backend.region} is leaving its "
+                        f"group (deleting or abandoning; {state}); it is not a target"
+                    )
+                continue
+            if found is not None and found[1]:
+                targets.append(found[0])
+                healthy += state == "HEALTHY"
+            elif state != "HEALTHY":
+                # Not sent to, so not judged: a new instance before it can
+                # attest, or one the balancer has already taken out.
+                unsent.append(f"{name} in {backend.region}")
+                log(
+                    f"reconcile: balancer: {name} in {backend.region} did not attest, "
+                    f"and the balancer reports it {state} and sends it nothing; "
+                    "it is not judged this pass"
+                )
+            elif found is None:
                 reasons.append(
                     f"balancer target {name} in {backend.region} was not reached by "
                     "address (not running, no external address, or not a gateway instance)"
                 )
-            elif not found[1]:
-                reasons.append(f"balancer target {name} in {backend.region} does not attest")
             else:
-                targets.append(found[0])
-                healthy += state == "HEALTHY"
+                reasons.append(f"balancer target {name} in {backend.region} does not attest")
 
     capable_list = [digest for digest in allowed if digest in capable]
     if not capable_list:
@@ -2016,6 +2100,11 @@ def log_balancer_verdict(publisher: BalancerPublisher) -> None:
         log(
             f"reconcile: balancer setting is {publisher.mode}; verified with "
             f"{len(verdict.targets)} attested instance(s) behind it"
+            + (
+                f"; {len(verdict.unsent)} listed instance(s) that the balancer sends "
+                "nothing and that did not attest: " + ", ".join(verdict.unsent)
+                if verdict.unsent else ""
+            )
         )
     else:
         log(
@@ -2033,7 +2122,8 @@ def assess_balancer(mode: str) -> BalancerPublisher:
         sys.exit("[FAIL] no running enclave instances discovered")
     results, allowed = attest_fleet_with_release_fallback(fleet, trusted)
     excluded = canonical_excluded_regions() | set(persistent_drains())
-    publisher = BalancerPublisher(mode, evaluate_balancer(results, allowed, excluded))
+    leaving = leaving_instances(results) or frozenset()
+    publisher = BalancerPublisher(mode, evaluate_balancer(results, allowed, excluded, leaving))
     publisher.require_canonical(API_HOST.rstrip("."))
     return publisher
 
@@ -2055,6 +2145,17 @@ def report_balancer_status() -> int:
         print("  - " + balancer.redact(reason, _BALANCER_ADDRESS))
     return 1
 
+
+# Why neither published setting stands without the readiness check. Under the
+# liveness check a new instance is reported healthy, and sent connections, as
+# soon as its workload starts, before it can attest (P4 judges what is
+# reported healthy).
+READINESS_REFUSAL = (
+    "the balancer's health check is not the gateway's readiness answer "
+    f"(HTTP on {balancer.HEALTH_PORT}, path {balancer.READINESS_PATH}, response "
+    f"{balancer.READINESS_RESPONSE!r}): under any other check a new instance is "
+    "sent connections before it can attest; see docs/runbooks/gateway-balancer.md"
+)
 
 # Why nothing in this change may set `only`. Lifting it is a reviewed change.
 ONLY_BLOCKERS = (
@@ -2155,6 +2256,8 @@ def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
                 "an apply of quill-router's infra root during a roll would put a "
                 "drained region's capacity back"
             )
+        if not balancer.health_check_requires_readiness(service):
+            refusals.append(READINESS_REFUSAL)
         refusals += rollback_template_refusals(backends)
     except balancer.Unreadable as exc:
         refusals.append(str(exc))
@@ -2368,6 +2471,24 @@ def _main_unlocked() -> int:
     # stale stops there.
     persistent = persistent_drains()
     balancer_mode = observed_balancer_mode()
+    # With the setting on, an instance its group is deleting or abandoning is
+    # no member: it leaves every name this pass publishes, the per-region
+    # names included, and is no balancer target. Scale-in happens only then
+    # (the tooling lets an autoscaler scale in only under `only`). With
+    # `off` the groups are not read and every name is what it always was.
+    leaving: frozenset[str] = frozenset()
+    if balancer_mode != "off":
+        leaving = leaving_instances(results) or frozenset()
+        gone = sorted(inst["name"] for inst in healthy if inst["name"] in leaving)
+        if gone:
+            log(
+                f"reconcile: leaving out {gone}: their group is deleting or abandoning "
+                "them, so no name keeps them"
+            )
+            healthy = [inst for inst in healthy if inst["name"] not in leaving]
+            by_region = {}
+            for inst in healthy:
+                by_region.setdefault(inst["region"], []).append(inst["ip"])
     persistent_excludes = set(persistent)
     canonical_excludes = canonical_excluded_regions() | persistent_excludes
     canonical_healthy = [
@@ -2379,7 +2500,7 @@ def _main_unlocked() -> int:
     publisher: BalancerPublisher | None = None
     if balancer_mode != "off":
         publisher = BalancerPublisher(
-            balancer_mode, evaluate_balancer(results, allowed, canonical_excludes)
+            balancer_mode, evaluate_balancer(results, allowed, canonical_excludes, leaving)
         )
         publisher.require_canonical(API_HOST.rstrip("."))
         log_balancer_verdict(publisher)

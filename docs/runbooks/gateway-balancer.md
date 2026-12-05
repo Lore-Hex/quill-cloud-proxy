@@ -12,6 +12,10 @@ the instances' own addresses. Nothing in this runbook changes that until an
 operator changes the setting below, and one value of it (`only`) cannot be set
 at all yet.
 
+The public trust page says that an API name may resolve to the balancer, and
+what it can and cannot see (`tools/write-trust-artifacts.py`, "DNS
+Requirement"); that is true in every setting.
+
 Never print, paste or commit the balancer's address. The tooling reads it at
 run time by resource name (`tr-gateway-lb`) and redacts it from everything it
 logs. This repository's workflow logs are public.
@@ -88,8 +92,12 @@ refuses, and leaves the setting as it was, unless all of this holds:
    reading the balancer's PROXY line (see "The image floor").
 4. The balancer is publishable now (`--balancer-status` says why not).
 5. GEO routing is off.
+6. The balancer's health check is the gateway's readiness answer: HTTP on
+   8081, path `/ready`, `response` `ready` ("Readiness and new instances",
+   below). Read by resource name, through the backend service; a check that
+   cannot be read refuses.
 
-Items 1, 2, 3 and 5 are checked first, and a refusal there changes nothing.
+Items 1, 2, 3, 5 and 6 are checked first, and a refusal there changes nothing.
 The reconciler then brings every backend's capacity in line with the drain set
 (0 for a drained or excluded region, 1 for the others) and judges item 4. A
 refusal at that point leaves the capacities as it set them; with the setting
@@ -105,37 +113,73 @@ target per address of the canonical name, so with one address it would
 collect one instance's key per run; and no region can be tested through the
 balancer before it takes balancer traffic.
 
-Before `mixed`, these have to be measured or seen (none is yet):
+Before `mixed`, these had to be measured or seen. Measured on 2026-12-04:
 
-- how long a capacity change takes to stop new connections (the settle time
-  below is a guess);
-- how `gcloud compute backend-services describe` shows a backend at capacity
-  0. The tooling reads `capacityScaler` and takes a missing value as unknown:
-  if the field is left out at 0, a drain does not read back and the drain
-  flag fails, so no rollout can start while the setting is on;
+- **The settle time.** Taking one backend from capacity 1 to 0 stopped new
+  connections to that region within 69 s of the write beginning; the write
+  itself took 38 s. Restoring it took 62 s. No connection was refused or
+  reset. The 90 s settle time holds.
+- **Capacity 0 reads back.** `gcloud compute backend-services describe`
+  reports `capacityScaler: 0.0` explicitly, so a drain reads back.
+- **Attestation through the balancer** passed for all 15 derived names, with
+  the exporter binding.
+- **A certificate renewal** for a canonical name while it resolves to the
+  balancer is safe by analysis: the DNS-01 renewer writes the shared sealed
+  cache, so a renewal does not depend on which gateway a TLS-ALPN-01
+  validation reaches.
+- **The page** for the reconciler's EMERGENCY line arrived from a synthetic
+  log entry.
+
+Still to see before `mixed`:
+
 - the standing probe reporting "ok" for days;
-- the page for the reconciler's EMERGENCY line arriving, from a test entry;
-- attestation through the balancer for every derived name;
-- a certificate renewal for a canonical name while it resolves to the
-  balancer.
+- that the proxy sends no new connection to an instance it reports not
+  healthy, also while most of the instances behind it are unhealthy (some
+  balancers send to every instance when too few are healthy; P4 judges only
+  the healthy ones, so that has to be seen not to happen here);
+- that it sends none to an instance its group is deleting, with connection
+  draining 0.
+
 
 ## What a pass checks before it publishes the balancer
 
 All of it, every pass. Any failure publishes instance addresses, exactly what
-`off` publishes.
+`off` publishes, less any instance a group is removing ("Instances a group is
+removing", below).
 
 - Every target TCP proxy in the project writes the PROXY line, and ours fronts
-  our backend service; the backend service carries the capacity marker.
+  our backend service; the backend service carries the capacity marker, and
+  its health check is the gateway's readiness answer (so that `HEALTHY`,
+  below, means an instance that has served an attestation).
 - Every backend is a gateway group of the inventory; a region that is drained,
   pending or excluded is at capacity 0.
-- Every instance the balancer lists behind a backend with capacity above 0 was
-  attested by its own address in this pass, on an image marked as reading the
-  PROXY line; at least two of them are healthy.
+- Every instance the balancer sends to (reports `HEALTHY`) behind a backend
+  with capacity above 0 was attested by its own address in this pass, on an
+  image marked as reading the PROXY line, and there are at least two of them.
 - A plain TLS handshake through the balancer completes, and one that follows a
   PROXY line of the probe's own does not.
 - For each name: every such instance qualified for that name, and attestation
   through the balancer's address passes for it, with the exporter channel
   binding required.
+
+Two kinds of listed instance are not judged: they need not attest, and they
+never count toward the two.
+
+- One that the balancer reports anything but `HEALTHY` (a new instance
+  before it can attest, or one already taken out) and that did not attest.
+  The balancer sends it nothing. The published line then ends
+  `; N listed instance(s) that the balancer sends nothing and that did not
+  attest: ...`. One that did attest is a target whatever its health, so a
+  name it does not qualify for keeps instance addresses.
+- One that its group is deleting or abandoning, while the balancer reports
+  it not `HEALTHY` ("Instances a group is removing", below). One it still
+  reports `HEALTHY` must have attested, and is still no target and never
+  counts.
+
+A `HEALTHY` instance that did not attest, or was not reached by its address,
+withdraws, as before, and so do a backend with no health answer, a health
+list that cannot be read, and a health check that is not the readiness
+answer or cannot be read.
 
 Log lines (the address is shown as `<balancer>`):
 
@@ -158,15 +202,157 @@ an earlier pass, with nothing verified behind it. So such a pass does one
 thing first: it rewrites the canonical record and its mirror without the
 balancer's address, keeping the instance addresses that were there
 (`reconcile: floor: withdrawing the balancer's address from ...`). It still
-fails. Two things it does not do:
+fails. Two more records to know about:
 
-- **The backup domains keep their last copy.** The Route 53 copy runs after a
-  pass that succeeds, so below the floor the backup names keep the balancer's
-  address if they had it. This is open, and has to be closed before `mixed`.
+- **The backup domains follow the withdrawal.** The full Route 53 copy runs
+  only after a pass that succeeds. After a pass that fails, the caller runs
+  `tools/sync-route53-api-aliases.py --withdrawal-only`, which copies
+  nothing and makes one change: a backup name whose source record no longer
+  holds the balancer's address loses it, keeping its other addresses. It
+  does that in every setting (after the way back, `off`, a backup name must
+  not keep the address either) and never prints the address. The ordinary
+  copy, with the setting on, does the same for every backup name, of every
+  source, when it refuses any one source (it stops at the refusal, so the
+  names after it would otherwise keep the address); if it cannot read the
+  balancer's address then, it says so and fails. A backup name that is the
+  balancer's address alone is left, for the reason below.
+  Every step and script that copies after a pass goes through
+  `tools/enclave-rollout-drain-lib.sh`, and each fails, or not, exactly
+  where it did before:
+  - The five-minute workflow, the mode workflow, the primary region's
+    rollout steps and the stockout workflow's drain
+    (`reconcile_and_copy_backup_dns`) fail with the pass's own status, as
+    they always did, after the withdrawal.
+  - **A secondary roll goes on after a failed pass, as it always has**
+    (`reconcile_and_copy_backup_dns_going_on` in
+    `tools/roll-secondary-region.sh`). Failing the roll would send a healthy
+    region to recovery over a transient DNS error, in every setting. It
+    runs the full copy after the pass whatever its status, exactly as
+    before, and fails only when that copy fails; with `off` nothing about
+    it has changed. The copy is what follows the withdrawal there: it
+    copies a canonical record that lost the balancer's address, or, with
+    the setting on, refuses a source that is too small and takes the
+    address out of the backup names.
+  - A failed recovery runs the withdrawal on its way out and still fails.
+  - The stockout workflow's last step copies after a failed pass as it
+    always did; the copy then follows the withdrawal itself.
 - **A record that is the balancer's address alone is left as it is**
   (`... is the balancer's address alone; left in place`). That is the setting
   `only`: nothing attested can take the address's place. What a pass should
   do then has to be decided before `only` can be set.
+
+A pass with the setting `off` never looks for the balancer, below the floor
+included. So if the canonical record still holds the balancer's address when
+`off` is set (a pass under `mixed` that published it, with no pass since that
+could withdraw it), an `off` pass below the floor leaves it there with the
+rest of the last-good record, until the fleet is back above the floor. Setting
+`off` while below the floor does not by itself take the address out; a pass
+under `mixed` below the floor does (above), and so does the first `off` pass
+above it.
+
+## Readiness and new instances
+
+The gateway's health port (8081) answers two questions.
+
+- **Liveness**, every path except `/ready`: `200 ok` from the moment the
+  workload accepts work, `503 draining` once it is told to stop. This is what
+  the balancer's health check (`tr-gateway-liveness`, path `/`) reads today,
+  and it is unchanged. Nothing else reads the port: no gateway group has
+  autohealing (`tools/deploy-gcp-mig.sh` clears it on every roll), so
+  liveness heals nothing, and no other health check probes these instances.
+- **Readiness**, `/ready`: `503 draining` once told to stop, as liveness;
+  before that `503 starting` until the workload has served an attestation
+  over its TLS listener (a certificate for one of its API names and a
+  document bound to that connection), and `200 ready` from then on. Nothing
+  dials the gateway or mints a token to find out: the first success is
+  normally the reconciler's own probe of the instance by its address, which
+  every pass makes, so an instance is ready at most one pass after it can
+  attest. It never turns back: a later failure is the reconciler's to find
+  (P4 withdraws), and a readiness that came and went with a stopped
+  reconciler would empty the balancer. An image from before readiness
+  answers `/ready` as liveness, with `ok`.
+
+A new instance answers liveness before it can attest. Under the liveness
+check the balancer reports it healthy, and sends it connections, as soon as
+its workload starts. So neither published setting stands without the
+readiness check: `--set-balancer-mode mixed` (and `only`) refuses, and every
+pass with the setting on withdraws, unless the check reads `/ready` with
+`response` `ready` (item 6 of "Turning it on"). With it, an instance is
+reported healthy only once it has served an attestation, and a pass judges
+only the instances reported healthy, so a new instance neither takes
+connections nor withdraws the balancer before it can attest, and the first
+pass after that attests it like any other. The switch is a separate change
+in quill-router, after every region runs a release with readiness:
+
+- `http_health_check { port = 8081, request_path = "/ready", response = "ready" }`
+  on the balancer's health check. HTTP 200 is the only status a check
+  counts as healthy, and `response` requires the body to contain `ready`,
+  which no answer of an older image contains, so an image without readiness
+  never passes it.
+- Wait until every region's two newest instance templates carry a release
+  with readiness (this release and one more), as for the image floor. A
+  region rolled back to an image without readiness shows unhealthy under the
+  new check and takes no balancer traffic: it is served by instance address,
+  and if fewer than two healthy targets remain, the balancer is withdrawn.
+- Keep everything else of the check: port 8081, plain HTTP, no PROXY header.
+  The reconciler accepts nothing else as the readiness answer.
+
+An instance that never becomes ready stays out of the balancer and is never
+judged; its region's name and the canonical name leave it out too, because
+it does not attest by its address. It shows in the published line.
+
+`--clear-drain-region` is unchanged: it puts a region back only when every
+instance the balancer lists there attests.
+
+## Instances a group is removing
+
+With the setting on, every pass reads each group's instances
+(`gcloud compute instance-groups managed list-instances`) and leaves out the
+ones whose current action is `DELETING` or `ABANDONING`
+(`reconcile: leaving out [...]`): they leave every name the pass publishes,
+the per-region names included, and are no balancer target. One the balancer
+still reports `HEALTHY` may still be sent connections, so it must have
+attested, or the pass withdraws. Scale-in, which
+the tooling turns on only under `only`, deletes instances with no drain
+before it; with connection draining raised (step 5), such an instance keeps
+running for the draining time, and this is what takes it out of its
+region's name at the start of that time and not at its end. Other actions
+(`RECREATING`, `RESTARTING` and the like) keep the instance a member: it is
+judged by attestation like any other.
+
+- A group that cannot be read leaves nothing out, which is what every pass
+  did before (`could not read which instances their groups are deleting`).
+- A region whose every instance is leaving keeps its last-good regional
+  record, as a region with no attested instance always has.
+- With the setting `off` no group is read and every name is what it was.
+
+## Open interleavings
+
+Two orders of events can leave a region marked drained while its backend is
+at capacity 1. This change does not close either. Every pass with the setting
+on finds that state and fails (`... must get no canonical traffic (drained,
+pending or excluded) but its backend is at capacity 1`, the balancer
+withdrawn, exit 1), and the deploy script refuses to roll the region. The
+remedy for both is to run `--set-drain-region <region>` again: it takes the
+backend to 0, waits, and records the drain from the record as it is then.
+
+- **A drain lands between a clear's second read and its capacity write.** A
+  clear reads the record again after it has attested the region and then
+  restores capacity. If `--set-drain-region` for the same region runs in
+  between, it finds the backend still at 0, so it writes nothing, skips the
+  settle wait and records the drain; with nothing written meanwhile, the
+  clear's write is not refused as stale, and it puts the backend at 1. The
+  window is the clear's own capacity write, which can take most of a minute
+  (38 s for the measured drain).
+- **A mode-workflow re-dispatch during a hand-run drain's settle.** A drain
+  run by hand does not take the deploy's concurrency group. While it waits
+  out its settle time with the backend at 0 and the drain not yet recorded,
+  a run of **Set gateway balancer mode** with `mixed` reads a record without
+  that drain and brings every backend in line with it: that backend back to
+  1. The drain is then recorded after its wait (or, if it is recorded before
+  the workflow's last re-read, the workflow refuses, but the capacity it set
+  stays). Do not dispatch the mode workflow while a drain run by hand is
+  waiting.
 
 ## B7: the balancer took a caller's PROXY line
 
@@ -221,8 +407,10 @@ the drain at the start of a region's roll also takes it out of the balancer,
 and the clear after its gates puts it back.
 
 - `tools/deploy-gcp-mig.sh` refuses to roll a region whose backend is not at
-  capacity 0 while the balancer is published: a new instance takes balancer
-  traffic as soon as its liveness port answers, before any gate. Drain first.
+  capacity 0 while the balancer is published: under the liveness check a new
+  instance takes balancer traffic as soon as its liveness port answers,
+  before any gate, and even under the readiness check it would take it
+  before the rollout's gates. Drain first.
 - A deploy run from before this tooling cannot roll while the setting is on:
   its reconciler refuses the `v3` record, so it stops before its first drain.
   Do not re-run such a run. Cancel one that is queued before turning the

@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/attestation"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 )
 
 func TestAttestationResponseBudgetAnswersBeforeA20SecondClientTimeout(t *testing.T) {
@@ -85,5 +87,78 @@ func TestAttestationIssuerUnavailableIsRetryableAndRedacted(t *testing.T) {
 	}
 	if strings.Contains(response.String(), "private issuer evidence") {
 		t.Fatal("issuer detail exposed")
+	}
+}
+
+// The health port's readiness answer turns on only when an attestation was
+// actually served over TLS: not for a connection without a certificate, not
+// for an issuer that failed, and only for a document that was minted.
+func TestOnlyAServedAttestationMakesTheGatewayReady(t *testing.T) {
+	old, oldIssuer := attestationServed.Load(), getAttestation
+	defer func() { attestationServed.Store(old); getAttestation = oldIssuer }()
+	attestationServed.Store(false)
+	failures := []func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error){
+		func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error) {
+			return nil, attestation.ErrIssuerUnavailable
+		},
+		func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error) {
+			return nil, errors.New("launcher refused")
+		},
+	}
+	for _, issuer := range failures {
+		getAttestation = issuer
+		var response bytes.Buffer
+		if serveAttestationContext(t.Context(), &response, []byte("leaf"), nil, []byte("nonce"), nil) {
+			t.Fatal("a failed issuer served a document")
+		}
+		if attestationServed.Load() {
+			t.Fatalf("a failed attestation made the gateway ready: %s", response.String())
+		}
+	}
+	getAttestation = func(context.Context, []byte, []byte, []byte, []byte, []byte) ([]byte, error) {
+		return []byte("doc"), nil
+	}
+	var untls bytes.Buffer
+	if serveAttestationContext(t.Context(), &untls, nil, nil, []byte("nonce"), nil) || attestationServed.Load() {
+		t.Fatal("a connection without a certificate made the gateway ready")
+	}
+	// A TLS leaf without the RFC 9266 exporter answers 503 before any
+	// document is minted (the G6 fail-closed branch of the /attestation
+	// route), with an exporter that cannot be read and with an empty one.
+	request := "GET /attestation HTTP/1.1\r\nHost: test\r\n\r\n"
+	unreadable := &attestationTLS12Conn{scriptedConn: newScriptedConn(request, []byte("leaf"))}
+	empty := &attestationExporterConn{scriptedConn: newScriptedConn(request, []byte("leaf"))}
+	for _, c := range []struct {
+		name   string
+		conn   net.Conn
+		writes *bytes.Buffer
+	}{
+		{"exporter error", unreadable, &unreadable.writes},
+		{"empty exporter", empty, &empty.writes},
+	} {
+		serveOne(context.Background(), c.conn, nil, nil, nil, []byte("devices"), nil, nil)
+		if !strings.Contains(c.writes.String(), "attestation: exporter channel binding unavailable") {
+			t.Fatalf("%s: response: %s", c.name, c.writes.String())
+		}
+		if attestationServed.Load() {
+			t.Fatalf("%s: a TLS leaf without an exporter made the gateway ready", c.name)
+		}
+	}
+	var response bytes.Buffer
+	if !serveAttestationContext(t.Context(), &response, []byte("leaf"), nil, []byte("nonce"), nil) {
+		t.Fatalf("response: %s", response.String())
+	}
+	if !attestationServed.Load() {
+		t.Fatal("a served attestation did not make the gateway ready")
+	}
+	// And through the route itself, with the exporter bound.
+	attestationServed.Store(false)
+	bound := &attestationExporterConn{
+		scriptedConn: newScriptedConn(request, []byte("leaf")),
+		exporter:     bytes.Repeat([]byte{0x42}, enclavetls.ExporterLength),
+	}
+	serveOne(context.Background(), bound, nil, nil, nil, []byte("devices"), nil, nil)
+	if !strings.HasPrefix(bound.writes.String(), "HTTP/1.1 200") || !attestationServed.Load() {
+		t.Fatalf("a bound attestation through the route did not make the gateway ready: %s", bound.writes.String())
 	}
 }

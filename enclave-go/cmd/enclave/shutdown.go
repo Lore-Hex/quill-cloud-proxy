@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -157,11 +158,62 @@ func serveWithDrain(ctx context.Context, listener net.Listener, handle func(cont
 	return acceptErr
 }
 
+// readinessPath is the one path of the health port that answers readiness;
+// every other path answers liveness. The gateway load balancer's health check
+// asks one of them (quill-router infra/gateway_lb.tf). The DNS reconciler
+// publishes the balancer only while it asks this one, and then judges only
+// the instances that check reports healthy (tools/reconcile-enclave-dns.py,
+// evaluate_balancer, P2 and P4): a new instance takes no balancer
+// connection, and is not judged, until it can attest
+// (docs/runbooks/gateway-balancer.md).
+const readinessPath = "/ready"
+
+// attestationServed latches once this process has served an attestation
+// document over its TLS listener (serveAttestationContext). That is the
+// evidence of readiness: the workload held a certificate for one of its API
+// names, completed a TLS handshake with it, and minted an attestation bound
+// to that connection. Nothing here dials the gateway or mints a token to find
+// out; the first success is normally the DNS reconciler's own probe of the
+// instance by its address, which every pass makes. It never clears: a later
+// failure is the reconciler's to find, and a readiness that came and went
+// with a stopped reconciler would empty the balancer.
+var attestationServed atomic.Bool
+
+func markAttestationServed() {
+	attestationServed.Store(true)
+}
+
+// shutdownHealthHandler answers the plaintext health port.
+//
+// Liveness, every path except readinessPath, is what it always was: 200 "ok"
+// while the workload accepts work, 503 "draining" once it has been told to
+// stop.
+//
+// Readiness, readinessPath: 503 "draining" once told to stop, as liveness;
+// before that 503 "starting" until this process has served an attestation
+// over TLS, and 200 "ready" from then on. "ready" is the body the balancer's
+// check is to require: an image from before this answer replies to every
+// path, this one included, with "ok", so such a check can never take an
+// older image for a ready one. "starting" does not contain it either.
 func shutdownHealthHandler(ctx context.Context) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return healthHandler(ctx, attestationServed.Load)
+}
+
+func healthHandler(ctx context.Context, ready func() bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, "draining\n")
+			return
+		}
+		if r.URL.Path == readinessPath {
+			if !ready() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "starting\n")
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ready\n")
 			return
 		}
 		w.WriteHeader(http.StatusOK)

@@ -286,6 +286,90 @@ func TestShutdownHealthFailsClosedDuringDrain(t *testing.T) {
 	}
 }
 
+func healthAnswer(t *testing.T, handler http.Handler, method, path string) (int, string) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(method, path, nil))
+	return recorder.Code, recorder.Body.String()
+}
+
+// Liveness is what the balancer's health check reads today and what every
+// image before readiness answers: it must not move.
+func TestLivenessAnswersEveryOtherPathAsBeforeReadyOrNot(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		handler := healthHandler(ctx, func() bool { return ready })
+		for _, path := range []string{"/", "/health", "/healthz", "/ready/", "/readyz", "/READY", "/x?ready=1"} {
+			if code, body := healthAnswer(t, handler, "GET", path); code != http.StatusOK || body != "ok\n" {
+				t.Fatalf("ready=%t %s = %d %q, want liveness 200 ok", ready, path, code, body)
+			}
+		}
+		cancel()
+		for _, path := range []string{"/", "/health", "/ready"} {
+			if code, body := healthAnswer(t, handler, "GET", path); code != http.StatusServiceUnavailable || body != "draining\n" {
+				t.Fatalf("ready=%t draining %s = %d %q", ready, path, code, body)
+			}
+		}
+	}
+}
+
+func TestReadinessWaitsForAnAttestationAndDrainsLikeLiveness(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var ready atomic.Bool
+	handler := healthHandler(ctx, ready.Load)
+	code, body := healthAnswer(t, handler, "GET", readinessPath)
+	if code != http.StatusServiceUnavailable || body != "starting\n" {
+		t.Fatalf("readiness before an attestation = %d %q", code, body)
+	}
+	// The balancer's check is to require "ready" in the body. Nothing a
+	// gateway that is not ready says, and nothing an older image says on
+	// this path (liveness, "ok"), may contain it.
+	for _, notReady := range []string{body, "ok\n", "draining\n"} {
+		if strings.Contains(notReady, "ready") {
+			t.Fatalf("a not-ready answer %q contains the readiness body", notReady)
+		}
+	}
+	if code, _ := healthAnswer(t, handler, "HEAD", readinessPath); code != http.StatusServiceUnavailable {
+		t.Fatalf("HEAD readiness before an attestation = %d", code)
+	}
+	ready.Store(true)
+	if code, body := healthAnswer(t, handler, "GET", readinessPath); code != http.StatusOK || body != "ready\n" {
+		t.Fatalf("readiness after an attestation = %d %q", code, body)
+	}
+	cancel()
+	if code, body := healthAnswer(t, handler, "GET", readinessPath); code != http.StatusServiceUnavailable || body != "draining\n" {
+		t.Fatalf("readiness while draining = %d %q", code, body)
+	}
+}
+
+func TestTheHealthPortReadsTheProcessWideAttestationLatch(t *testing.T) {
+	old := attestationServed.Load()
+	defer attestationServed.Store(old)
+	attestationServed.Store(false)
+	server := httptest.NewServer(shutdownHealthHandler(context.Background()))
+	defer server.Close()
+	get := func(path string) (int, string) {
+		response, err := server.Client().Get(server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		body, _ := io.ReadAll(response.Body)
+		return response.StatusCode, string(body)
+	}
+	if code, body := get(readinessPath); code != http.StatusServiceUnavailable || body != "starting\n" {
+		t.Fatalf("readiness before = %d %q", code, body)
+	}
+	if code, body := get("/"); code != http.StatusOK || body != "ok\n" {
+		t.Fatalf("liveness before = %d %q", code, body)
+	}
+	markAttestationServed()
+	if code, body := get(readinessPath); code != http.StatusOK || body != "ready\n" {
+		t.Fatalf("readiness after = %d %q", code, body)
+	}
+}
+
 func TestDrainAllowsRealSettlementAndHTTPResponseToFinish(t *testing.T) {
 	var settlementCalls atomic.Int32
 	billing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

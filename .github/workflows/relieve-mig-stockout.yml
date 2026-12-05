@@ -165,8 +165,8 @@ jobs:
             --set-drain-region "${REGION}" \
             --drain-origin rollout \
             --github-run-id "${GITHUB_RUN_ID}"
-          uv run --script tools/reconcile-enclave-dns.py --apply
-          python3 tools/sync-route53-api-aliases.py --apply
+          source tools/enclave-rollout-drain-lib.sh
+          reconcile_and_copy_backup_dns
           bash tools/wait-canonical-drained.sh "${REGION}"
 
       - name: Delete the VM in the zone
@@ -207,6 +207,11 @@ jobs:
           QUILL_PUBLISH_REGIONAL: "1"
           QUILL_REGIONAL_ZONE: quillrouter-com
           QUILL_REGIONAL_SUFFIX: quillrouter.com
+        # The copy runs after a cleanup that failed too, and so follows a
+        # withdrawal of the balancer's address: it copies a canonical record
+        # that lost it, or refuses one that is too small and takes the
+        # address out of the backup names (sync-route53-api-aliases.py,
+        # follow_withdrawal).
         run: |
           status=0
           bash tools/cleanup-enclave-rollout-drains.sh || status=$?

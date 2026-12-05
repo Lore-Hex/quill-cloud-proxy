@@ -274,7 +274,8 @@ def trust_html(release: dict[str, Any]) -> str:
       </div>
       <div class="panel warn">
         <h2>DNS Requirement</h2>
-        <p><code>api.trustedrouter.com</code> (and its <code>api.quillrouter.com</code> alias) must remain DNS-only or TCP-passthrough. TLS termination by a CDN would break the hosted-code trust claim because the prompt path certificate key must remain inside the measured workload.</p>
+        <p><code>api.trustedrouter.com</code> (and its <code>api.quillrouter.com</code> alias) must remain DNS-only or reach the gateway through a TCP relay that holds no key. TLS termination by a CDN would break the hosted-code trust claim because the prompt path certificate key must remain inside the measured workload.</p>
+        <p>An API name may resolve to Google Cloud&rsquo;s TCP proxy load balancer. It relays the TCP connection to a gateway instance, which a client verifies by attestation on each connection and the DNS reconciler checks on every pass. It holds no TLS key: TLS still terminates inside the measured workload, and the attestation still binds the certificate and the TLS exporter of the connection you are on. It prepends a PROXY protocol line, which the gateway accepts only from Google&rsquo;s proxy ranges, so the gateway sees the caller&rsquo;s address for its sign-in limiter.</p>
       </div>
     </section>
     <section class="grid" aria-label="Attested serving planes">

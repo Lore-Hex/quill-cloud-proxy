@@ -192,6 +192,9 @@ trap on_exit EXIT
 trap "trap '' TERM INT PIPE; exit 130" INT
 trap "trap '' TERM INT PIPE; exit 143" TERM
 
+# A pass that fails does not fail the roll, as it never has (every caller
+# runs this through rollout_step or `|| true`); only the copy after it can
+# (enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns_going_on).
 reconcile_dns() {
   local lock="${lock_dir}/dns-reconcile.lock"
   (
@@ -203,8 +206,7 @@ reconcile_dns() {
     QUILL_REGIONAL_ZONE=quillrouter-com \
     QUILL_REGIONAL_SUFFIX=quillrouter.com \
     QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS="${QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS:-}" \
-      uv run --script tools/reconcile-enclave-dns.py --apply
-    python3 tools/sync-route53-api-aliases.py --apply
+      reconcile_and_copy_backup_dns_going_on
   ) 9>"${lock}"
 }
 

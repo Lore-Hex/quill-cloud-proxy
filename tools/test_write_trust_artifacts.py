@@ -78,6 +78,37 @@ class TrustArtifactTests(unittest.TestCase):
                 self.assertIn("<strong>Use cosign 2.6.5 or later on 2.x, or 3.1.3 or later on 3.x.</strong>", page)
                 self.assertIn("security/advisories/GHSA-fx35-mq7g-6g98", page)
 
+    def test_both_static_pages_say_an_api_name_may_resolve_to_the_tcp_proxy(self) -> None:
+        # The gateway load balancer (quill-router docs/design/
+        # gateway-load-balancer.md): the page must be true in every setting of
+        # the DNS reconciler, `off` included, so it says "may".
+        release = trust.release_payload("abc123", NEW_REF, NEW)
+        pages = {
+            "generated": trust.trust_html(release),
+            "published": (SCRIPT.parent.parent / "trust-page/index.html").read_text(),
+        }
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                panel = page.split("<h2>DNS Requirement</h2>", 1)[1].split("</div>", 1)[0]
+                self.assertIn("An API name may resolve to Google Cloud&rsquo;s TCP proxy load balancer.", panel)
+                self.assertIn("relays the TCP connection to a gateway instance, which a client verifies by "
+                              "attestation on each connection and the DNS reconciler checks on every pass.", panel)
+                self.assertIn("It holds no TLS key: TLS still terminates inside the measured workload", panel)
+                # It relays to whatever instance it picks; attestation, not the
+                # balancer, is what makes that instance one to trust.
+                self.assertNotIn("attested gateway", panel)
+                self.assertIn("binds the certificate and the TLS exporter of the connection you are on", panel)
+                self.assertIn("It prepends a PROXY protocol line, which the gateway accepts only from "
+                              "Google&rsquo;s proxy ranges", panel)
+                self.assertIn("for its sign-in limiter", panel)
+                # The rule it qualifies still stands.
+                self.assertIn("TLS termination by a CDN would break the hosted-code trust claim", panel)
+                self.assertNotIn("TCP-passthrough", panel)
+                self.assertNotIn("will resolve", panel)
+                self.assertNotIn("&mdash;", panel)
+                self.assertNotIn("\u2014", panel)
+                self.assertIsNone(re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", panel))
+
     def test_current_release_accepts_only_target_digest(self) -> None:
         release = trust.release_payload("abc123", NEW_REF, NEW)
 

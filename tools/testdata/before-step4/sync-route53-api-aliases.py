@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Mirror attested canonical API membership into independent Route53 zones.
+
+Backup domains intentionally use direct A records rather than CNAMEs to a
+TrustedRouter or QuillRouter hostname. If either canonical domain is unavailable,
+existing clients can still resolve and connect to the attested enclave fleet.
+
+The GCP reconciler remains the health authority: it publishes only instances
+that pass live attestation. This script copies that already-gated IP set into
+Route53 and freezes the last-good records if the source is missing or too small.
+
+The reconciler has a setting that can publish the gateway load balancer's
+address under the canonical names (tools/reconcile-enclave-dns.py; `off` by
+default, in which case nothing here differs from before the balancer existed).
+A copy follows its source, so two things are handled here. One address is
+enough only when it is the balancer's, read by resource name at that moment:
+any other single address is still "too small". And the balancer's address is
+never printed: with the setting on, or unreadable, addresses are redacted or
+replaced by a count.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import subprocess
+import sys
+import time
+from typing import Any, NamedTuple
+
+import gcp_gateway_balancer as balancer
+from cloud_dns_records import record_ips
+
+PROJECT = "quill-cloud-proxy"
+SOURCE_ZONE = "trustedrouter-com"
+SOURCE_RECORD = "api.trustedrouter.com."
+CONFIDENTIAL_SOURCE_RECORD = "api.confidential.trustedrouter.com."
+TRUSTED_SOURCE_RECORD = "api.trusted.trustedrouter.com."
+POLICY_SOURCES = {CONFIDENTIAL_SOURCE_RECORD, TRUSTED_SOURCE_RECORD}
+TTL = 60
+MIN_HEALTHY = 2
+
+
+class AliasRecord(NamedTuple):
+    zone_id: str
+    name: str
+    source: str = SOURCE_RECORD
+
+
+ALIASES = (
+    AliasRecord("Z09662142UE0IQL51B13V", "api.confidential.allyrouter.com.", CONFIDENTIAL_SOURCE_RECORD),
+    AliasRecord("Z00893363GIOMU7Z8647K", "api.confidential.uptimerouter.com.", CONFIDENTIAL_SOURCE_RECORD),
+    AliasRecord("Z09662142UE0IQL51B13V", "api.allyrouter.com."),
+    AliasRecord("Z00893363GIOMU7Z8647K", "api.uptimerouter.com."),
+    AliasRecord("Z09662142UE0IQL51B13V", "api.trusted.allyrouter.com.", TRUSTED_SOURCE_RECORD),
+    AliasRecord("Z00893363GIOMU7Z8647K", "api.trusted.uptimerouter.com.", TRUSTED_SOURCE_RECORD),
+)
+
+
+def run_json(command: list[str]) -> Any:
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "no command output").strip()
+        operation = " ".join(command[:3])
+        raise RuntimeError(
+            f"{operation} failed with exit {exc.returncode}: {detail}"
+        ) from exc
+    try:
+        return json.loads(result.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        operation = " ".join(command[:3])
+        raise RuntimeError(f"{operation} returned invalid JSON") from exc
+
+
+def normalized_ipv4(
+    values: list[object],
+    *,
+    minimum: int = MIN_HEALTHY,
+) -> list[str]:
+    addresses: set[str] = set()
+    for value in values:
+        try:
+            address = ipaddress.ip_address(str(value).strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid API address: {value!r}") from exc
+        if address.version != 4 or address.is_private or address.is_loopback:
+            raise ValueError(f"API address must be public IPv4: {address}")
+        addresses.add(str(address))
+    result = sorted(addresses, key=lambda value: int(ipaddress.ip_address(value)))
+    if len(result) < minimum:
+        raise ValueError(
+            f"only {len(result)} healthy API addresses; refusing to replace last-good DNS"
+        )
+    return result
+
+
+class BalancerView(NamedTuple):
+    # The balancer's address, when the reconciler's setting may publish it.
+    address: str | None
+    # False when it may be published and could not be read: no address is
+    # printed then, because any one of them could be the balancer's.
+    printable: bool
+
+
+_NO_BALANCER = BalancerView(None, True)
+_VIEW: list[BalancerView] = []
+
+
+def _read_json_with_retries(command: list[str], attempts: int = 3) -> Any:
+    for attempt in range(1, attempts + 1):
+        try:
+            return run_json(command)
+        except RuntimeError:
+            if attempt == attempts:
+                raise
+            time.sleep(float(attempt))
+
+
+def _read_balancer_view() -> BalancerView:
+    mode: str | None
+    try:
+        rows = _read_json_with_retries(
+            ["gcloud", "dns", "record-sets", "list", "--project", PROJECT,
+             "--zone", SOURCE_ZONE, "--name", balancer.STATE_RECORD,
+             "--type", "TXT", "--format=json"]
+        )
+        values = [
+            str(value)
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and row.get("name") == balancer.STATE_RECORD
+            for value in row.get("rrdatas", [])
+        ]
+        if len(values) > 1:
+            raise ValueError("the drain record holds more than one value")
+        mode = balancer.split_state_payload(values[0].strip().strip('"'))[0] if values else "off"
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        mode = None
+    if mode == "off":
+        return _NO_BALANCER
+    try:
+        described = _read_json_with_retries(
+            ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
+             "--global", "--project", PROJECT, "--format=json"]
+        )
+        value = described.get("address") if isinstance(described, dict) else None
+        address = ipaddress.ip_address(str(value))
+        if address.version != 4:
+            raise ValueError("the balancer's address is not IPv4")
+        return BalancerView(str(address), True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return BalancerView(None, False)
+
+
+def balancer_view() -> BalancerView:
+    """Read once per run, by the first source read."""
+    if not _VIEW:
+        _VIEW.append(_read_balancer_view())
+    return _VIEW[0]
+
+
+def shown(ips: list[str]) -> str:
+    """An address list as it may be printed."""
+    view = _VIEW[0] if _VIEW else _NO_BALANCER
+    if not view.printable:
+        return f"<{len(ips)} address(es)>"
+    return balancer.redact(str(ips), view.address)
+
+
+def source_ips(record: str = SOURCE_RECORD) -> list[str]:
+    view = balancer_view()
+    rows = run_json(
+        [
+            "gcloud",
+            "dns",
+            "record-sets",
+            "list",
+            "--project",
+            PROJECT,
+            "--zone",
+            SOURCE_ZONE,
+            "--name",
+            record,
+            "--type",
+            "A",
+            "--format=json",
+        ]
+    )
+    if not isinstance(rows, list):
+        raise ValueError("canonical DNS query returned a non-list response")
+    for row in rows:
+        if (
+            isinstance(row, dict)
+            and row.get("name") == record
+            and row.get("type") == "A"
+        ):
+            # Copy the complete attested membership, not one GEO location.
+            # Independent Route53 backups intentionally remain flat A records.
+            values = record_ips(row)
+            minimum = 0 if record in POLICY_SOURCES else MIN_HEALTHY
+            # The balancer alone is enough: the reconciler publishes it only
+            # with MIN_HEALTHY attested instances behind it. Any other single
+            # address is one instance, and still refused.
+            if view.address is not None and {str(value).strip() for value in values} == {view.address}:
+                minimum = 1
+            return normalized_ipv4(values, minimum=minimum)
+    if record in POLICY_SOURCES:
+        return []
+    raise ValueError(f"canonical A record {record} was not found")
+
+
+def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str, Any] | None:
+    payload = run_json(
+        [
+            "aws",
+            "route53",
+            "list-resource-record-sets",
+            "--hosted-zone-id",
+            alias.zone_id,
+            "--start-record-name",
+            alias.name,
+            "--start-record-type",
+            record_type,
+            "--max-items",
+            "1",
+            "--output",
+            "json",
+        ]
+    )
+    rows = payload.get("ResourceRecordSets", []) if isinstance(payload, dict) else []
+    if not rows or not isinstance(rows[0], dict):
+        return None
+    row = rows[0]
+    if row.get("Name") != alias.name or row.get("Type") != record_type:
+        return None
+    return row
+
+
+def current_alias_ips(alias: AliasRecord) -> list[str]:
+    row = current_alias_record(alias)
+    if row is None:
+        return []
+    resources = row.get("ResourceRecords", [])
+    if not isinstance(resources, list):
+        return []
+    values = [item.get("Value") for item in resources if isinstance(item, dict)]
+    return normalized_ipv4(values, minimum=0) if values else []
+
+
+def change_batch(alias: AliasRecord, ips: list[str]) -> dict[str, object]:
+    return {
+        "Comment": "Mirror attested TrustedRouter gateway membership",
+        "Changes": [
+            {
+                "Action": "UPSERT",
+                "ResourceRecordSet": {
+                    "Name": alias.name,
+                    "Type": "A",
+                    "TTL": TTL,
+                    "ResourceRecords": [{"Value": ip} for ip in ips],
+                },
+            }
+        ],
+    }
+
+
+def apply_alias(alias: AliasRecord, ips: list[str]) -> str:
+    if ips:
+        batch = change_batch(alias, ips)
+    else:
+        if alias.source not in POLICY_SOURCES:
+            raise ValueError("refusing to delete ordinary API alias")
+        current = current_alias_record(alias)
+        if current is None:
+            return "already absent"
+        batch = {"Comment": "Remove unqualified confidential API membership",
+                 "Changes": [{"Action": "DELETE", "ResourceRecordSet": current}]}
+    payload = run_json(
+        [
+            "aws",
+            "route53",
+            "change-resource-record-sets",
+            "--hosted-zone-id",
+            alias.zone_id,
+            "--change-batch",
+            json.dumps(batch, separators=(",", ":")),
+            "--output",
+            "json",
+        ]
+    )
+    change = payload.get("ChangeInfo", {}) if isinstance(payload, dict) else {}
+    change_id = change.get("Id") if isinstance(change, dict) else None
+    if not isinstance(change_id, str) or not change_id:
+        raise RuntimeError(f"Route53 did not return a change ID for {alias.name}")
+    return change_id
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="apply Route53 updates; otherwise report drift only",
+    )
+    return parser.parse_args()
+
+
+def provision_confidential_challenge_delegations(*, apply: bool) -> None:
+    for alias in ALIASES:
+        if alias.source not in POLICY_SOURCES:
+            continue
+        tier = "trusted" if alias.source == TRUSTED_SOURCE_RECORD else "confidential"
+        owner = alias.name.removeprefix(f"api.{tier}.").removesuffix(".com.")
+        name = "_acme-challenge." + alias.name
+        target = f"_acme-challenge.api-{tier}-{owner}.trustedrouter.com."
+        current = current_alias_record(AliasRecord(alias.zone_id, name), "CNAME")
+        if current and current.get("ResourceRecords") == [{"Value": target}]:
+            continue
+        if current and tier == "trusted":
+            raise ValueError(f"refusing to overwrite unrelated challenge delegation: {name}")
+        if apply:
+            run_json([
+                "aws", "route53", "change-resource-record-sets", "--hosted-zone-id", alias.zone_id,
+                "--change-batch", json.dumps({"Comment": "Enclave DNS-01 certificate delegation",
+                    "Changes": [{"Action": "CREATE" if tier == "trusted" else "UPSERT", "ResourceRecordSet": {
+                        "Name": name, "Type": "CNAME", "TTL": TTL,
+                        "ResourceRecords": [{"Value": target}],
+                    }}]}), "--output", "json",
+            ])
+        print(f"certificate delegation {name} -> {target} ({'applied' if apply else 'dry run'})")
+
+
+def main() -> int:
+    args = parse_args()
+    delegation_failed = False
+    try:
+        provision_confidential_challenge_delegations(apply=args.apply)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        delegation_failed = True
+        print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
+    sources: dict[str, list[str]] = {}
+    changed = False
+    for alias in ALIASES:
+        if alias.source not in sources:
+            sources[alias.source] = source_ips(alias.source)
+        ips = sources[alias.source]
+        current = current_alias_ips(alias)
+        if current == ips:
+            print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
+            continue
+        changed = True
+        print(f"{alias.name} {shown(current)} -> {shown(ips)}")
+        if args.apply:
+            change_id = apply_alias(alias, ips)
+            print(f"{alias.name} update submitted: {change_id}")
+    if changed and not args.apply:
+        print("dry run only; pass --apply to update Route53")
+    return 1 if delegation_failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

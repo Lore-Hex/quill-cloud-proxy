@@ -69,9 +69,14 @@ jobs:
           QUILL_PUBLISH_REGIONAL: "1"
           QUILL_REGIONAL_ZONE: quillrouter-com
           QUILL_REGIONAL_SUFFIX: quillrouter.com
+        # A pass that fails copies nothing to the backup domains, but the
+        # balancer's address still follows the canonical record out of them:
+        # below the floor, or after the B7 emergency, the pass takes it out
+        # of the canonical record and then fails (docs/runbooks/
+        # gateway-balancer.md, "Below the floor"). The step still fails.
         run: |
-          uv run --script tools/reconcile-enclave-dns.py --apply
-          python3 tools/sync-route53-api-aliases.py --apply
+          source tools/enclave-rollout-drain-lib.sh
+          reconcile_and_copy_backup_dns
 
       - name: Verify canonical and permanent compatibility hostnames
         run: |

@@ -10,9 +10,11 @@ API name resolves to it is the DNS reconciler's setting
 it. With `off` no name points at the balancer and nothing here is called by a
 reconcile pass.
 
-This module holds every read of the balancer, the two probes of its path, and
-the one change the tooling makes to it (a backend's capacity). Standard library
-only: the reconciler's image carries it (tools/Dockerfile.reconciler).
+This module holds every read of the balancer (its health check included), the
+one read of the gateway groups a pass needs beside it (which instances a group is removing), the two
+probes of its path, and the one change the tooling makes to it (a backend's
+capacity). Standard library only: the reconciler's image carries it
+(tools/Dockerfile.reconciler).
 
 THE ADDRESS IS NEVER PRINTED. It is read at run time by resource name and
 handed to callers as a value; no function here logs it, and callers pass
@@ -73,6 +75,22 @@ _GROUP_URL = re.compile(
     r"/regions/(?P<region>" + _NAME + r")/instanceGroups/(?P<group>" + _NAME + r")$"
 )
 _INSTANCE_URL = re.compile(r"/instances/(?P<name>" + _NAME + r")$")
+_HEALTH_CHECK_URL = re.compile(r"/global/healthChecks/(?P<name>" + _NAME + r")$")
+# The gateway's health port (deploy-gcp-mig.sh HEALTH_PORT). Every path but
+# READINESS_PATH answers liveness: 200 "ok" from the moment the workload
+# accepts work. READINESS_PATH answers 200 with READINESS_RESPONSE in the body
+# only after the workload has served an attestation over its TLS listener
+# (enclave-go cmd/enclave/shutdown.go), and 503 before that and while
+# draining. An image from before readiness answers READINESS_PATH as
+# liveness, "ok", which a check that requires READINESS_RESPONSE refuses.
+HEALTH_PORT = 8081
+READINESS_PATH = "/ready"
+READINESS_RESPONSE = "ready"
+# A managed instance group's actions under which an instance leaves the
+# group: the balancer gives it no new connection (the group drains it first,
+# or with draining 0 removes it at once), and it is about to stop answering
+# on its own address, or to stop being a gateway the group answers for.
+LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING"})
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REDACTED = "<balancer>"
 
@@ -278,6 +296,67 @@ def health() -> dict[str, list[tuple[str, str]]]:
             members.append((named.group("name"), state))
         by_region[match.group("region")] = members
     return by_region
+
+
+def health_check_requires_readiness(service: dict) -> bool:
+    """Does the balancer send to an instance only once it can attest?
+
+    True only when the backend service names exactly one health check, and
+    that check is HTTP on HEALTH_PORT, asks READINESS_PATH, requires
+    READINESS_RESPONSE in the body and sends no PROXY header. Anything else,
+    the liveness check of today included, is False: under it a new instance
+    is reported healthy, and sent connections, before it can attest. What
+    cannot be read raises.
+    """
+    checks = service.get("healthChecks")
+    if not isinstance(checks, list) or len(checks) != 1 or not isinstance(checks[0], str):
+        raise Unreadable("the backend service does not name exactly one health check")
+    match = _HEALTH_CHECK_URL.search(checks[0])
+    if match is None:
+        raise Unreadable("the backend service's health check is not a global health check")
+    name = match.group("name")
+    described = gcloud_json(["compute", "health-checks", "describe", name, "--global"])
+    if not isinstance(described, dict) or described.get("name") != name:
+        raise Unreadable(f"health check {name} could not be read")
+    http = described.get("httpHealthCheck")
+    if described.get("type") != "HTTP" or not isinstance(http, dict):
+        return False
+    return (
+        http.get("port") == HEALTH_PORT
+        and http.get("portSpecification", "USE_FIXED_PORT") == "USE_FIXED_PORT"
+        and http.get("requestPath") == READINESS_PATH
+        and http.get("response") == READINESS_RESPONSE
+        and http.get("proxyHeader", "NONE") == "NONE"
+    )
+
+
+def instances_leaving(groups: dict[str, str]) -> set[str]:
+    """Names of the instances that these groups are deleting or abandoning.
+
+    `groups` is region -> managed instance group. One read per group. An
+    instance under one of LEAVING_ACTIONS takes no new balancer connection
+    and is about to stop answering on its own address. Raises Unreadable if
+    a group cannot be read, or names an instance or an action it cannot be
+    understood to: no answer is taken as "nothing is leaving".
+    """
+    leaving: set[str] = set()
+    for region, group in sorted(groups.items()):
+        listed = gcloud_json(
+            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region]
+        )
+        if listed is None:
+            listed = []
+        if not isinstance(listed, list):
+            raise Unreadable(f"the instances of {group} could not be listed")
+        for entry in listed:
+            url = entry.get("instance") if isinstance(entry, dict) else None
+            named = _INSTANCE_URL.search(url) if isinstance(url, str) else None
+            action = entry.get("currentAction") if isinstance(entry, dict) else None
+            if named is None or not isinstance(action, str) or not action:
+                raise Unreadable(f"an instance of {group} names no instance or action")
+            if action in LEAVING_ACTIONS:
+                leaving.add(named.group("name"))
+    return leaving
 
 
 def require_proxies_write_the_line() -> None:

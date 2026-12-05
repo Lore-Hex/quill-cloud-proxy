@@ -831,6 +831,9 @@ func serveAttestationContext(ctx context.Context, conn io.Writer, leafDER, devic
 		writePublicError(conn, 500, "attestation: "+err.Error())
 		return false
 	}
+	// A certificate for this connection's name and a document bound to it:
+	// the health port's readiness answer turns to 200 from here on.
+	markAttestationServed()
 	fmt.Fprintf(conn,
 		"HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nContent-Length: %d\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: %s\r\n\r\n",
 		len(doc), responseConnection(conn))

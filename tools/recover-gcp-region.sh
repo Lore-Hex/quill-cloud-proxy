@@ -114,6 +114,10 @@ on_exit() {
     fi
     update_drain set rollout >/dev/null 2>&1 || true
     reconcile_gcp_dns >/dev/null 2>&1 || true
+    # Whatever failed, a pass may have taken the balancer's address out of
+    # the canonical record, and no copy follows a failure here: the backup
+    # domains are only checked for that address.
+    with_wave_dns_lock follow_backup_dns_withdrawal || true
   fi
   exit "${status}"
 }

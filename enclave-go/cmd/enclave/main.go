@@ -640,7 +640,8 @@ func main() {
 }
 
 // startHealthListener binds a plaintext HTTP liveness endpoint on the given
-// port and serves 200 while accepting work, or 503 during shutdown. It runs in its own goroutine so it never
+// port and serves 200 while accepting work, or 503 during shutdown, and a
+// readiness answer on /ready (shutdownHealthHandler). It runs in its own goroutine so it never
 // blocks the main serve loop. The endpoint returns no request-derived or
 // secret data (no prompt logging, no attestation) — it exists solely so the
 // load balancer can health-check the instance without traversing the TLS

@@ -88,6 +88,11 @@ class Balancer:
         self.health_error: Exception | None = None
         self.service_error: Exception | None = None
         self.capacity_error: Exception | None = None
+        # What the groups say they are deleting or abandoning, and whether the
+        # health check is the gateway's readiness answer (quill-router's switch).
+        self.leaving: object = set()
+        self.readiness: object = True
+        self.leaving_asked: list[dict] = []
         self.calls: list[tuple] = []
 
     def service(self) -> dict:
@@ -129,6 +134,9 @@ class Balancer:
             "spoof_handshake": lambda address, host: self._value("spoof", self.spoof),
             "control_handshake": lambda address, host: self._value("control", self.control),
             "set_capacity": self._set_capacity,
+            "instances_leaving": lambda groups: (self.leaving_asked.append(dict(groups)),
+                                                 self._value("leaving", self.leaving))[1],
+            "health_check_requires_readiness": lambda service: self._value("readiness", self.readiness),
         }
         with contextlib.ExitStack() as stack:
             for name, fake in fakes.items():
@@ -142,7 +150,8 @@ def untouched() -> contextlib.ExitStack:
     stack = contextlib.ExitStack()
     for name in ("address", "backend_service", "backends", "health", "capable_digests",
                  "require_proxies_write_the_line", "spoof_handshake", "control_handshake",
-                 "set_capacity", "current_mode", "gcloud_json", "_run"):
+                 "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving",
+                 "health_check_requires_readiness"):
         stack.enter_context(mock.patch.object(
             balancer, name, side_effect=AssertionError(f"off touched balancer.{name}")))
     return stack
@@ -268,6 +277,12 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
             "initial_dns": {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, EAST]}
                             for name in (CANONICAL, MIRROR)}},
         "four regions": {"pending": frozenset(), "serving": FOUR_REGIONS},
+        # The paths the balancer's new-instance and leaving rules sit beside:
+        # with `off`, an instance that does not attest and a region of four
+        # that loses one are what they always were, and no group is read.
+        "one instance that does not attest": {"pending": frozenset(), "unhealthy": (EAST,), "minimum": 1},
+        "four regions, one not attesting": {"pending": frozenset(), "serving": FOUR_REGIONS,
+                                            "unhealthy": (WEST,)},
     }
     FIELDS = ("code", "log", "writes", "commands", "changes", "dns", "a_reads", "drain_reads",
               "finished", "confidential")
@@ -456,6 +471,18 @@ class WithdrawnTests(unittest.TestCase):
         fake = Balancer()
         fake.marker = False
         self.assert_withdrawn(fake, "not marked as one whose backends Terraform leaves alone")
+
+    def test_p2_the_health_check_must_be_the_readiness_answer(self) -> None:
+        # Under liveness a new instance is reported HEALTHY, and sent
+        # connections, before it can attest, so nothing is published.
+        fake = Balancer()
+        fake.readiness = False
+        result = self.assert_withdrawn(fake, "the balancer's health check is not the gateway's readiness answer "
+                                             "(HTTP on 8081, path /ready, response 'ready')")
+        self.assertIn(("readiness",), fake.calls)
+        fake = Balancer()
+        fake.readiness = balancer.Unreadable("health check tr-gateway-liveness could not be read")
+        self.assert_withdrawn(fake, "health check tr-gateway-liveness could not be read")
 
     def test_p3_backends_must_be_inventory_groups_with_a_readable_capacity(self) -> None:
         fake = Balancer()
@@ -836,6 +863,210 @@ class DerivedNameTests(PublisherTests):
             reconciler.reconcile_nyte(healthy, "sha256:new", apply=True, publisher=publisher)
         self.assertEqual(writes, {"api.nytokenexchange.com.": [ADDRESS],
                                   "api.confidential.nytokenexchange.com.": [CENTRAL, EAST]})
+
+
+def four_regions() -> Balancer:
+    """Every region a backend at capacity 1, one attested instance each, all healthy."""
+    fake = Balancer()
+    fake.capacities["us-west1"] = 1.0
+    fake.members["us-west1"] = [("west", "HEALTHY")]
+    return fake
+
+
+class LeavingTests(unittest.TestCase):
+    """Instances a group is deleting or abandoning (step 5, "Scale-in and the
+    per-region names"): with the setting on they leave every name and are no
+    balancer target; with `off` no group is read."""
+
+    def test_a_leaving_instance_leaves_every_name_the_regional_one_included(self) -> None:
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, WEST, ADDRESS]))
+        self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, WEST, ADDRESS]))
+        self.assertNotIn("api-us-east4.quillrouter.com.", result.writes)
+        self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+        self.assertIn("reconcile: leaving out ['east']: their group is deleting or abandoning them", result.log)
+        self.assertIn("east in us-east4 is leaving its group", result.log)
+        # The derived names are handed the same set.
+        self.assertEqual(sorted(result.confidential), sorted([CENTRAL, WEST]))
+        # Only the groups of regions with an instance found by address are read.
+        self.assertEqual(fake.leaving_asked, [{
+            "us-central1": "quill-enclave-mig-us", "us-east4": "quill-enclave-mig-useast4",
+            "us-west1": "quill-enclave-mig-uswest1"}])
+
+    def test_a_leaving_instance_no_longer_sent_to_need_not_attest(self) -> None:
+        # Shutting down, it no longer attests, and the balancer no longer
+        # reports it healthy.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        fake.members["us-east4"] = [("east", "UNHEALTHY")]
+        result = run_pass("only", fake, serving=FOUR_REGIONS, unhealthy=(EAST,))
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+        self.assertNotIn("BALANCER WITHDRAWN", result.log)
+        self.assertIn("east in us-east4 is leaving its group (deleting or abandoning; UNHEALTHY)", result.log)
+
+    def test_a_leaving_instance_still_reported_healthy_must_have_attested(self) -> None:
+        # The balancer may still send it connections: it is judged.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS, unhealthy=(EAST,))
+        self.assertIn("balancer target east in us-east4 is leaving its group, the balancer still "
+                      "reports it HEALTHY, and it did not attest", result.log)
+        self.assertIn("BALANCER WITHDRAWN (setting only)", result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, WEST]))
+        # Attested, it withdraws nothing; it is still no target.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        with fake.installed(), contextlib.redirect_stderr(io.StringIO()):
+            verdict = reconciler.evaluate_balancer(
+                [({"name": n, "region": r, "ip": ip, "zone": f"{r}-a"}, True)
+                 for n, r, ip in (("central", "us-central1", CENTRAL), ("east", "us-east4", EAST),
+                                  ("west", "us-west1", WEST))],
+                [DIGEST], set(), frozenset({"east"}))
+        self.assertTrue(verdict.eligible, verdict.reasons)
+        self.assertEqual([inst["name"] for inst in verdict.targets], ["central", "west"])
+
+    def test_a_leaving_target_does_not_count_toward_the_healthy_floor(self) -> None:
+        fake = four_regions()
+        fake.capacities["us-west1"] = 0.0  # west serves by address only
+        fake.leaving = {"east"}
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS)
+        self.assertIn("only 1 attested, healthy instance(s) stand behind the balancer", result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, WEST]))
+
+    def test_groups_that_cannot_be_read_leave_nothing_out(self) -> None:
+        fake = four_regions()
+        fake.leaving = balancer.Unreadable("gcloud compute instance-groups managed failed after 3 attempts")
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
+        self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
+        self.assertIn("could not read which instances their groups are deleting", result.log)
+        # And every listed instance must attest, as it always had to.
+        fake = four_regions()
+        fake.leaving = balancer.Unreadable("unreadable")
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, unhealthy=(EAST,))
+        self.assertIn("balancer target east in us-east4 does not attest", result.log)
+
+    def test_with_the_setting_off_no_group_is_read_and_nothing_is_left_out(self) -> None:
+        with untouched():
+            result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST]))
+        self.assertNotIn("leaving", result.log)
+
+
+class SentToTests(unittest.TestCase):
+    """P4 judges the instances the balancer sends to: those it reports HEALTHY.
+
+    A new instance answers its health check before it can attest (step 4,
+    "Liveness answers before a VM can attest"; step 5, "Scale-out and the
+    pass"). Listed and not HEALTHY, it gets no connection, so if it did not
+    attest it is neither a failure nor counted."""
+
+    def published(self, result) -> None:
+        self.assertEqual(result.code, 0, result.log)
+        self.assertNotIn("BALANCER WITHDRAWN", result.log)
+        self.assertIn(ADDRESS, result.writes[CANONICAL])
+
+    def withdrawn(self, result, reason: str) -> None:
+        self.assertIn("BALANCER WITHDRAWN (setting mixed)", result.log)
+        self.assertIn(reason, result.log)
+        self.assertNotIn(ADDRESS, result.writes[CANONICAL])
+
+    def test_a_new_instance_not_running_yet_keeps_the_balancer_published(self) -> None:
+        for state in ("UNHEALTHY", "UNKNOWN", "DRAINING"):
+            with self.subTest(state=state):
+                fake = four_regions()
+                fake.members["us-east4"].append(("fresh", state))
+                result = run_pass("mixed", fake, serving=FOUR_REGIONS)
+                self.published(result)
+                self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
+                self.assertIn(f"reconcile: balancer: fresh in us-east4 did not attest, and the balancer "
+                              f"reports it {state} and sends it nothing; it is not judged this pass", result.log)
+                self.assertIn("reconcile: balancer setting is mixed; verified with 3 attested instance(s) behind "
+                              "it; 1 listed instance(s) that the balancer sends nothing and that did not attest: "
+                              "fresh in us-east4", result.log)
+
+    def test_a_running_instance_not_ready_to_attest_keeps_the_balancer_published(self) -> None:
+        fake = four_regions()
+        fake.members["us-east4"] = [("east", "UNHEALTHY")]
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, unhealthy=(EAST,))
+        self.published(result)
+        # Not attested, so under no name by its own address either.
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, WEST, ADDRESS]))
+
+    def test_a_healthy_instance_that_fails_attestation_still_withdraws(self) -> None:
+        result = run_pass("mixed", four_regions(), serving=FOUR_REGIONS, unhealthy=(EAST,))
+        self.withdrawn(result, "balancer target east in us-east4 does not attest")
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, WEST]))
+        fake = four_regions()
+        fake.members["us-east4"].append(("stranger", "HEALTHY"))
+        self.withdrawn(run_pass("mixed", fake, serving=FOUR_REGIONS),
+                       "balancer target stranger in us-east4 was not reached by address")
+
+    def test_health_that_cannot_be_read_still_withdraws(self) -> None:
+        fake = four_regions()
+        fake.health_error = balancer.Unreadable("the health listing was not a list")
+        self.withdrawn(run_pass("mixed", fake, serving=FOUR_REGIONS), "the health listing was not a list")
+        fake = four_regions()
+        del fake.members["us-west1"]
+        self.withdrawn(run_pass("mixed", fake, serving=FOUR_REGIONS),
+                       "the balancer reported no health for us-west1's backend")
+
+    def test_the_healthy_minimum_counts_only_healthy_attested_instances(self) -> None:
+        # One healthy and attested; one attested but unhealthy; one healthy
+        # in name only (it did not attest, so it withdraws on its own); and
+        # unhealthy ones that did not attest. Only the first counts.
+        fake = four_regions()
+        fake.members["us-east4"] = [("east", "UNHEALTHY"), ("fresh", "UNHEALTHY")]
+        fake.members["us-west1"] = [("west", "UNHEALTHY"), ("other", "UNKNOWN")]
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS)
+        self.withdrawn(result, "only 1 attested, healthy instance(s) stand behind the balancer")
+        # The same with a second healthy, attested instance is published.
+        fake.members["us-west1"] = [("west", "HEALTHY"), ("other", "UNKNOWN")]
+        self.published(run_pass("mixed", fake, serving=FOUR_REGIONS))
+
+    def test_an_attested_instance_is_a_target_whatever_its_health(self) -> None:
+        # So a name it does not qualify for keeps instance addresses (Q1).
+        fake = four_regions()
+        fake.members["us-west1"] = [("west", "UNHEALTHY")]
+        with fake.installed(), contextlib.redirect_stderr(io.StringIO()):
+            verdict = reconciler.evaluate_balancer(
+                [({"name": n, "region": r, "ip": ip, "zone": f"{r}-a"}, True)
+                 for n, r, ip in (("central", "us-central1", CENTRAL), ("east", "us-east4", EAST),
+                                  ("west", "us-west1", WEST))],
+                [DIGEST], set())
+        self.assertTrue(verdict.eligible, verdict.reasons)
+        self.assertEqual([inst["name"] for inst in verdict.targets], ["central", "east", "west"])
+        self.assertEqual(verdict.unsent, ())
+
+    def test_the_status_flag_and_the_mode_workflow_judge_the_same_way(self) -> None:
+        fake = four_regions()
+        fake.members["us-east4"].append(("fresh", "UNHEALTHY"))
+        with fake.installed(), \
+                mock.patch.object(reconciler, "trust_digests", return_value=[DIGEST]), \
+                mock.patch.object(reconciler, "discover_instances", return_value=[
+                    {"name": "central", "zone": "us-central1-a", "region": "us-central1", "ip": CENTRAL},
+                    {"name": "east", "zone": "us-east4-b", "region": "us-east4", "ip": EAST},
+                    {"name": "west", "zone": "us-west1-a", "region": "us-west1", "ip": WEST}]), \
+                mock.patch.object(reconciler, "attest", return_value=True), \
+                mock.patch.object(reconciler, "persistent_drains", return_value={}), \
+                mock.patch.object(reconciler, "GCP_ENCLAVE_REGIONS", FOUR_REGIONS), \
+                mock.patch.object(reconciler, "GCP_ENCLAVE_PENDING_REGIONS", frozenset()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            publisher = reconciler.assess_balancer("mixed")
+        self.assertTrue(publisher.eligible, publisher.withdrawn)
+        self.assertEqual(publisher.verdict.unsent, ("fresh in us-east4",))
+        self.assertEqual(fake.leaving_asked[0].keys(), {"us-central1", "us-east4", "us-west1"})
+
+    def test_with_the_setting_off_nothing_is_judged_at_all(self) -> None:
+        with untouched():
+            result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS, unhealthy=(EAST,))
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, WEST]))
+        self.assertNotIn("balancer", result.log.lower().replace("load balancer", ""))
 
 
 class DrainFlagTests(unittest.TestCase):
@@ -1255,6 +1486,11 @@ class SetModeTests(unittest.TestCase):
         code, events, _ = self.set_mode("only", override_only=True, eligible=False)
         self.assertEqual(code, 1)
         self.assertFalse([event for event in events if event[0] == "txt"])
+        liveness = Balancer()
+        liveness.readiness = False
+        code, events, log = self.set_mode("only", override_only=True, fake=liveness)
+        self.assertEqual((code, events), (1, []))
+        self.assertIn("not the gateway's readiness answer", log)
 
     def test_mixed_normalizes_capacities_verifies_and_then_writes(self) -> None:
         fake = Balancer()
@@ -1275,7 +1511,13 @@ class SetModeTests(unittest.TestCase):
         no_marker.marker = False
         unreadable = Balancer()
         unreadable.service_error = balancer.Unreadable("backend service could not be read")
+        liveness = Balancer()
+        liveness.readiness = False
+        unreadable_check = Balancer()
+        unreadable_check.readiness = balancer.Unreadable("health check tr-gateway-liveness could not be read")
         cases = {
+            "the balancer's health check is not the gateway's readiness answer": {"fake": liveness},
+            "health check tr-gateway-liveness could not be read": {"fake": unreadable_check},
             "a rollout drain is set for ['us-east4']": {"drains": {"us-east4": "rollout:7"}},
             "GEO routing is on": {"geo": True},
             "not marked as one whose backends Terraform leaves alone": {"fake": no_marker},
@@ -1580,7 +1822,8 @@ class WiringTests(unittest.TestCase):
                      "tools/tag-proxy-line-image.sh", "tools/test_reconcile_balancer.py",
                      "tools/test_gcp_gateway_balancer.py", "tools/tests/test-gcp-mig-autoscaler.sh",
                      "tools/test_balancer_off_is_today.py", "tools/test_sync_route53_balancer.py",
-                     "tools/testdata/balancer-off/**", "tools/testdata/before-balancer/**"):
+                     "tools/testdata/balancer-off/**", "tools/testdata/before-balancer/**",
+                     "tools/testdata/before-step4/**"):
             self.assertIn(f'      - "{path}"\n', deploy)
         # The rollout's own test job runs every suite of this tooling before
         # anything is built, the comparison with the tooling from before the
@@ -1634,7 +1877,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("        if: ${{ (failure() || cancelled()) && inputs.mode != 'off' && "
                       "(steps.set.outcome == 'success' || steps.set.outcome == 'cancelled') }}\n", revert)
         self.assertEqual(revert.count("\n      - "), 0)  # the last step
-        self.assertLess(revert.index("--set-balancer-mode off"), revert.index("reconcile-enclave-dns.py --apply"))
+        self.assertLess(revert.index("--set-balancer-mode off"), revert.index("reconcile_and_copy_backup_dns"))
         # Every step has a limit, and the job's own is more than their sum, so
         # the job's limit cannot end the run before that last step has run.
         steps = re.findall(r"^      - (?:name|uses): .*\n(?:(?!      - )(?:.*\n))*", mode, re.MULTILINE)

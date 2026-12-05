@@ -261,6 +261,121 @@ class ReadTests(ModuleTest):
         self.assertFalse(balancer.digest_is_capable("repo/image:gcp-release-abc", {digest_a}))
 
 
+HEALTH_CHECK_URL = f"{COMPUTE}/global/healthChecks/tr-gateway-liveness"
+
+
+def health_check(**http: object) -> dict:
+    """The balancer's health check, switched to the readiness answer, as gcloud describes it."""
+    check = {"port": 8081, "proxyHeader": "NONE", "requestPath": "/ready", "response": "ready"}
+    check.update(http)
+    return {"name": "tr-gateway-liveness", "type": "HTTP", "checkIntervalSec": 5,
+            "httpHealthCheck": {key: value for key, value in check.items() if value is not None}}
+
+
+class ReadinessCheckTests(unittest.TestCase):
+    """Is the balancer's health check the gateway's readiness answer?"""
+
+    def requires(self, described: object) -> bool:
+        backend = service(healthChecks=[HEALTH_CHECK_URL])
+        with mock.patch.object(balancer, "gcloud_json", return_value=described) as read:
+            answer = balancer.health_check_requires_readiness(backend)
+        read.assert_called_once_with(["compute", "health-checks", "describe", "tr-gateway-liveness", "--global"])
+        return answer
+
+    def test_the_readiness_path_port_and_body_together(self) -> None:
+        self.assertTrue(self.requires(health_check()))
+        self.assertTrue(self.requires(health_check(portSpecification="USE_FIXED_PORT", proxyHeader=None)))
+        # What the gateway answers there is what the check must ask for.
+        self.assertEqual((balancer.HEALTH_PORT, balancer.READINESS_PATH, balancer.READINESS_RESPONSE),
+                         (8081, "/ready", "ready"))
+        source = (ROOT / "enclave-go/cmd/enclave/shutdown.go").read_text()
+        self.assertIn('const readinessPath = "/ready"', source)
+        self.assertIn('_, _ = io.WriteString(w, "ready\\n")', source)
+
+    def test_anything_else_is_not_the_readiness_answer(self) -> None:
+        for name, described in {
+            "today's liveness check": health_check(requestPath="/", response=None),
+            "the liveness path even with the body": health_check(requestPath="/"),
+            "the path without the body": health_check(response=None),
+            "the liveness body": health_check(response="ok"),
+            "another port": health_check(port=8080),
+            "a named port": health_check(portSpecification="USE_NAMED_PORT"),
+            "another path": health_check(requestPath="/readyz"),
+            "a PROXY header": health_check(proxyHeader="PROXY_V1"),
+            "TCP": {"name": "tr-gateway-liveness", "type": "TCP", "tcpHealthCheck": {"port": 8081}},
+            "HTTPS": dict(health_check(), type="HTTPS"),
+        }.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.requires(described))
+
+    def test_what_cannot_be_read_raises(self) -> None:
+        backend = service(healthChecks=[HEALTH_CHECK_URL])
+        for checks in ([], [HEALTH_CHECK_URL, HEALTH_CHECK_URL], "x", [7],
+                       [f"{COMPUTE}/regions/us-east4/healthChecks/tr-gateway-liveness"]):
+            with self.subTest(checks=checks), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", side_effect=AssertionError("read")):
+                balancer.health_check_requires_readiness(service(healthChecks=checks))
+        with self.assertRaises(balancer.Unreadable), mock.patch.object(balancer, "gcloud_json", side_effect=AssertionError):
+            balancer.health_check_requires_readiness({"name": balancer.BACKEND_SERVICE})
+        for described in (None, [], {"name": "another-check", "type": "HTTP"}):
+            with self.subTest(described=described), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", return_value=described):
+                balancer.health_check_requires_readiness(backend)
+        with self.assertRaises(balancer.Unreadable), mock.patch.object(
+                balancer, "gcloud_json", side_effect=balancer.Unreadable("gcloud compute health-checks failed")):
+            balancer.health_check_requires_readiness(backend)
+
+
+def managed(name: str, action: str, zone: str = "us-east4-a") -> dict:
+    return {"currentAction": action, "instanceStatus": "RUNNING", "name": name,
+            "instance": f"{COMPUTE}/zones/{zone}/instances/{name}",
+            "version": {"instanceTemplate": f"{COMPUTE}/global/instanceTemplates/quill-enclave-tpl-useast4-009"}}
+
+
+class LeavingTests(unittest.TestCase):
+    def test_deleting_and_abandoning_are_leaving_and_nothing_else_is(self) -> None:
+        answers = {
+            "quill-enclave-mig-useast4": [managed("e-1", "DELETING"), managed("e-2", "NONE"),
+                                          managed("e-3", "ABANDONING"), managed("e-4", "CREATING")],
+            "quill-enclave-mig-us": [managed("c-1", "RECREATING", "us-central1-b"),
+                                     managed("c-2", "VERIFYING", "us-central1-b")],
+            "quill-enclave-mig-eu": None,  # an empty group answers nothing
+        }
+        asked: list[list[str]] = []
+
+        def read(args: list[str]) -> object:
+            asked.append(args)
+            return answers[args[4]]
+
+        with mock.patch.object(balancer, "gcloud_json", side_effect=read):
+            leaving = balancer.instances_leaving({
+                "us-east4": "quill-enclave-mig-useast4", "us-central1": "quill-enclave-mig-us",
+                "europe-west4": "quill-enclave-mig-eu"})
+        self.assertEqual(leaving, {"e-1", "e-3"})
+        self.assertEqual(balancer.LEAVING_ACTIONS, frozenset({"DELETING", "ABANDONING"}))
+        self.assertEqual(asked, [
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-eu",
+             "--region", "europe-west4"],
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-us",
+             "--region", "us-central1"],
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-useast4",
+             "--region", "us-east4"],
+        ])
+        with mock.patch.object(balancer, "gcloud_json", side_effect=AssertionError("read")):
+            self.assertEqual(balancer.instances_leaving({}), set())
+
+    def test_an_answer_that_cannot_be_understood_is_never_nothing_leaving(self) -> None:
+        for answer in ({}, "x", [{"currentAction": "DELETING"}], [{"instance": "nowhere", "currentAction": "NONE"}],
+                       [dict(managed("e-1", "DELETING"), currentAction=None)],
+                       [dict(managed("e-1", "DELETING"), currentAction="")], [7]):
+            with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", return_value=answer):
+                balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+        with self.assertRaises(balancer.Unreadable), mock.patch.object(
+                balancer, "gcloud_json", side_effect=balancer.Unreadable("failed after 3 attempts")):
+            balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+
+
 class ProxyHeaderTests(unittest.TestCase):
     """The pass repeats the deploy's own preflight and adds the named proxy."""
 
