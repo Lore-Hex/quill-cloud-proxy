@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
+import sys
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,6 +19,22 @@ SPEC = importlib.util.spec_from_file_location("sync_route53_api_aliases", MODULE
 assert SPEC is not None and SPEC.loader is not None
 SYNC = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SYNC)
+# The script before the gateway balancer's step 4: with the setting off the
+# copy still behaves as it did (tools/test_sync_route53_balancer.py,
+# TodaysCopyTests, checks that this file is that script).
+BEFORE_PATH = Path(__file__).parent / "testdata/before-step4/sync-route53-api-aliases.py"
+BEFORE_SPEC = importlib.util.spec_from_file_location("sync_route53_api_aliases_before_step4_here", BEFORE_PATH)
+assert BEFORE_SPEC is not None and BEFORE_SPEC.loader is not None
+BEFORE = importlib.util.module_from_spec(BEFORE_SPEC)
+BEFORE_SPEC.loader.exec_module(BEFORE)
+
+# Nobody's hosts, as in tools/test_sync_route53_balancer.py: the shared address
+# space of RFC 6598. The copy refuses the documentation ranges of RFC 5737,
+# which `ipaddress` calls private. LB stands in for the gateway load
+# balancer's address and is not it.
+VM_A, VM_B, LB = "100.64.1.11", "100.64.1.12", "100.64.1.200"
+DRAIN_RECORD = "_rollout-drain.api.trustedrouter.com."
+MIXED, OFF = '"v3;balancer=mixed"', '"v2"'
 
 
 class Route53AliasSyncTests(unittest.TestCase):
@@ -151,6 +171,255 @@ class Route53AliasSyncTests(unittest.TestCase):
                 "gcloud dns record-sets returned invalid JSON",
             ):
                 SYNC.run_json(["gcloud", "dns", "record-sets"])
+
+
+class Fleet:
+    """What gcloud and the aws CLI answer, and what Route 53 holds.
+
+    `once` maps words of a command to one answer given in place of the real
+    one, the first time only: an exception is raised, anything else returned.
+    """
+
+    def __init__(self, state: object, *, address: object = LB, sources: dict[str, object] | None = None,
+                 backups: dict[str, list[str]] | None = None, once: dict[str, object] | None = None) -> None:
+        self.state, self.address = state, address
+        self.sources: dict[str, object] = {SYNC.SOURCE_RECORD: [VM_A, VM_B],
+                                           SYNC.CONFIDENTIAL_SOURCE_RECORD: [VM_A, VM_B],
+                                           SYNC.TRUSTED_SOURCE_RECORD: [VM_A, VM_B]}
+        self.sources.update(sources or {})
+        self.backups = {alias.name: [VM_A, VM_B, LB] for alias in SYNC.ALIASES}
+        self.backups.update(backups or {})
+        self.once = dict(once or {})
+        self.commands: list[list[str]] = []
+        self.changes: dict[str, list[str] | None] = {}
+
+    def __call__(self, command: list[str]) -> object:
+        self.commands.append(list(command))
+        words = " ".join(command)
+        for needle in list(self.once):
+            if needle in words:
+                answer = self.once.pop(needle)
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+        if command[:3] == ["gcloud", "dns", "record-sets"] and "TXT" in command:
+            return [{"name": DRAIN_RECORD, "type": "TXT", "rrdatas": [self.state]}] if self.state else []
+        if "addresses describe" in words:
+            if isinstance(self.address, BaseException):
+                raise self.address
+            return {"name": "tr-gateway-lb", "address": self.address}
+        if command[:3] == ["gcloud", "dns", "record-sets"]:
+            name = command[command.index("--name") + 1]
+            value = self.sources.get(name)
+            if isinstance(value, BaseException):
+                raise value
+            return [] if value is None else [{"name": name, "type": "A", "ttl": 60, "rrdatas": list(value)}]
+        if command[:3] == ["aws", "route53", "list-resource-record-sets"]:
+            name = command[command.index("--start-record-name") + 1]
+            kind = command[command.index("--start-record-type") + 1]
+            if kind == "A" and self.backups.get(name):
+                return {"ResourceRecordSets": [{"Name": name, "Type": "A", "TTL": 60, "ResourceRecords": [
+                    {"Value": value} for value in self.backups[name]]}]}
+            if kind == "CNAME":
+                tier, owner = name.split(".")[2], name.split(".")[-3]
+                return {"ResourceRecordSets": [{"Name": name, "Type": "CNAME", "TTL": 60, "ResourceRecords": [
+                    {"Value": f"_acme-challenge.api-{tier}-{owner}.trustedrouter.com."}]}]}
+            return {"ResourceRecordSets": []}
+        if command[:3] == ["aws", "route53", "change-resource-record-sets"]:
+            for change in json.loads(command[command.index("--change-batch") + 1])["Changes"]:
+                record = change["ResourceRecordSet"]
+                if change["Action"] == "UPSERT":
+                    self.backups[record["Name"]] = [item["Value"] for item in record["ResourceRecords"]]
+                    self.changes[record["Name"]] = self.backups[record["Name"]]
+                else:
+                    self.backups.pop(record["Name"], None)
+                    self.changes[record["Name"]] = None
+            return {"ChangeInfo": {"Id": f"/change/{len(self.changes)}"}}
+        raise AssertionError(f"unexpected command: {command}")
+
+    def reads(self, needle: str) -> int:
+        return sum(needle in " ".join(command) for command in self.commands)
+
+
+def copy(fleet: Fleet, *arguments: str, module=SYNC) -> tuple[object, str, str]:
+    """main() against `fleet`: what it returned or raised, and what it printed."""
+    module._VIEW.clear()
+    with mock.patch.object(module, "run_json", side_effect=fleet), \
+            mock.patch.object(module.time, "sleep"), \
+            mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", *arguments]), \
+            contextlib.redirect_stdout(io.StringIO()) as out, \
+            contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            outcome: object = module.main()
+        except BaseException as exc:  # noqa: BLE001 - the outcome under test, KeyboardInterrupt included
+            outcome = exc
+    module._VIEW.clear()
+    return outcome, out.getvalue(), err.getvalue()
+
+
+ORDINARY_READ = "--name api.trustedrouter.com. --type A"
+FIRST_CHANGE = "change-resource-record-sets"
+BACKUP_READ = "--start-record-name api.allyrouter.com. --start-record-type A"
+
+
+class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
+    """A pass took the balancer's address out of every canonical record; every
+    backup name still holds it. Whatever stops the copy part way, with the
+    setting on, must not leave a backup name publishing it."""
+
+    # Each fails once, then answers: the withdrawal that follows can complete.
+    FAILURES: dict[str, tuple[str, object]] = {
+        "a canonical record cannot be read": (
+            ORDINARY_READ, RuntimeError("gcloud dns record-sets failed with exit 1: backend unavailable")),
+        "gcloud cannot be started": (ORDINARY_READ, FileNotFoundError(2, "No such file or directory", "gcloud")),
+        "a backup name cannot be read": (
+            BACKUP_READ, RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")),
+        "a backup name holds what no copy writes": (BACKUP_READ, {"ResourceRecordSets": [
+            {"Name": "api.allyrouter.com.", "Type": "A", "TTL": 60, "ResourceRecords": [{"Value": "10.0.0.9"}]}]}),
+        "Route 53 refuses a change": (
+            FIRST_CHANGE, RuntimeError("aws route53 change-resource-record-sets failed with exit 254: throttled")),
+        "Route 53 answers a change without an ID": (FIRST_CHANGE, {"ChangeInfo": {}}),
+        "the run is cancelled": (FIRST_CHANGE, KeyboardInterrupt()),
+    }
+
+    def test_every_failure_withdraws_the_balancer_from_every_backup_name_and_off_is_unchanged(self) -> None:
+        for name, (needle, answer) in self.FAILURES.items():
+            with self.subTest(failure=name, setting="mixed"):
+                fleet = Fleet(MIXED, once={needle: answer})
+                outcome, out, err = copy(fleet, "--apply")
+                # It still fails, with what stopped it.
+                self.assertIsInstance(outcome, BaseException)
+                if isinstance(answer, BaseException):
+                    self.assertIs(outcome, answer)
+                self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
+                self.assertNotIn(LB, out + err)
+            with self.subTest(failure=name, setting="off"):
+                # The names the copy never reached are left and nothing more
+                # is read: the same commands, output and outcome as the
+                # script from before step 4.
+                backups = {alias.name: [VM_A] for alias in SYNC.ALIASES}
+                before = Fleet(OFF, backups=backups, once={needle: answer})
+                after = Fleet(OFF, backups=backups, once={needle: answer})
+                was, now = copy(before, "--apply", module=BEFORE), copy(after, "--apply")
+                self.assertEqual(repr(now[0]), repr(was[0]))
+                self.assertEqual(now[1:], was[1:])
+                self.assertEqual(after.commands, before.commands)
+                self.assertEqual(after.changes, before.changes)
+                self.assertEqual(after.reads("addresses describe"), 0)
+                # It did stop part way.
+                self.assertLess(len(after.changes), len(SYNC.ALIASES))
+        # Under `off`, names that still hold the address from `mixed` keep it
+        # after a failure: nothing is withdrawn.
+        fleet = Fleet(OFF, once={FIRST_CHANGE: RuntimeError("throttled")})
+        self.assertIsInstance(copy(fleet, "--apply")[0], RuntimeError)
+        self.assertEqual(fleet.changes, {})
+        self.assertTrue(all(LB in fleet.backups[alias.name] for alias in SYNC.ALIASES))
+
+    def test_a_failure_that_lasts_still_withdraws_from_the_other_sources_names(self) -> None:
+        # The ordinary record cannot be read at all: its names cannot be
+        # judged, and that is said; the trusted names after it still are.
+        failure = RuntimeError("gcloud dns record-sets failed with exit 1: backend unavailable")
+        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: failure})
+        outcome, out, err = copy(fleet, "--apply")
+        self.assertIs(outcome, failure)
+        for alias in SYNC.ALIASES:
+            expected = [VM_A, VM_B, LB] if alias.source == SYNC.SOURCE_RECORD else [VM_A, VM_B]
+            self.assertEqual(fleet.backups[alias.name], expected, alias.name)
+        self.assertIn(f"copied from {SYNC.SOURCE_RECORD} were not checked", err)
+        self.assertNotIn(LB, out + err)
+
+    def test_a_failure_whose_address_cannot_be_read_says_so(self) -> None:
+        fleet = Fleet(MIXED, address=RuntimeError("gcloud compute addresses failed"),
+                      once={FIRST_CHANGE: RuntimeError("throttled")})
+        outcome, _, err = copy(fleet, "--apply")
+        self.assertIsInstance(outcome, RuntimeError)
+        self.assertIn(SYNC.ADDRESS_UNREAD, err)
+        self.assertEqual(fleet.changes, {})
+
+
+class OffNeverPrintsTheBalancerTests(unittest.TestCase):
+    """With the setting off the copy never reads the balancer. But the way back
+    (`off`) leaves its address in every backup name a copy under `mixed`
+    wrote, and the first copy after it takes it out, in a workflow log that
+    is public. Any one address of that line could be the balancer's."""
+
+    def test_the_way_back_prints_counts_and_still_reads_nothing(self) -> None:
+        for arguments in (("--apply",), ()):
+            with self.subTest(arguments=arguments):
+                fleet = Fleet(OFF)
+                outcome, out, err = copy(fleet, *arguments)
+                self.assertEqual(outcome, 0, err)
+                self.assertNotIn(LB, out + err)
+                for alias in SYNC.ALIASES:
+                    self.assertIn(f"{alias.name} <3 address(es)> -> <2 address(es)>\n", out)
+                self.assertEqual(fleet.reads("addresses describe"), 0)
+                expected = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES} if arguments else {}
+                self.assertEqual(fleet.changes, expected)
+        with self.subTest(setting="mixed"):
+            # The same names under `mixed`: the address is known, and only it
+            # is replaced, as before.
+            fleet = Fleet(MIXED)
+            outcome, out, err = copy(fleet, "--apply")
+            self.assertEqual(outcome, 0, err)
+            self.assertIn(f"api.allyrouter.com. ['{VM_A}', '{VM_B}', '<balancer>'] -> ['{VM_A}', '{VM_B}']\n", out)
+            self.assertNotIn(LB, out + err)
+            self.assertNotIn("address(es)", out)
+
+    def test_a_canonical_record_that_still_holds_it_is_counted_too(self) -> None:
+        # An `off` pass below the floor leaves the last-good record, which can
+        # still hold the balancer's address.
+        fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [VM_A, LB]})
+        outcome, out, err = copy(fleet, "--apply")
+        self.assertEqual(outcome, 0, err)
+        self.assertNotIn(LB, out + err)
+        self.assertIn("api.allyrouter.com. <3 address(es)> -> <2 address(es)>\n", out)
+        self.assertEqual(fleet.changes["api.allyrouter.com."], [VM_A, LB])
+
+    def test_the_counts_decide_nothing_copied_and_withdraw_nothing(self) -> None:
+        # With `off` the balancer alone is still one address too few, and a
+        # refusal withdraws nothing from the names after it.
+        fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]})
+        outcome, out, err = copy(fleet, "--apply")
+        self.assertIsInstance(outcome, ValueError)
+        self.assertIn("only 1 healthy API addresses", str(outcome))
+        self.assertEqual(fleet.reads("addresses describe"), 0)
+        self.assertEqual(set(fleet.changes), {"api.confidential.allyrouter.com.", "api.confidential.uptimerouter.com."})
+        self.assertEqual(fleet.backups["api.trusted.allyrouter.com."], [VM_A, VM_B, LB])
+        self.assertNotIn(LB, out + err)
+
+
+class FailedCommandTracebackTests(unittest.TestCase):
+    """A failure the copy re-raises ends the run with Python's traceback, which
+    is printed too, chained exceptions included."""
+
+    def test_a_failed_write_never_prints_its_change_batch(self) -> None:
+        # Under `mixed` the canonical record holds the balancer's address, so
+        # every change batch for a name that lacks it carries it.
+        backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES if alias.source != SYNC.SOURCE_RECORD}
+        backups["api.allyrouter.com."] = [VM_A]
+        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups=backups)
+        failed: list[list[str]] = []
+
+        def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if "change-resource-record-sets" in command and not failed:
+                failed.append(command)
+                raise subprocess.CalledProcessError(254, command, stderr="An error occurred (Throttling): Rate exceeded")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(fleet(command)), stderr="")
+
+        SYNC._VIEW.clear()
+        with mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
+                mock.patch.object(SYNC.time, "sleep"), \
+                mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(RuntimeError) as raised:
+            SYNC.main()
+        SYNC._VIEW.clear()
+        self.assertIn(LB, failed[0][failed[0].index("--change-batch") + 1])  # what is not to be printed
+        printed = "".join(traceback.format_exception(type(raised.exception), raised.exception,
+                                                     raised.exception.__traceback__))
+        self.assertIn("change-resource-record-sets failed with exit 254: An error occurred (Throttling)", printed)
+        self.assertNotIn(LB, printed + out.getvalue() + err.getvalue())
 
 
 if __name__ == "__main__":
