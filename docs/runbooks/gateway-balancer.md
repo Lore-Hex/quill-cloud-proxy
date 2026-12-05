@@ -164,7 +164,8 @@ Seen on 2026-12-05:
 
 The gateway itself does not cover that lag: on SIGTERM it closes its 443
 listener at once (`serveWithDrain`, `enclave-go/cmd/enclave/shutdown.go`);
-its 90 s drain covers only connections already open. So any stop or
+its 90 s drain covers only requests in flight, and idle connections are
+closed at once. So any stop or
 deletion of an instance whose region's backend has capacity loses roughly
 the next 11 s of the connections the balancer would have sent it.
 
@@ -181,8 +182,9 @@ Stops nothing drains remain, and none of them is new with the balancer:
 
 - host maintenance: the gateway templates set `onHostMaintenance: TERMINATE`
   with `automaticRestart: true` (TDX VMs do not live-migrate);
-- the groups' `instanceLifecyclePolicy.defaultActionOnFailure: REPAIR`,
-  which recreates a VM that failed;
+- a VM that fails (the groups'
+  `instanceLifecyclePolicy.defaultActionOnFailure: REPAIR` recreates it
+  afterwards);
 - `quill-enclave-mig-eu`'s redistribution, still `PROACTIVE` with the `EVEN`
   shape from before `tools/deploy-gcp-mig.sh` created groups `BALANCED` with
   redistribution off; with two instances it moves one only when both sit in
@@ -191,10 +193,14 @@ Stops nothing drains remain, and none of them is new with the balancer:
 
 Each already cuts the direct path: callers that resolved the stopped
 instance's address fail until the next pass removes it (up to two minutes)
-and one TTL after. Through the balancer the same stop costs about 11 s of
-that instance's share of new connections. So `mixed` makes none of them
-worse. Raising connection draining (owed before `only`) covers a deletion,
-not a host-maintenance stop.
+and one TTL after. `mixed` still publishes the instance addresses, so that
+cut is unchanged, except that the dead address is one answer in more; the
+balancer adds about 11 s of the stopped instance's share of its own new
+connections. So `mixed` costs less than the direct path already does. The
+kind of failure differs: through the balancer the connection is accepted
+and then closed, so a client cannot fall back to another address at connect
+time, as it can from a dead address. Raising connection draining (owed
+before `only`) covers a deletion, not a host-maintenance stop.
 
 ## What a pass checks before it publishes the balancer
 
