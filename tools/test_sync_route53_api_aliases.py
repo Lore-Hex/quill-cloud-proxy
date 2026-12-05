@@ -367,6 +367,13 @@ class OneBackupNameDoesNotStopItsSiblingsTests(unittest.TestCase):
         "it holds what no copy writes": dict(backups={"api.allyrouter.com.": [VM_A, LB, "10.0.0.9"]}),
         "its writes are refused": dict(always={ALLY_WRITE: RuntimeError(
             "aws route53 change-resource-record-sets failed with exit 254: An error occurred (AccessDenied)")}),
+        "the aws CLI cannot be started": dict(always={BACKUP_READ: FileNotFoundError(
+            2, "No such file or directory", "aws")}),
+        "the aws CLI does not finish": dict(always={BACKUP_READ: subprocess.TimeoutExpired(
+            ["aws", "route53", "list-resource-record-sets"], 60)}),
+        # Errors of kinds no one listed: a KeyError and a TypeError.
+        "its answer cannot be understood": dict(always={BACKUP_READ: {"ResourceRecordSets": {"oops": 1}}}),
+        "its answer is not a list": dict(always={BACKUP_READ: {"ResourceRecordSets": 5}}),
     }
 
     def test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run(self) -> None:
@@ -401,15 +408,32 @@ class OneBackupNameDoesNotStopItsSiblingsTests(unittest.TestCase):
         self.assertIn("api.allyrouter.com. could not be read or changed: ", err)
         self.assertNotIn(LB, out + err)
 
+    def test_a_source_that_fails_in_any_way_leaves_the_other_sources_withdrawn(self) -> None:
+        # Reading the ordinary source fails with an error of a kind no one
+        # listed; the trusted names, read after it, are still withdrawn.
+        for arguments in (("--apply", "--withdrawal-only"), ("--apply",)):
+            with self.subTest(arguments=arguments):
+                fleet = Fleet(MIXED, always={ORDINARY_READ: KeyError("rrdatas")})
+                outcome, out, err = copy(fleet, *arguments)
+                if "--withdrawal-only" in arguments:
+                    self.assertEqual(outcome, 1, err)
+                else:
+                    self.assertIsInstance(outcome, KeyError)
+                for alias in SYNC.ALIASES:
+                    expected = [VM_A, VM_B, LB] if alias.source == SYNC.SOURCE_RECORD else [VM_A, VM_B]
+                    self.assertEqual(fleet.backups[alias.name], expected, alias.name)
+                self.assertIn(f"copied from {SYNC.SOURCE_RECORD} were not checked", err)
+                self.assertNotIn(LB, out + err)
 
-def mixed_copy_whose_write_fails(cli_error: str):
+
+def mixed_copy_whose_write_fails(cli_error: str, address: object = LB):
     """A copy under `mixed` that adds the balancer's address to one backup
     name, and a stand-in for subprocess.run whose aws CLI refuses that write,
     printing `cli_error`. Returns the world, the refused commands, the
     stand-in."""
     backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES if alias.source != SYNC.SOURCE_RECORD}
     backups["api.allyrouter.com."] = [VM_A]
-    fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups=backups)
+    fleet = Fleet(MIXED, address=address, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups=backups)
     refused: list[list[str]] = []
 
     def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
@@ -421,13 +445,30 @@ def mixed_copy_whose_write_fails(cli_error: str):
     return fleet, refused, run
 
 
+class CancelledAfterTheRefusedWrite(Fleet):
+    """A Fleet whose first write is refused (`once`), and whose next command,
+    the withdrawal's first read, is cancelled with `then`."""
+
+    def __init__(self, *args: object, then: BaseException, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.then, self.cancelled = then, False
+
+    def __call__(self, command: list[str]) -> object:
+        if FIRST_CHANGE not in self.once and not self.cancelled:
+            self.cancelled = True
+            self.commands.append(list(command))
+            raise self.then
+        return super().__call__(command)
+
+
 # Run in a fresh interpreter, which prints a failure that main() raises as a
 # workflow log shows it: the traceback on stderr, and an exit status.
 CHILD = """
 import sys
 sys.path.insert(0, sys.argv[1])
 import test_sync_route53_api_aliases as here
-_, _, run = here.mixed_copy_whose_write_fails(sys.argv[2])
+address = here.LB if sys.argv[3] == "readable" else RuntimeError("gcloud compute addresses failed with exit 1")
+_, _, run = here.mixed_copy_whose_write_fails(sys.argv[2], address)
 here.SYNC.subprocess.run = run
 here.SYNC.time.sleep = lambda seconds: None
 sys.argv = ["sync-route53-api-aliases.py", "--apply"]
@@ -445,39 +486,126 @@ class RaisedAgainRedactedTests(unittest.TestCase):
                  f"value {LB} for api.allyrouter.com. was rejected")
 
     def test_the_log_shows_the_failure_redacted_and_the_run_fails(self) -> None:
-        completed = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
-            [sys.executable, "-c", CHILD, str(Path(__file__).resolve().parent), self.CLI_ERROR],
-            capture_output=True, text=True, timeout=120, check=False,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-        printed = completed.stdout + completed.stderr
-        self.assertNotIn(LB, printed)
-        self.assertEqual(completed.returncode, 1, printed)
-        # Still said, with the address redacted, and once: not chained to
-        # the original.
-        self.assertIn("change-resource-record-sets failed with exit 254: An error occurred (InvalidChangeBatch)",
-                      completed.stderr)
-        self.assertIn("value <balancer> for api.allyrouter.com. was rejected", completed.stderr)
-        self.assertEqual(completed.stderr.count("InvalidChangeBatch"), 1, printed)
+        # With the address unreadable, any address could be the balancer's:
+        # every one is redacted.
+        for address, redacted in (("readable", "<balancer>"), ("unreadable", "<address>")):
+            with self.subTest(address=address):
+                completed = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+                    [sys.executable, "-c", CHILD, str(Path(__file__).resolve().parent), self.CLI_ERROR, address],
+                    capture_output=True, text=True, timeout=120, check=False,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                printed = completed.stdout + completed.stderr
+                self.assertNotIn(LB, printed)
+                self.assertEqual(completed.returncode, 1, printed)
+                # Still said, with the address redacted, and once: not
+                # chained to the original.
+                self.assertIn("change-resource-record-sets failed with exit 254: "
+                              "An error occurred (InvalidChangeBatch)", completed.stderr)
+                self.assertIn(f"value {redacted} for api.allyrouter.com. was rejected", completed.stderr)
+                self.assertEqual(completed.stderr.count("InvalidChangeBatch"), 1, printed)
+                self.assertEqual(SYNC.ADDRESS_UNREAD in completed.stderr, address == "unreadable")
 
-    def test_the_failure_is_raised_again_redacted_and_unchained(self) -> None:
-        _, refused, run = mixed_copy_whose_write_fails(self.CLI_ERROR)
+    @staticmethod
+    def main_with(run) -> tuple[BaseException, str, str]:
+        """main() with `run` for subprocess.run: what it raised, and printed."""
         SYNC._VIEW.clear()
         with mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
                 mock.patch.object(SYNC.time, "sleep"), \
                 mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
                 contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err, \
-                self.assertRaises(RuntimeError) as raised:
-            SYNC.main()
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                SYNC.main()
+            except BaseException as exc:  # noqa: BLE001 - the outcome under test
+                raised = exc
+            else:
+                raise AssertionError("main() did not fail")
         SYNC._VIEW.clear()
+        return raised, out.getvalue(), err.getvalue()
+
+    def test_the_failure_is_raised_again_redacted_and_unchained(self) -> None:
+        _, refused, run = mixed_copy_whose_write_fails(self.CLI_ERROR)
+        exc, out, err = self.main_with(run)
         # What the CLI was given named the address, as its answer does.
         self.assertIn(LB, refused[0][refused[0].index("--change-batch") + 1])
-        exc = raised.exception
+        self.assertIs(type(exc), RuntimeError)
         printed = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        self.assertNotIn(LB, printed + out.getvalue() + err.getvalue())
+        self.assertNotIn(LB, printed + out + err)
         self.assertIn("value <balancer> for api.allyrouter.com. was rejected", str(exc))
         self.assertIsNone(exc.__cause__)
         self.assertTrue(exc.__suppress_context__)
+
+    def test_the_redacted_failure_keeps_the_frames_it_came_through(self) -> None:
+        exc, _, _ = self.main_with(mixed_copy_whose_write_fails(self.CLI_ERROR)[2])
+        frames = [frame.name for frame in traceback.extract_tb(exc.__traceback__)]
+        self.assertIn("apply_alias", frames)
+        self.assertIn("run_json", frames)
+
+    def test_a_kind_that_cannot_be_made_from_a_message_is_raised_as_a_runtime_error(self) -> None:
+        batch = json.dumps({"Changes": [{"ResourceRecordSet": {"ResourceRecords": [{"Value": LB}]}}]})
+        for failure in (subprocess.CalledProcessError(254, ["aws", "route53", "change-resource-record-sets",
+                                                            "--change-batch", batch]),
+                        UnicodeDecodeError("utf-8", b"\xff", 0, 1, f"invalid start byte in the answer for {LB}")):
+            with self.subTest(kind=type(failure).__name__):
+                fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, once={BACKUP_READ: failure})
+                outcome, out, err = copy(fleet, "--apply")
+                self.assertIs(type(outcome), RuntimeError)
+                self.assertIn("<balancer>", str(outcome))
+                printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+                self.assertNotIn(LB, printed + out + err)
+
+    def test_a_replacement_that_still_names_it_is_a_runtime_error(self) -> None:
+        class Computed(Exception):
+            def __str__(self) -> str:
+                return f"computed from {LB}"
+
+        for address in (LB, None):
+            with self.subTest(address=address):
+                redacted = SYNC.without_address(Computed("x"), address)
+                self.assertIs(type(redacted), RuntimeError)
+                printed = "".join(traceback.format_exception(type(redacted), redacted, redacted.__traceback__))
+                self.assertNotIn(LB, printed)
+
+    def test_a_cancellation_during_the_withdrawal_is_raised_redacted(self) -> None:
+        # The copy's write is refused, naming the address; the withdrawal
+        # that follows is cancelled at its first read. The cancellation is
+        # raised while the refusal is handled, so it would print it.
+        refused = RuntimeError(f"aws route53 change-resource-record-sets failed with exit 254: {self.CLI_ERROR}")
+        backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES if alias.source != SYNC.SOURCE_RECORD}
+        backups["api.allyrouter.com."] = [VM_A]
+        for then in (KeyboardInterrupt(), SystemExit(2)):
+            with self.subTest(then=type(then).__name__):
+                fleet = CancelledAfterTheRefusedWrite(
+                    MIXED, then=then, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups=backups,
+                    once={FIRST_CHANGE: refused})
+                outcome, out, err = copy(fleet, "--apply")
+                self.assertIs(type(outcome), type(then))
+                self.assertTrue(fleet.cancelled)
+                printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+                self.assertNotIn(LB, printed + out + err)
+                if isinstance(then, SystemExit):
+                    self.assertEqual(outcome.code, 2)  # its status is kept
+
+    def test_with_the_address_unreadable_every_address_in_the_failure_is_redacted(self) -> None:
+        refused = RuntimeError("aws route53 change-resource-record-sets failed with exit 254: "
+                               f"values {LB} and {VM_B} were rejected")
+        fleet = Fleet(MIXED, address=RuntimeError("gcloud compute addresses failed with exit 1"),
+                      sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups={"api.allyrouter.com.": [VM_A]},
+                      always={ALLY_WRITE: refused})
+        outcome, out, err = copy(fleet, "--apply")
+        self.assertIs(type(outcome), RuntimeError)
+        self.assertIn("values <address> and <address> were rejected", str(outcome))
+        printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        for address in (LB, VM_A, VM_B):
+            self.assertNotIn(address, printed + out + err)
+        self.assertIn(SYNC.ADDRESS_UNREAD, err)
+
+    def test_with_the_setting_off_the_failure_is_raised_as_it_is(self) -> None:
+        # `off` reads no balancer and redacts nothing, as before step 4.
+        refused = RuntimeError(f"aws route53 change-resource-record-sets failed with exit 254: value {VM_B}")
+        fleet = Fleet(OFF, once={FIRST_CHANGE: refused})
+        self.assertIs(copy(fleet, "--apply")[0], refused)
+        self.assertEqual(fleet.reads("addresses describe"), 0)
 
     def test_a_chained_exception_that_names_the_address_is_not_printed(self) -> None:
         # Python prints the exceptions chained to a failure too.
@@ -556,16 +684,19 @@ class FailedCommandTracebackTests(unittest.TestCase):
 
     def test_a_failed_write_never_prints_its_change_batch(self) -> None:
         # Under `mixed` the canonical record holds the balancer's address, so
-        # every change batch for a name that lacks it carries it. When the
-        # address can be read, main() also redacts the failure it raises
-        # again (RaisedAgainRedactedTests); when it cannot, nothing else
-        # keeps the batch out of the traceback.
-        for address in (LB, RuntimeError("gcloud compute addresses failed with exit 1")):
-            with self.subTest(address=address):
+        # every change batch for a name that lacks it carries it. With the
+        # setting on, main() also redacts the failure it raises again
+        # (RaisedAgainRedactedTests). With `off` nothing does: a last-good
+        # record can still hold the address, and the line that copies it
+        # prints it (a known line, printed_view), but the command line, and
+        # its change batch, stay out of the traceback all the same.
+        for state, address in ((MIXED, LB), (MIXED, RuntimeError("gcloud compute addresses failed with exit 1")),
+                               (OFF, LB)):
+            with self.subTest(state=state, address=address):
                 backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES
                            if alias.source != SYNC.SOURCE_RECORD}
                 backups["api.allyrouter.com."] = [VM_A]
-                fleet = Fleet(MIXED, address=address, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
+                fleet = Fleet(state, address=address, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
                               backups=backups)
                 failed: list[list[str]] = []
 
@@ -590,7 +721,10 @@ class FailedCommandTracebackTests(unittest.TestCase):
                                                              raised.exception.__traceback__))
                 self.assertIn("change-resource-record-sets failed with exit 254: An error occurred (Throttling)",
                               printed)
-                self.assertNotIn(LB, printed + out.getvalue() + err.getvalue())
+                self.assertNotIn("--change-batch", printed)
+                self.assertNotIn(LB, printed + err.getvalue())
+                if state == MIXED:
+                    self.assertNotIn(LB, out.getvalue())
 
 
 if __name__ == "__main__":

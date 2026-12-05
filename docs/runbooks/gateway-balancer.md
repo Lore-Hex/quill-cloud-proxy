@@ -276,19 +276,32 @@ fails. Two more records to know about:
   copy, with the setting on, does the same when it refuses any one source
   or stops part way for any other reason (a read or a write that fails, a
   cancelled run: the names after it would otherwise keep the address), then
-  fails as before, and the error it fails with is printed redacted; if it
-  cannot read the balancer's address then, it says so. Either way every
-  backup name of every source is tried on its own. A name that cannot be
-  read or changed (`<name> could not be read or changed: ...; it may still
-  hold the balancer's address`) keeps what it holds, and a source that
-  cannot be read keeps all of its names (`the backup names copied from
-  <source> were not checked ...`); either fails the run, and every other
-  backup name still loses the address. With `off` the copy reads no
-  balancer, so a name that loses an address and keeps others (what the
-  first copy after the way back prints for every backup name) is printed
-  as counts; so is an instance leaving a backup name in a routine roll,
-  whose address the reconciler's own log still names. A backup name that
-  is the balancer's address alone is left, for the reason below.
+  fails as before. The error it fails with, or a cancellation during that
+  withdrawal, is printed with the balancer's address redacted. Both try
+  every backup name of every source on its own. A name that cannot be read
+  or changed, for any reason (`<name> could not be read or changed: ...; it
+  may still hold the balancer's address`), keeps what it holds, and a
+  source that cannot be read keeps all of its names (`the backup names
+  copied from <source> were not checked ...`); either fails the run, and
+  every other backup name still loses the address. Only a cancellation
+  stops it part way. If the balancer's address cannot be read, no backup
+  name is checked: both say so (`the balancer's address could not be read;
+  the backup names were not checked for it`) and fail, and the copy
+  redacts every IPv4 address in the error it fails with, since any of them
+  could be the balancer's. With `off` the copy reads no balancer, so a name
+  that loses an address and keeps others (what the first copy after the
+  way back prints for every backup name) is printed as counts; so is an
+  instance leaving a backup name in a routine roll, whose address the
+  reconciler's own log still names. A backup name that is the balancer's
+  address alone is left, for the reason below.
+  With the setting on, two lines can still print the address in clear:
+  - the certificate delegation's failure
+    (`confidential certificate delegation failed: ...`), printed before the
+    setting is read; its records are CNAMEs, so only a CLI's message could
+    name an address there;
+  - an address that a CLI's message writes other than as a dotted IPv4
+    address (with dashes, say), which is not recognized as one.
+
   With `off`, three lines can still print the address in clear:
   - a backup name that its policy source empties;
   - a backup name that only gains addresses, from a last-good canonical
