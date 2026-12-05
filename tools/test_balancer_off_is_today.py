@@ -83,6 +83,7 @@ def group():
         "instanceTemplate": f"{API}/global/instanceTemplates/{state['template']}",
         "namedPorts": state["named_ports"],
         "distributionPolicy": {"zones": [{"zone": f"{API}/zones/{zone}"} for zone in state["zones"]]},
+        "updatePolicy": {"instanceRedistributionType": state.get("redistribution", "NONE")},
         "status": {"isStable": True},
     }
     if state.get("autoscaler"):
@@ -112,6 +113,12 @@ if " instance-groups managed describe " in words:
         print(state["template"])
     elif fmt in ("value(instanceTemplate)", "value(versions[0].instanceTemplate)"):
         print(f"{API}/global/instanceTemplates/{state['template']}")
+    elif fmt == "value(updatePolicy.instanceRedistributionType)":
+        print(state.get("redistribution", "NONE"))
+elif " instance-groups managed update " in words:
+    wanted = flag("instance-redistribution-type")
+    if wanted is not None and not state.get("redistribution_is_lost"):
+        state["redistribution"] = wanted.upper()
 elif " instance-groups managed list " in words:
     print(json.dumps([group()] if state["exists"] else []))
 elif " instance-groups get-named-ports " in words:
@@ -716,8 +723,9 @@ class AutoscaledGroups(unittest.TestCase):
         self.assertFalse([line for line in harness.commands() if line.startswith("bash tools/")])
 
     def test_a_resume_that_fails_does_not_fail_a_promoted_region(self) -> None:
-        # The setting cannot be read, so resume fails; the region is promoted all the same.
-        harness = Harness(self, autoscaler="ONLY_SCALE_OUT", fail={" dns record-sets list ": 9})
+        # The autoscaler cannot be set back, so resume fails; the region is
+        # promoted all the same.
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT", fail={" --mode=only-scale-out ": 9})
         result = roll_secondary(harness)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assertIn("could not be resumed", result.stderr)
@@ -878,6 +886,64 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
                            if line.startswith("prune-") or line in changes(commands))
         self.assertLess(commands.index(LIST_GROUP), first_effect)
         self.assertLess(commands.index(READ_SETTING), first_effect)
+
+
+class InstanceRedistribution(unittest.TestCase):
+    """deploy-gcp-mig.sh turns instance redistribution off on an existing
+    group that still has it (the EU group: PROACTIVE redistribution deletes a
+    serving VM with no drain) and reads it back before the roll. gcloud sets
+    the type only on a group with no autoscaler, so an autoscaled one is left
+    as it is and said. The groups the fixtures stand for already have none,
+    and roll with the fixtures' commands (OffIsToday)."""
+
+    READ_BACK = (f"gcloud --project quill-cloud-proxy compute instance-groups managed describe {MIG} "
+                 f"--region={REGION} --format=value(updatePolicy.instanceRedistributionType)")
+
+    def test_a_group_with_redistribution_gets_none_and_it_is_read_back(self) -> None:
+        harness = Harness(self, redistribution="PROACTIVE")
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(harness.state()["redistribution"], "NONE")
+        self.assertIn("turning instance redistribution off on quill-enclave-mig-uswest1 (was PROACTIVE)",
+                      result.stderr)
+        before = changes((FIXTURES / "deploy-update.log").read_text().splitlines())
+        commands = harness.commands()
+        after = changes(commands)
+        self.assertEqual(len(after), len(before))
+        for old, new in zip(before, after):
+            if " managed update " in old:
+                self.assertEqual(new, old + " --instance-redistribution-type=none")
+            else:
+                self.assertEqual(new, old)
+        update = next(i for i, line in enumerate(commands) if " managed update " in line)
+        roll = next(i for i, line in enumerate(commands) if " set-instance-template " in line)
+        self.assertEqual(commands.index(self.READ_BACK), update + 1)
+        self.assertLess(update + 1, roll)
+
+    def test_a_group_that_does_not_read_back_none_is_not_rolled(self) -> None:
+        harness = Harness(self, redistribution="PROACTIVE", redistribution_is_lost=True)
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not read back instance redistribution NONE; refusing to roll", result.stderr)
+        self.assertFalse([line for line in harness.commands() if " set-instance-template " in line])
+
+    def test_an_autoscaled_group_is_left_as_it_is_and_said(self) -> None:
+        harness = Harness(self, redistribution="PROACTIVE", autoscaler="ONLY_SCALE_OUT")
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("has instance redistribution PROACTIVE and an autoscaler; left as it is", result.stderr)
+        self.assertEqual(harness.state()["redistribution"], "PROACTIVE")
+        self.assertFalse([line for line in harness.commands() if "--instance-redistribution-type" in line])
+        self.assertNotIn(self.READ_BACK, harness.commands())
+
+    def test_a_group_with_none_is_not_touched(self) -> None:
+        for redistribution in ("NONE", None):
+            with self.subTest(redistribution=redistribution):
+                state = {} if redistribution is None else {"redistribution": redistribution}
+                harness = Harness(self, **state)
+                result = deploy_mig_block(harness)
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+                self.assertFalse([line for line in harness.commands() if "redistribution" in line.lower()])
 
 
 if __name__ == "__main__":
