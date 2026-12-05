@@ -275,6 +275,15 @@ def _same_address(value: object) -> str:
         return str(value).strip()
 
 
+def _text(exc: BaseException) -> str:
+    """str(exc), or the name of its kind if its own __str__ fails: a failure
+    is still reported, and the name or source after it still checked."""
+    try:
+        return str(exc)
+    except Exception:  # noqa: BLE001 - any failure of a __str__ no one wrote here
+        return type(exc).__name__
+
+
 def follow_withdrawal(source: str, address: str, *, apply: bool) -> bool:
     """Take the balancer's address out of the backup names copied from `source`,
     unless `source` holds it now.
@@ -325,7 +334,7 @@ def follow_withdrawal(source: str, address: str, *, apply: bool) -> bool:
                 print(f"{alias.name} update submitted: {change_id}")
         except Exception as exc:  # noqa: BLE001 - one name never stops its siblings
             failed = True
-            print(f"{alias.name} could not be read or changed: {balancer.redact(str(exc), address)}; "
+            print(f"{alias.name} could not be read or changed: {balancer.redact(_text(exc), address)}; "
                   "it may still hold the balancer's address", file=sys.stderr)
     return not failed
 
@@ -336,14 +345,22 @@ def withdrawal_only(*, apply: bool) -> int:
     In every setting: a backup name may hold the balancer's address from a
     copy made while the setting was on, and the way back (`off`) does not
     change that by itself. Reads the balancer's address by resource name,
-    each source and each backup name; writes only a withdrawal.
+    each source and each backup name; writes only a withdrawal. A
+    cancellation is raised as main() raises one during its withdrawal:
+    redacted, if what Python prints for it names the address (a failure it
+    interrupted the report of, say).
     """
     try:
         address = _balancer_address()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         print(ADDRESS_UNREAD, file=sys.stderr)
         return 1
-    return 0 if follow_withdrawal_everywhere(address, apply=apply) else 1
+    try:
+        withdrawn = follow_withdrawal_everywhere(address, apply=apply)
+    except BaseException as during:
+        raise_without_address(during, address)
+        raise
+    return 0 if withdrawn else 1
 
 
 ADDRESS_UNREAD = "the balancer's address could not be read; the backup names were not checked for it"
@@ -363,7 +380,7 @@ def follow_withdrawal_everywhere(address: str, *, apply: bool) -> bool:
         except Exception as exc:  # noqa: BLE001 - one source never stops the others
             failed = True
             print(f"the backup names copied from {source} were not checked for the "
-                  f"balancer's address: {balancer.redact(str(exc), address)}", file=sys.stderr)
+                  f"balancer's address: {balancer.redact(_text(exc), address)}", file=sys.stderr)
     return not failed
 
 
@@ -494,15 +511,34 @@ def provision_confidential_challenge_delegations(*, apply: bool) -> None:
         print(f"certificate delegation {name} -> {target} ({'applied' if apply else 'dry run'})")
 
 
-IPV4_LITERAL = re.compile(r"(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])")
+# Where a dotted IPv4 address starts, wherever it starts: one glued to other
+# digits, or to another dotted address, is still found whole.
+IPV4_LITERAL = re.compile(r"(?=((?:[0-9]{1,3}\.){3}[0-9]{1,3}))")
+
+
+def _every_ipv4_redacted(text: str) -> str:
+    """`text` with every character that some dotted IPv4 address in it covers
+    replaced, overlapping ones as one."""
+    spans: list[list[int]] = []
+    for found in IPV4_LITERAL.finditer(text):
+        start, end = found.span(1)
+        if spans and start <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    kept, last = [], 0
+    for start, end in spans:
+        kept += [text[last:start], "<address>"]
+        last = end
+    return "".join(kept) + text[last:]
 
 
 def _redact(text: str, address: str | None) -> str:
     """`text` as it may be printed: with the balancer's address known, that
-    address redacted; with it unreadable (None), every IPv4 address, since
-    any of them could be the balancer's."""
+    address redacted, as it is written; with it unreadable (None), every
+    dotted IPv4 address, since any of them could be the balancer's."""
     if address is None:
-        return IPV4_LITERAL.sub("<address>", text)
+        return _every_ipv4_redacted(text)
     return balancer.redact(text, address)
 
 
@@ -520,8 +556,9 @@ def without_address(exc: BaseException, address: str | None) -> BaseException:
     Made from its own arguments when only what is chained to it names the
     address, so that a SystemExit keeps its status. A RuntimeError of the
     redacted message, with nothing else to print, when the kind cannot be
-    made from a message or still names it. With the address unreadable, an
-    IPv4 address anywhere in what is printed counts, a frame's line too.
+    made from a message or still names it. Its message is the name of its
+    kind if its own __str__ fails. With the address unreadable, an IPv4
+    address anywhere in what is printed counts, a frame's line too.
 
     A failed command's message carries what the CLI printed (run_json), and
     that can name the balancer's address; the traceback of a failure that
@@ -530,7 +567,7 @@ def without_address(exc: BaseException, address: str | None) -> BaseException:
     printed = _printed(exc)
     if _redact(printed, address) == printed:
         return exc
-    text = str(exc)
+    text = _text(exc)
     message = _redact(text, address)
     try:
         replacement = type(exc)(message) if message != text else type(exc)(*exc.args)
