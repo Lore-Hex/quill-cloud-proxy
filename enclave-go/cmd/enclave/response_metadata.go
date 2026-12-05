@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -19,6 +20,7 @@ func annotateSettledResponseMetadata(
 	invokeOptions []llm.InvokeOptions,
 	result adapter.StreamResult,
 	includeOpenRouterMetadata bool,
+	cacheHints cacheRequestHints,
 	billedUsage ...trustedrouter.Usage,
 ) ([]byte, error) {
 	if len(body) == 0 {
@@ -82,6 +84,15 @@ func annotateSettledResponseMetadata(
 			routeUsage["usage_type"] = settlement.UsageType
 		}
 	}
+	cacheUsage := trustedrouter.Usage{}
+	if len(billedUsage) > 0 {
+		cacheUsage = billedUsage[0]
+	} else if result.Usage != nil {
+		cacheUsage.CacheReadInputTokens = result.Usage.CacheReadInputTokens
+		cacheUsage.CacheCreationInputTokens = result.Usage.CacheCreationInputTokens
+		cacheUsage.SelectedModel, _ = routeUsage["selected_model"].(string)
+	}
+	annotateCacheInfo(usage, cacheUsage, cacheHints, time.Now())
 	routeUsage = pruneEmptyProviderUsage(routeUsage)
 	selectedEndpoint, _ := routeUsage["selected_endpoint"].(string)
 	selectedProvider, _ := routeUsage["selected_provider"].(string)

@@ -32,7 +32,8 @@ func TestChatCompletionUsageAnthropicFoldsCacheReadIntoPromptTokens(t *testing.T
 
 // TestChatCompletionUsageAnthropicCacheWriteTurn covers the cache-CREATION turn:
 // cache_creation tokens are part of the prompt (prompt_tokens includes them)
-// but nothing was READ from cache, so cached_tokens is absent.
+// but nothing was READ from cache, so cached_tokens is absent and only
+// cache_write_tokens (OpenRouter's field name) reports the write.
 func TestChatCompletionUsageAnthropicCacheWriteTurn(t *testing.T) {
 	usage := chatCompletionUsage(3, 10, 0, 6034, 0, true)
 
@@ -42,8 +43,15 @@ func TestChatCompletionUsageAnthropicCacheWriteTurn(t *testing.T) {
 	if got := usage["total_tokens"].(int); got != 6047 {
 		t.Fatalf("total_tokens = %d, want 6047", got)
 	}
-	if _, ok := usage["prompt_tokens_details"]; ok {
-		t.Fatalf("prompt_tokens_details must be absent on a pure cache-write turn: %#v", usage)
+	details, ok := usage["prompt_tokens_details"].(map[string]any)
+	if !ok {
+		t.Fatalf("prompt_tokens_details missing on a cache-write turn: %#v", usage)
+	}
+	if _, ok := details["cached_tokens"]; ok {
+		t.Fatalf("cached_tokens must be absent on a pure cache-write turn: %#v", usage)
+	}
+	if got := details["cache_write_tokens"]; got != 6034 {
+		t.Fatalf("cache_write_tokens = %v, want 6034", got)
 	}
 }
 

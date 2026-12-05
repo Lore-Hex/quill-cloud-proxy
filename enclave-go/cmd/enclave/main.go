@@ -2067,7 +2067,7 @@ func serveResponsesNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheHintsForRequest(req, anthropicReq, authorization), usage)
 	if err == nil {
 		annotatedBody, err = annotatePolyphemusResponse(ctx, annotatedBody)
 	}
@@ -2177,7 +2177,7 @@ func serveChatNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheHintsForRequest(req, anthropicReq, authorization), usage)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.chat_metadata_failed model=%q err=%v\n", req.Model, err)
 		writeSpentError(conn, 500, "chat completion encoding error")
@@ -2489,13 +2489,14 @@ func serveStreaming(
 				if routeType == "responses" {
 					annotateStreamUsageCost(terminal.UsageFields, settlement)
 					annotateEstimatedTokenUsage(terminal.UsageFields, usage)
+					annotateCacheInfo(terminal.UsageFields, usage, cacheHintsForRequest(req, anthropicReq, authorization), time.Now())
 					if terminal.TRFinishReason != "" && terminal.UsageFields != nil && settlement.HasCost() {
 						terminal.UsageFields["input_tokens"] = usage.InputTokens
 						terminal.UsageFields["output_tokens"] = usage.OutputTokens
 						terminal.UsageFields["total_tokens"] = usage.InputTokens + usage.OutputTokens
 					}
 				} else {
-					annotateChatTerminalUsage(terminal, settlement, usage)
+					annotateChatTerminalUsage(terminal, settlement, usage, cacheHintsForRequest(req, anthropicReq, authorization))
 				}
 				return terminal.Emit()
 			},
@@ -2518,8 +2519,9 @@ func serveStreaming(
 			if routeType == "responses" {
 				annotateStreamUsageCost(terminal.UsageFields, settlement)
 				annotateEstimatedTokenUsage(terminal.UsageFields, usage)
+				annotateCacheInfo(terminal.UsageFields, usage, cacheHintsForRequest(req, anthropicReq, authorization), time.Now())
 			} else {
-				annotateChatTerminalUsage(terminal, settlement, usage)
+				annotateChatTerminalUsage(terminal, settlement, usage, cacheHintsForRequest(req, anthropicReq, authorization))
 			}
 			return terminal.Emit()
 		}}
@@ -2592,8 +2594,9 @@ func serveStreaming(
 				fields := map[string]any{}
 				if routeType == "responses" {
 					annotateStreamUsageCost(fields, settlement)
+					annotateCacheInfo(fields, usage, cacheHintsForRequest(req, anthropicReq, authorization), time.Now())
 				} else {
-					annotateChatTerminalUsage(adapter.StreamTerminal{UsageFields: fields}, settlement, usage)
+					annotateChatTerminalUsage(adapter.StreamTerminal{UsageFields: fields}, settlement, usage, cacheHintsForRequest(req, anthropicReq, authorization))
 				}
 				metadata["usage"] = fields
 			}
