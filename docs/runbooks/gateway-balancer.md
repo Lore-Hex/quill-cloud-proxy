@@ -130,16 +130,77 @@ Before `mixed`, these had to be measured or seen. Measured on 2026-12-04:
 - **The page** for the reconciler's EMERGENCY line arrived from a synthetic
   log entry.
 
-Still to see before `mixed`:
+Seen on 2026-12-05:
 
-- the standing probe reporting "ok" for days;
-- that the proxy sends no new connection to an instance it reports not
-  healthy, also while most of the instances behind it are unhealthy (some
-  balancers send to every instance when too few are healthy; P4 judges only
-  the healthy ones, so that has to be seen not to happen here);
-- that it sends none to an instance its group is deleting, with connection
-  draining 0.
+- **The standing probe** reported "ok" on every DNS workflow run from
+  2026-12-03 to 2026-12-05 (five runs).
+- **No connection to an instance reported not healthy, with no panic mode.**
+  Measured on a scratch copy of this balancer (same scheme, backend service,
+  health check, proxy and forwarding rule; proxy header off, one group of four
+  instances whose readiness answer could be flipped), with 300 sequential and
+  300 parallel connections per case, counted by the client, by each instance
+  and by firewall logs:
+  - one of four reported unhealthy: it got 0 of 600;
+  - three of four reported unhealthy: all 600 went to the healthy one, so
+    there is no "send to everyone when too few are healthy" behaviour;
+  - all four reported unhealthy: every connection was accepted and closed
+    with no data about 0.3 s later, and none reached an instance. A client
+    sees a failed handshake. P4 withdraws the balancer at the next pass
+    (fewer than two healthy targets); until then, and for one TTL after,
+    it stays published.
+  - When an instance turns unhealthy, connections keep arriving for 2 to 4 s
+    after get-health reports it, so (inferred: two failed checks 5 s apart)
+    for roughly 8 to 13 s after it begins answering 503.
+  - Coming back is slower: up to about 100 s after its check passed again
+    for one instance of four; the others within 30 to 45 s.
+- **An instance its group is deleting does get connections, with connection
+  draining 0.** On the same scratch copy it served new connections for 1.4
+  to 2.8 s after the group reported `DELETING`, while get-health still
+  reported it healthy. get-health then dropped it without ever reporting it
+  unhealthy, and the firewall logs show the proxy still sending it new
+  connections up to about 6 s after `DELETING`. For about 11 s some 10% of
+  new connections (21 of 222) were accepted and closed with no data, most
+  of them after holding the client about 4.8 s.
 
+The gateway itself does not cover that lag: on SIGTERM it closes its 443
+listener at once (`serveWithDrain`, `enclave-go/cmd/enclave/shutdown.go`);
+its 90 s drain covers only requests in flight, and idle connections are
+closed at once. So any stop or
+deletion of an instance whose region's backend has capacity loses roughly
+the next 11 s of the connections the balancer would have sent it.
+
+That is why every tooled path drains first. Under `mixed` a drain sets the
+region's backend to capacity 0 and waits the settle time before the drain is
+recorded, and all of these set one before they replace, delete or stop
+anything: the deploy's roll (the primary region and
+`tools/roll-secondary-region.sh`), the stockout relief's `relieve` and
+`remove-vm` modes, and `tools/recover-gcp-region.sh`. Scale-in stays off
+(the autoscalers of the design note's step 5 scale out only), and no group
+has autohealing.
+
+Stops nothing drains remain, and none of them is new with the balancer:
+
+- host maintenance: the gateway templates set `onHostMaintenance: TERMINATE`
+  with `automaticRestart: true` (TDX VMs do not live-migrate);
+- a VM that fails (the groups'
+  `instanceLifecyclePolicy.defaultActionOnFailure: REPAIR` recreates it
+  afterwards);
+- `quill-enclave-mig-eu`'s redistribution, still `PROACTIVE` with the `EVEN`
+  shape from before `tools/deploy-gcp-mig.sh` created groups `BALANCED` with
+  redistribution off; with two instances it moves one only when both sit in
+  one zone;
+- a hand deletion (don't).
+
+Each already cuts the direct path: callers that resolved the stopped
+instance's address fail until the next pass removes it (up to two minutes)
+and one TTL after. `mixed` still publishes the instance addresses, so that
+cut is unchanged, except that the dead address is one answer in more; the
+balancer adds about 11 s of the stopped instance's share of its own new
+connections. So `mixed` costs less than the direct path already does. The
+kind of failure differs: through the balancer the connection is accepted
+and then closed, so a client cannot fall back to another address at connect
+time, as it can from a dead address. Raising connection draining (owed
+before `only`) covers a deletion, not a host-maintenance stop.
 
 ## What a pass checks before it publishes the balancer
 
@@ -260,9 +321,10 @@ above it.
 The gateway's health port (8081) answers two questions.
 
 - **Liveness**, every path except `/ready`: `200 ok` from the moment the
-  workload accepts work, `503 draining` once it is told to stop. This is what
-  the balancer's health check (`tr-gateway-liveness`, path `/`) reads today,
-  and it is unchanged. Nothing else reads the port: no gateway group has
+  workload accepts work, `503 draining` once it is told to stop. The
+  balancer's health check (`tr-gateway-liveness`) read it, at path `/`, until
+  2026-12-05; it reads readiness now (below). Nothing else reads the port: no
+  gateway group has
   autohealing (`tools/deploy-gcp-mig.sh` clears it on every roll), so
   liveness heals nothing, and no other health check probes these instances.
 - **Readiness**, `/ready`: `503 draining` once told to stop, as liveness;
@@ -286,19 +348,24 @@ pass with the setting on withdraws, unless the check reads `/ready` with
 reported healthy only once it has served an attestation, and a pass judges
 only the instances reported healthy, so a new instance neither takes
 connections nor withdraws the balancer before it can attest, and the first
-pass after that attests it like any other. The switch is a separate change
-in quill-router, after every region runs a release with readiness:
+pass after that attests it like any other. The switch was a separate change
+in quill-router (Lore-Hex/quill-router#3178, applied 2026-12-05, after every
+region ran a release with readiness; all eight instances reported healthy
+under it at once):
 
 - `http_health_check { port = 8081, request_path = "/ready", response = "ready" }`
   on the balancer's health check. HTTP 200 is the only status a check
   counts as healthy, and `response` requires the body to contain `ready`,
   which no answer of an older image contains, so an image without readiness
   never passes it.
-- Wait until every region's two newest instance templates carry a release
-  with readiness (this release and one more), as for the image floor. A
-  region rolled back to an image without readiness shows unhealthy under the
-  new check and takes no balancer traffic: it is served by instance address,
-  and if fewer than two healthy targets remain, the balancer is withdrawn.
+- The plan was to wait until every region's two newest instance templates
+  carried a release with readiness (this release and one more), as for the
+  image floor. The switch came after one: until a second release with
+  readiness rolls, a region rolled back to its previous template shows
+  unhealthy under the check and takes no balancer traffic. It is served by
+  instance address, and if fewer than two healthy targets remain, the
+  balancer is withdrawn. That costs balancer capacity on a rollback, not
+  correctness.
 - Keep everything else of the check: port 8081, plain HTTP, no PROXY header.
   The reconciler accepts nothing else as the readiness answer.
 
@@ -412,10 +479,9 @@ the drain at the start of a region's roll also takes it out of the balancer,
 and the clear after its gates puts it back.
 
 - `tools/deploy-gcp-mig.sh` refuses to roll a region whose backend is not at
-  capacity 0 while the balancer is published: under the liveness check a new
-  instance takes balancer traffic as soon as its liveness port answers,
-  before any gate, and even under the readiness check it would take it
-  before the rollout's gates. Drain first.
+  capacity 0 while the balancer is published: under the readiness check a
+  new instance takes balancer traffic once it has served one attestation,
+  which is before the rollout's gates. Drain first.
 - A deploy run from before this tooling cannot roll while the setting is on:
   its reconciler refuses the `v3` record, so it stops before its first drain.
   Do not re-run such a run. Cancel one that is queued before turning the
@@ -429,7 +495,9 @@ and the clear after its gates puts it back.
 Set an operator drain for the region first, roll back, verify, then clear the
 drain. If the image you rolled back to is from before the floor, the clear
 leaves the region out of the balancer, which is right: such an image closes
-every connection from the balancer while its liveness check stays green.
+every connection from the balancer. Being from before readiness as well, it
+answers `/ready` with `ok`, so the balancer's check also reports it
+unhealthy.
 
 ### The image floor
 
