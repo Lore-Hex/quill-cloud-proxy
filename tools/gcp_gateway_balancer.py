@@ -481,12 +481,13 @@ def _get_json(url: str, token: str, deadline: float) -> object:
     this call waits for it only until the deadline, then raises TimeoutError
     whatever the request is doing: resolving the name, connecting, the TLS
     handshake, sending, or reading the status line, the headers or the body.
-    The worker is left behind, not stopped: it changes nothing, and its
-    answer is dropped. It ends when a socket operation times out (each is
-    given the time that was left when it began), at its next check between
-    body receives, or when the answer ends; a server that goes on sending
-    its status line or headers, or a name that does not resolve, keeps it
-    longer. The JSON is decoded here, on the caller's thread.
+    The worker is left behind, not stopped: it changes nothing, its answer
+    is dropped, and it is a daemon thread, so it never keeps the process
+    alive. It ends when a socket operation times out (every operation is
+    given the time that was left when the request began), at its next check
+    between body receives, or when the answer ends; a server that goes on
+    sending its status line or headers, or a name that does not resolve,
+    keeps it longer. The JSON is decoded here, on the caller's thread.
     """
     left = deadline - _monotonic()
     if left <= 0:

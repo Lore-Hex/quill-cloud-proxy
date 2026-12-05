@@ -47,9 +47,11 @@ follow_backup_dns_withdrawal() {
 # the setting on and the address read, and only for a failure inside its loop
 # over the names: with `off` (a backup name can still hold the address from
 # before the way back), with the address unreadable, for a failure before the
-# loop, or when the copy is killed, the names it did not reach would keep the
-# address. Returns the pass's own status when it failed, and the copy's when
-# it did not. Variables the caller puts in front of the call reach the pass.
+# loop, or when the copy's own process is killed, the names it did not reach
+# would keep the address. (A kill of the whole step or job runs nothing after
+# it, this included.) Returns the pass's own status when it failed, and the
+# copy's when it did not. Variables the caller puts in front of the call
+# reach the pass.
 reconcile_and_copy_backup_dns() {
   local status=0
   uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
@@ -74,6 +76,13 @@ reconcile_and_copy_backup_dns() {
 # record that lost it, or refuses a source that is too small and takes the
 # address out of the backup names (sync-route53-api-aliases.py,
 # follow_withdrawal). With the setting `off` it is what it always was.
+# No withdrawal follows a copy that fails here. Not every failed copy fails
+# the roll: wait_region_stable_with_dns_refresh ignores it, as it always has.
+# What covers the names such a copy did not reach is the next copy: the
+# wait's next round, the roll's next reconcile step (which fails the roll if
+# its copy fails, and a recovery that then fails runs the withdrawal on its
+# way out), or the five-minute workflow, which runs the withdrawal after a
+# failed copy (reconcile_and_copy_backup_dns).
 reconcile_and_copy_backup_dns_going_on() {
   uv run --script tools/reconcile-enclave-dns.py --apply || true
   python3 tools/sync-route53-api-aliases.py --apply

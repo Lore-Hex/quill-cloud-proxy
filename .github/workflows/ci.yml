@@ -300,6 +300,7 @@ jobs:
           python3 -m unittest tools.test_check_gcp_balancer_proxy_header
           python3 tools/test_gcp_gateway_balancer.py
           python3 tools/test_reconcile_balancer.py
+          python3 tools/test_reconcile_verifier_contract.py
           python3 tools/test_balancer_off_is_today.py
           python3 tools/test_sync_route53_balancer.py
           bash tools/tests/test-gcp-mig-autoscaler.sh

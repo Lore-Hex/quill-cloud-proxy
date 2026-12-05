@@ -372,6 +372,7 @@ def run_reconcile(
     real_confidential: bool = False,
     lease: bool = False,
     attested: list[tuple[str, str, tuple, dict]] | None = None,
+    refuses_policy: tuple[str, ...] = (),
 ) -> SimpleNamespace:
     """Drive the real main() over FLEET_ROWS with --apply. Only gcloud reads,
     attestation and the gcloud subprocesses that change DNS are faked: the
@@ -402,7 +403,9 @@ def run_reconcile(
     what it was given. `lease` enables the single-flight lease with the GCS
     calls faked; `finished` then records how the lease was released.
     `attested`, if given, receives every attestation the pass asks for, as
-    (ip, digest, positional arguments, keyword arguments)."""
+    (ip, digest, positional arguments, keyword arguments). An address in
+    `refuses_policy` attests but fails every policy probe (an attestation
+    with `confidential_host`), as a release that lost enforcement would."""
     scripted = list(drain_reads) if drain_reads is not None else [dict(drains or {})]
     reads: list[dict[str, str]] = []
     flipped: list[dict[str, str]] = []
@@ -450,6 +453,8 @@ def run_reconcile(
         host = kwargs.get("api_host") or (args[0] if args else reconciler.API_HOST)
         if drain_during_attestation is not None and drain_during_attestation[0] in str(host):
             flipped.append(dict(drain_during_attestation[1]))
+        if kwargs.get("confidential_host") and ip in refuses_policy:
+            return False
         return ip not in unhealthy
 
     writes: dict[str, list[str]] = {}

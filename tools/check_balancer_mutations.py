@@ -37,6 +37,8 @@ MODE = ".github/workflows/set-gateway-balancer-mode.yml"
 SCHEDULED = ".github/workflows/reconcile-enclave-dns.yml"
 DOCKER = "tools/Dockerfile.reconciler"
 T_RECONCILE = "tools/test_reconcile_balancer.py"
+# Loads the verifier: needs its locked dependencies, as in ci.yml.
+T_CONTRACT = "tools/test_reconcile_verifier_contract.py"
 T_MODULE = "tools/test_gcp_gateway_balancer.py"
 T_OFF = "tools/test_balancer_off_is_today.py"
 T_SYNC = "tools/test_sync_route53_balancer.py"
@@ -210,60 +212,62 @@ MUTATIONS = [
      f"{T_RECONCILE}:WithdrawnTests.test_p5_a_path_that_does_not_complete_a_plain_handshake"),
     # Q1, Q2 ---------------------------------------------------------------
     ("Q2 the canonical name is not attested through the balancer", R,
-     "        refusal = self._refused_through(host, confidential=False) if self.eligible else None",
-     "        refusal = None",
+     "        if self.eligible and not self._attests_through(host):",
+     "        if False:",
      f"{T_RECONCILE}:WithdrawnTests.test_attestation_through_the_balancer_decides_for_every_name"),
     ("Q2 a derived name is not attested through the balancer", R,
-     "            refusal = self._refused_through(host, confidential=confidential)\n",
-     "            refusal = None\n",
-     f"{T_RECONCILE}:PublisherTests.test_q2_one_host_of_a_tier_failing_keeps_the_whole_tier_on_instances"),
-    ("Q2 a confidential name is probed without its policy flag", R,
-     "            refusal = self._refused_through(host, confidential=confidential)\n",
-     "            refusal = self._refused_through(host, confidential=False)\n",
-     f"{T_RECONCILE}:PublisherTests.test_a_confidential_verdict_is_not_reused_for_a_plain_name"),
+     "            if not self._attests_through(host):\n",
+     "            if False:\n",
+     f"{T_RECONCILE}:PublisherTests.test_q2_one_host_of_a_name_failing_keeps_the_whole_name_on_instances"),
     ("Q2 the exporter binding is waived through the balancer", R,
-     "                require_exporter=confidential_host is None,",
-     "                require_exporter=False,",
+     "                require_exporter=True,\n            )\n        return self._through[host]",
+     "                require_exporter=False,\n            )\n        return self._through[host]",
      f"{T_RECONCILE}:PublisherTests.test_q2_goes_through_the_address_with_the_exporter_binding_required"),
     ("the verifier always waives the exporter binding", R,
      '            *([] if require_exporter else ["--no-require-exporter-binding"]),',
      '            "--no-require-exporter-binding",',
      f"{T_RECONCILE}:PublisherTests."
-     "test_instance_probes_are_unchanged_and_a_policy_name_is_two_runs_through_the_balancer"),
-    # A confidential or trusted name through the balancer: two verifier runs,
-    # each a command the verifier accepts, and both must pass.
-    ("Q2 a policy name's probe asks for the exporter binding (the verifier refuses it)", R,
-     "                require_exporter=confidential_host is None,",
-     "                require_exporter=True,",
-     f"{T_RECONCILE}:VerifierContractTests.test_every_command_a_pass_builds_is_accepted_by_the_verifier"),
-    ("Q2 a policy name is never published through the balancer", R,
-     "                require_exporter=confidential_host is None,",
-     "                require_exporter=True,",
-     f"{T_RECONCILE}:PolicyNamesThroughTheBalancerTests."
-     "test_a_policy_name_needs_both_the_binding_and_the_probe_through_the_balancer"),
-    ("Q2 a policy name skips the attestation with the exporter binding", R,
-     "        if not self._run_through(host, None):\n"
-     "            return f\"attestation through the balancer failed for {host}\"\n"
-     "        if confidential and",
-     "        if not confidential and not self._run_through(host, None):\n"
-     "            return f\"attestation through the balancer failed for {host}\"\n"
-     "        if confidential and",
-     f"{T_RECONCILE}:PolicyNamesThroughTheBalancerTests."
-     "test_a_policy_name_needs_both_the_binding_and_the_probe_through_the_balancer"),
-    ("Q2 a policy name skips its probe", R,
-     "        if confidential and not self._run_through(host, host):",
-     "        if False:",
-     f"{T_RECONCILE}:PolicyNamesThroughTheBalancerTests."
-     "test_a_policy_name_needs_both_the_binding_and_the_probe_through_the_balancer"),
-    ("Q2 a policy name's probe runs without its policy flag", R,
-     "        if confidential and not self._run_through(host, host):",
-     "        if confidential and not self._run_through(host, None):",
-     f"{T_RECONCILE}:PolicyNamesThroughTheBalancerTests."
-     "test_a_policy_name_needs_both_the_binding_and_the_probe_through_the_balancer"),
-    ("Q2 a plain name is held to a policy probe", R,
-     "        if confidential and not self._run_through(host, host):",
-     "        if not self._run_through(host, host):",
-     f"{T_RECONCILE}:VerifierContractTests.test_every_command_a_pass_builds_is_accepted_by_the_verifier"),
+     "test_instance_probes_are_unchanged_and_the_check_through_the_balancer_keeps_the_binding"),
+    ("the check through the balancer is a command the verifier refuses", R,
+     "                require_exporter=True,\n            )\n        return self._through[host]",
+     "                confidential_host=host,\n                require_exporter=True,\n"
+     "            )\n        return self._through[host]",
+     f"{T_CONTRACT}:VerifierContractTests.test_every_command_a_pass_builds_is_accepted_by_the_verifier"),
+    # The policy names never take the balancer's address --------------------
+    *[("a policy name is judged like any other", R,
+       "        if policy:\n            return qualified_ips\n",
+       "        if False:\n            return qualified_ips\n",
+       gate) for gate in (
+        f"{T_RECONCILE}:PublisherTests.test_a_policy_name_never_takes_the_balancer_in_any_setting",
+        f"{T_RECONCILE}:PolicyNameTests.test_in_every_setting_a_policy_name_holds_the_instances_that_passed_its_probe",
+        f"{T_RECONCILE}:PolicyNameTests.test_an_instance_leaving_its_group_is_in_no_policy_name",
+        f"{T_RECONCILE}:PolicyNameTests.test_a_readmitted_region_cannot_put_a_policy_name_on_the_balancer",
+        f"{T_RECONCILE}:PolicyNameTests."
+        "test_nothing_trusted_goes_through_the_balancer_and_its_probes_use_only_the_signed_set",
+        f"{T_CONTRACT}:VerifierContractTests.test_every_command_a_pass_builds_is_accepted_by_the_verifier",
+        f"{T_CONTRACT}:ThroughTheRealVerifierTests."
+        "test_a_policy_name_never_takes_the_balancer_whatever_its_path_would_pass",
+    )],
+    ("the confidential and trusted names are handed over as plain names", R,
+     '        publish = publisher.addresses(f"{tier} names", list(hosts), ips, policy=True)',
+     '        publish = publisher.addresses(f"{tier} names", list(hosts), ips)',
+     f"{T_RECONCILE}:DerivedNameTests.test_the_confidential_names_keep_their_instances_in_every_setting"),
+    ("the trusted names are handed over as plain names", R,
+     '        publish = publisher.addresses(f"{tier} names", list(hosts), ips, policy=True)',
+     '        publish = publisher.addresses(f"{tier} names", list(hosts), ips, policy=not trusted_only)',
+     f"{T_RECONCILE}:DerivedNameTests.test_the_trusted_tier_asks_for_its_own_hosts_and_keeps_its_instances"),
+    ("NYTE's confidential name is handed over as a plain name", R,
+     '                    f"NYTE {host}", [host], ips, policy=host == NYTE_API_HOSTS[1],',
+     '                    f"NYTE {host}", [host], ips, policy=False,',
+     f"{T_RECONCILE}:DerivedNameTests.test_each_nyte_name_is_judged_alone"),
+    ("a leaving instance keeps its policy names", R,
+     "            healthy = [inst for inst in healthy if inst[\"name\"] not in leaving]",
+     "            pass",
+     f"{T_RECONCILE}:PolicyNameTests.test_an_instance_leaving_its_group_is_in_no_policy_name"),
+    ("a tier's instances are probed for its first host alone", R,
+     "                for name in hosts]",
+     "                for name in hosts[:1]]",
+     f"{T_RECONCILE}:DerivedNameTests.test_the_confidential_names_keep_their_instances_in_every_setting"),
     ("attest runs a command other than the one that is built", R,
      "            verifier_command(ip, digest, api_host, confidential_host=confidential_host,\n"
      "                             require_exporter=require_exporter),",
@@ -278,10 +282,6 @@ MUTATIONS = [
      "        if outside:\n            log(",
      "        if False:\n            log(",
      f"{T_RECONCILE}:PublisherTests.test_q1_every_target_must_be_in_the_names_own_qualified_set"),
-    ("a tier is judged on its first host alone", R,
-     '        publish = publisher.addresses(f"{tier} names", list(hosts), ips, confidential=True)',
-     '        publish = publisher.addresses(f"{tier} names", list(hosts)[:1], ips, confidential=True)',
-     f"{T_RECONCILE}:DerivedNameTests.test_a_tier_is_published_through_the_balancer_only_if_every_host_passes_through_it"),
     ("an ineligible balancer is published anyway", R,
      "        if not self.eligible:\n            return qualified_ips\n        outside",
      "        if False:\n            return qualified_ips\n        outside",
@@ -587,6 +587,26 @@ MUTATIONS = [
      "    opener = urllib.request.build_opener(_RefuseRedirects)",
      "    opener = urllib.request.build_opener()",
      f"{T_MODULE}:ListingOverHttpTests.test_a_redirect_is_refused_and_never_followed"),
+    *[("the tag listing's worker keeps the process alive", B,
+       '    threading.Thread(target=fetch, name="capability-tag-listing", daemon=True).start()',
+       '    threading.Thread(target=fetch, name="capability-tag-listing", daemon=False).start()',
+       gate) for gate in (
+        f"{T_MODULE}:ListingOverHttpTests.test_the_worker_left_behind_is_a_daemon",
+        f"{T_MODULE}:ListingOverHttpTests."
+        "test_a_server_that_never_finishes_its_headers_cannot_keep_the_process_alive",
+    )],
+    ("the tag listing's sockets have no timeout", B,
+     "        with opener.open(request, timeout=timeout) as response:",
+     "        with opener.open(request) as response:",
+     f"{T_MODULE}:ListingOverHttpTests.test_a_worker_left_behind_ends_when_a_socket_operation_times_out"),
+    ("the tag listing's worker reads a body past the deadline", B,
+     "                if _monotonic() >= deadline:\n",
+     "                if False:\n",
+     f"{T_MODULE}:ListingOverHttpTests.test_the_worker_stops_reading_a_body_at_the_deadline"),
+    ("the tag listing leaves an error answer open", B,
+     "        exc.close()  # an error status's body is not read\n",
+     "        pass\n",
+     f"{T_MODULE}:ListingOverHttpTests.test_an_error_answer_is_closed_before_it_is_raised"),
     # The roll -----------------------------------------------------------------
     ("the roll does not check the balancer first", DEPLOY,
      '  python3 "${SCRIPT_DIR}/gcp_gateway_balancer.py" preroll "$REGION" || exit 1',

@@ -400,6 +400,8 @@ class ListingOverHttpTests(unittest.TestCase):
     def setUp(self) -> None:
         self.answer: tuple[str, object] = ("json", {})
         self.seen: list[tuple[str, str | None]] = []
+        # Ends what the "endless headers" and "silent" answers hold open.
+        self.release = threading.Event()
         test = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -424,7 +426,7 @@ class ListingOverHttpTests(unittest.TestCase):
                     # Each byte of a header well inside urlopen's
                     # per-operation timeout, for longer than the deadline.
                     self.send_response(200)
-                    self.wfile.flush()
+                    self.flush_headers()  # the status line and the first headers
                     for byte in b"X-Slow: " + b"a" * 400 + b"\r\n":
                         try:
                             self.wfile.write(bytes([byte]))
@@ -435,6 +437,21 @@ class ListingOverHttpTests(unittest.TestCase):
                     self.send_header("Content-Length", "2")
                     self.end_headers()
                     self.wfile.write(b"{}")
+                elif kind == "endless headers":
+                    # One header, a byte at a time, until the client goes
+                    # away or the test ends.
+                    self.send_response(200)
+                    self.flush_headers()
+                    self.wfile.write(b"X-Slow: ")
+                    while not test.release.wait(0.01):
+                        try:
+                            self.wfile.write(b"a")
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                elif kind == "silent":
+                    # Reads the request and answers nothing until the test ends.
+                    test.release.wait(30)
                 elif kind == "sized":
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
@@ -483,7 +500,9 @@ class ListingOverHttpTests(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.release.set)  # first: lets every held answer end
         api = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+        self.url = f"{api}/x"
         for patch in (
             mock.patch.object(balancer, "ARTIFACT_REGISTRY_API", api),
             mock.patch.object(balancer, "_run", return_value=completed("loopback-token\n")),
@@ -519,6 +538,76 @@ class ListingOverHttpTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 balancer._capability_tag_digests()
             self.assertLess(time.monotonic() - began, 2.0)
+
+    @contextlib.contextmanager
+    def workers(self):
+        """Every worker thread the listing starts inside the block."""
+        started: list[threading.Thread] = []
+        real = threading.Thread
+
+        class Recorded(real):  # type: ignore[misc, valid-type]
+            def start(self) -> None:
+                if self.name == "capability-tag-listing":
+                    started.append(self)
+                super().start()
+
+        with mock.patch.object(balancer.threading, "Thread", Recorded):
+            yield started
+
+    def test_the_worker_left_behind_is_a_daemon(self) -> None:
+        self.answer = ("endless headers", None)
+        with self.workers() as started, self.assertRaises(TimeoutError):
+            balancer._get_json(self.url, "t", balancer._monotonic() + 0.3)
+        (worker,) = started
+        self.assertTrue(worker.is_alive())  # still reading the headers
+        self.assertTrue(worker.daemon)
+
+    def test_a_server_that_never_finishes_its_headers_cannot_keep_the_process_alive(self) -> None:
+        """The whole process, not only the call, is done at the deadline."""
+        self.answer = ("endless headers", None)
+        child = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import gcp_gateway_balancer as balancer\n"
+            "try:\n"
+            "    balancer._get_json(sys.argv[2], 't', balancer._monotonic() + 0.3)\n"
+            "except TimeoutError:\n"
+            "    print('timed out')\n"
+        )
+        began = time.monotonic()
+        try:
+            done = subprocess.run([sys.executable, "-I", "-c", child, str(Path(balancer.__file__).parent), self.url],
+                                  capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the process was still running 10 s after its listing's 0.3 s deadline")
+        self.assertEqual((done.returncode, done.stdout), (0, "timed out\n"), done.stderr)
+        self.assertLess(time.monotonic() - began, 5.0)
+
+    def test_a_worker_left_behind_ends_when_a_socket_operation_times_out(self) -> None:
+        # The server answers nothing at all and holds the connection open:
+        # the worker ends at its socket's timeout, not when the server does.
+        self.answer = ("silent", None)
+        with self.workers() as started, self.assertRaises(TimeoutError):
+            balancer._get_json(self.url, "t", balancer._monotonic() + 0.3)
+        (worker,) = started
+        worker.join(3.0)
+        self.assertFalse(worker.is_alive())
+
+    def test_the_worker_stops_reading_a_body_at_the_deadline(self) -> None:
+        # Its own check between receives, not the caller's wait, is what ends
+        # a worker that a body trickling in would otherwise keep reading.
+        self.answer = ("trickle", None)
+        began = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            balancer._read_answer(self.url, "t", balancer._monotonic() + 0.3, 5.0)
+        self.assertLess(time.monotonic() - began, 2.0)
+
+    def test_an_error_answer_is_closed_before_it_is_raised(self) -> None:
+        for kind in ("503", "redirect"):
+            self.answer = (kind, None)
+            with self.subTest(kind), self.assertRaises(urllib.error.HTTPError) as raised:
+                balancer._read_answer(self.url, "t", balancer._monotonic() + 5, 5.0)
+            self.assertTrue(raised.exception.fp.closed)
 
     def test_an_answer_over_the_cap_is_refused(self) -> None:
         cap = 64
