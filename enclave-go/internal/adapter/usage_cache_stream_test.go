@@ -230,3 +230,88 @@ func TestUsageChunkFoldsFullyCachedAnthropicPrompt(t *testing.T) {
 		t.Fatalf("cached_tokens = %v, want 6034", details["cached_tokens"])
 	}
 }
+
+// usageChunkPromptDetails streams through the controlled chat transform with
+// cache-write exposure on or off and returns the usage chunk's
+// prompt_tokens_details (nil when absent).
+func usageChunkPromptDetails(t *testing.T, stream string, expose bool) map[string]any {
+	t.Helper()
+	var out bytes.Buffer
+	if _, err := TransformStreamCaptureControlled(strings.NewReader(stream), &out, "id1", "model1", true, nil, nil, &StreamControl{ExposeCacheWriteTokens: expose}); err != nil {
+		t.Fatalf("TransformStreamCaptureControlled: %v", err)
+	}
+	var usage map[string]any
+	for _, line := range strings.Split(out.String(), "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var chunk struct {
+			Usage map[string]any `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			t.Fatal(err)
+		}
+		if chunk.Usage != nil {
+			if usage != nil {
+				t.Fatalf("more than one usage chunk: %s", out.String())
+			}
+			usage = chunk.Usage
+		}
+	}
+	if usage == nil {
+		t.Fatalf("no usage chunk: %s", out.String())
+	}
+	details, _ := usage["prompt_tokens_details"].(map[string]any)
+	return details
+}
+
+// Cache writes reach the chat usage chunk only when the caller opts in, and
+// only as a positive count: an OpenAI or Gemini cache hit (the translators'
+// message_delta shape, which never carries writes) keeps exactly the
+// cached_tokens it always had.
+func TestUsageChunkCacheWriteTokensAreOptIn(t *testing.T) {
+	anthropicHitAndWrite := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","usage":{"input_tokens":400,"output_tokens":0,"cache_read_input_tokens":350,"cache_creation_input_tokens":20}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	implicitHit := `event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":1200,"output_tokens":5,"cache_read_input_tokens":1024}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	for _, tc := range []struct {
+		name   string
+		stream string
+		expose bool
+		want   string
+	}{
+		{"anthropic write, opted in", anthropicHitAndWrite, true, `{"cache_write_tokens":20,"cached_tokens":350}`},
+		{"anthropic write, not opted in", anthropicHitAndWrite, false, `{"cached_tokens":350}`},
+		{"openai or gemini hit, opted in", implicitHit, true, `{"cached_tokens":1024}`},
+		{"openai or gemini hit, not opted in", implicitHit, false, `{"cached_tokens":1024}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := json.Marshal(usageChunkPromptDetails(t, tc.stream, tc.expose))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("prompt_tokens_details = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

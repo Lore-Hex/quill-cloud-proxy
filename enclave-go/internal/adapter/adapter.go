@@ -844,6 +844,9 @@ type StreamControl struct {
 	BeforeTerminal       func(StreamTerminal) error
 	// ToolCallID rewrites the call_id the client sees for each function call.
 	ToolCallID func(string) string
+	// Opt-in: the chat usage chunk reports cache writes as
+	// prompt_tokens_details.cache_write_tokens (see AddCacheWriteTokens).
+	ExposeCacheWriteTokens bool
 }
 
 type StreamTerminal struct {
@@ -1027,7 +1030,7 @@ func TransformStreamCaptureControlled(
 				return err
 			}
 			if emitUsageChunk && (usage != nil || len(usageFields) > 0) {
-				if err := writeUsageChunk(w, requestID, model, created, usage, usageFields); err != nil {
+				if err := writeUsageChunk(w, requestID, model, created, usage, usageFields, control != nil && control.ExposeCacheWriteTokens); err != nil {
 					return err
 				}
 			}
@@ -1626,28 +1629,41 @@ func chatCompletionUsage(inputTokens, outputTokens, cachedTokens, cacheCreationT
 			"reasoning_tokens": reasoningTokens,
 		}
 	}
-	if cachedTokens > 0 || cacheCreationTokens > 0 {
-		// cache_write_tokens matches OpenRouter's field name, so clients
-		// written against it see cache writes without a TrustedRouter case.
-		details := map[string]any{}
-		if cachedTokens > 0 {
-			details["cached_tokens"] = cachedTokens
+	if cachedTokens > 0 {
+		body["prompt_tokens_details"] = map[string]any{
+			"cached_tokens": cachedTokens,
 		}
-		if cacheCreationTokens > 0 {
-			details["cache_write_tokens"] = cacheCreationTokens
-		}
-		body["prompt_tokens_details"] = details
 	}
 	return body
 }
 
+// AddCacheWriteTokens reports cache writes in a chat usage object as
+// prompt_tokens_details.cache_write_tokens, OpenRouter's field name. It is
+// opt-in per route, never part of chatCompletionUsage: only Anthropic-shaped
+// backends report cache writes, so the field names the serving model family,
+// and the gateway withholds it on routes that hide that family.
+func AddCacheWriteTokens(usageBody map[string]any, cacheWriteTokens int) {
+	if usageBody == nil || cacheWriteTokens <= 0 {
+		return
+	}
+	details, _ := usageBody["prompt_tokens_details"].(map[string]any)
+	if details == nil {
+		details = map[string]any{}
+		usageBody["prompt_tokens_details"] = details
+	}
+	details["cache_write_tokens"] = cacheWriteTokens
+}
+
 // writeUsageChunk writes the stream_options.include_usage final chunk:
 // empty choices, populated usage — matching OpenAI's documented shape.
-func writeUsageChunk(w io.Writer, id, model string, created int64, usage *StreamUsage, fields map[string]any) error {
+func writeUsageChunk(w io.Writer, id, model string, created int64, usage *StreamUsage, fields map[string]any, exposeCacheWrites bool) error {
 	if usage == nil {
 		usage = &StreamUsage{}
 	}
 	usageBody := chatCompletionUsage(usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.ReasoningTokens, usage.InputExcludesCache)
+	if exposeCacheWrites {
+		AddCacheWriteTokens(usageBody, usage.CacheCreationInputTokens)
+	}
 	for key, value := range fields {
 		usageBody[key] = value
 	}

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -21,11 +23,17 @@ import (
 //
 // Lifetimes are stated only for Anthropic-style explicit breakpoints
 // (cache_control), where the provider documents them: 5 minutes by default,
-// 1 hour with ttl "1h", refreshed by every read. The estimate uses the
-// enclave's clock at response time, so it is labelled an estimate. Implicit
-// caches (Gemini, OpenAI, most open-weight hosts) are best effort with no
-// documented lifetime, so they report best_effort and no expiry rather than a
-// guess.
+// 1 hour with ttl "1h", refreshed by every read. The estimate is anchored at
+// the time the enclave received the request, and is labelled an estimate.
+// The provider starts or refreshes an entry when it processes the prompt,
+// which is later, so a long generation never makes the estimate optimistic.
+// Implicit caches (Gemini, OpenAI, most open-weight hosts) are best effort
+// with no documented lifetime, so they report best_effort and no expiry
+// rather than a guess.
+//
+// Routes that hide their serving model family (hidesServingModelFamily)
+// report cache reads only: no mode, lifetime or expiry, and no cache writes,
+// because only Anthropic-shaped backends report writes.
 
 const (
 	cacheTTLNone = 0
@@ -37,23 +45,36 @@ const (
 )
 
 // cacheRequestHints is what the request itself says about prompt caching.
-// HideRoute suppresses anything that would reveal the serving model family
-// on routes whose public metadata is hidden (custom models).
 type cacheRequestHints struct {
-	Breakpoints int
-	TTLSeconds  int // cacheTTL5m, cacheTTL1h, cacheTTLUnknown, or cacheTTLNone without breakpoints
-	HideRoute   bool
+	// HasBreakpoints reports at least one cache_control breakpoint. It is a
+	// flag, not a count: a chat request's breakpoints appear both in its chat
+	// messages and in their Anthropic translation.
+	HasBreakpoints bool
+	TTLSeconds     int // cacheTTL5m, cacheTTL1h, cacheTTLUnknown, or cacheTTLNone without breakpoints
+	// HideRoute withholds anything that would reveal the serving model
+	// family (see hidesServingModelFamily).
+	HideRoute bool
+	// Started is when the enclave received the request. It anchors
+	// estimated_expires_at; a zero value states no expiry.
+	Started time.Time
 }
 
-func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, authorization *trustedrouter.Authorization) cacheRequestHints {
-	hints := cacheRequestHints{HideRoute: hidesPublicRouteMetadata(authorization)}
+// hidesServingModelFamily is the redaction rule route metadata already
+// follows (inference_location.go, chat_stream_usage.go): private-proxy models
+// (HidePublicMetadata) and custom models both hide what serves them.
+func hidesServingModelFamily(authorization *trustedrouter.Authorization) bool {
+	return hidesPublicRouteMetadata(authorization) || (authorization != nil && authorization.CustomModel != nil)
+}
+
+func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, authorization *trustedrouter.Authorization, started time.Time) cacheRequestHints {
+	hints := cacheRequestHints{HideRoute: hidesServingModelFamily(authorization), Started: started}
 	seen5m, seen1h, seenUnknown := false, false, false
 	visit := func(control any) {
 		ttl, ok := cacheControlTTL(control)
 		if !ok {
 			return
 		}
-		hints.Breakpoints++
+		hints.HasBreakpoints = true
 		switch ttl {
 		case cacheTTL1h:
 			seen1h = true
@@ -148,11 +169,38 @@ func explicitCacheModel(model string) bool {
 	return strings.Contains(strings.ToLower(model), "claude")
 }
 
+// explicitCacheTTL prefers the provider's report to the request. On a write,
+// the one-hour count (Anthropic's cache_creation.ephemeral_1h_input_tokens)
+// says what lifetime the new entries got: all one hour, or a mix. Anthropic
+// orders 1h breakpoints before 5m ones, so writes that are all one hour leave
+// no 5m entry after them. A zero one-hour count cannot be told apart from a
+// provider that does not report the split, so the request's TTL stands.
+func explicitCacheTTL(usage trustedrouter.Usage, hints cacheRequestHints) (int, string) {
+	cacheWrite := max(usage.CacheCreationInputTokens, 0)
+	oneHour := min(max(usage.CacheCreation1hInputTokens, 0), cacheWrite)
+	switch {
+	case oneHour > 0 && oneHour == cacheWrite:
+		return cacheTTL1h, "provider"
+	case oneHour > 0:
+		return cacheTTLUnknown, "provider"
+	}
+	return hints.TTLSeconds, "request"
+}
+
 // buildCacheInfo returns the usage.cache object. Status vocabulary:
 // hit (read, no write), hit_and_write (read a prefix and extended the cache),
-// write (new entry, nothing read), none (the provider reported no cache use).
-func buildCacheInfo(cacheRead, cacheWrite int, hints cacheRequestHints, model string, now time.Time) map[string]any {
-	cacheRead, cacheWrite = max(cacheRead, 0), max(cacheWrite, 0)
+// write (new entry, nothing read), none (the provider reported no cache read
+// or write). A hidden route reports no writes, so its status is hit or none,
+// and none there means the provider reported no cache read.
+func buildCacheInfo(usage trustedrouter.Usage, hints cacheRequestHints) map[string]any {
+	cacheRead, cacheWrite := max(usage.CacheReadInputTokens, 0), max(usage.CacheCreationInputTokens, 0)
+	if hints.HideRoute {
+		status := "none"
+		if cacheRead > 0 {
+			status = "hit"
+		}
+		return map[string]any{"status": status, "cached_tokens": cacheRead}
+	}
 	status := "none"
 	switch {
 	case cacheRead > 0 && cacheWrite > 0:
@@ -167,10 +215,7 @@ func buildCacheInfo(cacheRead, cacheWrite int, hints cacheRequestHints, model st
 		"cached_tokens":      cacheRead,
 		"cache_write_tokens": cacheWrite,
 	}
-	if hints.HideRoute {
-		return info
-	}
-	explicit := hints.Breakpoints > 0 && explicitCacheModel(model)
+	explicit := hints.HasBreakpoints && explicitCacheModel(usage.SelectedModel)
 	if !explicit {
 		info["mode"] = "implicit"
 		info["best_effort"] = true
@@ -182,12 +227,12 @@ func buildCacheInfo(cacheRead, cacheWrite int, hints cacheRequestHints, model st
 	info["best_effort"] = false
 	info["ttl_seconds"] = nil
 	info["estimated_expires_at"] = nil
-	if hints.TTLSeconds == cacheTTL5m || hints.TTLSeconds == cacheTTL1h {
-		info["ttl_seconds"] = hints.TTLSeconds
-		info["ttl_source"] = "request"
+	if ttl, source := explicitCacheTTL(usage, hints); ttl == cacheTTL5m || ttl == cacheTTL1h {
+		info["ttl_seconds"] = ttl
+		info["ttl_source"] = source
 		// Only a request that read or wrote the cache refreshed an entry.
-		if status != "none" {
-			info["estimated_expires_at"] = now.UTC().Add(time.Duration(hints.TTLSeconds) * time.Second).Format(time.RFC3339)
+		if status != "none" && !hints.Started.IsZero() {
+			info["estimated_expires_at"] = hints.Started.UTC().Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
 		}
 	}
 	return info
@@ -195,9 +240,34 @@ func buildCacheInfo(cacheRead, cacheWrite int, hints cacheRequestHints, model st
 
 // annotateCacheInfo adds usage.cache to an existing usage object. It never
 // creates a usage object, so stream framing and usage opt-out are unchanged.
-func annotateCacheInfo(fields map[string]any, usage trustedrouter.Usage, hints cacheRequestHints, now time.Time) {
+func annotateCacheInfo(fields map[string]any, usage trustedrouter.Usage, hints cacheRequestHints) {
 	if fields == nil {
 		return
 	}
-	fields["cache"] = buildCacheInfo(usage.CacheReadInputTokens, usage.CacheCreationInputTokens, hints, usage.SelectedModel, now)
+	fields["cache"] = buildCacheInfo(usage, hints)
+}
+
+// annotateCacheWriteTokens adds prompt_tokens_details.cache_write_tokens to a
+// chat usage object, except on a route that hides its model family.
+func annotateCacheWriteTokens(chatUsage map[string]any, usage trustedrouter.Usage, hints cacheRequestHints) {
+	if hints.HideRoute {
+		return
+	}
+	adapter.AddCacheWriteTokens(chatUsage, usage.CacheCreationInputTokens)
+}
+
+// annotateJSONCacheInfo adds usage.cache to a JSON response body's existing
+// usage object, for shapes that do not pass through
+// annotateSettledResponseMetadata (native Messages).
+func annotateJSONCacheInfo(body []byte, usage trustedrouter.Usage, hints cacheRequestHints) ([]byte, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	fields, _ := payload["usage"].(map[string]any)
+	if fields == nil {
+		return body, nil
+	}
+	annotateCacheInfo(fields, usage, hints)
+	return json.Marshal(payload)
 }

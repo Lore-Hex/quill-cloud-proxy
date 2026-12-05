@@ -1,8 +1,6 @@
 package main
 
 import (
-	"time"
-
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -12,7 +10,7 @@ import (
 // content. Missing settlement is unreported, not a fabricated zero charge.
 func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage, cacheHints cacheRequestHints) {
 	annotateEstimatedTokenUsage(terminal.UsageFields, usage)
-	annotateCacheInfo(terminal.UsageFields, usage, cacheHints, time.Now())
+	annotateCacheInfo(terminal.UsageFields, usage, cacheHints)
 	annotateStreamUsageCost(terminal.UsageFields, settlement)
 	if !settlement.HasCost() || terminal.UsageFields == nil {
 		return

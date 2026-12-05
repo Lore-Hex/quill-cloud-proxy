@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -90,9 +89,13 @@ func annotateSettledResponseMetadata(
 	} else if result.Usage != nil {
 		cacheUsage.CacheReadInputTokens = result.Usage.CacheReadInputTokens
 		cacheUsage.CacheCreationInputTokens = result.Usage.CacheCreationInputTokens
+		cacheUsage.CacheCreation1hInputTokens = result.Usage.CacheCreation1hInputTokens
 		cacheUsage.SelectedModel, _ = routeUsage["selected_model"].(string)
 	}
-	annotateCacheInfo(usage, cacheUsage, cacheHints, time.Now())
+	annotateCacheInfo(usage, cacheUsage, cacheHints)
+	if payload["object"] == "chat.completion" {
+		annotateCacheWriteTokens(usage, cacheUsage, cacheHints)
+	}
 	routeUsage = pruneEmptyProviderUsage(routeUsage)
 	selectedEndpoint, _ := routeUsage["selected_endpoint"].(string)
 	selectedProvider, _ := routeUsage["selected_provider"].(string)

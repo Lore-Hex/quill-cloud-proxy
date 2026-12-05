@@ -234,7 +234,7 @@ func TestShadowProviderStreamPaths(t *testing.T) {
 							want = []byte(shadowChatTranscriptWithRouting(t, string(want)))
 						}
 						if tier != "failure" {
-							want = []byte(shadowTranscriptWithCacheInfo(t, string(want)))
+							want = []byte(shadowTranscriptWithUsageCache(t, string(want)))
 						}
 						if tier != "failure" {
 							want = []byte(shadowTranscriptWithFinalCostStatus(t, string(want)))
@@ -299,11 +299,51 @@ func shadowChatTranscriptWithRouting(t *testing.T, frozen string) string {
 
 // Keep historical oracle bytes pinned. These fixtures return a finalized
 // settlement; assert only the deliberate additive cost-status extension.
-// shadowTranscriptWithCacheInfo adds the display-only usage.cache object
-// (cache_info.go) to the terminal usage of a chat chunk or a Responses
-// response.completed event. The frozen provider reports no cache use, so it is
-// the implicit "none" shape; the LEGACY SETTLE body is untouched.
-func shadowTranscriptWithCacheInfo(t *testing.T, frozen string) string {
+func shadowTranscriptWithFinalCostStatus(t *testing.T, frozen string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?m)^([0-9a-f]+)\r\n((?:event: [^\n]+\n)?data: )?(\{[^\r\n]*\})(\n\n)?\r\n`)
+	changed := 0
+	updated := pattern.ReplaceAllStringFunc(frozen, func(frame string) string {
+		parts := pattern.FindStringSubmatch(frame)
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(parts[3]), &payload); err != nil {
+			t.Fatal(err)
+		}
+		container := payload
+		if response, ok := payload["response"].(map[string]any); ok {
+			container = response
+		}
+		usage, ok := container["usage"].(map[string]any)
+		if !ok || usage["cost_microdollars"] == nil {
+			return frame
+		}
+		if _, exists := usage["cost_status"]; exists {
+			t.Fatal("frozen transcript already has cost status")
+		}
+		usage["cost_status"] = "final"
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		length, err := strconv.ParseInt(parts[1], 16, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed++
+		return fmt.Sprintf("%x\r\n%s%s%s\r\n", length+int64(len(encoded)-len(parts[3])), parts[2], encoded, parts[4])
+	})
+	if changed != 1 {
+		t.Fatalf("expected one finalized usage extension, got %d", changed)
+	}
+	return updated
+}
+
+// shadowTranscriptWithUsageCache adds the display-only usage.cache object
+// (cache_info.go) to the terminal usage of either route: the chat usage chunk
+// or the Responses response.completed event. The frozen provider reports no
+// cache use, so it is the implicit "none" shape; the LEGACY SETTLE body is
+// untouched.
+func shadowTranscriptWithUsageCache(t *testing.T, frozen string) string {
 	t.Helper()
 	pattern := regexp.MustCompile(`(?m)^([0-9a-f]+)\r\n((?:event: [^\n]+\n)?data: )?(\{[^\r\n]*\})(\n\n)?\r\n`)
 	changed := 0
@@ -341,45 +381,6 @@ func shadowTranscriptWithCacheInfo(t *testing.T, frozen string) string {
 	})
 	if changed != 1 {
 		t.Fatalf("expected one terminal usage object, got %d", changed)
-	}
-	return updated
-}
-
-func shadowTranscriptWithFinalCostStatus(t *testing.T, frozen string) string {
-	t.Helper()
-	pattern := regexp.MustCompile(`(?m)^([0-9a-f]+)\r\n((?:event: [^\n]+\n)?data: )?(\{[^\r\n]*\})(\n\n)?\r\n`)
-	changed := 0
-	updated := pattern.ReplaceAllStringFunc(frozen, func(frame string) string {
-		parts := pattern.FindStringSubmatch(frame)
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(parts[3]), &payload); err != nil {
-			t.Fatal(err)
-		}
-		container := payload
-		if response, ok := payload["response"].(map[string]any); ok {
-			container = response
-		}
-		usage, ok := container["usage"].(map[string]any)
-		if !ok || usage["cost_microdollars"] == nil {
-			return frame
-		}
-		if _, exists := usage["cost_status"]; exists {
-			t.Fatal("frozen transcript already has cost status")
-		}
-		usage["cost_status"] = "final"
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		length, err := strconv.ParseInt(parts[1], 16, 64)
-		if err != nil {
-			t.Fatal(err)
-		}
-		changed++
-		return fmt.Sprintf("%x\r\n%s%s%s\r\n", length+int64(len(encoded)-len(parts[3])), parts[2], encoded, parts[4])
-	})
-	if changed != 1 {
-		t.Fatalf("expected one finalized usage extension, got %d", changed)
 	}
 	return updated
 }

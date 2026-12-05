@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -247,6 +248,30 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 						}
 					}
 				}
+			}
+			// The settlement metadata frame carries usage.cache, as a synchronous
+			// terminal would. This OpenAI route reported no cache use.
+			wantCache := map[string]any{"status": "none", "cached_tokens": float64(0), "cache_write_tokens": float64(0), "mode": "implicit", "best_effort": true, "ttl_seconds": nil, "estimated_expires_at": nil}
+			metadataFrames := 0
+			for _, line := range strings.Split(text, "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				var frame map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &frame); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := frame["trusted_router_settlement"]; !ok || (route == "responses" && frame["type"] != "trusted_router.settlement") {
+					continue
+				}
+				metadataFrames++
+				fields, _ := frame["usage"].(map[string]any)
+				if !reflect.DeepEqual(fields["cache"], wantCache) {
+					t.Errorf("metadata frame usage.cache = %v, want %v", fields["cache"], wantCache)
+				}
+			}
+			if metadataFrames != 1 {
+				t.Errorf("metadata frames = %d: %s", metadataFrames, text)
 			}
 			pending := strings.Index(text, `"trusted_router_settlement"`)
 			end := strings.Index(text, "[DONE]")

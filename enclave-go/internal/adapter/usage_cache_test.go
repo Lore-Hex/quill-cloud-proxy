@@ -32,8 +32,7 @@ func TestChatCompletionUsageAnthropicFoldsCacheReadIntoPromptTokens(t *testing.T
 
 // TestChatCompletionUsageAnthropicCacheWriteTurn covers the cache-CREATION turn:
 // cache_creation tokens are part of the prompt (prompt_tokens includes them)
-// but nothing was READ from cache, so cached_tokens is absent and only
-// cache_write_tokens (OpenRouter's field name) reports the write.
+// but nothing was READ from cache, so cached_tokens is absent.
 func TestChatCompletionUsageAnthropicCacheWriteTurn(t *testing.T) {
 	usage := chatCompletionUsage(3, 10, 0, 6034, 0, true)
 
@@ -43,15 +42,8 @@ func TestChatCompletionUsageAnthropicCacheWriteTurn(t *testing.T) {
 	if got := usage["total_tokens"].(int); got != 6047 {
 		t.Fatalf("total_tokens = %d, want 6047", got)
 	}
-	details, ok := usage["prompt_tokens_details"].(map[string]any)
-	if !ok {
-		t.Fatalf("prompt_tokens_details missing on a cache-write turn: %#v", usage)
-	}
-	if _, ok := details["cached_tokens"]; ok {
-		t.Fatalf("cached_tokens must be absent on a pure cache-write turn: %#v", usage)
-	}
-	if got := details["cache_write_tokens"]; got != 6034 {
-		t.Fatalf("cache_write_tokens = %v, want 6034", got)
+	if _, ok := usage["prompt_tokens_details"]; ok {
+		t.Fatalf("prompt_tokens_details must be absent on a pure cache-write turn: %#v", usage)
 	}
 }
 
@@ -117,4 +109,36 @@ func TestChatCompletionUsageNoCacheUnchanged(t *testing.T) {
 			t.Fatalf("inputExcludesCache=%v: prompt_tokens_details must be absent with no cache: %#v", excludes, usage)
 		}
 	}
+}
+
+// AddCacheWriteTokens reports only a positive write count, under OpenRouter's
+// name, next to whatever prompt_tokens_details already holds.
+func TestAddCacheWriteTokens(t *testing.T) {
+	writeTurn := chatCompletionUsage(3, 10, 0, 6034, 0, true)
+	AddCacheWriteTokens(writeTurn, 6034)
+	details, _ := writeTurn["prompt_tokens_details"].(map[string]any)
+	if len(details) != 1 || details["cache_write_tokens"] != 6034 {
+		t.Fatalf("pure write turn details = %#v, want only cache_write_tokens", writeTurn)
+	}
+	hitAndWrite := chatCompletionUsage(3, 10, 900, 120, 0, true)
+	AddCacheWriteTokens(hitAndWrite, 120)
+	details, _ = hitAndWrite["prompt_tokens_details"].(map[string]any)
+	if len(details) != 2 || details["cached_tokens"] != 900 || details["cache_write_tokens"] != 120 {
+		t.Fatalf("hit and write details = %#v", hitAndWrite)
+	}
+	// OpenAI and Gemini hits report no writes: details stay exactly as before.
+	for _, written := range []int{0, -1} {
+		implicitHit := chatCompletionUsage(1200, 5, 1024, 0, 0, false)
+		AddCacheWriteTokens(implicitHit, written)
+		details, _ = implicitHit["prompt_tokens_details"].(map[string]any)
+		if len(details) != 1 || details["cached_tokens"] != 1024 {
+			t.Fatalf("implicit hit details with %d writes = %#v", written, implicitHit)
+		}
+	}
+	noCache := chatCompletionUsage(10, 5, 0, 0, 0, false)
+	AddCacheWriteTokens(noCache, 0)
+	if _, ok := noCache["prompt_tokens_details"]; ok {
+		t.Fatalf("no-cache usage gained details: %#v", noCache)
+	}
+	AddCacheWriteTokens(nil, 5)
 }
