@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import traceback
@@ -178,10 +179,13 @@ class Fleet:
 
     `once` maps words of a command to one answer given in place of the real
     one, the first time only: an exception is raised, anything else returned.
+    `always` does the same every time, raising a new exception of the same
+    kind and message each time.
     """
 
     def __init__(self, state: object, *, address: object = LB, sources: dict[str, object] | None = None,
-                 backups: dict[str, list[str]] | None = None, once: dict[str, object] | None = None) -> None:
+                 backups: dict[str, list[str]] | None = None, once: dict[str, object] | None = None,
+                 always: dict[str, object] | None = None) -> None:
         self.state, self.address = state, address
         self.sources: dict[str, object] = {SYNC.SOURCE_RECORD: [VM_A, VM_B],
                                            SYNC.CONFIDENTIAL_SOURCE_RECORD: [VM_A, VM_B],
@@ -190,6 +194,7 @@ class Fleet:
         self.backups = {alias.name: [VM_A, VM_B, LB] for alias in SYNC.ALIASES}
         self.backups.update(backups or {})
         self.once = dict(once or {})
+        self.always = dict(always or {})
         self.commands: list[list[str]] = []
         self.changes: dict[str, list[str] | None] = {}
 
@@ -201,6 +206,11 @@ class Fleet:
                 answer = self.once.pop(needle)
                 if isinstance(answer, BaseException):
                     raise answer
+                return answer
+        for needle, answer in self.always.items():
+            if needle in words:
+                if isinstance(answer, BaseException):
+                    raise type(answer)(*answer.args)
                 return answer
         if command[:3] == ["gcloud", "dns", "record-sets"] and "TXT" in command:
             return [{"name": DRAIN_RECORD, "type": "TXT", "rrdatas": [self.state]}] if self.state else []
@@ -337,6 +347,156 @@ class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
         self.assertEqual(fleet.changes, {})
 
 
+ALLY_WRITE = '"Name":"api.allyrouter.com."'
+
+
+class OneBackupNameDoesNotStopItsSiblingsTests(unittest.TestCase):
+    """The withdrawal takes each backup name on its own. Every source has lost
+    the balancer's address and every backup name still holds it; one name,
+    api.allyrouter.com., keeps failing. It keeps what it holds and the run
+    fails, but api.uptimerouter.com. (another zone, the same source) and the
+    names of every other source still lose the address."""
+
+    # Each fails every time it is asked, the withdrawal's own attempt
+    # included. The CLI's text is printed with the failure and can name any
+    # address: the first names the balancer's.
+    PERSISTENT: dict[str, dict[str, object]] = {
+        "its zone refuses access": dict(always={BACKUP_READ: RuntimeError(
+            "aws route53 list-resource-record-sets failed with exit 254: An error occurred (AccessDenied) "
+            f"reading a record that holds {LB}")}),
+        "it holds what no copy writes": dict(backups={"api.allyrouter.com.": [VM_A, LB, "10.0.0.9"]}),
+        "its writes are refused": dict(always={ALLY_WRITE: RuntimeError(
+            "aws route53 change-resource-record-sets failed with exit 254: An error occurred (AccessDenied)")}),
+    }
+
+    def test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run(self) -> None:
+        for name, failure in self.PERSISTENT.items():
+            for arguments in (("--apply", "--withdrawal-only"), ("--apply",)):
+                with self.subTest(failure=name, arguments=arguments):
+                    fleet = Fleet(MIXED, **failure)
+                    held = list(fleet.backups["api.allyrouter.com."])
+                    outcome, out, err = copy(fleet, *arguments)
+                    if "--withdrawal-only" in arguments:
+                        self.assertEqual(outcome, 1, err)
+                    else:
+                        # What stopped the copy, raised again.
+                        self.assertIsInstance(outcome, Exception)
+                        self.assertNotIn(LB, str(outcome))
+                    expected = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES}
+                    expected["api.allyrouter.com."] = held
+                    self.assertEqual(fleet.backups, expected)
+                    # The name is reported, redacted, and its source is not
+                    # reported as unchecked: its other name was checked.
+                    self.assertIn("api.allyrouter.com. could not be read or changed: ", err)
+                    self.assertIn("it may still hold the balancer's address", err)
+                    self.assertNotIn(f"copied from {SYNC.SOURCE_RECORD} were not checked", err)
+                    self.assertNotIn(LB, out + err)
+
+    def test_a_dry_run_reports_the_same_and_changes_nothing(self) -> None:
+        fleet = Fleet(MIXED, **self.PERSISTENT["its zone refuses access"])
+        outcome, out, err = copy(fleet, "--withdrawal-only")
+        self.assertEqual(outcome, 1, err)
+        self.assertEqual(fleet.changes, {})
+        self.assertIn("api.uptimerouter.com. ", out)
+        self.assertIn("api.allyrouter.com. could not be read or changed: ", err)
+        self.assertNotIn(LB, out + err)
+
+
+def mixed_copy_whose_write_fails(cli_error: str):
+    """A copy under `mixed` that adds the balancer's address to one backup
+    name, and a stand-in for subprocess.run whose aws CLI refuses that write,
+    printing `cli_error`. Returns the world, the refused commands, the
+    stand-in."""
+    backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES if alias.source != SYNC.SOURCE_RECORD}
+    backups["api.allyrouter.com."] = [VM_A]
+    fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups=backups)
+    refused: list[list[str]] = []
+
+    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if "change-resource-record-sets" in command and not refused:
+            refused.append(command)
+            raise subprocess.CalledProcessError(254, command, stderr=cli_error)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(fleet(command)), stderr="")
+
+    return fleet, refused, run
+
+
+# Run in a fresh interpreter, which prints a failure that main() raises as a
+# workflow log shows it: the traceback on stderr, and an exit status.
+CHILD = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import test_sync_route53_api_aliases as here
+_, _, run = here.mixed_copy_whose_write_fails(sys.argv[2])
+here.SYNC.subprocess.run = run
+here.SYNC.time.sleep = lambda seconds: None
+sys.argv = ["sync-route53-api-aliases.py", "--apply"]
+raise SystemExit(here.SYNC.main())
+"""
+
+
+class RaisedAgainRedactedTests(unittest.TestCase):
+    """Under `mixed` the copy raises a failure again once the withdrawal has
+    run, and Python prints it with its traceback, in a log that may be
+    public. A failed command's message carries what the CLI printed
+    (run_json), and that can name the balancer's address."""
+
+    CLI_ERROR = ("An error occurred (InvalidChangeBatch) when calling the ChangeResourceRecordSets operation: "
+                 f"value {LB} for api.allyrouter.com. was rejected")
+
+    def test_the_log_shows_the_failure_redacted_and_the_run_fails(self) -> None:
+        completed = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+            [sys.executable, "-c", CHILD, str(Path(__file__).resolve().parent), self.CLI_ERROR],
+            capture_output=True, text=True, timeout=120, check=False,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        printed = completed.stdout + completed.stderr
+        self.assertNotIn(LB, printed)
+        self.assertEqual(completed.returncode, 1, printed)
+        # Still said, with the address redacted, and once: not chained to
+        # the original.
+        self.assertIn("change-resource-record-sets failed with exit 254: An error occurred (InvalidChangeBatch)",
+                      completed.stderr)
+        self.assertIn("value <balancer> for api.allyrouter.com. was rejected", completed.stderr)
+        self.assertEqual(completed.stderr.count("InvalidChangeBatch"), 1, printed)
+
+    def test_the_failure_is_raised_again_redacted_and_unchained(self) -> None:
+        _, refused, run = mixed_copy_whose_write_fails(self.CLI_ERROR)
+        SYNC._VIEW.clear()
+        with mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
+                mock.patch.object(SYNC.time, "sleep"), \
+                mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(RuntimeError) as raised:
+            SYNC.main()
+        SYNC._VIEW.clear()
+        # What the CLI was given named the address, as its answer does.
+        self.assertIn(LB, refused[0][refused[0].index("--change-batch") + 1])
+        exc = raised.exception
+        printed = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        self.assertNotIn(LB, printed + out.getvalue() + err.getvalue())
+        self.assertIn("value <balancer> for api.allyrouter.com. was rejected", str(exc))
+        self.assertIsNone(exc.__cause__)
+        self.assertTrue(exc.__suppress_context__)
+
+    def test_a_chained_exception_that_names_the_address_is_not_printed(self) -> None:
+        # Python prints the exceptions chained to a failure too.
+        failure = RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")
+        failure.__cause__ = ValueError(f"unexpected value {LB}")
+        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, once={BACKUP_READ: failure})
+        outcome, out, err = copy(fleet, "--apply")
+        self.assertIsInstance(outcome, RuntimeError)
+        self.assertEqual(str(outcome), str(failure))
+        printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertNotIn(LB, printed + out + err)
+        self.assertIn("throttled", printed)
+
+    def test_a_failure_that_does_not_name_it_is_raised_as_it_is(self) -> None:
+        failure = RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")
+        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, once={BACKUP_READ: failure})
+        self.assertIs(copy(fleet, "--apply")[0], failure)
+
+
 class OffNeverPrintsTheBalancerTests(unittest.TestCase):
     """With the setting off the copy never reads the balancer. But the way back
     (`off`) leaves its address in every backup name a copy under `mixed`
@@ -365,9 +525,11 @@ class OffNeverPrintsTheBalancerTests(unittest.TestCase):
             self.assertNotIn(LB, out + err)
             self.assertNotIn("address(es)", out)
 
-    def test_a_canonical_record_that_still_holds_it_is_counted_too(self) -> None:
+    def test_a_name_that_loses_an_address_to_a_record_that_still_holds_it_is_counted(self) -> None:
         # An `off` pass below the floor leaves the last-good record, which can
-        # still hold the balancer's address.
+        # still hold the balancer's address. Only a name that loses an address
+        # is counted: one that only gains addresses from that record is
+        # printed as before step 4, the address included (printed_view).
         fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [VM_A, LB]})
         outcome, out, err = copy(fleet, "--apply")
         self.assertEqual(outcome, 0, err)
@@ -394,32 +556,41 @@ class FailedCommandTracebackTests(unittest.TestCase):
 
     def test_a_failed_write_never_prints_its_change_batch(self) -> None:
         # Under `mixed` the canonical record holds the balancer's address, so
-        # every change batch for a name that lacks it carries it.
-        backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES if alias.source != SYNC.SOURCE_RECORD}
-        backups["api.allyrouter.com."] = [VM_A]
-        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups=backups)
-        failed: list[list[str]] = []
+        # every change batch for a name that lacks it carries it. When the
+        # address can be read, main() also redacts the failure it raises
+        # again (RaisedAgainRedactedTests); when it cannot, nothing else
+        # keeps the batch out of the traceback.
+        for address in (LB, RuntimeError("gcloud compute addresses failed with exit 1")):
+            with self.subTest(address=address):
+                backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES
+                           if alias.source != SYNC.SOURCE_RECORD}
+                backups["api.allyrouter.com."] = [VM_A]
+                fleet = Fleet(MIXED, address=address, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
+                              backups=backups)
+                failed: list[list[str]] = []
 
-        def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            if "change-resource-record-sets" in command and not failed:
-                failed.append(command)
-                raise subprocess.CalledProcessError(254, command, stderr="An error occurred (Throttling): Rate exceeded")
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(fleet(command)), stderr="")
+                def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+                    if "change-resource-record-sets" in command and not failed:
+                        failed.append(command)
+                        raise subprocess.CalledProcessError(
+                            254, command, stderr="An error occurred (Throttling): Rate exceeded")
+                    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(fleet(command)), stderr="")
 
-        SYNC._VIEW.clear()
-        with mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
-                mock.patch.object(SYNC.time, "sleep"), \
-                mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
-                contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err, \
-                self.assertRaises(RuntimeError) as raised:
-            SYNC.main()
-        SYNC._VIEW.clear()
-        self.assertIn(LB, failed[0][failed[0].index("--change-batch") + 1])  # what is not to be printed
-        printed = "".join(traceback.format_exception(type(raised.exception), raised.exception,
-                                                     raised.exception.__traceback__))
-        self.assertIn("change-resource-record-sets failed with exit 254: An error occurred (Throttling)", printed)
-        self.assertNotIn(LB, printed + out.getvalue() + err.getvalue())
+                SYNC._VIEW.clear()
+                with mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
+                        mock.patch.object(SYNC.time, "sleep"), \
+                        mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
+                        contextlib.redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()) as err, \
+                        self.assertRaises(RuntimeError) as raised:
+                    SYNC.main()
+                SYNC._VIEW.clear()
+                self.assertIn(LB, failed[0][failed[0].index("--change-batch") + 1])  # what is not to be printed
+                printed = "".join(traceback.format_exception(type(raised.exception), raised.exception,
+                                                             raised.exception.__traceback__))
+                self.assertIn("change-resource-record-sets failed with exit 254: An error occurred (Throttling)",
+                              printed)
+                self.assertNotIn(LB, printed + out.getvalue() + err.getvalue())
 
 
 if __name__ == "__main__":
