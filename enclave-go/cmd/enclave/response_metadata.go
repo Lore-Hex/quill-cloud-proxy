@@ -119,7 +119,9 @@ func selectedRouteUsage(authorization *trustedrouter.Authorization, settlement *
 			selectedProvider = settlement.Provider
 		}
 	}
-	if hidesPublicRouteMetadata(authorization) {
+	// Custom models hide what serves them as private-proxy models do; their
+	// streams already omit this object (withChatRoutingMetadata).
+	if hidesUpstreamIdentity(authorization) {
 		selectedModel = authorizationResponseModel(selectedModel, authorization)
 		selectedProvider = "trustedrouter"
 		selectedEndpoint = ""

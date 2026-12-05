@@ -429,6 +429,26 @@ func RelayAnthropicStream(r io.Reader, w io.Writer, messageID, model string) (St
 // terminal message_delta usage before encoding it. All event ordering and
 // native message fields are preserved.
 func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, model string, beforeTerminal func(StreamTerminal) error) (StreamResult, error) {
+	return RelayAnthropicStreamWithOptions(r, w, messageID, model, AnthropicRelayOptions{BeforeTerminal: beforeTerminal})
+}
+
+// AnthropicRelayOptions configures RelayAnthropicStreamWithOptions.
+type AnthropicRelayOptions struct {
+	// BeforeTerminal annotates the terminal message_delta usage before it is
+	// encoded, and must call Emit.
+	BeforeTerminal func(StreamTerminal) error
+	// HideUpstreamIdentity replaces a native message_start's message.id and
+	// message.model with the relay's messageID and model, for routes that
+	// hide what serves them. A native stream otherwise relays the upstream
+	// message ID and model name, and both name the serving model and
+	// provider. Synthetic streams already use messageID and model.
+	HideUpstreamIdentity bool
+}
+
+// RelayAnthropicStreamWithOptions is RelayAnthropicStream with a terminal
+// hook and upstream-identity redaction.
+func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model string, options AnthropicRelayOptions) (StreamResult, error) {
+	beforeTerminal := options.BeforeTerminal
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), MaxSSEBlockBytes)
 	scanner.Split(SplitDoubleNewline)
@@ -532,6 +552,15 @@ func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, m
 			// the chat and non-streaming paths — otherwise a full cache hit
 			// (input_tokens:0) would settle on the chars/4 estimate here.
 			mergeMessageStartUsage(&usage, getMap(dataJSON, "message"))
+			if message := getMap(dataJSON, "message"); options.HideUpstreamIdentity && message != nil {
+				message["id"], message["model"] = messageID, model
+				// Passthrough writes raw bytes, so re-encode them.
+				body, err := json.Marshal(dataJSON)
+				if err != nil {
+					return StreamResult{}, err
+				}
+				raw = []byte("event: " + eventName + "\ndata: " + string(body))
+			}
 		case "content_block_start":
 			if block := getMap(dataJSON, "content_block"); block != nil && getString(block, "type") == "tool_use" {
 				index := getInt(dataJSON, "index")

@@ -3019,7 +3019,13 @@ func serveMessages(
 			return terminal.Emit()
 		}
 	}
-	result, err := adapter.RelayAnthropicStreamWithTerminalHook(pr, statsW, messageID, responseModel, beforeTerminal)
+	// Private-proxy and custom-model routes hide what serves them, as their
+	// chat, Responses and JSON Messages replies already do: a native
+	// message_start carries the gateway's message ID and public model name.
+	result, err := adapter.RelayAnthropicStreamWithOptions(pr, statsW, messageID, responseModel, adapter.AnthropicRelayOptions{
+		BeforeTerminal:       beforeTerminal,
+		HideUpstreamIdentity: hidesUpstreamIdentity(authorization),
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		status, _ := upstreamErrorResponse(err)
