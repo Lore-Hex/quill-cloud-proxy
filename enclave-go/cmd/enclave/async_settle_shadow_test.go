@@ -232,7 +232,9 @@ func TestShadowProviderStreamPaths(t *testing.T) {
 						}
 						if route == "chat.completions" && tier != "failure" {
 							want = []byte(shadowChatTranscriptWithRouting(t, string(want)))
-							want = []byte(shadowChatTranscriptWithCacheInfo(t, string(want)))
+						}
+						if tier != "failure" {
+							want = []byte(shadowTranscriptWithCacheInfo(t, string(want)))
 						}
 						if tier != "failure" {
 							want = []byte(shadowTranscriptWithFinalCostStatus(t, string(want)))
@@ -297,20 +299,25 @@ func shadowChatTranscriptWithRouting(t *testing.T, frozen string) string {
 
 // Keep historical oracle bytes pinned. These fixtures return a finalized
 // settlement; assert only the deliberate additive cost-status extension.
-// shadowChatTranscriptWithCacheInfo adds the display-only usage.cache object
-// (cache_info.go) to the chat usage chunk. The frozen provider reports no cache
-// use, so it is the implicit "none" shape; the LEGACY SETTLE body is untouched.
-func shadowChatTranscriptWithCacheInfo(t *testing.T, frozen string) string {
+// shadowTranscriptWithCacheInfo adds the display-only usage.cache object
+// (cache_info.go) to the terminal usage of a chat chunk or a Responses
+// response.completed event. The frozen provider reports no cache use, so it is
+// the implicit "none" shape; the LEGACY SETTLE body is untouched.
+func shadowTranscriptWithCacheInfo(t *testing.T, frozen string) string {
 	t.Helper()
-	framePattern := regexp.MustCompile(`(?m)^([0-9a-f]+)\r\ndata: (\{[^\r\n]*\})\n\n\r\n`)
-	usageChunks := 0
-	updated := framePattern.ReplaceAllStringFunc(frozen, func(frame string) string {
-		parts := framePattern.FindStringSubmatch(frame)
+	pattern := regexp.MustCompile(`(?m)^([0-9a-f]+)\r\n((?:event: [^\n]+\n)?data: )?(\{[^\r\n]*\})(\n\n)?\r\n`)
+	changed := 0
+	updated := pattern.ReplaceAllStringFunc(frozen, func(frame string) string {
+		parts := pattern.FindStringSubmatch(frame)
 		var payload map[string]any
-		if err := json.Unmarshal([]byte(parts[2]), &payload); err != nil {
+		if err := json.Unmarshal([]byte(parts[3]), &payload); err != nil {
 			t.Fatal(err)
 		}
-		usage, ok := payload["usage"].(map[string]any)
+		container := payload
+		if response, ok := payload["response"].(map[string]any); ok {
+			container = response
+		}
+		usage, ok := container["usage"].(map[string]any)
 		if !ok {
 			return frame
 		}
@@ -329,11 +336,11 @@ func shadowChatTranscriptWithCacheInfo(t *testing.T, frozen string) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		usageChunks++
-		return fmt.Sprintf("%x\r\ndata: %s\n\n\r\n", length+int64(len(encoded)-len(parts[2])), encoded)
+		changed++
+		return fmt.Sprintf("%x\r\n%s%s%s\r\n", length+int64(len(encoded)-len(parts[3])), parts[2], encoded, parts[4])
 	})
-	if usageChunks != 1 {
-		t.Fatalf("expected one chat usage chunk, got %d", usageChunks)
+	if changed != 1 {
+		t.Fatalf("expected one terminal usage object, got %d", changed)
 	}
 	return updated
 }

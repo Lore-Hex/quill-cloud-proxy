@@ -32,7 +32,8 @@ func TestCacheHintsReadBreakpointsAndTTL(t *testing.T) {
 		{"default ttl", `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}]}`, 1, cacheTTL5m},
 		{"explicit 5m", `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"5m"}}]}]}`, 1, cacheTTL5m},
 		{"one hour", `{"model":"m","messages":[{"role":"system","content":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"1h"}}]},{"role":"user","content":"hi"}]}`, 1, cacheTTL1h},
-		{"mixed", `{"model":"m","messages":[{"role":"system","content":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"1h"}}]},{"role":"user","content":[{"type":"text","text":"u","cache_control":{"type":"ephemeral"}}]}]}`, 2, cacheTTLMixed},
+		{"mixed", `{"model":"m","messages":[{"role":"system","content":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"1h"}}]},{"role":"user","content":[{"type":"text","text":"u","cache_control":{"type":"ephemeral"}}]}]}`, 2, cacheTTLUnknown},
+		{"non-string ttl is unknown", `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":3600}}]}]}`, 1, cacheTTLUnknown},
 		{"unknown marker ignored", `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"persistent"}}]}]}`, 0, cacheTTLNone},
 	}
 	for _, tc := range cases {
@@ -52,6 +53,18 @@ func TestCacheHintsReadNativeMessagesAndTypedParts(t *testing.T) {
 	}}}
 	if hints := cacheHintsForRequest(nil, anthropicReq, nil); hints.Breakpoints != 1 || hints.TTLSeconds != cacheTTL1h {
 		t.Fatalf("native messages hints = %+v", hints)
+	}
+	// A native block-form system prompt is the most common breakpoint.
+	systemOnly := &types.AnthropicMessagesRequest{
+		SystemRaw: []any{map[string]any{"type": "text", "text": "s", "cache_control": map[string]any{"type": "ephemeral", "ttl": "1h"}}},
+		Messages:  []types.AnthropicMessage{{Role: "user", Content: "hi"}},
+	}
+	if hints := cacheHintsForRequest(nil, systemOnly, nil); hints.Breakpoints != 1 || hints.TTLSeconds != cacheTTL1h {
+		t.Fatalf("native system hints = %+v", hints)
+	}
+	systemOnly.Messages = []types.AnthropicMessage{{Role: "user", Content: []any{map[string]any{"type": "text", "text": "u", "cache_control": map[string]any{"type": "ephemeral"}}}}}
+	if hints := cacheHintsForRequest(nil, systemOnly, nil); hints.Breakpoints != 2 || hints.TTLSeconds != cacheTTLUnknown {
+		t.Fatalf("native system 1h + message 5m must be unknown: %+v", hints)
 	}
 	typed := &types.OpenAIChatRequest{Messages: []types.OpenAIChatMessage{{
 		Role:    "user",
@@ -120,7 +133,7 @@ func TestBuildCacheInfoExplicitWithoutCacheUseOrMixedTTLHasNoExpiry(t *testing.T
 	if info["estimated_expires_at"] != nil {
 		t.Fatalf("no cache use must not refresh an expiry: %v", info)
 	}
-	info = buildCacheInfo(1000, 0, cacheRequestHints{Breakpoints: 2, TTLSeconds: cacheTTLMixed}, "anthropic/claude-haiku-4.5", cacheInfoNow)
+	info = buildCacheInfo(1000, 0, cacheRequestHints{Breakpoints: 2, TTLSeconds: cacheTTLUnknown}, "anthropic/claude-haiku-4.5", cacheInfoNow)
 	if info["ttl_seconds"] != nil || info["estimated_expires_at"] != nil {
 		t.Fatalf("mixed TTL must not pick one: %v", info)
 	}

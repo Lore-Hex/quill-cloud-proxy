@@ -28,10 +28,12 @@ import (
 // guess.
 
 const (
-	cacheTTLNone  = 0
-	cacheTTL5m    = 300
-	cacheTTL1h    = 3600
-	cacheTTLMixed = -1
+	cacheTTLNone = 0
+	cacheTTL5m   = 300
+	cacheTTL1h   = 3600
+	// cacheTTLUnknown covers mixed 5m/1h breakpoints and TTL values we do
+	// not recognise: the lifetime is not stated rather than guessed.
+	cacheTTLUnknown = -1
 )
 
 // cacheRequestHints is what the request itself says about prompt caching.
@@ -39,23 +41,26 @@ const (
 // on routes whose public metadata is hidden (custom models).
 type cacheRequestHints struct {
 	Breakpoints int
-	TTLSeconds  int // cacheTTL5m, cacheTTL1h, cacheTTLMixed, or cacheTTLNone without breakpoints
+	TTLSeconds  int // cacheTTL5m, cacheTTL1h, cacheTTLUnknown, or cacheTTLNone without breakpoints
 	HideRoute   bool
 }
 
 func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, authorization *trustedrouter.Authorization) cacheRequestHints {
 	hints := cacheRequestHints{HideRoute: hidesPublicRouteMetadata(authorization)}
-	seen5m, seen1h := false, false
+	seen5m, seen1h, seenUnknown := false, false, false
 	visit := func(control any) {
 		ttl, ok := cacheControlTTL(control)
 		if !ok {
 			return
 		}
 		hints.Breakpoints++
-		if ttl == cacheTTL1h {
+		switch ttl {
+		case cacheTTL1h:
 			seen1h = true
-		} else {
+		case cacheTTL5m:
 			seen5m = true
+		default:
+			seenUnknown = true
 		}
 	}
 	if req != nil {
@@ -64,13 +69,17 @@ func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.Anth
 		}
 	}
 	if anthropicReq != nil {
+		// Native /v1/messages keeps a block-form system prompt (the most
+		// common breakpoint) in SystemRaw. Tool definitions are not counted:
+		// AnthropicTool does not forward cache_control upstream.
+		visitContentCacheControls(anthropicReq.SystemRaw, visit)
 		for _, message := range anthropicReq.Messages {
 			visitContentCacheControls(message.Content, visit)
 		}
 	}
 	switch {
-	case seen1h && seen5m:
-		hints.TTLSeconds = cacheTTLMixed
+	case seenUnknown || (seen1h && seen5m):
+		hints.TTLSeconds = cacheTTLUnknown
 	case seen1h:
 		hints.TTLSeconds = cacheTTL1h
 	case seen5m:
@@ -117,13 +126,18 @@ func cacheControlTTL(control any) (int, bool) {
 	if kind, _ := m["type"].(string); kind != "ephemeral" {
 		return 0, false
 	}
-	switch ttl, _ := m["ttl"].(string); ttl {
-	case "", "5m":
+	raw, present := m["ttl"]
+	if !present {
+		return cacheTTL5m, true
+	}
+	switch ttl, _ := raw.(string); ttl {
+	case "5m":
 		return cacheTTL5m, true
 	case "1h":
 		return cacheTTL1h, true
 	default:
-		return 0, false
+		// A breakpoint with a TTL we do not recognise: counted, lifetime unknown.
+		return cacheTTLUnknown, true
 	}
 }
 

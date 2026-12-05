@@ -2489,6 +2489,7 @@ func serveStreaming(
 				if routeType == "responses" {
 					annotateStreamUsageCost(terminal.UsageFields, settlement)
 					annotateEstimatedTokenUsage(terminal.UsageFields, usage)
+					annotateCacheInfo(terminal.UsageFields, usage, cacheHintsForRequest(req, anthropicReq, authorization), time.Now())
 					if terminal.TRFinishReason != "" && terminal.UsageFields != nil && settlement.HasCost() {
 						terminal.UsageFields["input_tokens"] = usage.InputTokens
 						terminal.UsageFields["output_tokens"] = usage.OutputTokens
@@ -2518,6 +2519,7 @@ func serveStreaming(
 			if routeType == "responses" {
 				annotateStreamUsageCost(terminal.UsageFields, settlement)
 				annotateEstimatedTokenUsage(terminal.UsageFields, usage)
+				annotateCacheInfo(terminal.UsageFields, usage, cacheHintsForRequest(req, anthropicReq, authorization), time.Now())
 			} else {
 				annotateChatTerminalUsage(terminal, settlement, usage, cacheHintsForRequest(req, anthropicReq, authorization))
 			}
@@ -2592,6 +2594,7 @@ func serveStreaming(
 				fields := map[string]any{}
 				if routeType == "responses" {
 					annotateStreamUsageCost(fields, settlement)
+					annotateCacheInfo(fields, usage, cacheHintsForRequest(req, anthropicReq, authorization), time.Now())
 				} else {
 					annotateChatTerminalUsage(adapter.StreamTerminal{UsageFields: fields}, settlement, usage, cacheHintsForRequest(req, anthropicReq, authorization))
 				}

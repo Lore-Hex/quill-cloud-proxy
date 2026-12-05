@@ -90,6 +90,7 @@ func annotateSettledResponseMetadata(
 	} else if result.Usage != nil {
 		cacheUsage.CacheReadInputTokens = result.Usage.CacheReadInputTokens
 		cacheUsage.CacheCreationInputTokens = result.Usage.CacheCreationInputTokens
+		cacheUsage.SelectedModel, _ = routeUsage["selected_model"].(string)
 	}
 	annotateCacheInfo(usage, cacheUsage, cacheHints, time.Now())
 	routeUsage = pruneEmptyProviderUsage(routeUsage)
