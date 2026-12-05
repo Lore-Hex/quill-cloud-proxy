@@ -194,13 +194,14 @@ Stops nothing drains remain, and none of them is new with the balancer:
 Each already cuts the direct path: callers that resolved the stopped
 instance's address fail until the next pass removes it (up to two minutes)
 and one TTL after. `mixed` still publishes the instance addresses, so that
-cut is unchanged, except that the dead address is one answer in more; the
-balancer adds about 11 s of the stopped instance's share of its own new
-connections. So `mixed` costs less than the direct path already does. The
-kind of failure differs: through the balancer the connection is accepted
-and then closed, so a client cannot fall back to another address at connect
-time, as it can from a dead address. Raising connection draining (owed
-before `only`) covers a deletion, not a host-maintenance stop.
+cut is unchanged, except that the dead address is one answer among more
+(1/9 rather than 1/8 of the record); the balancer adds about 11 s of the
+stopped instance's share of its own new connections. So `mixed` costs less
+than the direct path already does. The kind of failure differs: through the
+balancer the connection is accepted and then closed, so a client cannot
+fall back to another address at connect time, as it can from a dead
+address. Raising connection draining (owed before `only`) covers a
+deletion, not a host-maintenance stop.
 
 ## What a pass checks before it publishes the balancer
 
@@ -273,9 +274,14 @@ fails. Two more records to know about:
   does that in every setting (after the way back, `off`, a backup name must
   not keep the address either) and never prints the address. The ordinary
   copy, with the setting on, does the same for every backup name, of every
-  source, when it refuses any one source (it stops at the refusal, so the
-  names after it would otherwise keep the address); if it cannot read the
-  balancer's address then, it says so and fails. A backup name that is the
+  source, when it refuses any one source or stops part way for any other
+  reason (a read or a write that fails, a cancelled run: the names after it
+  would otherwise keep the address), then fails as before; if it cannot read
+  the balancer's address then, it says so. With `off` it reads no balancer,
+  so a name that loses an address and keeps others (what the first copy
+  after the way back prints for every backup name) is printed as counts;
+  so is an instance leaving a backup name in a routine roll, whose address
+  the reconciler's own log still names. A backup name that is the
   balancer's address alone is left, for the reason below.
   Every step and script that copies after a pass goes through
   `tools/enclave-rollout-drain-lib.sh`, and each fails, or not, exactly

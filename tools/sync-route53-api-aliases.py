@@ -16,12 +16,15 @@ A copy follows its source, so three things are handled here. One address is
 enough only when it is the balancer's, read by resource name at that moment:
 any other single address is still "too small". The balancer's address is
 never printed: with the setting on, or unreadable, addresses are redacted or
-replaced by a count. And the balancer's address follows its source OUT of a
-backup name even when nothing else is copied (follow_withdrawal): below the
-reconciler's floor the pass takes it out of the canonical record and fails,
-and a copy refuses a source that small, or does not run at all. Every caller
-that runs this after a reconcile pass runs `--withdrawal-only` after one that
-failed (tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
+replaced by a count, and with it off a name that loses an address and keeps
+others is printed as counts (printed_view). And the balancer's address
+follows its source OUT of a backup name even when nothing else is copied
+(follow_withdrawal): below the reconciler's floor the pass takes it out of
+the canonical record and fails, and a copy refuses a source that small, or
+does not run at all; a copy that stops part way for any other reason must not
+leave it behind either. Every caller that runs this after a reconcile pass
+runs `--withdrawal-only` after one that failed
+(tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
 """
 
 from __future__ import annotations
@@ -74,9 +77,12 @@ def run_json(command: list[str]) -> Any:
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "no command output").strip()
         operation = " ".join(command[:3])
+        # Not chained: the CalledProcessError names the whole command, and a
+        # Route 53 change batch can carry the balancer's address, which the
+        # traceback of a failure re-raised by main() would then print.
         raise RuntimeError(
             f"{operation} failed with exit {exc.returncode}: {detail}"
-        ) from exc
+        ) from None
     try:
         return json.loads(result.stdout or "{}")
     except json.JSONDecodeError as exc:
@@ -115,6 +121,7 @@ class BalancerView(NamedTuple):
 
 
 _NO_BALANCER = BalancerView(None, True)
+_UNPRINTABLE = BalancerView(None, False)
 _VIEW: list[BalancerView] = []
 
 
@@ -175,12 +182,37 @@ def balancer_view() -> BalancerView:
     return _VIEW[0]
 
 
-def shown(ips: list[str]) -> str:
+def shown(ips: list[str], view: BalancerView | None = None) -> str:
     """An address list as it may be printed."""
-    view = _VIEW[0] if _VIEW else _NO_BALANCER
+    if view is None:
+        view = _VIEW[0] if _VIEW else _NO_BALANCER
     if not view.printable:
         return f"<{len(ips)} address(es)>"
     return balancer.redact(str(ips), view.address)
+
+
+def printed_view(current: list[str], ips: list[str]) -> BalancerView:
+    """The view a copy prints `current -> ips` with.
+
+    With the setting off the balancer is never read. A backup name can still
+    hold its address from a copy made while the setting was on, and the
+    first copy after the way back (`off`) takes it out of every such name,
+    keeping the instances, in a log that may be public. Any one address of
+    that line could be the balancer's, so with `off` a name that loses an
+    address and keeps others is printed as counts, as when the address cannot
+    be read; a routine scale-down is printed so too.
+
+    Every other `off` line is printed as before, and two of them can still
+    hold the address: a name its (policy) source empties, and a name that
+    only gains addresses from a last-good canonical record an `off` pass
+    below the floor left. tools/test_sync_route53_balancer.py
+    (TodaysCopyTests) holds both lines, and their reads, to the script from
+    before step 4.
+    """
+    view = balancer_view()
+    if view.address is None and view.printable and ips and not set(current) <= set(ips):
+        return _UNPRINTABLE
+    return view
 
 
 def _source_command(record: str) -> list[str]:
@@ -452,34 +484,37 @@ def main() -> int:
         print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
     sources: dict[str, list[str]] = {}
     changed = False
-    for alias in ALIASES:
-        if alias.source not in sources:
-            try:
+    try:
+        for alias in ALIASES:
+            if alias.source not in sources:
                 sources[alias.source] = source_ips(alias.source)
-            except ValueError:
-                # Refused, and nothing more is copied: the names of the
-                # sources after this one would keep whatever they hold. With
-                # the setting on, the balancer's address still follows every
-                # source out of every name, before the refusal stands. If the
-                # address could not be read, nothing can be checked, and that
-                # is said. The run fails either way. With `off` the balancer
-                # was never read, as before.
-                view = balancer_view()
-                if view.address is not None:
-                    follow_withdrawal_everywhere(view.address, apply=args.apply)
-                elif not view.printable:
-                    print(ADDRESS_UNREAD, file=sys.stderr)
-                raise
-        ips = sources[alias.source]
-        current = current_alias_ips(alias)
-        if current == ips:
-            print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
-            continue
-        changed = True
-        print(f"{alias.name} {shown(current)} -> {shown(ips)}")
-        if args.apply:
-            change_id = apply_alias(alias, ips)
-            print(f"{alias.name} update submitted: {change_id}")
+            ips = sources[alias.source]
+            current = current_alias_ips(alias)
+            if current == ips:
+                print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
+                continue
+            changed = True
+            view = printed_view(current, ips)
+            print(f"{alias.name} {shown(current, view)} -> {shown(ips, view)}")
+            if args.apply:
+                change_id = apply_alias(alias, ips)
+                print(f"{alias.name} update submitted: {change_id}")
+    except BaseException:
+        # Stopped part way, by a refused source or by anything else (a read
+        # or a write that failed, a cancelled run), and nothing more is
+        # copied: the names not yet reached would keep whatever they hold,
+        # the balancer's address included. With the setting on, the address
+        # still follows every source out of every name before the failure
+        # stands. If the address could not be read, nothing can be checked,
+        # and that is said. The run fails either way. With `off` the
+        # balancer was never read, as before. A view that was never read
+        # means no source was, and nothing was copied.
+        view = _VIEW[0] if _VIEW else _NO_BALANCER
+        if view.address is not None:
+            follow_withdrawal_everywhere(view.address, apply=args.apply)
+        elif not view.printable:
+            print(ADDRESS_UNREAD, file=sys.stderr)
+        raise
     if changed and not args.apply:
         print("dry run only; pass --apply to update Route53")
     return 1 if delegation_failed else 0
