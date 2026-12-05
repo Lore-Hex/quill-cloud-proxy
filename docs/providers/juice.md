@@ -20,7 +20,11 @@ The client alone does not expose a route. Before enabling it:
   operation identifier for idempotency, polling and single settlement.
   A client disconnect is not evidence that the provider stopped its job.
 - Require a completed, matching job and complete usage. Handle uncertain
-  create and settlement outcomes without creating a second upstream job.
+  create outcomes by calling `Recover` with the stored opaque operation
+  reference. It reads at most two metadata rows filtered by that operation's
+  client tag and accepts only one matching job. Zero matches are not proof
+  that no job exists. Never submit a second job or release its reservation
+  based on an inconclusive read.
 - Keep HTML untrusted (download or sandbox on a separate origin). Do not
   auto-share designs or expose upstream job IDs as authorization.
 - Use the ordinary privacy tier only. Juice [retains jobs and hosted

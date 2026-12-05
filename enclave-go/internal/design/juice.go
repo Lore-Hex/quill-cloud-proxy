@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -48,6 +49,7 @@ type Job struct {
 	ID        string `json:"id"`
 	Object    string `json:"object"`
 	Reference string `json:"external_reference"`
+	ClientTag string `json:"client_user_id"`
 	Model     string `json:"model"`
 	Status    string `json:"status"`
 	Usage     *Usage `json:"usage"`
@@ -56,7 +58,7 @@ type Job struct {
 	} `json:"artifacts"`
 }
 
-func (j *Juice) do(ctx context.Context, method, url, reference string, body []byte) (*Job, error) {
+func (j *Juice) request(ctx context.Context, method, url, reference string, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -66,11 +68,12 @@ func (j *Juice) do(ctx context.Context, method, url, reference string, body []by
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotency-Key", reference)
+		req.Header.Set("X-Client-User-Id", reference)
 		req.GetBody = nil // never transparently replay a generation
 	}
 	resp, err := j.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("juice: request failed: %w", err)
+		return nil, errors.New("juice: request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -80,11 +83,15 @@ func (j *Juice) do(ctx context.Context, method, url, reference string, body []by
 	if err != nil || len(raw) > maxReceiptBytes {
 		return nil, errors.New("juice: invalid response size")
 	}
+	return raw, nil
+}
+
+func decodeJob(raw []byte, reference string) (*Job, error) {
 	var job Job
 	if err := json.Unmarshal(raw, &job); err != nil {
 		return nil, errors.New("juice: invalid JSON")
 	}
-	if job.Object != "generation" || !jobID.MatchString(job.ID) || job.Model != JuiceModel || job.Reference != reference {
+	if job.Object != "generation" || !jobID.MatchString(job.ID) || job.Model != JuiceModel || job.Reference != reference || job.ClientTag != reference {
 		return nil, errors.New("juice: generation identity mismatch")
 	}
 	switch job.Status {
@@ -97,6 +104,37 @@ func (j *Juice) do(ctx context.Context, method, url, reference string, body []by
 		return nil, errors.New("juice: unrecognized generation status")
 	}
 	return &job, nil
+}
+
+func (j *Juice) do(ctx context.Context, method, url, reference string, body []byte) (*Job, error) {
+	raw, err := j.request(ctx, method, url, reference, body)
+	if err != nil {
+		return nil, err
+	}
+	return decodeJob(raw, reference)
+}
+
+// Recover locates an ambiguously submitted job using an opaque per-operation
+// tag from the durable store, never a user email or an account-wide listing.
+// An empty result is inconclusive: it must not trigger resubmission or refund.
+func (j *Juice) Recover(ctx context.Context, reference string) (*Job, error) {
+	if !operationID.MatchString(reference) {
+		return nil, errors.New("juice: invalid job reference")
+	}
+	q := url.Values{"source": {"api"}, "client_user_id": {reference}, "limit": {"2"}}
+	raw, err := j.request(ctx, http.MethodGet, juiceURL+"?"+q.Encode(), reference, nil)
+	if err != nil {
+		return nil, err
+	}
+	var page struct {
+		Object string            `json:"object"`
+		Data   []json.RawMessage `json:"data"`
+		Cursor json.RawMessage   `json:"next_cursor"`
+	}
+	if json.Unmarshal(raw, &page) != nil || page.Object != "list" || len(page.Data) != 1 || string(page.Cursor) != "null" {
+		return nil, errors.New("juice: unique job not confirmed")
+	}
+	return decodeJob(page.Data[0], reference)
 }
 
 func (j *Juice) Create(ctx context.Context, reference, prompt string) (*Job, error) {
