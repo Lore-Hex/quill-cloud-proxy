@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -244,18 +245,75 @@ class ReadTests(ModuleTest):
                     self.assertRaises(balancer.Unreadable):
                 balancer.health()
 
-    def test_capable_digests_are_the_tagged_ones(self) -> None:
+    TAGS = ("projects/quill-cloud-proxy/locations/us-central1/repositories/quill"
+            "/packages/enclave-multi/tags")
+
+    def tag(self, name: str, digest: str) -> dict:
+        return {"name": f"{self.TAGS}/{name}", "version": f"{self.TAGS[:-5]}/versions/{digest}"}
+
+    def test_the_tags_collection_is_named_from_the_image_path(self) -> None:
+        self.assertEqual(balancer._ar_package_tags_path(balancer.AR_IMAGE), self.TAGS)
+        self.assertEqual(
+            balancer._ar_package_tags_path("europe-docker.pkg.dev/p/r/a/b"),
+            "projects/p/locations/europe/repositories/r/packages/a%2Fb/tags")
+        for bad in ("gcr.io/p/r/i", "us-central1-docker.pkg.dev/p/r", "us-central1-docker.pkg.dev/p//i"):
+            with self.subTest(bad=bad), self.assertRaises(balancer.Unreadable):
+                balancer._ar_package_tags_path(bad)
+
+    def test_capable_digests_are_the_tagged_ones_filtered_by_the_api(self) -> None:
         digest_a, digest_b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
-        answer = completed(f"{digest_a}\n\nnot-a-digest\n{digest_b}\n")
-        with mock.patch.object(balancer, "_run", return_value=answer) as run:
+        pages = [
+            {"tags": [self.tag("gcp-proxy-line-1", digest_a)], "nextPageToken": "next"},
+            {"tags": [self.tag("gcp-proxy-line-2", digest_b),
+                      {"name": f"{self.TAGS}/gcp-proxy-line-3", "version": "not-a-digest"}]},
+        ]
+        token = completed("token-value\n")
+        with mock.patch.object(balancer, "_run", return_value=token) as run, \
+                mock.patch.object(balancer, "_get_json", side_effect=pages) as get, \
+                mock.patch.object(balancer, "_sleep"):
             self.assertEqual(balancer.capable_digests(), {digest_a, digest_b})
-        command = run.call_args.args[0]
-        self.assertEqual(command[:6], ["gcloud", "artifacts", "docker", "images", "list", balancer.AR_IMAGE])
-        self.assertIn("tags~gcp-proxy-line-", command)
-        self.assertIn("--include-tags", command)
-        with mock.patch.object(balancer, "_run", return_value=completed("", 1)), \
-                self.assertRaises(balancer.Unreadable):
-            balancer.capable_digests()
+        # One token, and never the whole-repository image listing.
+        self.assertEqual([c.args[0][:3] for c in run.call_args_list], [["gcloud", "auth", "print-access-token"]])
+        first, second = (c.args[0] for c in get.call_args_list)
+        self.assertTrue(first.startswith(f"{balancer.ARTIFACT_REGISTRY_API}/{self.TAGS}?"))
+        self.assertIn(urllib.parse.quote(f'name="{self.TAGS}/gcp-proxy-line-*"', safe=""), first)
+        self.assertNotIn("pageToken", first)
+        self.assertIn("pageToken=next", second)
+        self.assertEqual({c.args[1] for c in get.call_args_list}, {"token-value"})
+
+    def test_no_capability_tag_is_an_empty_set_not_an_error(self) -> None:
+        with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                mock.patch.object(balancer, "_get_json", return_value={}), \
+                mock.patch.object(balancer, "_sleep"):
+            self.assertEqual(balancer.capable_digests(), set())
+
+    def test_a_listing_that_cannot_be_trusted_is_unreadable(self) -> None:
+        digest = "sha256:" + "c" * 64
+        outside = {"tags": [self.tag("gcp-release-1", digest)]}
+        runaway = {"tags": [], "nextPageToken": "again"}
+        for name, run, get in (
+            ("no token", completed("", 1), None),
+            ("empty token", completed("\n"), None),
+            ("transport", completed("t\n"), OSError("down")),
+            ("timeout", completed("t\n"), TimeoutError()),
+            ("not an object", completed("t\n"), ["tags"]),
+            ("tags not a list", completed("t\n"), {"tags": {}}),
+            ("a tag outside the filter", completed("t\n"), outside),
+            ("runaway pages", completed("t\n"), runaway),
+        ):
+            side = get if isinstance(get, BaseException) else None
+            with self.subTest(name), \
+                    mock.patch.object(balancer, "_run", return_value=run), \
+                    mock.patch.object(balancer, "_get_json", side_effect=side, return_value=get) as fetch, \
+                    mock.patch.object(balancer, "_sleep"), \
+                    self.assertRaises(balancer.Unreadable) as raised:
+                balancer.capable_digests()
+            self.assertIn("the capability tags could not be listed", str(raised.exception))
+            if name == "runaway pages":
+                self.assertEqual(fetch.call_count, balancer.READ_ATTEMPTS * balancer.CAPABLE_LISTING_MAX_PAGES)
+
+    def test_digest_is_capable(self) -> None:
+        digest_a, digest_b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
         self.assertTrue(balancer.digest_is_capable(f"repo/image@{digest_a}", {digest_a}))
         self.assertFalse(balancer.digest_is_capable(f"repo/image@{digest_b}", {digest_a}))
         self.assertFalse(balancer.digest_is_capable("repo/image:gcp-release-abc", {digest_a}))
