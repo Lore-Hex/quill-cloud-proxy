@@ -38,8 +38,8 @@ record itself and then fails. So after a pass that fails, each caller runs the
 script with
 `--withdrawal-only`: it copies nothing, and takes the balancer's address out
 of every backup name whose source record no longer holds it, keeping the
-name's other addresses. The ordinary copy does the same when it refuses a
-source that is too small. Every rollout step, recovery and stockout step that
+name's other addresses. The ordinary copy does the same, for every backup
+name, when it refuses any source. Every rollout step, recovery and stockout step that
 copies after a pass does the same through one shared library; a secondary roll
 goes on with the copy after a failed pass, as it always has, and the copy
 follows the withdrawal itself. See

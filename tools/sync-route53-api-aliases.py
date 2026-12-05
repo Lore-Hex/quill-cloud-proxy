@@ -288,9 +288,18 @@ def withdrawal_only(*, apply: bool) -> int:
     try:
         address = _balancer_address()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        print("the balancer's address could not be read; the backup names were not "
-              "checked for it", file=sys.stderr)
+        print(ADDRESS_UNREAD, file=sys.stderr)
         return 1
+    return 0 if follow_withdrawal_everywhere(address, apply=apply) else 1
+
+
+ADDRESS_UNREAD = "the balancer's address could not be read; the backup names were not checked for it"
+
+
+def follow_withdrawal_everywhere(address: str, *, apply: bool) -> bool:
+    """follow_withdrawal for every source, each on its own: one that cannot be
+    read or written does not keep the others' names from being checked.
+    False if any of them failed (each failure is printed, redacted)."""
     failed = False
     for source in dict.fromkeys(alias.source for alias in ALIASES):
         try:
@@ -299,7 +308,7 @@ def withdrawal_only(*, apply: bool) -> int:
             failed = True
             print(f"the backup names copied from {source} were not checked for the "
                   f"balancer's address: {balancer.redact(str(exc), address)}", file=sys.stderr)
-    return 1 if failed else 0
+    return not failed
 
 
 def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str, Any] | None:
@@ -448,12 +457,18 @@ def main() -> int:
             try:
                 sources[alias.source] = source_ips(alias.source)
             except ValueError:
-                # Refused, and nothing is copied from this source. With the
-                # setting on, the balancer's address still follows it out.
-                # With `off` the balancer was never read, as before.
+                # Refused, and nothing more is copied: the names of the
+                # sources after this one would keep whatever they hold. With
+                # the setting on, the balancer's address still follows every
+                # source out of every name, before the refusal stands. If the
+                # address could not be read, nothing can be checked, and that
+                # is said. The run fails either way. With `off` the balancer
+                # was never read, as before.
                 view = balancer_view()
                 if view.address is not None:
-                    follow_withdrawal(alias.source, view.address, apply=args.apply)
+                    follow_withdrawal_everywhere(view.address, apply=args.apply)
+                elif not view.printable:
+                    print(ADDRESS_UNREAD, file=sys.stderr)
                 raise
         ips = sources[alias.source]
         current = current_alias_ips(alias)

@@ -211,8 +211,11 @@ fails. Two more records to know about:
   holds the balancer's address loses it, keeping its other addresses. It
   does that in every setting (after the way back, `off`, a backup name must
   not keep the address either) and never prints the address. The ordinary
-  copy does the same when it refuses a source that is too small. A backup
-  name that is the balancer's address alone is left, for the reason below.
+  copy, with the setting on, does the same for every backup name, of every
+  source, when it refuses any one source (it stops at the refusal, so the
+  names after it would otherwise keep the address); if it cannot read the
+  balancer's address then, it says so and fails. A backup name that is the
+  balancer's address alone is left, for the reason below.
   Every step and script that copies after a pass goes through
   `tools/enclave-rollout-drain-lib.sh`, and each fails, or not, exactly
   where it did before:

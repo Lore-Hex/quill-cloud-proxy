@@ -354,20 +354,52 @@ class WithdrawalTests(unittest.TestCase):
                 self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
 
     def test_a_copy_that_refuses_its_source_still_follows_the_withdrawal(self) -> None:
-        # The ordinary copy, run by hand or by a caller, below the floor.
+        # The ordinary copy, run by hand or after a failed pass (a secondary
+        # roll, the stockout workflow's last step), below the floor. Names are
+        # copied in ALIASES order and the refusal stops the loop, so every
+        # source is followed first: every backup name loses the address,
+        # the trusted names after the refused source included.
         world = self.withdrawn_world()
         result = run(SYNC, world, "--apply")
         self.assertEqual(result["outcome"], "ValueError: only 1 healthy API addresses; refusing to replace "
                                             "last-good DNS")
-        self.assertEqual(world.changes["api.allyrouter.com."], [VM_ONE, VM_TWO])
-        self.assertEqual(world.changes["api.uptimerouter.com."], [VM_ONE, VM_TWO])
+        self.assertEqual(world.changes, {alias.name: [VM_ONE, VM_TWO] for alias in SYNC.ALIASES})
+        for name in TRUSTED:
+            self.assertNotIn(BALANCER, world.backups[name])
         self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
-        # With `off` the same refusal reads no balancer and changes nothing.
+        # The same world through --withdrawal-only ends the same way.
+        alone = self.withdrawn_world()
+        run(SYNC, alone, "--apply", "--withdrawal-only")
+        self.assertEqual(alone.backups, world.backups)
+        # With `off` the same refusal reads no balancer and stops where it
+        # always stopped: the names copied before it are copied, the rest
+        # are left.
         world = self.withdrawn_world('"v2"')
         result = run(SYNC, world, "--apply")
         self.assertTrue(str(result["outcome"]).startswith("ValueError: only 1 healthy API addresses"))
         self.assertEqual(world.reads("addresses describe"), 0)
-        self.assertFalse(set(ORDINARY) & set(world.changes))
+        self.assertEqual(set(world.changes), set(CONFIDENTIAL))
+
+    def test_a_refusal_at_any_source_follows_every_source(self) -> None:
+        # The first source refused (an address no copy accepts), and the last.
+        for refused in (SYNC.CONFIDENTIAL_SOURCE_RECORD, SYNC.TRUSTED_SOURCE_RECORD):
+            with self.subTest(refused=refused):
+                world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO], refused: ["10.0.0.5"]})
+                result = run(SYNC, world, "--apply")
+                self.assertEqual(result["outcome"], "ValueError: API address must be public IPv4: 10.0.0.5")
+                self.assertTrue(all(BALANCER not in world.backups[alias.name] for alias in SYNC.ALIASES),
+                                world.backups)
+                self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+
+    def test_a_refusal_that_cannot_read_the_address_fails_and_says_so(self) -> None:
+        for address in (RuntimeError("gcloud compute addresses failed"), "2001:db8::1"):
+            with self.subTest(address=address):
+                world = self.withdrawn_world(address=address)
+                result = run(SYNC, world, "--apply")
+                self.assertTrue(str(result["outcome"]).startswith("ValueError: only 1 healthy API addresses"))
+                self.assertIn(SYNC.ADDRESS_UNREAD, result["stderr"])
+                # Only what the copy itself reached before the refusal.
+                self.assertEqual(set(world.changes), set(CONFIDENTIAL))
 
 
 class TodaysCopyTests(unittest.TestCase):
@@ -417,6 +449,10 @@ class TodaysCopyTests(unittest.TestCase):
                     after = run(SYNC, World(**world), *arguments)
                     added = list(after.pop("commands"))
                     expected = before.pop("commands")
+                    if name == "mixed, an address that cannot be read":
+                        # A refusal that could not check the backup names says so.
+                        self.assertEqual(after["stderr"], before["stderr"] + SYNC.ADDRESS_UNREAD + "\n")
+                        after["stderr"] = before["stderr"]
                     for command in expected:
                         self.assertIn(command, added)
                         added.remove(command)
