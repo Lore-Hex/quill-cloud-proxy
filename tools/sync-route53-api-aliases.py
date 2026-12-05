@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import re
 import subprocess
 import sys
 import time
@@ -285,9 +286,10 @@ def follow_withdrawal(source: str, address: str, *, apply: bool) -> bool:
     is absent holds nothing, except the ordinary one, which then cannot be
     judged and raises like any read that fails.
 
-    Each name on its own: one that cannot be read or changed (a zone that
-    refuses access, an address no copy writes) is printed, redacted, and
-    its siblings are still taken care of. False if any name failed.
+    Each name on its own: one that cannot be read or changed, for any
+    reason (a zone that refuses access, an address no copy writes, an
+    answer that cannot be understood), is printed, redacted, and its
+    siblings are still taken care of. False if any name failed.
     """
     rows = run_json(_source_command(source))
     if not isinstance(rows, list):
@@ -321,7 +323,7 @@ def follow_withdrawal(source: str, address: str, *, apply: bool) -> bool:
             if apply:
                 change_id = apply_alias(alias, kept)
                 print(f"{alias.name} update submitted: {change_id}")
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one name never stops its siblings
             failed = True
             print(f"{alias.name} could not be read or changed: {balancer.redact(str(exc), address)}; "
                   "it may still hold the balancer's address", file=sys.stderr)
@@ -349,15 +351,16 @@ ADDRESS_UNREAD = "the balancer's address could not be read; the backup names wer
 
 def follow_withdrawal_everywhere(address: str, *, apply: bool) -> bool:
     """follow_withdrawal for every source, each on its own: one that cannot be
-    read or written does not keep the others' names from being checked.
-    False if any source, or any one backup name, failed (each failure is
-    printed, redacted)."""
+    read or written, for any reason, does not keep the others' names from
+    being checked. False if any source, or any one backup name, failed (each
+    failure is printed, redacted). A cancellation (KeyboardInterrupt,
+    SystemExit) still stops it."""
     failed = False
     for source in dict.fromkeys(alias.source for alias in ALIASES):
         try:
             if not follow_withdrawal(source, address, apply=apply):
                 failed = True
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one source never stops the others
             failed = True
             print(f"the backup names copied from {source} were not checked for the "
                   f"balancer's address: {balancer.redact(str(exc), address)}", file=sys.stderr)
@@ -491,24 +494,60 @@ def provision_confidential_challenge_delegations(*, apply: bool) -> None:
         print(f"certificate delegation {name} -> {target} ({'applied' if apply else 'dry run'})")
 
 
-def without_address(exc: BaseException, address: str) -> BaseException:
-    """`exc` if nothing Python prints for it names `address`; otherwise one of
-    its kind (a RuntimeError if the kind cannot be made from a message) whose
-    message is redacted, with the same frames, to be raised `from None`.
+IPV4_LITERAL = re.compile(r"(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])")
+
+
+def _redact(text: str, address: str | None) -> str:
+    """`text` as it may be printed: with the balancer's address known, that
+    address redacted; with it unreadable (None), every IPv4 address, since
+    any of them could be the balancer's."""
+    if address is None:
+        return IPV4_LITERAL.sub("<address>", text)
+    return balancer.redact(text, address)
+
+
+def _printed(exc: BaseException) -> str:
+    """What Python prints for `exc`: its frames, notes, group members and
+    every exception chained to it."""
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+def without_address(exc: BaseException, address: str | None) -> BaseException:
+    """`exc` if nothing Python prints for it names `address` (any IPv4
+    address, when it is None); otherwise one of its kind, with the same
+    frames and the message redacted, to be raised `from None`.
+
+    Made from its own arguments when only what is chained to it names the
+    address, so that a SystemExit keeps its status. A RuntimeError of the
+    redacted message, with nothing else to print, when the kind cannot be
+    made from a message or still names it. With the address unreadable, an
+    IPv4 address anywhere in what is printed counts, a frame's line too.
 
     A failed command's message carries what the CLI printed (run_json), and
     that can name the balancer's address; the traceback of a failure that
     main() raises again prints every exception chained to it as well.
     """
-    printed = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    if address not in printed:
+    printed = _printed(exc)
+    if _redact(printed, address) == printed:
         return exc
-    message = balancer.redact(str(exc), address)
+    text = str(exc)
+    message = _redact(text, address)
     try:
-        replacement = type(exc)(message)
+        replacement = type(exc)(message) if message != text else type(exc)(*exc.args)
     except Exception:  # noqa: BLE001 - a kind made from other arguments
         replacement = RuntimeError(message)
+    printed = _printed(replacement)
+    if _redact(printed, address) != printed:
+        return RuntimeError(message)
     return replacement.with_traceback(exc.__traceback__)
+
+
+def raise_without_address(exc: BaseException, address: str | None) -> None:
+    """Raise `exc` again as without_address makes it, if that is not `exc`:
+    from None, since chained to it the original would be printed too."""
+    redacted = without_address(exc, address)
+    if redacted is not exc:
+        raise redacted from None
 
 
 def main() -> int:
@@ -547,20 +586,24 @@ def main() -> int:
         # the balancer's address included. With the setting on, the address
         # still follows every source out of every name before the failure
         # stands, and the failure is raised again with the address redacted
-        # if what Python prints for it names it. If the address could not
-        # be read, nothing can be checked, and that is said. The run fails
-        # either way. With `off` the balancer was never read, as before. A
-        # view that was never read means no source was, and nothing was
-        # copied.
+        # if what Python prints for it names it. A cancellation during the
+        # withdrawal is raised so too: it is raised while this failure is
+        # handled, so it would print it. If the address could not be read,
+        # nothing can be checked, that is said, and every IPv4 address in
+        # the failure is redacted. The run fails either way. With `off` the
+        # balancer was never read, as before. A view that was never read
+        # means no source was, and nothing was copied.
         view = _VIEW[0] if _VIEW else _NO_BALANCER
         if view.address is not None:
-            follow_withdrawal_everywhere(view.address, apply=args.apply)
-            redacted = without_address(exc, view.address)
-            if redacted is not exc:
-                # Not chained: the traceback would print the original too.
-                raise redacted from None
+            try:
+                follow_withdrawal_everywhere(view.address, apply=args.apply)
+            except BaseException as during:
+                raise_without_address(during, view.address)
+                raise
+            raise_without_address(exc, view.address)
         elif not view.printable:
             print(ADDRESS_UNREAD, file=sys.stderr)
+            raise_without_address(exc, None)
         raise
     if changed and not args.apply:
         print("dry run only; pass --apply to update Route53")
