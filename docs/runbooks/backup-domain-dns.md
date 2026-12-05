@@ -40,7 +40,8 @@ script with
 of every backup name whose source record no longer holds it, keeping the
 name's other addresses. The ordinary copy does the same when it refuses a
 source that is too small. Every rollout step, recovery and stockout step that
-copies after a pass does the same through one shared function; see
+copies after a pass does the same through one shared library; a secondary roll
+then goes on, as it always has. See
 [gateway-balancer.md](./gateway-balancer.md), "Below the floor".
 
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates

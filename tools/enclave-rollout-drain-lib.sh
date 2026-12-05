@@ -54,3 +54,23 @@ reconcile_and_copy_backup_dns() {
   follow_backup_dns_withdrawal
   return "${status}"
 }
+
+# The same, for the one caller that has always gone on after a failed pass:
+# the secondary rolls (tools/roll-secondary-region.sh). There a failed pass was
+# hidden whenever the copy after it succeeded, and the roll went on; failing it
+# would roll a healthy region back over a transient DNS error. So after a pass
+# that fails the roll still goes on, only the withdrawal follows, and the
+# status returned is the withdrawal's: the caller fails only where it failed
+# before, when what follows the pass fails. With the setting on, the failed
+# pass has already withdrawn the balancer from the canonical record (or never
+# reached it), and the withdrawal takes it off the backup names.
+reconcile_and_copy_backup_dns_going_on() {
+  local status=0
+  uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
+  if [ "${status}" -eq 0 ]; then
+    python3 tools/sync-route53-api-aliases.py --apply
+    return
+  fi
+  echo "::warning::a reconcile pass failed (exit ${status}); going on, as this roll always has, with only the backup domains checked for the balancer's address" >&2
+  python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only
+}

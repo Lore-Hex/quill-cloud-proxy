@@ -213,13 +213,27 @@ fails. Two more records to know about:
   not keep the address either) and never prints the address. The ordinary
   copy does the same when it refuses a source that is too small. A backup
   name that is the balancer's address alone is left, for the reason below.
-  Every step and script that copies after a pass goes through one function,
-  `reconcile_and_copy_backup_dns` in `tools/enclave-rollout-drain-lib.sh`:
-  the five-minute workflow, the mode workflow, the rollout's steps, the
-  secondary rolls and the stockout workflow's drain. A failed recovery runs
-  the withdrawal on its way out, and the stockout workflow's last step
-  copies after a failed pass as well (the copy then follows the withdrawal
-  itself). Each still fails with the pass's own status.
+  Every step and script that copies after a pass goes through
+  `tools/enclave-rollout-drain-lib.sh`, and each fails, or not, exactly
+  where it did before:
+  - The five-minute workflow, the mode workflow, the primary region's
+    rollout steps and the stockout workflow's drain
+    (`reconcile_and_copy_backup_dns`) fail with the pass's own status, as
+    they always did, after the withdrawal.
+  - **A secondary roll goes on after a failed pass, as it always has**
+    (`reconcile_and_copy_backup_dns_going_on` in
+    `tools/roll-secondary-region.sh`). Failing the roll would send a healthy
+    region to recovery over a transient DNS error, in every setting. It
+    fails only when what follows the pass fails: that was the copy, and is
+    now the withdrawal. One thing differs from before, in every setting,
+    `off` included: after a failed pass the full copy used to run there,
+    and now only the withdrawal does, so that pass leaves the backup names
+    as they were (apart from the balancer's address); the next pass that
+    succeeds copies. Under `mixed` the failed pass has already withdrawn
+    the balancer from the canonical record, so going on is safe.
+  - A failed recovery runs the withdrawal on its way out and still fails.
+  - The stockout workflow's last step copies after a failed pass as it
+    always did; the copy then follows the withdrawal itself.
 - **A record that is the balancer's address alone is left as it is**
   (`... is the balancer's address alone; left in place`). That is the setting
   `only`: nothing attested can take the address's place. What a pass should

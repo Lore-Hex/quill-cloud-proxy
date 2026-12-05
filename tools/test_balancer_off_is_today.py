@@ -170,6 +170,7 @@ esac
 echo "python3 $*" >> "${COMMAND_LOG}"
 case "$*" in
   *"cloud-rollout.py lanes"*) cat "${LANES_FILE}" ;;
+  *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;;
 esac
 exit 0
 '''
@@ -425,6 +426,16 @@ def run_scenario(name: str, root: Path = ROOT, test: unittest.TestCase | None = 
     return harness, result
 
 
+# Every reconcile pass failing, captured from the same commit as the fixtures
+# above (under failed-passes/, which the comparison of SCENARIOS does not
+# read). What a secondary roll did then, it must still do, except that the
+# copy after a failed pass is now only the withdrawal (FailedPassTests).
+FAILED_PASSES = FIXTURES / "failed-passes"
+FAILED_PASS_SCENARIOS = {
+    "secondary-promoted": lambda h: roll_secondary(h, RECONCILE_STATUS="1"),
+}
+
+
 def capture(revision: str) -> None:
     """Regenerate the fixtures from the tree at `revision`."""
     tree = Path(tempfile.mkdtemp(prefix="before-balancer-"))
@@ -437,6 +448,13 @@ def capture(revision: str) -> None:
             harness, result = run_scenario(name, tree)
             (FIXTURES / f"{name}.log").write_text("\n".join(harness.commands()) + "\n")
             (FIXTURES / f"{name}.exit").write_text(f"{result.returncode}\n")
+            shutil.rmtree(harness.temp, ignore_errors=True)
+        FAILED_PASSES.mkdir(parents=True, exist_ok=True)
+        for name, scenario in FAILED_PASS_SCENARIOS.items():
+            harness = Harness(None, tree, **STATE_FOR.get(name, {}))
+            result = scenario(harness)
+            (FAILED_PASSES / f"{name}.log").write_text("\n".join(harness.commands()) + "\n")
+            (FAILED_PASSES / f"{name}.exit").write_text(f"{result.returncode}\n")
             shutil.rmtree(harness.temp, ignore_errors=True)
         job = yaml.safe_load((tree / ".github/workflows/deploy-enclave-gcp.yml").read_text())["jobs"]["rollout"]
         (FIXTURES / "rollout-job.json").write_text(json.dumps(job, indent=1, sort_keys=True) + "\n")
@@ -558,7 +576,9 @@ class FailedPassTests(unittest.TestCase):
     balancer's address still follows the canonical record out of them
     (docs/runbooks/gateway-balancer.md, "Below the floor"). Every step and
     script that runs the copy after a pass runs only the withdrawal after one
-    that fails, and still fails with the pass's own status."""
+    that fails. The primary region's steps and the recovery fail with the
+    pass's own status, as they always did; a secondary roll goes on, as it
+    always did, and fails only if the withdrawal fails."""
 
     def assert_followed(self, commands: list[str]) -> None:
         failed = commands.index(RECONCILE)
@@ -578,9 +598,32 @@ class FailedPassTests(unittest.TestCase):
                     # Nothing after the pass runs: not the drained wait, not the resume.
                     self.assertEqual(commands[-1], WITHDRAW)
 
-    def test_a_secondary_roll_follows_and_fails_into_its_recovery(self) -> None:
+    def test_a_secondary_roll_goes_on_after_a_failed_pass_as_it_always_did(self) -> None:
+        # Every pass fails. The roll from before the balancer hid each
+        # failure behind the copy that followed it and went on; this one goes
+        # on the same way, with only the withdrawal after each failed pass.
+        name = "secondary-promoted"
+        before = (FAILED_PASSES / f"{name}.log").read_text().splitlines()
+        exit_before = int((FAILED_PASSES / f"{name}.exit").read_text())
+        self.assertEqual(exit_before, 0)
+        self.assertGreaterEqual(before.count(COPY), 4)  # a real roll, every pass followed by a copy
+        harness = Harness(self, **STATE_FOR.get(name, {}))
+        result = FAILED_PASS_SCENARIOS[name](harness)
+        self.assertEqual(result.returncode, exit_before, result.stderr[-2000:])
+        after = harness.commands()
+        for line in ADDED_READS[name]:
+            after.remove(line)
+        self.assertEqual(after, [WITHDRAW if line == COPY else line for line in before])
+        self.assertIn(f"bash tools/deploy-gcp-mig.sh {REGION}", after)
+        self.assertIn(f"uv run --script tools/reconcile-enclave-dns.py --clear-drain-region {REGION}", after)
+        self.assertFalse([line for line in after if line.startswith("bash tools/recover-gcp-region.sh")])
+        self.assertIn("a reconcile pass failed (exit 1); going on", result.stderr)
+
+    def test_a_secondary_roll_fails_where_it_failed_before(self) -> None:
+        # When what follows a failed pass fails (the copy then, the
+        # withdrawal now), the step fails and the region goes to recovery.
         harness = Harness(self)
-        result = roll_secondary(harness, RECONCILE_STATUS="1")
+        result = roll_secondary(harness, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
         self.assertNotEqual(result.returncode, 0)
         commands = harness.commands()
         self.assert_followed(commands)

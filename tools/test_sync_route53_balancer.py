@@ -534,10 +534,14 @@ class CallerTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertIsNone(pair.search(path.read_text()))
         callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 2,
-                   ".github/workflows/deploy-enclave-gcp.yml": 3, ".github/workflows/relieve-mig-stockout.yml": 1,
-                   "tools/roll-secondary-region.sh": 1}
+                   ".github/workflows/deploy-enclave-gcp.yml": 3, ".github/workflows/relieve-mig-stockout.yml": 1}
         for name, count in callers.items():
             self.assertEqual((ROOT / name).read_text().count("reconcile_and_copy_backup_dns\n"), count, name)
+        # The secondary rolls go on after a failed pass, as they always have
+        # (tools/test_balancer_off_is_today.py, FailedPassTests).
+        secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
+        self.assertEqual(secondary.count("reconcile_and_copy_backup_dns_going_on\n"), 1)
+        self.assertNotIn("reconcile_and_copy_backup_dns\n", secondary)
         self.assertIn("with_wave_dns_lock follow_backup_dns_withdrawal || true",
                       (ROOT / "tools/recover-gcp-region.sh").read_text())
 
