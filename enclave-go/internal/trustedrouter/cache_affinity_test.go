@@ -111,6 +111,7 @@ func TestCacheAffinityHashesTextPartListsAndSkipsMedia(t *testing.T) {
 		`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"q"},{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`,
 		`{"model":"m","messages":[{"role":"user","content":[]}]}`,
 		`{"model":"m","messages":[{"role":"user","content":[{"type":"text"}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"q","image_url":{"url":"https://example.com/a.png"}}]}]}`,
 	} {
 		if next, _ := cacheAffinity("tenant-one", partsRequest(raw), "chat.completions"); next != "" {
 			t.Fatalf("no implicit key expected for %s", raw)
@@ -121,6 +122,13 @@ func TestCacheAffinityHashesTextPartListsAndSkipsMedia(t *testing.T) {
 	}}
 	if next, _ := cacheAffinity("tenant-one", typedImage, "chat.completions"); next != "" {
 		t.Fatal("media parts must disable implicit affinity")
+	}
+	manyEmpty := make([]qtypes.ChatContentPart, cacheAffinityPartLimit+1)
+	for i := range manyEmpty {
+		manyEmpty[i] = qtypes.ChatContentPart{Type: "text"}
+	}
+	if next, _ := cacheAffinity("tenant-one", &qtypes.OpenAIChatRequest{Model: "m", Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: manyEmpty}}}, "chat.completions"); next != "" {
+		t.Fatal("too many parts must not be hashed")
 	}
 	huge := &qtypes.OpenAIChatRequest{Model: "m", Messages: []qtypes.OpenAIChatMessage{
 		{Role: "user", Content: []qtypes.ChatContentPart{{Type: "text", Text: strings.Repeat("x", cacheAffinityTextLimit)}, {Type: "text", Text: "y"}}},

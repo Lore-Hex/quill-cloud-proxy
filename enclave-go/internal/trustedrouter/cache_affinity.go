@@ -74,7 +74,12 @@ func cacheAffinity(lookupHash string, req *qtypes.OpenAIChatRequest, routeType s
 	return hex.EncodeToString(mac.Sum(nil)), explicit
 }
 
-const cacheAffinityTextLimit = 64 * 1024
+const (
+	cacheAffinityTextLimit = 64 * 1024
+	// cacheAffinityPartLimit bounds the part count, so a list of empty text
+	// parts cannot make the HMAC encode an unbounded slice.
+	cacheAffinityPartLimit = 256
+)
 
 // contentTextParts returns the texts of a content-part list made only of text
 // parts, within the same size bound as string content. Any image, file, audio
@@ -83,12 +88,12 @@ func contentTextParts(content any) ([]string, bool) {
 	var texts []string
 	total := 0
 	add := func(kind, text string) bool {
-		if kind != "text" {
+		if kind != "text" || len(texts) >= cacheAffinityPartLimit || total+len(text) > cacheAffinityTextLimit {
 			return false
 		}
 		total += len(text)
 		texts = append(texts, text)
-		return total <= cacheAffinityTextLimit
+		return true
 	}
 	switch parts := content.(type) {
 	case []qtypes.ChatContentPart:
@@ -105,7 +110,7 @@ func contentTextParts(content any) ([]string, bool) {
 			}
 			kind, _ := part["type"].(string)
 			text, ok := part["text"].(string)
-			if !ok || !add(kind, text) {
+			if !ok || part["image_url"] != nil || !add(kind, text) {
 				return nil, false
 			}
 		}
