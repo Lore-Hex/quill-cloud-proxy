@@ -429,6 +429,36 @@ func RelayAnthropicStream(r io.Reader, w io.Writer, messageID, model string) (St
 // terminal message_delta usage before encoding it. All event ordering and
 // native message fields are preserved.
 func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, model string, beforeTerminal func(StreamTerminal) error) (StreamResult, error) {
+	return RelayAnthropicStreamWithOptions(r, w, messageID, model, AnthropicRelayOptions{BeforeTerminal: beforeTerminal})
+}
+
+// AnthropicRelayOptions configures RelayAnthropicStreamWithOptions.
+type AnthropicRelayOptions struct {
+	// BeforeTerminal annotates the terminal message_delta usage before it is
+	// encoded, and must call Emit.
+	BeforeTerminal func(StreamTerminal) error
+	// HideCacheWrites removes cache-write counts (StripCacheWriteUsage) from
+	// the relayed message_start and message_delta usage. The returned
+	// StreamResult still carries them for settlement.
+	HideCacheWrites bool
+}
+
+// StripCacheWriteUsage removes Anthropic's cache-write counts from a usage
+// object and reports whether it removed any. Only Anthropic-shaped backends
+// report cache writes, so a route that hides its serving model family must
+// not show them.
+func StripCacheWriteUsage(usage map[string]any) bool {
+	_, total := usage["cache_creation_input_tokens"]
+	_, split := usage["cache_creation"]
+	delete(usage, "cache_creation_input_tokens")
+	delete(usage, "cache_creation")
+	return total || split
+}
+
+// RelayAnthropicStreamWithOptions is RelayAnthropicStream with a terminal
+// hook and cache-write redaction.
+func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model string, options AnthropicRelayOptions) (StreamResult, error) {
+	beforeTerminal := options.BeforeTerminal
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), MaxSSEBlockBytes)
 	scanner.Split(SplitDoubleNewline)
@@ -459,13 +489,22 @@ func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, m
 		}
 		if name == "message_delta" && beforeTerminal != nil && getString(getMap(payload, "delta"), "stop_reason") != "" {
 			// Translated and native providers may omit usage. Attach the map
-			// before the hook so settled cost is encoded by emit as well.
-			if getMap(payload, "usage") == nil {
+			// before the hook so settled cost is encoded by emit as well, and
+			// drop it again if the hook added nothing.
+			attached := getMap(payload, "usage") == nil
+			if attached {
 				payload["usage"] = map[string]any{}
 			}
+			fields := getMap(payload, "usage")
 			return beforeTerminal(StreamTerminal{
 				Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
-				UsageFields: getMap(payload, "usage"), FinishReason: finishReason, Emit: emit,
+				UsageFields: fields, FinishReason: finishReason,
+				Emit: func() error {
+					if attached && len(fields) == 0 {
+						delete(payload, "usage")
+					}
+					return emit()
+				},
 			})
 		}
 		return emit()
@@ -532,6 +571,14 @@ func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, m
 			// the chat and non-streaming paths — otherwise a full cache hit
 			// (input_tokens:0) would settle on the chars/4 estimate here.
 			mergeMessageStartUsage(&usage, getMap(dataJSON, "message"))
+			if options.HideCacheWrites && StripCacheWriteUsage(getMap(getMap(dataJSON, "message"), "usage")) {
+				// Settlement has already read the counts; passthrough writes raw.
+				body, err := json.Marshal(dataJSON)
+				if err != nil {
+					return StreamResult{}, err
+				}
+				raw = []byte("event: " + eventName + "\ndata: " + string(body))
+			}
 		case "content_block_start":
 			if block := getMap(dataJSON, "content_block"); block != nil && getString(block, "type") == "tool_use" {
 				index := getInt(dataJSON, "index")
@@ -560,8 +607,12 @@ func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, m
 			}
 			usageBody := getMap(dataJSON, "usage")
 			mergeUsage(&usage, usageBody)
-			if _, private := usageBody["price_tier_input_tokens"]; private {
-				delete(usageBody, "price_tier_input_tokens")
+			_, private := usageBody["price_tier_input_tokens"]
+			delete(usageBody, "price_tier_input_tokens")
+			if options.HideCacheWrites && StripCacheWriteUsage(usageBody) {
+				private = true
+			}
+			if private {
 				// Passthrough and deferred terminal events also use raw bytes.
 				body, err := json.Marshal(dataJSON)
 				if err != nil {

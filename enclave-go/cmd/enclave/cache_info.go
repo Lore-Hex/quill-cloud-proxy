@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -24,16 +25,19 @@ import (
 // Lifetimes are stated only for Anthropic-style explicit breakpoints
 // (cache_control), where the provider documents them: 5 minutes by default,
 // 1 hour with ttl "1h", refreshed by every read. The estimate is anchored at
-// the time the enclave received the request, and is labelled an estimate.
-// The provider starts or refreshes an entry when it processes the prompt,
-// which is later, so a long generation never makes the estimate optimistic.
+// the time the enclave finished reading the request (cacheEstimateAnchor),
+// before any preprocessing, and is labelled an estimate. The provider starts
+// or refreshes an entry when it processes the prompt, which is later, so
+// neither preprocessing nor a long generation makes the estimate optimistic.
 // Implicit caches (Gemini, OpenAI, most open-weight hosts) are best effort
 // with no documented lifetime, so they report best_effort and no expiry
 // rather than a guess.
 //
 // Routes that hide their serving model family (hidesServingModelFamily)
-// report cache reads only: no mode, lifetime or expiry, and no cache writes,
-// because only Anthropic-shaped backends report writes.
+// report cache reads only: no mode, lifetime or expiry, and no cache writes
+// in any field (usage.cache, cache_write_tokens, cache_creation_input_tokens,
+// provider_usage, native Messages usage), because only Anthropic-shaped
+// backends report writes. Settlement still receives the writes.
 
 const (
 	cacheTTLNone = 0
@@ -54,9 +58,31 @@ type cacheRequestHints struct {
 	// HideRoute withholds anything that would reveal the serving model
 	// family (see hidesServingModelFamily).
 	HideRoute bool
-	// Started is when the enclave received the request. It anchors
-	// estimated_expires_at; a zero value states no expiry.
+	// Started is when the enclave received the request (cacheEstimateAnchor).
+	// It anchors estimated_expires_at; a zero value states no expiry.
 	Started time.Time
+}
+
+type cacheIngressKey struct{}
+
+// withCacheIngress records when the enclave finished reading the request,
+// before authentication, de-identification and other preprocessing. It is
+// used only for the usage.cache expiry estimate, never for billing timing.
+func withCacheIngress(ctx context.Context, received time.Time) context.Context {
+	return context.WithValue(ctx, cacheIngressKey{}, received)
+}
+
+// cacheEstimateAnchor is the time the expiry estimate counts from: the
+// request's ingress time when serveOneRequest recorded one, otherwise
+// fallback (a handler's own start time, for callers that bypass
+// serveOneRequest). Preprocessing can take seconds and the provider may write
+// the entry as soon as it is called, so a later anchor would overstate the
+// remaining lifetime.
+func cacheEstimateAnchor(ctx context.Context, fallback time.Time) time.Time {
+	if received, ok := ctx.Value(cacheIngressKey{}).(time.Time); ok && !received.IsZero() {
+		return received
+	}
+	return fallback
 }
 
 // hidesServingModelFamily is the redaction rule route metadata already
@@ -258,7 +284,8 @@ func annotateCacheWriteTokens(chatUsage map[string]any, usage trustedrouter.Usag
 
 // annotateJSONCacheInfo adds usage.cache to a JSON response body's existing
 // usage object, for shapes that do not pass through
-// annotateSettledResponseMetadata (native Messages).
+// annotateSettledResponseMetadata (native Messages). On a hidden route it
+// also removes the native cache-write counts.
 func annotateJSONCacheInfo(body []byte, usage trustedrouter.Usage, hints cacheRequestHints) ([]byte, error) {
 	var payload map[string]any
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -268,6 +295,57 @@ func annotateJSONCacheInfo(body []byte, usage trustedrouter.Usage, hints cacheRe
 	if fields == nil {
 		return body, nil
 	}
+	if hints.HideRoute {
+		adapter.StripCacheWriteUsage(fields)
+	}
 	annotateCacheInfo(fields, usage, hints)
 	return json.Marshal(payload)
+}
+
+// streamCacheUsage is the display view of a stream's provider-reported cache
+// counts, bounded as applyCacheUsage bounds them. It never feeds settlement.
+func streamCacheUsage(result adapter.StreamResult, selectedModel string) trustedrouter.Usage {
+	usage := trustedrouter.Usage{SelectedModel: selectedModel}
+	if result.Usage != nil {
+		usage.CacheReadInputTokens = result.Usage.CacheReadInputTokens
+		usage.CacheCreationInputTokens = result.Usage.CacheCreationInputTokens
+		usage.CacheCreation1hInputTokens = max(min(result.Usage.CacheCreation1hInputTokens, result.Usage.CacheCreationInputTokens), 0)
+	}
+	return usage
+}
+
+// cacheInfoTerminalHook adds usage.cache to a stream's terminal usage when the
+// terminal is emitted, after any settlement hook has run. It is display-only
+// and needs no settlement, so streams without a gateway report it too. It
+// annotates only usage the frame already carries (provider-reported usage, or
+// fields a settlement hook added): it never creates a usage frame or a usage
+// object, and the client's usage opt-out still drops it.
+func cacheInfoTerminalHook(before func(adapter.StreamTerminal) error, hints cacheRequestHints, selectedModel func() string) func(adapter.StreamTerminal) error {
+	return func(terminal adapter.StreamTerminal) error {
+		emit, fields, result := terminal.Emit, terminal.UsageFields, terminal.Result
+		terminal.Emit = func() error {
+			if result.Usage != nil || len(fields) > 0 {
+				annotateCacheInfo(fields, streamCacheUsage(result, selectedModel()), hints)
+			}
+			return emit()
+		}
+		if before != nil {
+			return before(terminal)
+		}
+		return terminal.Emit()
+	}
+}
+
+// withCacheInfo installs cacheInfoTerminalHook on a chat or Responses stream.
+// Exposing the Responses terminal usage object to hooks changes no bytes by
+// itself.
+func withCacheInfo(control *adapter.StreamControl, routeType string, hints cacheRequestHints, selectedModel func() string) *adapter.StreamControl {
+	if control == nil {
+		control = &adapter.StreamControl{}
+	}
+	if routeType == "responses" {
+		control.ExposeResponsesUsage = true
+	}
+	control.BeforeTerminal = cacheInfoTerminalHook(control.BeforeTerminal, hints, selectedModel)
+	return control
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -249,11 +250,21 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 					}
 				}
 			}
-			// The settlement metadata frame carries usage.cache, as a synchronous
-			// terminal would. This OpenAI route reported no cache use.
+			// usage.cache is display-only and does not wait for settlement: it
+			// rides on the provider's terminal usage, as on a synchronous stream,
+			// and the settlement metadata frame carries none. This OpenAI route
+			// reported no cache use.
 			wantCache := map[string]any{"status": "none", "cached_tokens": float64(0), "cache_write_tokens": float64(0), "mode": "implicit", "best_effort": true, "ttl_seconds": nil, "estimated_expires_at": nil}
-			metadataFrames := 0
-			for _, line := range strings.Split(text, "\n") {
+			metadataFrames, terminalUsage := 0, 0
+			decoded, err := http.ReadResponse(bufio.NewReader(strings.NewReader(text)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events, err := io.ReadAll(decoded.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(string(events), "\n") {
 				if !strings.HasPrefix(line, "data: {") {
 					continue
 				}
@@ -261,17 +272,31 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &frame); err != nil {
 					t.Fatal(err)
 				}
-				if _, ok := frame["trusted_router_settlement"]; !ok || (route == "responses" && frame["type"] != "trusted_router.settlement") {
+				if _, ok := frame["trusted_router_settlement"]; ok && (route != "responses" || frame["type"] == "trusted_router.settlement") {
+					metadataFrames++
+					if fields, _ := frame["usage"].(map[string]any); fields["cache"] != nil {
+						t.Errorf("metadata frame carries usage.cache: %v", fields["cache"])
+					}
 					continue
 				}
-				metadataFrames++
-				fields, _ := frame["usage"].(map[string]any)
+				container := frame
+				if route == "responses" {
+					if frame["type"] != "response.completed" {
+						continue
+					}
+					container, _ = frame["response"].(map[string]any)
+				}
+				fields, ok := container["usage"].(map[string]any)
+				if !ok {
+					continue
+				}
+				terminalUsage++
 				if !reflect.DeepEqual(fields["cache"], wantCache) {
-					t.Errorf("metadata frame usage.cache = %v, want %v", fields["cache"], wantCache)
+					t.Errorf("terminal usage.cache = %v, want %v", fields["cache"], wantCache)
 				}
 			}
-			if metadataFrames != 1 {
-				t.Errorf("metadata frames = %d: %s", metadataFrames, text)
+			if metadataFrames != 1 || terminalUsage != 1 {
+				t.Errorf("metadata frames = %d, terminal usage frames = %d: %s", metadataFrames, terminalUsage, text)
 			}
 			pending := strings.Index(text, `"trusted_router_settlement"`)
 			end := strings.Index(text, "[DONE]")

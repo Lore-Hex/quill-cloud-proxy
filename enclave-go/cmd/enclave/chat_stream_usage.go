@@ -8,9 +8,8 @@ import (
 
 // Add only aggregate billing metadata, never private route configuration or
 // content. Missing settlement is unreported, not a fabricated zero charge.
-func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage, cacheHints cacheRequestHints) {
+func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage) {
 	annotateEstimatedTokenUsage(terminal.UsageFields, usage)
-	annotateCacheInfo(terminal.UsageFields, usage, cacheHints)
 	annotateStreamUsageCost(terminal.UsageFields, settlement)
 	if !settlement.HasCost() || terminal.UsageFields == nil {
 		return

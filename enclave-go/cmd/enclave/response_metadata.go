@@ -47,7 +47,9 @@ func annotateSettledResponseMetadata(
 			usage["cache_read_input_tokens"] = cacheRead
 			routeUsage["cache_read_input_tokens"] = cacheRead
 		}
-		if cacheCreated > 0 {
+		// Only Anthropic-shaped backends report cache writes, so a route
+		// that hides its model family shows none (cache_info.go).
+		if cacheCreated > 0 && !cacheHints.HideRoute && !hidesServingModelFamily(authorization) {
 			usage["cache_creation_input_tokens"] = cacheCreated
 			routeUsage["cache_creation_input_tokens"] = cacheCreated
 		}

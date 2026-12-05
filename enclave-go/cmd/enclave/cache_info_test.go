@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -292,7 +294,7 @@ func TestSettledResponseMetadataAddsUsageCache(t *testing.T) {
 
 // usage.cache rides on the usage chunk, so the client's usage opt-out (the
 // adapter's emitUsageChunk) drops it with the chunk: annotating the terminal's
-// fields never creates a frame.
+// fields never creates a frame. The display hook needs no settlement.
 func TestChatTerminalUsageCacheFollowsUsageOptOut(t *testing.T) {
 	stream := `event: content_block_delta
 data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
@@ -304,15 +306,14 @@ event: message_stop
 data: {"type":"message_stop"}
 
 `
-	usage := trustedrouter.Usage{InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: 8, SelectedModel: "google/gemini-4-neon"}
 	for _, includeUsage := range []bool{true, false} {
 		t.Run(fmt.Sprintf("include_usage=%t", includeUsage), func(t *testing.T) {
 			annotated := false
-			control := &adapter.StreamControl{BeforeTerminal: func(terminal adapter.StreamTerminal) error {
-				annotateChatTerminalUsage(terminal, &trustedrouter.SettleResult{CostMicrodollars: 1}, usage, cacheRequestHints{})
+			control := withCacheInfo(&adapter.StreamControl{BeforeTerminal: func(terminal adapter.StreamTerminal) error {
+				err := terminal.Emit()
 				_, annotated = terminal.UsageFields["cache"]
-				return terminal.Emit()
-			}}
+				return err
+			}}, "chat.completions", cacheRequestHints{}, func() string { return "google/gemini-4-neon" })
 			var out bytes.Buffer
 			if _, err := adapter.TransformStreamCaptureControlled(strings.NewReader(stream), &out, "id1", "model1", includeUsage, nil, nil, control); err != nil {
 				t.Fatal(err)
@@ -355,9 +356,10 @@ data: {"type":"message_stop"}
 // and wrote 2000; otherwise it is the OpenAI/Gemini translators' shape, a
 // cache-inclusive message_delta that read 1024 and never reports writes.
 // delay holds the terminal back so the terminal's clock differs from the
-// request's start.
+// request's start. noUsage replies with no usage at all.
 type cacheInfoLLM struct {
 	explicit bool
+	noUsage  bool
 	delay    time.Duration
 	mu       sync.Mutex
 	invoked  time.Time
@@ -367,13 +369,16 @@ func (f *cacheInfoLLM) InvokeStreaming(_ context.Context, _ *types.OpenAIChatReq
 	f.mu.Lock()
 	f.invoked = time.Now()
 	f.mu.Unlock()
-	start, usage := "", `{"input_tokens":1200,"output_tokens":6,"cache_read_input_tokens":1024}`
+	start, usage := "", `,"usage":{"input_tokens":1200,"output_tokens":6,"cache_read_input_tokens":1024}`
 	if f.explicit {
 		start = `event: message_start
 data: {"type":"message_start","message":{"id":"msg_cache","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":14,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6081,"output_tokens":1}}}
 
 `
-		usage = `{"input_tokens":14,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6081,"output_tokens":6}`
+		usage = `,"usage":{"input_tokens":14,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6081,"output_tokens":6}`
+	}
+	if f.noUsage {
+		start, usage = "", ""
 	}
 	if _, err := fmt.Fprintf(out, `%sevent: content_block_delta
 data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
@@ -383,7 +388,7 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
 	}
 	time.Sleep(f.delay)
 	_, err := fmt.Fprintf(out, `event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":%s}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}%s}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -436,6 +441,7 @@ func TestUsageCacheEndToEnd(t *testing.T) {
 							auth.CustomModel, auth.RequestedModel = &trustedrouter.CustomModel{ID: "custom/legal-review"}, "custom/legal-review"
 						}
 						var heartbeats atomic.Int32
+						var settleBodies [][]byte
 						gateway := trustedrouter.New("http://127.0.0.1:18080", "test", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 							body := ""
 							switch r.URL.Path {
@@ -446,6 +452,8 @@ func TestUsageCacheEndToEnd(t *testing.T) {
 								heartbeats.Add(1)
 								body = string(enclaveStageDFixture(t, "heartbeat_response_accepted.json"))
 							case "/internal/gateway/settle":
+								raw, _ := io.ReadAll(r.Body)
+								settleBodies = append(settleBodies, raw)
 								body = `{"data":{"cost_microdollars":3147,"disposition":"finalized"}}`
 							default:
 								t.Errorf("unexpected path %s", r.URL.Path)
@@ -483,6 +491,11 @@ func TestUsageCacheEndToEnd(t *testing.T) {
 						if stageD != (heartbeats.Load() > 0) {
 							t.Fatalf("stage D = %t but %d heartbeats", stageD, heartbeats.Load())
 						}
+						// Redaction is display-only: settlement receives the writes on
+						// every route.
+						if provider == "anthropic" && (len(settleBodies) != 1 || !bytes.Contains(settleBodies[0], []byte(`"cache_creation_input_tokens":2000`))) {
+							t.Fatalf("settlement lost the cache writes: %q", settleBodies)
+						}
 						response, err := http.ReadResponse(bufio.NewReader(&out), nil)
 						if err != nil {
 							t.Fatal(err)
@@ -505,7 +518,7 @@ func TestUsageCacheEndToEnd(t *testing.T) {
 							if !reflect.DeepEqual(cache, map[string]any{"status": "hit", "cached_tokens": float64(6081)}) {
 								t.Fatalf("hidden usage.cache = %v: %s", cache, body)
 							}
-							for _, leak := range []string{"cache_write_tokens", "estimated_expires_at", "ttl_seconds", "best_effort"} {
+							for _, leak := range []string{"cache_write_tokens", "cache_creation_input_tokens", "cache_creation", "estimated_expires_at", "ttl_seconds", "best_effort"} {
 								if bytes.Contains(body, []byte(leak)) {
 									t.Fatalf("hidden route leaked %s: %s", leak, body)
 								}
@@ -556,5 +569,226 @@ func TestUsageCacheEndToEnd(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// sseEvents decodes an HTTP response and returns its SSE data payloads.
+func sseEvents(t *testing.T, raw []byte) []map[string]any {
+	t.Helper()
+	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || response.StatusCode != 200 {
+		t.Fatalf("status = %d, err = %v: %s", response.StatusCode, err, body)
+	}
+	var events []map[string]any
+	for _, line := range strings.Split(string(body), "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, event)
+	}
+	return events
+}
+
+// usage.cache is display-only, so a stream with no gateway (device-key
+// authentication, no settlement hook) reports it too. It annotates only usage
+// the stream already carries: no new frame, and no usage object where the
+// provider reported none. Its expiry counts from the request's ingress time.
+func TestUsageCacheWithoutGateway(t *testing.T) {
+	const breakpoint = `[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]`
+	const model = "anthropic/claude-sonnet-test"
+	for _, route := range []string{"chat.completions", "responses", "messages"} {
+		for _, reported := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/usage_reported=%t", route, reported), func(t *testing.T) {
+				llmClient := &cacheInfoLLM{explicit: reported, noUsage: !reported}
+				ingress := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+				ctx := withCacheIngress(context.Background(), ingress)
+				var out bytes.Buffer
+				if route == "messages" {
+					body := fmt.Sprintf(`{"model":%q,"max_tokens":32,"stream":true,"system":%s,"messages":[{"role":"user","content":"hi"}]}`, model, breakpoint)
+					serveMessages(ctx, &out, llmClient, []byte(body), nil, nil, "device-key", "", "cache-info", requestAttributionHeaders{})
+				} else {
+					req := chatRequestFromJSON(t, fmt.Sprintf(`{"model":%q,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":%s}]}`, model, breakpoint))
+					serveStreaming(ctx, &out, llmClient, req, &types.AnthropicMessagesRequest{}, nil, nil, nil, nil, time.Now(), nil, route, "cache-info", model)
+				}
+				var usages []map[string]any
+				terminals := 0
+				for _, event := range sseEvents(t, out.Bytes()) {
+					switch route {
+					case "chat.completions":
+						if usage, ok := event["usage"].(map[string]any); ok {
+							usages = append(usages, usage)
+						}
+					case "responses":
+						if event["type"] == "response.completed" {
+							terminals++
+							response, _ := event["response"].(map[string]any)
+							if usage, ok := response["usage"].(map[string]any); ok {
+								usages = append(usages, usage)
+							}
+						}
+					case "messages":
+						if event["type"] == "message_delta" {
+							terminals++
+							if usage, ok := event["usage"].(map[string]any); ok {
+								usages = append(usages, usage)
+							}
+						}
+					}
+				}
+				if route != "chat.completions" && terminals != 1 {
+					t.Fatalf("%d terminal events: %s", terminals, out.String())
+				}
+				if !reported {
+					// Chat and Messages carried no usage, and still carry none.
+					// Responses always reports usage, so it says nothing was read.
+					if route != "responses" {
+						if len(usages) != 0 || strings.Contains(out.String(), `"cache":`) {
+							t.Fatalf("a stream without provider usage gained usage: %s", out.String())
+						}
+						return
+					}
+					if len(usages) != 1 {
+						t.Fatalf("usage objects = %d: %s", len(usages), out.String())
+					}
+					if cache, _ := usages[0]["cache"].(map[string]any); cache["status"] != "none" || cache["estimated_expires_at"] != nil {
+						t.Fatalf("usage.cache = %v", cache)
+					}
+					return
+				}
+				if len(usages) != 1 {
+					t.Fatalf("usage objects = %d: %s", len(usages), out.String())
+				}
+				want := map[string]any{
+					"status": "hit_and_write", "cached_tokens": float64(6081), "cache_write_tokens": float64(2000),
+					"mode": "explicit", "best_effort": false, "ttl_seconds": float64(cacheTTL1h), "ttl_source": "request",
+					"estimated_expires_at": ingress.Add(time.Hour).UTC().Format(time.RFC3339),
+				}
+				if cache, _ := usages[0]["cache"].(map[string]any); !reflect.DeepEqual(cache, want) {
+					t.Fatalf("usage.cache = %v, want %v", cache, want)
+				}
+				if route == "chat.completions" {
+					if details, _ := usages[0]["prompt_tokens_details"].(map[string]any); details["cache_write_tokens"] != float64(2000) {
+						t.Fatalf("prompt_tokens_details = %v", details)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The expiry estimate counts from when the enclave finished reading the
+// request, not from when the handler started: here caller-safety binding
+// holds preprocessing on a slow key lookup for more than a second.
+func TestUsageCacheExpiryCountsFromIngress(t *testing.T) {
+	const model = "anthropic/claude-sonnet-test"
+	const lookupDelay = 1200 * time.Millisecond
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			var mu sync.Mutex
+			var lookupStarted time.Time
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				data := map[string]any{}
+				switch r.URL.Path {
+				case "/internal/gateway/validate":
+					mu.Lock()
+					lookupStarted = time.Now()
+					mu.Unlock()
+					time.Sleep(lookupDelay)
+					data["workspace_id"], data["api_key_hash"] = "workspace-cache", "key"
+				case "/internal/gateway/authorize":
+					var billed struct{ Tags map[string]string }
+					_ = json.Unmarshal(raw, &billed)
+					data = map[string]any{"authorization_id": "auth_cache", "workspace_id": "workspace-cache", "api_key_hash": "key", "model": model,
+						"endpoint_id": model + "@anthropic/prepaid", "provider": "anthropic", "usage_type": "Credits", "limit_usage_type": "Credits",
+						"request_metadata_version": 1, "tags": billed.Tags}
+				case "/internal/gateway/settle":
+					data = map[string]any{"settled": true, "generation_id": "gen_cache", "cost_microdollars": 12, "model": model, "provider": "anthropic"}
+				case "/internal/gateway/refund":
+					data["refunded"] = true
+				default:
+					t.Errorf("unexpected call: %s", r.URL.Path)
+					w.WriteHeader(500)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+			}))
+			defer server.Close()
+			body := fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":true},"safety_identifier":"synthetic-account-cache","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`, model, stream)
+			if !stream {
+				body = fmt.Sprintf(`{"model":%q,"safety_identifier":"synthetic-account-cache","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`, model)
+			}
+			request := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer sk-cache-ingress-%t\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", stream, len(body), body)
+			conn := newScriptedConn(request, nil)
+			sent := time.Now()
+			serveOne(context.Background(), conn, auth.New(nil), &cacheInfoLLM{explicit: true}, nil, nil, trustedrouter.New(server.URL, "internal-test", server.Client()), nil)
+			var usage map[string]any
+			if stream {
+				for _, event := range sseEvents(t, conn.writes.Bytes()) {
+					if fields, ok := event["usage"].(map[string]any); ok {
+						usage = fields
+					}
+				}
+			} else {
+				response, responseBody := readRawHTTPResponse(t, conn.writes.Bytes())
+				if response.StatusCode != 200 {
+					t.Fatalf("status = %d: %s", response.StatusCode, responseBody)
+				}
+				var payload struct {
+					Usage map[string]any `json:"usage"`
+				}
+				if err := json.Unmarshal(responseBody, &payload); err != nil {
+					t.Fatal(err)
+				}
+				usage = payload.Usage
+			}
+			mu.Lock()
+			started := lookupStarted
+			mu.Unlock()
+			if started.IsZero() {
+				t.Fatal("caller-safety lookup never ran")
+			}
+			cache, _ := usage["cache"].(map[string]any)
+			expires, _ := cache["estimated_expires_at"].(string)
+			got, err := time.Parse(time.RFC3339, expires)
+			// Ingress precedes the lookup; the handler's own start follows it by
+			// more than a second, so anchoring there would land past high.
+			low, high := sent.Truncate(time.Second).Add(time.Hour), started.Add(time.Hour)
+			if err != nil || got.Before(low) || got.After(high) {
+				t.Fatalf("estimated_expires_at = %q, want within [%s, %s]; usage.cache = %v", expires, low, high, cache)
+			}
+		})
+	}
+}
+
+// A hidden advisor route reports cache reads in provider_usage but no cache
+// writes; a public one keeps both.
+func TestAdvisorProviderUsageHidesCacheWritesOnHiddenRoutes(t *testing.T) {
+	details := func(hidden bool) map[string]any {
+		out := map[string]any{
+			"worker_attempts":  []map[string]any{{"model": "anthropic/claude-test", "cache_read_input_tokens": 900, "cache_creation_input_tokens": 100}},
+			"advisor_attempts": []map[string]any{},
+		}
+		if hidden {
+			out["_hide_public_metadata"] = true
+		}
+		return out
+	}
+	public := advisorPublicProviderUsage(details(false))
+	if public["cache_read_input_tokens"] != 900 || public["cache_creation_input_tokens"] != 100 {
+		t.Fatalf("public provider_usage = %v", public)
+	}
+	hidden := advisorPublicProviderUsage(details(true))
+	if _, leaked := hidden["cache_creation_input_tokens"]; leaked || hidden["cache_read_input_tokens"] != 900 {
+		t.Fatalf("hidden provider_usage = %v", hidden)
 	}
 }
