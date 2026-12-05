@@ -34,15 +34,14 @@ that does not depend on the balancer.
 The balancer's address also follows its source out. The full copy runs only
 after a reconcile pass that succeeds, and a pass that fails because fewer
 than two instances attest takes the balancer's address out of the canonical
-record itself and then fails. So after a pass that fails, the five-minute
-workflow (and the mode workflow's way back) runs the script with
+record itself and then fails. So after a pass that fails, each caller runs the
+script with
 `--withdrawal-only`: it copies nothing, and takes the balancer's address out
 of every backup name whose source record no longer holds it, keeping the
 name's other addresses. The ordinary copy does the same when it refuses a
-source that is too small. A rollout's own steps, and the stockout workflow's,
-still copy only after a pass that succeeds; see
-[gateway-balancer.md](./gateway-balancer.md), "Below the floor", for what that
-leaves open.
+source that is too small. Every rollout step, recovery and stockout step that
+copies after a pass does the same through one shared function; see
+[gateway-balancer.md](./gateway-balancer.md), "Below the floor".
 
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates
 are issued and private keys remain inside Confidential Space.

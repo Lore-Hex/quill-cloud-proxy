@@ -91,7 +91,12 @@ class TrustArtifactTests(unittest.TestCase):
             with self.subTest(page=name):
                 panel = page.split("<h2>DNS Requirement</h2>", 1)[1].split("</div>", 1)[0]
                 self.assertIn("An API name may resolve to Google Cloud&rsquo;s TCP proxy load balancer.", panel)
-                self.assertIn("holds no TLS key: TLS still terminates inside the measured workload", panel)
+                self.assertIn("relays the TCP connection to a gateway instance, which a client verifies by "
+                              "attestation on each connection and the DNS reconciler checks on every pass.", panel)
+                self.assertIn("It holds no TLS key: TLS still terminates inside the measured workload", panel)
+                # It relays to whatever instance it picks; attestation, not the
+                # balancer, is what makes that instance one to trust.
+                self.assertNotIn("attested gateway", panel)
                 self.assertIn("binds the certificate and the TLS exporter of the connection you are on", panel)
                 self.assertIn("It prepends a PROXY protocol line, which the gateway accepts only from "
                               "Google&rsquo;s proxy ranges", panel)

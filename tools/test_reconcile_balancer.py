@@ -88,8 +88,10 @@ class Balancer:
         self.health_error: Exception | None = None
         self.service_error: Exception | None = None
         self.capacity_error: Exception | None = None
-        # What the groups say they are deleting or abandoning.
+        # What the groups say they are deleting or abandoning, and whether the
+        # health check is the gateway's readiness answer (quill-router's switch).
         self.leaving: object = set()
+        self.readiness: object = True
         self.leaving_asked: list[dict] = []
         self.calls: list[tuple] = []
 
@@ -134,6 +136,7 @@ class Balancer:
             "set_capacity": self._set_capacity,
             "instances_leaving": lambda groups: (self.leaving_asked.append(dict(groups)),
                                                  self._value("leaving", self.leaving))[1],
+            "health_check_requires_readiness": lambda service: self._value("readiness", self.readiness),
         }
         with contextlib.ExitStack() as stack:
             for name, fake in fakes.items():
@@ -147,7 +150,8 @@ def untouched() -> contextlib.ExitStack:
     stack = contextlib.ExitStack()
     for name in ("address", "backend_service", "backends", "health", "capable_digests",
                  "require_proxies_write_the_line", "spoof_handshake", "control_handshake",
-                 "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving"):
+                 "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving",
+                 "health_check_requires_readiness"):
         stack.enter_context(mock.patch.object(
             balancer, name, side_effect=AssertionError(f"off touched balancer.{name}")))
     return stack
@@ -467,6 +471,18 @@ class WithdrawnTests(unittest.TestCase):
         fake = Balancer()
         fake.marker = False
         self.assert_withdrawn(fake, "not marked as one whose backends Terraform leaves alone")
+
+    def test_p2_the_health_check_must_be_the_readiness_answer(self) -> None:
+        # Under liveness a new instance is reported HEALTHY, and sent
+        # connections, before it can attest, so nothing is published.
+        fake = Balancer()
+        fake.readiness = False
+        result = self.assert_withdrawn(fake, "the balancer's health check is not the gateway's readiness answer "
+                                             "(HTTP on 8081, path /ready, response 'ready')")
+        self.assertIn(("readiness",), fake.calls)
+        fake = Balancer()
+        fake.readiness = balancer.Unreadable("health check tr-gateway-liveness could not be read")
+        self.assert_withdrawn(fake, "health check tr-gateway-liveness could not be read")
 
     def test_p3_backends_must_be_inventory_groups_with_a_readable_capacity(self) -> None:
         fake = Balancer()
@@ -880,18 +896,38 @@ class LeavingTests(unittest.TestCase):
             "us-central1": "quill-enclave-mig-us", "us-east4": "quill-enclave-mig-useast4",
             "us-west1": "quill-enclave-mig-uswest1"}])
 
-    def test_a_leaving_target_need_not_attest(self) -> None:
-        # Shutting down, it no longer attests; the balancer gives it nothing new.
+    def test_a_leaving_instance_no_longer_sent_to_need_not_attest(self) -> None:
+        # Shutting down, it no longer attests, and the balancer no longer
+        # reports it healthy.
         fake = four_regions()
         fake.leaving = {"east"}
+        fake.members["us-east4"] = [("east", "UNHEALTHY")]
         result = run_pass("only", fake, serving=FOUR_REGIONS, unhealthy=(EAST,))
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], [ADDRESS])
         self.assertNotIn("BALANCER WITHDRAWN", result.log)
-        # The same instance, not leaving: the withdrawal of today.
-        result = run_pass("only", four_regions(), serving=FOUR_REGIONS, unhealthy=(EAST,))
-        self.assertIn("balancer target east in us-east4 does not attest", result.log)
+        self.assertIn("east in us-east4 is leaving its group (deleting or abandoning; UNHEALTHY)", result.log)
+
+    def test_a_leaving_instance_still_reported_healthy_must_have_attested(self) -> None:
+        # The balancer may still send it connections: it is judged.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS, unhealthy=(EAST,))
+        self.assertIn("balancer target east in us-east4 is leaving its group, the balancer still "
+                      "reports it HEALTHY, and it did not attest", result.log)
+        self.assertIn("BALANCER WITHDRAWN (setting only)", result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, WEST]))
+        # Attested, it withdraws nothing; it is still no target.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        with fake.installed(), contextlib.redirect_stderr(io.StringIO()):
+            verdict = reconciler.evaluate_balancer(
+                [({"name": n, "region": r, "ip": ip, "zone": f"{r}-a"}, True)
+                 for n, r, ip in (("central", "us-central1", CENTRAL), ("east", "us-east4", EAST),
+                                  ("west", "us-west1", WEST))],
+                [DIGEST], set(), frozenset({"east"}))
+        self.assertTrue(verdict.eligible, verdict.reasons)
+        self.assertEqual([inst["name"] for inst in verdict.targets], ["central", "west"])
 
     def test_a_leaving_target_does_not_count_toward_the_healthy_floor(self) -> None:
         fake = four_regions()
@@ -1450,6 +1486,11 @@ class SetModeTests(unittest.TestCase):
         code, events, _ = self.set_mode("only", override_only=True, eligible=False)
         self.assertEqual(code, 1)
         self.assertFalse([event for event in events if event[0] == "txt"])
+        liveness = Balancer()
+        liveness.readiness = False
+        code, events, log = self.set_mode("only", override_only=True, fake=liveness)
+        self.assertEqual((code, events), (1, []))
+        self.assertIn("not the gateway's readiness answer", log)
 
     def test_mixed_normalizes_capacities_verifies_and_then_writes(self) -> None:
         fake = Balancer()
@@ -1470,7 +1511,13 @@ class SetModeTests(unittest.TestCase):
         no_marker.marker = False
         unreadable = Balancer()
         unreadable.service_error = balancer.Unreadable("backend service could not be read")
+        liveness = Balancer()
+        liveness.readiness = False
+        unreadable_check = Balancer()
+        unreadable_check.readiness = balancer.Unreadable("health check tr-gateway-liveness could not be read")
         cases = {
+            "the balancer's health check is not the gateway's readiness answer": {"fake": liveness},
+            "health check tr-gateway-liveness could not be read": {"fake": unreadable_check},
             "a rollout drain is set for ['us-east4']": {"drains": {"us-east4": "rollout:7"}},
             "GEO routing is on": {"geo": True},
             "not marked as one whose backends Terraform leaves alone": {"fake": no_marker},
@@ -1830,7 +1877,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("        if: ${{ (failure() || cancelled()) && inputs.mode != 'off' && "
                       "(steps.set.outcome == 'success' || steps.set.outcome == 'cancelled') }}\n", revert)
         self.assertEqual(revert.count("\n      - "), 0)  # the last step
-        self.assertLess(revert.index("--set-balancer-mode off"), revert.index("reconcile-enclave-dns.py --apply"))
+        self.assertLess(revert.index("--set-balancer-mode off"), revert.index("reconcile_and_copy_backup_dns"))
         # Every step has a limit, and the job's own is more than their sum, so
         # the job's limit cannot end the run before that last step has run.
         steps = re.findall(r"^      - (?:name|uses): .*\n(?:(?!      - )(?:.*\n))*", mode, re.MULTILINE)

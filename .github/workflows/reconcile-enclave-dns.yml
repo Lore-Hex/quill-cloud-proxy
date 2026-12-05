@@ -75,15 +75,8 @@ jobs:
         # of the canonical record and then fails (docs/runbooks/
         # gateway-balancer.md, "Below the floor"). The step still fails.
         run: |
-          status=0
-          uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
-          if [ "${status}" -eq 0 ]; then
-            python3 tools/sync-route53-api-aliases.py --apply
-          else
-            python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only ||
-              echo "::warning::the backup domains could not be checked for the balancer's address"
-            exit "${status}"
-          fi
+          source tools/enclave-rollout-drain-lib.sh
+          reconcile_and_copy_backup_dns
 
       - name: Verify canonical and permanent compatibility hostnames
         run: |

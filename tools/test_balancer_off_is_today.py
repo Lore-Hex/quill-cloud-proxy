@@ -177,6 +177,7 @@ UV_STUB = r'''#!/bin/bash
 echo "uv $*" >> "${COMMAND_LOG}"
 case "$*" in
   *--list-drain-regions*) [ -z "${DRAIN_LIST_FIXTURE:-}" ] || cat "${DRAIN_LIST_FIXTURE}" ;;
+  *" --apply") exit "${RECONCILE_STATUS:-0}" ;;
 esac
 exit 0
 '''
@@ -284,10 +285,10 @@ def roll_secondary(harness: Harness, previous: str = f"quill-enclave-tpl-{SHORT}
     return harness.run([TEST_BASH, str(harness.root / "tools/roll-secondary-region.sh"), *args], **extra)
 
 
-def recover(harness: Harness, state: str = "active", origin: str = "none"):
+def recover(harness: Harness, state: str = "active", origin: str = "none", **extra: str):
     return harness.run([TEST_BASH, str(harness.root / "tools/recover-gcp-region.sh"), REGION, MIG, f"{MIG}-",
                         "api.quillrouter.com,api-us-west1.quillrouter.com",
-                        f"quill-enclave-tpl-{SHORT}-040", state, origin])
+                        f"quill-enclave-tpl-{SHORT}-040", state, origin], **extra)
 
 
 def cleanup(harness: Harness):
@@ -514,6 +515,19 @@ class OffIsToday(unittest.TestCase):
                 'bash tools/gcp-mig-autoscaler.sh resume us-central1 quill-enclave-mig-us || echo "::warning::'
                 'us-central1: promoted, but the autoscaler of quill-enclave-mig-us could not be resumed"\n'),
         }
+        # The reconcile pass and the Route 53 copy, two lines in each of these
+        # steps, became one call of the shared function
+        # (tools/enclave-rollout-drain-lib.sh): the same two commands after a
+        # pass that succeeds (the scenarios above run them), and only the
+        # withdrawal after one that fails (FailedPassTests below).
+        pair = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
+                "python3 tools/sync-route53-api-aliases.py --apply\n")
+        sourced = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns\n"
+        replaced = {
+            "Reconcile enclave DNS": (sourced, pair),
+            DRAIN_STEP: (sourced, pair),
+            RESTORE_STEP: ("reconcile_and_copy_backup_dns\n", pair),
+        }
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
         for step in after["steps"]:
@@ -521,12 +535,78 @@ class OffIsToday(unittest.TestCase):
             if line is not None:
                 self.assertEqual(step["run"].count(line), 1, step["name"])
                 step["run"] = step["run"].replace(line, "")
+            swap = replaced.pop(step.get("name"), None)
+            if swap is not None:
+                self.assertEqual(step["run"].count(swap[0]), 1, step["name"])
+                step["run"] = step["run"].replace(swap[0], swap[1])
+        self.assertEqual(replaced, {})
         # Every step: name, condition, limit, environment and text. Every gate
         # is a step, so every gate is what it was.
         self.assertEqual(after, before)
         drain = workflow_step(ROOT, DRAIN_STEP)["run"]
         self.assertTrue(drain.startswith(added[DRAIN_STEP]))
         self.assertTrue(workflow_step(ROOT, RESTORE_STEP)["run"].endswith(added[RESTORE_STEP]))
+
+
+RECONCILE = "uv run --script tools/reconcile-enclave-dns.py --apply"
+COPY = "python3 tools/sync-route53-api-aliases.py --apply"
+WITHDRAW = "python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only"
+
+
+class FailedPassTests(unittest.TestCase):
+    """A reconcile pass that fails copies nothing to the backup domains, but the
+    balancer's address still follows the canonical record out of them
+    (docs/runbooks/gateway-balancer.md, "Below the floor"). Every step and
+    script that runs the copy after a pass runs only the withdrawal after one
+    that fails, and still fails with the pass's own status."""
+
+    def assert_followed(self, commands: list[str]) -> None:
+        failed = commands.index(RECONCILE)
+        self.assertEqual(commands[failed + 1], WITHDRAW, commands)
+        self.assertNotIn(COPY, commands)
+
+    def test_the_primary_steps_follow_and_keep_the_passes_status(self) -> None:
+        for step, extra in ((DRAIN_STEP, {}), ("Reconcile enclave DNS", {}),
+                            (RESTORE_STEP, {"PREV_DRAIN_STATE": "active", "PREV_DRAIN_ORIGIN": "none"})):
+            for status in ("1", "3"):
+                with self.subTest(step=step, status=status):
+                    harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+                    result = primary_step(harness, step, RECONCILE_STATUS=status, **extra)
+                    self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                    commands = harness.commands()
+                    self.assert_followed(commands)
+                    # Nothing after the pass runs: not the drained wait, not the resume.
+                    self.assertEqual(commands[-1], WITHDRAW)
+
+    def test_a_secondary_roll_follows_and_fails_into_its_recovery(self) -> None:
+        harness = Harness(self)
+        result = roll_secondary(harness, RECONCILE_STATUS="1")
+        self.assertNotEqual(result.returncode, 0)
+        commands = harness.commands()
+        self.assert_followed(commands)
+        self.assertNotIn(f"bash tools/deploy-gcp-mig.sh {REGION}", commands)
+        self.assertTrue(any(line.startswith("bash tools/recover-gcp-region.sh") for line in commands))
+
+    def test_a_recovery_that_fails_follows_on_its_way_out(self) -> None:
+        harness = Harness(self)
+        result = recover(harness, RECONCILE_STATUS="1")
+        self.assertEqual(result.returncode, 1, result.stderr[-2000:])
+        commands = harness.commands()
+        self.assertNotIn(COPY, commands)
+        self.assertEqual(commands[-1], WITHDRAW)
+        # The recovery's own exit path still re-drained the region first.
+        self.assertIn(f"uv run --script tools/reconcile-enclave-dns.py --set-drain-region {REGION} "
+                      f"--drain-origin rollout --github-run-id {RUN_ID}", commands)
+
+    def test_a_pass_that_succeeds_copies_as_before(self) -> None:
+        harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+        self.assertEqual(primary_step(harness, DRAIN_STEP).returncode, 0)
+        commands = harness.commands()
+        self.assertEqual(commands[commands.index(RECONCILE) + 1], COPY)
+        self.assertNotIn(WITHDRAW, commands)
+        harness = Harness(self)
+        self.assertEqual(recover(harness).returncode, 0)
+        self.assertNotIn(WITHDRAW, harness.commands())
 
 
 class AutoscaledGroups(unittest.TestCase):

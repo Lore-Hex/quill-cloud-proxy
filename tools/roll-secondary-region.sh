@@ -203,8 +203,7 @@ reconcile_dns() {
     QUILL_REGIONAL_ZONE=quillrouter-com \
     QUILL_REGIONAL_SUFFIX=quillrouter.com \
     QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS="${QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS:-}" \
-      uv run --script tools/reconcile-enclave-dns.py --apply
-    python3 tools/sync-route53-api-aliases.py --apply
+      reconcile_and_copy_backup_dns
   ) 9>"${lock}"
 }
 

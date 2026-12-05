@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Shared policy for restoring a region's pre-rollout canonical drain state.
+# Shared policy for restoring a region's pre-rollout canonical drain state,
+# and the one way every step and script runs a reconcile pass followed by the
+# Route 53 copy to the backup domains.
 
 rollout_restore_drain_operation() {
   local region="${1-}"
@@ -25,4 +27,30 @@ rollout_restore_drain_operation() {
       return 2
       ;;
   esac
+}
+
+# After a reconcile pass that failed, nothing is copied to the backup domains,
+# but the gateway load balancer's address still follows the canonical record
+# out of them: below the floor, or after the B7 emergency, the pass takes it
+# out of the canonical record and then fails (docs/runbooks/
+# gateway-balancer.md, "Below the floor"). Copies nothing else; a failure here
+# is a warning, because the caller is already failing with the pass's status.
+follow_backup_dns_withdrawal() {
+  python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only ||
+    echo "::warning::the backup domains could not be checked for the balancer's address" >&2
+}
+
+# One reconcile pass, then the backup domains: the full copy after a pass that
+# succeeded, only the withdrawal after one that failed. Returns the pass's own
+# status when it failed, and the copy's when it did not. Variables the caller
+# puts in front of the call reach the pass.
+reconcile_and_copy_backup_dns() {
+  local status=0
+  uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
+  if [ "${status}" -eq 0 ]; then
+    python3 tools/sync-route53-api-aliases.py --apply
+    return
+  fi
+  follow_backup_dns_withdrawal
+  return "${status}"
 }

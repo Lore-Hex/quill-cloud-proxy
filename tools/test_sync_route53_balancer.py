@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -454,6 +455,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STUB = '#!/bin/bash\necho "$(basename "$0") $*" >> "${COMMAND_LOG}"\n'
 UV_STUB = STUB + 'case "$*" in *" --apply"*) exit "${RECONCILE_STATUS:-0}" ;; esac\nexit 0\n'
 PYTHON_STUB = STUB + 'case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;; esac\nexit 0\n'
+BASH_STUB = STUB + 'case "$*" in *cleanup-enclave-rollout-drains.sh*) exit "${CLEANUP_STATUS:-0}" ;; esac\nexit 0\n'
 # The step as it was before this change. A pass that succeeds must still run
 # exactly these commands.
 TODAYS_RECONCILE_STEP = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
@@ -476,14 +478,17 @@ def step_script(workflow: str, step: str) -> str:
 def run_step(script: str, **env: str) -> tuple[int, list[str], str]:
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
-        for name, body in (("uv", UV_STUB), ("python3", PYTHON_STUB)):
+        for name, body in (("uv", UV_STUB), ("python3", PYTHON_STUB), ("bash", BASH_STUB)):
             (folder / name).write_text(body)
             (folder / name).chmod(0o755)
         (folder / "step.sh").write_text(script)
         log = folder / "commands.log"
         # As GitHub runs a bash step.
+        # From the repository root, as the runner is: steps source the
+        # shared library by a relative path.
         done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
-                              env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log), **env},
+                              cwd=ROOT, env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log),
+                                             "REGION": "us-east4", "GITHUB_RUN_ID": "7", **env},
                               capture_output=True, text=True, timeout=60)
         commands = log.read_text().splitlines() if log.exists() else []
     return done.returncode, commands, done.stdout + done.stderr
@@ -507,6 +512,34 @@ class CallerTests(unittest.TestCase):
         code, commands, output = run_step(script, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
         self.assertEqual((code, commands), (1, [RECONCILE, WITHDRAW]))
         self.assertIn("::warning::the backup domains could not be checked for the balancer's address", output)
+
+    def test_the_stockout_drain_follows_and_its_final_pass_always_copies(self) -> None:
+        script = step_script("relieve-mig-stockout.yml", "Drain the region from canonical API DNS")
+        drain = "uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-east4 --drain-origin rollout --github-run-id 7"
+        waited = "bash tools/wait-canonical-drained.sh us-east4"
+        self.assertEqual(run_step(script)[:2], (0, [drain, RECONCILE, COPY, waited]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="1")[:2], (1, [drain, RECONCILE, WITHDRAW]))
+        # The finalizer copies after a cleanup that failed as well: the copy
+        # itself follows a withdrawal (WithdrawalTests), so it is left so.
+        final = step_script("relieve-mig-stockout.yml", "Clear the drain if the region is healthy, and reconcile DNS")
+        cleanup = "bash tools/cleanup-enclave-rollout-drains.sh"
+        self.assertEqual(run_step(final)[:2], (0, [cleanup, COPY]))
+        self.assertEqual(run_step(final, CLEANUP_STATUS="1")[:2], (1, [cleanup, COPY]))
+
+    def test_every_reconcile_before_a_copy_goes_through_the_shared_function(self) -> None:
+        # No step or script may run the copy straight after a pass again: it
+        # would copy nothing after a pass that failed.
+        pair = re.compile(r"reconcile-enclave-dns\.py --apply\s*\n\s*python3 tools/sync-route53-api-aliases\.py --apply")
+        for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
+            with self.subTest(path=path.name):
+                self.assertIsNone(pair.search(path.read_text()))
+        callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 2,
+                   ".github/workflows/deploy-enclave-gcp.yml": 3, ".github/workflows/relieve-mig-stockout.yml": 1,
+                   "tools/roll-secondary-region.sh": 1}
+        for name, count in callers.items():
+            self.assertEqual((ROOT / name).read_text().count("reconcile_and_copy_backup_dns\n"), count, name)
+        self.assertIn("with_wave_dns_lock follow_backup_dns_withdrawal || true",
+                      (ROOT / "tools/recover-gcp-region.sh").read_text())
 
     def test_the_mode_workflows_way_back_does_the_same(self) -> None:
         script = step_script("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation")

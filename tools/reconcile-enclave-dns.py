@@ -1213,7 +1213,9 @@ def evaluate_balancer(
       P1  GEO routing is off (the combination is refused, not designed).
       P2  The address reads back; every target TCP proxy writes the PROXY
           line and ours fronts our backend service; the backend service is
-          marked as one whose capacity the rollout owns.
+          marked as one whose capacity the rollout owns, and its health check
+          is the gateway's readiness answer (so that HEALTHY, below, means
+          an instance that can attest).
       P3  Every backend is a gateway group of the inventory, and a region in
           `excluded` is at capacity 0.
       P4  Every instance the balancer sends to, behind a backend with
@@ -1227,13 +1229,16 @@ def evaluate_balancer(
           others without withdrawing the balancer. Once the balancer's check
           is the gateway's readiness answer (`/ready`, which turns healthy
           only after the instance has served an attestation), HEALTHY means
-          an instance that can attest; under the liveness check it means one
-          that is up. An instance in `leaving` is not judged either (its
-          group is deleting or abandoning it; the balancer gives it no new
-          connection). A listed instance that attested is a target whatever
+          an instance that can attest. An instance in `leaving` that the
+          balancer reports not HEALTHY is not judged either (its group is
+          deleting or abandoning it); one it still reports HEALTHY must have
+          attested, and is neither a target nor counted. A listed instance that attested is a target whatever
           its health, so every name it does not qualify for keeps instance
           addresses (Q1). A backend with no health answer, or a health list
-          that cannot be read, withdraws.
+          that cannot be read, withdraws. Because P2 requires the readiness
+          check, HEALTHY here means an instance that has served an
+          attestation; under the liveness check it would only mean one that
+          is up.
       P5  A plain handshake through the address completes, and one that
           follows a PROXY line of our own does not.
     """
@@ -1288,6 +1293,11 @@ def evaluate_balancer(
             "the backend service is not marked as one whose backends Terraform "
             f"leaves alone ({balancer.CAPACITY_OWNER_MARKER} in its description)"
         )
+    try:
+        if not balancer.health_check_requires_readiness(service):
+            reasons.append(READINESS_REFUSAL)
+    except balancer.Unreadable as exc:
+        reasons.append(str(exc))
 
     groups = gcp_enclave_groups()
     known = known_enclave_regions()
@@ -1323,14 +1333,24 @@ def evaluate_balancer(
             reasons.append(f"the balancer reported no health for {backend.region}'s backend")
             continue
         for name, state in members[backend.region]:
-            if name in leaving:
-                log(
-                    f"reconcile: balancer: {name} in {backend.region} is leaving its "
-                    "group (deleting or abandoning); the balancer gives it no new "
-                    "connection, so it is not a target"
-                )
-                continue
             found = attested.get(name)
+            if name in leaving:
+                # Its group is deleting or abandoning it, and no name keeps
+                # it. Not judged while the balancer reports it not HEALTHY;
+                # while it reports it HEALTHY it may still be sent connections,
+                # so it must have attested, and it is still no target and
+                # never counts toward MIN_HEALTHY.
+                if state == "HEALTHY" and not (found is not None and found[1]):
+                    reasons.append(
+                        f"balancer target {name} in {backend.region} is leaving its group, "
+                        "the balancer still reports it HEALTHY, and it did not attest"
+                    )
+                else:
+                    log(
+                        f"reconcile: balancer: {name} in {backend.region} is leaving its "
+                        f"group (deleting or abandoning; {state}); it is not a target"
+                    )
+                continue
             if found is not None and found[1]:
                 targets.append(found[0])
                 healthy += state == "HEALTHY"
@@ -2126,6 +2146,17 @@ def report_balancer_status() -> int:
     return 1
 
 
+# Why neither published setting stands without the readiness check. Under the
+# liveness check a new instance is reported healthy, and sent connections, as
+# soon as its workload starts, before it can attest (P4 judges what is
+# reported healthy).
+READINESS_REFUSAL = (
+    "the balancer's health check is not the gateway's readiness answer "
+    f"(HTTP on {balancer.HEALTH_PORT}, path {balancer.READINESS_PATH}, response "
+    f"{balancer.READINESS_RESPONSE!r}): under any other check a new instance is "
+    "sent connections before it can attest; see docs/runbooks/gateway-balancer.md"
+)
+
 # Why nothing in this change may set `only`. Lifting it is a reviewed change.
 ONLY_BLOCKERS = (
     "refusing --set-balancer-mode only. Two things have to change first, in a "
@@ -2225,6 +2256,8 @@ def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
                 "an apply of quill-router's infra root during a roll would put a "
                 "drained region's capacity back"
             )
+        if not balancer.health_check_requires_readiness(service):
+            refusals.append(READINESS_REFUSAL)
         refusals += rollback_template_refusals(backends)
     except balancer.Unreadable as exc:
         refusals.append(str(exc))

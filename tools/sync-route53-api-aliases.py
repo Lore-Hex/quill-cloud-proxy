@@ -19,9 +19,9 @@ never printed: with the setting on, or unreadable, addresses are redacted or
 replaced by a count. And the balancer's address follows its source OUT of a
 backup name even when nothing else is copied (follow_withdrawal): below the
 reconciler's floor the pass takes it out of the canonical record and fails,
-and a copy refuses a source that small, or does not run at all. The callers
-that run this after a reconcile pass run `--withdrawal-only` after one that
-failed (the five-minute workflow, the mode workflow's way back).
+and a copy refuses a source that small, or does not run at all. Every caller
+that runs this after a reconcile pass runs `--withdrawal-only` after one that
+failed (tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
 """
 
 from __future__ import annotations

@@ -92,8 +92,12 @@ refuses, and leaves the setting as it was, unless all of this holds:
    reading the balancer's PROXY line (see "The image floor").
 4. The balancer is publishable now (`--balancer-status` says why not).
 5. GEO routing is off.
+6. The balancer's health check is the gateway's readiness answer: HTTP on
+   8081, path `/ready`, `response` `ready` ("Readiness and new instances",
+   below). Read by resource name, through the backend service; a check that
+   cannot be read refuses.
 
-Items 1, 2, 3 and 5 are checked first, and a refusal there changes nothing.
+Items 1, 2, 3, 5 and 6 are checked first, and a refusal there changes nothing.
 The reconciler then brings every backend's capacity in line with the drain set
 (0 for a drained or excluded region, 1 for the others) and judges item 4. A
 refusal at that point leaves the capacities as it set them; with the setting
@@ -126,7 +130,16 @@ Before `mixed`, these had to be measured or seen. Measured on 2026-12-04:
 - **The page** for the reconciler's EMERGENCY line arrived from a synthetic
   log entry.
 
-Still to see: the standing probe reporting "ok" for days.
+Still to see before `mixed`:
+
+- the standing probe reporting "ok" for days;
+- that the proxy sends no new connection to an instance it reports not
+  healthy, also while most of the instances behind it are unhealthy (some
+  balancers send to every instance when too few are healthy; P4 judges only
+  the healthy ones, so that has to be seen not to happen here);
+- that it sends none to an instance its group is deleting, with connection
+  draining 0.
+
 
 ## What a pass checks before it publishes the balancer
 
@@ -135,7 +148,9 @@ All of it, every pass. Any failure publishes instance addresses, exactly what
 removing", below).
 
 - Every target TCP proxy in the project writes the PROXY line, and ours fronts
-  our backend service; the backend service carries the capacity marker.
+  our backend service; the backend service carries the capacity marker, and
+  its health check is the gateway's readiness answer (so that `HEALTHY`,
+  below, means an instance that has served an attestation).
 - Every backend is a gateway group of the inventory; a region that is drained,
   pending or excluded is at capacity 0.
 - Every instance the balancer sends to (reports `HEALTHY`) behind a backend
@@ -156,13 +171,15 @@ never count toward the two.
   `; N listed instance(s) that the balancer sends nothing and that did not
   attest: ...`. One that did attest is a target whatever its health, so a
   name it does not qualify for keeps instance addresses.
-- One that its group is deleting or abandoning ("Instances a group is
-  removing", below). The balancer gives it no new connection.
+- One that its group is deleting or abandoning, while the balancer reports
+  it not `HEALTHY` ("Instances a group is removing", below). One it still
+  reports `HEALTHY` must have attested, and is still no target and never
+  counts.
 
 A `HEALTHY` instance that did not attest, or was not reached by its address,
-withdraws, as before, and so do a backend with no health answer and a health
-list that cannot be read. What `HEALTHY` means is the balancer's health
-check: today liveness (up), after the switch below readiness (can attest).
+withdraws, as before, and so do a backend with no health answer, a health
+list that cannot be read, and a health check that is not the readiness
+answer or cannot be read.
 
 Log lines (the address is shown as `<balancer>`):
 
@@ -188,8 +205,7 @@ balancer's address, keeping the instance addresses that were there
 fails. Two more records to know about:
 
 - **The backup domains follow the withdrawal.** The full Route 53 copy runs
-  only after a pass that succeeds. After a pass that fails, the five-minute
-  workflow and the mode workflow's way back run
+  only after a pass that succeeds. After a pass that fails, the caller runs
   `tools/sync-route53-api-aliases.py --withdrawal-only`, which copies
   nothing and makes one change: a backup name whose source record no longer
   holds the balancer's address loses it, keeping its other addresses. It
@@ -197,12 +213,13 @@ fails. Two more records to know about:
   not keep the address either) and never prints the address. The ordinary
   copy does the same when it refuses a source that is too small. A backup
   name that is the balancer's address alone is left, for the reason below.
-  What is left open: the reconcile steps of a rollout, of its recovery
-  scripts and of the stockout workflow still copy only after a pass that
-  succeeds, and the five-minute workflow queues behind them (they share the
-  deploy's concurrency group), so while one of them runs below the floor
-  the backup names can keep the address until it has ended and the next
-  five-minute run has passed.
+  Every step and script that copies after a pass goes through one function,
+  `reconcile_and_copy_backup_dns` in `tools/enclave-rollout-drain-lib.sh`:
+  the five-minute workflow, the mode workflow, the rollout's steps, the
+  secondary rolls and the stockout workflow's drain. A failed recovery runs
+  the withdrawal on its way out, and the stockout workflow's last step
+  copies after a failed pass as well (the copy then follows the withdrawal
+  itself). Each still fails with the pass's own status.
 - **A record that is the balancer's address alone is left as it is**
   (`... is the balancer's address alone; left in place`). That is the setting
   `only`: nothing attested can take the address's place. What a pass should
@@ -239,19 +256,17 @@ The gateway's health port (8081) answers two questions.
   reconciler would empty the balancer. An image from before readiness
   answers `/ready` as liveness, with `ok`.
 
-A new instance answers liveness before it can attest. A pass reads the
-balancer's list once; an instance that is not yet `HEALTHY` then is not
-judged, and the balancer is published. **Under the liveness check that
-instance can turn healthy seconds later, before it can attest, and take
-balancer connections that fail until it can.** That was so before this
-change as well (liveness is what sends it connections); what differs is that
-the pass that saw it before it turned healthy kept the balancer published,
-where it used to withdraw. The next pass finds it `HEALTHY` and not attested,
-and withdraws. Under the readiness check it turns healthy only once it has
-served an attestation, so it takes nothing before it can, and the next pass
-attests it like any other. So the switch belongs before `mixed`. The switch,
-a separate change in quill-router after every region runs a release with
-readiness:
+A new instance answers liveness before it can attest. Under the liveness
+check the balancer reports it healthy, and sends it connections, as soon as
+its workload starts. So neither published setting stands without the
+readiness check: `--set-balancer-mode mixed` (and `only`) refuses, and every
+pass with the setting on withdraws, unless the check reads `/ready` with
+`response` `ready` (item 6 of "Turning it on"). With it, an instance is
+reported healthy only once it has served an attestation, and a pass judges
+only the instances reported healthy, so a new instance neither takes
+connections nor withdraws the balancer before it can attest, and the first
+pass after that attests it like any other. The switch is a separate change
+in quill-router, after every region runs a release with readiness:
 
 - `http_health_check { port = 8081, request_path = "/ready", response = "ready" }`
   on the balancer's health check. HTTP 200 is the only status a check
@@ -263,10 +278,8 @@ readiness:
   region rolled back to an image without readiness shows unhealthy under the
   new check and takes no balancer traffic: it is served by instance address,
   and if fewer than two healthy targets remain, the balancer is withdrawn.
-- Keep everything else of the check (port 8081, plain HTTP, no PROXY
-  header, the thresholds). The reconciler does not read the check: it trusts
-  the balancer's own `HEALTHY` as "is sent connections", which is true under
-  either check.
+- Keep everything else of the check: port 8081, plain HTTP, no PROXY header.
+  The reconciler accepts nothing else as the readiness answer.
 
 An instance that never becomes ready stays out of the balancer and is never
 judged; its region's name and the canonical name leave it out too, because
@@ -281,7 +294,9 @@ With the setting on, every pass reads each group's instances
 (`gcloud compute instance-groups managed list-instances`) and leaves out the
 ones whose current action is `DELETING` or `ABANDONING`
 (`reconcile: leaving out [...]`): they leave every name the pass publishes,
-the per-region names included, and are no balancer target. Scale-in, which
+the per-region names included, and are no balancer target. One the balancer
+still reports `HEALTHY` may still be sent connections, so it must have
+attested, or the pass withdraws. Scale-in, which
 the tooling turns on only under `only`, deletes instances with no drain
 before it; with connection draining raised (step 5), such an instance keeps
 running for the draining time, and this is what takes it out of its

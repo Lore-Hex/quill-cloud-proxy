@@ -161,10 +161,11 @@ func serveWithDrain(ctx context.Context, listener net.Listener, handle func(cont
 // readinessPath is the one path of the health port that answers readiness;
 // every other path answers liveness. The gateway load balancer's health check
 // asks one of them (quill-router infra/gateway_lb.tf). The DNS reconciler
-// judges only the instances that check reports healthy
-// (tools/reconcile-enclave-dns.py, evaluate_balancer, P4), so once it asks
-// this path, a new instance takes no balancer connection, and is not judged,
-// until it can attest (docs/runbooks/gateway-balancer.md).
+// publishes the balancer only while it asks this one, and then judges only
+// the instances that check reports healthy (tools/reconcile-enclave-dns.py,
+// evaluate_balancer, P2 and P4): a new instance takes no balancer
+// connection, and is not judged, until it can attest
+// (docs/runbooks/gateway-balancer.md).
 const readinessPath = "/ready"
 
 // attestationServed latches once this process has served an attestation
