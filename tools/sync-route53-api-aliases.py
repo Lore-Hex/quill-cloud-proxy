@@ -23,8 +23,8 @@ follows its source OUT of a backup name even when nothing else is copied
 the canonical record and fails, and a copy refuses a source that small, or
 does not run at all; a copy that stops part way for any other reason must not
 leave it behind either. Every caller that runs this after a reconcile pass
-runs `--withdrawal-only` after one that failed
-(tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
+runs `--withdrawal-only` after one that failed, and after a full copy that
+failed (tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
 """
 
 from __future__ import annotations
@@ -340,7 +340,8 @@ def follow_withdrawal(source: str, address: str, *, apply: bool) -> bool:
 
 
 def withdrawal_only(*, apply: bool) -> int:
-    """--withdrawal-only: what runs after a reconcile pass that failed.
+    """--withdrawal-only: what runs after a reconcile pass, or a full copy,
+    that failed.
 
     In every setting: a backup name may hold the balancer's address from a
     copy made while the setting was on, and the way back (`off`) does not
@@ -480,7 +481,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--withdrawal-only",
         action="store_true",
-        help="after a reconcile pass that failed: copy nothing, only take the "
+        help="after a reconcile pass or a full copy that failed: copy nothing, "
+        "only take the "
         "balancer's address out of a backup name whose source no longer holds it",
     )
     return parser.parse_args()

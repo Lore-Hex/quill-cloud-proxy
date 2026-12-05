@@ -31,10 +31,32 @@ values:
 | `mixed` | the attested instances and the balancer |
 | `only` | the balancer alone |
 
-Derived names are the mirror (`api.quillrouter.com`), the confidential and
-trusted names, the NYTE names, and the backup domains' copies. The per-region
-names (`api-<region>.quillrouter.com`) keep instance addresses in every
-setting: the rollout's gates and the regional monitors need them.
+Derived names are the mirror (`api.quillrouter.com`), the plain NYTE name
+(`api.nytokenexchange.com`), and the backup domains' copies of them. The
+per-region names (`api-<region>.quillrouter.com`) keep instance addresses in
+every setting: the rollout's gates and the regional monitors need them.
+
+The policy names keep instance addresses in every setting too, `mixed` and
+`only` included: the confidential and trusted names
+(`api.confidential.*`, `api.trusted.*`) and NYTE's confidential name. Each
+holds the instances that passed its tier's policy probe in that pass, by
+their own addresses, and nothing of it is checked through the balancer. The
+reason is that the balancer can send a connection to an instance that the
+policy probe has not covered:
+
+- **A region put back by `--clear-drain-region`.** Its backend gets capacity
+  back after only the canonical attestation (`region_balancer_refusal`). A
+  drained region's instances are not policy-probed, and no rollout gate runs
+  the probe either. So a release that broke policy enforcement would serve
+  the balancer's traffic from the moment its capacity is restored.
+- **An instance that is leaving.** One its group is deleting or abandoning,
+  while the balancer still reports it `HEALTHY`, is left out of the pass's
+  probes, but the balancer can still send it connections.
+
+A check of the balancer's own path cannot see either case, so the rule is
+simply that a policy name never takes the balancer's address
+(`BalancerPublisher` in `tools/reconcile-enclave-dns.py`; the tests are
+`PolicyNameTests` in `tools/test_reconcile_balancer.py`).
 
 The setting lives in the drain record,
 `_rollout-drain.api.trustedrouter.com` (TXT, zone `trustedrouter-com`), next to
@@ -222,7 +244,8 @@ removing", below).
   PROXY line of the probe's own does not.
 - For each name: every such instance qualified for that name, and attestation
   through the balancer's address passes for it, with the exporter channel
-  binding required.
+  binding required. The policy names are never published through the
+  balancer ("The setting", above), so nothing of them is checked here.
 
 Two kinds of listed instance are not judged: they need not attest, and they
 never count toward the two.
@@ -267,7 +290,8 @@ balancer's address, keeping the instance addresses that were there
 fails. Two more records to know about:
 
 - **The backup domains follow the withdrawal.** The full Route 53 copy runs
-  only after a pass that succeeds. After a pass that fails, the caller runs
+  only after a pass that succeeds. After a pass that fails, or a full copy
+  that fails, the caller runs
   `tools/sync-route53-api-aliases.py --withdrawal-only`, which copies
   nothing and makes one change: a backup name whose source record no longer
   holds the balancer's address loses it, keeping its other addresses. It
@@ -288,10 +312,11 @@ fails. Two more records to know about:
   Only a cancellation stops it part way. If the balancer's address cannot
   be read, no backup name is checked: both say so (`the balancer's address
   could not be read; the backup names were not checked for it`) and fail,
-  and the copy redacts every dotted IPv4 address in the error it fails
-  with, glued to other digits or not, since any of them could be the
-  balancer's. With `off` the copy reads no balancer, so a name that loses
-  an address and keeps others (what the first copy after the way back
+  and the copy redacts every IPv4 address written in dotted decimal, with
+  octets of at most three digits, in the error it fails with, glued to
+  other digits or not, since any of them could be the balancer's (what it
+  misses is below). With `off` the copy reads no balancer, so a name that
+  loses an address and keeps others (what the first copy after the way back
   prints for every backup name) is printed as counts; so is an instance
   leaving a backup name in a routine roll, whose address the reconciler's
   own log still names. A backup name that is the balancer's address alone
@@ -306,9 +331,11 @@ fails. Two more records to know about:
     other way of writing it prints in clear: dotted but different
     (zero-padded octets, or the octets reversed in an `in-addr.arpa`
     name) or not dotted at all (with dashes, or as one integer). With the
-    address unreadable, every dotted IPv4 address is redacted, the
-    zero-padded and reversed forms included, so only a form that is not
-    dotted prints in clear.
+    address unreadable, every address written in dotted decimal with
+    octets of at most three digits is redacted, the reversed form and one
+    zero-padded to three digits included. Any other form can still print
+    in clear: dotted with octets zero-padded to four digits, dotted with
+    octets in hex, or not dotted at all.
 
   With `off`, three lines can still print the address in clear:
   - a backup name that its policy source empties;
@@ -326,17 +353,31 @@ fails. Two more records to know about:
   - The five-minute workflow, the mode workflow, the primary region's
     rollout steps and the stockout workflow's drain
     (`reconcile_and_copy_backup_dns`) fail with the pass's own status, as
-    they always did, after the withdrawal.
+    they always did, after the withdrawal. After a pass that succeeded and
+    a full copy that failed, they run the withdrawal too and still fail
+    with the copy's status. The copy withdraws on its own only with the
+    setting on and the address read, and only when it stops inside its
+    loop over the names; with `off`, with the address unreadable, when it
+    fails before that loop (a cancellation in the certificate delegations,
+    say), or when the copy's own process is killed and the step goes on,
+    the names it did not reach would keep the address. A kill of the whole
+    step or job runs nothing after it, the withdrawal included.
   - **A secondary roll goes on after a failed pass, as it always has**
     (`reconcile_and_copy_backup_dns_going_on` in
     `tools/roll-secondary-region.sh`). Failing the roll would send a healthy
     region to recovery over a transient DNS error, in every setting. It
     runs the full copy after the pass whatever its status, exactly as
-    before, and fails only when that copy fails; with `off` nothing about
-    it has changed. The copy is what follows the withdrawal there: it
-    copies a canonical record that lost the balancer's address, or, with
-    the setting on, refuses a source that is too small and takes the
-    address out of the backup names.
+    before, and returns the copy's status; with `off` nothing about it has
+    changed. The copy is what follows the withdrawal there: it copies a
+    canonical record that lost the balancer's address, or, with the setting
+    on, refuses a source that is too small and takes the address out of
+    the backup names. No withdrawal follows a copy that fails there, and
+    not every failed copy fails the roll: the wait for the group to become
+    stable ignores it, as it always has. What covers the names such a copy
+    did not reach is the next copy: the wait's next round, the roll's next
+    reconcile step (which fails the roll if its copy fails, and a recovery
+    that then fails runs the withdrawal on its way out), or the five-minute
+    workflow, which runs the withdrawal after a failed copy.
   - A failed recovery runs the withdrawal on its way out and still fails.
   - The stockout workflow's last step copies after a failed pass as it
     always did; the copy then follows the withdrawal itself.

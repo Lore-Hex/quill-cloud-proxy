@@ -701,6 +701,33 @@ def recent_release_digests() -> list[str]:
     return []
 
 
+def verifier_command(
+    ip: str,
+    digest: str,
+    api_host: str = API_HOST,
+    *,
+    confidential_host: str | None = None,
+    require_exporter: bool = False,
+) -> list[str]:
+    """The verifier command attest() runs, argument for argument.
+
+    The verifier runs the confidential policy probe only in its liveness
+    mode, and refuses `--require-confidential-host` together with the
+    exporter binding before it connects. So `confidential_host` with
+    `require_exporter` is never asked for: the policy probes run by instance
+    address in liveness mode, and the check through the balancer asks for
+    the binding alone, for names without a policy probe (BalancerPublisher).
+    tools/test_reconcile_verifier_contract.py feeds every command a pass
+    builds through the verifier's own parser and checks, up to its first
+    connection.
+    """
+    return ["uv", "run", "--script", str(VERIFIER),
+            "--api-host", api_host, "--connect-ip", ip,
+            "--expect-digest", digest, "--samples", str(ATTESTATION_SAMPLES),
+            *([] if require_exporter else ["--no-require-exporter-binding"]),
+            *(["--require-confidential-host", confidential_host] if confidential_host else [])]
+
+
 def attest(
     ip: str,
     digest: str,
@@ -725,11 +752,8 @@ def attest(
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
         p = subprocess.run(
-            ["uv", "run", "--script", str(VERIFIER),
-             "--api-host", api_host, "--connect-ip", ip,
-             "--expect-digest", digest, "--samples", str(ATTESTATION_SAMPLES),
-             *([] if require_exporter else ["--no-require-exporter-binding"]),
-             *(["--require-confidential-host", confidential_host] if confidential_host else [])],
+            verifier_command(ip, digest, api_host, confidential_host=confidential_host,
+                             require_exporter=require_exporter),
             capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
         )
         return p.returncode == 0
@@ -1394,8 +1418,20 @@ def evaluate_balancer(
 class BalancerPublisher:
     """What a pass publishes of the balancer, name by name.
 
-    The balancer's address goes under a name only if the pass-wide verdict
-    holds and, for that name:
+    A policy name never takes the balancer's address, in any setting: the
+    confidential and trusted names, and NYTE's confidential name, the names
+    whose instances must pass a policy probe (`policy=True`). They keep the
+    instances that passed their tier's probe in this pass. The balancer can
+    send a connection to an instance that probe has not covered: a region
+    that --clear-drain-region puts back gets its capacity after only the
+    canonical attestation (region_balancer_refusal), and an instance its
+    group is deleting, while the balancer still reports it HEALTHY, is left
+    out of this pass's probes (main) but can still be sent connections. A
+    check of the balancer's own path cannot see either, so these names stay
+    on instance addresses.
+
+    For any other name the balancer's address goes under it only if the
+    pass-wide verdict holds and, for that name:
 
       Q1  every balancer target is in the name's own qualified instance set
           (the probe each name already has), and
@@ -1413,28 +1449,27 @@ class BalancerPublisher:
         self.verdict = verdict
         self.withdrawn: list[str] = list(verdict.reasons)
         self.published: list[str] = []
-        self._through: dict[tuple[str, str | None], bool] = {}
+        self._through: dict[str, bool] = {}
 
     @property
     def eligible(self) -> bool:
         return not self.withdrawn
 
-    def _attests_through(self, host: str, confidential_host: str | None) -> bool:
-        key = (host, confidential_host)
-        if key not in self._through:
+    def _attests_through(self, host: str) -> bool:
+        """Q2 for the server name `host`, asked at most once a pass."""
+        if host not in self._through:
             assert self.verdict.address is not None
-            self._through[key] = attest(
+            self._through[host] = attest(
                 self.verdict.address,
                 self.verdict.capable,
                 api_host=host,
-                confidential_host=confidential_host,
                 require_exporter=True,
             )
-        return self._through[key]
+        return self._through[host]
 
     def require_canonical(self, host: str) -> None:
         """The canonical name's own check through the balancer decides for every name."""
-        if self.eligible and not self._attests_through(host, None):
+        if self.eligible and not self._attests_through(host):
             self.withdrawn.append(f"attestation through the balancer failed for {host}")
 
     def addresses(
@@ -1443,9 +1478,14 @@ class BalancerPublisher:
         hosts: list[str],
         qualified_ips: list[str],
         *,
-        confidential: bool = False,
+        policy: bool = False,
     ) -> list[str]:
-        """What to publish for a name whose attested instance set is `qualified_ips`."""
+        """What to publish for a name whose attested instance set is `qualified_ips`.
+
+        A policy name gets `qualified_ips` in every setting (class docstring).
+        """
+        if policy:
+            return qualified_ips
         if not self.eligible:
             return qualified_ips
         outside = sorted({inst["name"] for inst in self.verdict.targets
@@ -1457,7 +1497,7 @@ class BalancerPublisher:
             )
             return qualified_ips
         for host in hosts:
-            if not self._attests_through(host, host if confidential else None):
+            if not self._attests_through(host):
                 log(
                     f"reconcile: balancer: not published under {label}: attestation "
                     f"through the balancer failed for {host}; publishing instance addresses"
@@ -1874,7 +1914,7 @@ def reconcile_nyte(
             publish = ips
             if publisher is not None:
                 publish = publisher.addresses(
-                    f"NYTE {host}", [host], ips, confidential=host == NYTE_API_HOSTS[1],
+                    f"NYTE {host}", [host], ips, policy=host == NYTE_API_HOSTS[1],
                 )
             reconcile_dns_record(NYTE_API_ZONE, record, publish, apply=apply, label="NYTE API")
         elif current_dns_ips(NYTE_API_ZONE, record):
@@ -1945,9 +1985,9 @@ def reconcile_confidential(
     log(f"reconcile: {tier} readiness qualified={len(ips)}/{len(healthy)}")
     publish = ips
     if publisher is not None and ips:
-        # One verdict for the tier: a gateway qualifies only if it passes every
-        # host of the tier, and so does the balancer.
-        publish = publisher.addresses(f"{tier} names", list(hosts), ips, confidential=True)
+        # A gateway qualifies only if it passes every host of the tier. These
+        # are policy names, so the balancer's address never joins them.
+        publish = publisher.addresses(f"{tier} names", list(hosts), ips, policy=True)
     for zone, name in zones:
         record = name + "."
         if ips:

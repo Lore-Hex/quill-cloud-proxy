@@ -647,6 +647,29 @@ class FailedPassTests(unittest.TestCase):
         self.assertIn(f"uv run --script tools/reconcile-enclave-dns.py --set-drain-region {REGION} "
                       f"--drain-origin rollout --github-run-id {RUN_ID}", commands)
 
+    def test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_and_keeps_its_status(self) -> None:
+        # The one deliberate change to a pass that succeeds. Before, the step
+        # stopped at the failed copy; the copy withdraws the balancer's
+        # address on its own only under a published setting with the address
+        # read, so the withdrawal follows it, in every setting, and the step
+        # still fails with the copy's status, with nothing after it run.
+        for step, extra in ((DRAIN_STEP, {}), ("Reconcile enclave DNS", {}),
+                            (RESTORE_STEP, {"PREV_DRAIN_STATE": "active", "PREV_DRAIN_ORIGIN": "none"})):
+            for status in ("1", "2"):
+                with self.subTest(step=step, status=status):
+                    harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+                    result = primary_step(harness, step, COPY_STATUS=status, **extra)
+                    self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                    commands = harness.commands()
+                    copied = commands.index(COPY)
+                    self.assertEqual(commands[copied - 1:], [RECONCILE, COPY, WITHDRAW])
+        # A withdrawal that fails as well is a warning; the copy's status stands.
+        harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+        result = primary_step(harness, DRAIN_STEP, COPY_STATUS="2", WITHDRAWAL_STATUS="1")
+        self.assertEqual(result.returncode, 2, result.stderr[-2000:])
+        self.assertIn("::warning::the backup domains could not be checked for the balancer's address",
+                      result.stderr)
+
     def test_a_pass_that_succeeds_copies_as_before(self) -> None:
         harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
         self.assertEqual(primary_step(harness, DRAIN_STEP).returncode, 0)
