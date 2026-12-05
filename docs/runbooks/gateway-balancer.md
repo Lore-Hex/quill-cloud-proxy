@@ -130,15 +130,47 @@ Before `mixed`, these had to be measured or seen. Measured on 2026-12-04:
 - **The page** for the reconciler's EMERGENCY line arrived from a synthetic
   log entry.
 
-Still to see before `mixed`:
+Seen on 2026-12-05:
 
-- the standing probe reporting "ok" for days;
-- that the proxy sends no new connection to an instance it reports not
-  healthy, also while most of the instances behind it are unhealthy (some
-  balancers send to every instance when too few are healthy; P4 judges only
-  the healthy ones, so that has to be seen not to happen here);
-- that it sends none to an instance its group is deleting, with connection
-  draining 0.
+- **The standing probe** reported "ok" on every DNS workflow run from
+  2026-12-03 to 2026-12-05 (five runs).
+- **No connection to an instance reported not healthy, with no panic mode.**
+  Measured on a scratch copy of this balancer (same scheme, backend service,
+  health check, proxy and forwarding rule; proxy header off, one group of four
+  instances whose readiness answer could be flipped), with 300 sequential and
+  300 parallel connections per case, counted by the client, by each instance
+  and by firewall logs:
+  - one of four reported unhealthy: it got 0 of 600;
+  - three of four reported unhealthy: all 600 went to the healthy one, so
+    there is no "send to everyone when too few are healthy" behaviour;
+  - all four reported unhealthy: every connection was accepted and closed
+    with no data about 0.3 s later, and none reached an instance. A client
+    sees a failed handshake; P4 withdraws the balancer before that (fewer than
+    two healthy targets).
+  - When an instance turns unhealthy, connections keep arriving for about 2 s
+    after get-health reports it, about 11 s after it begins answering 503
+    (two failed checks 5 s apart). A gateway told to stop must keep serving
+    for longer than that; in every tooled path its region is drained first.
+  - Coming back is slower: an instance got its first connection about 100 s
+    after its check passed again.
+- **An instance its group is deleting does get connections, with connection
+  draining 0.** On the same scratch copy, new connections reached it for
+  1.4 to 2.8 s after the group reported `DELETING` while get-health still
+  reported it healthy. get-health then dropped it without ever reporting it
+  unhealthy, and for about 11 s some 10% of new connections were accepted and
+  closed with no data (21 of about 220). So no instance may be deleted while
+  its region's backend has capacity. Every tooled deletion already drains
+  first, and under `mixed` a drain sets the backend to capacity 0 and waits
+  the settle time before the drain is recorded: the deploy's roll, and the
+  stockout relief's `relieve` and `remove-vm` modes. Scale-in stays off
+  (autoscalers scale out only, step 5) and no group has autohealing. What is
+  left is a deletion nothing drains: a hand deletion (don't), or a group's
+  own redistribution. `quill-enclave-mig-eu` still has `PROACTIVE`
+  redistribution with the `EVEN` shape from before `tools/deploy-gcp-mig.sh`
+  created groups `BALANCED` with redistribution off; with two instances it
+  can move one only when both sit in one zone, and that would cut the direct
+  path for a DNS TTL as well. Raising connection draining (owed before
+  `only`) is what covers such a deletion.
 
 
 ## What a pass checks before it publishes the balancer
@@ -255,9 +287,10 @@ above it.
 The gateway's health port (8081) answers two questions.
 
 - **Liveness**, every path except `/ready`: `200 ok` from the moment the
-  workload accepts work, `503 draining` once it is told to stop. This is what
-  the balancer's health check (`tr-gateway-liveness`, path `/`) reads today,
-  and it is unchanged. Nothing else reads the port: no gateway group has
+  workload accepts work, `503 draining` once it is told to stop. The
+  balancer's health check (`tr-gateway-liveness`) read it, at path `/`, until
+  2026-12-05; it reads readiness now (below). Nothing else reads the port: no
+  gateway group has
   autohealing (`tools/deploy-gcp-mig.sh` clears it on every roll), so
   liveness heals nothing, and no other health check probes these instances.
 - **Readiness**, `/ready`: `503 draining` once told to stop, as liveness;
@@ -281,19 +314,24 @@ pass with the setting on withdraws, unless the check reads `/ready` with
 reported healthy only once it has served an attestation, and a pass judges
 only the instances reported healthy, so a new instance neither takes
 connections nor withdraws the balancer before it can attest, and the first
-pass after that attests it like any other. The switch is a separate change
-in quill-router, after every region runs a release with readiness:
+pass after that attests it like any other. The switch was a separate change
+in quill-router (Lore-Hex/quill-router#3178, applied 2026-12-05, after every
+region ran a release with readiness; all eight instances reported healthy
+under it at once):
 
 - `http_health_check { port = 8081, request_path = "/ready", response = "ready" }`
   on the balancer's health check. HTTP 200 is the only status a check
   counts as healthy, and `response` requires the body to contain `ready`,
   which no answer of an older image contains, so an image without readiness
   never passes it.
-- Wait until every region's two newest instance templates carry a release
-  with readiness (this release and one more), as for the image floor. A
-  region rolled back to an image without readiness shows unhealthy under the
-  new check and takes no balancer traffic: it is served by instance address,
-  and if fewer than two healthy targets remain, the balancer is withdrawn.
+- The plan was to wait until every region's two newest instance templates
+  carried a release with readiness (this release and one more), as for the
+  image floor. The switch came after one: until a second release with
+  readiness rolls, a region rolled back to its previous template shows
+  unhealthy under the check and takes no balancer traffic. It is served by
+  instance address, and if fewer than two healthy targets remain, the
+  balancer is withdrawn. That costs balancer capacity on a rollback, not
+  correctness.
 - Keep everything else of the check: port 8081, plain HTTP, no PROXY header.
   The reconciler accepts nothing else as the readiness answer.
 
