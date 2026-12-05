@@ -62,3 +62,35 @@ func TestMapleErgoConfidentialFloor(t *testing.T) {
 		})
 	}
 }
+
+func TestMapleInklingOnlyAdmitsDedicatedManagedWorker(t *testing.T) {
+	const model, native = "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"
+	noFallback := false
+	for _, tc := range []struct {
+		name, floor, model, native, usage string
+		want                              bool
+	}{
+		{"dedicated", "confidential", model, native, "Credits", true},
+		{"not trusted", "trusted", model, native, "Credits", false},
+		{"no BYOK", "confidential", model, native, "BYOK", false},
+		{"not shared stock", "confidential", model, "inkling-2-small", "Credits", false},
+		{"not stock identity", "confidential", "thinkingmachines/inkling-2-small", native, "Credits", false},
+		{"not another author's weights", "confidential", "openuncensored/inkling-2-small-uncensored", native, "Credits", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithRequestPrivacy(t.Context(), model, nil, &qtypes.ProviderRouting{
+				MinPrivacy: tc.floor, Only: qtypes.StringList{"maple"}, AllowFallbacks: &noFallback,
+			})
+			a := &Authorization{Provider: "maple", Model: tc.model, UpstreamModel: tc.native, UsageType: tc.usage}
+			if tc.usage == "BYOK" {
+				a.BYOKProvider, a.BYOKSecretRef = "maple", "test-ref"
+			}
+			if got := validateConfidentialAuthorization(ctx, a) == nil; got != tc.want {
+				t.Errorf("authorization allowed=%v, want %v", got, tc.want)
+			}
+			if got := PrivateDispatchAllowed(ctx, "maple", tc.model, tc.native, tc.usage, tc.usage == "BYOK"); got != tc.want {
+				t.Errorf("dispatch allowed=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}

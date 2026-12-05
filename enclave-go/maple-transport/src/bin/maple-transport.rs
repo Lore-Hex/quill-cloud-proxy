@@ -280,7 +280,12 @@ mod tests {
 
     #[test]
     fn binds_the_wire_model_to_the_selected_policy() {
-        for model in [ManagedModel::DeepSeek, ManagedModel::Ergo] {
+        assert!(ManagedModel::parse("inkling-2-small").is_none());
+        for model in [
+            ManagedModel::DeepSeek,
+            ManagedModel::Ergo,
+            ManagedModel::InklingUncensored,
+        ] {
             let mut value = request();
             value["body"]["model"] = json!(model.id());
             let input = decode(&serde_json::to_vec(&value).unwrap()).unwrap();

@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -134,6 +135,7 @@ def boundary(repo: Path, source: str) -> str:
 
 
 def classify(repo: Path, source: str, baseline: dict) -> dict:
+    require("qualification_only" not in baseline, "qualification record is not an approved baseline")
     require(bool(SOURCE_RE.fullmatch(source)), "invalid source commit")
     require(
         boundary(repo, baseline["source_commit"])
@@ -436,13 +438,17 @@ def stage(
     root: Path = REPO,
     *,
     review_only: bool = False,
+    review_dir: Path | None = None,
 ) -> None:
-    baseline = strict_json((root / BASELINE.relative_to(REPO)).read_bytes())
+    baseline_path = root / BASELINE.relative_to(REPO)
+    baseline = strict_json(baseline_path.read_bytes())
     require(candidate == discover(repo, baseline), "candidate changed since discovery")
     require(
         candidate["status"] == "automatic" or review_only,
         "security-sensitive update requires approval",
     )
+    require(evidence.get("review_only") is review_only, "evidence mode differs from staging mode")
+    require((review_dir is not None) == review_only, "review requires a separate qualification directory")
     require(
         evidence["source_commit"] == candidate["source_commit"]
         and evidence["pcr0"] == candidate["pcr0"]
@@ -464,14 +470,32 @@ def stage(
         SHA_RE.fullmatch(evidence["files"]["image.eif"]) is not None,
         "invalid reproduced image hash",
     )
-    lib = root / "enclave-go/maple-transport/src/lib.rs"
+    crate = baseline_path.parent
+    lib = crate / "src/lib.rs"
     text = lib.read_text()
     expected = 'pub const PCR0: &str = "' + baseline["pcr0"] + '";'
     require(text.count(expected) == 1, "compiled pin differs from reviewed baseline")
-    lib.write_text(
+    updated = dict(baseline)
+    if review_dir is not None:
+        scratch = review_dir.resolve()
+        require(
+            not scratch.exists()
+            and not scratch.is_relative_to(root.resolve())
+            and not scratch.is_relative_to(repo.resolve()),
+            "qualification directory must be new and outside both trees",
+        )
+        # Copy only build inputs. The generated SDK is fetched and verified anew.
+        inputs = {"src", "Cargo.lock", "Cargo.toml", "prepare-sdk.sh", "sdk-dependencies.patch"}
+        shutil.copytree(
+            crate, scratch,
+            ignore=lambda path, names: set(names) - inputs if Path(path) == crate else set(),
+        )
+        crate = scratch
+        updated.pop("review", None)
+        updated.update(qualification_only=True, security_boundary_sha256=candidate["security_boundary_sha256"])
+    (crate / "src/lib.rs").write_text(
         text.replace(expected, 'pub const PCR0: &str = "' + candidate["pcr0"] + '";')
     )
-    updated = dict(baseline)
     updated.update(
         source_commit=candidate["source_commit"],
         approval_commit=candidate["approval_commit"],
@@ -479,7 +503,7 @@ def stage(
         eif_sha256=evidence["files"]["image.eif"],
         evidence=evidence,
     )
-    (root / BASELINE.relative_to(REPO)).write_text(json.dumps(updated, indent=2) + "\n")
+    (crate / baseline_path.name).write_text(json.dumps(updated, indent=2) + "\n")
 
 
 def verify_release(
@@ -535,6 +559,7 @@ def main() -> None:
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--reproduced", type=Path)
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--review-dir", type=Path, help="new disposable qualification crate, outside the checkout")
     parser.add_argument("--output", type=Path)
     parser.add_argument(
         "--review-only",
@@ -555,6 +580,7 @@ def main() -> None:
             strict_json(args.candidate.read_bytes()),
             strict_json(args.evidence.read_bytes()),
             review_only=args.review_only,
+            review_dir=args.review_dir,
         )
         result = {"staged": True, "review_only": args.review_only}
     else:
