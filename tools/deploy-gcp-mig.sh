@@ -650,16 +650,18 @@ if ! mig_listing="$(retry_read gc compute instance-groups managed list \
   echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2
   exit 1
 fi
-# exists(0/1) tls-port(-|N) autoscaled(0/1) size zones other-named-ports(-|a:1,b:2)
+# exists(0/1) tls-port(-|N) autoscaled(0/1) size zones redistribution(-|NONE|PROACTIVE|...)
+# other-named-ports(-|a:1,b:2). A group whose update policy names no
+# redistribution type has the API's default, PROACTIVE.
 mig_facts="$(python3 -c '
-import json, sys
+import json, re, sys
 name, region = sys.argv[1], sys.argv[2]
 groups = [g for g in json.load(sys.stdin)
           if g.get("name") == name and (g.get("region") or "").rsplit("/", 1)[-1] == region]
 if len(groups) > 1:
     raise SystemExit("more than one group has this name and region")
 if not groups:
-    print("0 - 0 0 0 -")
+    print("0 - 0 0 0 - -")
     raise SystemExit(0)
 group = groups[0]
 ports = [(p.get("name"), p.get("port")) for p in group.get("namedPorts") or []]
@@ -669,14 +671,20 @@ if len(tls) > 1 or any(not isinstance(port, int) for _, port in ports):
 others = ",".join(f"{port_name}:{port}" for port_name, port in ports if port_name != "tls")
 autoscaled = bool(group.get("autoscaler") or (group.get("status") or {}).get("autoscaler"))
 zones = (group.get("distributionPolicy") or {}).get("zones") or []
-print(1, tls[0] if tls else "-", int(autoscaled), int(group["targetSize"]), len(zones), others or "-")
+redistribution = (group.get("updatePolicy") or {}).get("instanceRedistributionType") or "PROACTIVE"
+if not isinstance(redistribution, str) or not re.fullmatch(r"[A-Z_]+", redistribution):
+    raise SystemExit("unreadable instance redistribution type")
+print(1, tls[0] if tls else "-", int(autoscaled), int(group["targetSize"]), len(zones), redistribution,
+      others or "-")
 ' "$MIG_NAME" "$REGION" <<<"$mig_listing")" || {
   echo "could not understand the listing of ${MIG_NAME}; refusing to roll" >&2
   exit 1
 }
-read -r mig_exists mig_tls_port mig_autoscaled mig_size mig_zone_count mig_other_ports <<<"$mig_facts"
+read -r mig_exists mig_tls_port mig_autoscaled mig_size mig_zone_count mig_redistribution mig_other_ports \
+  <<<"$mig_facts"
 if ! [[ "$mig_exists" =~ ^[01]$ && "$mig_tls_port" =~ ^(-|[0-9]+)$ && "$mig_autoscaled" =~ ^[01]$ \
-    && "$mig_size" =~ ^[0-9]+$ && "$mig_zone_count" =~ ^[0-9]+$ ]]; then
+    && "$mig_size" =~ ^[0-9]+$ && "$mig_zone_count" =~ ^[0-9]+$ \
+    && "$mig_redistribution" =~ ^(-|[A-Z_]+)$ ]]; then
   echo "could not understand the listing of ${MIG_NAME}: '${mig_facts}'; refusing to roll" >&2
   exit 1
 fi
@@ -767,6 +775,22 @@ if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/
   # attests every instance and publishes only healthy ones into
   # api.quillrouter.com DNS. Actively CLEAR any autohealing a prior deploy
   # attached.
+  # Instance redistribution off. PROACTIVE redistribution deletes a serving
+  # VM, with no drain before it, to even the zones out: its callers by
+  # address are cut until the next pass, and the balancer loses the seconds
+  # of connections it would have sent it (docs/runbooks/gateway-balancer.md).
+  # Groups this script created never had it (the create branch below); the
+  # older EU group still does. gcloud sets the type only on a group with no
+  # autoscaler, so an autoscaled group that has it is left as it is and said.
+  REDISTRIBUTION_ARGS=()
+  if [ "$mig_redistribution" != "NONE" ]; then
+    if [ "$mig_autoscaled" = 1 ]; then
+      log "WARNING: $MIG_NAME has instance redistribution $mig_redistribution and an autoscaler; left as it is"
+    else
+      log "turning instance redistribution off on $MIG_NAME (was $mig_redistribution)"
+      REDISTRIBUTION_ARGS=(--instance-redistribution-type=none)
+    fi
+  fi
   # minReadySec is currently exposed by the beta Compute API. It delays old-VM
   # deletion; it does not enable MIG autohealing or change the trust signal.
   gc beta compute instance-groups managed update "$MIG_NAME" \
@@ -778,7 +802,17 @@ if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/
     --update-policy-max-unavailable="$MAX_UNAVAILABLE" \
     --update-policy-min-ready="$MIN_READY" \
     --update-policy-minimal-action=replace \
-    --update-policy-replacement-method=substitute >/dev/null
+    --update-policy-replacement-method=substitute \
+    ${REDISTRIBUTION_ARGS[@]+"${REDISTRIBUTION_ARGS[@]}"} >/dev/null
+  # Read back after a set: configured is not the same as there.
+  if [ "${#REDISTRIBUTION_ARGS[@]}" -gt 0 ]; then
+    if ! redistribution_now="$(retry_read gc compute instance-groups managed describe "$MIG_NAME" \
+        --region="$REGION" --format='value(updatePolicy.instanceRedistributionType)')" || \
+        [ "$redistribution_now" != "NONE" ]; then
+      echo "${MIG_NAME} does not read back instance redistribution NONE; refusing to roll" >&2
+      exit 1
+    fi
+  fi
   # The proactive policy above makes this single template change start exactly
   # one surge rollout.
   gc compute instance-groups managed set-instance-template "$MIG_NAME" \

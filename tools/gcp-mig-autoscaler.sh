@@ -18,11 +18,13 @@
 #            starts with.
 #   resume   The steady mode, for an autoscaler that exists. It never creates
 #            one and never changes the policy. The steady mode is
-#            ONLY_SCALE_OUT, because deleting an instance that a DNS record
-#            still names cuts its callers: scale-in is safe only where
-#            something drains the instance first. It is ON only when the
-#            reconciler's balancer setting is `only` (the balancer then drains
-#            an instance before the group deletes it).
+#            ONLY_SCALE_OUT in every balancer setting, `only` included: an
+#            autoscaler's scale-in deletes an instance with no drain before
+#            it, which cuts the callers of a DNS record that still names it
+#            and, through the balancer, loses the connections it would have
+#            sent that instance for some seconds (docs/runbooks/
+#            gateway-balancer.md). An autoscaler found ON is set back to
+#            ONLY_SCALE_OUT; nothing here ever sets ON.
 #   detach   Delete the autoscaler and keep the group's current size, for
 #            tools/relieve-mig-stockout.py, which resizes the group and deletes
 #            instances by name. Terraform recreates it on its next apply.
@@ -53,7 +55,6 @@ if ! [[ "${mig}" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]]; then
   exit 2
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 READ_ATTEMPTS="${AUTOSCALER_READ_ATTEMPTS:-3}"
 READ_SLEEP_SECONDS="${AUTOSCALER_READ_SLEEP_SECONDS:-2}"
@@ -159,32 +160,24 @@ cmd_suspend() {
   read_back present OFF || fail "autoscaler ${name} does not read back as off"
 }
 
+# The one steady mode, whatever the balancer setting (the header says why).
+STEADY_MODE=ONLY_SCALE_OUT
+STEADY_FLAG=only-scale-out
+
 cmd_resume() {
-  local steady flag balancer_mode
   load_state
   if [ "${attached}" = none ]; then
     log "no autoscaler is attached; nothing to resume"
     return 0
   fi
-  # Scale-in is safe only when the balancer alone carries the canonical names.
-  # Read only for a group that has an autoscaler.
-  balancer_mode="$(python3 "${SCRIPT_DIR}/gcp_gateway_balancer.py" mode)" ||
-    fail "could not read the reconciler's balancer setting; autoscaler ${name} stays ${mode}"
-  if [ "${balancer_mode}" = only ]; then
-    steady=ON
-    flag=on
-  else
-    steady=ONLY_SCALE_OUT
-    flag=only-scale-out
-  fi
-  if [ "${mode}" = "${steady}" ]; then
-    log "autoscaler ${name} is already ${steady}"
+  if [ "${mode}" = "${STEADY_MODE}" ]; then
+    log "autoscaler ${name} is already ${STEADY_MODE}"
     return 0
   fi
-  log "setting autoscaler ${name} to ${steady} (was ${mode}; balancer setting ${balancer_mode})"
+  log "setting autoscaler ${name} to ${STEADY_MODE} (was ${mode}); scale-in stays off in every balancer setting"
   gcloud --project "${PROJECT_ID}" compute instance-groups managed update-autoscaling "${mig}" \
-    --region="${region}" --mode="${flag}" --quiet >/dev/null
-  read_back present "${steady}" || fail "autoscaler ${name} does not read back as ${steady}"
+    --region="${region}" --mode="${STEADY_FLAG}" --quiet >/dev/null
+  read_back present "${STEADY_MODE}" || fail "autoscaler ${name} does not read back as ${STEADY_MODE}"
 }
 
 cmd_detach() {

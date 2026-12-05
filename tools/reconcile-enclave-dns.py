@@ -22,9 +22,8 @@ The gateway load balancer
 A Google Cloud proxy Network Load Balancer also stands in front of the four
 gateway groups (quill-router infra/gateway_lb.tf and
 docs/design/gateway-load-balancer.md). It relays TCP and holds no key: TLS
-still ends in the workload. It is unpublished: no API name resolves to it, and
-clients are served as described above. Whether its address is ever published
-is this reconciler's setting, carried in the persistent drain record:
+still ends in the workload. Whether its address is published is this
+reconciler's setting, carried in the persistent drain record:
 
   off    (the default, and what a missing record means) this reconciler takes
          no balancer branch at all: no read, no probe, the records of the
@@ -33,7 +32,8 @@ is this reconciler's setting, carried in the persistent drain record:
   only   the balancer's address alone.
 
 `mixed` and `only` apply to the canonical name and the names derived from it;
-per-region names always keep instance addresses. The balancer's address is
+per-region names and policy names (confidential, trusted, NYTE confidential)
+always keep instance addresses. The balancer's address is
 published under a name only in a pass that verified it (evaluate_balancer and
 BalancerPublisher below); any failure publishes instance addresses, exactly as
 `off` would, less what the next sentence leaves out. With the setting on, an
@@ -1522,8 +1522,9 @@ def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bo
     balancer's goes.
 
     A record that is the balancer's address alone (the setting `only`) is
-    left as it is: nothing attested can take its place. What a pass should do
-    then has to be decided before `only` can be set at all.
+    left as it is: nothing attested can take its place, and keeping it is
+    what `only` does below the floor. The way back is `off`
+    (docs/runbooks/gateway-balancer.md, "Below the floor").
 
     A failed read or write is logged and not raised: the caller exits
     non-zero either way. A drain set or a setting that changed meanwhile
@@ -2197,15 +2198,6 @@ READINESS_REFUSAL = (
     "sent connections before it can attest; see docs/runbooks/gateway-balancer.md"
 )
 
-# Why nothing in this change may set `only`. Lifting it is a reviewed change.
-ONLY_BLOCKERS = (
-    "refusing --set-balancer-mode only. Two things have to change first, in a "
-    "reviewed change: (1) the control plane collects receipt keys from one "
-    "target per address of the canonical name, so with the balancer's address "
-    "alone it would collect one instance's key per run; (2) no region can be "
-    "tested through the balancer before it takes balancer traffic. See "
-    "docs/runbooks/gateway-balancer.md."
-)
 _TEMPLATE_IMAGE_KEY = "tee-image-reference"
 
 
@@ -2258,8 +2250,10 @@ def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
     return refusals
 
 
-def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
-    """--set-balancer-mode. `off` is never refused; the others must earn it."""
+def set_balancer_mode(target: str) -> int:
+    """--set-balancer-mode. `off` is never refused; `mixed` and `only` must earn it,
+    each by the same checks. Neither ever puts the balancer under a policy name
+    (BalancerPublisher)."""
     drains = persistent_drains()
     current = observed_balancer_mode()
     if target == "off":
@@ -2272,9 +2266,6 @@ def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
             "addresses. Backend capacities were left as they are."
         )
         return 0
-    if target == "only" and not override_only:
-        log(ONLY_BLOCKERS)
-        return 1
 
     refusals: list[str] = []
     rolling = sorted(region for region, origin in drains.items() if origin != "operator")
@@ -2370,11 +2361,6 @@ def _main_unlocked() -> int:
         help="change the balancer setting (off is never refused)",
     )
     ap.add_argument(
-        "--override-only-blockers",
-        action="store_true",
-        help="with --set-balancer-mode only: proceed although its blockers stand",
-    )
-    ap.add_argument(
         "--drain-origin",
         choices=("operator", "rollout"),
         default="operator",
@@ -2452,8 +2438,6 @@ def _main_unlocked() -> int:
         ap.error("--regions-only requires --list-drain-regions")
     if args.drain_origin != "operator" or args.github_run_id:
         ap.error("--drain-origin/--github-run-id require --set-drain-region")
-    if args.override_only_blockers and args.set_balancer_mode != "only":
-        ap.error("--override-only-blockers requires --set-balancer-mode only")
     if args.balancer_mode:
         persistent_drains()
         print(observed_balancer_mode())
@@ -2461,9 +2445,7 @@ def _main_unlocked() -> int:
     if args.balancer_status:
         return report_balancer_status()
     if args.set_balancer_mode:
-        return set_balancer_mode(
-            args.set_balancer_mode, override_only=args.override_only_blockers
-        )
+        return set_balancer_mode(args.set_balancer_mode)
 
     # DNS membership is gated first on the signed trust digest set. Artifact
     # Registry is a recovery-only fallback: consult it only when a live instance
@@ -2513,9 +2495,10 @@ def _main_unlocked() -> int:
     balancer_mode = observed_balancer_mode()
     # With the setting on, an instance its group is deleting or abandoning is
     # no member: it leaves every name this pass publishes, the per-region
-    # names included, and is no balancer target. Scale-in happens only then
-    # (the tooling lets an autoscaler scale in only under `only`). With
-    # `off` the groups are not read and every name is what it always was.
+    # names included, and is no balancer target. The tooling never lets an
+    # autoscaler scale in (tools/gcp-mig-autoscaler.sh); a roll, the stockout
+    # relief or the group itself can still remove an instance. With `off`
+    # the groups are not read and every name is what it always was.
     leaving: frozenset[str] = frozenset()
     if balancer_mode != "off":
         leaving = leaving_instances(results) or frozenset()
