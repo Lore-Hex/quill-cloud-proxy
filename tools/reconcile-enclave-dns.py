@@ -1522,8 +1522,9 @@ def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bo
     balancer's goes.
 
     A record that is the balancer's address alone (the setting `only`) is
-    left as it is: nothing attested can take its place. What a pass should do
-    then has to be decided before `only` can be set at all.
+    left as it is: nothing attested can take its place, and keeping it is
+    what `only` does below the floor. The way back is `off`
+    (docs/runbooks/gateway-balancer.md, "Below the floor").
 
     A failed read or write is logged and not raised: the caller exits
     non-zero either way. A drain set or a setting that changed meanwhile
@@ -2494,9 +2495,10 @@ def _main_unlocked() -> int:
     balancer_mode = observed_balancer_mode()
     # With the setting on, an instance its group is deleting or abandoning is
     # no member: it leaves every name this pass publishes, the per-region
-    # names included, and is no balancer target. Scale-in happens only then
-    # (the tooling lets an autoscaler scale in only under `only`). With
-    # `off` the groups are not read and every name is what it always was.
+    # names included, and is no balancer target. The tooling never lets an
+    # autoscaler scale in (tools/gcp-mig-autoscaler.sh); a roll, the stockout
+    # relief or the group itself can still remove an instance. With `off`
+    # the groups are not read and every name is what it always was.
     leaving: frozenset[str] = frozenset()
     if balancer_mode != "off":
         leaving = leaving_instances(results) or frozenset()

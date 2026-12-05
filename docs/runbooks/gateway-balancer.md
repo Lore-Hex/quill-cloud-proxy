@@ -128,10 +128,12 @@ Two pieces of the `only` work land in a follow-up change. Until it does:
   address alone stays.** A pass with `off` never looks for the balancer, and
   below the floor it never shrinks the last-good record, so after the way
   back from `only` while fewer than two instances attest, the canonical
-  record and its derived records keep the balancer's address alone until
-  the fleet is back above the floor. The way back then is a hand publish of
-  the union of the per-region records of the regions not drained ("Below
-  the floor, by hand", below). The follow-up makes the pass do that.
+  record and its mirror (`api.quillrouter.com`) keep the balancer's address
+  alone until the fleet is back above the floor. The way back then is a
+  hand publish of the union of the per-region records of the regions not
+  drained ("Below the floor, by hand", below). The follow-up makes the pass
+  do that. The NYTE names and the policy names are not part of it ("What
+  the other names do below the floor", below).
 - **The Route 53 backup names copy the balancer's address under `only`.**
   `tools/sync-route53-api-aliases.py` copies a canonical record that is the
   balancer's address alone as it is, so with `only` the backup names hold
@@ -476,6 +478,28 @@ fails. Two more records to know about:
   the floor that needs a hand publish until the follow-up change ("Below the
   floor, by hand").
 
+### What the other names do below the floor
+
+The floor holds back the canonical record and its mirror only. Every pass,
+below the floor included and in every setting, `only` too, first reconciles
+the plain NYTE name (`api.nytokenexchange.com`) and the policy names (the
+confidential and trusted names, and NYTE's confidential name), each from the
+instances that pass that name's own checks (its own certificate and
+attestation, and for a policy name its tier's policy probe):
+
+- such a name holds exactly those instances, by their own addresses, even
+  one;
+- a name none of them qualifies for has its record deleted (`... has no
+  qualified instances; removing A record`), and it comes back with the first
+  pass in which one qualifies;
+- none of them holds the balancer's address below the floor: a policy name
+  never does, and the plain NYTE name takes it only in a pass that finds the
+  balancer publishable, which needs at least two attested instances behind
+  it.
+
+So no hand step is needed for them, and none should be taken: an address
+another name holds has not passed their checks.
+
 A pass with the setting `off` never looks for the balancer, below the floor
 included. So if the canonical record still holds the balancer's address when
 `off` is set (a pass under `mixed` that published it, with no pass since that
@@ -492,7 +516,9 @@ Until the follow-up change, for a canonical record that is the balancer's
 address alone with the setting `off` and fewer than two attested instances.
 Set `off` first (above), so that no pass puts the address back. Never paste
 an address into a ticket or a log; the commands below do not print the
-balancer's.
+balancer's. Only the canonical record and its mirror are published by hand;
+the NYTE names and the policy names qualify their own instances in every
+pass ("What the other names do below the floor", above).
 
 ```bash
 export CLOUDSDK_CORE_PROJECT=quill-cloud-proxy
@@ -506,19 +532,21 @@ union="$(for region in us-central1 us-east4 us-west1 europe-west4; do
     --name="api-${region}.quillrouter.com." --type=A --format='value(rrdatas)'
 done | tr ';,' '\n\n' | sed '/^$/d' | sort -u | paste -sd, -)"
 echo "${union}" | tr ',' '\n' | wc -l    # at least 2, or stop and do not publish
-# 3. The canonical record, its mirror and the plain NYTE name.
+# 3. The canonical record and its mirror.
 gcloud dns record-sets update api.trustedrouter.com. --zone=trustedrouter-com \
   --type=A --ttl=60 --rrdatas="${union}"
 gcloud dns record-sets update api.quillrouter.com. --zone=quillrouter-com \
-  --type=A --ttl=60 --rrdatas="${union}"
-gcloud dns record-sets update api.nytokenexchange.com. --zone=exchange-nytokenexchange-com \
   --type=A --ttl=60 --rrdatas="${union}"
 # 4. The backup domains, with Route 53 credentials.
 python3 tools/sync-route53-api-aliases.py --apply
 ```
 
-A pass below the floor leaves these records as they are; the first pass above
-it publishes the attested instances again.
+A pass below the floor with `off` never writes these two records, so they
+stay as published by hand; the first pass above the floor publishes the
+attested instances in their place. The per-region records hold what each
+region's last-good pass left, which can include an instance that no longer
+attests; that is why the floor is what it is, and why this is a last resort
+to take the balancer's address out, not a health statement.
 
 ## Readiness and new instances
 

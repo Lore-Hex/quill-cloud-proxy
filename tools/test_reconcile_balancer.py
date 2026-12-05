@@ -380,6 +380,20 @@ class PublishedTests(unittest.TestCase):
         self.assertEqual(result.writes[CANONICAL], [ADDRESS])
         self.assertEqual(result.writes[MIRROR], [ADDRESS])
 
+    def test_the_way_back_from_only_republishes_the_attested_instances(self) -> None:
+        # After `--set-balancer-mode off`, the next pass above the floor
+        # replaces the record `only` left (the balancer's address alone) with
+        # the attested instances' addresses, reading no balancer at all.
+        only = run_pass("only", Balancer())
+        self.assertEqual(only.writes[CANONICAL], [ADDRESS])
+        left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]} for name in (CANONICAL, MIRROR)}
+        with untouched():
+            back = run_pass("off", initial_dns=left)
+        self.assertEqual(back.code, 0, back.log)
+        self.assertEqual(back.writes[CANONICAL], [CENTRAL, EAST])
+        self.assertEqual(back.writes[MIRROR], [CENTRAL, EAST])
+        self.assertIn(f"canonical {CANONICAL} ['{ADDRESS}'] -> ['{CENTRAL}', '{EAST}']", back.log)
+
     def test_the_address_is_never_printed(self) -> None:
         for mode in ("mixed", "only"):
             result = run_pass(mode, Balancer())
@@ -647,8 +661,8 @@ class WithdrawnTests(unittest.TestCase):
             self.assertNotIn("reconcile: floor:", result.log)
 
     def test_below_the_floor_a_record_that_is_the_balancer_alone_is_left(self) -> None:
-        # `only`, which cannot be set yet: nothing attested can replace the
-        # address, and what a pass should do then is still to be decided.
+        # `only` below the floor: nothing attested can replace the address,
+        # and keeping it is the decision (the way back is `off`).
         result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
         self.assertIn("refusing to shrink DNS", str(result.code))
         self.assertNotIn(CANONICAL, result.writes)

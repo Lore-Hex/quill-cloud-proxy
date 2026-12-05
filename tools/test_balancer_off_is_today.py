@@ -83,9 +83,12 @@ def group():
         "instanceTemplate": f"{API}/global/instanceTemplates/{state['template']}",
         "namedPorts": state["named_ports"],
         "distributionPolicy": {"zones": [{"zone": f"{API}/zones/{zone}"} for zone in state["zones"]]},
-        "updatePolicy": {"instanceRedistributionType": state.get("redistribution", "NONE")},
         "status": {"isStable": True},
     }
+    # A redistribution of None stands for a group whose describe omits the
+    # field, which the deploy reads as the API's default, PROACTIVE.
+    if state.get("redistribution", "NONE") is not None:
+        document["updatePolicy"] = {"instanceRedistributionType": state.get("redistribution", "NONE")}
     if state.get("autoscaler"):
         document["status"]["autoscaler"] = f"{API}/regions/{state['region']}/autoscalers/a"
         document["autoscaler"] = {"name": "a", "autoscalingPolicy": {"mode": state["autoscaler"]}}
@@ -937,13 +940,27 @@ class InstanceRedistribution(unittest.TestCase):
         self.assertNotIn(self.READ_BACK, harness.commands())
 
     def test_a_group_with_none_is_not_touched(self) -> None:
-        for redistribution in ("NONE", None):
-            with self.subTest(redistribution=redistribution):
-                state = {} if redistribution is None else {"redistribution": redistribution}
-                harness = Harness(self, **state)
-                result = deploy_mig_block(harness)
-                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-                self.assertFalse([line for line in harness.commands() if "redistribution" in line.lower()])
+        harness = Harness(self, redistribution="NONE")
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertFalse([line for line in harness.commands() if "redistribution" in line.lower()])
+        self.assertEqual(changes(harness.commands()),
+                         changes((FIXTURES / "deploy-update.log").read_text().splitlines()))
+
+    def test_a_group_whose_describe_omits_the_field_is_read_as_proactive(self) -> None:
+        # The API's default for a regional group is PROACTIVE, so a describe
+        # with no updatePolicy.instanceRedistributionType is set to NONE and
+        # read back, like an explicit PROACTIVE.
+        harness = Harness(self, redistribution=None)
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("turning instance redistribution off on quill-enclave-mig-uswest1 (was PROACTIVE)",
+                      result.stderr)
+        self.assertEqual(harness.state()["redistribution"], "NONE")
+        commands = harness.commands()
+        update = next(line for line in commands if " managed update " in line)
+        self.assertTrue(update.endswith(" --instance-redistribution-type=none"))
+        self.assertEqual(commands.index(self.READ_BACK), commands.index(update) + 1)
 
 
 if __name__ == "__main__":

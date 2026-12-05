@@ -291,7 +291,8 @@ def follow_withdrawal(source: str, address: str, *, apply: bool) -> bool:
     Nothing else is copied. Each name keeps every other address it has, as
     the reconciler's floor keeps the canonical record's; a name that is the
     balancer's address alone is left as it is (nothing attested can take its
-    place, and `only`, which writes that, cannot be set yet). A source that
+    place; `only` writes that, and a backup name then copies it until the
+    follow-up change keeps backup names on instance addresses). A source that
     is absent holds nothing, except the ordinary one, which then cannot be
     judged and raises like any read that fails.
 
