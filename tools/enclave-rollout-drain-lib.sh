@@ -55,22 +55,17 @@ reconcile_and_copy_backup_dns() {
   return "${status}"
 }
 
-# The same, for the one caller that has always gone on after a failed pass:
-# the secondary rolls (tools/roll-secondary-region.sh). There a failed pass was
-# hidden whenever the copy after it succeeded, and the roll went on; failing it
-# would roll a healthy region back over a transient DNS error. So after a pass
-# that fails the roll still goes on, only the withdrawal follows, and the
-# status returned is the withdrawal's: the caller fails only where it failed
-# before, when what follows the pass fails. With the setting on, the failed
-# pass has already withdrawn the balancer from the canonical record (or never
-# reached it), and the withdrawal takes it off the backup names.
+# The one caller that has always gone on after a failed pass: the secondary
+# rolls (tools/roll-secondary-region.sh). There a failed pass was hidden
+# whenever the copy after it succeeded, and the roll went on; failing it would
+# roll a healthy region back over a transient DNS error. So this is the copy
+# as it always ran there, after the pass whatever its status, and the status
+# returned is the copy's: the roll fails only where it failed before. The copy
+# itself follows a withdrawal of the balancer's address: it copies a canonical
+# record that lost it, or refuses a source that is too small and takes the
+# address out of the backup names (sync-route53-api-aliases.py,
+# follow_withdrawal). With the setting `off` it is what it always was.
 reconcile_and_copy_backup_dns_going_on() {
-  local status=0
-  uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
-  if [ "${status}" -eq 0 ]; then
-    python3 tools/sync-route53-api-aliases.py --apply
-    return
-  fi
-  echo "::warning::a reconcile pass failed (exit ${status}); going on, as this roll always has, with only the backup domains checked for the balancer's address" >&2
-  python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only
+  uv run --script tools/reconcile-enclave-dns.py --apply || true
+  python3 tools/sync-route53-api-aliases.py --apply
 }

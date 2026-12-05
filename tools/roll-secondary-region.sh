@@ -193,7 +193,7 @@ trap "trap '' TERM INT PIPE; exit 130" INT
 trap "trap '' TERM INT PIPE; exit 143" TERM
 
 # A pass that fails does not fail the roll, as it never has (every caller
-# runs this through rollout_step or `|| true`); only what follows the pass can
+# runs this through rollout_step or `|| true`); only the copy after it can
 # (enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns_going_on).
 reconcile_dns() {
   local lock="${lock_dir}/dns-reconcile.lock"

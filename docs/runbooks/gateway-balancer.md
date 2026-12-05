@@ -224,13 +224,12 @@ fails. Two more records to know about:
     (`reconcile_and_copy_backup_dns_going_on` in
     `tools/roll-secondary-region.sh`). Failing the roll would send a healthy
     region to recovery over a transient DNS error, in every setting. It
-    fails only when what follows the pass fails: that was the copy, and is
-    now the withdrawal. One thing differs from before, in every setting,
-    `off` included: after a failed pass the full copy used to run there,
-    and now only the withdrawal does, so that pass leaves the backup names
-    as they were (apart from the balancer's address); the next pass that
-    succeeds copies. Under `mixed` the failed pass has already withdrawn
-    the balancer from the canonical record, so going on is safe.
+    runs the full copy after the pass whatever its status, exactly as
+    before, and fails only when that copy fails; with `off` nothing about
+    it has changed. The copy is what follows the withdrawal there: it
+    copies a canonical record that lost the balancer's address, or, with
+    the setting on, refuses a source that is too small and takes the
+    address out of the backup names.
   - A failed recovery runs the withdrawal on its way out and still fails.
   - The stockout workflow's last step copies after a failed pass as it
     always did; the copy then follows the withdrawal itself.

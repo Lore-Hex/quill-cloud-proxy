@@ -171,6 +171,7 @@ echo "python3 $*" >> "${COMMAND_LOG}"
 case "$*" in
   *"cloud-rollout.py lanes"*) cat "${LANES_FILE}" ;;
   *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;;
+  *"sync-route53-api-aliases.py --apply") exit "${COPY_STATUS:-0}" ;;
 esac
 exit 0
 '''
@@ -428,8 +429,7 @@ def run_scenario(name: str, root: Path = ROOT, test: unittest.TestCase | None = 
 
 # Every reconcile pass failing, captured from the same commit as the fixtures
 # above (under failed-passes/, which the comparison of SCENARIOS does not
-# read). What a secondary roll did then, it must still do, except that the
-# copy after a failed pass is now only the withdrawal (FailedPassTests).
+# read). What a secondary roll did then, it must still do (FailedPassTests).
 FAILED_PASSES = FIXTURES / "failed-passes"
 FAILED_PASS_SCENARIOS = {
     "secondary-promoted": lambda h: roll_secondary(h, RECONCILE_STATUS="1"),
@@ -576,9 +576,10 @@ class FailedPassTests(unittest.TestCase):
     balancer's address still follows the canonical record out of them
     (docs/runbooks/gateway-balancer.md, "Below the floor"). Every step and
     script that runs the copy after a pass runs only the withdrawal after one
-    that fails. The primary region's steps and the recovery fail with the
-    pass's own status, as they always did; a secondary roll goes on, as it
-    always did, and fails only if the withdrawal fails."""
+    that fails, and the primary region's steps and the recovery fail with the
+    pass's own status, as they always did. A secondary roll goes on, as it
+    always did, with the copy as it always ran there (which itself follows a
+    withdrawal), and fails only if that copy fails."""
 
     def assert_followed(self, commands: list[str]) -> None:
         failed = commands.index(RECONCILE)
@@ -599,9 +600,12 @@ class FailedPassTests(unittest.TestCase):
                     self.assertEqual(commands[-1], WITHDRAW)
 
     def test_a_secondary_roll_goes_on_after_a_failed_pass_as_it_always_did(self) -> None:
-        # Every pass fails. The roll from before the balancer hid each
-        # failure behind the copy that followed it and went on; this one goes
-        # on the same way, with only the withdrawal after each failed pass.
+        # Every pass fails. The roll from before the balancer hid each failure
+        # behind the copy that followed it and went on; this one issues the
+        # same commands in the same order, the copy included, and nothing but
+        # the autoscaler reads the other scenarios add. The copy is what
+        # follows a withdrawal of the balancer's address there
+        # (tools/test_sync_route53_balancer.py, WithdrawalTests).
         name = "secondary-promoted"
         before = (FAILED_PASSES / f"{name}.log").read_text().splitlines()
         exit_before = int((FAILED_PASSES / f"{name}.exit").read_text())
@@ -612,21 +616,23 @@ class FailedPassTests(unittest.TestCase):
         self.assertEqual(result.returncode, exit_before, result.stderr[-2000:])
         after = harness.commands()
         for line in ADDED_READS[name]:
+            self.assertIn(line, after)
             after.remove(line)
-        self.assertEqual(after, [WITHDRAW if line == COPY else line for line in before])
+        self.assertEqual(after, before)
+        self.assertNotIn(WITHDRAW, after)
         self.assertIn(f"bash tools/deploy-gcp-mig.sh {REGION}", after)
         self.assertIn(f"uv run --script tools/reconcile-enclave-dns.py --clear-drain-region {REGION}", after)
         self.assertFalse([line for line in after if line.startswith("bash tools/recover-gcp-region.sh")])
-        self.assertIn("a reconcile pass failed (exit 1); going on", result.stderr)
 
     def test_a_secondary_roll_fails_where_it_failed_before(self) -> None:
-        # When what follows a failed pass fails (the copy then, the
-        # withdrawal now), the step fails and the region goes to recovery.
+        # When the copy after a failed pass fails, the step fails and the
+        # region goes to recovery, as it did then.
         harness = Harness(self)
-        result = roll_secondary(harness, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
+        result = roll_secondary(harness, RECONCILE_STATUS="1", COPY_STATUS="1")
         self.assertNotEqual(result.returncode, 0)
         commands = harness.commands()
-        self.assert_followed(commands)
+        self.assertEqual(commands[commands.index(RECONCILE) + 1], COPY)
+        self.assertNotIn(WITHDRAW, commands)
         self.assertNotIn(f"bash tools/deploy-gcp-mig.sh {REGION}", commands)
         self.assertTrue(any(line.startswith("bash tools/recover-gcp-region.sh") for line in commands))
 

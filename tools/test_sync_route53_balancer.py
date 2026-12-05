@@ -527,8 +527,9 @@ class CallerTests(unittest.TestCase):
         self.assertEqual(run_step(final, CLEANUP_STATUS="1")[:2], (1, [cleanup, COPY]))
 
     def test_every_reconcile_before_a_copy_goes_through_the_shared_function(self) -> None:
-        # No step or script may run the copy straight after a pass again: it
-        # would copy nothing after a pass that failed.
+        # No step or script may run the copy straight after a pass again:
+        # every one goes through the shared library, which says what follows
+        # a pass that failed.
         pair = re.compile(r"reconcile-enclave-dns\.py --apply\s*\n\s*python3 tools/sync-route53-api-aliases\.py --apply")
         for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
             with self.subTest(path=path.name):
@@ -537,8 +538,8 @@ class CallerTests(unittest.TestCase):
                    ".github/workflows/deploy-enclave-gcp.yml": 3, ".github/workflows/relieve-mig-stockout.yml": 1}
         for name, count in callers.items():
             self.assertEqual((ROOT / name).read_text().count("reconcile_and_copy_backup_dns\n"), count, name)
-        # The secondary rolls go on after a failed pass, as they always have
-        # (tools/test_balancer_off_is_today.py, FailedPassTests).
+        # The secondary rolls go on after a failed pass with the copy, as they
+        # always have (tools/test_balancer_off_is_today.py, FailedPassTests).
         secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
         self.assertEqual(secondary.count("reconcile_and_copy_backup_dns_going_on\n"), 1)
         self.assertNotIn("reconcile_and_copy_backup_dns\n", secondary)
