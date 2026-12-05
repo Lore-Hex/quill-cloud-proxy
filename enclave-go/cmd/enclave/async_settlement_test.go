@@ -266,7 +266,7 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 func TestAsyncPendingResponseMetadata(t *testing.T) {
 	pending := &trustedrouter.PendingSettlement{V: 1, SettlementID: "auth.settle", SettlementStatus: "pending", CostMicrodollars: 2, StatusURL: "/v1/settlements/auth.settle", PollAfterMS: 1000}
 	result := &trustedrouter.SettleResult{TrustedRouterSettlement: pending, CostMicrodollars: 2, CostMicrodollarsKnown: true}
-	body, err := annotateSettledResponseMetadata([]byte(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`), nil, result, nil, nil, adapter.StreamResult{}, false)
+	body, err := annotateSettledResponseMetadata([]byte(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`), nil, result, nil, nil, adapter.StreamResult{}, false, cacheRequestHints{})
 	if err != nil {
 		t.Fatal(err)
 	}

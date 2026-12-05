@@ -1626,10 +1626,17 @@ func chatCompletionUsage(inputTokens, outputTokens, cachedTokens, cacheCreationT
 			"reasoning_tokens": reasoningTokens,
 		}
 	}
-	if cachedTokens > 0 {
-		body["prompt_tokens_details"] = map[string]any{
-			"cached_tokens": cachedTokens,
+	if cachedTokens > 0 || cacheCreationTokens > 0 {
+		// cache_write_tokens matches OpenRouter's field name, so clients
+		// written against it see cache writes without a TrustedRouter case.
+		details := map[string]any{}
+		if cachedTokens > 0 {
+			details["cached_tokens"] = cachedTokens
 		}
+		if cacheCreationTokens > 0 {
+			details["cache_write_tokens"] = cacheCreationTokens
+		}
+		body["prompt_tokens_details"] = details
 	}
 	return body
 }

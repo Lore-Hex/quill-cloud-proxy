@@ -2074,7 +2074,7 @@ data: {"type":"message_stop"}
 	if result.Usage == nil || result.Usage.CacheReadInputTokens != 350 || result.Usage.CacheCreationInputTokens != 20 {
 		t.Fatalf("cache usage = %#v, want 350/20", result.Usage)
 	}
-	if !strings.Contains(out.String(), `"prompt_tokens_details":{"cached_tokens":350}`) {
+	if !strings.Contains(out.String(), `"prompt_tokens_details":{"cache_write_tokens":20,"cached_tokens":350}`) {
 		t.Fatalf("usage chunk missing cached_tokens: %s", out.String())
 	}
 }
