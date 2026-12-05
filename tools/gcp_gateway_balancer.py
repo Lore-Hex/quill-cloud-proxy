@@ -24,6 +24,7 @@ everything they print through redact().
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -32,6 +33,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import NamedTuple
@@ -121,6 +123,10 @@ def redact(text: str, address: str | None) -> str:
     if not address:
         return text
     return text.replace(address, _REDACTED)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
 
 
 def _sleep(seconds: float) -> None:
@@ -421,25 +427,38 @@ def _access_token() -> str:
 
 def _get_json(url: str, token: str, timeout: float) -> object:
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        exc.close()  # an error status's body is not read
+        raise
 
 
-def _capability_tag_versions() -> list[str]:
-    """Every capability tag's version, filtered by the API, not on this side.
+def _capability_tag_digests() -> set[str]:
+    """Every capability tag's digest, filtered by the API, not on this side.
 
     The tag listing of `gcloud artifacts docker images list --filter` reads
     the whole repository and filters here; with a few thousand release images
     that alone takes longer than a read may. The API's own `filter` on the tag
     name (a trailing `*`) answers with only the capability tags.
+
+    The whole listing, every page, gets READ_TIMEOUT_SECONDS, as one read
+    does. A tag whose version is not a digest of this very package is left
+    out: it can only make fewer images capable, which refuses, never admits.
     """
     tags = _ar_package_tags_path(AR_IMAGE)
+    versions_of = f"{tags.removesuffix('/tags')}/versions/"
     query = {"filter": f'name="{tags}/{CAPABILITY_TAG}*"', "pageSize": "1000"}
     token = _access_token()
-    versions: list[str] = []
+    deadline = _monotonic() + READ_TIMEOUT_SECONDS
+    digests: set[str] = set()
     for _page in range(CAPABLE_LISTING_MAX_PAGES):
+        left = deadline - _monotonic()
+        if left <= 0:
+            raise TimeoutError("the tag listing ran past its deadline")
         url = f"{ARTIFACT_REGISTRY_API}/{tags}?{urllib.parse.urlencode(query)}"
-        answer = _get_json(url, token, READ_TIMEOUT_SECONDS)
+        answer = _get_json(url, token, left)
         if not isinstance(answer, dict):
             raise TypeError("the tag listing was not an object")
         listed = answer.get("tags", [])
@@ -448,10 +467,12 @@ def _capability_tag_versions() -> list[str]:
         for tag in listed:
             if not isinstance(tag, dict) or not str(tag.get("name", "")).startswith(f"{tags}/{CAPABILITY_TAG}"):
                 raise ValueError("the tag listing named a tag outside the filter")
-            versions.append(str(tag.get("version", "")))
+            version = str(tag.get("version", ""))
+            if version.startswith(versions_of) and _DIGEST.fullmatch(version.removeprefix(versions_of)):
+                digests.add(version.removeprefix(versions_of))
         page_token = answer.get("nextPageToken")
         if not page_token:
-            return versions
+            return digests
         query["pageToken"] = str(page_token)
     raise ValueError(f"the tag listing ran past {CAPABLE_LISTING_MAX_PAGES} pages")
 
@@ -461,18 +482,13 @@ def capable_digests() -> set[str]:
     last = "no attempt was made"
     for attempt in range(1, READ_ATTEMPTS + 1):
         try:
-            versions = _capability_tag_versions()
-        except (OSError, subprocess.SubprocessError, TypeError, ValueError) as exc:
-            # urllib's errors are OSErrors; their text can carry a URL, not
-            # the balancer's address, but the class name is all a reader needs.
+            return _capability_tag_digests()
+        except (OSError, http.client.HTTPException, subprocess.SubprocessError, TypeError, ValueError) as exc:
+            # urllib's transport errors (URLError, HTTPError, a timeout) are
+            # OSErrors; a truncated or garbled answer (IncompleteRead,
+            # BadStatusLine) is an http.client.HTTPException, which is not.
+            # Only the class name is kept: a message can carry the URL.
             last = type(exc).__name__
-        else:
-            return {
-                found.group(0)
-                for version in versions
-                if (found := _DIGEST.search(version.rsplit("/", 1)[-1])) is not None
-                and found.group(0) == version.rsplit("/", 1)[-1]
-            }
         if attempt < READ_ATTEMPTS:
             _sleep(float(attempt))
     raise Unreadable(f"the capability tags could not be listed ({last})")
