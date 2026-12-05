@@ -145,33 +145,56 @@ Seen on 2026-12-05:
     there is no "send to everyone when too few are healthy" behaviour;
   - all four reported unhealthy: every connection was accepted and closed
     with no data about 0.3 s later, and none reached an instance. A client
-    sees a failed handshake; P4 withdraws the balancer before that (fewer than
-    two healthy targets).
-  - When an instance turns unhealthy, connections keep arriving for about 2 s
-    after get-health reports it, about 11 s after it begins answering 503
-    (two failed checks 5 s apart). A gateway told to stop must keep serving
-    for longer than that; in every tooled path its region is drained first.
-  - Coming back is slower: an instance got its first connection about 100 s
-    after its check passed again.
+    sees a failed handshake. P4 withdraws the balancer at the next pass
+    (fewer than two healthy targets); until then, and for one TTL after,
+    it stays published.
+  - When an instance turns unhealthy, connections keep arriving for 2 to 4 s
+    after get-health reports it, so (inferred: two failed checks 5 s apart)
+    for roughly 8 to 13 s after it begins answering 503.
+  - Coming back is slower: up to about 100 s after its check passed again
+    for one instance of four; the others within 30 to 45 s.
 - **An instance its group is deleting does get connections, with connection
-  draining 0.** On the same scratch copy, new connections reached it for
-  1.4 to 2.8 s after the group reported `DELETING` while get-health still
+  draining 0.** On the same scratch copy it served new connections for 1.4
+  to 2.8 s after the group reported `DELETING`, while get-health still
   reported it healthy. get-health then dropped it without ever reporting it
-  unhealthy, and for about 11 s some 10% of new connections were accepted and
-  closed with no data (21 of about 220). So no instance may be deleted while
-  its region's backend has capacity. Every tooled deletion already drains
-  first, and under `mixed` a drain sets the backend to capacity 0 and waits
-  the settle time before the drain is recorded: the deploy's roll, and the
-  stockout relief's `relieve` and `remove-vm` modes. Scale-in stays off
-  (autoscalers scale out only, step 5) and no group has autohealing. What is
-  left is a deletion nothing drains: a hand deletion (don't), or a group's
-  own redistribution. `quill-enclave-mig-eu` still has `PROACTIVE`
-  redistribution with the `EVEN` shape from before `tools/deploy-gcp-mig.sh`
-  created groups `BALANCED` with redistribution off; with two instances it
-  can move one only when both sit in one zone, and that would cut the direct
-  path for a DNS TTL as well. Raising connection draining (owed before
-  `only`) is what covers such a deletion.
+  unhealthy, and the firewall logs show the proxy still sending it new
+  connections up to about 6 s after `DELETING`. For about 11 s some 10% of
+  new connections (21 of 222) were accepted and closed with no data, most
+  of them after holding the client about 4.8 s.
 
+The gateway itself does not cover that lag: on SIGTERM it closes its 443
+listener at once (`serveWithDrain`, `enclave-go/cmd/enclave/shutdown.go`);
+its 90 s drain covers only connections already open. So any stop or
+deletion of an instance whose region's backend has capacity loses roughly
+the next 11 s of the connections the balancer would have sent it.
+
+That is why every tooled path drains first. Under `mixed` a drain sets the
+region's backend to capacity 0 and waits the settle time before the drain is
+recorded, and all of these set one before they replace, delete or stop
+anything: the deploy's roll (the primary region and
+`tools/roll-secondary-region.sh`), the stockout relief's `relieve` and
+`remove-vm` modes, and `tools/recover-gcp-region.sh`. Scale-in stays off
+(the autoscalers of the design note's step 5 scale out only), and no group
+has autohealing.
+
+Stops nothing drains remain, and none of them is new with the balancer:
+
+- host maintenance: the gateway templates set `onHostMaintenance: TERMINATE`
+  with `automaticRestart: true` (TDX VMs do not live-migrate);
+- the groups' `instanceLifecyclePolicy.defaultActionOnFailure: REPAIR`,
+  which recreates a VM that failed;
+- `quill-enclave-mig-eu`'s redistribution, still `PROACTIVE` with the `EVEN`
+  shape from before `tools/deploy-gcp-mig.sh` created groups `BALANCED` with
+  redistribution off; with two instances it moves one only when both sit in
+  one zone;
+- a hand deletion (don't).
+
+Each already cuts the direct path: callers that resolved the stopped
+instance's address fail until the next pass removes it (up to two minutes)
+and one TTL after. Through the balancer the same stop costs about 11 s of
+that instance's share of new connections. So `mixed` makes none of them
+worse. Raising connection draining (owed before `only`) covers a deletion,
+not a host-maintenance stop.
 
 ## What a pass checks before it publishes the balancer
 
@@ -445,10 +468,9 @@ the drain at the start of a region's roll also takes it out of the balancer,
 and the clear after its gates puts it back.
 
 - `tools/deploy-gcp-mig.sh` refuses to roll a region whose backend is not at
-  capacity 0 while the balancer is published: under the liveness check a new
-  instance takes balancer traffic as soon as its liveness port answers,
-  before any gate, and even under the readiness check it would take it
-  before the rollout's gates. Drain first.
+  capacity 0 while the balancer is published: under the readiness check a
+  new instance takes balancer traffic once it has served one attestation,
+  which is before the rollout's gates. Drain first.
 - A deploy run from before this tooling cannot roll while the setting is on:
   its reconciler refuses the `v3` record, so it stops before its first drain.
   Do not re-run such a run. Cancel one that is queued before turning the
@@ -462,7 +484,9 @@ and the clear after its gates puts it back.
 Set an operator drain for the region first, roll back, verify, then clear the
 drain. If the image you rolled back to is from before the floor, the clear
 leaves the region out of the balancer, which is right: such an image closes
-every connection from the balancer while its liveness check stays green.
+every connection from the balancer. Being from before readiness as well, it
+answers `/ready` with `ok`, so the balancer's check also reports it
+unhealthy.
 
 ### The image floor
 
