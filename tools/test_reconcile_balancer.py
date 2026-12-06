@@ -283,9 +283,13 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         "the confidential names for real": {"pending": frozenset(), "real_confidential": True},
         "under the lease": {"pending": frozenset(), "lease": True},
         "GEO routing": {"pending": frozenset(), "geo": True},
+        # Set as the first regional record is read: the regional probes now
+        # run beside the writes before them (probe_regional_after), so a
+        # drain set during one of them would land at a different write in
+        # each run; the read is in the same place in both sources.
         "a drain set during the pass": {
             "pending": frozenset(), "lease": True,
-            "drain_during_attestation": ("api-us-central1", {"us-east4": "rollout:33807667585"})},
+            "drain_during_dns_read": ("api-us-central1.quillrouter.com.", {"us-east4": "rollout:33807667585"}, 1)},
         "a write that needs its retry": {"pending": frozenset(), "fail_command": ("update",)},
         "records that already match": {
             "pending": frozenset(),
@@ -328,6 +332,24 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
             for command in values["commands"]]
         return values
 
+    @staticmethod
+    def without_regional_reads_ahead(before: dict, after: dict) -> None:
+        """Take out of `after` the regional reads the old pass never reached.
+
+        The regional round now reads every region's record before its first
+        write, beside its read of who is still running and staying
+        (reconcile_regional), where the old one read each right before its
+        write. So a pass that a write stops, a drain set meanwhile, has read
+        records the old one never got to. Only those are taken out: one read
+        of a regional name the old pass never read, in a pass refused for a
+        changed drain, which writes nothing more.
+        """
+        if "reconcile: REFUSED: " not in after["log"]:
+            return
+        for name, count in list(after["a_reads"].items()):
+            if name.startswith("api-us-") and count == 1 and name not in before["a_reads"]:
+                del after["a_reads"][name]
+
     def test_every_scenario_is_identical_and_touches_no_balancer(self) -> None:
         # The membership records (reconcile_membership) are the one thing
         # `off` adds, in every setting; they are left out here and compared
@@ -343,6 +365,7 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
                         **kwargs, membership=False, real_membership_leaving=True))
                 self.assertEqual(json.dumps(after["commands"]).encode(), json.dumps(before["commands"]).encode())
                 self.assertEqual(after["log"].encode(), before["log"].encode())
+                self.without_regional_reads_ahead(before, after)
                 self.assertEqual(after, before)
 
     def test_the_membership_records_are_all_that_off_adds(self) -> None:
@@ -420,6 +443,7 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
                         (before["drain_reads"], after["drain_reads"]))
         self.assertEqual(len(after["drain_reads"]), len(before["drain_reads"]) + len(changes))
         after["drain_reads"] = before["drain_reads"]
+        self.without_regional_reads_ahead(before, after)
         self.assertEqual(after, before)
         membership = {key: value for key, value in result.writes.items() if key in names}
         # What the canonical name holds after the pass: written by it,
@@ -610,7 +634,12 @@ class MembershipTests(unittest.TestCase):
                     line for line in result.log.splitlines() if "ERROR" in line or "WARNING" in line))
                 reads = [sorted(read) for read in fake.leaving_asked]
                 self.assertEqual(sorted(reads[:3]), [["us-central1"], ["us-east4"], ["us-west1"]])
-                self.assertEqual(reads[3:], [["us-central1", "us-west1"]])
+                self.assertEqual(reads[3:4], [["us-central1", "us-west1"]])
+                # Then, before the regional writes, the groups of the
+                # instances that passed their regional probe, east's too when
+                # it is drained from the canonical names alone.
+                self.assertEqual(sorted(reads[4:]), [["us-central1"], ["us-east4"], ["us-west1"]]
+                                 if name == "drained" else [["us-central1"], ["us-west1"]])
                 for record in self.MEMBERSHIP:
                     self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
 
@@ -1211,10 +1240,13 @@ class LeavingTests(unittest.TestCase):
         # The derived names are handed the same set.
         self.assertEqual(sorted(result.confidential), sorted([CENTRAL, WEST]))
         # Only the groups of regions with an instance found by address are
-        # read, each beside the others.
-        self.assertEqual(sorted(fake.leaving_asked, key=sorted), [
+        # read, each beside the others; then, right before the regional
+        # writes, those of the instances that passed their regional probe.
+        self.assertEqual(sorted(fake.leaving_asked[:3], key=sorted), [
             {"us-central1": "quill-enclave-mig-us"}, {"us-east4": "quill-enclave-mig-useast4"},
             {"us-west1": "quill-enclave-mig-uswest1"}])
+        self.assertEqual(sorted(fake.leaving_asked[3:], key=sorted), [
+            {"us-central1": "quill-enclave-mig-us"}, {"us-west1": "quill-enclave-mig-uswest1"}])
 
     def test_a_leaving_instance_no_longer_sent_to_need_not_attest(self) -> None:
         # Shutting down, it no longer attests, and the balancer no longer
@@ -1263,11 +1295,16 @@ class LeavingTests(unittest.TestCase):
         # The membership then reads its members' own groups (faked here:
         # MembershipTests runs the real read), which say east is leaving.
         result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=frozenset({"east"}))
-        # Every name a customer resolves is published as before, east
-        # included; the membership records leave east out.
-        self.assertEqual(result.code, 0, result.log)
+        # The canonical name and its mirror are published as before, east
+        # included; the membership records leave east out. The regional
+        # names, which are written only for instances read again as running
+        # and staying right before their writes, keep what they hold when
+        # that read cannot be made, and the pass exits 1.
+        self.assertEqual(result.code, 1, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
-        self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
+        self.assertFalse([name for name in result.writes if name.startswith("api-us-")])
+        self.assertIn("regional api-us-east4.quillrouter.com.: not reconciled, could not read again which "
+                      "instances are still running and staying", result.log)
         self.assertIn("could not read which instances their groups are deleting", result.log)
         for record in (reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)):
             self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
@@ -1276,7 +1313,8 @@ class LeavingTests(unittest.TestCase):
         fake = four_regions()
         fake.leaving = balancer.Unreadable("unreadable")
         result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=None)
-        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        # With the regional names not written either, the pass exits 1.
+        self.assertEqual(result.code, 1, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertFalse([name for name in result.writes if name.startswith(reconciler.MEMBERSHIP_PREFIX)])
         # And every listed instance must attest, as it always had to.
@@ -1555,13 +1593,20 @@ class StayingTests(unittest.TestCase):
             # East is a balancer target that the plain NYTE name no longer
             # has, so that name gets instance addresses, not the balancer's.
             self.assertEqual(result.writes[f"{reconciler.NYTE_API_HOSTS[0]}."], sorted([CENTRAL, WEST]))
-        # The names written from the pass's own read are what they were.
+        # The canonical names, written after those reads, leave it out of
+        # their instance addresses; whether the balancer's address goes out
+        # is decided on the set its verdict was checked against, as before.
+        self.assertIn("reconcile: leaving ['east'] out of the canonical names", result.log)
         self.assertEqual(result.writes[CANONICAL],
-                         sorted([CENTRAL, EAST, WEST, ADDRESS]) if mode == "mixed" else [ADDRESS])
-        # The regional round probes it no more.
+                         sorted([CENTRAL, WEST, ADDRESS]) if mode == "mixed" else [ADDRESS])
+        # No regional name has it, whatever its regional probe answered: the
+        # regional probes start once the derived ones end, here before the
+        # read that dropped it, and main() leaves its answer out
+        # (ProbesAheadThroughTheLimiterTests has the probe skipped when the
+        # drop comes first).
         self.assertNotIn("api-us-east4.quillrouter.com.", result.writes)
-        self.assertEqual([call for call in calls if call[0] == EAST
-                          and host_of(call) == "api-us-east4.quillrouter.com"], [])
+        self.assertLessEqual(len([call for call in calls if call[0] == EAST
+                                  and host_of(call) == "api-us-east4.quillrouter.com"]), 1)
         self.assertIn("reconcile: leaving ['east'] out of the regional names", result.log)
         # Its group is read by the pass, and then before each step up to the
         # one that left it out; no step after reads it again.

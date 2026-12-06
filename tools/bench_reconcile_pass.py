@@ -56,12 +56,17 @@ those; `--mode mixed` or `off` writes them too.
   stopped-vm     one instance stops after the first round: it is listed no
                  more, and each of its later probes fails at the connect
                  timeout
+A pass named "again" (--passes changing again again) runs the fleet of the
+pass before it once more, with the fault there from its start, as the next
+scheduled passes find it: the hung instance hangs its first-round probe too,
+the stopped one is not listed. The records carry over from pass to pass.
 
 A pass is ok when it meets everything the job holds it to: the membership
 step has ended by 120 seconds, the pass ends within the job's timeout less
-the p99 start-up, nothing unexpected was asked, the lease was released, and no name holds the
-address of an instance that could not be verified unless it held it before
-the pass. Without a fault it must also exit 0 with no [FAIL] line; with one
+the p99 start-up, nothing unexpected was asked, the lease was released, and no
+name the pass wrote holds the address of an instance that could not be verified
+(with a fault: the faulty instance, in a derived or regional name, and, once it
+has stopped, in the canonical names too). Without a fault it must also exit 0 with no [FAIL] line; with one
 it may fail the pass (exit 1), as a name that keeps what it holds does. The
 bench exits 1 if any pass is not ok.
 """
@@ -111,11 +116,17 @@ GCLOUD_NET = {
     ("compute", "instance-groups", "managed"): 0.55,
     ("compute", "addresses", "describe"): 0.35,
     ("compute", "target-tcp-proxies", "describe"): 0.35,
+    ("compute", "target-tcp-proxies", "list"): 0.35,
     ("compute", "backend-services", "describe"): 0.35,
     ("compute", "health-checks", "describe"): 0.35,
     ("auth", "print-access-token"): 0.15,
     ("dns", "record-sets", "write"): 1.05,
+    # Recent release digests (recent_release_digests), read only after an
+    # instance fails the first round: like the capability tag listing.
+    ("artifacts", "docker", "images"): 0.8,
 }
+# What that listing answers: one earlier release, as production always has.
+EARLIER_RELEASE = "sha256:" + "b" * 64
 # get-health asks each backend in turn; its answer grows with the instances.
 HEALTH_PER_BACKEND, HEALTH_PER_INSTANCE = 1.2, 0.05
 DNS_CHANGE_POST = 0.35  # changes.create, after its token and drain read
@@ -208,9 +219,10 @@ class Timeout(Exception):
 
 def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: dict,
              seed: int, mode: str, spread: str = "median", fault: str = "none",
-             deadlines: float = 1.0) -> dict:
+             deadlines: float = 1.0, fault_from_start: bool = False) -> dict:
     """One run of main() over `rows`, with the DNS records in `store`. Its
-    deadlines are the job's, times `deadlines`."""
+    deadlines are the job's, times `deadlines`. With `fault_from_start` the
+    fault is there before the first round (a pass named "again")."""
     os.environ.update({"QUILL_PUBLISH_REGIONAL": "1", "QUILL_CANONICAL_GEO": "0"})
     reconciler = load(source)
     balancer = reconciler.balancer
@@ -226,6 +238,12 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         if fault in {"hung-vm", "stopped-vm"} else None
     # Set once the first attestation round is over: the faults start then.
     discovered = threading.Event()
+    if fault_from_start:
+        discovered.set()
+    # When each listing of the running instances that answered began, and
+    # each A record's last change: (when, seconds since the latest began).
+    listings: list[float] = []
+    changed: dict[str, tuple[float, float | None]] = {}
     starts: dict[str, list[float]] = {}
     probes: list[str] = []
     record_lock = threading.Lock()
@@ -257,6 +275,12 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
 
     def bench_timeout(timeout) -> float | None:
         return None if timeout is None else timeout / scale
+
+    def note_change(name: str) -> None:
+        now = clock.now()
+        with record_lock:
+            began = [at for at in listings if at <= now]
+            changed[name] = (now, now - max(began) if began else None)
 
     def gcloud_answer(args: list[str]) -> object:
         """What a read answers, from `rows` and `store`."""
@@ -294,7 +318,8 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
                     probes.append(ip)
             net = samples * (PROBE_SAMPLE[region] - PROBE_CPU)
             if follow_up:
-                net += PROBE_SAMPLE[region] - PROBE_CPU - HANDSHAKE[region]
+                # One follow-up on each sample's connection.
+                net += samples * (PROBE_SAMPLE[region] - PROBE_CPU - HANDSHAKE[region])
             failed = False
             if ip == faulty and discovered.is_set():
                 if fault == "hung-vm":
@@ -318,6 +343,9 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         elif words[:3] == ["compute", "backend-services", "get-health"]:
             network = HEALTH_PER_BACKEND * len(REGIONS) + HEALTH_PER_INSTANCE * len(rows)
             kind, answer = "read", []
+        elif words[:4] == ["artifacts", "docker", "images", "list"]:
+            network = GCLOUD_NET[("artifacts", "docker", "images")]
+            kind, answer = "read", EARLIER_RELEASE
         else:
             key = tuple(words[:3])
             if key not in GCLOUD_NET:
@@ -325,14 +353,23 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
             network, kind, answer = GCLOUD_NET.get(key, 0.2), "read", None
             if key[0] == "compute" and key[2] == "describe":
                 answer = {}  # the balancer's reads, which the model answers itself
+            if key == ("compute", "target-tcp-proxies", "list"):
+                answer = []
             if fault == "list-timeouts" and key == ("compute", "instances", "list") and discovered.is_set():
                 network = float("inf")
+        began = clock.now()
         try:
             cost(kind, GCLOUD_CPU, network, timeout)
         except Timeout:
             raise subprocess.TimeoutExpired(argv, kwargs.get("timeout")) from None
+        if tuple(words[:3]) == ("compute", "instances", "list"):
+            # A listing that answered: when it began.
+            with record_lock:
+                listings.append(began)
         if answer is None and words[:2] == ["dns", "record-sets"] and words[2] in {"create", "update", "delete"}:
             name, record_type = words[3], argv[argv.index("--type") + 1]
+            if record_type == "A":
+                note_change(name)
             with record_lock:
                 if words[2] == "delete":
                     store.pop((name, record_type), None)
@@ -366,6 +403,9 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         except Timeout:
             raise TimeoutError("timed out") from None
         change = json.loads(request.data)
+        for new in change.get("additions", []):
+            if new["type"] == "A":
+                note_change(new["name"])
         with record_lock:
             for old in change.get("deletions", []):
                 store.pop((old["name"], old["type"]), None)
@@ -394,6 +434,8 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         """The balancer's reads and checks, each a call of the model above;
         its health listing grows with the fleet."""
         for args in (["compute", "addresses", "describe", "tr-gateway-lb", "--global"],
+                     # The proxy header gate's listing, then our proxy.
+                     ["compute", "target-tcp-proxies", "list"],
                      ["compute", "target-tcp-proxies", "describe", "tr-gateway-tcp-proxy", "--global"],
                      ["compute", "backend-services", "describe", "tr-gateway-backend", "--global"],
                      ["compute", "backend-services", "get-health", "tr-gateway-backend", "--global"],
@@ -432,7 +474,6 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     real_first_round = reconciler.attest_fleet_with_release_fallback
     patches = {
         "trust_digests": trust_read,
-        "recent_release_digests": lambda: [],
         "_storage_access_token": storage_token,
         "_storage_request": storage_request,
         "evaluate_balancer": timed("balancer check", evaluate_balancer),
@@ -460,9 +501,13 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     patches[regional] = timed("regional probes", getattr(reconciler, regional))
     if hasattr(reconciler, "DERIVED_RECHECK_SECONDS"):
         patches["DERIVED_RECHECK_SECONDS"] = reconciler.DERIVED_RECHECK_SECONDS * scale
-    for name in ("REGIONAL_RESERVED_SECONDS", "REGIONAL_WRITE_RESERVED_SECONDS"):
+    for name in ("REGIONAL_RESERVED_SECONDS", "REGIONAL_WRITE_RESERVED_SECONDS",
+                 "REGIONAL_END_RESERVED_SECONDS"):
         if hasattr(reconciler, name):
             patches[name] = getattr(reconciler, name) * scale
+    if hasattr(reconciler, "STARTUP_RESERVED_SECONDS"):
+        # The bench is the Cloud Run job, whose timeout counts its start-up.
+        patches["STARTUP_RESERVED_SECONDS"] = 28.0 * scale
     if hasattr(reconciler, "ProbeLimiter"):
         patches["PROBE_REGION_PER_MINUTE"] = reconciler.PROBE_REGION_PER_MINUTE / scale
         patches["PROBE_IN_FLIGHT"] = max(4, min(32, 8 * cpus))
@@ -505,13 +550,20 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
             most = max(most, last - first + 1)
         return most
 
-    # A derived name holds the faulty instance, whose derived probes all fail
-    # or hang, only if it held it before the pass.
+    # No name the pass wrote holds the faulty instance where nothing verified
+    # it: a derived or regional name, whose probes of it all fail or hang
+    # after the first round, nor, once it has stopped, a canonical name. The
+    # membership records come before any read could find it gone.
     unverified = []
     if faulty is not None:
+        checked = (".confidential.", ".trusted.", "nytokenexchange", "api-")
+        if fault == "stopped-vm":
+            checked += (reconciler.RECORD, *(record for _zone, record in reconciler.CANONICAL_MIRRORS))
         for key, record in store.items():
-            if (key[1] == "A" and any(part in key[0] for part in (".confidential.", ".trusted.", "nytokenexchange"))
-                    and faulty in record.get("rrdatas", []) and faulty not in before.get(key, [])):
+            if (key[1] == "A" and any(part in key[0] for part in checked)
+                    and not key[0].startswith(reconciler.MEMBERSHIP_PREFIX)
+                    and faulty in record.get("rrdatas", [])
+                    and sorted(record.get("rrdatas", [])) != sorted(before.get(key, []))):
                 unverified.append(key[0])
     derived_kept = None
     if fault == "list-timeouts":
@@ -525,7 +577,9 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
                         for name in late)
     return {
         "code": code,
-        "fail_lines": [line for line in log.getvalue().splitlines() if "[FAIL]" in line],
+        # What the reconciler's alert reads: a line that starts with the
+        # marker (an instance's own indented "[FAIL]" result is not one).
+        "fail_lines": [line for line in log.getvalue().splitlines() if line.startswith("[FAIL] ")],
         "membership_start": phases.get("membership start"),
         "membership_end": phases.get("membership end"),
         "end": end,
@@ -539,6 +593,9 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         "late_regional": late,
         "regional_kept": regional_kept,
         "faulty": faulty,
+        # Each A record the pass changed: (when, seconds since the latest
+        # listing of the running instances began, the last word on who runs).
+        "changed": changed,
         # Every A record, before the pass and after it.
         "records_before": {key[0]: sorted(value) for key, value in before.items() if key[1] == "A"},
         "records_after": {key[0]: sorted(value.get("rrdatas", [])) for key, value in store.items()
@@ -574,7 +631,8 @@ def main() -> int:
     parser.add_argument("--spread", default="median", choices=sorted(SPREADS))
     parser.add_argument("--fault", default="none", choices=FAULTS)
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--passes", nargs="+", default=["steady", "changing"], choices=("steady", "changing"))
+    parser.add_argument("--passes", nargs="+", default=["steady", "changing"],
+                        choices=("steady", "changing", "again"))
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--json", action="store_true",
                         help="one JSON object a pass instead of the table (the tests read it)")
@@ -594,13 +652,15 @@ def main() -> int:
         # an instance of each region replaced, which changes every name.
         one_pass(args.script, rows=instances(per_region), cpus=args.cpus, scale=args.scale,
                  store=store, seed=args.seed, mode=args.mode, deadlines=10.0)
-        for label, rows in (("steady", instances(per_region)),
-                            ("changing", instances(per_region, replaced=True))):
-            if label not in args.passes:
-                continue
+        fleets = {"steady": instances(per_region), "changing": instances(per_region, replaced=True)}
+        rows = fleets["steady"]
+        # In the order asked; "again" is the fleet of the pass before it.
+        for label in args.passes:
+            if label != "again":
+                rows = fleets[label]
             result = one_pass(args.script, rows=rows, cpus=args.cpus, scale=args.scale,
                               store=store, seed=args.seed, mode=args.mode, spread=args.spread,
-                              fault=args.fault)
+                              fault=args.fault, fault_from_start=label == "again")
             start, end = result["membership_start"], result["membership_end"]
             ok = passed(result)
             failed |= not ok
@@ -627,6 +687,10 @@ def main() -> int:
             if args.verbose:
                 print("     " + "  ".join(f"{name} {at:.1f}" for name, at in
                                          sorted(result["phases"].items(), key=lambda item: item[1])))
+                if result["changed"]:
+                    print("     changed at (seconds since a listing began): " + "  ".join(
+                        f"{name} {at:.1f} ({'-' if gap is None else f'{gap:.1f}'})"
+                        for name, (at, gap) in sorted(result["changed"].items(), key=lambda item: item[1][0])))
                 for line in result["log"].splitlines():
                     if any(word in line for word in ("failed", "could not", "leaving", "not reconciled", "[FAIL]")):
                         print(f"       | {line[:160]}")

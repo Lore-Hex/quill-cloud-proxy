@@ -4091,6 +4091,105 @@ class ProbeLimiterTests(unittest.TestCase):
         self.assertEqual(answers, [False])
         run.assert_not_called()
 
+    def test_a_probe_halted_while_it_waits_leaves_once_woken_and_starts_no_verifier(self) -> None:
+        limiter = reconciler.ProbeLimiter(per_minute=60_000, in_flight=1)
+        limiter.register(located(("203.0.113.1", "us-east4"), ("203.0.113.2", "us-east4")))
+        release, holding, halt = threading.Event(), threading.Event(), threading.Event()
+        outcomes: dict[str, object] = {}
+        ran: list[str] = []
+
+        def hold() -> None:
+            with limiter.slot("203.0.113.1"):
+                holding.set()
+                release.wait(10)
+
+        def run(argv, **kwargs):
+            ran.append(argv[argv.index("--connect-ip") + 1])
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        def probe(name: str, ip: str, halted=None) -> None:
+            try:
+                outcomes[name] = reconciler.attest(ip, "sha256:release", halted=halted)
+            except reconciler.ProbesHalted:
+                outcomes[name] = "halted"
+
+        with mock.patch.object(reconciler, "_PROBES", limiter), \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=run):
+            holder = threading.Thread(target=hold)
+            holder.start()
+            try:
+                self.assertTrue(holding.wait(5))
+                # One waiting for its own address, then one of its region
+                # waiting for the one start in flight.
+                halted = threading.Thread(target=probe, args=("halted", "203.0.113.1", halt.is_set))
+                halted.start()
+                halted.join(0.1)
+                behind = threading.Thread(target=probe, args=("behind", "203.0.113.2"))
+                behind.start()
+                behind.join(0.1)
+                self.assertTrue(halted.is_alive())
+                halt.set()
+                # It asks again when woken, as drop() and stop() wake it.
+                limiter.wake()
+                halted.join(5)
+                self.assertFalse(halted.is_alive())
+                self.assertEqual(outcomes, {"halted": "halted"})
+                self.assertTrue(behind.is_alive())
+            finally:
+                release.set()
+                holder.join(5)
+            behind.join(5)
+        self.assertEqual(outcomes, {"halted": "halted", "behind": True})
+        self.assertEqual(ran, ["203.0.113.2"])
+        # Its place in the queue, its address and its start are all given back.
+        self.assertEqual((limiter._waiting, limiter._busy, limiter._running), ({}, set(), 0))
+
+    def test_a_probe_that_finds_itself_halted_when_its_wait_ends_lets_the_next_in_its_region_go(self) -> None:
+        # No wake() here: the first probe in line learns it is halted when its
+        # wait on the region's pace ends. The probe behind it waits for no
+        # time of its own, only for its turn, so only the halted one leaving
+        # can tell it that its turn has come.
+        spacing = 1.0
+        limiter = reconciler.ProbeLimiter(per_minute=60 / spacing, in_flight=8)
+        limiter.register(located(("203.0.113.1", "us-east4"), ("203.0.113.2", "us-east4"),
+                                 ("203.0.113.3", "us-east4")))
+        halt = threading.Event()
+        outcomes: dict[str, str] = {}
+
+        def probe(ip: str, halted=None) -> None:
+            try:
+                with limiter.slot(ip, halted=halted):
+                    outcomes[ip] = "started"
+            except reconciler.ProbesHalted:
+                outcomes[ip] = "halted"
+            except reconciler.ProbesClosed:
+                outcomes[ip] = "closed"
+
+        def until(count: int) -> None:
+            deadline = time.monotonic() + 5
+            while len(limiter._waiting) < count:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+
+        first = threading.Thread(target=probe, args=("203.0.113.1", halt.is_set))
+        behind = threading.Thread(target=probe, args=("203.0.113.2",))
+        try:
+            # The region's start, now: the next may start `spacing` later.
+            with limiter.slot("203.0.113.3"):
+                first.start()
+                until(1)
+                behind.start()
+                until(2)
+                halt.set()
+                first.join(5)
+                behind.join(5)
+                self.assertEqual(outcomes, {"203.0.113.1": "halted", "203.0.113.2": "started"})
+        finally:
+            # A failed assertion above must not leave the probe behind waiting.
+            limiter.close()
+            first.join(5)
+            behind.join(5)
+
     def test_a_probe_of_several_attestations_holds_its_region_back_for_each(self) -> None:
         spacing = 0.1
         limiter = reconciler.ProbeLimiter(per_minute=60 / spacing, in_flight=8)
@@ -4113,7 +4212,7 @@ class ProbeLimiterTests(unittest.TestCase):
 
         class Recording:
             @contextlib.contextmanager
-            def slot(self, ip: str, cost: int = 1, deadline: float | None = None):
+            def slot(self, ip: str, cost: int = 1, deadline: float | None = None, halted=None):
                 asked.append(cost)
                 yield
 
@@ -4259,13 +4358,18 @@ class DerivedProbeTests(unittest.TestCase):
         address in `refuses` fails every policy probe. `staying(instances)`
         answers each read of which instances are still running and staying
         (instances_staying; by default, all of them), and `reads` has the
-        names each read was asked about."""
-        seen = SimpleNamespace(calls=[], records=[], reads=[], events=[])
+        names each read was asked about. `calls` leaves out what only a
+        probe started ahead is handed (attest's `halted` and `deadline`),
+        which `ahead` has, a probe's own: (whether it had `halted`, its
+        `deadline`)."""
+        seen = SimpleNamespace(calls=[], records=[], reads=[], events=[], ahead=[])
         lock = threading.Lock()
 
         def attest(ip, digest, api_host=reconciler.API_HOST, **kwargs):
+            halted, deadline = kwargs.pop("halted", None), kwargs.pop("deadline", None)
             with lock:
                 seen.calls.append((ip, digest, api_host, tuple(sorted(kwargs.items()))))
+                seen.ahead.append((callable(halted), deadline))
             return not (kwargs.get("confidential_host") and ip in refuses)
 
         def instances_staying(instances, mode, *, deadline):
@@ -4319,6 +4423,8 @@ class DerivedProbeTests(unittest.TestCase):
             self.steps(None)
         inline, inline_records = sorted(seen.calls), list(seen.records)
         self.assertEqual(seen.reads, [])
+        # Probed where the step is, a probe is neither stopped nor cut short.
+        self.assertEqual(set(seen.ahead), {(False, None)})
         with self.tiers() as seen:
             derived = self.started()
             ahead = sorted(seen.calls)
@@ -4327,6 +4433,9 @@ class DerivedProbeTests(unittest.TestCase):
             self.assertEqual(sorted(seen.calls), ahead)
         self.assertEqual(set(derived), {"nyte", "confidential", "trusted"})
         self.assertEqual(ahead, inline)
+        # Started ahead, each can be stopped until it starts; this pass gave
+        # them no deadline (DerivedProbeDeadlineTests gives one).
+        self.assertEqual(set(seen.ahead), {(True, None)})
         per_instance = len(reconciler.NYTE_API_HOSTS) + len(reconciler.CONFIDENTIAL_HOSTS) + len(reconciler.TRUSTED_HOSTS)
         self.assertEqual(len(inline), len(self.HEALTHY) * per_instance)
         self.assertEqual(seen.records, inline_records)
@@ -4571,6 +4680,15 @@ class DerivedProbeTests(unittest.TestCase):
                 for probed in derived.values():
                     self.assertTrue(all(answer.done() for answer in probed.probes._answers[probed.tier].values()))
 
+    def test_each_probe_started_ahead_is_handed_the_deadline(self) -> None:
+        with self.tiers() as seen:
+            derived = reconciler.start_derived_probes(self.HEALTHY, self.DIGEST, self.SIGNED,
+                                                      deadline=reconciler.balancer._monotonic() + 60)
+            self.answered(derived)
+            deadline = derived["nyte"].probes.deadline
+        self.assertTrue(seen.ahead)
+        self.assertEqual(set(seen.ahead), {(True, deadline)})
+
     def test_a_step_handed_fewer_instances_reads_only_theirs(self) -> None:
         fewer = [instance for instance in self.HEALTHY if instance["ip"] != "203.0.113.3"]
         with self.tiers() as seen:
@@ -4770,6 +4888,195 @@ class DerivedProbeTests(unittest.TestCase):
         self.assertTrue(all(read == ["central", "east", "west"] for read in seen.reads))
 
 
+class ProbesAheadThroughTheLimiterTests(unittest.TestCase):
+    """The probes started ahead, through the real limiter and the real
+    attest(), with only the verifier faked: a probe that is waiting for its
+    start when its instance is dropped or every probe is stopped starts no
+    verifier, and nothing queued behind it waits for it; a probe the
+    deadline cuts short is no answer."""
+
+    HEALTHY = DerivedProbeTests.HEALTHY
+    DIGEST = DerivedProbeTests.DIGEST
+    SIGNED = DerivedProbeTests.SIGNED
+
+    def setUp(self) -> None:
+        self.limiter = reconciler.ProbeLimiter(per_minute=60_000, in_flight=32)
+        self.limiter.register(self.HEALTHY)
+        self.ran: list[tuple[str, str]] = []
+        self.lock = threading.Lock()
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(reconciler, "_PROBES", self.limiter))
+        stack.enter_context(mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"))
+        stack.enter_context(mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True))
+        stack.enter_context(mock.patch.object(reconciler, "known_enclave_regions",
+                                              return_value={inst["region"] for inst in self.HEALTHY}))
+        stack.enter_context(mock.patch.object(reconciler, "REGIONAL_SUFFIX", "quillrouter.com"))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.addCleanup(stack.close)
+        self.addCleanup(self.limiter.close)
+
+    def verifier(self, hang: str | None = None):
+        """The verifier: each run recorded as (address, server name); the
+        address `hang` runs to its timeout."""
+        def run(argv, timeout=None, **kwargs):
+            ip, host = argv[argv.index("--connect-ip") + 1], argv[argv.index("--api-host") + 1]
+            with self.lock:
+                self.ran.append((ip, host))
+            if ip == hang:
+                time.sleep(timeout)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        return mock.patch.object(reconciler.subprocess, "run", side_effect=run)
+
+    def holding(self, ips: list[str]):
+        """Hold each of `ips` in the limiter, as a probe of another round
+        would, until the returned event is set."""
+        release, held = threading.Event(), threading.Barrier(len(ips) + 1, timeout=5)
+
+        def hold(ip: str) -> None:
+            with self.limiter.slot(ip):
+                held.wait()
+                release.wait(10)
+
+        threads = [threading.Thread(target=hold, args=(ip,)) for ip in ips]
+        for thread in threads:
+            thread.start()
+        held.wait()
+        self.addCleanup(lambda: (release.set(), [thread.join(5) for thread in threads]))
+        return release
+
+    def waiting(self) -> set[str]:
+        with self.limiter._condition:
+            return set(self.limiter._waiting.values())
+
+    def until(self, condition, what: str) -> None:
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.005)
+
+    def test_probes_waiting_for_a_start_leave_when_stopped_or_dropped_and_start_no_verifier(self) -> None:
+        everyone = {inst["ip"] for inst in self.HEALTHY}
+        for how in ("stop", "drop"):
+            with self.subTest(how=how):
+                self.ran.clear()
+                release = self.holding(sorted(everyone))
+                with self.verifier():
+                    derived = reconciler.start_derived_probes(self.HEALTHY, self.DIGEST, self.SIGNED)
+                    probes = derived["nyte"].probes
+                    # Each instance's first probe waits for its address.
+                    self.until(lambda: self.waiting() == everyone, "every first probe is waiting")
+                    gone = everyone if how == "stop" else {"203.0.113.1"}
+                    if how == "stop":
+                        reconciler.stop_derived_probes(derived)
+                    else:
+                        probes.drop(gone)
+                    # They leave the queue while the addresses are still held:
+                    # nothing waits for them.
+                    self.until(lambda: not self.waiting() & gone, "the stopped probes leave the queue")
+                    self.assertEqual(self.ran, [])
+                    if how == "stop":
+                        self.assertTrue(probes.wait_ended(reconciler.balancer._monotonic() + 5))
+                    release.set()
+                    # The regional probes, asked once those addresses are free,
+                    # start at once; the others' chains go on.
+                    regional = reconciler.probe_regional_instances(self.HEALTHY, self.DIGEST)
+                    self.assertTrue(probes.wait_ended(reconciler.balancer._monotonic() + 5))
+                self.assertEqual(sorted(ok for _inst, _host, ok in regional), [True] * len(self.HEALTHY))
+                derived_hosts = {*reconciler.NYTE_API_HOSTS, *reconciler.CONFIDENTIAL_HOSTS,
+                                 *reconciler.TRUSTED_HOSTS}
+                for ip in gone:
+                    self.assertEqual([host for address, host in self.ran
+                                      if address == ip and host in derived_hosts], [], ip)
+                for ip in everyone - gone:
+                    self.assertTrue([host for address, host in self.ran
+                                     if address == ip and host in derived_hosts], ip)
+                reconciler._end_run(self.limiter)
+                self.limiter = reconciler._PROBES = reconciler.ProbeLimiter(per_minute=60_000, in_flight=32)
+                self.limiter.register(self.HEALTHY)
+
+    def test_a_probe_the_deadline_cuts_short_is_no_answer_and_its_step_writes_nothing(self) -> None:
+        with self.verifier(hang="203.0.113.3"), \
+                mock.patch.object(reconciler, "instances_staying",
+                                  side_effect=lambda instances, mode, *, deadline: frozenset(
+                                      inst["name"] for inst in instances)), \
+                mock.patch.object(reconciler, "current_dns_ips", return_value=[]), \
+                mock.patch.object(reconciler, "reconcile_dns_record") as written:
+            derived = reconciler.start_derived_probes(self.HEALTHY, self.DIGEST, self.SIGNED,
+                                                      deadline=reconciler.balancer._monotonic() + 0.5)
+            began = time.monotonic()
+            with self.assertRaisesRegex(reconciler.StayingUnknown, "the nyte probes were not all answered in time"):
+                reconciler.reconcile_nyte(self.HEALTHY, self.DIGEST, apply=True, probed=derived["nyte"])
+            took = time.monotonic() - began
+            self.assertTrue(derived["nyte"].probes.wait_ended(reconciler.balancer._monotonic() + 5))
+        self.assertLess(took, 3)
+        written.assert_not_called()
+        # Its one probe was cut at the deadline: no other started for it, and
+        # it is not one that ran to the verifier's own timeout.
+        self.assertEqual([host for ip, host in self.ran if ip == "203.0.113.3"], [reconciler.NYTE_API_HOSTS[0]])
+        self.assertEqual(self.limiter.ran_to_timeout(), frozenset())
+
+    def test_the_regional_probes_wait_for_the_derived_ones_and_skip_who_they_dropped(self) -> None:
+        release = self.holding(["203.0.113.1", "203.0.113.2", "203.0.113.3"])
+        with self.verifier():
+            derived = reconciler.start_derived_probes(self.HEALTHY, self.DIGEST, self.SIGNED)
+            probes = derived["nyte"].probes
+            self.until(lambda: len(self.waiting()) == 3, "every first probe is waiting")
+            probes.drop({"203.0.113.1"})
+            started = concurrent.futures.ThreadPoolExecutor(1)
+            self.addCleanup(started.shutdown)
+            future = started.submit(reconciler.probe_regional_after, self.HEALTHY, self.DIGEST, probes,
+                                    deadline=reconciler.balancer._monotonic() + 5)
+            time.sleep(0.1)
+            # Nothing regional starts while a derived chain is still to run.
+            self.assertFalse(future.done())
+            # A deadline already passed is waited for not at all.
+            began = time.monotonic()
+            self.assertFalse(probes.wait_ended(reconciler.balancer._monotonic() - 1))
+            self.assertLess(time.monotonic() - began, 0.5)
+            release.set()
+            results = future.result(5)
+        regional_hosts = {f"api-{inst['region']}.quillrouter.com" for inst in self.HEALTHY}
+        order = [(ip, host in regional_hosts) for ip, host in self.ran]
+        # Every derived probe ran before the first regional one.
+        first_regional = [regional for _ip, regional in order].index(True)
+        self.assertTrue(all(regional for _ip, regional in order[first_regional:]))
+        self.assertEqual(sorted(inst["ip"] for inst, _host, ok in results if ok), ["203.0.113.2", "203.0.113.3"])
+        self.assertNotIn(("203.0.113.1", True), order)
+
+    def test_without_probes_started_ahead_the_regional_probes_start_at_once(self) -> None:
+        with self.verifier():
+            results = reconciler.probe_regional_after(self.HEALTHY, self.DIGEST, None,
+                                                      deadline=reconciler.balancer._monotonic() + 5)
+        self.assertEqual(len([ok for _inst, _host, ok in results if ok]), len(self.HEALTHY))
+
+    def test_the_release_fallback_skips_an_instance_whose_probe_ran_to_its_timeout(self) -> None:
+        fleet = [{"name": "hung", "zone": "us-east4-a", "region": "us-east4", "ip": "203.0.113.1"},
+                 {"name": "old", "zone": "us-central1-a", "region": "us-central1", "ip": "203.0.113.2"}]
+        recent = "sha256:" + "2" * 64
+
+        def run(argv, timeout=None, **kwargs):
+            ip, digest = argv[argv.index("--connect-ip") + 1], argv[argv.index("--expect-digest") + 1]
+            with self.lock:
+                self.ran.append((ip, digest))
+            if ip == "203.0.113.1":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return mock.Mock(returncode=0 if recent in digest else 1, stdout="", stderr="")
+
+        with mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                mock.patch.object(reconciler, "recent_release_digests", return_value=[recent]), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            results, allowed = reconciler.attest_fleet_with_release_fallback(fleet, [self.DIGEST])
+        self.assertEqual([(inst["name"], ok) for inst, ok in results], [("hung", False), ("old", True)])
+        self.assertEqual(allowed, [self.DIGEST, recent])
+        # The one that failed is attested again against the recent release;
+        # the one whose probe ran to its timeout is not.
+        self.assertEqual(sorted(self.ran), sorted([("203.0.113.1", self.DIGEST), ("203.0.113.2", self.DIGEST),
+                                                   ("203.0.113.2", f"{self.DIGEST},{recent}")]))
+        self.assertIn("reconcile: not attesting ['hung'] again against recent releases: their probe ran "
+                      "to its timeout", err.getvalue())
+
+
 class DelegationOverlapTests(unittest.TestCase):
     def test_certificate_delegations_run_beside_the_attestation_round_and_end_before_any_write(self) -> None:
         attested: list[tuple[str, str, tuple, dict]] = []
@@ -4838,6 +5145,17 @@ class StayingTests(unittest.TestCase):
     def test_an_instance_listed_at_another_address_was_replaced_and_is_not_staying(self) -> None:
         moved = [_instance("east", "us-east4-b", "192.0.2.250"), *self.rows("central")]
         self.assertEqual(self.staying("off", rows=lambda: moved), frozenset({"central"}))
+
+    def test_with_no_instance_to_ask_about_nothing_is_read_again(self) -> None:
+        # The regional round asks about the instances that passed their
+        # regional probe. With none, it reads nothing again: no time spent,
+        # and no failed read to fail the pass for.
+        for mode in ("off", "mixed", "only"):
+            with self.subTest(mode=mode), \
+                    mock.patch.object(reconciler, "instances_staying",
+                                      side_effect=AssertionError("read again")) as staying:
+                self.assertEqual(reconciler.staying_addresses([], mode, deadline=self.far()), frozenset())
+            staying.assert_not_called()
 
     def test_with_the_setting_on_an_instance_its_group_is_deleting_is_not_staying(self) -> None:
         asked: list[tuple[dict, object]] = []
@@ -4917,11 +5235,12 @@ class StayingTests(unittest.TestCase):
                     else:
                         self.staying(mode, rows=rows, leaving=leaving, deadline=deadline)
 
-    def derived_pass(self, again, attested: list | None = None, *, listings: int = 4,
+    def derived_pass(self, again, attested: list | None = None, *, listings: int = 5,
                      **kwargs) -> tuple[SimpleNamespace, list]:
         """A pass with every derived step real (setting off). The instance
         list answers FLEET_ROWS at discovery and `again()` after: once for
-        each derived step (NYTE, confidential, trusted), `listings` in all."""
+        each derived step (NYTE, confidential, trusted) and once before the
+        regional writes, `listings` in all."""
         listed: list[int] = []
         attested = [] if attested is None else attested
 
@@ -4943,18 +5262,20 @@ class StayingTests(unittest.TestCase):
         # East stops after the first round: before the NYTE step's read, after
         # it, or after the confidential step's. Each name written before
         # that read has it, as before; that step's names and every one after
-        # do not, as their own probes would have failed it; and the regional
-        # round does not probe it.
+        # do not, as their own probes would have failed it, the canonical
+        # names included; and the regional round does not probe it.
         tiers = ((self.NYTE_RECORDS, "NYTE"), (self.CONFIDENTIAL_RECORDS, "confidential"),
                  (self.TRUSTED_RECORDS, "trusted"))
         for gone_at, (_records, label) in enumerate(tiers):
             with self.subTest(gone_at=label):
-                reads = iter(range(len(tiers)))
+                # One read for each step, then the regional writes' read.
+                reads = iter(range(len(tiers) + 1))
 
                 def again() -> list[dict]:
                     return FLEET_ROWS if next(reads) < gone_at else self.rows("central", "west", "retired")
 
-                result, attested = self.derived_pass(again)
+                # A floor of one: what is left of a fleet of two is published.
+                result, attested = self.derived_pass(again, minimum=1)
                 self.assertEqual(result.code, 0, result.log)
                 for index, (records, _label) in enumerate(tiers):
                     for record in records:
@@ -4962,12 +5283,51 @@ class StayingTests(unittest.TestCase):
                                          record)
                 self.assertIn(f"reconcile: leaving ['east'] out of the {label} names and every name after them",
                               result.log)
-                self.assertEqual(self.regional_probes_of(attested, EAST), [])
+                # Its regional probe, if it ran before the read that dropped
+                # it, is not read: no regional name has it.
+                self.assertLessEqual(len(self.regional_probes_of(attested, EAST)), 1)
+                self.assertNotIn(EAST_REGIONAL, result.writes)
                 self.assertIn("reconcile: leaving ['east'] out of the regional names", result.log)
-                # The names written from the pass's first round are what they were.
-                self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
+                # The canonical names, written after those reads, leave it out
+                # too; the membership records, written before them, have it.
+                self.assertIn("reconcile: leaving ['east'] out of the canonical names", result.log)
+                self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL])
+                self.assertEqual(result.writes["api.quillrouter.com."], [CENTRAL])
                 for record in MEMBERSHIP_NAMES:
                     self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+
+    def test_an_instance_that_stops_after_the_canonical_names_leaves_the_regional_ones(self) -> None:
+        # East is still running at each derived step's read, so every derived
+        # name and the canonical names have it; it has stopped by the read
+        # right before the regional writes, so no regional name gets it: its
+        # region, which has no other instance, keeps what it holds.
+        reads = iter(range(4))
+        result, attested = self.derived_pass(
+            lambda: FLEET_ROWS if next(reads) < 3 else self.rows("central", "west", "retired"))
+        self.assertEqual(result.code, 0, result.log)
+        for record in self.DERIVED_RECORDS:
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
+        self.assertEqual(len(self.regional_probes_of(attested, EAST)), 1)
+        self.assertIn(f"  regional {EAST_REGIONAL}: leaving out ['{EAST}']: since their probes, they stopped "
+                      "running or began leaving their group", result.log)
+        self.assertNotIn(EAST_REGIONAL, result.writes)
+        self.assertEqual(result.writes[CENTRAL_REGIONAL], [CENTRAL])
+
+    def test_an_instance_found_gone_counts_against_the_canonical_floor(self) -> None:
+        # East stops before the NYTE step's read, in a fleet of two with the
+        # floor at two: the derived names leave it out, and the canonical
+        # names, counting only who is left, keep their last-good value and
+        # fail the pass, the line the alert reads, as the next pass's first
+        # round would. Nothing after the floor is written.
+        result, _attested = self.derived_pass(lambda: self.rows("central", "west", "retired"), listings=4)
+        self.assertEqual(result.code, "[FAIL] only 1 healthy (< MIN_HEALTHY=2); refusing to shrink DNS — "
+                                      "leaving last-good record in place", result.log)
+        for record in self.DERIVED_RECORDS:
+            self.assertEqual(result.writes[record], [CENTRAL], record)
+        self.assertIn("reconcile: leaving ['east'] out of the canonical names", result.log)
+        for record in ("api.trustedrouter.com.", "api.quillrouter.com.", EAST_REGIONAL, CENTRAL_REGIONAL):
+            self.assertNotIn(record, result.writes)
 
     def test_still_running_every_derived_name_has_it(self) -> None:
         result, attested = self.derived_pass(lambda: FLEET_ROWS)
@@ -4976,20 +5336,24 @@ class StayingTests(unittest.TestCase):
             self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
         self.assertNotIn("names and every name after them", result.log)
         self.assertNotIn("out of the regional names", result.log)
+        self.assertNotIn("out of the canonical names", result.log)
+        self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
         self.assertEqual(len(self.regional_probes_of(attested, EAST)), 1)
 
     def test_when_the_list_cannot_be_read_again_the_derived_names_keep_what_they_hold(self) -> None:
         # The read fails once, at the NYTE step: no derived name is written,
         # each keeps what it holds, no later step spends its time reading
         # again, and no instance is probed for them now. The pass fails, and
-        # the names after them are written as usual.
+        # the canonical names after them are written from the first round,
+        # as they always were. The regional writes read again for
+        # themselves, which fails too, so no regional name is written.
         held = {record: {"name": record, "type": "A", "ttl": 60, "rrdatas": [WEST]}
                 for record in self.DERIVED_RECORDS}
 
         def broken():
             raise RuntimeError("gcloud compute instances list failed after 3 attempts")
 
-        result, attested = self.derived_pass(broken, listings=2, initial_dns=held)
+        result, attested = self.derived_pass(broken, listings=3, initial_dns=held)
         self.assertEqual(result.code, 1, result.log)
         for record in self.DERIVED_RECORDS:
             self.assertNotIn(record, result.writes)
@@ -5003,7 +5367,10 @@ class StayingTests(unittest.TestCase):
                              per_instance)
         self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
         self.assertEqual(result.writes["api.quillrouter.com."], [CENTRAL, EAST])
-        self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+        for record in ("api-us-central1.quillrouter.com.", self.EAST_REGIONAL + "."):
+            self.assertNotIn(record, result.writes)
+            self.assertIn(f"  regional {record}: not reconciled, could not read again which instances are "
+                          "still running and staying", result.log)
         for record in MEMBERSHIP_NAMES:
             self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
 
@@ -5139,10 +5506,28 @@ class RegionalDeadlineTests(unittest.TestCase):
         return limiter
 
     def test_the_deadlines_leave_the_writes_and_the_start_up_their_time(self) -> None:
+        # On the Cloud Run job, whose timeout counts its start-up, and in a
+        # workflow's pass, which counts from its own start.
         for geo in (False, True):
-            with self.subTest(geo=geo), mock.patch.object(reconciler, "CANONICAL_GEO", geo):
-                self.assertEqual(reconciler.regional_deadline(1000.0), 1125.0)
-                self.assertEqual(reconciler.regional_write_deadline(1000.0), 1145.0)
+            for startup, probes, writes, end in ((28.0, 1130.0, 1144.0, 1150.0),
+                                                 (0.0, 1158.0, 1172.0, 1178.0)):
+                with self.subTest(geo=geo, startup=startup), \
+                        mock.patch.object(reconciler, "CANONICAL_GEO", geo), \
+                        mock.patch.object(reconciler, "STARTUP_RESERVED_SECONDS", startup):
+                    self.assertEqual(reconciler.regional_deadline(1000.0), probes)
+                    self.assertEqual(reconciler.regional_write_deadline(1000.0), writes)
+                    self.assertEqual(reconciler.regional_end(1000.0), end)
+
+    def test_only_the_cloud_run_job_keeps_time_for_its_start_up(self) -> None:
+        for environment, startup in (({"CLOUD_RUN_EXECUTION": "enclave-dns-reconciler-abc"}, 28.0), ({}, 0.0)):
+            with self.subTest(environment=environment), mock.patch.dict(os.environ, environment):
+                if not environment:
+                    os.environ.pop("CLOUD_RUN_EXECUTION", None)
+                spec = importlib.util.spec_from_file_location("reconciler_startup", SCRIPT)
+                assert spec is not None and spec.loader is not None
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self.assertEqual(module.STARTUP_RESERVED_SECONDS, startup)
 
     def test_a_probe_waiting_for_its_address_stops_at_its_deadline(self) -> None:
         limiter = self.limiter()
@@ -5250,7 +5635,7 @@ class RegionalDeadlineTests(unittest.TestCase):
 
         class Free:
             @contextlib.contextmanager
-            def slot(self, ip: str, cost: int = 1, deadline: float | None = None):
+            def slot(self, ip: str, cost: int = 1, deadline: float | None = None, halted=None):
                 handed.append(deadline)
                 yield
 
@@ -5293,6 +5678,44 @@ class RegionalDeadlineTests(unittest.TestCase):
         self.assertEqual(by_region, {"us-central1": [CENTRAL]})
         self.assertIn(f"  [regional late] us-east4       {EAST:15s} {EAST_REGIONAL[:-1]}", err.getvalue())
 
+    def test_each_region_is_written_from_who_stays_within_its_floor_and_is_never_blanked(self) -> None:
+        self.regional()
+        other, spare = "203.0.113.44", "203.0.113.45"
+        # floor, the region's addresses that passed, what its record holds,
+        # who the read before the writes finds staying, what is written.
+        cases = {
+            # One of the two that passed has stopped since: the record of two
+            # is written with the other, down to the floor.
+            "one gone, shrunk to the floor": (1, [EAST, other], [EAST, spare], {other}, [other]),
+            # The only one that passed has stopped since: the record keeps
+            # what it holds, with no floor too; it is never blanked.
+            "all gone": (1, [EAST], [EAST], set(), None),
+            "all gone, no floor": (0, [EAST], [EAST], set(), None),
+            # Nothing to change: not written again.
+            "already correct": (1, [EAST], [EAST], {EAST}, None),
+            # Below a floor of two a record is never shrunk, but may be
+            # replaced by one of the same size.
+            "below the floor, shrinking": (2, [EAST], [EAST, spare], {EAST}, None),
+            "below the floor, same size": (2, [other], [EAST], {other}, [other]),
+        }
+        for case, (floor, passed, held, staying, written) in cases.items():
+            with self.subTest(case=case), \
+                    mock.patch.object(reconciler, "MIN_HEALTHY_REGIONAL", floor), \
+                    mock.patch.object(reconciler, "current_dns_record", return_value=None), \
+                    mock.patch.object(reconciler, "current_dns_ips", return_value=held), \
+                    mock.patch.object(reconciler, "set_dns_ips") as set_ips, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIs(reconciler.reconcile_regional({"us-east4": passed}, True,
+                                                            staying=lambda live=frozenset(staying): live), True)
+                if written is None:
+                    set_ips.assert_not_called()
+                else:
+                    set_ips.assert_called_once_with(reconciler.REGIONAL_ZONE, EAST_REGIONAL, written)
+                if case.startswith("one gone") or case.startswith("all gone"):
+                    self.assertIn(f"  regional {EAST_REGIONAL}: leaving out ['{EAST}']", err.getvalue())
+                if case == "already correct":
+                    self.assertIn(f"  regional {EAST_REGIONAL} already correct (1 A)", err.getvalue())
+
     def test_a_region_whose_probes_were_not_all_in_keeps_its_name(self) -> None:
         self.regional()
         for by_region in ({"us-central1": [CENTRAL], "us-east4": [EAST]}, {"us-central1": [CENTRAL]}):
@@ -5330,12 +5753,66 @@ class RegionalDeadlineTests(unittest.TestCase):
             self.assertIs(reconciler.reconcile_regional({"us-east4": [EAST]}, True), True)
         clock.assert_not_called()
 
+    def test_the_regional_end_bounds_each_read_and_change_and_is_checked_right_before_the_change(self) -> None:
+        # A write that starts just before regional_write_deadline (1144)
+        # whose reads or change run long: each gcloud call gets at most what
+        # is left before `end` (1150), and one cut there, or a change whose
+        # turn comes once `end` has passed, leaves the region as it was.
+        self.regional()
+        for case in ("read cut", "change cut", "end passed before the change"):
+            with self.subTest(case=case):
+                now = [1146.0 if case == "read cut" else 1143.0]
+                calls: list[tuple[str, float | None]] = []
+                captured: list[tuple[object, object]] = []
+
+                def run(argv, timeout=None, **kwargs):
+                    verb = argv[3]
+                    calls.append((verb, timeout))
+                    if verb != "list":
+                        captured.append((kwargs.get("capture_output"), kwargs.get("text")))
+                    if verb == "list":
+                        if case == "read cut":
+                            now[0] = 1150.5
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        if case == "end passed before the change" and len(calls) > 2:
+                            # The change's own read of the record answers late.
+                            now[0] = 1150.2
+                        return subprocess.CompletedProcess(argv, 0, "[]", "")
+                    now[0] = 1150.1
+                    raise subprocess.TimeoutExpired(argv, timeout)
+
+                with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: now[0]), \
+                        mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                        mock.patch.object(reconciler, "_check_pinned_drains"), \
+                        mock.patch.object(reconciler.time, "sleep"), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertIs(reconciler.reconcile_regional({"us-east4": [EAST]}, True,
+                                                                deadline=1144.0, end=1150.0), False)
+                changes = [timeout for verb, timeout in calls if verb != "list"]
+                reads = [timeout for verb, timeout in calls if verb == "list"]
+                self.assertTrue(reads)
+                self.assertTrue(all(timeout is not None and timeout <= 1150.0 - 1143.0 for timeout in reads),
+                                calls)
+                if case == "read cut":
+                    self.assertEqual(reads, [4.0])
+                    self.assertEqual(changes, [])
+                    self.assertIn(f"  regional {EAST_REGIONAL}: not reconciled, no time was left to read it",
+                                  err.getvalue())
+                else:
+                    # The change is given what is left, and none starts after the end.
+                    self.assertEqual(changes, [7.0] if case == "change cut" else [])
+                    # Its output is still captured as text, for the error it raises.
+                    self.assertEqual(captured, [(True, True)] if case == "change cut" else [])
+                    self.assertIn(f"  regional {EAST_REGIONAL}: not reconciled, it ran out of time being "
+                                  "written; the next pass reads it again", err.getvalue())
+                self.assertNotIn("APPLIED", err.getvalue())
+
     def test_main_hands_both_deadlines_on_and_a_late_region_keeps_its_name_and_fails_the_pass(self) -> None:
         real = {name: getattr(reconciler, name) for name in
-                ("derived_deadline", "regional_deadline", "regional_write_deadline",
+                ("derived_deadline", "regional_deadline", "regional_write_deadline", "regional_end",
                  "probe_regional_instances", "reconcile_regional")}
         began: dict[str, list[float]] = {"derived_deadline": [], "regional_deadline": [],
-                                         "regional_write_deadline": []}
+                                         "regional_write_deadline": [], "regional_end": []}
         handed: dict[str, object] = {}
 
         def counted(name: str):
@@ -5351,7 +5828,9 @@ class RegionalDeadlineTests(unittest.TestCase):
 
         def regional(*args, **kwargs):
             handed["writes"] = kwargs.get("deadline")
+            handed["end"] = kwargs.get("end")
             handed["unanswered"] = kwargs.get("unanswered")
+            handed["staying"] = kwargs["staying"]()
             return real["reconcile_regional"](*args, **kwargs)
 
         with contextlib.ExitStack() as stack:
@@ -5365,9 +5844,13 @@ class RegionalDeadlineTests(unittest.TestCase):
         self.assertEqual(len(started), 1)
         self.assertEqual(began["regional_deadline"], started)
         self.assertEqual(began["regional_write_deadline"], started)
+        self.assertEqual(began["regional_end"], started)
+        # Who is staying is read for the instances that passed their regional probe.
         self.assertEqual(handed, {"probes": real["regional_deadline"](started[0]),
                                   "writes": real["regional_write_deadline"](started[0]),
-                                  "unanswered": {"us-east4"}})
+                                  "end": real["regional_end"](started[0]),
+                                  "unanswered": {"us-east4"},
+                                  "staying": frozenset({CENTRAL})})
         self.assertNotIn(EAST_REGIONAL, result.writes)
         self.assertEqual(result.writes[CENTRAL_REGIONAL], [CENTRAL])
         # The canonical name and its mirror, as in every pass.
@@ -5437,6 +5920,51 @@ class HungInstanceTests(unittest.TestCase):
             with self.subTest(mode=mode, instances=4 * per_region):
                 self.assertTrue(out.strip(), err)
                 self.assert_hung_pass(json.loads(out.splitlines()[-1]), mode, per_region)
+
+    def test_what_a_hung_instance_leaves_stale_the_passes_after_it_write(self) -> None:
+        # At 32 instances: the pass in which the fleet changes and the
+        # instance hangs runs out of time for some names and exits 1. Two
+        # more passes follow with the instance hung from their start. What
+        # the first left stale the next ones write, and the third exits 0
+        # with every name right. No pass writes a line the alert reads, and
+        # each ends inside the job's timeout: this heals, it does not page.
+        runs = {mode: subprocess.Popen(
+                    [sys.executable, str(BENCH), "--cpus", "4", "--per-region", "8", "--spread", "p90",
+                     "--mode", mode, "--fault", "hung-vm", "--passes", "changing", "again", "again",
+                     "--scale", self.SCALE, "--json"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for mode in self.MODES}
+        try:
+            outputs = {mode: run.communicate(timeout=900) for mode, run in runs.items()}
+        finally:
+            for run in runs.values():
+                if run.poll() is None:
+                    run.kill()
+                    run.wait()
+        fleet = bench.instances(8, replaced=True)
+        address = {row["name"]: row["networkInterfaces"][0]["accessConfigs"][0]["natIP"] for row in fleet}
+        regional: dict[str, set[str]] = {}
+        for row in fleet:
+            regional.setdefault(f"api-{row['zone'].split('/')[-1][:-2]}.quillrouter.com.", set()).add(
+                address[row["name"]])
+        for mode, (out, err) in outputs.items():
+            with self.subTest(mode=mode):
+                passes = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+                self.assertEqual([result["pass"] for result in passes], ["changing", "again", "again"], err)
+                for result in passes:
+                    self.assertLessEqual(result["end"] + bench.STARTUP_P99, bench.JOB_SECONDS)
+                    self.assertEqual((result["fail_lines"], result["unexpected"], result["unverified"]),
+                                     ([], [], []))
+                    self.assertEqual(result["lease_state"], "cooldown")
+                    self.assertTrue(result["ok"])
+                self.assertEqual(passes[0]["code"], 1)
+                last = passes[-1]
+                self.assertEqual(last["code"], 0, last["late_regional"])
+                hung = last["faulty"]
+                for name, ips in last["records_after"].items():
+                    self.assertNotIn(hung, ips, name)
+                for name, ips in regional.items():
+                    self.assertEqual(last["records_after"][name], sorted(ips - {hung}), name)
 
     def assert_hung_pass(self, result: dict, mode: str, per_region: int) -> None:
         fleet = bench.instances(per_region, replaced=True)

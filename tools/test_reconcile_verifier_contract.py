@@ -115,10 +115,12 @@ class VerifierContractTests(unittest.TestCase):
     def test_every_command_a_pass_builds_is_accepted_by_the_verifier(self) -> None:
         result, calls = suite.policy_pass("mixed")
         self.assertEqual(result.code, 0, result.log)
-        # attest() keeps a probe's `deadline` (when it must end) and hands
-        # every other argument to verifier_command.
+        # attest() keeps a probe's `deadline` (when it must end) and `halted`
+        # (whether it may still start) and hands every other argument to
+        # verifier_command.
+        kept = {"deadline", "halted"}
         commands = sorted({tuple(reconciler.verifier_command(
-                               ip, digest, *args, **{key: value for key, value in kwargs.items() if key != "deadline"}))
+                               ip, digest, *args, **{key: value for key, value in kwargs.items() if key not in kept}))
                            for ip, digest, args, kwargs in calls})
         seen = set()
         for command in commands:
