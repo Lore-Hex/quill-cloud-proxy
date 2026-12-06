@@ -714,6 +714,17 @@ def conditional_batch(alias: AliasRecord, ips: list[str], decided_from: dict[str
     return {"Comment": "Mirror attested TrustedRouter gateway membership", "Changes": changes}
 
 
+def _held(row: Any) -> Any:
+    """A record set as current_alias_record read it, its values in an order
+    of their own: two readings that list the same values in another order
+    hold the same, as Route 53 matches a DELETE. Anything else in it is
+    compared as it is."""
+    if not isinstance(row, dict):
+        return row
+    return {**row, "ResourceRecords": sorted(row.get("ResourceRecords") or [],
+                                             key=lambda item: json.dumps(item, sort_keys=True))}
+
+
 def apply_alias(alias: AliasRecord, ips: list[str], *, decided_from: Any = _UNREAD) -> str:
     """Write `ips` to `alias`; an empty list deletes a policy name.
 
@@ -730,7 +741,7 @@ def apply_alias(alias: AliasRecord, ips: list[str], *, decided_from: Any = _UNRE
         if alias.source not in POLICY_SOURCES:
             raise ValueError("refusing to delete ordinary API alias")
         current = current_alias_record(alias)
-        if conditional and current != decided_from:
+        if conditional and _held(current) != _held(decided_from):
             raise ChangedSinceRead(f"{alias.name} changed after it was read; it is not deleted")
         if current is None:
             return "already absent"

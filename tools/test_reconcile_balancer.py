@@ -69,6 +69,13 @@ REAL_GROUP_MEMBERS = balancer.group_members
 
 def setUpModule() -> None:
     base.setUpModule()
+    # The reconciler writes an error as a workflow annotation when it runs in
+    # one (_error): these tests read it as it is written anywhere else, also
+    # when they run in a workflow (AnnotationTests reads the annotation).
+    environment = mock.patch.dict(os.environ)
+    environment.start()
+    os.environ.pop("GITHUB_ACTIONS", None)
+    unittest.addModuleCleanup(environment.stop)
 
 
 def tearDownModule() -> None:
@@ -236,6 +243,18 @@ def old_reconciler() -> types.ModuleType:
     sys.modules[module.__name__] = module
     exec(compile(OLD_SOURCE.read_text(encoding="utf-8"), str(OLD_SOURCE), "exec"), module.__dict__)
     return module
+
+
+class AnnotationTests(unittest.TestCase):
+    def test_an_error_is_an_annotation_in_a_workflow_and_a_plain_line_anywhere_else(self) -> None:
+        for value, prefix in (("true", "::error::"), ("false", "ERROR: "), (None, "ERROR: ")):
+            with self.subTest(GITHUB_ACTIONS=value), mock.patch.dict(os.environ), \
+                    mock.patch.object(reconciler, "log") as logged:
+                os.environ.pop("GITHUB_ACTIONS", None)
+                if value is not None:
+                    os.environ["GITHUB_ACTIONS"] = value
+                reconciler._error("reconcile: something failed")
+            logged.assert_called_once_with(prefix + "reconcile: something failed")
 
 
 class RecordTests(unittest.TestCase):
@@ -862,6 +881,23 @@ class WithdrawnTests(unittest.TestCase):
         fake = Balancer()
         fake.capacities["us-east4"] = None
         self.assert_withdrawn(fake, "us-east4's backend has no readable capacity")
+        # A capacity that is not a share from 0 to 1 is none (both reviewers,
+        # round 8): never a region out of the balancer whose targets go
+        # unjudged.
+        for value in (float("nan"), float("inf"), float("-inf"), -1.0, 1.5):
+            fake = Balancer()
+            fake.capacities["us-east4"] = value
+            with self.subTest(capacity=value):
+                self.assert_withdrawn(fake, "us-east4's backend has no readable capacity")
+        # Nor is one that is neither above 0 nor 0, however it was read.
+        real = balancer.backends
+
+        def unordered(service: dict) -> list:
+            return [backend._replace(capacity=float("nan")) if backend.region == "us-east4" else backend
+                    for backend in real(service)]
+
+        with mock.patch.object(balancer, "backends", side_effect=unordered):
+            self.assert_withdrawn(Balancer(), "us-east4's backend has no readable capacity")
 
     def test_p3_a_drained_region_that_is_still_a_target_fails_the_pass(self) -> None:
         for excluded in ({"drains": {"us-east4": "rollout:33807667585"}},

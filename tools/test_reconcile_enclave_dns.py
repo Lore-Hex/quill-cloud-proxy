@@ -4056,6 +4056,21 @@ class StrictReaderTests(unittest.TestCase):
         self.assertEqual(self.read(lambda command: json.dumps([{"name": "r.", "type": "TXT", "rrdatas": ["a", "b"]}]),
                                    lambda: reconciler.current_dns_txt("z", "r."))[0], ["a", "b"])
 
+    def test_an_empty_answer_is_a_read_that_failed_and_is_tried_again(self) -> None:
+        """gcloud_json, this tool's runner, on its own: an answer that is
+        empty, blank or not JSON is a read that failed. It is tried again,
+        then refused, never read as [] and never said."""
+        answers = iter(["", " \n", "[]"])
+        self.assertEqual(self.read(lambda command: next(answers),
+                                   lambda: reconciler.gcloud_json(["dns", "record-sets", "list"]))[0], [])
+        for label, answer in NOTHING:
+            with self.subTest(answer=label):
+                calls: list[list[str]] = []
+                outcome, printed = self.read(lambda command: calls.append(command) or answer,
+                                             lambda: reconciler.gcloud_json(["dns", "record-sets", "list"]))
+                self.assert_unreadable(outcome, printed)
+                self.assertEqual(len(calls), reconciler.GCLOUD_ATTEMPTS)
+
     def test_the_value_rule_refuses_every_value_that_says_nothing(self) -> None:
         """The four checks every reader reads a value by (cloud_dns_records),
         each on its own: what it stops raises ValueError, never another
@@ -4075,6 +4090,13 @@ class StrictReaderTests(unittest.TestCase):
                 with self.subTest(check=name, args=repr(args)[:40]), self.assertRaises(ValueError) as raised:
                     checks[name](*args)
                 self.assertFalse(leaks(str(raised.exception)))
+        # The value shapes of a state (malformed_answers.value_shapes): empty,
+        # blank, and one it does not know.
+        for label, shaped in value_shapes({"state": "HEALTHY"},
+                                          enums={"state": frozenset({"HEALTHY", "UNHEALTHY"})}):
+            with self.subTest(one_of=label), self.assertRaises(ValueError) as raised:
+                one_of(shaped["state"], ("HEALTHY", "UNHEALTHY"))
+            self.assertFalse(leaks(str(raised.exception)))
         # Positive controls: what each lets through, as it was given.
         self.assertEqual(identity(" a "), " a ")
         self.assertEqual(members([0]), [0])
@@ -4178,6 +4200,25 @@ class StrictReaderTests(unittest.TestCase):
         age = self.read(lambda command: marker, lambda: reconciler.membership_marker_age("z", "m.", [self.A]))[0]
         self.assertIsInstance(age, int)
         self.assertIsNone(self.read(lambda command: "[]", lambda: reconciler.membership_marker_age("z", "m."))[0])
+        # membership_marker itself (round 8), on the values of a TXT record
+        # current_dns_txt has read: one value away from a marker, or a value
+        # that is not one, is no marker.
+        value = reconciler.membership_marker_value(now - 5, [self.A])
+        payloads: list[tuple[str, object]] = list(value_shapes([value]))
+        payloads += [(label, [text]) for label, text in (
+            ("no quotes and no marker", SENTINEL), ("quotes around nothing", '""'), ("one quote", '"'),
+            ("another version", value.replace('"v2 ', '"v1 ')), ("no time", value.replace("at=", "at= ")),
+            ("a time that is not a number", f'"v2 at=x{now} set={"0" * 16}"'),
+            ("a set that is not a digest", f'"v2 at={now} set={SENTINEL}"'),
+            ("two pairs of quotes", f'"{value}"'), ("the marker and more", value[:-1] + ' extra"'))]
+        payloads += [("two markers", [value, reconciler.membership_marker_value(now, [self.A])])]
+        for label, rrdatas in payloads:
+            with self.subTest(marker=label):
+                self.assertIsNone(reconciler.membership_marker(rrdatas))
+        # Positive controls: quoted as Cloud DNS lists it, and unquoted.
+        self.assertEqual(reconciler.membership_marker([value]),
+                         (now - 5, reconciler.membership_set_digest([self.A])))
+        self.assertEqual(reconciler.membership_marker([value.strip('"')])[0], now - 5)
 
     def test_an_instance_listing_that_says_nothing_is_not_an_empty_fleet(self) -> None:
         zone = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a"
@@ -4232,6 +4273,20 @@ class StrictReaderTests(unittest.TestCase):
                                           may_be_empty=frozenset({""})):
             with self.subTest(value_rule=label):
                 self.assert_unreadable(*self.read(lambda command: json.dumps(answer), reconciler.discover_instances))
+        # Compute Engine names an instance once in its zone (both reviewers,
+        # round 8): the same name in a zone the inventory leaves out is
+        # another instance, ignored as any there is; in two zones the fleet
+        # serves, or twice in one zone anywhere, it cannot be told apart.
+        elsewhere = zone.replace("us-central1-a", "asia-south2-a")
+        served = zone.replace("us-central1-a", "us-east4-a")
+        twins = [instance(name="i-1", networkInterfaces=[{"accessConfigs": [{"natIP": self.A}]}]),
+                 instance(name="i-1", zone=elsewhere)]
+        self.assertEqual(self.read(lambda command: json.dumps(twins), reconciler.discover_instances)[0],
+                         [{"name": "i-1", "zone": "us-central1-a", "region": "us-central1", "ip": self.A}])
+        for label, rows in (("in two zones the fleet serves", [twins[0], dict(twins[1], zone=served)]),
+                            ("twice in one zone the inventory leaves out", [twins[0], twins[1], twins[1]])):
+            with self.subTest(twins=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(rows), reconciler.discover_instances))
 
     def test_a_managed_zone_that_says_nothing_refuses_geo(self) -> None:
         shapes = [*NOT_AN_OBJECT, ("an object without visibility", "{}")]
@@ -4361,6 +4416,40 @@ class StrictReaderTests(unittest.TestCase):
             self.assertIsNone(self.read(answers(in_place),
                                         lambda: reconciler.provision_confidential_challenge_delegation(apply=True))[0])
             self.assertEqual(writes, [])
+            # And a NYTE name that holds no delegation yet is read as such,
+            # and given its own.
+            self.assertIsNone(self.read(answers("[]"), calls["a NYTE delegation"][1])[0])
+            self.assertEqual([command[:5] for command in writes], [["gcloud", "dns", "record-sets", "create",
+                                                                   "_acme-challenge.api.example.com."]])
+            writes.clear()
+            # replace_cname_with_ips itself (round 8): a CNAME one value away
+            # from a good one, or whose TTL is not a number of seconds, starts
+            # no transaction, and what it raises does not say what it held.
+            good = {"name": "r.", "type": "CNAME", "ttl": 60, "rrdatas": [self.CNAME]}
+            shapes: list[tuple[str, object]] = list(value_shapes(good, unread=frozenset({"name", "type"})))
+            shapes += [(f"a TTL {label}", dict(good, ttl=ttl)) for label, ttl in (
+                ("that is true", True), ("that is false", False), ("that is text", "60"), ("below zero", -1),
+                ("that is a fraction", 1.5), ("null", None), ("that is a list", [60]),
+                ("that is the sentinel", SENTINEL))]
+            shapes += [("no rrdatas", {key: value for key, value in good.items() if key != "rrdatas"}),
+                       ("rrdatas null", dict(good, rrdatas=None)), ("rrdatas that are text", dict(good, rrdatas=SENTINEL)),
+                       ("rrdatas that hold a number", dict(good, rrdatas=[self.CNAME, 5]))]
+            for label, cname in shapes:
+                with self.subTest(replace=label):
+                    self.assert_unreadable(*self.read(answers("[]"), lambda: reconciler.replace_cname_with_ips(
+                        "z", "r.", cname, [self.A])))
+                    self.assertEqual(writes, [])
+            # Positive controls: a TTL of 0 is removed as 0, and one the
+            # record does not list as TTL.
+            without_ttl = {key: value for key, value in good.items() if key != "ttl"}
+            for cname, listed in ((dict(good, ttl=0), "0"), (without_ttl, str(reconciler.TTL))):
+                writes.clear()
+                outcome, printed = self.read(answers("[]"), lambda: reconciler.replace_cname_with_ips(
+                    "z", "r.", cname, [self.A]))
+                self.assertIsNone(outcome, printed)
+                remove = next(command for command in writes if "remove" in command)
+                self.assertEqual(remove[remove.index("--ttl") + 1], listed)
+                self.assertIn(self.CNAME, remove)
 
     def test_the_round_7_reviewers_repros(self) -> None:
         """Each as the reviewers ran it, through the real readers: once read
@@ -4384,6 +4473,29 @@ class StrictReaderTests(unittest.TestCase):
             with self.subTest(payload=payload.replace(SENTINEL, "<sentinel>")):
                 self.assert_unreadable(*self.read(lambda command: raw,
                                                   lambda: reconciler._without_the_address(reconciler.persistent_drains)))
+
+    def test_the_round_8_reviewers_repros(self) -> None:
+        """A GEO item whose address field says nothing, beside the other
+        form holding an address that is not the balancer's: under off,
+        drains still follow the balancer (a drain is not recorded without
+        taking the region out of it)."""
+        vm = "203.0.113.5"
+        for label, item in (
+                ("targets null beside rrdatas", {"rrdatas": [vm], "healthCheckedTargets": None}),
+                ("endpoints empty beside rrdatas", {"rrdatas": [vm], "healthCheckedTargets": {"externalEndpoints": []}}),
+                ("rrdatas empty beside endpoints", {"rrdatas": [], "healthCheckedTargets": {"externalEndpoints": [vm]}})):
+            geo = json.dumps([{"name": reconciler.RECORD, "type": "A", "routingPolicy": {"geo": {"items": [
+                {"location": "us-east4", **item}]}}}])
+            with self.subTest(label), mock.patch.object(reconciler.balancer, "address", return_value="198.51.100.7"):
+                engaged, printed = self.read(lambda command: geo, lambda: reconciler.balancer_engaged("off"))
+                self.assertIs(engaged, True, printed)
+        # Both forms well formed, neither holding the balancer: off is off.
+        geo = json.dumps([{"name": reconciler.RECORD, "type": "A", "routingPolicy": {"geo": {"items": [
+            {"location": "us-east4", "rrdatas": [vm], "healthCheckedTargets": {"externalEndpoints": ["203.0.113.6"]}}]}}}])
+        with mock.patch.object(reconciler.balancer, "address", return_value="198.51.100.7"):
+            engaged, printed = self.read(lambda command: geo if "--name" not in command or reconciler.RECORD in command
+                                         else "[]", lambda: reconciler.balancer_engaged("off"))
+        self.assertIs(engaged, False, printed)
 
     def test_a_change_answer_that_says_nothing_is_no_change(self) -> None:
         def sent(body: str) -> Callable[..., object]:

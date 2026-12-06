@@ -649,19 +649,29 @@ retry_read() {
 }
 # A JSON listing, retried as retry_read is. gcloud answers one with JSON ([]
 # for a listing of nothing), never with nothing: an empty answer is a read
-# that failed, and is tried again too. A listing across regions that could
-# not reach some of them still exits 0 with what it did reach, and says so
-# on stderr (tools/check_gcp_balancer_proxy_header.py, INCOMPLETE_LISTING):
-# that is a listing that failed too, never one of fewer groups. What gcloud
-# says on stderr is passed on.
+# that failed, and is tried again too. A listing that could not reach some
+# of what it lists still exits 0 with what it did reach, and says so on
+# stderr (tools/check_gcp_balancer_proxy_header.py, INCOMPLETE_LISTING):
+# that is a listing that failed too, never one of fewer groups. So each
+# listing here asks only for the region it reads: one across every region
+# would be refused for a zone elsewhere that could not be reached. What
+# gcloud says on stderr is passed on.
+#
+# Its answer and its stderr go to files in TMPDIR (a bare mktemp on macOS
+# ignores TMPDIR). It is always called in a command substitution, and the
+# trap removes both files when that subshell ends, interrupted or not: the
+# command writes to them directly, as a nested command substitution would
+# keep bash 3.2 from running the trap on SIGTERM.
 retry_read_json() {
-  local attempt output errors
-  errors="$(mktemp)" || return 1
+  local attempt output="" errors="" answer=""
+  trap 'rm -f -- ${errors:+"$errors"} ${answer:+"$answer"}' EXIT
+  errors="$(mktemp "${TMPDIR:-/tmp}/deploy-gcp-mig.XXXXXX")" || return 1
+  answer="$(mktemp "${TMPDIR:-/tmp}/deploy-gcp-mig.XXXXXX")" || return 1
   for attempt in 1 2 3; do
-    if output="$("$@" 2>"$errors")" && [[ "$output" == *[![:space:]]* ]] \
+    if "$@" >"$answer" 2>"$errors" && output="$(cat "$answer")" && [[ "$output" == *[![:space:]]* ]] \
         && ! grep -q -i -E 'did not succeed|unreachable|partial' "$errors"; then
       cat "$errors" >&2
-      rm -f "$errors"
+      rm -f -- "$errors" "$answer"
       printf '%s' "$output"
       return 0
     fi
@@ -670,11 +680,11 @@ retry_read_json() {
       sleep $((attempt * 2))
     fi
   done
-  rm -f "$errors"
+  rm -f -- "$errors" "$answer"
   return 1
 }
 if ! mig_listing="$(retry_read_json gc compute instance-groups managed list \
-    --filter="name=${MIG_NAME}" --format=json)"; then
+    --regions="${REGION}" --filter="name=${MIG_NAME}" --format=json)"; then
   echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2
   exit 1
 fi
@@ -727,15 +737,21 @@ def number(value):
 def listed_if_any(mapping, key):
     # What the API leaves out is absent; a list it lists is not empty.
     return members(mapping[key]) if key in mapping else []
+def port(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
 try:
+    # Ports may share a name (tls:443,app:8080,app:8081); no name and port is
+    # listed twice, and each port is one a connection can be sent to.
     listed_ports = listed_if_any(group, "namedPorts")
-    if not all(isinstance(p, dict) and number(p.get("port")) for p in listed_ports):
+    if not all(isinstance(p, dict) and port(p.get("port")) for p in listed_ports):
         raise ValueError("a port that is not one")
-    ports = list(zip(unique(identity(p.get("name")) for p in listed_ports), [p["port"] for p in listed_ports]))
+    ports = unique((identity(p.get("name")), p["port"]) for p in listed_ports)
 except ValueError:
     raise SystemExit("unreadable named ports") from None
-tls = [port for port_name, port in ports if port_name == "tls"]
-others = ",".join(f"{port_name}:{port}" for port_name, port in ports if port_name != "tls")
+tls = [port_number for port_name, port_number in ports if port_name == "tls"]
+if len(tls) > 1:
+    raise SystemExit("the named port tls names more than one port; the gateway load balancer needs tls:443 alone")
+others = ",".join(f"{port_name}:{port_number}" for port_name, port_number in ports if port_name != "tls")
 try:
     # Where a group has an autoscaler, gcloud adds it to the group (an object
     # with a name) and the API names it by its URL in the status.

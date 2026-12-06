@@ -1046,6 +1046,14 @@ class StrictReaderTests(unittest.TestCase):
         self.assertEqual(self.read(lambda command: calls.append(command) or next(answers),
                                    lambda: SYNC._read_json_with_retries(["gcloud", "dns", "record-sets"]))[0], [])
         self.assertEqual(len(calls), SYNC.READ_ATTEMPTS)
+        # A read whose every attempt says nothing is refused after the last.
+        for label, answer in NOTHING:
+            with self.subTest(retried=label):
+                calls = []
+                self.assert_unreadable(*self.read(lambda command: calls.append(command) or answer,
+                                                  lambda: SYNC._read_json_with_retries(["gcloud", "dns", "record-sets"])),
+                                       kinds=(RuntimeError,))
+                self.assertEqual(len(calls), SYNC.READ_ATTEMPTS)
 
     def test_a_drain_record_that_says_nothing_is_not_no_drains(self) -> None:
         for label, answer in (*cloud_dns_listings(DRAIN_RECORD, "TXT", OFF), *drain_payloads(DRAIN_RECORD)):
@@ -1118,6 +1126,14 @@ class StrictReaderTests(unittest.TestCase):
             self.assertFalse(leaks(str(raised.exception)))
         with self.assertRaises(ValueError):
             SYNC.alias_ips({"Name": self.ALLY, "Type": "A", "AliasTarget": {"DNSName": SENTINEL}})
+        # The value rule, on alias_ips itself: a record set one value away
+        # from a good one (a blank value, no values listed, one listed
+        # twice) is refused, never fewer addresses.
+        for label, shaped in value_shapes(row, keys={"ResourceRecords": ("Value",)},
+                                          unread=frozenset({"Name", "Type"})):
+            with self.subTest(alias_ips=label), self.assertRaises(ValueError) as raised:
+                SYNC.alias_ips(shaped)
+            self.assertFalse(leaks(str(raised.exception)))
         self.assertEqual(SYNC.alias_ips(None), [])
         self.assertEqual(SYNC.alias_ips(row), [VM_A, VM_B])
 
@@ -1175,6 +1191,18 @@ class StrictReaderTests(unittest.TestCase):
                 self.assert_unreadable(*self.read(answer_for, lambda: SYNC.provision_confidential_challenge_delegations(
                     apply=True)))
                 self.assertEqual(writes, [])
+        # Positive control: names that hold no delegation yet are read as
+        # such, and each is given its own.
+        writes = []
+
+        def absent(command: list[str]) -> str:
+            if "change-resource-record-sets" in command:
+                writes.append(command)
+                return json.dumps({"ChangeInfo": {"Id": "/change/1"}})
+            return json.dumps({"ResourceRecordSets": []})
+
+        self.assertIsNone(self.read(absent, lambda: SYNC.provision_confidential_challenge_delegations(apply=True))[0])
+        self.assertEqual(len(writes), len([alias for alias in SYNC.ALIASES if alias.source in SYNC.POLICY_SOURCES]))
 
     def test_a_change_answer_that_says_nothing_names_no_change(self) -> None:
         alias = SYNC.AliasRecord("Z0", self.ALLY)

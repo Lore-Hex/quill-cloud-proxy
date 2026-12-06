@@ -1197,6 +1197,41 @@ class PolicyCopyTests(NoHandover):
                 self.assertEqual(world.changes, {sibling: None})
 
 
+    def test_a_deletion_reads_the_values_of_a_record_set_as_a_set(self) -> None:
+        # Two readings that list the same values in another order hold the
+        # same (Neon's nit, round 8): the name is deleted, as Route 53 would.
+        # A value another writer changed is still caught (the test above),
+        # and so is one it added or took away, and the same values at
+        # another TTL: only the order of the values is not compared.
+        name, sibling = CONFIDENTIAL
+        changed = f"ChangedSinceRead: {name} changed after it was read; it is not deleted"
+        for label, between, ttl, expected in (
+                ("the same values, in another order", lambda values: list(reversed(values)), None, 0),
+                ("a value added", lambda values: [*values, VM_THREE], None, changed),
+                ("a value taken away", lambda values: values[:1], None, changed),
+                ("the same values at another TTL", lambda values: list(values), 300, changed)):
+            with self.subTest(label):
+                world = World(None)
+                self.pass_published({**world.sources, SYNC.CONFIDENTIAL_SOURCE_RECORD: None})
+                world.sources[SYNC.CONFIDENTIAL_SOURCE_RECORD] = None
+                before = list(world.backups[name])
+
+                def in_between(read: str, reads: int, world: World = world, between=between, ttl=ttl) -> None:
+                    if read == name and reads == 1:
+                        world.backups[read] = between(world.backups[read])
+                        if ttl is not None:
+                            world.ttls[read] = ttl
+
+                world.after_read = in_between
+                result = run(SYNC, world, "--apply")
+                self.assertEqual(result["outcome"], expected, result["stderr"])
+                if expected == 0:
+                    self.assertEqual(world.changes, {name: None, sibling: None})
+                else:
+                    self.assertEqual(world.backups[name], between(before))
+                    self.assertEqual(world.changes, {sibling: None})
+
+
 class TodaysCopyTests(NoHandover):
     """The ordinary copy against the script as it was before the balancer's
     step 4, kept under tools/testdata/before-step4/. Same scenarios, same fake

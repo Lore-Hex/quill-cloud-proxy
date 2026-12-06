@@ -84,12 +84,24 @@ def record_ips(record: dict) -> list[str]:
     that is not empty, of addresses that are not blank, none listed twice
     (_values). A GEO policy lists at least one item, each in a location of
     its own: a policy that holds no address is not a record that holds none.
+    An address is listed as it is, with no whitespace around it: every
+    reader compares the balancer's address with these as they are.
+
+    gcloud prints no field that is null or an empty list (apitools' JSON
+    encoder leaves out None and []), so every address field it lists holds
+    addresses. Each one listed is read by itself before an item's two forms
+    (health-checked endpoints and rrdatas) are taken together: a field that
+    says nothing is never read as an item that holds only the other's
+    addresses. A record with a routing policy lists no rrdatas of its own:
+    its addresses would be read nowhere.
     """
     if "routingPolicy" not in record:
-        return _values(record.get("rrdatas"))
+        return _bare(_values(record.get("rrdatas")))
     policy = record["routingPolicy"]
     if not isinstance(policy, dict) or set(policy) - {"geo", "healthCheck", "kind"}:
         raise ValueError("unsupported DNS routing policy")
+    if "rrdatas" in record:
+        raise ValueError("a record with a routing policy lists rrdatas of its own")
     geo = policy.get("geo")
     if not isinstance(geo, dict) or not isinstance(geo.get("items"), list):
         raise ValueError("invalid GEO items")
@@ -99,25 +111,26 @@ def record_ips(record: dict) -> list[str]:
         if not isinstance(item, dict):
             raise ValueError("invalid GEO item")
         locations.append(identity(item.get("location")))
-        values: list[object] = []
-        targets = item.get("healthCheckedTargets")
-        if targets is not None:
+        if "healthCheckedTargets" not in item and "rrdatas" not in item:
+            raise ValueError("missing GEO targets")
+        values: list[str] = []
+        if "healthCheckedTargets" in item:
+            targets = item["healthCheckedTargets"]
             if (not isinstance(targets, dict)
                     or set(targets) - {"externalEndpoints", "kind"}
-                    or not isinstance(targets.get("externalEndpoints"), list)):
+                    or "externalEndpoints" not in targets):
                 raise ValueError("invalid GEO external endpoints")
-            values.extend(targets["externalEndpoints"])
+            values += _values(targets["externalEndpoints"])
         if "rrdatas" in item:
-            if not isinstance(item["rrdatas"], list):
-                raise ValueError("invalid GEO item rrdatas")
-            values.extend(item["rrdatas"])
-        elif targets is None:
-            raise ValueError("missing GEO targets")
-        # The API can list an empty rrdatas beside an item's health-checked
-        # targets (_same_dns_record in the reconciler): what the item holds
-        # is both together, and an item that holds no address is not one.
-        addresses.extend(_values(values))
+            values += _values(item["rrdatas"])
+        addresses.extend(unique(values))
     unique(locations)
+    return _bare(addresses)
+
+
+def _bare(addresses: list[str]) -> list[str]:
+    if any(address != address.strip() for address in addresses):
+        raise ValueError("an address has whitespace around it")
     return addresses
 
 
@@ -133,8 +146,8 @@ def listed_record(rows: object, name: str, record_type: str) -> dict | None:
         taken for another record;
       * the record set asked for must carry its values: rrdatas a non-empty
         list of addresses or strings that are not blank, none listed twice
-        (_values), or, for an A record, a routing policy that record_ips
-        reads, which holds at least one address;
+        (_values); an A record's are read by record_ips, from its rrdatas
+        or its routing policy, which holds at least one address;
       * two record sets of that name and type are not one record.
 
     None only for a well-formed listing that names none: gcloud lists an
@@ -168,6 +181,9 @@ def listed_record(rows: object, name: str, record_type: str) -> dict | None:
             _values(record.get("rrdatas"))
         except ValueError:
             raise ValueError("it has no list of values") from None
+        if record_type == "A":
+            # Raises for an address with whitespace around it.
+            record_ips(record)
     return record
 
 

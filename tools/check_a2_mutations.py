@@ -97,7 +97,7 @@ MUTATIONS = [
     ("GeoReaderTests::test_unknown_or_malformed_policies_fail_closed", PARSER,
      'raise ValueError("unsupported DNS routing policy")', 'return []'),
     ("GeoReaderTests::test_shell_drain_gate_cannot_mistake_geo_for_empty", PARSER,
-     '            values.extend(targets["externalEndpoints"])', '            pass'),
+     '            values += _values(targets["externalEndpoints"])', '            pass'),
     ("GeoReaderTests::test_shell_drain_gate_fails_on_missing_record", PARSER,
      'raise ValueError(f"expected exactly one A record for {name}")', 'return []'),
     ("GeoReaderTests::test_azure_deploy_refuses_canonical_or_mirror_dns_ownership", "tools/deploy-azure-aci.sh",
@@ -154,7 +154,7 @@ for before, after in (
 
 MUTATIONS.extend([
     ("GeoReaderTests::test_reconciler_reads_flat_and_geo_for_either_name", PARSER,
-     '            values.extend(item["rrdatas"])', '            pass'),
+     '            values += _values(item["rrdatas"])', '            pass'),
     ("GeoReaderTests::test_unknown_or_malformed_policies_fail_closed", PARSER,
      'or set(targets) - {"externalEndpoints", "kind"}', 'or False'),
 ])

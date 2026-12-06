@@ -484,8 +484,13 @@ def read_membership(*, now: float | None = None) -> Membership:
         raise ValueError("the attested membership is not of a version this reads")
     written = document.get("written_at")
     # json reads NaN and Infinity as numbers; neither is a time, and NaN
-    # would pass both age checks below.
-    if isinstance(written, bool) or not isinstance(written, (int, float)) or not math.isfinite(written):
+    # would pass both age checks below. Nor is an integer too large for a
+    # float (math.isfinite and float() raise OverflowError on one).
+    try:
+        timed = not isinstance(written, bool) and isinstance(written, (int, float)) and math.isfinite(written)
+    except OverflowError:
+        timed = False
+    if not timed:
         raise ValueError("the attested membership has no time")
     age = (time.time() if now is None else now) - float(written)
     if age < -60.0:
@@ -544,7 +549,7 @@ def records_holding(address_value: str, records: tuple[tuple[str, str], ...] = C
     held: list[str] = []
     for zone, record in records:
         row = listed(zone, record, "A")
-        if row is not None and address_value in [value.strip() for value in record_ips(row)]:
+        if row is not None and address_value in record_ips(row):
             held.append(record)
     return held
 
@@ -574,14 +579,20 @@ def backends(service: dict) -> list[Backend]:
             raise Unreadable("a backend is not a regional instance group")
         raw = entry.get("capacityScaler")
         capacity: float | None
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        # A capacity is a share of the group, from 0 to 1. Anything else (not
+        # a number, NaN, an infinity, below 0 or above 1) is no capacity this
+        # can read: never one above 0, and never 0, out of the balancer. The
+        # range alone refuses NaN and the infinities (no comparison with NaN
+        # holds), and an integer too large for a float raises nothing.
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 <= raw <= 1:
             capacity = None
         else:
             capacity = float(raw)
         found.append(Backend(match.group("region"), match.group("group"), capacity))
-    regions = [backend.region for backend in found]
-    if len(regions) != len(set(regions)):
-        raise Unreadable("two backends share a region")
+    try:
+        unique(backend.region for backend in found)
+    except ValueError:
+        raise Unreadable("two backends share a region") from None
     return found
 
 

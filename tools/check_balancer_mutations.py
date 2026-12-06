@@ -723,12 +723,10 @@ MUTATIONS = [
      "    if False:",
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ('a membership without a time is read', B,
-     '    if isinstance(written, bool) or not isinstance(written, (int, float)) or not math.isfinite(written):\n'
-     '        raise ValueError(',
-     '    if isinstance(written, bool) or not isinstance(written, (int, float)):\n'
-     '        written = time.time()\n'
-     '    if False:\n'
-     '        raise ValueError(',
+     '    if not timed:\n'
+     '        raise ValueError("the attested membership has no time")\n',
+     '    if not timed:\n'
+     '        written = time.time()\n',
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ('a membership of addresses that are not text is read', B,
      '        unique(identity(item) for item in value)\n',
@@ -872,8 +870,8 @@ MUTATIONS = [
      "    if value == 1:\n        return \"1\"\n    return str(value)\n    raise ValueError(",
      f"{T_MODULE}:CapacityTests.test_only_0_and_1_can_be_asked_for"),
     ("a missing capacity reads as 1", B,
-     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)):\n            capacity = None",
-     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)):\n            capacity = 1.0",
+     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 <= raw <= 1:\n            capacity = None",
+     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 <= raw <= 1:\n            capacity = 1.0",
      f"{T_MODULE}:ReadTests.test_backends_are_regional_groups_with_a_capacity_or_an_unknown_one"),
     # The setting flag -------------------------------------------------------
     ("only is refused again", R,
@@ -1024,8 +1022,8 @@ MUTATIONS = [
      '            held = records_holding(address())\n            if True:\n                return 0\n',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ("a routing policy's addresses are not looked at", B,
-     '        if row is not None and address_value in [value.strip() for value in record_ips(row)]:',
-     '        if row is not None and address_value in [value.strip() for value in row.get("rrdatas") or []]:',
+     '        if row is not None and address_value in record_ips(row):',
+     '        if row is not None and address_value in (row.get("rrdatas") or []):',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ("the preroll check looks at the canonical name only", B,
      "records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS) -> list[str]:",
@@ -1064,12 +1062,12 @@ MUTATIONS = [
      '  for attempt in 3; do\n    # Every read here asks for a value',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
     ("a JSON read is not retried", DEPLOY,
-     '  for attempt in 1 2 3; do\n    if output="$("$@" 2>"$errors")"',
-     '  for attempt in 3; do\n    if output="$("$@" 2>"$errors")"',
+     '  for attempt in 1 2 3; do\n    if "$@" >"$answer" 2>"$errors"',
+     '  for attempt in 3; do\n    if "$@" >"$answer" 2>"$errors"',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
     ("an empty group listing is read", DEPLOY,
-     '    if output="$("$@" 2>"$errors")" && [[ "$output" == *[![:space:]]* ]] \\\n',
-     '    if output="$("$@" 2>"$errors")" \\\n',
+     ' && output="$(cat "$answer")" && [[ "$output" == *[![:space:]]* ]] \\\n',
+     ' && output="$(cat "$answer")" \\\n',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
     ("a blank read is taken as the answer", DEPLOY,
      '    if output="$("$@")" && [[ "$output" == *[![:space:]]* ]]; then\n',
@@ -1079,6 +1077,10 @@ MUTATIONS = [
      ']] \\\n        && ! grep -q -i -E \'did not succeed|unreachable|partial\' "$errors"; then\n',
      ']]; then\n',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_the_round_7_reviewers_repros"),
+    ("the group listing asks every region", DEPLOY,
+     '    --regions="${REGION}" --filter="name=${MIG_NAME}" --format=json)"; then\n',
+     '    --filter="name=${MIG_NAME}" --format=json)"; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_the_round_8_reviewers_repros"),
     ("a group the listing did not show is rolled", DEPLOY,
      '  if [ "$mig_exists" != 1 ] || [ "$prerolled" != 1 ]; then\n',
      '  if false; then\n',
@@ -1451,7 +1453,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '        pass\n',
      f"{T_SYNC}:WithdrawalTests.test_its_change_holds_only_on_what_it_read"),
     ('a deletion deletes a name that changed since it was decided', SYNC,
-     '        if conditional and current != decided_from:\n',
+     '        if conditional and _held(current) != _held(decided_from):\n',
      '        if False:\n',
      f"{T_SYNC}:PolicyCopyTests.test_a_deletion_deletes_only_the_record_set_it_was_decided_from"),
     ("a copy's deletion is not decided from what it read", SYNC,
@@ -1515,8 +1517,8 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '            continue\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
     ('a membership whose time is not a number is read', B,
-     ' or not math.isfinite(written):\n',
-     ':\n',
+     ' and math.isfinite(written)\n',
+     '\n',
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ("an unlistable record's error names the address", B,
      '        row = listed(zone, record, "A")\n',
@@ -2122,6 +2124,107 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "replace_dns_record(zone, desired, conflict_rereads=0)",
      "replace_dns_record(zone, desired)",
      f"{T_DNS}:MembershipRecordTests.test_a_conflict_on_a_membership_write_is_one_change_request_an_attempt"),
+    # Round 8: each address field of a GEO item read by itself, no whitespace
+    # around an address, VM names by zone, a CNAME's TTL, capacities from 0
+    # to 1, named ports by name and port, record sets compared as Route 53 does
+    ("a GEO item's null targets beside rrdatas read as none", RULE,
+     '        if "healthCheckedTargets" in item:\n            targets = item["healthCheckedTargets"]\n',
+     '        if item.get("healthCheckedTargets") is not None:\n            targets = item["healthCheckedTargets"]\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item's empty endpoints beside rrdatas read as none", RULE,
+     '            values += _values(targets["externalEndpoints"])\n',
+     '            values += _values(targets["externalEndpoints"]) if targets["externalEndpoints"] else []\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item's empty rrdatas beside endpoints read as none", RULE,
+     '            values += _values(item["rrdatas"])\n',
+     '            values += _values(item["rrdatas"]) if item["rrdatas"] else []\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item's targets without endpoints beside rrdatas read as none", RULE,
+     '                    or set(targets) - {"externalEndpoints", "kind"}\n'
+     '                    or "externalEndpoints" not in targets):\n'
+     '                raise ValueError("invalid GEO external endpoints")\n'
+     '            values += _values(targets["externalEndpoints"])\n',
+     '                    or set(targets) - {"externalEndpoints", "kind"}):\n'
+     '                raise ValueError("invalid GEO external endpoints")\n'
+     '            values += (_values(targets["externalEndpoints"]) if "externalEndpoints" in targets else [])\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item without either address field reads as none", RULE,
+     '        if "healthCheckedTargets" not in item and "rrdatas" not in item:\n'
+     '            raise ValueError("missing GEO targets")\n',
+     '',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO record's rrdatas of its own are not looked at", RULE,
+     '    if "rrdatas" in record:\n'
+     '        raise ValueError("a record with a routing policy lists rrdatas of its own")\n',
+     '',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("an address with whitespace around it is read", RULE,
+     '    if any(address != address.strip() for address in addresses):\n',
+     '    if False:\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a static record's addresses are read with whitespace around them", RULE,
+     '        return _bare(_values(record.get("rrdatas")))\n',
+     '        return _values(record.get("rrdatas"))\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO record's addresses are read with whitespace around them", RULE,
+     '    return _bare(addresses)\n',
+     '    return addresses\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a listed A record's addresses are not looked at for whitespace", RULE,
+     '        if record_type == "A":\n'
+     '            # Raises for an address with whitespace around it.\n'
+     '            record_ips(record)\n',
+     '',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("an instance name is unique over every zone", R,
+     '        unique(places)\n',
+     '        unique(name for _zone, name in places)\n',
+     f"{T_DNS}:StrictReaderTests.test_an_instance_listing_that_says_nothing_is_not_an_empty_fleet"),
+    ("a CNAME's negative TTL is written", R,
+     ' or cname_ttl < 0:\n',
+     ':\n',
+     f"{T_DNS}:StrictReaderTests.test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten"),
+    ("a CNAME's TTL of 0 becomes TTL", R,
+     '    cname_ttl = cname.get("ttl", TTL)\n',
+     '    cname_ttl = cname.get("ttl") or TTL\n',
+     f"{T_DNS}:StrictReaderTests.test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten"),
+    ("a capacity above 1 is read", B,
+     ' or not 0 <= raw <= 1:\n',
+     ' or not 0 <= raw:\n',
+     f"{T_MODULE}:ReadTests.test_backends_are_regional_groups_with_a_capacity_or_an_unknown_one"),
+    ("a capacity below 0 is read", B,
+     ' or not 0 <= raw <= 1:\n',
+     ' or not raw <= 1:\n',
+     f"{T_MODULE}:ReadTests.test_backends_are_regional_groups_with_a_capacity_or_an_unknown_one"),
+    ("a capacity neither above 0 nor 0 is a region out of the balancer", R,
+     '        elif backend.capacity == 0:\n',
+     '        elif True:\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_p3_backends_must_be_inventory_groups_with_a_readable_capacity"),
+    ("the named port tls may name two ports", DEPLOY,
+     'if len(tls) > 1:\n',
+     'if False:\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a named port of 0 is read", DEPLOY,
+     ' and 1 <= value <= 65535\n',
+     ' and 0 <= value <= 65535\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a named port above 65535 is read", DEPLOY,
+     ' and 1 <= value <= 65535\n',
+     ' and 1 <= value\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("named ports are unique by name", DEPLOY,
+     '    ports = unique((identity(p.get("name")), p["port"]) for p in listed_ports)\n',
+     '    ports = [(identity(p.get("name")), p["port"]) for p in listed_ports]\n'
+     '    unique(name for name, _port in ports)\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a deletion compares a record set's values in order", SYNC,
+     '        if conditional and _held(current) != _held(decided_from):\n',
+     '        if conditional and current != decided_from:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_reads_the_values_of_a_record_set_as_a_set"),
+    ("a deletion compares only a record set's values", SYNC,
+     '    return {**row, "ResourceRecords": sorted(',
+     '    return {"ResourceRecords": sorted(',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_reads_the_values_of_a_record_set_as_a_set"),
 ]
 
 
@@ -2326,45 +2429,236 @@ MUTATIONS += generated_mutations()
 
 # What a test of the value rule feeds a reader (malformed_answers).
 _SHAPE_MAKERS = frozenset({"value_shapes", "cloud_dns_listings", "route53_listings", "drain_payloads"})
+# What a reader that refuses by its answer, not by raising, returns when it
+# refuses (malformed_answers.REFUSALS).
+_REFUSED_BY = {
+    "None": lambda value: value is None,
+    "False": lambda value: value is False,
+    "a nonzero status": lambda value: isinstance(value, int) and not isinstance(value, bool) and value != 0,
+    "refusals": lambda value: isinstance(value, list) and bool(value),
+}
+# sys.monitoring's tool slot the sweep trace takes (any free one).
+_TRACE_TOOL = 4
 
 
-def check_every_reader_is_swept(root: Path = ROOT) -> list[str]:
+def _trace_sweep(spec: dict) -> dict:
+    """Run one test with every reader in spec["readers"] watched (sys.monitoring):
+    each call's outcome, what it returned (as _REFUSED_BY reads it), the
+    subtests it ran in, and, for a text reader, the answers its command
+    runner gave it (its `result`'s stdout, and that of a text reader it
+    called). Also the label of every answer a shape maker (_SHAPE_MAKERS)
+    made. Runs in its own process (check_every_reader_is_swept)."""
+    import contextlib
+    import unittest
+    import unittest.case
+
+    root = Path(spec["root"]).resolve()
+    sys.path.insert(0, str(root / "tools"))
+    wanted = {}
+    for reader in spec["readers"]:
+        relative, _, name = reader.partition(":")
+        wanted[(os.path.realpath(root / relative), name)] = reader
+    makers = {(os.path.realpath(root / "tools/malformed_answers.py"), name) for name in _SHAPE_MAKERS}
+    calls: dict[str, list[dict]] = {reader: [] for reader in spec["readers"]}
+    labels: set[str] = set()
+    subtests: list[list[str]] = []
+    running: list[tuple[object, str, dict]] = []
+    roles: dict[object, str | None] = {}
+    monitoring = sys.monitoring
+
+    def role(code) -> str | None:
+        if code not in roles:
+            key = (os.path.realpath(code.co_filename), code.co_qualname)
+            roles[code] = wanted.get(key) or ("<maker>" if key in makers else None)
+        return roles[code]
+
+    def started(code, offset):
+        who = role(code)
+        if who is None:
+            return monitoring.DISABLE
+        if who != "<maker>":
+            running.append((code, who, {"subtests": [value for level in subtests for value in level],
+                                        "answers": []}))
+        return None
+
+    def finished(code, who: str, outcome: str, value: object, frame) -> None:
+        for index in range(len(running) - 1, -1, -1):
+            if running[index][0] is code:
+                _code, _who, record = running.pop(index)
+                break
+        else:
+            return
+        record["outcome"] = outcome
+        record["returned"] = sorted(kind for kind, refused in _REFUSED_BY.items()
+                                    if outcome == "returned" and refused(value))
+        stdout = getattr(frame.f_locals.get("result"), "stdout", None)
+        if isinstance(stdout, str):
+            record["answers"].append(stdout)
+        # What a text reader's runner gave it is what the text readers that
+        # called it were given too.
+        for _code, _who, outer in running:
+            outer["answers"].extend(record["answers"])
+        calls[who].append(record)
+
+    def returned(code, offset, value):
+        who = role(code)
+        if who is None:
+            return monitoring.DISABLE
+        if who == "<maker>":
+            labels.update(label for label, _answer in value)
+        else:
+            finished(code, who, "returned", value, sys._getframe(1))
+        return None
+
+    def unwound(code, offset, exc):
+        who = role(code)
+        if who is not None and who != "<maker>":
+            finished(code, who, "raised", exc, sys._getframe(1))
+
+    original = unittest.case.TestCase.subTest
+
+    @contextlib.contextmanager
+    def watched_subtest(self, msg=unittest.case._subtest_msg_sentinel, **params):
+        level = [str(value) for value in params.values()]
+        if msg is not unittest.case._subtest_msg_sentinel:
+            level.append(str(msg))
+        subtests.append(level)
+        try:
+            with original(self, msg, **params):
+                yield
+        finally:
+            subtests.pop()
+
+    unittest.case.TestCase.subTest = watched_subtest
+    suite_path = root / spec["suite"]
+    import importlib.util
+    module_spec = importlib.util.spec_from_file_location(suite_path.stem, suite_path)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[suite_path.stem] = module
+    events = monitoring.events
+    monitoring.use_tool_id(_TRACE_TOOL, "check_every_reader_is_swept")
+    monitoring.register_callback(_TRACE_TOOL, events.PY_START, started)
+    monitoring.register_callback(_TRACE_TOOL, events.PY_RETURN, returned)
+    monitoring.register_callback(_TRACE_TOOL, events.PY_UNWIND, unwound)
+    monitoring.set_events(_TRACE_TOOL, events.PY_START | events.PY_RETURN | events.PY_UNWIND)
+    try:
+        module_spec.loader.exec_module(module)
+        test = unittest.defaultTestLoader.loadTestsFromName(spec["test"], module)
+        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(test)
+    finally:
+        monitoring.set_events(_TRACE_TOOL, 0)
+        monitoring.free_tool_id(_TRACE_TOOL)
+    return {"passed": result.wasSuccessful() and result.testsRun == 1, "calls": calls, "labels": sorted(labels)}
+
+
+def _refused(record: dict, refusal: str | None) -> bool:
+    return record["outcome"] == "raised" or (refusal is not None and refusal in record["returned"])
+
+
+def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str | None) -> list[str]:
+    """What the trace of `test` says is missing for `reader`: that it ran on
+    the answers it is swept by and refused them, and read a good one."""
+    if not trace["passed"]:
+        return [f"{reader}: {test} does not pass"]
+    calls = trace["calls"][reader]
+    if not calls:
+        return [f"{reader}: {test} never calls it"]
+    problems = []
+    if not any(not _refused(record, refusal) for record in calls):
+        problems.append(f"{reader}: {test} never has it read a good answer")
+    if kind == "shapes":
+        labels = trace["labels"]
+        shaped = [record for record in calls
+                  if any(value.endswith(label) for value in record["subtests"] for label in labels)]
+        if not any(_refused(record, refusal) for record in shaped):
+            problems.append(f"{reader}: {test} never has it refuse an answer a value shape maker made "
+                            f"({len(calls)} calls, {len(shaped)} in a subtest of such an answer)")
+    else:
+        refused = [record for record in calls if _refused(record, refusal)]
+        if not any("" in record["answers"] for record in refused):
+            problems.append(f"{reader}: {test} never has it refuse an empty answer")
+        if not any(any(text and not text.strip() for text in record["answers"]) for record in refused):
+            problems.append(f"{reader}: {test} never has it refuse a blank answer")
+    return problems
+
+
+def check_every_reader_is_swept(root: Path = ROOT, *, swept: dict | None = None, gates: dict | None = None,
+                                refusals: dict | None = None) -> list[str]:
     """What keeps a reader from being fed every answer one value away from a
     good one (malformed_answers.SWEPT): a reader missing there, one named
-    there that is no reader, or a test that is not there or feeds it no such
-    answer. A test of the value shapes is in the reader's own gate, so that
-    it runs against every mutant of the reader."""
+    there that is no reader, a test that is not there, not in the reader's
+    gate (so that it runs against every mutant of the reader), or does not
+    run the reader on what it is swept by.
+
+    The last is seen, not read from the test's text: each test is run with
+    its readers watched (_trace_sweep). A test of the value shapes must have
+    its reader refuse (raise, or answer as malformed_answers.REFUSALS says
+    it refuses) in a subtest of an answer one of the shape makers made; a
+    test of a text reader must have it refuse an empty answer and a blank
+    one from its command runner. Each must also have it read a good answer.
+    A reader written in Python inside a shell script runs where no trace
+    sees it; its test must be in its gate and make value shapes, and the
+    value-rule mutants of its program, run against that gate, show the rest.
+    """
     sys.path.insert(0, str(root / "tools"))
     try:
-        from malformed_answers import SWEPT
+        import malformed_answers
     finally:
         sys.path.remove(str(root / "tools"))
-    gates = {f"{relative}:{name}": test for relative, test, names in READERS for name in names}
-    gates |= {f"{relative}:{name}": test for relative, _opening, _closing, name, test in EMBEDDED_READERS}
-    problems = [f"{reader}: not in malformed_answers.SWEPT" for reader in sorted(set(gates) - set(SWEPT))]
-    problems += [f"{reader}: in malformed_answers.SWEPT, but no reader" for reader in sorted(set(SWEPT) - set(gates))]
-    for reader, (kind, test) in sorted(SWEPT.items()):
+    swept = malformed_answers.SWEPT if swept is None else swept
+    refusals = malformed_answers.REFUSALS if refusals is None else refusals
+    if gates is None:
+        gates = {f"{relative}:{name}": test for relative, test, names in READERS for name in names}
+        gates |= {f"{relative}:{name}": test for relative, _opening, _closing, name, test in EMBEDDED_READERS}
+    embedded = {f"{relative}:{name}" for relative, _opening, _closing, name, _test in EMBEDDED_READERS}
+    problems = [f"{reader}: not in malformed_answers.SWEPT" for reader in sorted(set(gates) - set(swept))]
+    problems += [f"{reader}: in malformed_answers.SWEPT, but no reader" for reader in sorted(set(swept) - set(gates))]
+    problems += [f"{reader}: in malformed_answers.REFUSALS, but not swept" for reader in sorted(set(refusals) - set(swept))]
+    problems += [f"{reader}: refuses by {refusal!r}, which is not a way to refuse"
+                 for reader, refusal in sorted(refusals.items()) if refusal not in _REFUSED_BY]
+    traced: dict[str, dict[str, str]] = {}
+    for reader, (kind, test) in sorted(swept.items()):
+        if kind not in ("shapes", "text"):
+            problems.append(f"{reader}: {kind!r} is not a way to sweep a reader")
+            continue
         suite, _, qualified = test.partition(":")
         class_name, _, method = qualified.partition(".")
-        tree = ast.parse((root / suite).read_text())
+        path = root / suite
+        tree = ast.parse(path.read_text()) if path.is_file() else ast.Module(body=[], type_ignores=[])
         found = [node for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == class_name
                  for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method]
         if len(found) != 1:
             problems.append(f"{reader}: {test} is not a test")
             continue
-        names = {node.id for node in ast.walk(found[0]) if isinstance(node, ast.Name)}
-        strings = {node.value for node in ast.walk(found[0])
-                   if isinstance(node, ast.Constant) and isinstance(node.value, str)}
-        if kind == "shapes":
-            if not names & _SHAPE_MAKERS:
-                problems.append(f"{reader}: {test} feeds it no value shapes")
-            if reader in gates and f"{suite}:{class_name}" != gates[reader]:
-                problems.append(f"{reader}: {test} is not in its gate, {gates[reader]}")
-        elif kind == "text":
-            if "NOTHING" not in names and not ("" in strings and any(text and not text.strip() for text in strings)):
-                problems.append(f"{reader}: {test} tries no empty and blank answer")
-        else:
-            problems.append(f"{reader}: {kind!r} is not a way to sweep a reader")
+        if reader in gates and f"{suite}:{class_name}" != gates[reader]:
+            problems.append(f"{reader}: {test} is not in its gate, {gates[reader]}")
+        if reader in embedded:
+            names = {node.id for node in ast.walk(found[0]) if isinstance(node, ast.Name)}
+            if kind != "shapes" or not names & _SHAPE_MAKERS:
+                problems.append(f"{reader}: {test} makes it no value shapes")
+            continue
+        traced.setdefault(test, {})[reader] = kind
+    for test, readers in sorted(traced.items()):
+        suite, _, qualified = test.partition(":")
+        with tempfile.TemporaryDirectory(prefix="sweep-trace-") as directory:
+            spec_file, out_file = Path(directory) / "spec.json", Path(directory) / "trace.json"
+            spec_file.write_text(json.dumps({"root": str(root), "suite": suite, "test": qualified,
+                                             "readers": sorted(readers), "out": str(out_file)}))
+            scratch = Path(directory) / "tmp"
+            scratch.mkdir()
+            completed = subprocess.run(  # noqa: S603 - this file, on a test of the checkout
+                [sys.executable, str(Path(__file__).resolve()), "--trace-sweep", str(spec_file)],
+                cwd=root, capture_output=True, text=True, timeout=900, check=False,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(scratch),
+                     "RUNNER_TEMP": str(scratch)})
+            if completed.returncode != 0 or not out_file.is_file():
+                problems += [f"{reader}: {test} could not be traced ({completed.stderr.strip()[-300:]})"
+                             for reader in sorted(readers)]
+                continue
+            trace = json.loads(out_file.read_text())
+        for reader, kind in sorted(readers.items()):
+            problems += _swept_problems(reader, kind, test, trace, refusals.get(reader))
     return problems
 
 
@@ -2463,4 +2757,8 @@ def main(names: set[str]) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--trace-sweep"]:
+        _spec = json.loads(Path(sys.argv[2]).read_text())
+        Path(_spec["out"]).write_text(json.dumps(_trace_sweep(_spec)))
+        raise SystemExit(0)
     raise SystemExit(main(set(sys.argv[1:])))

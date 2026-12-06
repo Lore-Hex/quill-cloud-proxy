@@ -286,6 +286,16 @@ class ReadTests(ModuleTest):
                 balancer.backends(bad)
         self.assertIsNone(balancer.backends(
             {"backends": [{"group": group_url("us-east4"), "capacityScaler": True}]})[0].capacity)
+        # A capacity is a share from 0 to 1 (both reviewers, round 8): any
+        # other number is none this can read, never one above 0 or 0.
+        for raw in (float("nan"), float("inf"), float("-inf"), -1, -0.5, 1.5, 2, False, 10 ** 400,
+                    json.loads("1e400")):
+            with self.subTest(capacity=raw):
+                self.assertIsNone(balancer.backends(
+                    {"backends": [{"group": group_url("us-east4"), "capacityScaler": raw}]})[0].capacity)
+        for raw, read in ((0, 0.0), (0.0, 0.0), (0.5, 0.5), (1, 1.0)):
+            self.assertEqual(balancer.backends(
+                {"backends": [{"group": group_url("us-east4"), "capacityScaler": raw}]})[0].capacity, read)
 
     def test_the_marker_says_terraform_leaves_the_backends_alone(self) -> None:
         self.assertTrue(balancer.capacity_is_owned_by_the_rollout(service()))
@@ -1042,6 +1052,8 @@ class MembershipTests(unittest.TestCase):
             "its time is not a number": (lambda: self.document(written_at=float("nan")), "has no time"),
             "its time is infinitely old": (lambda: self.document(written_at=float("-inf")), "has no time"),
             "its time is infinitely late": (lambda: self.document(written_at=float("inf")), "has no time"),
+            # An integer no float holds is no time either (round 8).
+            "its time is too large for a float": (lambda: self.document(written_at=10 ** 400), "has no time"),
             "it is of the version before": (lambda: self.document(version=1), "not of a version this reads"),
             "it is of another version": (lambda: self.document(version=3), "not of a version this reads"),
             # JSON true equals 1 in Python.
@@ -1900,11 +1912,14 @@ class StrictReaderTests(unittest.TestCase):
                 # Each attempt stops at the page it cannot read: a page token
                 # that is not text is not followed.
                 self.assertEqual(fetched.call_count, balancer.READ_ATTEMPTS)
-        # An access token that is empty is a read that failed too.
-        with mock.patch.object(balancer, "_run", return_value=completed(" \n")), \
-                mock.patch.object(balancer, "_get_json", return_value={"tags": [good]}), \
-                self.assertRaises(balancer.Unreadable):
-            balancer.capable_digests()
+        # An access token that is empty or blank is a read that failed too
+        # (_access_token, swept as text).
+        for token in ("", " \n"):
+            with self.subTest(token=token), mock.patch.object(balancer, "_run", return_value=completed(token)), \
+                    mock.patch.object(balancer, "_get_json", return_value={"tags": [good]}) as fetched, \
+                    self.assertRaises(balancer.Unreadable):
+                balancer.capable_digests()
+            fetched.assert_not_called()
         # Positive controls: a page with no tags lists none.
         for answer, expected in (({}, set()), ({"tags": [good]}, {digest})):
             with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \

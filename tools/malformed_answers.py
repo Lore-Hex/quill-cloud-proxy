@@ -32,6 +32,8 @@ import json
 from collections.abc import Iterator, Mapping
 
 SENTINEL = "203.0.113.77"
+# A second well-formed address, for an answer that holds two.
+OTHER = "198.51.100.9"
 
 # Answers that are not JSON of any shape. An empty one is retried, as one
 # that is not JSON is.
@@ -236,15 +238,52 @@ def cloud_dns_listings(name: str, record_type: str, good: str) -> tuple[tuple[st
             ("GEO targets without endpoints", geo({"location": "us-east4", "healthCheckedTargets": {}})),
             # The reviewers' repro (round 7): a GEO policy of no item.
             ("a GEO policy of no item", geo()),
+            # The reviewers' repros (round 8): an item's address field that
+            # says nothing, beside the other form that holds an address.
+            # gcloud prints no field that is null or empty, so each is an
+            # answer it did not give, never an item without that form.
+            ("GEO targets null beside rrdatas", geo({"location": "us-east4", "rrdatas": [good],
+                                                     "healthCheckedTargets": None})),
+            ("GEO endpoints empty beside rrdatas", geo({"location": "us-east4", "rrdatas": [good],
+                                                        "healthCheckedTargets": {"externalEndpoints": []}})),
+            ("GEO endpoints null beside rrdatas", geo({"location": "us-east4", "rrdatas": [good],
+                                                       "healthCheckedTargets": {"externalEndpoints": None}})),
+            ("GEO targets without endpoints beside rrdatas", geo({"location": "us-east4", "rrdatas": [good],
+                                                                  "healthCheckedTargets": {"kind": "k"}})),
+            ("GEO rrdatas empty beside endpoints", geo({"location": "us-east4", "rrdatas": [],
+                                                        "healthCheckedTargets": {"externalEndpoints": [good]}})),
+            ("GEO rrdatas null beside endpoints", geo({"location": "us-east4", "rrdatas": None,
+                                                       "healthCheckedTargets": {"externalEndpoints": [good]}})),
+            ("an address in both forms of one GEO item", geo({"location": "us-east4", "rrdatas": [good],
+                                                              "healthCheckedTargets": {"externalEndpoints": [good]}})),
+            # An address with whitespace around it (Neon's nit, round 8):
+            # the balancer's address is compared with each as it is listed.
+            ("an address with whitespace around it", _dumps([row(rrdatas=[f" {good}"])])),
+            ("a GEO address with whitespace around it", geo({"location": "us-east4", "rrdatas": [f"{good}\n"]})),
+            ("a GEO endpoint with whitespace around it", geo({"location": "us-east4", "healthCheckedTargets": {
+                "externalEndpoints": [f"\t{good}"]}})),
+            # A record with a routing policy and rrdatas of its own: the
+            # policy's addresses are read and its own would be read nowhere.
+            ("a GEO record with rrdatas of its own",
+             _dumps([row(rrdatas=[SENTINEL], routingPolicy={"geo": {"items": [
+                 {"location": "us-east4", "rrdatas": [good]}]}})])),
         ]
     # The value rule: every listing one value away from a well-formed one.
     record_keys = {"": ("name", "type")}
     shapes += [(f"the value rule: {label}", _dumps(answer)) for label, answer in value_shapes(
         [row(rrdatas=[good])], keys=record_keys, may_be_empty=frozenset({""}))]
     if record_type == "A":
+        geo_keys = {**record_keys, "[].routingPolicy.geo.items": ("location",)}
         shapes += [(f"the value rule, GEO: {label}", _dumps(answer)) for label, answer in value_shapes(
-            json.loads(cloud_dns_geo(name, good)),
-            keys={**record_keys, "[].routingPolicy.geo.items": ("location",)}, may_be_empty=frozenset({""}))]
+            json.loads(cloud_dns_geo(name, good)), keys=geo_keys, may_be_empty=frozenset({""}))]
+        # One item of both forms (round 8): each form one value away, the
+        # other still holding an address.
+        shapes += [(f"the value rule, GEO item of both forms: {label}", _dumps(answer))
+                   for label, answer in value_shapes(
+                       [row(routingPolicy={"geo": {"items": [{
+                           "location": "us-east4", "rrdatas": [good],
+                           "healthCheckedTargets": {"externalEndpoints": [OTHER]}}]}})],
+                       keys=geo_keys, may_be_empty=frozenset({""}))]
     return tuple(shapes)
 
 
@@ -365,13 +404,17 @@ def route53_absent(name: str, record_type: str, good: str) -> tuple[tuple[str, s
 
 
 # Every reader the mutation sweep knows (check_balancer_mutations.READERS
-# and EMBEDDED_READERS, "file:function"), and the test that feeds it every
-# answer one value away from a good one: ("shapes", test), a test that calls
-# value_shapes or a listing made with it (cloud_dns_listings,
-# route53_listings, drain_payloads); or ("text", test) for a reader whose
-# answer is only text it hands on (a command's output, a token), a test that
-# tries that text empty and blank. check_balancer_mutations refuses to run
-# while a reader is missing here, or named here and gone.
+# and EMBEDDED_READERS, "file:function"), and the test in its gate that
+# feeds it every answer one value away from a good one: ("shapes", test), a
+# test in which the reader refuses (raises, or answers as REFUSALS says) an
+# answer value_shapes or a listing made with it (cloud_dns_listings,
+# route53_listings, drain_payloads) made, in that answer's subtest; or
+# ("text", test) for a reader whose answer is only text it hands on (a
+# command's output, a token), a test in which it refuses an empty answer
+# and a blank one from its runner. Each must also have it read a good one.
+# check_balancer_mutations runs each test with its readers watched, and
+# refuses to run while a reader is missing here, named here and gone, or
+# not run so (check_every_reader_is_swept).
 _DNS = "tools/test_reconcile_enclave_dns.py:StrictReaderTests"
 _BALANCER = "tools/test_gcp_gateway_balancer.py:StrictReaderTests"
 _ALIASES = "tools/test_sync_route53_api_aliases.py:StrictReaderTests"
@@ -393,10 +436,10 @@ _SOURCE_TEST = ("shapes", f"{_ALIASES}.test_a_source_that_says_nothing_is_not_co
 _COMMAND_TEST = ("text", f"{_ALIASES}.test_an_empty_answer_is_a_command_that_failed_and_a_read_tries_it_again")
 SWEPT: dict[str, tuple[str, str]] = {
     **{f"tools/cloud_dns_records.py:{name}": _RULE_TEST for name in (
-        "identity", "members", "unique", "one_of", "_values", "record_ips", "listed_record", "listed_record_ips")},
+        "identity", "members", "unique", "_values", "record_ips", "listed_record", "listed_record_ips")},
+    "tools/cloud_dns_records.py:one_of": ("shapes", f"{_DNS}.test_the_value_rule_refuses_every_value_that_says_nothing"),
     **{f"tools/reconcile-enclave-dns.py:{name}": test for name, test in (
-        ("gcloud_json", ("text", "tools/test_reconcile_enclave_dns.py:GcloudReadTests."
-                                 "test_an_empty_answer_is_retried_and_never_read_as_an_empty_list")),
+        ("gcloud_json", ("text", f"{_DNS}.test_an_empty_answer_is_a_read_that_failed_and_is_tried_again")),
         ("_access_configs", _INSTANCES_TEST),
         ("discover_instances", _INSTANCES_TEST),
         ("current_dns_record", _RECORD_SET_TEST),
@@ -434,7 +477,7 @@ SWEPT: dict[str, tuple[str, str]] = {
         ("group_members", ("shapes", f"{_BALANCER}.test_a_group_listing_that_says_nothing_is_not_an_empty_group")),
         ("require_proxies_write_the_line",
          ("shapes", f"{_BALANCER}.test_a_target_proxy_that_says_nothing_does_not_write_the_line")),
-        ("_access_token", _TAGS_TEST),
+        ("_access_token", ("text", _TAGS_TEST[1])),
         ("_capability_tag_digests", _TAGS_TEST),
         ("set_capacity", ("shapes", f"{_BALANCER}.test_a_capacity_that_reads_back_as_nothing_is_not_set")),
         ("_strings", _MEMBERSHIP_TEST),
@@ -458,6 +501,18 @@ SWEPT: dict[str, tuple[str, str]] = {
     "tools/deploy-gcp-mig.sh:mig_facts": (
         "shapes", "tools/test_balancer_off_is_today.py:NamedPortAndBalancerGuard."
                   "test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+}
+
+# The readers that refuse by their answer, not by raising, and the answer
+# that is their refusal (check_balancer_mutations, _REFUSED_BY): every other
+# swept reader refuses by raising.
+REFUSALS: dict[str, str] = {
+    "tools/reconcile-enclave-dns.py:membership_marker": "None",
+    "tools/reconcile-enclave-dns.py:membership_marker_age": "None",
+    "tools/reconcile-enclave-dns.py:_template_image_digest": "None",
+    "tools/reconcile-enclave-dns.py:rollback_template_refusals": "refusals",
+    "tools/gcp_gateway_balancer.py:_strings": "False",
+    "tools/gcp_gateway_balancer.py:preroll": "a nonzero status",
 }
 
 

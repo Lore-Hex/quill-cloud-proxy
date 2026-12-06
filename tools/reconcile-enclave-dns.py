@@ -756,21 +756,28 @@ def discover_instances() -> list[dict]:
     # lists no accessConfigs, and one whose address is not assigned no
     # natIP; neither is ever listed empty. Every interface is read, not
     # only those before the first address.
+    #
+    # Compute Engine names an instance once in its zone: no zone and name
+    # may be listed twice. The fleet is keyed by name (its addresses, its
+    # groups' members), so no name may be in it twice either; two instances
+    # of one name in zones the inventory leaves out are ignored as any
+    # instance there is.
     if not isinstance(rows, list):
         raise RuntimeError("the instance listing could not be understood")
     known_regions = known_enclave_regions()
     fleet = []
-    names: list[str] = []
+    places: list[tuple[str, str]] = []
     for r in rows:
         try:
             if not isinstance(r, dict):
                 raise ValueError("an instance that is not an object")
-            names.append(identity(r.get("name")))
+            name = identity(r.get("name"))
             # A zone is listed as its URL; its last part is its name.
             zone_url = r.get("zone")
             if not isinstance(zone_url, str):
                 raise ValueError("a zone that is not text")
             zone = identity(zone_url.rsplit("/", 1)[-1])
+            places.append((zone, name))
             addresses = [identity(config["natIP"]) for nic in members(r.get("networkInterfaces"))
                          for config in _access_configs(nic) if "natIP" in config]
         except ValueError:
@@ -788,7 +795,8 @@ def discover_instances() -> list[dict]:
             fleet.append({"name": r["name"], "zone": zone,
                           "region": region, "ip": ip})
     try:
-        unique(names)
+        unique(places)
+        unique(instance["name"] for instance in fleet)
     except ValueError:
         raise RuntimeError("the instance listing could not be understood") from None
     return fleet
@@ -1579,12 +1587,16 @@ def evaluate_balancer(
                 )
         elif backend.capacity > 0:
             serving.append(backend)
-        else:
+        elif backend.capacity == 0:
             log(
                 f"reconcile: balancer: {backend.region} is not drained but its backend "
                 f"is at capacity 0, so it is out of the balancer; --clear-drain-region "
                 f"{backend.region} re-admits it"
             )
+        else:
+            # Neither above 0 nor 0 (balancer.backends reads no such capacity):
+            # not a region out of the balancer.
+            reasons.append(f"{backend.region}'s backend has no readable capacity")
 
     attested = {inst["name"]: (inst, ok) for inst, ok in results}
     healthy = 0
@@ -1912,10 +1924,19 @@ def replace_cname_with_ips(
 ) -> None:
     """Atomically replace an existing CNAME with an attested A record.
 
-    `cname` is the record set as current_dns_record read it: its rrdatas a
-    non-empty list of strings."""
-    cname_values = list(cname["rrdatas"])
-    cname_ttl = int(cname.get("ttl") or TTL)
+    `cname` is the record set as current_dns_record read it. What the
+    transaction removes must be exactly what the record holds, so both are
+    read here by the value rule: its rrdatas a non-empty list of names that
+    are not blank, none twice, and its TTL, if listed, a whole number of
+    seconds (0 included; absent is TTL). Anything else raises RuntimeError,
+    which does not say what it held, before any transaction starts."""
+    try:
+        cname_values = unique(identity(value) for value in members(cname.get("rrdatas")))
+    except ValueError:
+        raise RuntimeError(f"the CNAME {record} could not be read: it has no list of values") from None
+    cname_ttl = cname.get("ttl", TTL)
+    if isinstance(cname_ttl, bool) or not isinstance(cname_ttl, int) or cname_ttl < 0:
+        raise RuntimeError(f"the CNAME {record} could not be read: its TTL is not a number of seconds")
 
     with tempfile.TemporaryDirectory(prefix="quill-dns-transaction-") as temp_dir:
         transaction_file = str(Path(temp_dir) / "transaction.yaml")

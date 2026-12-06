@@ -167,17 +167,25 @@ copy and `deploy-gcp-mig.sh`) reads what gcloud and the aws CLI answer by
 the same rule; for a Cloud DNS record set it is one function,
 `cloud_dns_records.listed_record`. An empty answer, or one of only
 whitespace, is a read that failed, and is tried again; so is a listing
-across regions that says on stderr that it could not reach some of them.
+that says on stderr that it could not reach some of what it lists. The
+deploy's group listing asks for its own region only, so a zone elsewhere
+that cannot be reached does not stop a roll.
 Every entry must be of the shape asked for, and every value it acts on is
 read by the value rule (`cloud_dns_records`): a name, an address, a type
 or a location is text that is not blank; a list that says what belongs (a
-record's values, a GEO policy's items, a group's ports and zones) is not
-empty where it is there (a field the API leaves out is the empty case); a
-collection keyed by a name (record sets, GEO locations, a group's
-instances, the health listing's regions and instances, drained regions)
-lists no name twice; and a state or an action (an instance's health or
-current action, a group's redistribution type, a drain's origin) is one
-the tool knows. What cannot be read is the tool's error for an unreadable
+record's values, a GEO policy's items and each item's endpoints and
+rrdatas, a group's ports and zones) is not empty where it is there (gcloud
+leaves out a field that is null or empty, so one it lists empty or null is
+unreadable, never the empty case); a collection keyed by a name (record
+sets, GEO locations, instances by zone and name, the fleet by name, a
+group's ports by name and port, the health listing's regions and
+instances, drained regions) lists no key twice; and a state or an action
+(an instance's health or current action, a group's redistribution type, a
+drain's origin) is one the tool knows. An A record's address has no
+whitespace around it, a record with a GEO policy lists no rrdatas of its
+own, a backend's capacity is a number from 0 to 1, and a named port is
+from 1 to 65535, with `tls` naming one port at most. What cannot be read
+is the tool's error for an unreadable
 answer, which never says what the answer held, and never an absent record,
 an empty group, a healthy target or `off`: only a well-formed empty
 listing is one. A roll whose group listing does not show the group it then
@@ -1173,8 +1181,9 @@ older than the floor, whatever their commit.
 
 - The balancer resolves each backend group's port by the name `tls`.
   `tools/deploy-gcp-mig.sh` gives a new group `tls:443`, gives it to an
-  existing group that lacks it, and refuses to roll a group whose `tls` is
-  another port.
+  existing group that lacks it (keeping its other ports, which may share a
+  name), and refuses to roll a group whose `tls` is another port or names
+  more than one.
 - A new region's group does not become a backend by itself. quill-router's
   Terraform ignores the backend set, so adding one is an operator's
   `gcloud compute backend-services add-backend` (at capacity 0, with the
