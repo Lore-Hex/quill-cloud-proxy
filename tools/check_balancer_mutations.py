@@ -14,8 +14,12 @@ enclave-go (run with the GCP production build tags).
 
 Besides the list below, every reader of gcloud's and the aws CLI's answers is
 mutated mechanically (READERS, generated_mutations): each type check made to
-pass, each default a missing field is read as dropped, and each literal an
-empty answer falls back to dropped.
+pass, each default a missing field is read as dropped, each literal an empty
+answer falls back to dropped, and each check of the value rule
+(cloud_dns_records: identity, members, unique, one_of) made to let through
+what it is there to stop. Every reader must also be swept by
+malformed_answers.value_shapes (malformed_answers.SWEPT,
+check_every_reader_is_swept).
 """
 from __future__ import annotations
 
@@ -679,7 +683,7 @@ MUTATIONS = [
      '        try:\n            row = listed(zone, record, "A")\n        except Unreadable:\n            continue\n',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ('a drain record with no list of values is off', RULE,
-     '            raise ValueError("it has no list of values")',
+     '            raise ValueError("it has no list of values") from None',
      '            return None',
      f"{T_MODULE}:ReadTests.test_a_drain_record_of_another_shape_is_never_off"),
     ('the plain NYTE name is not looked at before a roll', B,
@@ -727,8 +731,8 @@ MUTATIONS = [
      '        raise ValueError(',
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ('a membership of addresses that are not text is read', B,
-     '    return isinstance(value, list) and all(isinstance(item, str) for item in value)',
-     '    return isinstance(value, list)',
+     '        unique(identity(item) for item in value)\n',
+     '        list(value)\n',
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ("a membership is written that others can read", B,
      "    descriptor, temporary = tempfile.mkstemp(prefix=f\".{path.name}.\", suffix=\".tmp\", dir=path.parent)\n",
@@ -1056,17 +1060,29 @@ MUTATIONS = [
      '  echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2\n  mig_listing="[]"',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
     ("a read is not retried", DEPLOY,
-     '  for attempt in 1 2 3; do\n    if output="$("$@")"; then\n',
-     '  for attempt in 3; do\n    if output="$("$@")"; then\n',
+     '  for attempt in 1 2 3; do\n    # Every read here asks for a value',
+     '  for attempt in 3; do\n    # Every read here asks for a value',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
     ("a JSON read is not retried", DEPLOY,
-     '  for attempt in 1 2 3; do\n    if output="$("$@")" && [[',
-     '  for attempt in 3; do\n    if output="$("$@")" && [[',
+     '  for attempt in 1 2 3; do\n    if output="$("$@" 2>"$errors")"',
+     '  for attempt in 3; do\n    if output="$("$@" 2>"$errors")"',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
     ("an empty group listing is read", DEPLOY,
+     '    if output="$("$@" 2>"$errors")" && [[ "$output" == *[![:space:]]* ]] \\\n',
+     '    if output="$("$@" 2>"$errors")" \\\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a blank read is taken as the answer", DEPLOY,
      '    if output="$("$@")" && [[ "$output" == *[![:space:]]* ]]; then\n',
      '    if output="$("$@")"; then\n',
-     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
+    ("a listing that could not reach a region is read", DEPLOY,
+     ']] \\\n        && ! grep -q -i -E \'did not succeed|unreachable|partial\' "$errors"; then\n',
+     ']]; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_the_round_7_reviewers_repros"),
+    ("a group the listing did not show is rolled", DEPLOY,
+     '  if [ "$mig_exists" != 1 ] || [ "$prerolled" != 1 ]; then\n',
+     '  if false; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_the_round_7_reviewers_repros"),
     # Autoscaled groups ------------------------------------------------------
     ("an autoscaled group is resized", DEPLOY,
      '  if [ "$mig_autoscaled" = 1 ]; then\n    # An autoscaled group\'s size',
@@ -1320,8 +1336,8 @@ MUTATIONS = [
      'LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING", "RECREATING"})',
      f"{T_MODULE}:GroupMembersTests.test_each_instance_with_the_action_its_group_names"),
     ('an instance with no action is listed', B,
-     '        if named is None or not isinstance(action, str) or not action:',
-     '        if named is None:',
+     '            actions.append(one_of(entry.get("currentAction"), KNOWN_ACTIONS))\n',
+     '            actions.append(entry.get("currentAction"))\n',
      f"{T_MODULE}:GroupMembersTests.test_an_answer_that_cannot_be_understood_is_never_an_empty_group"),
     # The backup domains follow the withdrawal -----------------------------------
     ('the withdrawal copies the source', SYNC,
@@ -1495,7 +1511,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '    if not isinstance(rows, list):\n        rows = []\n',
      f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held"),
     ('a listing of something other than record sets is read', RULE,
-     '            raise ValueError("the answer holds an entry that is not a record set")\n',
+     '            raise ValueError("the answer holds an entry that is not a record set") from None\n',
      '            continue\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
     ('a membership whose time is not a number is read', B,
@@ -1912,7 +1928,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '    if not isinstance(rows, list):\n        rows = []\n',
      f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
     ("a drain record without a list of values reads as no drains", RULE,
-     '            raise ValueError("it has no list of values")',
+     '            raise ValueError("it has no list of values") from None',
      '            return None',
      f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
     ("a drain record the copy cannot read reads as no drains", SYNC,
@@ -2120,7 +2136,13 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
 #   - every default a missing field is read as (a literal second argument of
 #     `.get`) is dropped;
 #   - every literal an empty answer falls back to (`or ""`, `or "{}"`,
-#     `or "null"`, `or "[]"`, `or []`, `or {}`) is dropped.
+#     `or "null"`, `or "[]"`, `or []`, `or {}`) is dropped;
+#   - every check of the value rule (cloud_dns_records) is made to let
+#     through what it stops, and nothing else: a blank name (identity), an
+#     empty list (members), a key listed twice (unique) and a state or
+#     action it does not know (one_of). Its type check is kept, so only an
+#     answer of the value shape it stops (malformed_answers.value_shapes)
+#     can kill the mutant.
 # A reader that skips an entry it cannot understand (an `if` on an
 # isinstance call whose body is only `continue`, or an isinstance call in a
 # comprehension's filter) is refused outright: the skip is the defect, and
@@ -2129,15 +2151,18 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
 # the same tests, and hold nothing of their own to mutate.
 READERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (RULE, f"{T_DNS}:StrictReaderTests", (
-        "record_ips", "listed_record", "listed_record_ips")),
+        "identity", "members", "unique", "one_of", "_values", "record_ips", "listed_record",
+        "listed_record_ips")),
     (R, f"{T_DNS}:StrictReaderTests", (
-        "gcloud_json", "discover_instances", "current_dns_record", "current_dns_ips", "current_dns_txt",
+        "gcloud_json", "_access_configs", "discover_instances", "current_dns_record", "current_dns_ips",
+        "current_dns_txt", "parse_drain_record", "_template_names",
         "persistent_drains", "records_holding_the_balancer", "verify_geo_zones", "replace_cname_with_ips",
         "submit_dns_change", "membership_marker", "membership_marker_age", "_template_image_digest",
         "rollback_template_refusals", "provision_challenge_delegations",
         "provision_confidential_challenge_delegation")),
     (B, f"{T_MODULE}:StrictReaderTests", (
-        "gcloud_json", "listed", "current_mode", "address", "_ipv4", "records_holding", "backend_service",
+        "gcloud_json", "state_drains", "listed", "current_mode", "address", "_ipv4", "records_holding",
+        "backend_service",
         "backends", "health", "health_check_requires_readiness", "group_members", "require_proxies_write_the_line",
         "_access_token", "_capability_tag_digests", "set_capacity", "preroll")),
     # The membership a pass hands the copy: a file of its own, not an answer.
@@ -2154,6 +2179,14 @@ EMBEDDED_READERS = (
      f"{T_OFF}:NamedPortAndBalancerGuard"),
 )
 _FALLBACKS = ("", "{}", "null", "[]")
+# The value rule's checks (cloud_dns_records), and what each is made into:
+# the same type check, without the value check.
+_VALUE_RULE = {
+    "identity": ("a blank name passes", "({0} if isinstance({0}, str) else identity({args}))"),
+    "members": ("an empty list passes", "({0} if isinstance({0}, list) else members({args}))"),
+    "unique": ("a key listed twice passes", "list({0})"),
+    "one_of": ("an unknown state passes", "({0} if isinstance({0}, str) else one_of({args}))"),
+}
 
 
 def _literal(node: ast.AST) -> bool:
@@ -2195,6 +2228,13 @@ def _sites(function: ast.AST, segment) -> list[tuple[str, ast.AST, str]]:
         elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and _fallback(node.values[-1]):
             kept = " or ".join(segment(value) for value in node.values[:-1])
             found.append(("fallback dropped", node, f"({kept})" if len(node.values) > 2 else kept))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _VALUE_RULE
+              and node.args and not node.keywords and function.name != node.func.id):
+            kind, form = _VALUE_RULE[node.func.id]
+            first = segment(node.args[0])
+            if isinstance(node.args[0], ast.GeneratorExp):
+                first = f"({first})" if not first.startswith("(") else first
+            found.append((kind, node, form.format(first, args=", ".join(segment(arg) for arg in node.args))))
     return found
 
 
@@ -2284,6 +2324,50 @@ def generated_mutations(root: Path = ROOT) -> list[tuple[str, str, str, str, str
 MUTATIONS += generated_mutations()
 
 
+# What a test of the value rule feeds a reader (malformed_answers).
+_SHAPE_MAKERS = frozenset({"value_shapes", "cloud_dns_listings", "route53_listings", "drain_payloads"})
+
+
+def check_every_reader_is_swept(root: Path = ROOT) -> list[str]:
+    """What keeps a reader from being fed every answer one value away from a
+    good one (malformed_answers.SWEPT): a reader missing there, one named
+    there that is no reader, or a test that is not there or feeds it no such
+    answer. A test of the value shapes is in the reader's own gate, so that
+    it runs against every mutant of the reader."""
+    sys.path.insert(0, str(root / "tools"))
+    try:
+        from malformed_answers import SWEPT
+    finally:
+        sys.path.remove(str(root / "tools"))
+    gates = {f"{relative}:{name}": test for relative, test, names in READERS for name in names}
+    gates |= {f"{relative}:{name}": test for relative, _opening, _closing, name, test in EMBEDDED_READERS}
+    problems = [f"{reader}: not in malformed_answers.SWEPT" for reader in sorted(set(gates) - set(SWEPT))]
+    problems += [f"{reader}: in malformed_answers.SWEPT, but no reader" for reader in sorted(set(SWEPT) - set(gates))]
+    for reader, (kind, test) in sorted(SWEPT.items()):
+        suite, _, qualified = test.partition(":")
+        class_name, _, method = qualified.partition(".")
+        tree = ast.parse((root / suite).read_text())
+        found = [node for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == class_name
+                 for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method]
+        if len(found) != 1:
+            problems.append(f"{reader}: {test} is not a test")
+            continue
+        names = {node.id for node in ast.walk(found[0]) if isinstance(node, ast.Name)}
+        strings = {node.value for node in ast.walk(found[0])
+                   if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        if kind == "shapes":
+            if not names & _SHAPE_MAKERS:
+                problems.append(f"{reader}: {test} feeds it no value shapes")
+            if reader in gates and f"{suite}:{class_name}" != gates[reader]:
+                problems.append(f"{reader}: {test} is not in its gate, {gates[reader]}")
+        elif kind == "text":
+            if "NOTHING" not in names and not ("" in strings and any(text and not text.strip() for text in strings)):
+                problems.append(f"{reader}: {test} tries no empty and blank answer")
+        else:
+            problems.append(f"{reader}: {kind!r} is not a way to sweep a reader")
+    return problems
+
+
 def check_mutations_touch_no_cleanup() -> list[str]:
     """The mutations whose anchor or change touches a cleanup (CLEANUP_PATTERN)."""
     return [name for name, _relative, old, new, _test in MUTATIONS
@@ -2294,6 +2378,10 @@ def main(names: set[str]) -> int:
     touching = check_mutations_touch_no_cleanup()
     if touching:
         print(f"refused: these mutations touch a cleanup: {touching}", file=sys.stderr)
+        return 2
+    unswept = check_every_reader_is_swept()
+    if unswept:
+        print("refused: these readers are not swept by the value shapes:", *unswept, sep="\n  ", file=sys.stderr)
         return 2
     results = []
     with tempfile.TemporaryDirectory(prefix="balancer-mutations-") as directory:

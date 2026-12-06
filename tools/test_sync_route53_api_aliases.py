@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -17,7 +18,7 @@ from typing import Callable, NamedTuple
 from unittest import mock
 
 from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_listings,
-                               drain_payloads, leaks, route53_absent, route53_listings)
+                               drain_payloads, leaks, route53_absent, route53_listings, value_shapes)
 
 MODULE_PATH = Path(__file__).with_name("sync-route53-api-aliases.py")
 SPEC = importlib.util.spec_from_file_location("sync_route53_api_aliases", MODULE_PATH)
@@ -1073,6 +1074,10 @@ class StrictReaderTests(unittest.TestCase):
                 self.assertIn(SYNC.ADDRESS_UNREAD, printed)
                 self.assertFalse(leaks(printed), printed)
                 self.assertEqual(fleet.changes, {})
+        # The value rule: an address that is blank is no address.
+        for label, answer in value_shapes({"name": "tr-gateway-lb", "address": SENTINEL}, unread=frozenset({"name"})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer), SYNC._balancer_address))
         self.assertEqual(self.read(lambda command: json.dumps({"address": LB}), SYNC._balancer_address)[0], LB)
 
     def test_a_source_that_says_nothing_is_not_copied(self) -> None:
@@ -1181,6 +1186,49 @@ class StrictReaderTests(unittest.TestCase):
                                        kinds=(RuntimeError,))
         self.assertEqual(self.read(lambda command: json.dumps({"ChangeInfo": {"Id": "/change/1"}}),
                                    lambda: SYNC.apply_alias(alias, [VM_A, VM_B]))[0], "/change/1")
+        # The value rule: an ID that is blank names no change.
+        for label, answer in value_shapes({"ChangeInfo": {"Id": "/change/1", "Status": "PENDING"}},
+                                          unread=frozenset({"ChangeInfo.Status"})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer),
+                                                  lambda: SYNC.apply_alias(alias, [VM_A, VM_B])),
+                                       kinds=(RuntimeError,))
+
+    def test_the_round_7_reviewers_repros(self) -> None:
+        """Each as the reviewers ran it: a Route 53 record set of an empty
+        type was read as absent, and a withdrawal from it reported done; a
+        failed delegation printed what the command said, before the
+        balancer's address was read."""
+        alias = SYNC.ALIASES[2]
+        listing = json.dumps({"ResourceRecordSets": [{"Name": alias.name, "Type": "",
+                                                      "ResourceRecords": [{"Value": LB}]}]})
+        with mock.patch.object(SYNC.time, "sleep"):
+            self.assert_unreadable(*self.read(lambda command: listing, lambda: SYNC.current_alias_record(alias)))
+            outcome, printed = self.read(lambda command: listing,
+                                         lambda: SYNC._withdraw_from(alias, LB, apply=True, union=SYNC._no_union))
+        self.assertIsNot(outcome, True)
+        self.assertNotIn(LB, printed)
+
+        def fail(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.CalledProcessError(1, command, stderr="unexpected answer: " + LB)
+
+        err = io.StringIO()
+        SYNC._VIEW.clear()
+        real = SYNC.run_json
+        with mock.patch.object(SYNC.subprocess, "run", side_effect=fail), \
+                mock.patch.object(SYNC, "source_copy", return_value=([VM_A, VM_B], SYNC.Drains(frozenset()))), \
+                mock.patch.object(SYNC, "current_alias_record", return_value=None), \
+                mock.patch.object(SYNC, "apply_alias", return_value="change"), \
+                mock.patch.object(SYNC, "check_drains"), \
+                mock.patch.object(SYNC, "parse_args", return_value=argparse.Namespace(apply=True, withdrawal_only=False)), \
+                mock.patch.object(SYNC, "provision_confidential_challenge_delegations",
+                                  side_effect=lambda **_: real(["aws", "route53", "list-resource-record-sets"])), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = SYNC.main()
+        SYNC._VIEW.clear()
+        self.assertEqual(code, 1)
+        self.assertIn("confidential certificate delegation failed", err.getvalue())
+        self.assertNotIn(LB, err.getvalue())
 
 
 if __name__ == "__main__":

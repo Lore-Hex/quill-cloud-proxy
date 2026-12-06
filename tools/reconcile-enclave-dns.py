@@ -104,7 +104,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, NamedTuple
 
 import gcp_gateway_balancer as balancer
-from cloud_dns_records import listed_record, record_ips
+from cloud_dns_records import identity, listed_record, members, record_ips, unique
 from dns_geo_health import verify_health_check
 
 GCP_ENCLAVE_INVENTORY = Path(__file__).with_name("gcp-enclave-migs.txt")
@@ -335,10 +335,12 @@ DRAIN_RECORD = os.environ.get(
     f"_rollout-drain.{API_HOST.rstrip('.')}.",
 )
 DRAIN_TTL = int(os.environ.get("QUILL_DRAIN_TTL", "30"))
-_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+# The drain record's grammar is the balancer module's (state_drains), so
+# that every tool reads the record by one rule.
+_REGION_RE = balancer.REGION_RE
 _DRAIN_VERSION = "v2"
-_LEGACY_DRAIN_VERSION = "v1"
-_DRAIN_ORIGIN_RE = re.compile(r"^(?:operator|rollout:[1-9][0-9]*)$")
+_LEGACY_DRAIN_VERSION = balancer.LEGACY_DRAIN_VERSION
+_DRAIN_ORIGIN_RE = balancer.DRAIN_ORIGIN_RE
 # The drain record also carries the balancer setting (module docstring). `off`
 # is the payload above, byte for byte; `mixed` and `only` are written as
 # `v3;balancer=<mode>;<region>=<origin>;...` (gcp_gateway_balancer.py
@@ -675,7 +677,7 @@ def _sleep_bounded(seconds: float) -> None:
 
 
 def gcloud_json(args: list[str]) -> object:
-    """Run a bounded read with retries and preserve the useful error text.
+    """Run a bounded read with retries; its errors never carry gcloud's output.
 
     The reconciler is a fail-closed control loop, but one transient metadata,
     token, or Google API timeout must not discard a complete attestation pass.
@@ -715,9 +717,9 @@ def gcloud_json(args: list[str]) -> object:
                     except json.JSONDecodeError as exc:
                         last_error = f"invalid JSON: {exc}"
             else:
-                last_error = (result.stderr or result.stdout).strip() or (
-                    f"exit status {result.returncode}"
-                )
+                # Not what gcloud said: an error about a record can quote
+                # what the record holds, the balancer's address included.
+                last_error = f"exit status {result.returncode}"
         log(
             "reconcile: gcloud read failed "
             f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={last_error[:500]}"
@@ -730,6 +732,17 @@ def gcloud_json(args: list[str]) -> object:
     )
 
 
+def _access_configs(nic: object) -> list[dict]:
+    """An interface's access configs: none when the API leaves them out,
+    else a list that is not empty, of objects (ValueError otherwise)."""
+    if not isinstance(nic, dict):
+        raise ValueError("an interface that is not an object")
+    configs = members(nic["accessConfigs"]) if "accessConfigs" in nic else []
+    if not all(isinstance(config, dict) for config in configs):
+        raise ValueError("an access config that is not an object")
+    return configs
+
+
 def discover_instances() -> list[dict]:
     """RUNNING enclave instances, in a serving or pending region, with an external IP."""
     rows = gcloud_json([
@@ -737,32 +750,33 @@ def discover_instances() -> list[dict]:
         "--filter", f"tags.items={ENCLAVE_TAG} AND status=RUNNING",
     ])
     # gcloud lists no instance as []. Anything else that is not a list of
-    # instances, each named, in a zone, with its interfaces, says nothing
-    # about the fleet; an interface with no external address lists no
-    # accessConfigs, and one whose address is not assigned no natIP.
-    unreadable = RuntimeError("the instance listing could not be understood")
+    # instances, each named once, in a zone, with its interfaces, says
+    # nothing about the fleet (cloud_dns_records' value rule). The API
+    # leaves out what is not there: an interface with no external address
+    # lists no accessConfigs, and one whose address is not assigned no
+    # natIP; neither is ever listed empty. Every interface is read, not
+    # only those before the first address.
     if not isinstance(rows, list):
-        raise unreadable
+        raise RuntimeError("the instance listing could not be understood")
     known_regions = known_enclave_regions()
     fleet = []
+    names: list[str] = []
     for r in rows:
-        if not (isinstance(r, dict) and isinstance(r.get("name"), str) and isinstance(r.get("zone"), str)
-                and isinstance(r.get("networkInterfaces"), list)):
-            raise unreadable
-        ip = None
-        for nic in r["networkInterfaces"]:
-            configs = nic.get("accessConfigs", []) if isinstance(nic, dict) else None
-            if not isinstance(configs, list):
-                raise unreadable
-            for ac in configs:
-                if not isinstance(ac, dict) or not isinstance(ac.get("natIP", ""), str):
-                    raise unreadable
-                if ac.get("natIP"):
-                    ip = ac["natIP"]
-                    break  # first external IP wins — deterministic on multi-NIC
-            if ip:
-                break
-        zone = r["zone"].rsplit("/", 1)[-1]
+        try:
+            if not isinstance(r, dict):
+                raise ValueError("an instance that is not an object")
+            names.append(identity(r.get("name")))
+            # A zone is listed as its URL; its last part is its name.
+            zone_url = r.get("zone")
+            if not isinstance(zone_url, str):
+                raise ValueError("a zone that is not text")
+            zone = identity(zone_url.rsplit("/", 1)[-1])
+            addresses = [identity(config["natIP"]) for nic in members(r.get("networkInterfaces"))
+                         for config in _access_configs(nic) if "natIP" in config]
+        except ValueError:
+            raise RuntimeError("the instance listing could not be understood") from None
+        # The first external address wins: deterministic on multi-NIC.
+        ip = addresses[0] if addresses else None
         region = zone.rsplit("-", 1)[0]
         if region not in known_regions:
             log(
@@ -773,6 +787,10 @@ def discover_instances() -> list[dict]:
         if ip:
             fleet.append({"name": r["name"], "zone": zone,
                           "region": region, "ip": ip})
+    try:
+        unique(names)
+    except ValueError:
+        raise RuntimeError("the instance listing could not be understood") from None
     return fleet
 
 
@@ -980,39 +998,17 @@ def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
         )
     payload = rrdatas[0].strip().strip('"')
     try:
-        mode, entries = balancer.split_state_payload(payload)
+        balancer.split_state_payload(payload)
     except ValueError:
         raise RuntimeError(
             f"{DRAIN_RECORD} has unsupported payload (not shown)"
         ) from None
-
-    drains: dict[str, str] = {}
-    if payload.split(";")[0] == _LEGACY_DRAIN_VERSION:
-        drains = {part: "operator" for part in entries if part}
-    else:
-        for entry in entries:
-            if not entry:
-                continue
-            region, separator, origin = entry.partition("=")
-            if not separator or region in drains:
-                raise RuntimeError(
-                    f"{DRAIN_RECORD} has invalid drain entry {entry!r}"
-                )
-            drains[region] = origin
-
-    invalid = sorted(region for region in drains if not _REGION_RE.fullmatch(region))
-    if invalid:
-        raise RuntimeError(f"{DRAIN_RECORD} has invalid region(s): {invalid}")
-    invalid_origins = sorted(
-        f"{region}={origin}"
-        for region, origin in drains.items()
-        if not _DRAIN_ORIGIN_RE.fullmatch(origin)
-    )
-    if invalid_origins:
-        raise RuntimeError(
-            f"{DRAIN_RECORD} has invalid drain origin(s): {invalid_origins}"
-        )
-    return mode, drains
+    try:
+        return balancer.state_drains(payload)
+    except ValueError as exc:
+        # Its message never says what the record holds (state_drains): an
+        # entry, a region or an origin can be anything.
+        raise RuntimeError(f"{DRAIN_RECORD} has {exc}") from None
 
 
 def parse_drain_rrdatas(rrdatas: list[str]) -> dict[str, str]:
@@ -2142,9 +2138,10 @@ def submit_dns_change(zone: str, change: dict) -> None:
             result = json.load(response)
     else:
         result = json.loads(_dns_change_by_the_deadline(request, _CALL_DEADLINE))
-    change_id = result.get("id") if isinstance(result, dict) else None
-    if not isinstance(change_id, str) or not change_id:
-        raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
+    try:
+        identity(result.get("id") if isinstance(result, dict) else None)
+    except ValueError:
+        raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying") from None
 
 
 # The most one receive of a change request's answer asks for
@@ -2228,8 +2225,11 @@ def replace_dns_record(zone: str, desired: dict, *, conflict_rereads: int = 1) -
     (reconcile_membership_record), passes 0, so that each of its attempts is
     one change request.
     """
-    if not record_ips(desired):
-        raise ValueError("refusing to publish an empty canonical record")
+    try:
+        record_ips(desired)
+    except ValueError as exc:
+        # record_ips raises for a policy that holds no address.
+        raise ValueError(f"refusing to publish an empty canonical record ({exc})") from None
     for attempt in range(conflict_rereads + 1):
         current = current_dns_record(zone, desired["name"], "A")
         if _same_dns_record(current, desired):
@@ -3092,17 +3092,21 @@ _TEMPLATE_IMAGE_KEY = "tee-image-reference"
 def _template_image_digest(template: dict) -> str | None:
     """The digest of the image `template` runs; None (a refusal) if it cannot be read.
 
-    Its metadata items must be a list of objects naming the image exactly
-    once; an item that is not an object is not skipped."""
+    Its metadata items must be a list of objects, each with a key of its
+    own (cloud_dns_records' value rule), one of them the image's, whose
+    value is text that is not blank; an item that is not an object is not
+    skipped."""
     properties = template.get("properties")
     metadata = properties.get("metadata") if isinstance(properties, dict) else None
     items = metadata.get("items") if isinstance(metadata, dict) else None
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         return None
-    references = [item.get("value") for item in items if item.get("key") == _TEMPLATE_IMAGE_KEY]
-    if len(references) != 1 or not isinstance(references[0], str):
+    try:
+        # Each key once, as the API keeps them, and the image's value text.
+        keys = unique(identity(item.get("key")) for item in items)
+        reference = identity(items[keys.index(_TEMPLATE_IMAGE_KEY)].get("value"))
+    except ValueError:
         return None
-    reference = references[0]
     pinned = re.search(r"@(sha256:[0-9a-f]{64})$", reference)
     if pinned:
         return pinned.group(1)
@@ -3110,6 +3114,21 @@ def _template_image_digest(template: dict) -> str | None:
     summary = described.get("image_summary") if isinstance(described, dict) else None
     digest = summary.get("digest") if isinstance(summary, dict) else None
     return digest if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
+
+
+def _template_names(templates: list, prefix: str) -> list[str]:
+    """The names of an instance template listing: each an object named
+    `<prefix>-<n>`, none twice. ValueError, saying no name, otherwise."""
+    names: list[str] = []
+    for template in templates:
+        if not isinstance(template, dict):
+            raise ValueError("a template that is not an object")
+        # Text of the region's pattern, which no blank name is.
+        name = template.get("name")
+        if not isinstance(name, str) or not re.fullmatch(rf"{re.escape(prefix)}-[0-9]+", name):
+            raise ValueError("a template named otherwise")
+        names.append(name)
+    return unique(names)
 
 
 def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
@@ -3134,11 +3153,15 @@ def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
         if not isinstance(templates, list) or not templates:
             refusals.append(f"{backend.region}: no instance template was found")
             continue
+        # Each an object named as asked for, and none twice: a name is said
+        # below only once it is known to be one of these.
+        try:
+            _template_names(templates, prefix)
+        except ValueError:
+            refusals.append(f"{backend.region}: the instance template listing could not be understood")
+            continue
         for template in templates:
-            if not isinstance(template, dict):
-                refusals.append(f"{backend.region}: the instance template listing could not be understood")
-                continue
-            name = template.get("name")
+            name = template["name"]
             digest = _template_image_digest(template)
             if digest is None or digest not in capable:
                 refusals.append(

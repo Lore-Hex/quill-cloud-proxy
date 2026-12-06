@@ -68,8 +68,9 @@ what it published before it.
 The copy reads every record by the rule the reconciler reads by (see "The
 way back" in `gateway-balancer.md`): an empty answer from gcloud or the aws
 CLI is a read that failed and is tried again, and an answer that is not of
-the shape asked for, lists a record twice, or gives it values that are not
-a list of strings is an error, never an absent record. So a backup name
+the shape asked for, lists a record twice, names an entry with a blank
+name or type, or gives it values that are not a list of strings, an empty
+one included, is an error, never an absent record. So a backup name
 that cannot be read is never reported free of the balancer's address, and
 a policy name the copy cannot read is not skipped: the run fails.
 

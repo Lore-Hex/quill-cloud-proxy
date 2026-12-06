@@ -62,6 +62,9 @@ GROUPS = {
 }
 FOUR_REGIONS = frozenset(GROUPS)
 DIGEST = "sha256:release"  # what the harness's trust set holds
+# The real readers, before any test fakes them (ValueRuleReproTests).
+REAL_HEALTH = balancer.health
+REAL_GROUP_MEMBERS = balancer.group_members
 
 
 def setUpModule() -> None:
@@ -2766,7 +2769,8 @@ class SetModeTests(unittest.TestCase):
         def gcloud_json(args: list[str]) -> object:
             asked.append(args)
             if args[:3] == ["compute", "instance-templates", "list"]:
-                return [template("t-2", f"{self.IMAGE}@{self.NEW}"), template("t-1", f"{self.IMAGE}:release")]
+                return [template("quill-enclave-tpl-useast4-002", f"{self.IMAGE}@{self.NEW}"),
+                        template("quill-enclave-tpl-useast4-001", f"{self.IMAGE}:release")]
             return {"image_summary": {"digest": self.NEW}}
 
         backends = [balancer.Backend("us-east4", "quill-enclave-mig-useast4", 1.0)]
@@ -3002,6 +3006,79 @@ class OldCodeLockoutTests(unittest.TestCase):
         first_drain = workflow.index("--set-drain-region us-central1")
         self.assertLess(capture, refusal)
         self.assertLess(refusal, first_drain)
+
+
+class ValueRuleReproTests(unittest.TestCase):
+    """The reviewers' repros (round 7), through the real readers: a value
+    the API never gives, read as if it said something."""
+
+    INSTANCES = [{"name": name, "region": region, "ip": ip, "zone": f"{region}-a"}
+                 for name, region, ip in (("central", "us-central1", CENTRAL), ("east", "us-east4", EAST),
+                                          ("west", "us-west1", WEST))]
+
+    def health_listing(self, east_state: str) -> list[dict]:
+        def row(region: str, name: str, state: str) -> dict:
+            return {"instance": f"{COMPUTE}/zones/{region}-a/instances/{name}", "healthState": state}
+
+        def entry(region: str, rows: list[dict]) -> dict:
+            return {"backend": f"{COMPUTE}/regions/{region}/instanceGroups/{GROUPS[region]}",
+                    "status": {"healthStatus": rows} if rows else {}}
+
+        return [entry("us-central1", [row("us-central1", "central", "HEALTHY")]),
+                entry("us-east4", [row("us-east4", "east", east_state)]),
+                entry("us-west1", [row("us-west1", "west", "HEALTHY")]),
+                entry("europe-west4", [])]
+
+    def verdict(self, east_state: str):
+        fake = four_regions()
+
+        def answer(args: list[str], **kwargs: object) -> object:
+            self.assertIn("get-health", args)
+            return self.health_listing(east_state)
+
+        with (fake.installed(), mock.patch.object(balancer, "health", side_effect=REAL_HEALTH),
+              mock.patch.object(balancer, "gcloud_json", side_effect=answer),
+              contextlib.redirect_stderr(io.StringIO())):
+            # East did not attest; central and west, healthy, did.
+            return reconciler.evaluate_balancer(
+                [(inst, inst["name"] != "east") for inst in self.INSTANCES], [DIGEST], set(), frozenset())
+
+    def test_a_health_state_that_says_nothing_is_not_one_the_balancer_sends_nothing(self) -> None:
+        # Read as a state other than HEALTHY, east (which did not attest)
+        # was taken as sent nothing and not judged, and the balancer stayed
+        # eligible on central and west.
+        for state in ("", " ", "NOT_A_KNOWN_VALUE"):
+            with self.subTest(state=state):
+                verdict = self.verdict(state)
+                self.assertFalse(verdict.eligible)
+                self.assertIn("a health entry names no instance or state", " ".join(verdict.reasons))
+        # Positive controls: UNHEALTHY is sent nothing, and not judged;
+        # HEALTHY is sent to, and judged.
+        self.assertTrue(self.verdict("UNHEALTHY").eligible, self.verdict("UNHEALTHY").reasons)
+        self.assertFalse(self.verdict("HEALTHY").eligible)
+
+    def test_an_instance_its_group_lists_twice_is_not_staying(self) -> None:
+        # East listed DELETING and then NONE: read as one entry over the
+        # other, the later one won, and a VM its group was deleting stood
+        # in as a survivor below the floor.
+        def entry(action: str) -> dict:
+            return {"instance": f"{COMPUTE}/zones/us-east4-a/instances/east", "currentAction": action}
+
+        east = [inst for inst in self.INSTANCES if inst["name"] == "east"]
+        for actions in (("DELETING", "NONE"), ("NONE", "DELETING")):
+            with (self.subTest(actions=actions),
+                  mock.patch.object(balancer, "group_members", side_effect=REAL_GROUP_MEMBERS),
+                  mock.patch.object(balancer, "gcloud_json", return_value=[entry(action) for action in actions]),
+                  contextlib.redirect_stderr(io.StringIO()) as printed):
+                listing = reconciler.read_groups(east)
+                staying, unconfirmed = reconciler.staying_instances(listing, east)
+                self.assertEqual(staying, [])
+                self.assertEqual(unconfirmed, ["east (its region's group was not read)"])
+                self.assertIn("quill-enclave-mig-useast4 lists an instance twice", printed.getvalue())
+        # Positive control: listed once, NONE, it stays.
+        with (mock.patch.object(balancer, "group_members", side_effect=REAL_GROUP_MEMBERS),
+              mock.patch.object(balancer, "gcloud_json", return_value=[entry("NONE")])):
+            self.assertEqual(reconciler.staying_instances(reconciler.read_groups(east), east), (east, []))
 
 
 class WiringTests(unittest.TestCase):

@@ -98,10 +98,13 @@ def group():
         "name": state["mig"], "region": f"{API}/regions/{state['region']}",
         "targetSize": state["size"],
         "instanceTemplate": f"{API}/global/instanceTemplates/{state['template']}",
-        "namedPorts": state["named_ports"],
         "distributionPolicy": {"zones": [{"zone": f"{API}/zones/{zone}"} for zone in state["zones"]]},
         "status": {"isStable": True},
     }
+    # The API leaves out a list a group does not have, as gcloud prints it:
+    # a group with no named ports has no namedPorts.
+    if state["named_ports"]:
+        document["namedPorts"] = state["named_ports"]
     # A redistribution of None stands for a group whose describe omits the
     # field, which the deploy reads as the API's default, PROACTIVE.
     if state.get("redistribution", "NONE") is not None:
@@ -119,6 +122,14 @@ for needle in list(failing):
         save()
         print("ERROR: (fake gcloud) transient failure", file=sys.stderr)
         sys.exit(1)
+# A read that exits 0 with nothing but whitespace.
+blanks = state.get("blank") or {}
+for needle in list(blanks):
+    if needle in words and blanks[needle]:
+        blanks[needle] -= 1
+        save()
+        print(" ")
+        sys.exit(0)
 
 if " instance-groups managed describe " in words:
     if not state["exists"]:
@@ -140,6 +151,10 @@ elif " instance-groups managed update " in words:
     if wanted is not None and not state.get("redistribution_is_lost"):
         state["redistribution"] = wanted.upper()
 elif " instance-groups managed list " in words:
+    if state.get("group_listing_warning"):
+        # What gcloud says when a listing across regions could not reach
+        # some of them: it still exits 0, with what it did reach.
+        print(state["group_listing_warning"], file=sys.stderr)
     if "group_listing" in state:
         # What gcloud printed, as it is (StrictListingTests).
         sys.stdout.write(state["group_listing"])
@@ -1034,6 +1049,18 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, needle)
             self.assertEqual(changes(harness.commands()), [], needle)
             self.assertFalse([line for line in harness.commands() if line.startswith("prune-")])
+        # An answer of only whitespace is a read that failed too (round 7):
+        # read again, never taken as the answer.
+        for needle in (" managed list ", " get-named-ports "):
+            harness = Harness(self, named_ports=[], blank={needle: 2})
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, f"blank {needle}: {result.stderr[-2000:]}")
+            self.assertEqual(sum(needle in f" {line} " for line in harness.commands()), 3, needle)
+        harness = Harness(self, blank={" managed list ": 9})
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"could not read whether {MIG} exists", result.stderr)
+        self.assertEqual(changes(harness.commands()), [])
 
     def test_a_published_balancer_refuses_a_roll_into_a_region_it_still_serves(self) -> None:
         for setting in ('"v3;balancer=mixed"', '"v3;balancer=only;us-east4=operator"'):
@@ -1071,9 +1098,10 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
         # Read as "no such group", it would skip the balancer check and then
         # update the group the describe finds: a roll into a region the
         # balancer still serves.
-        from malformed_answers import NOTHING, SENTINEL
+        from malformed_answers import NOTHING, SENTINEL, value_shapes
 
-        regional = {"name": MIG, "region": f"https://www.googleapis.com/compute/v1/projects/p/regions/{REGION}",
+        API_BASE = "https://www.googleapis.com/compute/v1/projects/p"
+        regional = {"name": MIG, "region": f"{API_BASE}/regions/{REGION}",
                     "targetSize": 2, "namedPorts": [{"name": "tls", "port": 443}]}
         shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("a number", "5"), ("[null]", "[null]"),
                   ("[1]", "[1]"), ("[{}]", "[{}]"), ("a list of strings", json.dumps([SENTINEL]))]
@@ -1092,6 +1120,10 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
             ("a port that is true", [dict(regional, namedPorts=[{"name": "tls", "port": True}])]),
             ("the tls port twice", [dict(regional, namedPorts=[{"name": "tls", "port": 443}] * 2)]),
             ("a status that is not an object", [dict(regional, status=SENTINEL)]),
+            ("an autoscaler that is not an object", [dict(regional, autoscaler=SENTINEL)]),
+            ("an autoscaler null", [dict(regional, autoscaler=None)]),
+            ("an autoscaler without a name", [dict(regional, autoscaler={"autoscalingPolicy": {}})]),
+            ("a status autoscaler that is not text", [dict(regional, status={"autoscaler": 5})]),
             ("a distribution policy that is not an object", [dict(regional, distributionPolicy=SENTINEL)]),
             ("zones that are not a list", [dict(regional, distributionPolicy={"zones": SENTINEL})]),
             ("zones null", [dict(regional, distributionPolicy={"zones": None})]),
@@ -1105,6 +1137,20 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
             ("a target size that is text", [dict(regional, targetSize="2")]),
             ("a target size that is true", [dict(regional, targetSize=True)]),
         )]
+        # The value rule (malformed_answers.value_shapes): every listing one
+        # value away from a well-formed one, with every part a group can
+        # have: a name or a region that is blank (the reviewers' repro,
+        # round 7), a list that is there and empty, a port, a zone or the
+        # group itself listed twice, a redistribution type it does not know.
+        full = dict(regional, distributionPolicy={"zones": [{"zone": f"{API_BASE}/zones/{REGION}-a"},
+                                                            {"zone": f"{API_BASE}/zones/{REGION}-b"}]},
+                    updatePolicy={"instanceRedistributionType": "NONE"},
+                    status={"isStable": True, "autoscaler": f"{API_BASE}/regions/{REGION}/autoscalers/a"},
+                    autoscaler={"name": "a", "autoscalingPolicy": {"mode": "ON"}})
+        shapes += [(f"the value rule: {label}", json.dumps(answer)) for label, answer in value_shapes(
+            [full], keys={"": ("name", "region"), "[].namedPorts": ("name",), "[].distributionPolicy.zones": ("zone",)},
+            enums={"[].updatePolicy.instanceRedistributionType": frozenset({"NONE", "PROACTIVE"})},
+            may_be_empty=frozenset({""}), unread=frozenset({"[].autoscaler.autoscalingPolicy"}))]
         for label, listing in shapes:
             with self.subTest(listing=label):
                 harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, group_listing=listing)
@@ -1125,7 +1171,7 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
         # status, zones or update policy): read as none, not as unreadable.
         zonal = {"name": MIG, "zone": f"https://www.googleapis.com/compute/v1/projects/p/zones/{REGION}-a"}
         bare = {key: value for key, value in regional.items() if key != "namedPorts"}
-        for listing in ([zonal, regional], [bare]):
+        for listing in ([zonal, regional], [bare], [full]):
             harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, group_listing=json.dumps(listing))
             result = deploy_mig_block(harness)
             self.assertNotEqual(result.returncode, 0)
@@ -1134,6 +1180,40 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
         result = deploy_mig_block(harness, MIG_ZONES="us-west1-a,us-west1-b")
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assertTrue([line for line in harness.commands() if " managed create " in line])
+
+    def test_the_round_7_reviewers_repros(self) -> None:
+        """Each as the reviewers ran it: the group is there (the describe
+        finds it), at capacity 1 in a balancer that serves its region, and
+        the listing read before the roll does not show it. Each once
+        skipped the balancer check and rolled the group."""
+        url = f"https://www.googleapis.com/compute/v1/projects/p/regions/{REGION}"
+        warning = f"WARNING: Some requests did not succeed:\n - unreachable: {REGION}"
+        for label, state, refusal in (
+            ("a blank name", {"group_listing": json.dumps([{"name": "", "region": url, "targetSize": 2}])},
+             "could not understand the listing"),
+            ("a blank region", {"group_listing": json.dumps([{"name": MIG, "region": " ", "targetSize": 2}])},
+             "could not understand the listing"),
+            ("an incomplete listing of nothing", {"group_listing": "[]", "group_listing_warning": warning},
+             f"could not read whether {MIG} exists"),
+            # A listing of nothing that says nothing more: the group the
+            # describe then finds was never checked.
+            ("a listing of nothing", {"group_listing": "[]"}, "the balancer check did not run"),
+        ):
+            with self.subTest(label):
+                harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, **state)
+                result = deploy_mig_block(harness)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(refusal, result.stderr)
+                commands = "\n".join(harness.commands())
+                for change in (" set-instance-template ", " managed resize ", " managed create ",
+                               " rolling-action ", " set-named-ports "):
+                    self.assertNotIn(change, commands)
+        # Positive control: the same listing, complete, is read; the balancer
+        # check runs and refuses the roll.
+        harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0)
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not at capacity 0", result.stderr)
 
     def test_the_guard_reads_come_before_anything_is_pruned_or_created(self) -> None:
         harness = Harness(self)

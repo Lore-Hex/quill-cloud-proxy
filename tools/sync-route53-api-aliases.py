@@ -73,7 +73,7 @@ import traceback
 from typing import Any, Callable, NamedTuple
 
 import gcp_gateway_balancer as balancer
-from cloud_dns_records import listed_record, record_ips
+from cloud_dns_records import identity, listed_record, members, record_ips, unique
 
 PROJECT = "quill-cloud-proxy"
 SOURCE_ZONE = "trustedrouter-com"
@@ -246,8 +246,8 @@ def current_drains() -> frozenset[str]:
     values: list[str] = row["rrdatas"]
     if len(values) > 1:
         raise ValueError("the drain record holds more than one value")
-    _, entries = balancer.split_state_payload(values[0].strip().strip('"'))
-    return frozenset(entry.partition("=")[0] for entry in entries if entry)
+    # Read by the rule every tool reads the drain record by.
+    return frozenset(balancer.state_drains(values[0].strip().strip('"'))[1])
 
 
 def _read_balancer_view() -> BalancerView:
@@ -612,9 +612,9 @@ def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str
     The listing starts at that name and type and holds at most one record
     set: the one asked for, the next one in the zone (then it is absent),
     or none. An answer that is empty, not an object whose ResourceRecordSets
-    is a list of record sets (objects whose Name and Type are strings), that
-    lists more than one, or that gives the one asked for no ResourceRecords
-    (a list of objects, each with a string Value) raises, never "absent":
+    is a list of record sets (objects whose Name and Type are text that is
+    not blank), that lists more than one, or that gives the one asked for no
+    ResourceRecords (_record_values) raises, never "absent":
     an empty answer RuntimeError (run_json), the others ValueError. What it
     held is not said: it can be the balancer's address.
     """
@@ -636,10 +636,18 @@ def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str
         ]
     )
     rows = payload.get("ResourceRecordSets") if isinstance(payload, dict) else None
-    if not isinstance(rows, list) or len(rows) > 1 or not all(
-            isinstance(row, dict) and isinstance(row.get("Name"), str) and isinstance(row.get("Type"), str)
-            for row in rows):
-        raise ValueError(f"the Route 53 listing of {alias.name} could not be understood")
+    try:
+        if not isinstance(rows, list) or len(rows) > 1:
+            raise ValueError("not one record set at most")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("a record set that is not an object")
+            # A record set whose name or type says nothing is not another
+            # record set (cloud_dns_records' value rule).
+            identity(row.get("Name"))
+            identity(row.get("Type"))
+    except ValueError:
+        raise ValueError(f"the Route 53 listing of {alias.name} could not be understood") from None
     if not rows or rows[0]["Name"] != alias.name or rows[0]["Type"] != record_type:
         return None
     _record_values(rows[0])
@@ -648,14 +656,16 @@ def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str
 
 def _record_values(row: dict[str, Any]) -> list[str]:
     """The values of a Route 53 record set: its ResourceRecords, a non-empty
-    list of objects, each with a non-empty string Value. Anything else (an
-    alias record among them) raises ValueError, without what it held."""
-    resources = row.get("ResourceRecords")
-    if not (isinstance(resources, list) and resources and all(
-            isinstance(item, dict) and isinstance(item.get("Value"), str) and item["Value"]
-            for item in resources)):
-        raise ValueError("a backup name's record set has no list of values")
-    return [item["Value"] for item in resources]
+    list of objects, each with a Value that is text, not blank, none twice
+    (cloud_dns_records' value rule). Anything else (an alias record among
+    them) raises ValueError, without what it held."""
+    try:
+        resources = members(row.get("ResourceRecords"))
+        if not all(isinstance(item, dict) for item in resources):
+            raise ValueError("a value that is not an object")
+        return unique(identity(item.get("Value")) for item in resources)
+    except ValueError:
+        raise ValueError("a backup name's record set has no list of values") from None
 
 
 def alias_ips(row: dict[str, Any] | None) -> list[str]:
@@ -748,10 +758,10 @@ def apply_alias(alias: AliasRecord, ips: list[str], *, decided_from: Any = _UNRE
                                    "what the change was decided from") from None
         raise
     change = payload.get("ChangeInfo") if isinstance(payload, dict) else None
-    change_id = change.get("Id") if isinstance(change, dict) else None
-    if not isinstance(change_id, str) or not change_id:
-        raise RuntimeError(f"Route53 did not return a change ID for {alias.name}")
-    return change_id
+    try:
+        return identity(change.get("Id") if isinstance(change, dict) else None)
+    except ValueError:
+        raise RuntimeError(f"Route53 did not return a change ID for {alias.name}") from None
 
 
 def parse_args() -> argparse.Namespace:
@@ -880,21 +890,24 @@ def main() -> int:
     if getattr(args, "withdrawal_only", False) is True:
         return withdrawal_only(apply=args.apply)
     delegation_failed = False
+
+    def printable(exc: BaseException) -> str:
+        # Before the balancer's address is read (the delegations come
+        # first), every IPv4 address is redacted (_redact).
+        view = _VIEW[0] if _VIEW else _NO_BALANCER
+        return _redact(_text(exc), view.address)
+
     try:
         provision_confidential_challenge_delegations(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         delegation_failed = True
-        print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
+        print(f"confidential certificate delegation failed: {printable(exc)}", file=sys.stderr)
     changed = False
     # Every source and every name on its own: one that is refused or fails
     # does not keep the others from being copied, the policy names above all,
     # whose copy is what takes an instance that lost its policy out of them.
     failures: list[Exception] = []
     unpublished: list[NoMembership] = []
-
-    def printable(exc: BaseException) -> str:
-        view = _VIEW[0] if _VIEW else _NO_BALANCER
-        return _redact(_text(exc), view.address)
 
     try:
         for source in dict.fromkeys(alias.source for alias in ALIASES):

@@ -157,18 +157,31 @@ region whose backend is not at capacity 0. Each reads those records to tell
 (`balancer: the setting is off, but [...] still hold the balancer's address;
 drains still follow the balancer until a pass takes it out`), and a record
 that cannot be read counts as still holding it: an empty answer from gcloud,
-one that is not a list of record sets, one that lists the record twice, and
-one whose values are not a list of strings, included. Once no record holds
-it, `off` is what it always was.
+one that is not a list of record sets, one that lists the record twice, one
+with an entry whose name or type is blank, one whose values are not a list
+of addresses or are an empty one, and a GEO policy of no item, included.
+Once no record holds it, `off` is what it always was.
 
 Every tool here (the reconciler, `gcp_gateway_balancer.py`, the Route 53
 copy and `deploy-gcp-mig.sh`) reads what gcloud and the aws CLI answer by
 the same rule; for a Cloud DNS record set it is one function,
-`cloud_dns_records.listed_record`. An empty answer is a read that failed,
-and is tried again. Every entry must be of the shape asked for, and a
-record's values must be a list of strings. What cannot be read is the
-tool's error for an unreadable answer, which never says what the answer
-held, and never an absent record: only a well-formed empty listing is one.
+`cloud_dns_records.listed_record`. An empty answer, or one of only
+whitespace, is a read that failed, and is tried again; so is a listing
+across regions that says on stderr that it could not reach some of them.
+Every entry must be of the shape asked for, and every value it acts on is
+read by the value rule (`cloud_dns_records`): a name, an address, a type
+or a location is text that is not blank; a list that says what belongs (a
+record's values, a GEO policy's items, a group's ports and zones) is not
+empty where it is there (a field the API leaves out is the empty case); a
+collection keyed by a name (record sets, GEO locations, a group's
+instances, the health listing's regions and instances, drained regions)
+lists no name twice; and a state or an action (an instance's health or
+current action, a group's redistribution type, a drain's origin) is one
+the tool knows. What cannot be read is the tool's error for an unreadable
+answer, which never says what the answer held, and never an absent record,
+an empty group, a healthy target or `off`: only a well-formed empty
+listing is one. A roll whose group listing does not show the group it then
+finds refuses: the balancer check never ran for it.
 
 The backup domains never hold the balancer's address, so the way back
 changes nothing there by itself; the next copy after that pass (the

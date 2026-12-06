@@ -48,7 +48,7 @@ import urllib.request
 from pathlib import Path
 from typing import Iterable, Mapping, NamedTuple
 
-from cloud_dns_records import listed_record, record_ips
+from cloud_dns_records import identity, listed_record, members, one_of, record_ips, unique
 
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
 ADDRESS = "tr-gateway-lb"
@@ -127,6 +127,21 @@ LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING"})
 # about to stop answering, and one it no longer lists at all may already be
 # gone.
 STAYING_ACTIONS = frozenset({"NONE", "VERIFYING", "REFRESHING"})
+# Every action the Compute API names for a managed instance
+# (ManagedInstance.currentAction). An action outside these is one this does
+# not know: whether it leaves or stays cannot be said, and the group cannot
+# be read.
+KNOWN_ACTIONS = LEAVING_ACTIONS | STAYING_ACTIONS | frozenset({
+    "CREATING", "CREATING_WITHOUT_RETRIES", "RECREATING", "RESTARTING", "RESUMING", "STARTING",
+    "STOPPING", "SUSPENDING"})
+# Every health state the Compute API names for a backend instance
+# (HealthStatus.healthState).
+HEALTH_STATES = frozenset({"HEALTHY", "UNHEALTHY"})
+# A drained region, and who drained it, as the drain record writes them
+# (state_drains).
+REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+DRAIN_ORIGIN_RE = re.compile(r"^(?:operator|rollout:[1-9][0-9]*)$")
+LEGACY_DRAIN_VERSION = "v1"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REDACTED = "<balancer>"
 
@@ -240,6 +255,42 @@ def split_state_payload(payload: str) -> tuple[str, list[str]]:
     raise ValueError("unsupported drain record payload")
 
 
+def state_drains(payload: str) -> tuple[str, dict[str, str]]:
+    """(balancer mode, region -> origin) of one drain-record payload: the one
+    rule every tool here reads the drain record by.
+
+    Version 1 carried only region names: each is an operator drain, so that
+    reading it can never re-enable one. Later versions carry
+    `<region>=<origin>` entries. A payload of neither kind
+    (split_state_payload), an entry that is not `<region>=<origin>`, a
+    region that is not a region name, an origin that is not `operator` or
+    `rollout:<n>`, and a region listed twice raise ValueError, which never
+    says what the payload held (it could be anything). An empty entry
+    (`v2;`) names nothing and is not read.
+    """
+    mode, entries = split_state_payload(payload)
+    regions: list[str] = []
+    origins: list[str] = []
+    legacy = payload.split(";")[0] == LEGACY_DRAIN_VERSION
+    for entry in entries:
+        if not entry:
+            continue
+        region, separator, origin = (entry, "=", "operator") if legacy else entry.partition("=")
+        if not separator:
+            raise ValueError("invalid drain entry (not shown)")
+        if not REGION_RE.fullmatch(region):
+            raise ValueError("invalid region (not shown)")
+        if not DRAIN_ORIGIN_RE.fullmatch(origin):
+            raise ValueError("invalid drain origin (not shown)")
+        regions.append(region)
+        origins.append(origin)
+    try:
+        unique(regions)
+    except ValueError:
+        raise ValueError("invalid drain entry: a region is drained twice") from None
+    return mode, dict(zip(regions, origins))
+
+
 def state_version(mode: str) -> list[str]:
     """The leading token(s) of a payload that carries `mode`."""
     if mode == "off":
@@ -273,7 +324,7 @@ def current_mode() -> str:
     if len(values) != 1:
         raise Unreadable("the drain record holds more than one value")
     try:
-        return split_state_payload(values[0].strip().strip('"'))[0]
+        return state_drains(values[0].strip().strip('"'))[0]
     except ValueError as exc:
         raise Unreadable(str(exc)) from exc
 
@@ -379,7 +430,15 @@ def write_membership(
 
 
 def _strings(value: object) -> bool:
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    """A list of names or addresses, each text that is not blank, none twice
+    (cloud_dns_records' value rule). It may be empty."""
+    if not isinstance(value, list):
+        return False
+    try:
+        unique(identity(item) for item in value)
+    except ValueError:
+        return False
+    return True
 
 
 def read_membership(*, now: float | None = None) -> Membership:
@@ -441,12 +500,16 @@ def read_membership(*, now: float | None = None) -> Membership:
     published: list[tuple[str, str, tuple[str, ...]]] = []
     for entry in listed:
         if not (isinstance(entry, dict) and set(entry) == {"zone", "record", "addresses"}
-                and isinstance(entry["zone"], str) and isinstance(entry["record"], str)
+                and _strings([entry["zone"]]) and _strings([entry["record"]])
                 and _strings(entry["addresses"])):
             raise ValueError("the attested membership cannot be understood")
+        # A record published empty (a policy name whose backup names are
+        # deleted) lists no addresses.
         published.append((entry["zone"], entry["record"], tuple(entry["addresses"])))
-    if len({(zone, record) for zone, record, _ in published}) != len(published):
-        raise ValueError("the attested membership names a record twice")
+    try:
+        unique((zone, record) for zone, record, _ in published)
+    except ValueError:
+        raise ValueError("the attested membership names a record twice") from None
     return Membership(None if addresses is None else list(addresses), frozenset(drained), tuple(published))
 
 
@@ -497,9 +560,12 @@ def backend_service() -> dict:
 
 def backends(service: dict) -> list[Backend]:
     """The service's backends. Anything not a regional instance group is unreadable."""
-    listed = service.get("backends", [])
-    if not isinstance(listed, list):
-        raise Unreadable("the backend service's backends could not be understood")
+    # The API leaves out a service's backends when it has none; it never
+    # lists them empty.
+    try:
+        listed = members(service["backends"]) if "backends" in service else []
+    except ValueError:
+        raise Unreadable("the backend service's backends could not be understood") from None
     found: list[Backend] = []
     for entry in listed:
         url = entry.get("group") if isinstance(entry, dict) else None
@@ -536,27 +602,45 @@ def health() -> dict[str, list[tuple[str, str]]]:
     )
     if not isinstance(listed, list):
         raise Unreadable("the health listing was not a list")
-    by_region: dict[str, list[tuple[str, str]]] = {}
+    regions: list[str] = []
+    listings: list[list[tuple[str, str]]] = []
     for entry in listed:
         url = entry.get("backend") if isinstance(entry, dict) else None
         match = _GROUP_URL.search(url) if isinstance(url, str) else None
         if match is None:
             raise Unreadable("a health entry names no regional instance group")
-        # A group with no instances lists no healthStatus.
+        # A group with no instances lists no healthStatus; the API never
+        # lists it empty.
         status = entry.get("status")
-        rows = status.get("healthStatus", []) if isinstance(status, dict) else None
-        if not isinstance(rows, list):
+        if not isinstance(status, dict):
             raise Unreadable("a health entry cannot be understood")
-        members: list[tuple[str, str]] = []
+        try:
+            rows = members(status["healthStatus"]) if "healthStatus" in status else []
+        except ValueError:
+            raise Unreadable("a health entry cannot be understood") from None
+        instances: list[str] = []
+        states: list[str] = []
         for row in rows:
             instance = row.get("instance") if isinstance(row, dict) else None
             named = _INSTANCE_URL.search(instance) if isinstance(instance, str) else None
-            state = row.get("healthState") if isinstance(row, dict) else None
-            if named is None or not isinstance(state, str):
+            if named is None:
                 raise Unreadable("a health entry names no instance or state")
-            members.append((named.group("name"), state))
-        by_region[match.group("region")] = members
-    return by_region
+            try:
+                states.append(one_of(row.get("healthState"), HEALTH_STATES))
+            except ValueError:
+                raise Unreadable("a health entry names no instance or state") from None
+            instances.append(named.group("name"))
+        try:
+            unique(instances)
+        except ValueError:
+            raise Unreadable("a health entry names an instance twice") from None
+        regions.append(match.group("region"))
+        listings.append(list(zip(instances, states)))
+    try:
+        unique(regions)
+    except ValueError:
+        raise Unreadable("two health entries share a region") from None
+    return dict(zip(regions, listings))
 
 
 def health_check_requires_readiness(service: dict) -> bool:
@@ -594,8 +678,9 @@ def health_check_requires_readiness(service: dict) -> bool:
 def group_members(region: str, group: str, *, deadline: float | None = None) -> dict[str, str]:
     """name -> current action of every instance the regional group `group`
     lists. Raises Unreadable if it cannot be read, or names an instance or
-    an action it cannot be understood to: an empty answer is not an empty
-    group (gcloud lists one as []). With `deadline`, the read is bounded by
+    an action it cannot be understood to (one not in KNOWN_ACTIONS), or an
+    instance twice: an empty answer is not an empty group (gcloud lists one
+    as []). With `deadline`, the read is bounded by
     it (gcloud_json), and one it cuts short raises DeadlineReached."""
     listed = gcloud_json(
         ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],
@@ -603,15 +688,25 @@ def group_members(region: str, group: str, *, deadline: float | None = None) -> 
     )
     if not isinstance(listed, list):
         raise Unreadable(f"the instances of {group} could not be listed")
-    members: dict[str, str] = {}
+    names: list[str] = []
+    actions: list[str] = []
     for entry in listed:
         url = entry.get("instance") if isinstance(entry, dict) else None
         named = _INSTANCE_URL.search(url) if isinstance(url, str) else None
-        action = entry.get("currentAction") if isinstance(entry, dict) else None
-        if named is None or not isinstance(action, str) or not action:
+        if named is None:
             raise Unreadable(f"an instance of {group} names no instance or action")
-        members[named.group("name")] = action
-    return members
+        try:
+            actions.append(one_of(entry.get("currentAction"), KNOWN_ACTIONS))
+        except ValueError:
+            raise Unreadable(f"an instance of {group} names no instance or action") from None
+        names.append(named.group("name"))
+    # One instance listed twice (deleting, then not) is not one instance
+    # under one action.
+    try:
+        unique(names)
+    except ValueError:
+        raise Unreadable(f"{group} lists an instance twice") from None
+    return dict(zip(names, actions))
 
 
 def instances_leaving(groups: dict[str, str], *, deadline: float | None = None) -> set[str]:
@@ -796,31 +891,33 @@ def _capability_tag_digests() -> set[str]:
     token = _access_token()
     deadline = _monotonic() + READ_TIMEOUT_SECONDS
     digests: set[str] = set()
+    names: list[str] = []
     for _page in range(CAPABLE_LISTING_MAX_PAGES):
         url = f"{ARTIFACT_REGISTRY_API}/{tags}?{urllib.parse.urlencode(query)}"
         answer = _get_json(url, token, deadline)
         if not isinstance(answer, dict):
             raise TypeError("the tag listing was not an object")
-        # A page with no tags lists none.
-        listed = answer.get("tags", [])
-        if not isinstance(listed, list):
-            raise TypeError("the tag listing's tags were not a list")
-        for tag in listed:
-            name = tag.get("name") if isinstance(tag, dict) else None
-            version = tag.get("version") if isinstance(tag, dict) else None
-            if not isinstance(name, str) or not isinstance(version, str):
+        # A page with no tags lists none: the API leaves the field out, and
+        # never lists it empty.
+        for tag in members(answer["tags"]) if "tags" in answer else []:
+            if not isinstance(tag, dict):
                 raise TypeError("the tag listing holds an entry that is not a tag")
-            if not name.lower().startswith(prefix.lower()):
+            name, version = tag.get("name"), identity(tag.get("version"))
+            # Text that starts with the filter's prefix, which no blank name does.
+            if not isinstance(name, str) or not name.lower().startswith(prefix.lower()):
                 raise ValueError("the tag listing named a tag outside the filter")
+            names.append(name)
             if (name.startswith(prefix) and version.startswith(versions_of)
                     and _DIGEST.fullmatch(version.removeprefix(versions_of))):
                 digests.add(version.removeprefix(versions_of))
+        # A tag listed twice, on one page or two, is not one tag.
+        unique(names)
+        # The last page names no next one (an empty token is the API's
+        # default); anything else must be a token.
         page_token = answer.get("nextPageToken")
-        if not page_token:
+        if page_token is None or page_token == "":
             return digests
-        if not isinstance(page_token, str):
-            raise TypeError("the tag listing's page token is not a string")
-        query["pageToken"] = page_token
+        query["pageToken"] = identity(page_token)
     raise ValueError(f"the tag listing ran past {CAPABLE_LISTING_MAX_PAGES} pages")
 
 

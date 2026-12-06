@@ -9,40 +9,116 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterable
+from typing import TypeVar
+
+_Key = TypeVar("_Key")
+
+
+# The value rule ------------------------------------------------------------
+#
+# Every reader of a gcloud or aws answer in this directory (and of the file
+# a reconcile pass hands the Route 53 copy) reads the values it acts on by
+# these four checks, so that a value that says nothing is never taken for an
+# absent, empty, healthy or `off` one:
+#
+#   * identity: a name, an address, a type or a location is text that is
+#     not empty and not only whitespace;
+#   * members: a list that says what belongs (a record's values, a GEO
+#     policy's items, a group's interfaces) is a list, and not an empty one.
+#     Where the API leaves out what is not there, a field that is absent is
+#     the empty case, never one that is listed empty;
+#   * unique: a collection keyed by a name (record sets, GEO locations,
+#     instances, regions) lists no name twice, whatever the two entries say;
+#   * one_of: a state or an action is one the reader knows.
+#
+# Each raises ValueError, whose message never carries the value (it can be
+# the balancer's address); the caller says which answer it was, and raises
+# its own error for what it cannot read. tools/malformed_answers.py
+# (value_shapes) makes, from every reader's well-formed answer, every answer
+# one such change away from it, and tools/check_balancer_mutations.py takes
+# each of these checks out of each reader in turn.
+
+
+def identity(value: object) -> str:
+    """A name, an address, a type or a location: text that is not blank."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("a name or value is empty, blank or not text")
+    return value
+
+
+def members(value: object) -> list:
+    """A list that says what belongs: a list, and not an empty one."""
+    if not isinstance(value, list) or not value:
+        raise ValueError("a list of what belongs is empty or not a list")
+    return value
+
+
+def unique(keys: Iterable[_Key]) -> list[_Key]:
+    """The keys of a collection keyed by a name; one listed twice raises."""
+    seen: list[_Key] = []
+    for key in keys:
+        if key in seen:
+            raise ValueError("an entry is listed twice")
+        seen.append(key)
+    return seen
+
+
+def one_of(value: object, known: Iterable[str]) -> str:
+    """A state or an action: one of `known`."""
+    if not isinstance(value, str) or value not in set(known):
+        raise ValueError("a state or action it does not know")
+    return value
+
+
+def _values(value: object) -> list[str]:
+    """A record's or a GEO item's addresses: a list that is not empty, of
+    text that is not blank, none listed twice."""
+    return unique(identity(item) for item in members(value))
 
 
 def record_ips(record: dict) -> list[str]:
-    """Flatten static or GEO rrdatas; reject shapes we cannot safely interpret."""
-    if "routingPolicy" not in record:
-        values = record.get("rrdatas")
-    else:
-        policy = record["routingPolicy"]
-        if not isinstance(policy, dict) or set(policy) - {"geo", "healthCheck", "kind"}:
-            raise ValueError("unsupported DNS routing policy")
-        geo = policy.get("geo")
-        if not isinstance(geo, dict) or not isinstance(geo.get("items"), list):
-            raise ValueError("invalid GEO items")
-        values = []
-        for item in geo["items"]:
-            if not isinstance(item, dict) or not item.get("location"):
-                raise ValueError("invalid GEO item")
-            targets = item.get("healthCheckedTargets")
-            if targets is not None:
-                if (not isinstance(targets, dict)
-                        or set(targets) - {"externalEndpoints", "kind"}
-                        or not isinstance(targets.get("externalEndpoints"), list)):
-                    raise ValueError("invalid GEO external endpoints")
-                values.extend(targets["externalEndpoints"])
-            if "rrdatas" in item:
-                if not isinstance(item["rrdatas"], list):
-                    raise ValueError("invalid GEO item rrdatas")
-                values.extend(item["rrdatas"])
-            elif targets is None:
-                raise ValueError("missing GEO targets")
+    """Flatten static or GEO rrdatas; reject shapes we cannot safely interpret.
 
-    if not isinstance(values, list) or any(not isinstance(ip, str) or not ip for ip in values):
-        raise ValueError("invalid A record rrdatas")
-    return list(values)
+    A static record's rrdatas, and each GEO item's addresses, are a list
+    that is not empty, of addresses that are not blank, none listed twice
+    (_values). A GEO policy lists at least one item, each in a location of
+    its own: a policy that holds no address is not a record that holds none.
+    """
+    if "routingPolicy" not in record:
+        return _values(record.get("rrdatas"))
+    policy = record["routingPolicy"]
+    if not isinstance(policy, dict) or set(policy) - {"geo", "healthCheck", "kind"}:
+        raise ValueError("unsupported DNS routing policy")
+    geo = policy.get("geo")
+    if not isinstance(geo, dict) or not isinstance(geo.get("items"), list):
+        raise ValueError("invalid GEO items")
+    addresses: list[str] = []
+    locations: list[str] = []
+    for item in members(geo["items"]):
+        if not isinstance(item, dict):
+            raise ValueError("invalid GEO item")
+        locations.append(identity(item.get("location")))
+        values: list[object] = []
+        targets = item.get("healthCheckedTargets")
+        if targets is not None:
+            if (not isinstance(targets, dict)
+                    or set(targets) - {"externalEndpoints", "kind"}
+                    or not isinstance(targets.get("externalEndpoints"), list)):
+                raise ValueError("invalid GEO external endpoints")
+            values.extend(targets["externalEndpoints"])
+        if "rrdatas" in item:
+            if not isinstance(item["rrdatas"], list):
+                raise ValueError("invalid GEO item rrdatas")
+            values.extend(item["rrdatas"])
+        elif targets is None:
+            raise ValueError("missing GEO targets")
+        # The API can list an empty rrdatas beside an item's health-checked
+        # targets (_same_dns_record in the reconciler): what the item holds
+        # is both together, and an item that holds no address is not one.
+        addresses.extend(_values(values))
+    unique(locations)
+    return addresses
 
 
 def listed_record(rows: object, name: str, record_type: str) -> dict | None:
@@ -52,10 +128,13 @@ def listed_record(rows: object, name: str, record_type: str) -> dict | None:
     parsed. Every tool here reads a record set through this one rule:
 
       * only a list is a listing, and each of its entries must be a record
-        set: an object whose name and type are strings;
+        set: an object whose name and type are text that is not blank
+        (identity), so that a record set whose name says nothing is never
+        taken for another record;
       * the record set asked for must carry its values: rrdatas a non-empty
-        list of non-empty strings, or, for an A record, a routing policy
-        that record_ips reads;
+        list of addresses or strings that are not blank, none listed twice
+        (_values), or, for an A record, a routing policy that record_ips
+        reads, which holds at least one address;
       * two record sets of that name and type are not one record.
 
     None only for a well-formed listing that names none: gcloud lists an
@@ -67,9 +146,13 @@ def listed_record(rows: object, name: str, record_type: str) -> dict | None:
         raise ValueError("the answer is not a list of record sets")
     found = []
     for row in rows:
-        if not (isinstance(row, dict) and isinstance(row.get("name"), str)
-                and isinstance(row.get("type"), str)):
-            raise ValueError("the answer holds an entry that is not a record set")
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("not an object")
+            identity(row.get("name"))
+            identity(row.get("type"))
+        except ValueError:
+            raise ValueError("the answer holds an entry that is not a record set") from None
         if row["name"] == name and row["type"] == record_type:
             found.append(row)
     if len(found) > 1:
@@ -78,12 +161,13 @@ def listed_record(rows: object, name: str, record_type: str) -> dict | None:
         return None
     record = dict(found[0])
     if record_type == "A" and "routingPolicy" in record:
+        # Raises for a policy that holds no address.
         record_ips(record)
     else:
-        values = record.get("rrdatas")
-        if not (isinstance(values, list) and values
-                and all(isinstance(value, str) and value for value in values)):
-            raise ValueError("it has no list of values")
+        try:
+            _values(record.get("rrdatas"))
+        except ValueError:
+            raise ValueError("it has no list of values") from None
     return record
 
 

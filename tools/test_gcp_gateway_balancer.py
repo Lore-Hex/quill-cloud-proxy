@@ -33,7 +33,7 @@ from unittest import mock
 
 import gcp_gateway_balancer as balancer
 from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_listings,
-                               drain_payloads, leaks)
+                               drain_payloads, leaks, value_shapes)
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPUTE = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
@@ -364,7 +364,7 @@ class ReadTests(ModuleTest):
     def test_a_listing_that_cannot_be_trusted_is_unreadable(self) -> None:
         digest = "sha256:" + "c" * 64
         outside = {"tags": [self.tag("gcp-release-1", digest)]}
-        runaway = {"tags": [], "nextPageToken": "again"}
+        runaway = {"nextPageToken": "again"}
         for name, run, get in (
             ("no token", completed("", 1), None),
             ("empty token", completed("\n"), None),
@@ -412,7 +412,8 @@ class ReadTests(ModuleTest):
 
     def test_every_page_shares_the_one_deadline(self) -> None:
         clock = iter([100.0])
-        pages = [{"tags": [], "nextPageToken": "a"}, {"tags": [], "nextPageToken": "b"}, {"tags": []}]
+        # The API leaves out a page's tags when it has none.
+        pages = [{"nextPageToken": "a"}, {"nextPageToken": "b"}, {}]
         with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
                 mock.patch.object(balancer, "_get_json", side_effect=pages) as get, \
                 mock.patch.object(balancer, "_monotonic", side_effect=lambda: next(clock)):
@@ -680,7 +681,7 @@ class ListingOverHttpTests(unittest.TestCase):
 
     def test_an_answer_over_the_cap_is_refused(self) -> None:
         cap = 64
-        exactly = b'{"tags": []}'.ljust(cap)
+        exactly = b'{}'.ljust(cap)
         with mock.patch.object(balancer, "CAPABLE_LISTING_MAX_BYTES", cap):
             for kind in ("sized", "unsized"):
                 with self.subTest(kind=kind):
@@ -937,6 +938,33 @@ class MembershipTests(unittest.TestCase):
                     "published": self.PUBLISHED, "addresses": ["203.0.113.1", "203.0.113.2"], **changes}
         self.path.write_text(json.dumps(document), encoding="utf-8")
         self.path.chmod(0o600)
+
+    def test_a_file_one_value_away_from_a_good_one_is_refused(self) -> None:
+        """The value rule (malformed_answers.value_shapes): a record or zone
+        that is blank, an address or a drained region that is blank or
+        listed twice, a record listed twice in either order, and addresses
+        listed but none, are refused, never read. What may be empty is: no
+        drains, nothing published, and a record published empty (a policy
+        name whose backup names are deleted)."""
+        good = {"version": 2, "written_at": time.time(), "drained": ["us-east4", "europe-west4"],
+                "published": [*self.PUBLISHED, {"zone": "quillrouter-com", "record": "api.quillrouter.com.",
+                                                "addresses": ["203.0.113.1"]}],
+                "addresses": ["203.0.113.1", "203.0.113.2"]}
+        self.document(**good)
+        self.assertEqual(len(balancer.read_membership().published), 2)
+        for empty in ({"drained": []}, {"published": []},
+                      {"published": [dict(self.PUBLISHED[0], addresses=[])]}):
+            with self.subTest(may_be_empty=empty):
+                self.document(**dict(good, **empty))
+                balancer.read_membership()
+        for label, answer in value_shapes(good, keys={"published": ("zone", "record")},
+                                          may_be_empty=frozenset({"drained", "published", "published[].addresses"})):
+            with self.subTest(value_rule=label):
+                self.document(**answer)
+                with self.assertRaises(ValueError) as raised:
+                    balancer.read_membership()
+                self.assertNotIsInstance(raised.exception, balancer.MembershipAbsent)
+                self.assertNotIn("203.0.113", str(raised.exception))
 
     def test_where_it_is_kept(self) -> None:
         with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/somewhere/m.json", "RUNNER_TEMP": "/runner"}):
@@ -1662,6 +1690,18 @@ class StrictReaderTests(unittest.TestCase):
             cases.append((f"mixed, the backend service: {label}", self.production(state=mixed, backend=answer)))
             cases.append((f"off and held, the backend service: {label}",
                           self.production(state=off, canonical=holding, backend=answer)))
+        # The value rule: a backend service and an address one value away
+        # from well-formed ones (a blank name or group, no backends listed,
+        # a region listed twice, a blank address) refuse the roll.
+        served = service({"us-central1": 1.0, "us-east4": 0.0, "europe-west4": 1.0})
+        for label, answer in value_shapes(served, keys={"backends": ("group",)},
+                                          unread=frozenset({"description", "backends[].balancingMode"})):
+            cases.append((f"mixed, the backend service, the value rule: {label}",
+                          self.production(state=mixed, backend=json.dumps(answer))))
+        for label, answer in value_shapes({"name": balancer.ADDRESS, "address": ADDRESS},
+                                          unread=frozenset({"name"})):
+            cases.append((f"off, the address, the value rule: {label}",
+                          self.production(state=off, address=json.dumps(answer))))
         # A capacity that is not a number is unknown: neither drained nor serving.
         for label, capacity in (("text", "0"), ("true", True), ("false", False), ("null", None),
                                 ("missing", "missing")):
@@ -1682,6 +1722,7 @@ class StrictReaderTests(unittest.TestCase):
                 ("off, held by no record", self.production(state=off, backend="not read")),
                 ("absent setting, held by no record", self.production(backend="not read")),
                 ("mixed, drained", self.production(state=mixed, backend=drained)),
+                ("mixed, drained among others", self.production(state=mixed, backend=json.dumps(served))),
                 ("off and held, drained", self.production(state=off, canonical=holding, backend=drained)),
                 ("mixed, no backends", self.production(state=mixed, backend=json.dumps(
                     {"name": balancer.BACKEND_SERVICE})))):
@@ -1716,6 +1757,26 @@ class StrictReaderTests(unittest.TestCase):
         self.assertEqual(self.read(lambda command: json.dumps([entry()]), balancer.health)[0],
                          {"us-east4": [("e-1", "HEALTHY")]})
         self.assertEqual(self.read(lambda command: "[]", balancer.health)[0], {})
+        # The value rule (malformed_answers.value_shapes): every listing one
+        # value away from a well-formed one is unreadable. A blank state (the
+        # round 7 reviewers' repro) is not one the balancer judges unhealthy;
+        # a region or an instance listed twice is not one listing of it; a
+        # healthStatus that is listed is never empty (the API leaves it out).
+        def member(name: str, zone: str, state: str) -> dict[str, str]:
+            return {"instance": f"{COMPUTE}/zones/{zone}/instances/{name}", "healthState": state}
+
+        good = [entry(status={"healthStatus": [member("e-1", "us-east4-a", "HEALTHY"),
+                                               member("e-2", "us-east4-b", "UNHEALTHY")]}),
+                {"backend": group_url("europe-west4"),
+                 "status": {"healthStatus": [member("e-3", "europe-west4-a", "HEALTHY")]}}]
+        self.assertEqual(self.read(lambda command: json.dumps(good), balancer.health)[0],
+                         {"us-east4": [("e-1", "HEALTHY"), ("e-2", "UNHEALTHY")],
+                          "europe-west4": [("e-3", "HEALTHY")]})
+        for label, answer in value_shapes(good, keys={"": ("backend",), "[].status.healthStatus": ("instance",)},
+                                          enums={"[].status.healthStatus[].healthState": balancer.HEALTH_STATES},
+                                          may_be_empty=frozenset({""})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer), balancer.health))
 
     def test_a_health_check_that_says_nothing_cannot_be_the_readiness_answer(self) -> None:
         backend = service(healthChecks=[HEALTH_CHECK_URL])
@@ -1743,6 +1804,21 @@ class StrictReaderTests(unittest.TestCase):
         for check in (health_check(), health_check(portSpecification=None, proxyHeader=None)):
             self.assertIs(self.read(lambda command: json.dumps(check),
                                     lambda: balancer.health_check_requires_readiness(backend))[0], True)
+        # The value rule: a check one value away from the readiness answer
+        # is unreadable or is not the readiness answer (False, a refusal),
+        # and so is a service whose list of checks is.
+        for label, answer in value_shapes(health_check(), enums={
+                "type": frozenset({"HTTP", "HTTPS", "HTTP2", "TCP", "SSL", "GRPC"}),
+                "httpHealthCheck.proxyHeader": frozenset({"NONE", "PROXY_V1"})}):
+            with self.subTest(value_rule=label):
+                outcome, printed = self.read(lambda command: json.dumps(answer),
+                                             lambda: balancer.health_check_requires_readiness(backend))
+                if outcome is not False:
+                    self.assert_unreadable(outcome, printed)
+        for label, named in value_shapes(backend, keys={}, unread=frozenset({"name", "description", "backends"})):
+            with self.subTest(value_rule_of_the_service=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(health_check()),
+                                                  lambda: balancer.health_check_requires_readiness(named)))
 
     def test_a_group_listing_that_says_nothing_is_not_an_empty_group(self) -> None:
         shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("[null]", "[null]"), ("[1]", "[1]"),
@@ -1759,6 +1835,28 @@ class StrictReaderTests(unittest.TestCase):
                                    lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0], {})
         self.assertEqual(self.read(lambda command: json.dumps([managed("e-1", "NONE")]),
                                    lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0], {"e-1": "NONE"})
+        # The value rule: every listing one value away from a well-formed
+        # one is unreadable. An instance listed deleting and then not (the
+        # round 7 reviewers' repro), or the other way round, is not one
+        # instance under one action; an action the API does not name is not
+        # one whose meaning is known.
+        good = [managed("e-1", "NONE"), managed("e-2", "DELETING")]
+        self.assertEqual(self.read(lambda command: json.dumps(good),
+                                   lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0],
+                         {"e-1": "NONE", "e-2": "DELETING"})
+        for label, answer in value_shapes(good, keys={"": ("instance",)},
+                                          enums={"[].currentAction": balancer.KNOWN_ACTIONS},
+                                          may_be_empty=frozenset({""}),
+                                          unread=frozenset({"[].instanceStatus", "[].name", "[].version"})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer),
+                                                  lambda: balancer.group_members("us-east4", GROUPS["us-east4"])))
+        # Every action the API names is read as it is.
+        for action in sorted(balancer.KNOWN_ACTIONS):
+            with self.subTest(known=action):
+                self.assertEqual(self.read(lambda command: json.dumps([managed("e-1", action)]),
+                                           lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0],
+                                 {"e-1": action})
 
     def test_a_target_proxy_that_says_nothing_does_not_write_the_line(self) -> None:
         import check_gcp_balancer_proxy_header as gate
@@ -1773,6 +1871,13 @@ class StrictReaderTests(unittest.TestCase):
                     self.assert_unreadable(*self.read(lambda command: answer, balancer.require_proxies_write_the_line),
                                            kinds=(balancer.Unreadable, balancer.Refused))
             self.assertIsNone(self.read(lambda command: json.dumps(proxy), balancer.require_proxies_write_the_line)[0])
+            # The value rule: a proxy one value away from ours, a header the
+            # API does not name among them, is unreadable or refused.
+            for label, answer in value_shapes(proxy, enums={"proxyHeader": frozenset({"NONE", "PROXY_V1"})}):
+                with self.subTest(value_rule=label):
+                    self.assert_unreadable(*self.read(lambda command: json.dumps(answer),
+                                                      balancer.require_proxies_write_the_line),
+                                           kinds=(balancer.Unreadable, balancer.Refused))
 
     def test_a_tag_listing_that_says_nothing_names_no_capable_image(self) -> None:
         tags = ReadTests.TAGS
@@ -1805,6 +1910,30 @@ class StrictReaderTests(unittest.TestCase):
             with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
                     mock.patch.object(balancer, "_get_json", return_value=answer):
                 self.assertEqual(balancer.capable_digests(), expected)
+        # The value rule: a page one value away from a well-formed one (a
+        # blank name or version, tags listed but none, a tag listed twice in
+        # either order) is unreadable, never a page of fewer tags.
+        other = {"name": f"{tags}/gcp-proxy-line-2", "version": f"{tags[:-5]}/versions/sha256:{'e' * 64}"}
+        page = {"tags": [good, other]}
+        shapes = [(label, answer) for label, answer in value_shapes(page, keys={"tags": ("name",)})]
+        # A tag listed on one page and again on the next is listed twice too.
+        shapes.append(("a tag on two pages", [{"tags": [good], "nextPageToken": "next"}, {"tags": [good]}]))
+        # The last page names no next one (None, or the API's default "");
+        # a page token that is anything else and not text, or is blank, is
+        # not taken for the last page (the round 7 nit), and not followed.
+        shapes += [(f"a page token {token!r}", {"tags": [good], "nextPageToken": token})
+                   for token in (0, False, [], {}, " \t", 5)]
+        for label, answer in shapes:
+            pages = answer if isinstance(answer, list) else [answer]
+            with self.subTest(value_rule=label), mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", side_effect=pages * balancer.READ_ATTEMPTS), \
+                    self.assertRaises(balancer.Unreadable) as raised:
+                balancer.capable_digests()
+            self.assertFalse(leaks(str(raised.exception)))
+        for token in (None, ""):
+            with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", return_value={"tags": [good, other], "nextPageToken": token}):
+                self.assertEqual(balancer.capable_digests(), {digest, "sha256:" + "e" * 64})
 
     def test_a_capacity_that_reads_back_as_nothing_is_not_set(self) -> None:
         for label, answer in (*NOT_AN_OBJECT, ("no name", json.dumps({"backends": []})),
@@ -1819,6 +1948,20 @@ class StrictReaderTests(unittest.TestCase):
                 return next(describes, answer)
 
             with self.subTest(answer=label):
+                outcome, printed = self.read(answer_for, lambda: balancer.set_capacity("us-east4", 0))
+                self.assert_unreadable(outcome, printed)
+        # The value rule: a read-back one value away from a well-formed one
+        # (a blank name or group, no backends listed, a region listed twice)
+        # is unreadable, never a capacity set.
+        for label, answer in value_shapes(service({"us-east4": 0.0, "europe-west4": 1.0}),
+                                          keys={"backends": ("group",)},
+                                          unread=frozenset({"description", "backends[].balancingMode"})):
+            describes = iter([json.dumps(service({"us-east4": 1.0, "europe-west4": 1.0}))])
+
+            def answer_for(command: list[str], answer: str = json.dumps(answer)) -> str:
+                return "" if "update-backend" in command else next(describes, answer)
+
+            with self.subTest(value_rule=label):
                 outcome, printed = self.read(answer_for, lambda: balancer.set_capacity("us-east4", 0))
                 self.assert_unreadable(outcome, printed)
         # Positive control: one that reads back.

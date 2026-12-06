@@ -40,7 +40,7 @@ MUTATIONS = [
     ("GeoCanonicalTests::test_empty_policy_refused_even_with_zero_minimum", RECONCILER,
      '    if not items:\n', '    if False:\n'),
     ("GeoCanonicalTests::test_empty_policy_refused_even_with_zero_minimum", RECONCILER,
-     '    if not record_ips(desired):', '    if False:'),
+     '    try:\n        record_ips(desired)\n', '    try:\n        pass\n'),
     ("GeoCanonicalTests::test_one_survivor_removes_dead_region_below_minimum", RECONCILER,
      'if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):', 'if not healthy_ips or len(healthy_ips) < MIN_HEALTHY:'),
     ("GeoCanonicalTests::test_flat_to_geo_is_one_change_even_when_membership_matches", RECONCILER,
@@ -97,7 +97,7 @@ MUTATIONS = [
     ("GeoReaderTests::test_unknown_or_malformed_policies_fail_closed", PARSER,
      'raise ValueError("unsupported DNS routing policy")', 'return []'),
     ("GeoReaderTests::test_shell_drain_gate_cannot_mistake_geo_for_empty", PARSER,
-     '                values.extend(targets["externalEndpoints"])', '                pass'),
+     '            values.extend(targets["externalEndpoints"])', '            pass'),
     ("GeoReaderTests::test_shell_drain_gate_fails_on_missing_record", PARSER,
      'raise ValueError(f"expected exactly one A record for {name}")', 'return []'),
     ("GeoReaderTests::test_azure_deploy_refuses_canonical_or_mirror_dns_ownership", "tools/deploy-azure-aci.sh",
@@ -154,7 +154,7 @@ for before, after in (
 
 MUTATIONS.extend([
     ("GeoReaderTests::test_reconciler_reads_flat_and_geo_for_either_name", PARSER,
-     '                values.extend(item["rrdatas"])', '                pass'),
+     '            values.extend(item["rrdatas"])', '            pass'),
     ("GeoReaderTests::test_unknown_or_malformed_policies_fail_closed", PARSER,
      'or set(targets) - {"externalEndpoints", "kind"}', 'or False'),
 ])

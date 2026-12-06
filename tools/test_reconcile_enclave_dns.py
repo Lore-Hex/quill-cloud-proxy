@@ -26,7 +26,7 @@ from unittest import mock
 from cloud_dns_records import listed_record, listed_record_ips, record_ips
 import dns_geo_health
 from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_geo,
-                               cloud_dns_listings, drain_payloads, leaks)
+                               cloud_dns_listings, drain_payloads, leaks, value_shapes)
 
 
 def setUpModule() -> None:
@@ -91,8 +91,12 @@ class GcloudReadTests(unittest.TestCase):
         )
         sleep.assert_called_once_with(0.5)
 
-    def test_persistent_failure_surfaces_the_last_gcloud_error(self) -> None:
-        failed = mock.Mock(returncode=1, stdout="", stderr="backend unavailable")
+    def test_persistent_failure_names_its_exit_status_never_what_gcloud_said(self) -> None:
+        # What gcloud prints for a failed read of a record can quote what
+        # the record holds, the balancer's address included: neither its
+        # stderr nor its stdout is logged or raised.
+        failed = mock.Mock(returncode=1, stdout=f"{SENTINEL}\n", stderr=f"backend unavailable {SENTINEL}")
+        printed = io.StringIO()
         with (
             mock.patch.object(
                 reconciler.subprocess,
@@ -100,9 +104,12 @@ class GcloudReadTests(unittest.TestCase):
                 return_value=failed,
             ),
             mock.patch.object(reconciler.time, "sleep"),
-            self.assertRaisesRegex(RuntimeError, "backend unavailable"),
+            contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed),
+            self.assertRaisesRegex(RuntimeError, "failed after 3 attempts: exit status 1$") as raised,
         ):
             reconciler.gcloud_json(["dns", "record-sets", "list"])
+        self.assertFalse(leaks(str(raised.exception) + printed.getvalue()))
+        self.assertNotIn("backend unavailable", str(raised.exception) + printed.getvalue())
 
     def test_an_empty_answer_is_retried_and_never_read_as_an_empty_list(self) -> None:
         # gcloud lists nothing as []; an empty answer says nothing at all.
@@ -1319,7 +1326,9 @@ class MembershipRecordTests(unittest.TestCase):
             "further ahead": ([marker(NOW + skew + 1)], True),
             "for another set": ([marker(NOW, (CENTRAL,))], True),
             "for a set with one more address": ([marker(NOW, (CENTRAL, EAST, WEST))], True),
-            "two values": ([marker(NOW), marker(NOW)], True),
+            # Two of one value is not a list of values (cloud_dns_records'
+            # value rule): two values are two markers.
+            "two values": ([marker(NOW), marker(NOW - 1)], True),
             "the version before the digest": ([f'"v1 at={NOW}"'], True),
             "no digest": ([f'"v2 at={NOW}"'], True),
             "a short digest": ([f'"v2 at={NOW} set={digest[:15]}"'], True),
@@ -1687,7 +1696,8 @@ class MembershipRecordTests(unittest.TestCase):
             "further ahead": ([marker(NOW + skew + 1)], None),
             "not a marker": (['"v2 at=soon"'], None),
             "the version before the digest": ([f'"v1 at={NOW}"'], None),
-            "two values": ([marker(NOW), marker(NOW)], None),
+            "two values": ([marker(NOW), marker(NOW - 1)], None),
+            "one value twice": ([marker(NOW), marker(NOW)], None),
         }
         for name, (values, age) in cases.items():
             with (
@@ -4046,6 +4056,31 @@ class StrictReaderTests(unittest.TestCase):
         self.assertEqual(self.read(lambda command: json.dumps([{"name": "r.", "type": "TXT", "rrdatas": ["a", "b"]}]),
                                    lambda: reconciler.current_dns_txt("z", "r."))[0], ["a", "b"])
 
+    def test_the_value_rule_refuses_every_value_that_says_nothing(self) -> None:
+        """The four checks every reader reads a value by (cloud_dns_records),
+        each on its own: what it stops raises ValueError, never another
+        error and never with the value, whatever its type."""
+        from cloud_dns_records import identity, members, one_of, unique
+
+        refused = {
+            "identity": [(value,) for value in ("", " ", " \t\n", None, 5, [SENTINEL], {SENTINEL: 1}, b"x")],
+            "members": [(value,) for value in ([], None, "", SENTINEL, {SENTINEL: 1}, (SENTINEL,), 5)],
+            "unique": [([SENTINEL, SENTINEL],), (["a", "b", "a"],), ([("a", "b"), ("a", "b")],)],
+            "one_of": [(value, ("HEALTHY", "UNHEALTHY")) for value in (
+                "", " ", "healthy", "NOT_A_KNOWN_VALUE", None, 5, ["HEALTHY"], {"HEALTHY": 1}, ("HEALTHY",))],
+        }
+        checks = {"identity": identity, "members": members, "unique": unique, "one_of": one_of}
+        for name, cases in refused.items():
+            for args in cases:
+                with self.subTest(check=name, args=repr(args)[:40]), self.assertRaises(ValueError) as raised:
+                    checks[name](*args)
+                self.assertFalse(leaks(str(raised.exception)))
+        # Positive controls: what each lets through, as it was given.
+        self.assertEqual(identity(" a "), " a ")
+        self.assertEqual(members([0]), [0])
+        self.assertEqual(unique(iter(["a", "b"])), ["a", "b"])
+        self.assertEqual(one_of("HEALTHY", ("HEALTHY", "UNHEALTHY")), "HEALTHY")
+
     def test_the_shared_rule_and_the_drain_gates_cli_refuse_what_says_nothing(self) -> None:
         # cloud_dns_records.listed_record, which every tool here reads a
         # record set by, and listed_record_ips (wait-canonical-drained.sh).
@@ -4183,6 +4218,20 @@ class StrictReaderTests(unittest.TestCase):
                  [{"name": "i", "zone": "us-central1-a", "region": "us-central1", "ip": self.A}])):
             with self.subTest(well_formed=answer):
                 self.assertEqual(self.read(lambda command: answer, reconciler.discover_instances)[0], fleet)
+        # The value rule: every listing one value away from a well-formed
+        # one (a blank name, zone or address, interfaces or access configs
+        # listed but none, an instance listed twice in either order) is
+        # unreadable, never an instance left out. Every interface is read,
+        # the one after the first address too (the round 7 nit).
+        good = [instance(name="i-1"), instance(name="i-2", networkInterfaces=[
+            {"accessConfigs": [{"natIP": self.A}]}, {"accessConfigs": [{"natIP": "203.0.113.6"}]}])]
+        self.assertEqual([vm["ip"] for vm in self.read(lambda command: json.dumps(good),
+                                                       reconciler.discover_instances)[0]], [SENTINEL, self.A])
+        for label, answer in value_shapes(good, keys={"": ("name",), "[].networkInterfaces": (),
+                                                      "[].networkInterfaces[].accessConfigs": ()},
+                                          may_be_empty=frozenset({""})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer), reconciler.discover_instances))
 
     def test_a_managed_zone_that_says_nothing_refuses_geo(self) -> None:
         shapes = [*NOT_AN_OBJECT, ("an object without visibility", "{}")]
@@ -4197,6 +4246,14 @@ class StrictReaderTests(unittest.TestCase):
                                        kinds=(RuntimeError, ValueError))
         public = json.dumps({"visibility": "public", "dnssecConfig": {"state": "off"}})
         self.assertIsNone(self.read(lambda command: public, lambda: reconciler.verify_geo_zones([]))[0])
+        # The value rule: a visibility or a DNSSEC state that is blank, or
+        # one the API does not name, refuses GEO.
+        for label, answer in value_shapes(json.loads(public), enums={
+                "visibility": frozenset({"public", "private"}), "dnssecConfig.state": frozenset({"on", "off", "transfer"})}):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer),
+                                                  lambda: reconciler.verify_geo_zones([])),
+                                       kinds=(RuntimeError, ValueError))
 
     def test_a_template_or_an_image_that_says_nothing_is_a_refusal(self) -> None:
         digest = "sha256:" + "c" * 64
@@ -4246,6 +4303,32 @@ class StrictReaderTests(unittest.TestCase):
             image = json.dumps({"image_summary": {"digest": digest}})
             self.assertEqual(self.read(answers(by_tag, image),
                                        lambda: reconciler.rollback_template_refusals([backend]))[0], [])
+            # The value rule: a listing one value away from a well-formed
+            # one (a blank name, key or image, no template or no item, a
+            # template or a key listed twice in either order) is a refusal
+            # that names no template it could not read (the round 7 should-fix).
+            # The image describe answers as if any reference it were asked
+            # about were capable, so that only the reader's own check refuses
+            # a blank one (never asking gcloud about it).
+            # Another item, whose value (which the reader does not read) the
+            # API may leave out: only its key is the reader's.
+            items = [{"key": "enable-oslogin"},
+                     {"key": "tee-image-reference", "value": f"registry.example/enclave@{digest}"}]
+            good = [template(name="quill-enclave-tpl-useast4-002", properties={"metadata": {"items": items}}),
+                    template(properties={"metadata": {"items": items}})]
+            self.assertEqual(self.read(answers(json.dumps(good), image),
+                                       lambda: reconciler.rollback_template_refusals([backend]))[0], [])
+            for label, answer in value_shapes(good, keys={"": ("name",), "[].properties.metadata.items": ("key",)}):
+                with self.subTest(value_rule=label):
+                    outcome, printed = self.read(answers(json.dumps(answer), image),
+                                                 lambda: reconciler.rollback_template_refusals([backend]))
+                    self.assertTrue(outcome and not isinstance(outcome, BaseException), outcome)
+                    self.assertFalse(leaks(str(outcome) + printed))
+            # A name that is not one of the region's templates is not said.
+            named = [template(name=SENTINEL), template()]
+            outcome, printed = self.read(answers(json.dumps(named)),
+                                         lambda: reconciler.rollback_template_refusals([backend]))
+            self.assertEqual(outcome, ["us-east4: the instance template listing could not be understood"])
 
     def test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten(self) -> None:
         writes: list[list[str]] = []
@@ -4279,6 +4362,29 @@ class StrictReaderTests(unittest.TestCase):
                                         lambda: reconciler.provision_confidential_challenge_delegation(apply=True))[0])
             self.assertEqual(writes, [])
 
+    def test_the_round_7_reviewers_repros(self) -> None:
+        """Each as the reviewers ran it, through the real readers: once read
+        as off with no drains, as a canonical record without the balancer,
+        or with what the record held in the error."""
+        payload = '"v3;balancer=only;us-east4=operator"'
+        for label, rows in (("an empty drain name", [{"name": "", "type": "TXT", "rrdatas": [payload]}]),
+                            ("an empty drain type", [{"name": reconciler.DRAIN_RECORD, "type": "",
+                                                      "rrdatas": [payload]}])):
+            with self.subTest(label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(rows), reconciler.persistent_drains))
+        # An empty GEO policy under off: drains still follow the balancer.
+        geo = json.dumps([{"name": reconciler.RECORD, "type": "A", "routingPolicy": {"geo": {"items": []}}}])
+        with mock.patch.object(reconciler.balancer, "address", return_value="198.51.100.7"):
+            engaged, printed = self.read(lambda command: geo, lambda: reconciler.balancer_engaged("off"))
+        self.assertIs(engaged, True, printed)
+        # Drain entries that are not drains, read before the balancer's
+        # address is known: nothing raised or printed says what they hold.
+        for payload in (f"v2;{SENTINEL}", f"v2;{SENTINEL}=operator", f"v2;us-east4={SENTINEL}", f"v1;{SENTINEL}"):
+            raw = json.dumps([{"name": reconciler.DRAIN_RECORD, "type": "TXT", "rrdatas": [json.dumps(payload)]}])
+            with self.subTest(payload=payload.replace(SENTINEL, "<sentinel>")):
+                self.assert_unreadable(*self.read(lambda command: raw,
+                                                  lambda: reconciler._without_the_address(reconciler.persistent_drains)))
+
     def test_a_change_answer_that_says_nothing_is_no_change(self) -> None:
         def sent(body: str) -> Callable[..., object]:
             return lambda request, timeout: contextlib.nullcontext(io.BytesIO(body.encode()))
@@ -4286,8 +4392,9 @@ class StrictReaderTests(unittest.TestCase):
         # A change request's answer that is not JSON at all fails as the
         # transport does; one that is JSON must name the change.
         shapes = [(label, answer) for label, answer in NOT_AN_OBJECT if answer not in dict(NOTHING).values()]
-        shapes += [("no change ID", "{}"), ("an ID that is not text", json.dumps({"id": 5})),
-                   ("an empty ID", json.dumps({"id": ""}))]
+        shapes += [("no change ID", "{}"), ("an ID that is not text", json.dumps({"id": 5}))]
+        # The value rule: an ID that is blank names no change.
+        shapes += [(label, json.dumps(answer)) for label, answer in value_shapes({"id": "7"})]
         token = subprocess.CompletedProcess(["gcloud"], 0, "token\n", "")
         for label, answer in shapes:
             with self.subTest(answer=label), \
