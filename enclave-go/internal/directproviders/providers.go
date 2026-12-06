@@ -104,12 +104,6 @@ func All() []Spec {
 	return result
 }
 
-// GCP includes providers enabled only on the GCP billing plane. Their keys
-// are not part of AWS bootstrap or the Azure sealed bundle.
-func GCP() []Spec {
-	return append(All(), Spec{Provider: "juice", BaseURL: "https://api.tryjuice.ai/v1", MediaOnly: true, SecretEnv: "QUILL_JUICE_SECRET", SecretName: "trustedrouter-juice-api-key", SecretLabel: "Juice design key"})
-}
-
 // Lookup resolves only an exact canonical provider slug.
 func Lookup(provider string) (Spec, bool) {
 	spec, ok := byProvider[provider]
