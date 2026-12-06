@@ -384,7 +384,8 @@ func TestReplaceSSEDataDropsOtherDataLines(t *testing.T) {
 	}
 	hidden, hiddenResult := relayHidden(t, strings.NewReader(stream), true)
 	assertCanonicalSSE(t, hidden)
-	if strings.Contains(hidden, "price_tier") || publicResult.Usage.PriceTierInputTokens != 9 {
+	if strings.Contains(hidden, "price_tier") || publicResult.Usage.PriceTierInputTokens != 9 ||
+		!strings.Contains(hidden, "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"type\":\"message_delta\",\"usage\":{\"output_tokens\":10}}\n\n") {
 		t.Fatalf("hidden stream:\n%s\nusage %+v", hidden, publicResult.Usage)
 	}
 	assertSameSettlement(t, hiddenResult, publicResult)
@@ -409,23 +410,35 @@ func TestNeutralAnthropicErrorStandardTypes(t *testing.T) {
 	}
 }
 
-// Hiding adds no allocation per relayed event: a canonical block with nothing
-// to remove is written as received.
-func TestRelayAnthropicStreamHiddenAddsNoPerEventAllocations(t *testing.T) {
-	blocks := strings.SplitAfter(upstreamIdentityStream, "\n\n")
-	stream := func(deltas int) string {
-		return blocks[0] + strings.Repeat(blocks[1], deltas) + strings.Join(blocks[2:], "")
-	}
-	allocs := func(s string, hide bool) float64 {
-		return testing.AllocsPerRun(20, func() {
-			if _, err := RelayAnthropicStreamWithOptions(strings.NewReader(s), io.Discard, "msg_gateway", "private/proxy-model", AnthropicRelayOptions{HideUpstreamIdentity: hide}); err != nil {
-				t.Fatal(err)
+// A hidden route's own work on a plain, canonical block with nothing to
+// remove allocates nothing: the block is relayed as received. This measures
+// only that work, after the parse both routes share, so it is exact under
+// the race detector too; messages_alloc_norace_test.go measures whole
+// streams.
+func TestHiddenRelayBlockAllocatesNothingForCanonicalBlocks(t *testing.T) {
+	blocks := strings.Split(strings.TrimSuffix(leadingPingStream, "\n\n"), "\n\n")
+	for _, block := range blocks[2:] { // every frame after message_start
+		raw := []byte(block)
+		name, data := parseSSEBlock(raw)
+		for _, wantOut := range []bool{true, false} {
+			var out []byte
+			allocs := testing.AllocsPerRun(100, func() {
+				var err error
+				if _, out, err = hiddenRelayBlock(raw, name, data, false, wantOut, "msg_gateway", "private/proxy-model"); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 || wantOut && string(out) != block {
+				t.Fatalf("%s: %.1f allocations, relayed %q", name, allocs, out)
 			}
-		})
+		}
 	}
-	extra := func(deltas int) float64 { return allocs(stream(deltas), true) - allocs(stream(deltas), false) }
-	if few, many := extra(20), extra(220); many-few > 2 {
-		t.Fatalf("hiding costs %.0f allocations over 20 events and %.0f over 220", few, many)
+	ping := []byte(blocks[0])
+	name, data := parseSSEBlock(ping)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = hiddenRelayBlock(ping, name, data, false, true, "msg_gateway", "private/proxy-model")
+	}); allocs != 0 {
+		t.Fatalf("ping: %.1f allocations", allocs)
 	}
 }
 
