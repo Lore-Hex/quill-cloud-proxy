@@ -17,6 +17,8 @@ const DesignEndpoint = DesignModel + "@juice/prepaid"
 
 var designID = regexp.MustCompile(`^design_[a-f0-9]{64}$`)
 
+func ValidDesignID(id string) bool { return designID.MatchString(id) }
+
 type DesignPurchase struct {
 	ID              string `json:"id"`
 	AuthorizationID string `json:"authorization_id"`
@@ -34,7 +36,7 @@ type DesignPurchase struct {
 }
 
 func (j *DesignPurchase) validate() error {
-	if j == nil || !designID.MatchString(j.ID) || j.ID != designPurchaseID(j.AuthorizationID) || j.WorkspaceID == "" ||
+	if j == nil || !ValidDesignID(j.ID) || j.ID != designPurchaseID(j.AuthorizationID) || j.WorkspaceID == "" ||
 		j.KeyHash == "" || j.AuthorizationID == "" || j.Tariff != "juice-1:retail-v1" || j.Held != design.JobHoldMicroUSD || j.Cost < 0 || j.Cost > j.Held {
 		return errors.New("invalid design purchase identity or tariff")
 	}
@@ -104,7 +106,7 @@ func (c *Client) PurchaseDesign(ctx context.Context, bearer, key, fingerprint st
 }
 
 func (c *Client) LookupDesign(ctx context.Context, bearer, id string) (*DesignPurchase, error) {
-	if !designID.MatchString(id) {
+	if !ValidDesignID(id) {
 		return nil, errors.New("invalid design id")
 	}
 	lookup, err := c.beforeCredentialCheck(ctx, bearer)

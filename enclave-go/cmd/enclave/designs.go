@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,7 +19,6 @@ import (
 )
 
 var juiceGateway *design.Juice
-var designPathID = regexp.MustCompile(`^design_[a-f0-9]{64}$`)
 
 type designRequest struct {
 	Model  string `json:"model"`
@@ -40,7 +38,7 @@ func writeDesignJSON(w io.Writer, status int, value any) {
 func designStatus(j *trustedrouter.DesignPurchase) map[string]any {
 	status := j.Status
 	switch status {
-	case "submitting", "settle_due", "refund_due":
+	case "reserved", "submitting", "settle_due", "refund_due":
 		status = "pending"
 	}
 	out := map[string]any{"id": j.ID, "model": trustedrouter.DesignModel, "status": status, "polling_url": "/v1/designs/" + j.ID}
@@ -64,9 +62,9 @@ func maybeServeDesign(ctx context.Context, w io.Writer, method, path string, bod
 		dec := json.NewDecoder(bytes.NewReader(body))
 		dec.DisallowUnknownFields()
 		if len(body) > 192<<10 || !utf8.Valid(body) || dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF ||
-			req.Model != trustedrouter.DesignModel || strings.TrimSpace(req.Prompt) == "" || utf8.RuneCountInString(req.Prompt) > 32000 ||
+			req.Model != trustedrouter.DesignModel || !design.ValidPrompt(req.Prompt) ||
 			key == "" || repeated {
-			writeOpenAIError(w, 400, "Supply one Idempotency-Key, the Juice model, and a nonempty prompt up to 32000 characters.", "invalid_request_error", "invalid_design_request", "")
+			writeOpenAIError(w, 400, fmt.Sprintf("Supply one Idempotency-Key, the Juice model, and a nonempty prompt up to %d characters.", design.MaxPromptCharacters), "invalid_request_error", "invalid_design_request", "")
 			return true
 		}
 		job, err := control.PurchaseDesign(ctx, bearer, key, paidJobFingerprint(bearer, req))
@@ -91,7 +89,7 @@ func maybeServeDesign(ctx context.Context, w io.Writer, method, path string, bod
 	}
 	suffix := strings.TrimPrefix(path, "/v1/designs/")
 	id, part, hasPart := strings.Cut(suffix, "/")
-	if method != http.MethodGet || !designPathID.MatchString(id) || (hasPart && part != "artifacts") {
+	if method != http.MethodGet || !trustedrouter.ValidDesignID(id) || (hasPart && part != "artifacts") {
 		writeError(w, 404, "design route not found")
 		return true
 	}
