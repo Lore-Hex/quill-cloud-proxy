@@ -953,3 +953,152 @@ func TestUsageCacheNestedBreakpointsEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// A breakpoint is counted where the enclave forwards it. A system block's
+// cache_control reaches the provider from chat (promoted to block form) and
+// from native Messages, so it is counted. A tool definition's does not: both
+// decoders build AnthropicTool from the name, description and input schema
+// alone, so the body sent upstream carries no marker, and usage.cache must
+// not report an explicit breakpoint the provider never saw. If tool markers
+// are ever forwarded, cacheHintsForRequest must count them, and this test
+// says so by failing.
+func TestCacheHintsCountSystemBreakpointsAndNoUnforwardedToolBreakpoints(t *testing.T) {
+	const model = "anthropic/claude-sonnet-test"
+	marker := func(on bool) string {
+		if on {
+			return `,"cache_control":{"type":"ephemeral","ttl":"1h"}`
+		}
+		return ""
+	}
+	build := map[string]func(t *testing.T, system, tool bool) (*types.OpenAIChatRequest, *types.AnthropicMessagesRequest){
+		"chat": func(t *testing.T, system, tool bool) (*types.OpenAIChatRequest, *types.AnthropicMessagesRequest) {
+			req := chatRequestFromJSON(t, fmt.Sprintf(`{"model":%q,"messages":[{"role":"system","content":[{"type":"text","text":"policy"%s}]},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","description":"d","parameters":{"type":"object","properties":{}}}%s}]}`, model, marker(system), marker(tool)))
+			anthropicReq, err := adapter.ToAnthropic(req, model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return req, anthropicReq
+		},
+		"messages": func(t *testing.T, system, tool bool) (*types.OpenAIChatRequest, *types.AnthropicMessagesRequest) {
+			var native adapter.AnthropicNativeRequest
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":32,"system":[{"type":"text","text":"policy"%s}],"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","description":"d","input_schema":{"type":"object","properties":{}}%s}]}`, model, marker(system), marker(tool))
+			if err := json.Unmarshal([]byte(body), &native); err != nil {
+				t.Fatal(err)
+			}
+			anthropicReq, err := adapter.MessagesToAnthropic(&native)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return adapter.MessagesToChatShim(&native), anthropicReq
+		},
+	}
+	for route, request := range build {
+		for _, system := range []bool{false, true} {
+			for _, tool := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/system=%t/tool=%t", route, system, tool), func(t *testing.T) {
+					req, anthropicReq := request(t, system, tool)
+					if len(anthropicReq.Tools) != 1 || anthropicReq.Tools[0].Name != "lookup" {
+						t.Fatalf("tools = %+v", anthropicReq.Tools)
+					}
+					upstream, err := json.Marshal(anthropicReq)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The marker goes upstream exactly when the system block has one.
+					if sent := bytes.Contains(upstream, []byte(`"cache_control"`)); sent != system {
+						t.Fatalf("cache_control sent upstream = %t, want %t: %s", sent, system, upstream)
+					}
+					hints := cacheHintsForRequest(req, anthropicReq, nil, cacheInfoNow)
+					wantTTL := cacheTTLNone
+					if system {
+						wantTTL = cacheTTL1h
+					}
+					if hints.HasBreakpoints != system || hints.TTLSeconds != wantTTL {
+						t.Fatalf("hints = %+v, want breakpoints=%t ttl=%d", hints, system, wantTTL)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A streaming /v1/responses reply carries usage.cache on its terminal event,
+// whichever one it is: response.completed, or response.incomplete when the
+// model stopped at the output limit. The display hook needs no settlement,
+// and a hidden route's terminal shows cache reads only.
+func TestResponsesStreamTerminalCarriesUsageCache(t *testing.T) {
+	const start = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_cache","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":14,"cache_creation_input_tokens":2000,"cache_read_input_tokens":6081,"output_tokens":1}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+`
+	oneHour := cacheRequestHints{HasBreakpoints: true, TTLSeconds: cacheTTL1h, Started: cacheInfoNow}
+	for _, tc := range []struct {
+		name, stopReason, terminal string
+		usage                      string
+		hide                       bool
+		want                       map[string]any
+	}{
+		{"completed", "end_turn", "response.completed", `,"usage":{"output_tokens":6}`, false, map[string]any{
+			"status": "hit_and_write", "cached_tokens": float64(6081), "cache_write_tokens": float64(2000), "mode": "explicit", "best_effort": false,
+			"ttl_seconds": float64(cacheTTL1h), "ttl_source": "request", "estimated_expires_at": "2026-12-05T16:00:00Z",
+		}},
+		{"completed, no terminal usage", "end_turn", "response.completed", "", false, map[string]any{
+			"status": "hit_and_write", "cached_tokens": float64(6081), "cache_write_tokens": float64(2000), "mode": "explicit", "best_effort": false,
+			"ttl_seconds": float64(cacheTTL1h), "ttl_source": "request", "estimated_expires_at": "2026-12-05T16:00:00Z",
+		}},
+		{"incomplete at the output limit", "max_tokens", "response.incomplete", `,"usage":{"output_tokens":6}`, false, map[string]any{
+			"status": "hit_and_write", "cached_tokens": float64(6081), "cache_write_tokens": float64(2000), "mode": "explicit", "best_effort": false,
+			"ttl_seconds": float64(cacheTTL1h), "ttl_source": "request", "estimated_expires_at": "2026-12-05T16:00:00Z",
+		}},
+		{"hidden route", "end_turn", "response.completed", `,"usage":{"output_tokens":6}`, true, map[string]any{"status": "hit", "cached_tokens": float64(6081)}},
+		{"hidden route, incomplete", "max_tokens", "response.incomplete", `,"usage":{"output_tokens":6}`, true, map[string]any{"status": "hit", "cached_tokens": float64(6081)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := start + fmt.Sprintf(`event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":%q,"stop_sequence":null}%s}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`, tc.stopReason, tc.usage)
+			hints := oneHour
+			hints.HideRoute = tc.hide
+			control := withCacheInfo(nil, "responses", hints, func() string { return "anthropic/claude-sonnet-test" })
+			var out bytes.Buffer
+			if _, err := adapter.TransformResponsesStreamControlled(strings.NewReader(stream), &out, "resp_cache", "anthropic/claude-sonnet-test", 14, nil, nil, nil, control); err != nil {
+				t.Fatal(err)
+			}
+			var terminals []map[string]any
+			for _, line := range strings.Split(out.String(), "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				var event map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
+					t.Fatal(err)
+				}
+				switch event["type"] {
+				case "response.completed", "response.incomplete", "response.failed":
+					terminals = append(terminals, event)
+				}
+			}
+			if len(terminals) != 1 || terminals[0]["type"] != tc.terminal {
+				t.Fatalf("terminal events = %v: %s", terminals, out.String())
+			}
+			response, _ := terminals[0]["response"].(map[string]any)
+			usage, _ := response["usage"].(map[string]any)
+			if cache, _ := usage["cache"].(map[string]any); !reflect.DeepEqual(cache, tc.want) {
+				t.Fatalf("%s usage.cache = %v, want %v", tc.terminal, usage["cache"], tc.want)
+			}
+			if usage["input_tokens"] == nil || usage["output_tokens"] == nil {
+				t.Fatalf("terminal usage lost its token counts: %v", usage)
+			}
+			if tc.hide && (strings.Contains(out.String(), "cache_write_tokens") || strings.Contains(out.String(), "cache_creation")) {
+				t.Fatalf("hidden route leaked cache writes: %s", out.String())
+			}
+		})
+	}
+}
