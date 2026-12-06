@@ -11,6 +11,30 @@ spec.loader.exec_module(dns)
 
 
 class TrustedDNSTests(unittest.TestCase):
+    def test_verified_requires_its_own_attestation_and_rejection_probe(self):
+        host = "api.verified.trustedrouter.com"
+        with (mock.patch.object(dns, "API_HOST", "api.trustedrouter.com"),
+              mock.patch.object(dns, "attest", side_effect=lambda ip, *a, **kw: ip == "34.1.1.1") as probes,
+              mock.patch.object(dns, "reconcile_dns_record") as publish):
+            dns.reconcile_verified([{"ip":"34.1.1.1"}, {"ip":"34.2.2.2"}], "signed", apply=True)
+        self.assertEqual(probes.call_count, 2)
+        for call in probes.call_args_list:
+            self.assertEqual(call.args[1], "signed")
+            self.assertEqual(call.kwargs, {"api_host":host, "confidential_host":host})
+        publish.assert_called_once_with("trustedrouter-com", host+".", ["34.1.1.1"], apply=True, label="verified-only")
+
+    def test_verified_zero_capacity_withdraws_only_the_verified_record(self):
+        with (mock.patch.object(dns, "API_HOST", "api.trustedrouter.com"),
+              mock.patch.object(dns, "current_dns_ips", return_value=["34.1.1.1"]),
+              mock.patch.object(dns, "_check_pinned_drains") as guard,
+              mock.patch.object(dns.subprocess, "run") as run):
+            dns.reconcile_verified([], "signed", apply=True)
+        guard.assert_called_once()
+        self.assertEqual(run.call_args.args[0][3:5], ["delete", "api.verified.trustedrouter.com."])
+        condition = iam.required_binding(verified_api=True)["condition"]["expression"]
+        self.assertEqual(condition.count("/TXT'"), 1)
+        self.assertIn("/rrsets/_acme-challenge.api.verified.trustedrouter.com./TXT'", condition)
+
     def test_failed_mirror_proof_excludes_address_from_every_publication(self):
         fleet = [{"ip":"34.1.1.1"}, {"ip":"34.2.2.2"}]
         def probe(ip, digest, *, api_host, confidential_host):

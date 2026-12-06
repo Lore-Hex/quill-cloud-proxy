@@ -10,6 +10,17 @@ import (
 type confidentialOnlyKey struct{}
 type requestFloorKey struct{}
 
+// Use the established tier on the authorization wire during mixed-version
+// rollouts. Do not alter the caller's request, which is used for receipts.
+func authorizationProvider(p *qtypes.ProviderRouting) *qtypes.ProviderRouting {
+	if p == nil || !strings.EqualFold(strings.TrimSpace(p.MinPrivacy), "verified") {
+		return p
+	}
+	copy := *p
+	copy.MinPrivacy = "confidential"
+	return &copy
+}
+
 // WithRequestPrivacy carries the strongest requested floor through subcalls,
 // even when a dispatcher constructs a fresh request or chooses a fallback.
 func WithRequestPrivacy(ctx context.Context, model string, models []string, provider *qtypes.ProviderRouting) context.Context {
@@ -22,7 +33,7 @@ func WithRequestPrivacy(ctx context.Context, model string, models []string, prov
 		switch strings.ToLower(strings.TrimSpace(provider.MinPrivacy)) {
 		case "trusted":
 			floor = "trusted"
-		case "confidential", "e2e", "e2ee", "max", "maximum":
+		case "verified", "confidential", "e2e", "e2ee", "max", "maximum":
 			floor = "confidential"
 		}
 	}
@@ -83,11 +94,11 @@ func ValidateHostRouting(ctx context.Context, provider *qtypes.ProviderRouting) 
 }
 
 func ValidateConfidentialRouting(provider *qtypes.ProviderRouting) *ControlPlaneError {
-	if provider == nil || provider.MinPrivacy != "confidential" {
+	if provider == nil || (provider.MinPrivacy != "confidential" && provider.MinPrivacy != "verified") {
 		return &ControlPlaneError{
 			StatusCode: 400,
 			Type:       "confidential_privacy_required",
-			Message:    `This hostname requires provider.min_privacy="confidential". No ordinary provider fallback is permitted.`,
+			Message:    `This hostname requires provider.min_privacy="verified" or "confidential". No ordinary provider fallback is permitted.`,
 		}
 	}
 	return nil

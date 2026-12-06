@@ -23,7 +23,7 @@ func TestConfidentialHosts(t *testing.T) {
 func TestWithConfidentialAliases(t *testing.T) {
 	configured := "api.trustedrouter.com,api.quillrouter.com,api.allyrouter.com,api.uptimerouter.com,api-us-central1.quillrouter.com"
 	got := WithConfidentialAliases(configured)
-	if !strings.HasPrefix(got, configured+",") || len(strings.Split(got, ",")) != 13 {
+	if !strings.HasPrefix(got, configured+",") || len(strings.Split(got, ",")) != 14 || !strings.Contains(got, ","+verifiedHost) {
 		t.Fatalf("unexpected certificate names: %s", got)
 	}
 	if WithConfidentialAliases(got) != got {
@@ -55,7 +55,7 @@ func TestChallengeDelegations(t *testing.T) {
 func TestNyteAPIAliases(t *testing.T) {
 	configured := "api.trustedrouter.com,api.nytokenexchange.com"
 	got := WithConfidentialAliases(configured)
-	if got != configured+",api.confidential.trustedrouter.com,api.trusted.trustedrouter.com,api.confidential.nytokenexchange.com,api.trusted.nytokenexchange.com" {
+	if got != configured+",api.confidential.trustedrouter.com,api.trusted.trustedrouter.com,api.confidential.nytokenexchange.com,api.trusted.nytokenexchange.com,"+verifiedHost {
 		t.Fatalf("NYTE certificate aliases: %s", got)
 	}
 	if Confidential("api.nytokenexchange.com") || Confidential("api.confidential.nytokenexchange.com.evil") {

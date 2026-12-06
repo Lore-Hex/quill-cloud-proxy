@@ -967,7 +967,7 @@ func chatAuthorizeBody(c *Client, lookupHash, idempotencyKey string, minted bool
 		body["allow_fallbacks"] = *req.AllowFallbacks
 	}
 	if req.Provider != nil {
-		body["provider"] = req.Provider
+		body["provider"] = authorizationProvider(req.Provider)
 	}
 	if len(req.RequestedParameters) > 0 {
 		body["requested_parameters"] = req.RequestedParameters
@@ -1227,7 +1227,7 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 	}
 	markIdempotencyKeySource(body, minted)
 	if req.Provider != nil {
-		body["provider"] = req.Provider
+		body["provider"] = authorizationProvider(req.Provider)
 	}
 	if req.User != "" {
 		body["user"] = req.User
