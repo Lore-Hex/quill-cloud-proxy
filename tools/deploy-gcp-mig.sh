@@ -694,7 +694,9 @@ if [ "$mig_exists" = 1 ]; then
     exit 1
   fi
   # Refuses when the balancer is published and still sends this region
-  # callers. With the reconciler's setting off it reads the setting and stops.
+  # callers. With the reconciler's setting off it reads the setting, the
+  # balancer's address and the canonical records, and stops there once no
+  # record holds the address (until then callers still reach the balancer).
   python3 "${SCRIPT_DIR}/gcp_gateway_balancer.py" preroll "$REGION" || exit 1
 fi
 

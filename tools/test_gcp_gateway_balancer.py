@@ -76,6 +76,10 @@ class FakeGcloud:
         self.capacities = {region: 1.0 for region in GROUPS} if capacities is None else dict(capacities)
         self.commands: list[list[str]] = []
         self.state_values: list[str] = []
+        # The canonical A records: name -> record set (rrdatas, or a routing policy).
+        self.a_records: dict[str, dict] = {}
+        # When set, every A list answers this instead (an answer that is not a list).
+        self.a_list_answer: object = None
         self.fail: dict[str, int] = {}
         self.update_takes_effect = True
         self.conflicts = 0
@@ -100,6 +104,12 @@ class FakeGcloud:
             if self.update_takes_effect:
                 self.capacities[region] = float(value)
             return completed("")
+        if "dns record-sets list" in words and command[command.index("--type") + 1] == "A":
+            if self.a_list_answer is not None:
+                return completed(self.a_list_answer)
+            name = command[command.index("--name") + 1]
+            record = self.a_records.get(name)
+            return completed([{"name": name, "type": "A", **record}] if record is not None else [])
         if "dns record-sets list" in words:
             rows = [{"name": balancer.STATE_RECORD, "type": "TXT", "rrdatas": self.state_values}]
             return completed(rows if self.state_values else [])
@@ -1105,10 +1115,49 @@ class PrerollTests(ModuleTest):
             code = balancer.main(["preroll", region])
         return code, err.getvalue()
 
-    def test_with_the_setting_off_it_reads_the_setting_and_nothing_else(self) -> None:
+    def test_with_the_setting_off_it_reads_the_setting_and_the_canonical_records_and_nothing_else(self) -> None:
+        self.gcloud.a_records = {"api.trustedrouter.com.": {"rrdatas": ["203.0.113.1", "203.0.113.2"]}}
         self.assertEqual(self.run_preroll(), (0, ""))
-        self.assertEqual(len(self.gcloud.commands), 1)
-        self.assertIn("record-sets", self.gcloud.commands[0])
+        tail = ["--project", "quill-cloud-proxy", "--format=json"]
+        self.assertEqual(self.gcloud.commands, [
+            ["gcloud", "dns", "record-sets", "list", "--zone", "trustedrouter-com", "--name",
+             balancer.STATE_RECORD, "--type", "TXT", *tail],
+            ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS, "--global", *tail],
+            ["gcloud", "dns", "record-sets", "list", "--zone", "trustedrouter-com", "--name",
+             "api.trustedrouter.com.", "--type", "A", *tail],
+            ["gcloud", "dns", "record-sets", "list", "--zone", "quillrouter-com", "--name",
+             "api.quillrouter.com.", "--type", "A", *tail],
+        ])
+
+    def test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0(self) -> None:
+        # The way back is not finished: callers still reach the balancer.
+        for name, record in (("api.trustedrouter.com.", {"rrdatas": [ADDRESS]}),
+                             ("api.quillrouter.com.", {"rrdatas": ["203.0.113.1", ADDRESS]}),
+                             ("api.trustedrouter.com.", {"routingPolicy": {"geo": {"items": [
+                                 {"location": "us-east4", "rrdatas": [ADDRESS]}]}}})):
+            with self.subTest(name=name, record=record):
+                self.gcloud.a_records = {name: record}
+                self.gcloud.capacities["us-east4"] = 1.0
+                code, message = self.run_preroll()
+                self.assertEqual(code, 1)
+                self.assertIn(f"the balancer is published (off, but {name} still hold its address)", message)
+                self.assertNotIn(ADDRESS, message)
+                self.gcloud.capacities["us-east4"] = 0.0
+                self.assertEqual(self.run_preroll(), (0, ""))
+        # Unknown is not "out of every record".
+        self.gcloud.capacities["us-east4"] = 1.0
+        for failing in ("addresses describe", "--type A"):
+            with self.subTest(failing=failing):
+                self.gcloud.fail = {failing: 99}
+                self.assertEqual(self.run_preroll()[0], 1)
+        self.gcloud.fail = {}
+        with self.subTest("an answer that is not a list"):
+            self.gcloud.a_list_answer = {"name": "api.trustedrouter.com.", "rrdatas": [ADDRESS]}
+            code, message = self.run_preroll()
+            self.assertEqual(code, 1)
+            self.assertIn("could not be listed", message)
+            self.assertNotIn(ADDRESS, message)
+        self.assertEqual(self.gcloud.mutations(), [])
 
     def test_a_published_balancer_needs_the_region_at_capacity_0(self) -> None:
         self.gcloud.state_values = ['"v3;balancer=mixed"']

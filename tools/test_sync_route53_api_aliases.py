@@ -35,12 +35,14 @@ class Route53AliasSyncTests(unittest.TestCase):
         with (
             mock.patch.object(SYNC, "parse_args", return_value=mock.Mock(apply=True)),
             mock.patch.object(SYNC, "provision_confidential_challenge_delegations", side_effect=RuntimeError("DNS unavailable")),
-            mock.patch.object(SYNC, "source_copy", return_value=(["34.1.1.1", "34.1.1.2"], None)),
+            mock.patch.object(SYNC, "source_copy", return_value=(["34.1.1.1", "34.1.1.2"], SYNC.Drains(frozenset()))),
+            mock.patch.object(SYNC, "check_drains") as checked,
             mock.patch.object(SYNC, "current_alias_ips", return_value=[]),
             mock.patch.object(SYNC, "apply_alias") as publish,
         ):
             self.assertEqual(SYNC.main(), 1)
         self.assertEqual(publish.call_count, len(SYNC.ALIASES))
+        self.assertEqual(checked.call_count, len(SYNC.ALIASES))
 
     def test_certificate_delegations_never_publish_api_membership(self) -> None:
         with (

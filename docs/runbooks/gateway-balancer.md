@@ -45,14 +45,25 @@ that the reconcile pass before the copy, in the same job, handed over: the
 instances that attested in that pass, less drained, pending and excluded
 regions and instances their group is removing. It is taken only if it is at
 most ten minutes old, holds at least two addresses, and was computed under
-the drains that are still the drains, which the copy reads again before each
-write it makes from it; otherwise the backup name keeps what it has and the
+the drains that are still the drains; otherwise the backup name keeps what it has and the
 copy fails. The pass writes it only with the setting on, to
 `QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`, and removes
 it at the start of every pass, so a pass that fails, or stops below the
-floor, hands over nothing. By hand, put the same
+floor, hands over nothing. It hands over nothing either when it cannot
+confirm that no instance in it is being removed: a group that could not be
+read (`reconcile: the attested membership is not handed to the Route 53
+copy: which instances their groups are removing could not be read ...`), or
+an instance in a region with no group of the inventory. By hand, put the same
 `QUILL_MEMBERSHIP_FILE=<a file of your own>` in front of the pass and the
 copy, and run the copy within ten minutes.
+
+Every copy carries the drains it was made under: those the pass computed
+the attested membership under, or, for a copy of a source record (a policy
+name's included), the drains read right before that record. The copy reads
+the drains again before every write, and stops if they changed
+(`... the drains changed after <source> was read`) or cannot be read: a
+drain set while the copy runs is not undone by a copy of what the source
+held before it.
 
 The policy names keep instance addresses in every setting too, `mixed` and
 `only` included: the confidential and trusted names
@@ -101,9 +112,20 @@ QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
 Never refused, no lease, no precondition, from any checkout, by anyone who can
 write the zone. The next pass (two minutes at most) publishes instance
 addresses, and one record lifetime (60 s) later no resolver holds the
-balancer's: about 3 minutes in all, from `only` as from `mixed`. It changes no
-backend capacity. Do not use the workflow for this: it queues behind a
-rollout.
+balancer's: about 3 minutes in all, from `only` as from `mixed`. Setting it
+changes no backend capacity. Do not use the workflow for this: it queues
+behind a rollout.
+
+Until a pass has taken the address out of the canonical record and its
+mirror, callers still reach the balancer, so drains still follow it: a drain
+flag still takes the region's backend to capacity 0 (and a clear puts it
+back), the dark-path gate still checks a region before its drain is cleared,
+and a roll still refuses a region whose backend is not at capacity 0. Each
+reads the canonical record and its mirror to tell (`balancer: the setting is
+off, but [...] still hold the balancer's address; drains still follow the
+balancer until a pass takes it out`), and a record that cannot be read
+counts as still holding it. Once no record holds it, `off` is what it always
+was.
 
 The backup domains never hold the balancer's address, so the way back
 changes nothing there by itself; the next copy after that pass (the
@@ -115,10 +137,15 @@ python3 tools/sync-route53-api-aliases.py           # what it would change
 python3 tools/sync-route53-api-aliases.py --apply
 ```
 
-Below the floor a pass with `off` keeps a canonical record that is the
-balancer's address alone, and says so as an error: fewer than two instances
-attest, so nothing current can take its place ("Below the floor", below).
-The copy still reads the balancer's address under `off` and leaves it out,
+Below the floor `off` still takes the address out wherever something can
+take its place ("Below the floor", below): from a record that holds instance
+addresses beside it, keeping them, and from a record that is the balancer's
+address alone, by publishing the instances that attest in that pass, even
+one. One attested instance serves callers; a balancer you turned away from
+may not. With none, or if their groups cannot be read, the pass keeps the
+record and fails with an error that says so (`... the setting is off, but
+nothing can take its place (...); left in place, so callers still reach the
+balancer`); see "Below the floor, by hand". The copy still reads the balancer's address under `off` and leaves it out,
 so no backup name takes it from a record the way back left.
 
 It holds during a rollout too. A drain flag that is waiting out its settle
@@ -166,9 +193,12 @@ reports the region as left drained and goes on to the next). It passes with a
 warning, and checks nothing, while the region has no test listener yet
 (`... has no test listener (tr-gateway-test-<key>) yet`) or no accepted image
 is marked as reading the line (the clear then leaves the region out of the
-balancer anyway). With the setting `off`, or for a region excluded from
-canonical traffic, it checks nothing: the clear puts nothing into the
-balancer.
+balancer anyway). With the setting `off` once no canonical record holds the
+balancer's address, or for a region excluded from canonical traffic, it
+checks nothing: the clear puts nothing into the balancer. With `off` while
+the canonical record or its mirror still holds the address, or while that
+cannot be read ("The way back", above), it checks as it does with the
+setting on.
 
 Until quill-router creates the test listeners, the warning is what every
 clear logs, and the first region restored after a release (its drain cleared,
@@ -423,13 +453,18 @@ record and its mirror (`canonical_below_the_floor`):
 |---|---|---|
 | `only` | not looked at | kept |
 | `mixed` | rewritten without it, the instance addresses kept | kept, and reported as an error |
-| `off` | left, as the floor always left it | kept, and reported as an error |
+| `off` | rewritten without it, the instance addresses kept | replaced by the instances that attest in this pass, even one; kept, and reported as an error, if there are none |
 
-`reconcile: floor: withdrawing the balancer's address from ...` says what was
-done, and `reconcile: floor: ... is the balancer's address alone (setting
-<off|mixed>), and fewer than 2 instances attest, so nothing current can take
-its place; left in place` what was not. The pass still fails, and hands the
-Route 53 copy no attested membership. Two more records to know about:
+`reconcile: floor: withdrawing the balancer's address from ...` and
+`reconcile: floor: ... is the balancer's address alone and the setting is
+off: publishing the 1 instance(s) that attest in this pass [...] in its
+place, below the floor of 2` say what was done. `reconcile: floor: ... is the
+balancer's address alone (setting mixed), and fewer than 2 instances attest,
+so nothing current can take its place; left in place` and `reconcile: floor:
+... is the balancer's address alone and the setting is off, but nothing can
+take its place (<why>); left in place, so callers still reach the balancer`
+say what was not. The pass still fails, and hands the Route 53 copy no
+attested membership. Two more records to know about:
 
 - **The backup domains follow the withdrawal.** The full Route 53 copy runs
   only after a pass that succeeds. After a pass that fails, or a full copy
@@ -520,9 +555,16 @@ Route 53 copy no attested membership. Two more records to know about:
   address's place, and the balancer itself still sends connections only to
   instances its readiness check passes (`reconcile: floor: setting only: the
   canonical records are left as they are ...`). The way back is `off`
-  (above). Under `off` or `mixed` it is kept too, and that is logged as an
-  error: fewer than two instances attest in this pass, so nothing current
-  can take its place. An older list of addresses is not used. The
+  (above). Under `mixed` it is kept too, and that is logged as an error:
+  fewer than two instances attest in this pass, so nothing current can take
+  its place. Under `off` it is replaced by the instances that attest in this
+  pass, even one: `off` is the way away from a balancer that may be what is
+  broken. They are the ones outside drained, pending and excluded regions
+  that their group is confirmed not to be removing; the groups are read for
+  this, though `off` reads them nowhere else. If a group cannot be read, or
+  an instance is in a region with no group of the inventory, or none
+  attests, nothing is published and the record is kept, with an error that
+  says why. An older list of addresses is never used. The
   per-region records, say, keep what each region's last-good pass left,
   which can be an instance that no longer attests, or one its group is
   deleting, and publishing them would replace a working balancer with
@@ -552,25 +594,21 @@ attestation, and for a policy name its tier's policy probe):
 So no hand step is needed for them, and none should be taken: an address
 another name holds has not passed their checks.
 
-A pass with the setting `off` reads the balancer's address below the floor
-only for a canonical record of one address, and nowhere else. So if the
-canonical record still holds the balancer's address beside instances when
-`off` is set (a pass under `mixed` that published it, with no pass since that
-could withdraw it), an `off` pass below the floor leaves it there with the
-rest of the last-good record, until the fleet is back above the floor. A pass
-under `mixed` below the floor takes it out (above), and so does the first
-`off` pass above it. After `only`, the record is the balancer's address
-alone: the first `off` pass above the floor replaces it, and one below the
-floor keeps it and reports it (above).
+A pass with the setting `off` below the floor reads the balancer's address
+whenever the canonical record or its mirror holds anything, and takes it out
+(above): after `mixed`, from beside the last-good instances; after `only`,
+by publishing what attests in that pass. It reads the groups only for a
+record that is the address alone. Above the floor, the first `off` pass
+publishes the attested instances as it always did.
 
 ### Below the floor, by hand
 
 A pass does what it can itself (above). By hand is for a canonical record
-that is the balancer's address alone below the floor, which a pass keeps
-(`... is the balancer's address alone (setting off), and fewer than 2
-instances attest, so nothing current can take its place; left in place`),
-when waiting for the fleet to come back above the floor is worse; or for a
-write that failed (`reconcile: floor: could not withdraw ...`). Do not
+that is the balancer's address alone below the floor, which a pass under
+`off` keeps only when nothing can take its place (`... is the balancer's
+address alone and the setting is off, but nothing can take its place (...);
+left in place`), when waiting for the fleet to come back above the floor is
+worse; or for a write that failed (`reconcile: floor: could not withdraw ...`). Do not
 publish an older list of addresses, the per-region records included: they
 can hold instances that no longer attest, or that their group is deleting.
 Publish only instances checked now, each of them: running, in a region not
@@ -596,7 +634,8 @@ gcloud compute instance-groups managed list-instances <group> --region=<region> 
 # 3. Each one left, by its own address: it must attest for the canonical name.
 uv run --script tools/verify-attestation.py --api-host api.trustedrouter.com \
   --connect-ip <address> --expect-digest "$(cat trust-page/image-digest-gcp.txt)"
-# 4. At least two that attest, or stop and do not publish.
+# 4. At least one that attests, or stop and do not publish (one is what a
+#    pass under `off` publishes below the floor too).
 ips=<address>,<address>
 gcloud dns record-sets update api.trustedrouter.com. --zone=trustedrouter-com \
   --type=A --ttl=60 --rrdatas="${ips}"
@@ -606,8 +645,8 @@ gcloud dns record-sets update api.quillrouter.com. --zone=quillrouter-com \
 python3 tools/sync-route53-api-aliases.py --apply
 ```
 
-A pass below the floor with `off` leaves a record of two addresses or more as
-it is, so these stay as published by hand; the first pass above the floor
+A pass below the floor with `off` leaves a record without the balancer's
+address as it is, so these stay as published by hand; the first pass above the floor
 publishes the attested instances in their place. What was checked by hand is
 true when it was checked: this is a last resort to take the balancer's
 address out, not a health statement.
@@ -692,7 +731,13 @@ judged by attestation like any other.
   did before (`could not read which instances their groups are deleting`).
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
-- With the setting `off` no group is read and every name is what it was.
+- With the setting `off` no group is read and every name is what it was,
+  except below the floor for a canonical record that is the balancer's
+  address alone ("Below the floor", above).
+- The pass hands the Route 53 copy no attested membership unless every
+  instance in it is confirmed not to be leaving: a group that could not be
+  read, or an instance in a region with no group of the inventory, holds it
+  back ("The setting", above).
 
 ## Open interleavings
 
@@ -746,7 +791,9 @@ workflow, whose step then fails with a generic message.
 ## Drains
 
 With the setting `off`, a drain is what it was: the region leaves the
-canonical records.
+canonical records. Until no canonical record holds the balancer's address
+("The way back", above), it also does what it does with the setting on,
+below.
 
 With the setting on, `--set-drain-region` first takes the region's backend to
 capacity 0 (no new connections; open ones finish), waits 90 s for the balancer
@@ -775,7 +822,8 @@ the drain at the start of a region's roll also takes it out of the balancer,
 and the clear after its gates puts it back.
 
 - `tools/deploy-gcp-mig.sh` refuses to roll a region whose backend is not at
-  capacity 0 while the balancer is published: under the readiness check a
+  capacity 0 while the balancer is published, `off` included while the
+  canonical record or its mirror still holds its address: under the readiness check a
   new instance takes balancer traffic once it has served one attestation,
   which is before the rollout's gates. Drain first.
 - A deploy run from before this tooling cannot roll while the setting is on:

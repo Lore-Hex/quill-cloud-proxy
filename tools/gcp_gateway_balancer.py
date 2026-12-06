@@ -60,6 +60,11 @@ CAPACITY_OWNER_MARKER = "[gateway-rollout-owns-capacity]"
 # no reconciler environment (deploy-gcp-mig.sh, sync-route53-api-aliases.py).
 STATE_ZONE = "trustedrouter-com"
 STATE_RECORD = "_rollout-drain.api.trustedrouter.com."
+# The canonical name and its mirror as production publishes them
+# (reconcile-enclave-dns.py RECORD and CANONICAL_MIRRORS with the same
+# QUILL_API_HOST): where a pass can have left the balancer's address.
+CANONICAL_RECORDS = (("trustedrouter-com", "api.trustedrouter.com."),
+                     ("quillrouter-com", "api.quillrouter.com."))
 MODES = ("off", "mixed", "only")
 PUBLISHED_VERSION = "v3"
 # The gateway requires and reads the balancer's PROXY line from this commit on
@@ -387,6 +392,40 @@ def address() -> str:
     described = gcloud_json(["compute", "addresses", "describe", ADDRESS, "--global"])
     return _ipv4(described.get("address") if isinstance(described, dict) else None,
                  f"address resource {ADDRESS}")
+
+
+def _rrdatas(value: object) -> list[str]:
+    """Every value of every `rrdatas` list in a record set, its routing policy's included."""
+    if isinstance(value, list):
+        return [item for inner in value for item in _rrdatas(inner)]
+    if not isinstance(value, dict):
+        return []
+    found: list[str] = []
+    for key, inner in value.items():
+        if key == "rrdatas" and isinstance(inner, list):
+            found += [str(item).strip() for item in inner]
+        else:
+            found += _rrdatas(inner)
+    return found
+
+
+def records_holding(address_value: str, records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS) -> list[str]:
+    """The records of `records` (zone, name) whose A record holds `address_value`.
+
+    Raises Unreadable if one cannot be read. Never print `address_value`.
+    """
+    held: list[str] = []
+    for zone, record in records:
+        rows = gcloud_json(["dns", "record-sets", "list", "--zone", zone, "--name", record, "--type", "A"])
+        if rows is None:
+            rows = []
+        if not isinstance(rows, list):
+            raise Unreadable(f"the A record {record} could not be listed")
+        for row in rows:
+            if isinstance(row, dict) and row.get("name") == record and row.get("type") == "A" \
+                    and address_value in _rrdatas(row):
+                held.append(record)
+    return held
 
 
 def backend_service() -> dict:
@@ -948,12 +987,20 @@ def standing_probe(host: str) -> int:
 def preroll(region: str) -> int:
     """Refuse to roll a region the balancer is still sending callers to.
 
-    With the setting `off` this reads the setting and nothing else.
+    With the setting `off` this reads the setting, the balancer's address and
+    the canonical records, and nothing else once no record holds the
+    address: until then (the way back is not finished, reconcile-enclave-dns.py
+    canonical_below_the_floor) callers still reach the balancer, and the
+    drains still follow it (balancer_engaged there).
     """
     try:
         mode = current_mode()
+        published = mode
         if mode == "off":
-            return 0
+            held = records_holding(address())
+            if not held:
+                return 0
+            published = f"off, but {', '.join(held)} still hold its address"
         found = [backend for backend in backends(backend_service()) if backend.region == region]
     except Unreadable as exc:
         print(f"balancer preroll check could not read production: {exc}", file=sys.stderr)
@@ -962,7 +1009,7 @@ def preroll(region: str) -> int:
         return 0
     if found[0].capacity is None or found[0].capacity != 0:
         print(
-            f"the balancer is published ({mode}) and {region}'s backend is not at capacity 0: "
+            f"the balancer is published ({published}) and {region}'s backend is not at capacity 0: "
             "a new instance would take callers before any gate. Drain the region first "
             "(tools/reconcile-enclave-dns.py --set-drain-region); see "
             "docs/runbooks/gateway-balancer.md",

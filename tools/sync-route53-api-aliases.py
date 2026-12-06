@@ -24,10 +24,16 @@ that the reconcile pass run before the copy, in the same job, handed over
 (gcp_gateway_balancer.read_membership): the instances that attested in that
 pass, less excluded and drained regions and instances their group is
 removing. It is taken only while it is fresh, holds MIN_HEALTHY addresses,
-and was computed under the drains that are still the drains, and the drains
-are read again before each write made from it (attested_membership,
-check_drains). Otherwise the source is refused: the backup names keep what
-they hold, and the run fails. If the address cannot be read, the ordinary
+and was computed under the drains that are still the drains
+(attested_membership). Otherwise the source is refused: the backup names
+keep what they hold, and the run fails.
+
+Every copy carries the drains it was made under (Drains): those read right
+before its source record was read, or, for the attested membership, those
+the reconcile pass computed it under. They are read again before each write
+made from it, policy names included, and a change stops the run there
+(check_drains): a drain set while the copy runs must not be undone by a
+copy of what the source held before it. If the address cannot be read, the ordinary
 source is refused, since any of its addresses could be the balancer's. Any
 other single address is still "too small".
 
@@ -141,6 +147,19 @@ class NoMembership(ValueError):
     """No current attested membership can take the place of the balancer's address."""
 
 
+class DrainsMoved(ValueError):
+    """The drains are not, or cannot be shown to be, the ones a copy was made under."""
+
+
+class Drains(NamedTuple):
+    """The drains a copy was made under, and what it was made from."""
+
+    regions: frozenset[str]
+    # The source record read right after them; None for the attested
+    # membership, which carries the drains the reconcile pass computed it under.
+    source: str | None = None
+
+
 _NO_BALANCER = BalancerView(None, True)
 _VIEW: list[BalancerView] = []
 
@@ -239,22 +258,34 @@ ADDRESS_UNREAD_FOR_COPY = (
 )
 
 
-def check_drains(drained: frozenset[str]) -> None:
-    """Raise NoMembership unless the drains are still `drained`, the drains
-    the attested membership was computed under. Read again for every use: a
-    deploy or an operator can set or clear a drain at any time, and a drained
-    region's instances must not be handed to a backup name."""
+def check_drains(drains: Drains) -> None:
+    """Raise DrainsMoved unless the drains are still those a copy was made
+    under. Read again before every write: a deploy or an operator can set or
+    clear a drain at any time, and a drained region's instances must not be
+    handed to a backup name from a copy made before the drain."""
+    subject = "the attested membership" if drains.source is None else f"the copy of {drains.source}"
     try:
         current = current_drains()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        raise NoMembership("the drain record could not be read, so whether the attested "
-                           "membership is still current is not known") from None
-    if current != drained:
-        raise NoMembership("the drains changed after the reconcile pass computed the attested "
-                           "membership")
+        raise DrainsMoved(f"the drain record could not be read, so whether {subject} is still "
+                          "current is not known") from None
+    if current != drains.regions:
+        if drains.source is None:
+            raise DrainsMoved("the drains changed after the reconcile pass computed the attested "
+                              "membership")
+        raise DrainsMoved(f"the drains changed after {drains.source} was read")
 
 
-def attested_membership(address: str) -> tuple[list[str], frozenset[str]]:
+def drains_for(record: str) -> Drains:
+    """The drains now, read right before `record` is: what its copy is made under."""
+    try:
+        return Drains(current_drains(), record)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        raise ValueError(f"{record} is not copied: the drain record could not be read, so the "
+                         "copy could not be checked against it before each write") from None
+
+
+def attested_membership(address: str) -> tuple[list[str], Drains]:
     """(addresses, drains): what a source or a backup name that is the
     balancer's address alone gets instead. The attested membership the
     reconcile pass before this run handed over, the balancer's address left
@@ -267,10 +298,14 @@ def attested_membership(address: str) -> tuple[list[str], frozenset[str]]:
         membership = balancer.read_membership()
     except ValueError as exc:
         raise NoMembership(_text(exc)) from None
-    check_drains(membership.drained)
+    drains = Drains(membership.drained)
+    try:
+        check_drains(drains)
+    except DrainsMoved as exc:
+        raise NoMembership(_text(exc)) from None
     kept = [value for value in membership.addresses if _same_address(value) != address]
     try:
-        return normalized_ipv4(kept, minimum=MIN_HEALTHY), membership.drained
+        return normalized_ipv4(kept, minimum=MIN_HEALTHY), drains
     except ValueError as exc:
         raise NoMembership(f"the attested membership does not stand in: {exc}") from None
 
@@ -279,11 +314,11 @@ def source_ips(record: str = SOURCE_RECORD) -> list[str]:
     return source_copy(record)[0]
 
 
-def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], frozenset[str] | None]:
+def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], Drains]:
     """(addresses, drains): what the backup names copied from `record` get,
-    and the drains to check before each write, when they come from the
-    attested membership (None otherwise)."""
+    and the drains to check again before each write (check_drains)."""
     view = balancer_view()
+    drains = drains_for(record)
     rows = run_json(_source_command(record))
     if not isinstance(rows, list):
         raise ValueError("canonical DNS query returned a non-list response")
@@ -300,7 +335,7 @@ def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], frozenset[str] 
                 # A policy name never holds the balancer's address; one that
                 # did would still not pass it on.
                 return normalized_ipv4(
-                    [value for value in values if _same_address(value) != view.address], minimum=0), None
+                    [value for value in values if _same_address(value) != view.address], minimum=0), drains
             if view.address is None:
                 raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")
             # A backup name never holds the balancer's address (module docstring).
@@ -309,9 +344,9 @@ def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], frozenset[str] 
                 print(f"{record} is the balancer's address alone; copying the attested membership "
                       "the reconcile pass handed over instead")
                 return attested_membership(view.address)
-            return normalized_ipv4(kept, minimum=MIN_HEALTHY), None
+            return normalized_ipv4(kept, minimum=MIN_HEALTHY), drains
     if record in POLICY_SOURCES:
-        return [], None
+        return [], drains
     raise ValueError(f"canonical A record {record} was not found")
 
 
@@ -331,14 +366,14 @@ def _text(exc: BaseException) -> str:
         return type(exc).__name__
 
 
-Union = Callable[[], tuple[list[str], frozenset[str]]]
+Union = Callable[[], tuple[list[str], Drains]]
 
 
 def _once(make: Union) -> Union:
     """`make`, asked at most once: its answer, or its failure, every time."""
     kept: list[object] = []
 
-    def answer() -> tuple[list[str], frozenset[str]]:
+    def answer() -> tuple[list[str], Drains]:
         if not kept:
             try:
                 kept.append(make())
@@ -352,7 +387,7 @@ def _once(make: Union) -> Union:
     return answer
 
 
-def _no_union() -> tuple[list[str], frozenset[str]]:
+def _no_union() -> tuple[list[str], Drains]:
     raise NoMembership("no attested membership was read")
 
 
@@ -365,7 +400,8 @@ def follow_withdrawal(
 
     Nothing else is copied, and the source is not read. Each name keeps every
     other address it has, as the reconciler's floor keeps the canonical
-    record's. A name that is the balancer's address alone gets `union()`
+    record's: taking one address out copies nothing, so no drains are read
+    for it. A name that is the balancer's address alone gets `union()`
     (the attested membership, attested_membership) if it is an ordinary name
     and there is one, and if the drains it was computed under are still the
     drains when it is written; otherwise it is left as it is, said, and
@@ -386,7 +422,7 @@ def follow_withdrawal(
             if address not in current:
                 continue
             kept = [ip for ip in current if ip != address]
-            drained: frozenset[str] | None = None
+            drained: Drains | None = None
             if not kept:
                 if source in POLICY_SOURCES:
                     failed = True
@@ -407,7 +443,7 @@ def follow_withdrawal(
                 if drained is not None:
                     try:
                         check_drains(drained)
-                    except NoMembership as exc:
+                    except DrainsMoved as exc:
                         failed = True
                         print(f"{alias.name} is the balancer's address alone; left in place: "
                               f"{balancer.redact(_text(exc), address)}", file=sys.stderr)
@@ -687,7 +723,7 @@ def main() -> int:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         delegation_failed = True
         print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
-    sources: dict[str, tuple[list[str], frozenset[str] | None]] = {}
+    sources: dict[str, tuple[list[str], Drains]] = {}
     changed = False
     try:
         for alias in ALIASES:
@@ -701,10 +737,9 @@ def main() -> int:
             changed = True
             print(f"{alias.name} {shown(current)} -> {shown(ips)}")
             if args.apply:
-                if drained is not None:
-                    # From the attested membership: stop if a drain was set
-                    # or cleared since it was computed (check_drains).
-                    check_drains(drained)
+                # Stop if a drain was set or cleared since the source was
+                # read (or the attested membership computed): check_drains.
+                check_drains(drained)
                 change_id = apply_alias(alias, ips)
                 print(f"{alias.name} update submitted: {change_id}")
     except BaseException as exc:

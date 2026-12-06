@@ -48,6 +48,18 @@ READ_SETTING = (
     "gcloud dns record-sets list --zone trustedrouter-com --name _rollout-drain.api.trustedrouter.com. "
     "--type TXT --project quill-cloud-proxy --format=json"
 )
+# With the setting off, the roll guard also asks whether the canonical name or
+# its mirror still holds the balancer's address (the way back from `only` is
+# not finished until neither does): its address and the two A records.
+READ_ADDRESS = "gcloud compute addresses describe tr-gateway-lb --global --project quill-cloud-proxy --format=json"
+READ_CANONICAL = (
+    "gcloud dns record-sets list --zone trustedrouter-com --name api.trustedrouter.com. "
+    "--type A --project quill-cloud-proxy --format=json"
+)
+READ_MIRROR = (
+    "gcloud dns record-sets list --zone quillrouter-com --name api.quillrouter.com. "
+    "--type A --project quill-cloud-proxy --format=json"
+)
 READ_ONLY_VERBS = (" describe ", " list ", " get-named-ports ", " get-health ", " wait-until ")
 
 FAKE_GCLOUD = r'''
@@ -146,10 +158,16 @@ elif " instance-templates list " in words:
 elif " instance-templates describe " in words:
     print(json.dumps({"name": argv[argv.index("describe") + 1], "properties": {"metadata": {"items": [
         {"key": "tee-image-reference", "value": "registry.example/enclave@sha256:" + "b" * 64}]}}}))
+elif " dns record-sets list " in words and flag("type") == "A":
+    record = flag("name")
+    values = (state.get("a_records") or {}).get(record)
+    print(json.dumps([{"name": record, "type": "A", "rrdatas": values}] if values else []))
 elif " dns record-sets list " in words:
     record = flag("name")
     payload = state.get("setting")
     print(json.dumps([{"name": record, "type": "TXT", "rrdatas": [payload]}] if payload else []))
+elif " compute addresses describe " in words:
+    print(json.dumps({"name": "tr-gateway-lb", "address": "198.51.100.7"}))
 elif " backend-services describe " in words:
     print(json.dumps({"name": "tr-gateway-backend", "backends": [
         {"group": f"{API}/regions/{state['region']}/instanceGroups/{state['mig']}",
@@ -422,8 +440,8 @@ ADDED_READS = {
     "recovery-to-operator-drain": [SUSPEND, SUSPEND],
     "drain-cleanup": [PRIMARY, SUSPEND, DARK_PATH.format(region="us-central1"),
                       DARK_PATH.format(region=REGION)],
-    "deploy-update": [LIST_GROUP, READ_SETTING],
-    "deploy-update-and-resize": [LIST_GROUP, READ_SETTING],
+    "deploy-update": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR],
+    "deploy-update-and-resize": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR],
     "deploy-create": [LIST_GROUP],
     "primary-drain-step": [PRIMARY],
     "primary-restore-step": [PRIMARY, DARK_PATH.format(region="us-central1")],
@@ -893,6 +911,26 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
             result = deploy_mig_block(harness)
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             self.assertEqual(len(changes(harness.commands())), 3)
+
+    def test_an_off_balancer_still_in_a_canonical_record_refuses_a_roll_into_a_region_it_serves(self) -> None:
+        # The way back from `only` is not finished: callers still reach it.
+        for records in ({"api.trustedrouter.com.": ["198.51.100.7"]},
+                        {"api.quillrouter.com.": ["203.0.113.11", "198.51.100.7"]}):
+            harness = Harness(self, setting='"v2"', capacity=1.0, a_records=records)
+            result = deploy_mig_block(harness)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not at capacity 0", result.stderr)
+            self.assertNotIn("198.51.100.7", result.stderr)
+            self.assertEqual(changes(harness.commands()), [])
+            harness = Harness(self, setting='"v2"', capacity=0.0, a_records=records)
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            self.assertEqual(len(changes(harness.commands())), 3)
+        # Neither holds it: the roll goes on whatever the capacity.
+        harness = Harness(self, setting='"v2"', capacity=1.0,
+                          a_records={"api.trustedrouter.com.": ["203.0.113.11", "203.0.113.12"]})
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
     def test_the_guard_reads_come_before_anything_is_pruned_or_created(self) -> None:
         harness = Harness(self)

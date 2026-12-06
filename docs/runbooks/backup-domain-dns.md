@@ -33,14 +33,15 @@ alone (`only`) is replaced by the attested membership that the reconcile
 pass run just before the copy, in the same job, handed over: the instances
 that attested in that pass, less drained, pending and excluded regions and
 instances their group is removing. A pass writes it only with the setting
-on, once it has published the canonical record above the floor, to
+on, once it has published the canonical record above the floor and has
+confirmed that no instance in it is being removed (every group read, every
+instance in a group of the inventory), to
 `QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`; it removes it
 first thing, so a pass that fails or stops below the floor hands over
 nothing. The copy takes it only if it is a plain file of the runner's own
 that no one else can write, at most ten minutes old, holding at least two
-addresses, and computed under the drains that are still the drains; it reads
-the drains again before each write it makes from it, and stops if they
-changed. Otherwise the source is refused: the backup names keep their
+addresses, and computed under the drains that are still the drains.
+Otherwise the source is refused: the backup names keep their
 last-good set and the run fails. No older list of addresses stands in (the
 per-region records can hold instances that no longer attest). So a client of
 a backup domain reaches the attested instances without the balancer, which
@@ -49,6 +50,12 @@ refused. If the balancer's address cannot be read, the ordinary source is
 refused, since any of its addresses could be the balancer's. To run the
 copy by hand under `only`, run a pass first with the same
 `QUILL_MEMBERSHIP_FILE=<a file of your own>` in front of both.
+
+Every copy carries the drains it was made under: for the attested
+membership, those the pass computed it under; for a source record, policy
+names included, those read right before it. The copy reads the drains again
+before every write and stops if they changed or cannot be read, so a drain
+set while it runs is not undone by a copy made before it.
 
 The balancer's address also leaves a backup name when nothing else is
 copied. The full copy runs only after a reconcile pass that succeeds, and a

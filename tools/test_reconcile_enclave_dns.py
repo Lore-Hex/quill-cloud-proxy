@@ -337,6 +337,8 @@ reconcile: APPLIED compatibility mirror api.quillrouter.com.
 CENTRAL, EAST, WEST, RETIRED = (
     "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4",
 )
+# A documentation address (RFC 5737) for the balancer's, held by no record here.
+BALANCER_ELSEWHERE = "198.51.100.200"
 FLEET_ROWS = [
     _instance("central", "us-central1-a", CENTRAL),
     _instance("east", "us-east4-b", EAST),
@@ -1135,6 +1137,15 @@ class AttestationProbeTests(unittest.TestCase):
 
 
 class PersistentDrainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # With the setting `off` a drain flag first asks whether a canonical
+        # record still holds the balancer's address (balancer_engaged); in
+        # these tests none does, so the drain is the record alone, as it
+        # always was. tools/test_reconcile_balancer.py tests the rest.
+        patch = mock.patch.object(reconciler, "records_holding_the_balancer", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_drain_payload_round_trips_deterministically(self) -> None:
         encoded = reconciler.encode_drain_rrdatas(
             {
@@ -1725,7 +1736,10 @@ class GeoCanonicalTests(unittest.TestCase):
         self.assertEqual(result.changes, [])
         for name in old:
             self.assertEqual(result.a_reads[name], 1)
-        result = run_reconcile(pending=PENDING, unhealthy=(EAST,), initial_dns=old)
+        # Below the floor `off` checks each record against the balancer's
+        # address (canonical_below_the_floor); these hold only instances.
+        with mock.patch.object(reconciler.balancer, "address", return_value=BALANCER_ELSEWHERE):
+            result = run_reconcile(pending=PENDING, unhealthy=(EAST,), initial_dns=old)
         self.assertIn("MIN_HEALTHY=2", str(result.code))
         self.assertEqual(result.changes, [])
 
@@ -1941,9 +1955,13 @@ reconcile: pending regions get regional DNS only, never canonical: us-west1
 reconcile: excluding from canonical us-west1
 """
         old = {name: self.flat(name) for name in (self.CANONICAL, self.MIRROR)}
+        # Below the floor `off` checks each record against the balancer's
+        # address (canonical_below_the_floor), a read of its own; these hold
+        # only instances, so nothing else differs.
         for check in (HEALTH_CHECK, None, dict(HEALTH_CHECK, tcpHealthCheck={"port": 80})):
             with self.subTest(check=check), mock.patch.object(
-                    reconciler, "verify_health_check", side_effect=AssertionError("OFF read health check")):
+                    reconciler, "verify_health_check", side_effect=AssertionError("OFF read health check")), \
+                    mock.patch.object(reconciler.balancer, "address", return_value=BALANCER_ELSEWHERE):
                 result = run_reconcile(pending=PENDING, unhealthy=(EAST,),
                                        initial_dns=old, health_check=check)
                 self.assertEqual(str(result.code).encode(), (
