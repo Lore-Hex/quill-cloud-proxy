@@ -66,44 +66,46 @@ class NoHandover(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def hand_over(self, addresses: list[str] | None = None, drained: tuple[str, ...] = (), *,
-                  published: dict[str, list[str]] | None = None, age: float = 0.0) -> None:
+                  published: dict[str, list[str]] | None = None, age: float = 0.0,
+                  mode: str = "mixed") -> None:
         """What a reconcile pass hands over (gcp_gateway_balancer.write_membership),
         `age` seconds ago: the attested membership (None: none), the drains it
-        published under, and what it published in each record of the source
-        zone, by record."""
+        published under, what it published in each record of the source zone,
+        by record, and the setting it ran under."""
         self.membership.unlink(missing_ok=True)
         SYNC.balancer.write_membership(
-            addresses, drained, now=time.time() - age,
+            addresses, drained, now=time.time() - age, mode=mode,
             published={(SYNC.SOURCE_ZONE, record): ips for record, ips in (published or {}).items()})
 
     def nothing_handed_over(self) -> None:
         self.membership.unlink(missing_ok=True)
 
     def pass_published(self, sources: dict[str, object], addresses: list[str] | None = None,
-                       drained: tuple[str, ...] = ()) -> None:
-        """A pass that published what `sources` hold, under `drained`: each
-        record that holds a list, and a policy record that is absent as empty
-        (the pass deleted it). An absent ordinary record, or one that cannot
-        be read, it did not publish."""
+                       drained: tuple[str, ...] = (), mode: str = "mixed") -> None:
+        """A pass that published what `sources` hold, under `drained`, with
+        the setting `mode`: each record that holds a list, and a policy record
+        that is absent as empty (the pass deleted it). An absent ordinary
+        record, or one that cannot be read, it did not publish."""
         published: dict[str, list[str]] = {}
         for record, value in sources.items():
             if isinstance(value, list):
                 published[record] = list(value)
             elif value is None and record in SYNC.POLICY_SOURCES:
                 published[record] = []
-        self.hand_over(addresses, drained, published=published)
+        self.hand_over(addresses, drained, published=published, mode=mode)
 
     def world_published(self, world: "World", addresses: list[str] | None = None) -> None:
         """A pass that published what `world`'s sources hold, under the drains
-        its drain record holds."""
-        self.pass_published(world.sources, addresses, drains_of(world.state))
+        and the setting its drain record holds."""
+        self.pass_published(world.sources, addresses, drains_of(world.state), mode_of(world.state))
 
     def published_as(self, cloud: "Cloud", addresses: list[str] | None = None,
                      drained: tuple[str, ...] = ()) -> None:
-        """A pass that published what `cloud` answers for every source record."""
+        """A pass that published what `cloud` answers for every source record,
+        with the setting its drain record holds."""
         self.pass_published({record: list(cloud.source) for record in
                              (SYNC.SOURCE_RECORD, SYNC.CONFIDENTIAL_SOURCE_RECORD, SYNC.TRUSTED_SOURCE_RECORD)},
-                            addresses, drained)
+                            addresses, drained, mode_of(cloud.state))
 
 
 def drains_of(state: object) -> tuple[str, ...]:
@@ -112,6 +114,16 @@ def drains_of(state: object) -> tuple[str, ...]:
         return ()
     _, entries = SYNC.balancer.split_state_payload(state.strip('"'))
     return tuple(entry.partition("=")[0] for entry in entries if entry)
+
+
+def mode_of(state: object) -> str:
+    """The setting a drain record value holds: `off` for none (no record),
+    and `mixed`, a setting that is on, for a value that is a failure."""
+    if state is None:
+        return "off"
+    if not isinstance(state, str):
+        return "mixed"
+    return SYNC.balancer.split_state_payload(state.strip('"'))[0]
 
 
 class Cloud:
@@ -124,10 +136,15 @@ class Cloud:
         self.state, self.address, self.source = state, address, source or [VM_ONE, VM_TWO]
         self.later_state = later_state
         self.commands: list[list[str]] = []
+        # Each command run with a time limit of its own (run_json's
+        # timeout), and the limit.
+        self.timed: list[tuple[str, float]] = []
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(command)
         words = " ".join(command)
+        if timeout is not None:
+            self.timed.append((words, timeout))
         if "record-sets list" in words and "TXT" in command:
             state = self.state
             if self.later_state is not None and self.reads("TXT") > 1:
@@ -182,11 +199,16 @@ class BalancerInTheSourceTests(NoHandover):
                 self.assertEqual(cloud.commands[0], [
                     "gcloud", "compute", "addresses", "describe", "tr-gateway-lb", "--global",
                     "--project", "quill-cloud-proxy", "--format=json"])
-                # The setting decides nothing here, and the drain record is
-                # not read: the copy carries the drains the pass published
-                # under, to be checked again before each write.
+                # The drain record is not read: the copy carries the drains
+                # the pass published under, to be checked again before each
+                # write, and the setting that pass ran under (its handover)
+                # decides only how the address is read: after `off` once,
+                # within REDACTION_READ_SECONDS; after a setting that is on,
+                # with the retries, each within run_json's own limit.
                 self.assertEqual(cloud.reads("TXT"), 0)
-                self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(BALANCER, True))
+                off = mode_of(state) == "off"
+                self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(BALANCER, True, off))
+                self.assertEqual(cloud.timed, [(" ".join(cloud.commands[0]), SYNC.REDACTION_READ_SECONDS)] if off else [])
                 self.assertEqual(SYNC.shown([VM_ONE, BALANCER]), f"['{VM_ONE}', '<balancer>']")
 
     def test_every_source_carries_the_drains_it_was_published_under(self) -> None:
@@ -413,17 +435,22 @@ class BalancerInTheSourceTests(NoHandover):
                 self.assertEqual(publish.call_args.args[1], [VM_ONE, VM_TWO])
 
     def test_when_the_address_cannot_be_read_no_address_is_printed_or_trusted_alone(self) -> None:
+        # After a pass with the setting on: test_after_an_off_pass_the_copy_goes_on_without_the_address
+        # covers a pass with `off`.
         for address in (RuntimeError("gcloud compute addresses failed with exit 1"), None, "2001:db8::1"):
-            for state in ('"v2"', '"v3;balancer=mixed"'):
+            for state in ('"v3;balancer=mixed"', '"v3;balancer=only"'):
                 SYNC._VIEW.clear()
                 cloud = Cloud(state, address=address, source=[VM_ONE, VM_TWO, BALANCER])
                 self.published_as(cloud)
                 with self.subTest(address=address, state=state):
                     # Any of them could be the balancer's, which a backup name
-                    # never holds: the ordinary source is refused, in every
-                    # setting.
+                    # never holds: the ordinary source is refused. The read
+                    # was the one with the retries.
                     with self.assertRaisesRegex(ValueError, "is not copied: the balancer's address could not be read"):
                         self.source(cloud)
+                    self.assertEqual(cloud.reads("addresses describe"),
+                                     SYNC.READ_ATTEMPTS if isinstance(address, Exception) else 1)
+                    self.assertEqual(cloud.timed, [])
                     self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
                     self.assertEqual(SYNC.shown([VM_ONE, VM_TWO, BALANCER]), "<3 address(es)>")
                     SYNC._VIEW.clear()
@@ -436,6 +463,167 @@ class BalancerInTheSourceTests(NoHandover):
                     policy = Cloud(state, address=address, source=[VM_ONE, VM_TWO])
                     self.published_as(policy)
                     self.assertEqual(self.source(policy, SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE, VM_TWO])
+
+    def test_after_an_off_pass_the_copy_goes_on_without_the_address(self) -> None:
+        # A pass with the setting `off` publishes attested instances only, never
+        # the balancer's address (reconcile-enclave-dns.py: no publisher, and
+        # below the floor no canonical record is handed over), and the copy
+        # takes nothing it did not publish: what it copies holds no address of
+        # the balancer's whether that address could be read or not. So the
+        # read is one attempt, and when it fails the copy still goes on, with
+        # every address list printed as a count.
+        for address in (RuntimeError("gcloud compute addresses describe did not finish within 10 s"),
+                        RuntimeError("gcloud compute addresses failed with exit 1"), None, "2001:db8::1"):
+            with self.subTest(address=address):
+                SYNC._VIEW.clear()
+                cloud = Cloud('"v2"', address=address, source=[VM_TWO, VM_ONE])
+                self.published_as(cloud)
+                self.assertEqual(self.copied(cloud),
+                                 ([VM_ONE, VM_TWO], SYNC.Drains(frozenset(), SYNC.SOURCE_RECORD)))
+                self.assertEqual(cloud.reads("addresses describe"), 1)
+                self.assertEqual(cloud.timed, [(" ".join(cloud.commands[0]), SYNC.REDACTION_READ_SECONDS)])
+                self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False, True))
+                self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), "<2 address(es)>")
+                # Only what that pass published: an address put in the record
+                # after it (the balancer's, say) is still left out, and the
+                # floor still holds.
+                SYNC._VIEW.clear()
+                later = Cloud('"v2"', address=address, source=[VM_ONE, VM_TWO])
+                self.published_as(later)
+                later.source = [VM_ONE, VM_TWO, BALANCER]
+                self.assertEqual(self.source(later), [VM_ONE, VM_TWO])
+                SYNC._VIEW.clear()
+                small = Cloud('"v2"', address=address, source=[VM_ONE])
+                self.published_as(small)
+                small.source = [VM_ONE, BALANCER]
+                with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
+                    self.source(small)
+        # With the setting on, or with no handover that says `off` (none, or
+        # one that cannot be used), the same failed read refuses the
+        # ordinary source, after the retries.
+        failed = RuntimeError("gcloud compute addresses failed with exit 1")
+        for name, handed, refusal in (
+                ("mixed", lambda cloud: self.published_as(cloud), SYNC.ADDRESS_UNREAD_FOR_COPY),
+                ("only", lambda cloud: self.published_as(cloud), SYNC.ADDRESS_UNREAD_FOR_COPY),
+                ("no handover", lambda cloud: self.nothing_handed_over(), "handed anything over"),
+                ("a handover that cannot be used",
+                 lambda cloud: self.membership.write_text("{", encoding="utf-8"), "cannot be used")):
+            with self.subTest(name):
+                SYNC._VIEW.clear()
+                state = {"mixed": '"v3;balancer=mixed"', "only": '"v3;balancer=only"'}.get(name, '"v2"')
+                cloud = Cloud(state, address=failed, source=[VM_ONE, VM_TWO])
+                handed(cloud)
+                with self.assertRaises(ValueError) as refused:
+                    self.source(cloud)
+                self.assertIn(refusal, str(refused.exception))
+                self.assertEqual(cloud.reads("addresses describe"), SYNC.READ_ATTEMPTS)
+                self.assertEqual(cloud.timed, [])
+                self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
+
+    def test_with_the_setting_off_the_address_read_has_a_time_limit(self) -> None:
+        # One attempt, within REDACTION_READ_SECONDS (10 s, as the
+        # reconciler's own read at the start of a run).
+        cloud = Cloud('"v2"')
+        self.published_as(cloud)
+        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
+        describe = " ".join(cloud.commands[0])
+        self.assertIn("addresses describe", describe)
+        self.assertEqual(cloud.timed, [(describe, SYNC.REDACTION_READ_SECONDS)])
+        self.assertLessEqual(SYNC.REDACTION_READ_SECONDS, 10.0)
+        SYNC._VIEW.clear()
+        stalled = Cloud('"v2"', address=RuntimeError("gcloud compute addresses did not finish within 10 s"))
+        self.published_as(stalled)
+        self.assertEqual(self.source(stalled), [VM_ONE, VM_TWO])
+        self.assertEqual(stalled.reads("addresses describe"), 1)
+        self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False, True))
+        self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), "<2 address(es)>")
+        # The limit is real: a command that runs past it is stopped, and is
+        # a command that failed.
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "did not finish within 0.5 s"):
+            SYNC.run_json([sys.executable, "-c", "import time; time.sleep(20)"], timeout=0.5)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_after_an_off_pass_a_read_that_hangs_is_stopped_and_the_copy_goes_on(self) -> None:
+        # Through the real command runner (run_json): the address read is a
+        # process that never answers. It is stopped at REDACTION_READ_SECONDS
+        # (here made short), tried no second time, and the copy goes on.
+        cloud = Cloud('"v2"', source=[VM_ONE, VM_TWO])
+        self.published_as(cloud)
+        real = subprocess.run
+        limits: list[tuple[str, object]] = []
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            limits.append((" ".join(command[:4]), kwargs.get("timeout")))
+            if "describe" in command:
+                return real([sys.executable, "-c", "import time; time.sleep(20)"], **kwargs)  # type: ignore[arg-type]
+            return subprocess.CompletedProcess(command, 0, json.dumps(cloud(command)), "")
+
+        started = time.monotonic()
+        with mock.patch.object(SYNC, "REDACTION_READ_SECONDS", 0.5), \
+                mock.patch.object(SYNC.subprocess, "run", side_effect=run):
+            self.assertEqual(SYNC.source_ips(), [VM_ONE, VM_TWO])
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(limits[0], ("gcloud compute addresses describe", 0.5))
+        self.assertEqual([what for what, _ in limits].count("gcloud compute addresses describe"), 1)
+        # Every other command had the time limit every command has.
+        self.assertEqual({limit for _, limit in limits[1:]}, {SYNC.COMMAND_TIMEOUT_SECONDS})
+        self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False, True))
+
+    def test_after_an_off_pass_a_run_whose_read_hangs_copies_every_source_and_succeeds(self) -> None:
+        # The whole run, through the real command runner: the address read
+        # never answers, is stopped at REDACTION_READ_SECONDS (here made
+        # short), and every source is copied; the run succeeds and prints no
+        # address. Before, it waited on the read for as long as it hung, and
+        # once the read failed refused the ordinary source and failed.
+        world = World('"v2"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_THREE]},
+                      backups={**{name: [VM_ONE] for name in ORDINARY}, **{name: [VM_TWO] for name in CONFIDENTIAL}})
+        self.world_published(world)
+        real = subprocess.run
+
+        def run_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "describe" in command:
+                world.commands.append(list(command))
+                return real([sys.executable, "-c", "import time; time.sleep(20)"], **kwargs)  # type: ignore[arg-type]
+            return subprocess.CompletedProcess(command, 0, json.dumps(world(command)), "")
+
+        started = time.monotonic()
+        with mock.patch.object(SYNC, "REDACTION_READ_SECONDS", 0.5), \
+                mock.patch.object(SYNC.subprocess, "run", side_effect=run_command), \
+                mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(SYNC.main(), 0, err.getvalue())
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(world.reads("addresses describe"), 1)
+        self.assertEqual(world.changes, {**{name: [VM_ONE, VM_THREE] for name in ORDINARY},
+                                         **{name: [VM_ONE, VM_TWO] for name in CONFIDENTIAL}})
+        printed = out.getvalue() + err.getvalue()
+        self.assertIn("api.allyrouter.com. <1 address(es)> -> <2 address(es)>", printed)
+        for address in (VM_ONE, VM_TWO, VM_THREE, BALANCER):
+            self.assertNotIn(address, printed)
+
+    def test_no_command_runs_without_a_time_limit(self) -> None:
+        # Every gcloud and aws command goes through run_json, which stops one
+        # still running after COMMAND_TIMEOUT_SECONDS when no other limit is
+        # given: a command that hangs fails, and a read tries it again.
+        self.assertLessEqual(SYNC.COMMAND_TIMEOUT_SECONDS, 60.0)
+        source = MODULE_PATH.read_text(encoding="utf-8")
+        self.assertEqual(source.count("subprocess.run("), 1)
+        with mock.patch.object(SYNC.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "{}", "")) as run:
+            SYNC.run_json(["aws", "route53", "change-resource-record-sets"])
+        self.assertEqual(run.call_args.kwargs["timeout"], SYNC.COMMAND_TIMEOUT_SECONDS)
+        started = time.monotonic()
+        with mock.patch.object(SYNC, "COMMAND_TIMEOUT_SECONDS", 0.5), \
+                self.assertRaisesRegex(RuntimeError, "did not finish within 0.5 s") as stopped:
+            SYNC.run_json([sys.executable, "-c", "import time; time.sleep(20)", BALANCER])
+        self.assertLess(time.monotonic() - started, 10)
+        # Not chained, and it names no more of the command than its first
+        # words: a change batch can carry the balancer's address.
+        self.assertIsNone(stopped.exception.__cause__)
+        self.assertTrue(stopped.exception.__suppress_context__)
+        self.assertNotIn(BALANCER, str(stopped.exception))
 
     def test_a_run_that_never_read_the_balancer_prints_no_address(self) -> None:
         # Nothing is known of its address until the view is read: any address
@@ -487,9 +675,14 @@ class World:
         self.after_read: Callable[[str, int], None] | None = None
         # A backup name's time to live, where it is not 60.
         self.ttls: dict[str, int] = {}
+        # Each command run with a time limit of its own (run_json's
+        # timeout), and the limit.
+        self.timed: list[tuple[str, float]] = []
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(list(command))
+        if timeout is not None:
+            self.timed.append((" ".join(command), timeout))
         words = " ".join(command)
         if command[:3] == ["gcloud", "dns", "record-sets"] and "TXT" in command:
             state = self.state
@@ -951,6 +1144,31 @@ class WithdrawalTests(NoHandover):
                 self.assertEqual(world.reads("route53"), 0)
                 self.assertIn("the backup names were not checked", result["stderr"])
 
+    def test_its_read_of_the_address_has_a_time_limit(self) -> None:
+        # The read of the address that hangs: each attempt is stopped at the
+        # limit every command has (here made short), the read is tried
+        # READ_ATTEMPTS times in all, and the run then fails and says so.
+        real = subprocess.run
+        reads: list[object] = []
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.assertIn("describe", command)
+            reads.append(kwargs.get("timeout"))
+            return real([sys.executable, "-c", "import time; time.sleep(20)"], **kwargs)  # type: ignore[arg-type]
+
+        self.assertLessEqual(SYNC.COMMAND_TIMEOUT_SECONDS, 60.0)
+        started = time.monotonic()
+        with mock.patch.object(SYNC, "COMMAND_TIMEOUT_SECONDS", 0.5), \
+                mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
+                mock.patch.object(SYNC.time, "sleep"), \
+                mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply", "--withdrawal-only"]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(SYNC.main(), 1)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(reads, [0.5] * SYNC.READ_ATTEMPTS)
+        self.assertIn(SYNC.ADDRESS_UNREAD, err.getvalue())
+
     def test_a_copy_that_refuses_its_source_still_follows_the_withdrawal(self) -> None:
         # The ordinary copy, run after a pass that published a source too
         # small. Each source is copied on its own, so the trusted names after
@@ -1040,10 +1258,10 @@ class DrainedFromRead(World):
         super().__init__(state, **kwargs)
         self.nth, self.drained = nth, drained
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         if "TXT" in command and self.reads("TXT") + 1 >= self.nth:
             self.state = self.drained
-        return super().__call__(command)
+        return super().__call__(command, timeout)
 
 
 class DrainsBeforeEveryWriteTests(NoHandover):
@@ -1260,6 +1478,10 @@ class TodaysCopyTests(NoHandover):
         "off, a source too small": dict(state='"v2"', sources={SYNC.SOURCE_RECORD: [VM_ONE]}),
         "off, a source missing": dict(state=None, sources={SYNC.SOURCE_RECORD: None}),
         "off, a confidential source emptied": dict(state=None, sources={SYNC.CONFIDENTIAL_SOURCE_RECORD: None}),
+        # After a pass with the setting `off`, an address that cannot be read
+        # stops nothing (BalancerInTheSourceTests.
+        # test_after_an_off_pass_the_copy_goes_on_without_the_address).
+        "off, an address that cannot be read": dict(state='"v2"', address=RuntimeError("unreadable")),
         "mixed, withdrawn by a pass that succeeded": dict(
             state='"v3;balancer=mixed"', backups={name: [VM_ONE, BALANCER] for name in ORDINARY}),
         "mixed, a source too small that no name followed": dict(
@@ -1277,7 +1499,9 @@ class TodaysCopyTests(NoHandover):
         "mixed, an address that cannot be read": dict(
             state='"v3;balancer=mixed"', address=RuntimeError("unreadable"),
             sources={SYNC.SOURCE_RECORD: [VM_ONE]}, backups={name: [VM_ONE, VM_TWO, BALANCER] for name in ORDINARY}),
-        "off, an address that cannot be read": dict(state='"v2"', address=RuntimeError("unreadable")),
+        # Copied as today; printed as counts.
+        "off, an address that cannot be read, a copy": dict(
+            state='"v2"', address=RuntimeError("unreadable"), backups={"api.allyrouter.com.": [VM_ONE]}),
     }
 
     # A refusal now looks at the backup names before it stands: those reads,
@@ -1382,12 +1606,11 @@ class TodaysCopyTests(NoHandover):
                 self.assertEqual([after["changes"].get(alias) for alias in ORDINARY], [new, new])
                 self.assertNotIn(BALANCER, after["stdout"] + after["stderr"])
         # Refused now: with no membership handed over, the balancer alone has
-        # nothing current to stand in for it; with the address unreadable, in
-        # any setting, any address could be the balancer's. The names the
-        # copy would have reached are left (the address could not be read to
-        # withdraw, or no name holds it).
-        for name in ("only, the balancer alone and nothing handed over", "mixed, an address that cannot be read",
-                     "off, an address that cannot be read"):
+        # nothing current to stand in for it; with the address unreadable
+        # after a pass with the setting on, any address could be the
+        # balancer's. The names the copy would have reached are left (the
+        # address could not be read to withdraw, or no name holds it).
+        for name in ("only, the balancer alone and nothing handed over", "mixed, an address that cannot be read"):
             with self.subTest(scenario=name):
                 self.world_published(World(**self.CHANGED[name]))
                 after = run(SYNC, World(**self.CHANGED[name]), "--apply")
@@ -1400,6 +1623,21 @@ class TodaysCopyTests(NoHandover):
                     self.assertTrue(str(after["outcome"]).startswith("ValueError"), after)
                 self.assertFalse(set(ORDINARY) & set(after["changes"]))
                 self.assertNotIn(BALANCER, after["stdout"] + after["stderr"])
+        # After a pass with the setting `off`, the address unread: the same
+        # change as today, and the same outcome; the addresses are printed as
+        # counts, since any of them could be the balancer's.
+        name = "off, an address that cannot be read, a copy"
+        self.world_published(World(**self.CHANGED[name]))
+        before = run(self.before, World(**self.CHANGED[name]), "--apply")
+        self.world_published(World(**self.CHANGED[name]))
+        after = run(SYNC, World(**self.CHANGED[name]), "--apply")
+        self.assertEqual((before["outcome"], after["outcome"]), (0, 0), after["stderr"])
+        self.assertEqual(before["changes"], {"api.allyrouter.com.": [VM_ONE, VM_TWO]})
+        self.assertEqual(after["changes"], before["changes"])
+        self.assertIn(f"api.allyrouter.com. ['{VM_ONE}'] -> ['{VM_ONE}', '{VM_TWO}']", before["stdout"])
+        self.assertIn("api.allyrouter.com. <1 address(es)> -> <2 address(es)>", after["stdout"])
+        self.assertNotIn(VM_ONE, after["stdout"] + after["stderr"])
+        self.assertEqual(after["commands"].count(ADDRESS_READ), 1)
 
     def test_the_one_difference_is_the_withdrawal_after_a_refusal(self) -> None:
         # (Besides the sources after the refusal, which are copied too, and

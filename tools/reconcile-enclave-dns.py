@@ -405,8 +405,9 @@ def _published(zone: str, record: str, ips: list[str]) -> None:
     _PUBLISHED[(zone, record)] = sorted(set(ips))
 
 
-def _hand_over(addresses: list[str] | None, drained: dict[str, str], *, drains_moved: bool) -> None:
-    """Hand the Route 53 copy what this pass published (balancer.write_membership).
+def _hand_over(addresses: list[str] | None, drained: dict[str, str], *, mode: str, drains_moved: bool) -> None:
+    """Hand the Route 53 copy what this pass published (balancer.write_membership),
+    and the setting it ran under.
 
     Nothing after the drains changed under the pass: what it published was
     computed under drains that are no longer the drains. A write that fails
@@ -417,7 +418,7 @@ def _hand_over(addresses: list[str] | None, drained: dict[str, str], *, drains_m
         if drains_moved:
             balancer.clear_membership()
         else:
-            balancer.write_membership(addresses, drained, published=_PUBLISHED)
+            balancer.write_membership(addresses, drained, mode=mode, published=_PUBLISHED)
     except OSError as exc:
         _error(f"reconcile: nothing was handed to the Route 53 copy ({type(exc).__name__}); every "
                "backup name keeps what it has")
@@ -1880,6 +1881,11 @@ def canonical_below_the_floor(
              above the floor republishes it: an instance that stops
              attesting does not stay the one address callers get. With no
              survivors the record is left and that is logged as an error.
+             The address is the one the run read at its start
+             (read_balancer_address): if that read failed it is not read
+             again, so no record is known to hold it and none is changed for
+             it (that is logged as an error), while a floor fallback still
+             follows the survivors.
 
     No older list of addresses (the per-region records, say) ever takes the
     balancer's place: it can hold instances that no longer attest or are
@@ -1891,7 +1897,6 @@ def canonical_below_the_floor(
     way. A drain set or a setting that changed meanwhile still stops the
     pass (DrainsChangedError, from the write's own re-check).
     """
-    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     if mode == "only" and not (verdict is not None and verdict.emergency):
         log(
             "reconcile: floor: setting only: the canonical records are left as they "
@@ -1924,13 +1929,13 @@ def canonical_below_the_floor(
         # failed to with the full retries; that failure is not waited out again.
         address, unread = verdict.address, "it could not be read in this run"
     else:
-        # `off` ran no evaluate_balancer: the run's read (read_balancer_address),
-        # or, if that one failed, a read with the full retries.
-        try:
-            address = _BALANCER_ADDRESS or balancer.address()
-            _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
-        except balancer.Unreadable as exc:
-            address, unread = None, str(exc)
+        # `off` ran no evaluate_balancer: the run's own read, at its start
+        # (read_balancer_address: one attempt, within REDACTION_READ_SECONDS),
+        # and no other. If that one failed, no read with the retries follows:
+        # the way back does not wait on it. A record that holds the address
+        # then keeps it (said below), and the floor fallback still follows
+        # the survivors, since it holds only instances a pass published.
+        address, unread = _BALANCER_ADDRESS, "it could not be read at the start of this run"
     if address is None:
         _error(
             "reconcile: floor: the last-good records were not checked for the "
@@ -3792,7 +3797,7 @@ def _main_unlocked() -> int:
         # copies what this pass did publish, and nothing of a record it did
         # not (the canonical record below the floor).
         if args.apply:
-            _hand_over(handed_over, persistent, drains_moved=drains_moved)
+            _hand_over(handed_over, persistent, mode=balancer_mode, drains_moved=drains_moved)
     # Surface failures to monitoring, but only after ordinary DNS is reconciled.
     if membership_failed:
         # A line that starts with the marker, at column 0 on stderr, is what

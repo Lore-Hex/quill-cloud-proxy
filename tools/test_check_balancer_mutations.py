@@ -15,6 +15,11 @@ label while the reader is handed something else, a listing's labels on
 answers made by hand, and the empty or blank output of a command that failed
 are refused too, here and on copies of this checkout with one test cut off
 from its reader.
+
+And only what reaches the reader itself (round 10): a shape a test's own
+fake makes and drops on the way (json.dumps(shape), and then "{}"), a
+default or a constant argument that happens to equal a shape's value ("",
+[]), and a single shape handed are refused too.
 """
 from __future__ import annotations
 
@@ -30,6 +35,8 @@ sys.path.insert(0, str(TOOLS))
 import check_balancer_mutations as checker  # noqa: E402
 
 READER = '''
+import json
+
 from cloud_dns_records import identity
 
 
@@ -48,9 +55,27 @@ def text_of(result):
     if not result.stdout.strip():
         raise ValueError("an empty answer")
     return result.stdout
+
+
+def name_by(run):
+    """A reader of what its runner answers: the answer's name, by the value rule."""
+    return identity(json.loads(run(["fake"]))["name"])
+
+
+def labelled(raw, prefix=""):
+    """A reader good for "a" alone, with a prefix that is blank unless given."""
+    if raw != "a":
+        raise ValueError("not a")
+    return prefix + raw
+
+
+def first_name(answer, extra):
+    """A reader of the first of an answer's names, by the value rule, and extras."""
+    return [identity(answer["names"][0]), *extra]
 '''
 
 TESTS = '''
+import json
 import subprocess
 import unittest
 
@@ -58,6 +83,7 @@ import fake_reader as reader
 from malformed_answers import NOTHING, cloud_dns_listings, value_shapes
 
 GOOD = {"name": "a"}
+LISTED = {"names": ["a"]}
 
 
 def printed(text):
@@ -138,6 +164,57 @@ class StrictReaderTests(unittest.TestCase):
             reader.text_of(printed(" \\n"))
         self.assertEqual(reader.text_of(printed("x")), "x")
 
+    def test_runner_hands_the_shapes(self):
+        for label, answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.name_by(lambda command: json.dumps(answer))
+        self.assertEqual(reader.name_by(lambda command: json.dumps(GOOD)), "a")
+
+    def test_runner_drops_the_shapes(self):
+        # The runner makes each shape's JSON, drops it, and answers "{}".
+        for label, answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(KeyError):
+                reader.name_by(lambda command: (json.dumps(answer), "{}")[1])
+        self.assertEqual(reader.name_by(lambda command: json.dumps(GOOD)), "a")
+
+    def test_default_blank(self):
+        # Every shape is made and dropped; the reader is handed an answer by
+        # hand, and its prefix, blank unless given, equals a shape's value.
+        for label, _answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.labelled("handcrafted")
+        self.assertEqual(reader.labelled("a"), "a")
+
+    def test_constant_blank(self):
+        # A blank prefix given in every subtest, and another on the good call.
+        for label, _answer in value_shapes(LISTED):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.labelled("handcrafted", "")
+        self.assertEqual(reader.labelled("a", "x"), "xa")
+
+    def test_listed_swept(self):
+        for label, answer in value_shapes(LISTED):
+            if label.startswith("names with an entry twice"):
+                continue  # the first name is still "a"
+            with self.subTest(answer=label), self.assertRaises((ValueError, IndexError)):
+                reader.first_name(answer, [])
+        self.assertEqual(reader.first_name(LISTED, []), ["a"])
+
+    def test_constant_empty_list(self):
+        # Every shape is made and dropped; the extras, [] in every call,
+        # equal one shape's value.
+        for label, _answer in value_shapes(LISTED):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.first_name({"names": [" "]}, [])
+        self.assertEqual(reader.first_name(LISTED, []), ["a"])
+
+    def test_one_shape(self):
+        # One shape handed; every other subtest is handed an answer by hand.
+        for label, answer in value_shapes(LISTED):
+            with self.subTest(answer=label), self.assertRaises((ValueError, IndexError)):
+                reader.first_name(answer if label == "names empty" else {"names": [" "]}, [])
+        self.assertEqual(reader.first_name(LISTED, []), ["a"])
+
 
 class OtherTests(unittest.TestCase):
     def test_text(self):
@@ -149,6 +226,8 @@ class OtherTests(unittest.TestCase):
 
 GATE = "tools/test_fake.py:StrictReaderTests"
 NAME_OF, MARKER, TEXT_OF = "tools/fake_reader.py:name_of", "tools/fake_reader.py:marker", "tools/fake_reader.py:text_of"
+NAME_BY, LABELLED, FIRST_NAME = ("tools/fake_reader.py:name_by", "tools/fake_reader.py:labelled",
+                                 "tools/fake_reader.py:first_name")
 
 
 class SweptMeansRun(unittest.TestCase):
@@ -202,6 +281,29 @@ class SweptMeansRun(unittest.TestCase):
         self.assert_refused(self.problems(NAME_OF, "shapes", "StrictReaderTests.test_never_good"),
                             "never has it read a good answer")
         self.assert_refused(self.problems(NAME_OF, "shapes", "StrictReaderTests.test_fails"), "does not pass")
+
+    def test_what_a_fake_makes_and_drops_is_handed_to_no_reader(self) -> None:
+        # Round 10: the runner, the test's own, makes each shape's JSON and
+        # answers "{}". Before, anything returned anywhere under the reader
+        # counted as handed to it.
+        self.assertEqual(self.problems(NAME_BY, "shapes", "StrictReaderTests.test_runner_hands_the_shapes"), [])
+        self.assert_refused(self.problems(NAME_BY, "shapes", "StrictReaderTests.test_runner_drops_the_shapes"),
+                            "never has it refuse an answer a value shape maker made")
+
+    def test_a_default_or_a_constant_that_equals_a_shapes_value_is_no_shape_handed(self) -> None:
+        # Round 10: a parameter that holds "" or [] whatever the subtest,
+        # its default or a constant, equals the value of a shape; the reader
+        # was handed an answer made by hand. Before, that was a shape handed.
+        self.assertEqual(self.problems(FIRST_NAME, "shapes", "StrictReaderTests.test_listed_swept"), [])
+        for reader, test in ((LABELLED, "test_default_blank"), (LABELLED, "test_constant_blank"),
+                             (FIRST_NAME, "test_constant_empty_list")):
+            with self.subTest(test=test):
+                self.assert_refused(self.problems(reader, "shapes", f"StrictReaderTests.{test}"),
+                                    "never has it refuse an answer a value shape maker made")
+
+    def test_one_shape_handed_is_not_a_sweep(self) -> None:
+        self.assert_refused(self.problems(FIRST_NAME, "shapes", "StrictReaderTests.test_one_shape"),
+                            "two at least (")
 
     def test_a_test_that_never_calls_the_reader_does_not_sweep_it(self) -> None:
         self.assert_refused(self.problems(MARKER, "shapes", "StrictReaderTests.test_swept",
@@ -292,6 +394,21 @@ class OneTestCutOffFromItsReader(unittest.TestCase):
         self.assertEqual([problem.partition(": ")[0] for problem in problems], sorted(readers[:4]), problems)
         for problem in problems:
             self.assertIn("never has it refuse an answer a value shape maker made", problem)
+
+    def test_the_address_read_whose_runner_drops_each_shape(self) -> None:
+        # Round 10 (review): the runner of the address test makes each
+        # shape's JSON, drops it, and answers "{}". The test still passes:
+        # "{}" names no address either.
+        reader = "tools/sync-route53-api-aliases.py:_balancer_address"
+        old = "self.assert_unreadable(*self.read(lambda command: json.dumps(answer), SYNC._balancer_address))"
+        root = self.copy_with("tools/test_sync_route53_api_aliases.py", old, old.replace(
+            "lambda command: json.dumps(answer)", 'lambda command: (json.dumps(answer), "{}")[1]'))
+        problems = self.problems(root, (reader,))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"{reader}: ", problems[0])
+        self.assertIn("never has it refuse an answer a value shape maker made", problems[0])
+        # As it is, it is swept.
+        self.assertEqual(self.problems(TOOLS.parent, (reader,)), [])
 
     def test_a_reader_that_refuses_by_false_without_its_positive_controls(self) -> None:
         reader = "tools/gcp_gateway_balancer.py:health_check_requires_readiness"

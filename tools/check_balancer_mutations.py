@@ -24,6 +24,7 @@ check_every_reader_is_swept).
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -659,9 +660,95 @@ MUTATIONS = [
      "    return str(ips)",
      f"{T_SYNC}:BalancerInTheSourceTests.test_the_balancers_address_is_never_printed"),
     ("the Route 53 copy prints addresses it cannot tell apart", SYNC,
-     "        return BalancerView(None, False)",
-     "        return BalancerView(None, True)",
+     "        return BalancerView(None, False, after_off)",
+     "        return BalancerView(None, True, after_off)",
      f"{T_SYNC}:BalancerInTheSourceTests.test_when_the_address_cannot_be_read_no_address_is_printed_or_trusted_alone"),
+    # After an `off` pass: one bounded read, and a failed one still copies ---
+    ("with off the copy's address read has no time limit", SYNC,
+     "_balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS), True, True)",
+     "_balancer_address(attempts=1), True, True)",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
+    ("run_json drops its time limit", SYNC,
+     "            text=True,\n            timeout=limit,\n",
+     "            text=True,\n",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
+    ("the copy's retries drop their time limit", SYNC,
+     "            return run_json(command, timeout=timeout)",
+     "            return run_json(command)",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
+    ("with off the Route 53 copy waits out every retry", SYNC,
+     "_balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS), True, True)",
+     "_balancer_address(timeout=REDACTION_READ_SECONDS), True, True)",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
+    ("a command that runs out of time is raised as it is", SYNC,
+     "    except subprocess.TimeoutExpired:\n"
+     "        # Not chained, for the reason below: TimeoutExpired names the whole\n"
+     "        # command too. A write that ran out of time may still land; the run\n"
+     "        # fails, and the withdrawal reads every name again.\n"
+     "        raise RuntimeError(f\"{' '.join(command[:3])} did not finish within {limit:g} s\") from None\n",
+     "",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
+    ("a command that runs out of time is named whole", SYNC,
+     "        raise RuntimeError(f\"{' '.join(command[:3])} did not finish within {limit:g} s\") from None\n",
+     "        raise RuntimeError(f\"{' '.join(command)} did not finish within {limit:g} s\") from None\n",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_no_command_runs_without_a_time_limit"),
+    ("a command given no time limit runs without one", SYNC,
+     "    limit = COMMAND_TIMEOUT_SECONDS if timeout is None else timeout\n",
+     "    limit = timeout\n",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_no_command_runs_without_a_time_limit"),
+    ("after an off pass a failed read still refuses the copy", SYNC,
+     "    if view.address is None and not view.after_off:\n",
+     "    if view.address is None:\n",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_after_an_off_pass_the_copy_goes_on_without_the_address"),
+    ("a failed read forgets the pass before was off", SYNC,
+     "        return BalancerView(None, False, after_off)",
+     "        return BalancerView(None, False)",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_after_an_off_pass_the_copy_goes_on_without_the_address"),
+    ("a pass with the setting on counts as off", SYNC,
+     '        return handover().mode == "off"\n',
+     '        return bool(handover().mode)\n',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_after_an_off_pass_the_copy_goes_on_without_the_address"),
+    ("no usable handover counts as off", SYNC,
+     '        return handover().mode == "off"\n    except ValueError:\n        return False\n',
+     '        return handover().mode == "off"\n    except ValueError:\n        return True\n',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_after_an_off_pass_the_copy_goes_on_without_the_address"),
+    ("after an off pass the read retries and does not stop", SYNC,
+     "            return BalancerView(_balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS), True, True)\n",
+     "            return BalancerView(_balancer_address(), True, True)\n",
+     f"{T_SYNC}:BalancerInTheSourceTests.test_in_every_setting_the_address_is_read_once_and_left_out"),
+    # The handover says which setting the pass ran under -------------------
+    ("a membership is written under no setting it can run under", B,
+     '    if mode not in MODES:\n'
+     '        raise ValueError("a pass runs under one of the settings (MODES)")\n',
+     '',
+     f"{T_MODULE}:MembershipTests.test_what_is_written_is_read_back"),
+    ("a membership is written as off whatever the setting", B,
+     '        "mode": mode,\n',
+     '        "mode": "off",\n',
+     f"{T_MODULE}:MembershipTests.test_what_is_written_is_read_back"),
+    ("a membership is read back as off whatever it says", B,
+     "frozenset(drained), mode, tuple(published))",
+     'frozenset(drained), "off", tuple(published))',
+     f"{T_MODULE}:MembershipTests.test_what_is_written_is_read_back"),
+    ("a membership of no setting is read", B,
+     "            and isinstance(listed, list) and mode in MODES):\n",
+     "            and isinstance(listed, list)):\n",
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("the reconciler hands over off whatever the setting", R,
+     "            _hand_over(handed_over, persistent, mode=balancer_mode, drains_moved=drains_moved)\n",
+     '            _hand_over(handed_over, persistent, mode="off", drains_moved=drains_moved)\n',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_a_pass_with_the_setting_on_hands_over_what_attested"),
+    ("the reconciler hands over mixed whatever the setting", R,
+     "            balancer.write_membership(addresses, drained, mode=mode, published=_PUBLISHED)\n",
+     '            balancer.write_membership(addresses, drained, mode="mixed", published=_PUBLISHED)\n',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_every_setting_hands_over_what_it_published_under_its_drains"),
+    ("with off below the floor a failed start read is waited out again", R,
+     '        address, unread = _BALANCER_ADDRESS, "it could not be read at the start of this run"\n',
+     '        try:\n'
+     '            address, unread = _BALANCER_ADDRESS or balancer.address(), ""\n'
+     '        except balancer.Unreadable as exc:\n'
+     '            address, unread = None, str(exc)\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_off_below_the_floor_a_failed_start_read_is_not_waited_out_again"),
     # The Route 53 guard ---------------------------------------------------
     ('the Route 53 copy stands in for any single address', SYNC,
      '    if values and all(_same_address(value) == view.address for value in values):',
@@ -783,18 +870,18 @@ MUTATIONS = [
      '                check_drains(drained)',
      f"{T_SYNC}:WithdrawalTests.test_a_drain_set_after_the_membership_was_taken_stops_every_write_from_it"),
     ('the Route 53 copy looks for no balancer with the setting off', SYNC,
-     '    try:\n'
-     '        return BalancerView(_balancer_address(), True)\n',
+     '    after_off = _handed_over_off()\n'
+     '    try:\n',
+     '    after_off = _handed_over_off()\n'
      '    try:\n'
      '        if not any("balancer=" in str(row) for row in _read_json_with_retries(\n'
      '                ["gcloud", "dns", "record-sets", "list", "--project", PROJECT, "--zone", SOURCE_ZONE, "--name", balancer.STATE_RECORD, "--type", "TXT", "--format=json"])):\n'
-     '            return BalancerView("192.0.2.255", True)\n'
-     '        return BalancerView(_balancer_address(), True)\n',
+     '            return BalancerView("192.0.2.255", True)\n',
      f"{T_SYNC}:WithdrawalTests.test_after_mixed_to_off_below_the_floor_the_record_mixed_left_is_not_copied"),
     ('the Route 53 copy trusts a source whose addresses it cannot tell apart', SYNC,
-     '    if view.address is None:\n'
+     '    if view.address is None and not view.after_off:\n'
      '        raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")',
-     '    if view.address is None:\n'
+     '    if view.address is None and not view.after_off:\n'
      '        return normalized_ipv4(bound, minimum=MIN_HEALTHY), drains',
      f"{T_SYNC}:BalancerInTheSourceTests.test_when_the_address_cannot_be_read_no_address_is_printed_or_trusted_alone"),
     # Below the floor ------------------------------------------------------
@@ -803,8 +890,8 @@ MUTATIONS = [
      '                replaced = False and canonical_below_the_floor(\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_balancers_address_leaves_the_last_good_records"),
     ("below the floor the emergency leaves the address published", R,
-     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
-     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if verdict is not None and verdict.emergency:\n        return\n"
+     "    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
+     "    if verdict is not None and verdict.emergency:\n        return\n"
      "    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_emergency_takes_the_address_out_too"),
     ("below the floor only the canonical record loses the address", R,
@@ -812,12 +899,12 @@ MUTATIONS = [
      "",
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_balancers_address_leaves_the_last_good_records"),
     ("below the floor only replaces the balancer alone", R,
-     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
-     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if False:\n",
+     "    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
+     "    if False:\n",
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_only_keeps_the_balancer_alone"),
     ("below the floor off leaves the balancer alone in place", R,
-     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
-     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode != \"mixed\" and not (verdict is not None and verdict.emergency):\n",
+     "    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
+     "    if mode != \"mixed\" and not (verdict is not None and verdict.emergency):\n",
      f"{T_RECONCILE}:WithdrawnTests.test_only_to_off_below_the_floor_publishes_the_one_instance_that_attests"),
     ("below the floor off leaves the balancer alone in place when it could be replaced", R,
      "            if standing is None:\n                standing = survivors()\n",
@@ -879,8 +966,8 @@ MUTATIONS = [
      '                confirmed = sorted({inst["ip"] for inst, ok in results if ok})\n',
      f"{T_RECONCILE}:MembershipHandoverTests.test_leaving_drained_and_excluded_instances_are_not_handed_over"),
     ('the pass hands over no drains', R,
-     '            _hand_over(handed_over, persistent, drains_moved=drains_moved)',
-     '            _hand_over(handed_over, {}, drains_moved=drains_moved)',
+     '            _hand_over(handed_over, persistent, mode=balancer_mode, drains_moved=drains_moved)',
+     '            _hand_over(handed_over, {}, mode=balancer_mode, drains_moved=drains_moved)',
      f"{T_RECONCILE}:MembershipHandoverTests.test_every_setting_hands_over_what_it_published_under_its_drains"),
     ('a record already correct is not handed over', R,
      '        if apply:\n'
@@ -909,9 +996,9 @@ MUTATIONS = [
      f"{T_RECONCILE}:MembershipHandoverTests.test_every_setting_hands_over_what_it_published_under_its_drains"),
     ('a dry run hands over a membership', R,
      '        if args.apply:\n'
-     '            _hand_over(handed_over, persistent, drains_moved=drains_moved)',
+     '            _hand_over(handed_over, persistent, mode=balancer_mode, drains_moved=drains_moved)',
      '        if True:\n'
-     '            _hand_over(handed_over, persistent, drains_moved=drains_moved)',
+     '            _hand_over(handed_over, persistent, mode=balancer_mode, drains_moved=drains_moved)',
      f"{T_RECONCILE}:MembershipHandoverTests.test_a_dry_run_leaves_the_file_as_it_is"),
     ('a handover that cannot be written fails the pass', R,
      '    except OSError as exc:\n'
@@ -2178,7 +2265,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_emergency_takes_the_address_out_too"),
     ('a membership of the version before is read', B,
      '    if isinstance(version, bool) or version != MEMBERSHIP_VERSION:',
-     '    if isinstance(version, bool) or version not in (1, MEMBERSHIP_VERSION):',
+     '    if isinstance(version, bool) or version not in (MEMBERSHIP_VERSION - 1, MEMBERSHIP_VERSION):',
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ("a membership that is no plain file is opened and read", B,
      "        if not stat.S_ISREG(found.st_mode):\n"
@@ -2791,12 +2878,26 @@ def _holds(value: object, containers: list, depth: int = 0) -> bool:
     return depth < 8 and any(_holds(item, containers, depth + 1) for item in _inside(value))
 
 
-def _handed(arguments: list, candidates: list) -> bool:
-    """Do `arguments` (what a reader was called with) hold one of the
-    candidate shapes: one of its containers, inside them or as JSON text,
-    or one of its leaves as an argument of its own?"""
-    return any(_holds(value, containers) or any(_same(value, leaf) for leaf in leaves)
-               for value in arguments for containers, leaves in candidates)
+def _held_by(value: object, candidates: list) -> list:
+    """The candidate shapes (each (its id, containers, leaves)) one of whose
+    containers `value` holds (_holds), by id."""
+    return [ident for ident, containers, _leaves in candidates if _holds(value, containers)]
+
+
+def _slot(value: object) -> list | None:
+    """What stands for a value a leaf can be (_shape_marks: anything but a
+    container that holds something), to tell whether two calls held the same
+    one in a parameter: its kind and a digest of its repr. None for any
+    other value."""
+    if isinstance(value, (dict, list, tuple)) and value:
+        return None
+    if value is not None and not isinstance(value, (str, bytes, int, float, dict, list, tuple)):
+        return None
+    try:
+        shown = repr(value)
+    except Exception:  # noqa: BLE001 - a value whose repr fails stands for nothing
+        return None
+    return [type(value).__name__, hashlib.sha256(shown.encode("utf-8", "backslashreplace")).hexdigest()[:20]]
 
 
 def _trace_sweep(spec: dict) -> dict:
@@ -2809,17 +2910,39 @@ def _trace_sweep(spec: dict) -> dict:
     process (check_every_reader_is_swept).
 
     A reader is handed a shape when one of its arguments holds it (the shape
-    or a value inside it, its JSON text included, what a generator it is
-    handed walks, or the value that makes it a shape), or a function it
-    calls returns what holds it (a command runner that parses the JSON, a
-    mock, a file that is read): the shape reaches the reader, not only the
-    subtest's label."""
+    or a value inside it, its JSON text included, or what a generator it is
+    handed walks), or when what holds it is returned into a frame of the
+    code under test (the checkout's own modules, not a test, not
+    malformed_answers) that runs inside the reader's call: the reader itself,
+    or what it called (a command runner that parses the JSON, a mock's
+    answer to it, a file it reads). A value goes up one caller at a time, so
+    what a test's own fake makes on the way and drops (json.dumps(shape),
+    and then "{}") reaches no reader (review, round 10).
+
+    The value that makes it a shape, a leaf ("" or [] say), handed as an
+    argument of its own, is kept apart with the parameter it was handed in
+    (`leaves`), and every call keeps what each parameter that can hold a
+    leaf held (`slots`): a parameter that holds the same where it was
+    handed no shape, a default or a constant, is no shape handed
+    (_swept_problems). The shape reaches the reader, not only the subtest's
+    label."""
     import contextlib
     import unittest
     import unittest.case
 
     root = Path(spec["root"]).resolve()
     sys.path.insert(0, str(root / "tools"))
+    # Not the code under test: the suites, the shape makers, this file.
+    not_under_test = {os.path.realpath(root / spec["suite"]), os.path.realpath(root / "tools/malformed_answers.py"),
+                      os.path.realpath(__file__)}
+    under_test: dict[object, bool] = {}
+
+    def tested(code) -> bool:
+        if code not in under_test:
+            path = os.path.realpath(code.co_filename)
+            under_test[code] = (path.startswith(str(root) + os.sep) and path not in not_under_test
+                                and not os.path.basename(path).startswith("test_"))
+        return under_test[code]
     wanted = {}
     for reader in spec["readers"]:
         relative, _, name = reader.partition(":")
@@ -2827,11 +2950,11 @@ def _trace_sweep(spec: dict) -> dict:
     makers = {(os.path.realpath(root / "tools/malformed_answers.py"), name) for name in _TRACED_MAKERS}
     calls: dict[str, list[dict]] = {reader: [] for reader in spec["readers"]}
     # label -> the marks (_shape_marks, _payload_marks) of each answer made
-    # with that label.
-    marks: dict[str, list[tuple[list, list]]] = {}
+    # with that label, each with an id of its own: (id, containers, leaves).
+    marks: dict[str, list[tuple[int, list, list]]] = {}
     subtests: list[list[str]] = []
-    # (code, reader, record, the candidate shapes of its subtests)
-    running: list[tuple[object, str, dict, list]] = []
+    # (code, reader, record, the candidate shapes of its subtests, its frame)
+    running: list[tuple[object, str, dict, list, object]] = []
     roles: dict[object, str | None] = {}
     chosen: dict[tuple, list] = {}
     monitoring = sys.monitoring
@@ -2850,7 +2973,7 @@ def _trace_sweep(spec: dict) -> dict:
         return chosen[key]
 
     def waiting() -> list[dict]:
-        return [record for _code, _who, record, shapes in running if shapes and not record["handed"]]
+        return [record for _code, _who, record, shapes, _frame in running if shapes and not record["handed"]]
 
     def started(code, offset):
         who = role(code)
@@ -2859,10 +2982,19 @@ def _trace_sweep(spec: dict) -> dict:
         if who != "<maker>":
             values = [value for level in subtests for value in level]
             shapes = candidates(values)
-            record = {"subtests": values, "answers": [], "handed": False}
+            frame = sys._getframe(1)
+            arguments = dict(frame.f_locals)
+            record = {"subtests": values, "answers": [], "traced": bool(shapes), "handed": [], "leaves": {},
+                      "slots": {name: found for name, value in arguments.items()
+                                if (found := _slot(value)) is not None}}
             if shapes:
-                record["handed"] = _handed(list(sys._getframe(1).f_locals.values()), shapes)
-            running.append((code, who, record, shapes))
+                record["handed"] = sorted({ident for value in arguments.values() for ident in _held_by(value, shapes)})
+                for name, value in arguments.items():
+                    idents = [ident for ident, _containers, leaves in shapes
+                              if any(_same(value, leaf) for leaf in leaves)]
+                    if idents:
+                        record["leaves"][name] = idents
+            running.append((code, who, record, shapes, frame))
             if shapes and not record["handed"]:
                 # What it calls returns may hand it the shape: watch every
                 # return again until it is handed one.
@@ -2872,7 +3004,7 @@ def _trace_sweep(spec: dict) -> dict:
     def finished(code, who: str, outcome: str, value: object, frame) -> None:
         for index in range(len(running) - 1, -1, -1):
             if running[index][0] is code:
-                _code, _who, record, _shapes = running.pop(index)
+                _code, _who, record, _shapes, _frame = running.pop(index)
                 break
         else:
             return
@@ -2887,15 +3019,15 @@ def _trace_sweep(spec: dict) -> dict:
             record["answers"].append(stdout)
         # What a text reader's runner gave it is what the text readers that
         # called it were given too.
-        for _code, _who, outer, _shapes in running:
+        for _code, _who, outer, _shapes, _frame in running:
             outer["answers"].extend(record["answers"])
         calls[who].append(record)
 
     def take(name: str, frame, made) -> None:
         for label, answer in made:
-            found = (_shape_marks(frame.f_locals.get("good"), answer) if name == "value_shapes"
-                     else _payload_marks(answer))
-            marks.setdefault(label, []).append(found)
+            containers, leaves = (_shape_marks(frame.f_locals.get("good"), answer) if name == "value_shapes"
+                                  else _payload_marks(answer))
+            marks.setdefault(label, []).append((sum(map(len, marks.values())), containers, leaves))
 
     def returned(code, offset, value):
         who = role(code)
@@ -2904,12 +3036,20 @@ def _trace_sweep(spec: dict) -> dict:
             return None
         if who is not None:
             finished(code, who, "returned", value, sys._getframe(1))
-        # What it returned hands the shape to the readers that called it.
+        # What it returned hands the shape to a reader only if it returns
+        # into the code under test, inside that reader's call: a test's own
+        # fake that gets it and drops it hands it to no one.
         unhanded = waiting()
-        if unhanded and isinstance(value, (dict, list, str)):
-            for _code, _who, record, shapes in running:
-                if shapes and not record["handed"] and any(_holds(value, containers) for containers, _ in shapes):
-                    record["handed"] = True
+        if unhanded and isinstance(value, (dict, list, tuple, str)):
+            into = sys._getframe(1).f_back
+            if into is not None and tested(into.f_code):
+                inside: set[int] = set()
+                while into is not None:
+                    inside.add(id(into))
+                    into = into.f_back
+                for _code, _who, record, shapes, frame in running:
+                    if id(frame) in inside and shapes and not record["handed"]:
+                        record["handed"] = _held_by(value, shapes)
         if who is None and not unhanded:
             return monitoring.DISABLE
         return None
@@ -2969,13 +3109,33 @@ def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str
     if not calls:
         return [f"{reader}: {test} never calls it"]
     problems = []
-    if not any(not _refused(record, refusal) for record in calls):
+    good = [record for record in calls if not _refused(record, refusal)]
+    if not good:
         problems.append(f"{reader}: {test} never has it read a good answer")
     if kind == "shapes":
-        handed = [record for record in calls if record["handed"]]
-        if not any(_refused(record, refusal) for record in handed):
+        # The shapes it refused, each by its own id: each whose container
+        # reached it, and each whose leaf ("" or [] say) it was handed in a
+        # parameter that never held that value where it was handed no shape:
+        # on a good call, or in a subtest whose shapes it does not make. A
+        # parameter that does (a default, a constant: `prefix=""`, `[]`) was
+        # handed nothing by the sweep (review, round 10). At least two.
+        apart = {(name, tuple(held)) for record in calls for name, held in record["slots"].items()
+                 if not _refused(record, refusal) or (record["traced"] and name not in record["leaves"])}
+        refused: set[int] = set()
+        handed = 0
+        for record in calls:
+            found = set(record["handed"])
+            for name, idents in record["leaves"].items():
+                held = record["slots"].get(name)
+                if held is not None and (name, tuple(held)) not in apart:
+                    found.update(idents)
+            handed += bool(found)
+            if _refused(record, refusal):
+                refused |= found
+        if len(refused) < 2:
             problems.append(f"{reader}: {test} never has it refuse an answer a value shape maker made "
-                            f"and handed it ({len(calls)} calls, {len(handed)} handed such an answer)")
+                            f"and handed it, two at least ({len(calls)} calls, {handed} handed such an "
+                            f"answer, {len(refused)} refused)")
     else:
         refused = [record for record in calls if _refused(record, refusal)]
         if not any("" in record["answers"] for record in refused):

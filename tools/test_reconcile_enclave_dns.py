@@ -3851,9 +3851,9 @@ class GeoReaderTests(unittest.TestCase):
             sync._VIEW.clear()
             with tempfile.TemporaryDirectory() as directory, \
                     mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": f"{directory}/handover.json"}), \
-                    mock.patch.object(sync, "run_json", side_effect=lambda command: (
+                    mock.patch.object(sync, "run_json", side_effect=lambda command, timeout=None: (
                         {"address": "100.64.0.9"} if "addresses" in command else [row])):
-                sync.balancer.write_membership(None, [], published={
+                sync.balancer.write_membership(None, [], mode="off", published={
                     (sync.SOURCE_ZONE, sync.SOURCE_RECORD): ["100.64.2.1", "100.64.2.2"]})
                 self.assertEqual(sync.source_ips(), ["100.64.2.1", "100.64.2.2"])
 

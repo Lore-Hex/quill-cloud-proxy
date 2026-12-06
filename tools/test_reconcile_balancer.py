@@ -70,6 +70,10 @@ REAL_HEALTH = balancer.health
 REAL_GROUP_MEMBERS = balancer.group_members
 
 
+# balancer.address itself, before setUpModule puts the model's in its place.
+REAL_ADDRESS = balancer.address
+
+
 def setUpModule() -> None:
     base.setUpModule()
     # The reconciler writes an error as a workflow annotation when it runs in
@@ -1235,6 +1239,53 @@ class WithdrawnTests(unittest.TestCase):
                 result = run_pass(mode, Balancer(), unhealthy=(CENTRAL,), initial_dns=self.fallback(CENTRAL))
                 self.assertNotIn(CANONICAL, result.writes)
 
+    def test_off_below_the_floor_a_failed_start_read_is_not_waited_out_again(self) -> None:
+        # Through the real reader (gcloud_json), on a clock of its own: every
+        # gcloud command hangs to its time limit. The run's start read (one
+        # attempt, within REDACTION_READ_SECONDS) fails, and the floor, which
+        # only has a floor fallback to follow, reads the address no second
+        # time: the way back is not kept waiting on the retries (before:
+        # another 3 attempts of 15 s and their pauses, 58 s in all). The
+        # fallback still follows the instance that attests.
+        clock = [0.0]
+        commands: list[list[str]] = []
+
+        def hangs(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            commands.append(command)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        def pause(seconds: float) -> None:
+            clock[0] += seconds
+
+        rows = self.fallback(CENTRAL)
+        with base.balancer_address_unread(), \
+                mock.patch.object(balancer, "address", REAL_ADDRESS), \
+                mock.patch.object(balancer, "_run", side_effect=hangs), \
+                mock.patch.object(balancer, "_sleep", side_effect=pause), \
+                mock.patch.object(balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(reconciler, "current_dns_record",
+                                  side_effect=lambda zone, record, kind: rows.get(record)), \
+                mock.patch.object(reconciler, "set_dns_ips") as write, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            reconciler.read_balancer_address()
+            self.assertTrue(reconciler.canonical_below_the_floor(
+                "off", None, apply=True, survivors=lambda: ([EAST], None)))
+        self.assertLessEqual(clock[0], reconciler.REDACTION_READ_SECONDS)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(sorted(call.args[1:] for call in write.call_args_list),
+                         sorted([(CANONICAL, [EAST]), (MIRROR, [EAST])]))
+        self.assertEqual({call.kwargs["ttl"] for call in write.call_args_list}, {reconciler.FLOOR_FALLBACK_TTL})
+        self.assertIn("the last-good records were not checked for the balancer's address, so one that holds it "
+                      "keeps it: it could not be read at the start of this run", log.getvalue())
+        # A whole pass the same way: the start's one attempt, and no other.
+        fake = Balancer()
+        fake.address = balancer.Unreadable("gcloud compute addresses describe failed after 1 attempts")
+        result = run_pass("off", fake, unhealthy=(CENTRAL,), initial_dns=self.fallback(CENTRAL))
+        self.assertEqual(result.writes[CANONICAL], [EAST])
+        self.assertEqual(fake.calls.count(("address",)), 1)
+        self.assertEqual([sorted(bounds) for bounds in fake.address_bounds], [["attempts", "deadline"]])
+
     def test_above_the_floor_the_fallback_is_an_ordinary_record_again(self) -> None:
         # The floor is back with the same two instances the fallback holds:
         # it is written again at the ordinary time to live, so that a later
@@ -1419,11 +1470,14 @@ class MembershipHandoverTests(unittest.TestCase):
     without what it did not publish; nothing after its drains changed under
     it. A file left by an earlier pass is removed first."""
 
-    STALE = json.dumps({"version": 2, "written_at": 0, "drained": [], "published": [],
-                        "addresses": ["198.51.100.7"]})
+    STALE = json.dumps({"version": balancer.MEMBERSHIP_VERSION, "written_at": 0, "mode": "only", "drained": [],
+                        "published": [], "addresses": ["198.51.100.7"]})
 
-    def assert_handed_over(self, result, addresses: list[str] | None, drained: list[str]) -> None:
-        self.assertEqual(result.handover["version"], 2)
+    def assert_handed_over(self, result, addresses: list[str] | None, drained: list[str], *, mode: str) -> None:
+        self.assertEqual(result.handover["version"], 3)
+        # The setting it ran under: after `off`, the copy goes on when the
+        # balancer's address cannot be read (sync-route53-api-aliases.py).
+        self.assertEqual(result.handover["mode"], mode)
         self.assertEqual((result.handover["addresses"], result.handover["drained"]), (addresses, drained))
         self.assertLess(abs(result.handover["written_at"] - time.time()), 60)
 
@@ -1432,7 +1486,7 @@ class MembershipHandoverTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 result = run_pass(mode, Balancer(), handed_over=self.STALE)
                 self.assertEqual(result.code, 0, result.log)
-                self.assert_handed_over(result, sorted([CENTRAL, EAST]), [])
+                self.assert_handed_over(result, sorted([CENTRAL, EAST]), [], mode=mode)
                 # And what it published, the balancer's address in the
                 # canonical record and its mirror included: the copy leaves
                 # it out itself.
@@ -1451,7 +1505,7 @@ class MembershipHandoverTests(unittest.TestCase):
             result = run_pass("off", fake, serving=FOUR_REGIONS, drains={"us-east4": "rollout:7"},
                               real_confidential=True, handed_over=self.STALE)
         self.assertEqual(result.code, 0, result.log)
-        self.assert_handed_over(result, None, ["us-east4"])
+        self.assert_handed_over(result, None, ["us-east4"], mode="off")
         self.assertEqual(handed(result)[("trustedrouter-com", CANONICAL)], sorted([CENTRAL, WEST]))
         self.assertEqual(handed(result)[("quillrouter-com", MIRROR)], sorted([CENTRAL, WEST]))
         # The policy names, each as its own probe left it (the Trusted names
@@ -1479,7 +1533,7 @@ class MembershipHandoverTests(unittest.TestCase):
     def test_below_the_floor_and_after_a_failure_only_what_was_published(self) -> None:
         result = run_pass("only", Balancer(), unhealthy=(EAST,), real_confidential=True, handed_over=self.STALE)
         self.assertIn("refusing to shrink DNS", str(result.code))
-        self.assert_handed_over(result, None, [])
+        self.assert_handed_over(result, None, [], mode="only")
         self.assertNotIn(("trustedrouter-com", CANONICAL), handed(result))
         self.assertEqual(handed(result)[("trustedrouter-com", "api.confidential.trustedrouter.com.")], [CENTRAL])
         # Under `off` the floor fallback written in the balancer's place is
@@ -1489,7 +1543,7 @@ class MembershipHandoverTests(unittest.TestCase):
         result = run_pass("off", Balancer(), unhealthy=(EAST,), real_confidential=True, initial_dns=alone)
         self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([CENTRAL], [CENTRAL]))
         self.assertIn("the canonical record is the floor fallback", str(result.code))
-        self.assert_handed_over(result, None, [])
+        self.assert_handed_over(result, None, [], mode="off")
         self.assertFalse({record for _zone, record in handed(result)} & {CANONICAL, MIRROR}, handed(result))
         self.assertIn(("trustedrouter-com", "api.confidential.trustedrouter.com."), handed(result))
         # A failure in the canonical write: the policy names it published
@@ -1503,7 +1557,7 @@ class MembershipHandoverTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError, "DNS down"):
                 run_pass("only", Balancer(), real_confidential=True)
             result = types.SimpleNamespace(handover=json.loads(path.read_text(encoding="utf-8")))
-        self.assert_handed_over(result, None, [])
+        self.assert_handed_over(result, None, [], mode="only")
         self.assertNotIn(("trustedrouter-com", CANONICAL), handed(result))
         self.assertIn(("trustedrouter-com", "api.confidential.trustedrouter.com."), handed(result))
 
@@ -1512,17 +1566,17 @@ class MembershipHandoverTests(unittest.TestCase):
         fake.leaving = {"east"}
         result = run_pass("only", fake, serving=FOUR_REGIONS)
         self.assertEqual(result.code, 0, result.log)
-        self.assert_handed_over(result, sorted([CENTRAL, WEST]), [])
+        self.assert_handed_over(result, sorted([CENTRAL, WEST]), [], mode="only")
         fake = four_regions()
         fake.capacities["us-east4"] = 0.0
         result = run_pass("only", fake, serving=FOUR_REGIONS, drains={"us-east4": "rollout:7"})
         self.assertEqual(result.code, 0, result.log)
-        self.assert_handed_over(result, sorted([CENTRAL, WEST]), ["us-east4"])
+        self.assert_handed_over(result, sorted([CENTRAL, WEST]), ["us-east4"], mode="only")
         fake = four_regions()
         fake.capacities["us-east4"] = 0.0
         result = run_pass("only", fake, serving=FOUR_REGIONS, env_excluded=frozenset({"us-east4"}))
         self.assertEqual(result.code, 0, result.log)
-        self.assert_handed_over(result, sorted([CENTRAL, WEST]), [])
+        self.assert_handed_over(result, sorted([CENTRAL, WEST]), [], mode="only")
 
     def test_each_instance_handed_over_is_one_its_group_lists_as_staying(self) -> None:
         # Attested, and then gone from its group before the group was read;
@@ -1545,21 +1599,21 @@ class MembershipHandoverTests(unittest.TestCase):
                 change(fake)
                 result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
                 self.assertEqual(result.code, 0, result.log)
-                self.assert_handed_over(result, sorted([CENTRAL, WEST]), [])
+                self.assert_handed_over(result, sorted([CENTRAL, WEST]), [], mode="only")
                 self.assertIn("WARNING: reconcile: left out of the attested membership handed to the Route 53 "
                               f"copy, as not confirmed staying in their group: {[why]!r}", result.log)
         with self.subTest("a region with no group"), \
                 mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups):
             fake = four_regions()
             result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
-            self.assert_handed_over(result, sorted([CENTRAL, EAST]), [])
+            self.assert_handed_over(result, sorted([CENTRAL, EAST]), [], mode="only")
             self.assertIn("west (its region's group was not read)", result.log)
         # A new instance being checked, or one whose configuration changes in
         # place, stays.
         fake = four_regions()
         fake.actions = {"east": "VERIFYING", "west": "REFRESHING"}
         result = run_pass("only", fake, serving=FOUR_REGIONS)
-        self.assert_handed_over(result, sorted([CENTRAL, EAST, WEST]), [])
+        self.assert_handed_over(result, sorted([CENTRAL, EAST, WEST]), [], mode="only")
 
     def test_fewer_than_the_floor_confirmed_hands_no_membership_over(self) -> None:
         fake = four_regions()
@@ -1567,7 +1621,7 @@ class MembershipHandoverTests(unittest.TestCase):
         result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], [ADDRESS])
-        self.assert_handed_over(result, None, [])
+        self.assert_handed_over(result, None, [], mode="only")
         self.assertIn("WARNING: reconcile: no attested membership is handed to the Route 53 copy: 0 "
                       "instance(s) confirmed staying (< MIN_HEALTHY=2)", result.log)
         # What it published is still handed over.
@@ -1579,7 +1633,7 @@ class MembershipHandoverTests(unittest.TestCase):
         fake.unreadable.update({"us-east4", "us-west1"})
         result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
         self.assertEqual(result.code, 0, result.log)
-        self.assert_handed_over(result, None, [])
+        self.assert_handed_over(result, None, [], mode="only")
         self.assertIn("no attested membership is handed to the Route 53 copy: 1 instance(s) confirmed "
                       "staying (< MIN_HEALTHY=2)", result.log)
 

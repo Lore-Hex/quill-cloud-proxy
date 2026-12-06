@@ -343,7 +343,10 @@ def current_mode() -> str:
 # instead: the canonical instances (running, attested, not in an excluded or
 # drained region) that their group lists as staying (STAYING_ACTIONS). The
 # copy copies from a source record only what this pass published in it, and
-# only while the drains are still the ones it was published under.
+# only while the drains are still the ones it was published under. It also
+# says which setting the pass ran under (`mode`): under `off` a pass publishes
+# only attested instances, never the balancer's address, so a copy of what it
+# published holds none whether the copy could read that address or not.
 #
 # Every caller names a new file for every pass (QUILL_MEMBERSHIP_FILE, made
 # by tools/enclave-rollout-drain-lib.sh, new_pass_handover), so a copy never
@@ -352,7 +355,7 @@ def current_mode() -> str:
 # it once its records are published, below the floor included; a pass that
 # fails before that, or whose drains changed under it, leaves none.
 
-MEMBERSHIP_VERSION = 2
+MEMBERSHIP_VERSION = 3
 MEMBERSHIP_MAX_AGE_SECONDS = 600.0
 # Some hundreds of addresses at most; anything larger is not one.
 MEMBERSHIP_MAX_BYTES = 65536
@@ -364,6 +367,10 @@ class Membership(NamedTuple):
     # instances confirmed as staying).
     addresses: list[str] | None
     drained: frozenset[str]
+    # The setting the pass ran under (MODES). A pass whose setting changed
+    # under it hands nothing over: each of its writes checks the setting
+    # again, as it checks the drains.
+    mode: str
     # (zone, record, addresses): what the pass published in each record it
     # reconciled, under `drained`. A record it did not reconcile is absent.
     published: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
@@ -400,15 +407,19 @@ def write_membership(
     addresses: Iterable[str] | None,
     drained: Iterable[str],
     *,
+    mode: str,
     published: Mapping[tuple[str, str], Iterable[str]] | None = None,
     now: float | None = None,
 ) -> None:
+    if mode not in MODES:
+        raise ValueError("a pass runs under one of the settings (MODES)")
     path = membership_file()
     if path is None:
         return
     document = {
         "version": MEMBERSHIP_VERSION,
         "written_at": time.time() if now is None else now,
+        "mode": mode,
         "drained": sorted(drained),
         "published": [
             {"zone": zone, "record": record, "addresses": sorted(set(values))}
@@ -500,8 +511,9 @@ def read_membership(*, now: float | None = None) -> Membership:
         raise MembershipAbsent(f"the attested membership is {age:.0f} s old (at most "
                                f"{MEMBERSHIP_MAX_AGE_SECONDS:.0f} s)")
     addresses, drained, listed = document.get("addresses"), document.get("drained"), document.get("published")
+    mode = document.get("mode")
     if not ((addresses is None or (_strings(addresses) and addresses)) and _strings(drained)
-            and isinstance(listed, list)):
+            and isinstance(listed, list) and mode in MODES):
         raise ValueError("the attested membership cannot be understood")
     published: list[tuple[str, str, tuple[str, ...]]] = []
     for entry in listed:
@@ -516,7 +528,7 @@ def read_membership(*, now: float | None = None) -> Membership:
         unique((zone, record) for zone, record, _ in published)
     except ValueError:
         raise ValueError("the attested membership names a record twice") from None
-    return Membership(None if addresses is None else list(addresses), frozenset(drained), tuple(published))
+    return Membership(None if addresses is None else list(addresses), frozenset(drained), mode, tuple(published))
 
 
 # Reads -------------------------------------------------------------------

@@ -927,6 +927,10 @@ class ProxyHeaderTests(unittest.TestCase):
                 self.require(proxy)
 
 
+# A key MembershipTests.document leaves out.
+ABSENT = object()
+
+
 class MembershipTests(unittest.TestCase):
     """What a reconcile pass hands the Route 53 copy: where it is kept, what is
     written, and every way a file is refused."""
@@ -944,8 +948,10 @@ class MembershipTests(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def document(self, **changes: object) -> None:
-        document = {"version": 2, "written_at": time.time(), "drained": ["us-east4"],
+        document = {"version": 3, "written_at": time.time(), "mode": "mixed", "drained": ["us-east4"],
                     "published": self.PUBLISHED, "addresses": ["203.0.113.1", "203.0.113.2"], **changes}
+        for key in [key for key, value in changes.items() if value is ABSENT]:
+            del document[key]
         self.path.write_text(json.dumps(document), encoding="utf-8")
         self.path.chmod(0o600)
 
@@ -956,7 +962,7 @@ class MembershipTests(unittest.TestCase):
         listed but none, are refused, never read. What may be empty is: no
         drains, nothing published, and a record published empty (a policy
         name whose backup names are deleted)."""
-        good = {"version": 2, "written_at": time.time(), "drained": ["us-east4", "europe-west4"],
+        good = {"version": 3, "written_at": time.time(), "mode": "mixed", "drained": ["us-east4", "europe-west4"],
                 "published": [*self.PUBLISHED, {"zone": "quillrouter-com", "record": "api.quillrouter.com.",
                                                 "addresses": ["203.0.113.1"]}],
                 "addresses": ["203.0.113.1", "203.0.113.2"]}
@@ -987,7 +993,7 @@ class MembershipTests(unittest.TestCase):
                 self.assertIsNone(balancer.membership_file())
                 # Nothing is written or removed then, and nothing can be read:
                 # that is a failure, not "nothing handed over".
-                balancer.write_membership(["203.0.113.1"], [])
+                balancer.write_membership(["203.0.113.1"], [], mode="mixed")
                 balancer.clear_membership()
                 with self.assertRaisesRegex(ValueError, "no handover file is configured") as refused:
                     balancer.read_membership()
@@ -996,11 +1002,11 @@ class MembershipTests(unittest.TestCase):
 
     def test_what_is_written_is_read_back(self) -> None:
         balancer.write_membership(
-            ["203.0.113.2", "203.0.113.1"], {"us-east4": "rollout:7"}, now=1000.0,
+            ["203.0.113.2", "203.0.113.1"], {"us-east4": "rollout:7"}, now=1000.0, mode="only",
             published={("trustedrouter-com", "api.trustedrouter.com."): ["203.0.113.2", "203.0.113.1"],
                        ("trustedrouter-com", "api.trusted.trustedrouter.com."): []})
         self.assertEqual(json.loads(self.path.read_text()), {
-            "version": 2, "written_at": 1000.0, "drained": ["us-east4"],
+            "version": 3, "written_at": 1000.0, "mode": "only", "drained": ["us-east4"],
             "published": [
                 {"zone": "trustedrouter-com", "record": "api.trusted.trustedrouter.com.", "addresses": []},
                 {"zone": "trustedrouter-com", "record": "api.trustedrouter.com.",
@@ -1010,6 +1016,7 @@ class MembershipTests(unittest.TestCase):
         self.assertEqual(sorted(item.name for item in self.directory.iterdir()), ["membership.json"])
         read = balancer.read_membership(now=1600.0)
         self.assertEqual(read.addresses, ["203.0.113.1", "203.0.113.2"])
+        self.assertEqual(read.mode, "only")
         self.assertEqual(read.drained, frozenset({"us-east4"}))
         self.assertEqual(read.published_in("trustedrouter-com", "api.trustedrouter.com."),
                          frozenset({"203.0.113.1", "203.0.113.2"}))
@@ -1021,10 +1028,17 @@ class MembershipTests(unittest.TestCase):
         # As fresh as allowed both ways: ten minutes old, a minute ahead.
         balancer.read_membership(now=940.0)
         # No membership handed over (the setting off): published records still are.
-        balancer.write_membership(None, [], now=1000.0, published={("z", "r."): ["203.0.113.9"]})
+        balancer.write_membership(None, [], now=1000.0, mode="off", published={("z", "r."): ["203.0.113.9"]})
         read = balancer.read_membership(now=1000.0)
         self.assertIsNone(read.addresses)
+        self.assertEqual(read.mode, "off")
         self.assertEqual(read.published_in("z", "r."), frozenset({"203.0.113.9"}))
+        # A pass runs under one of the settings; anything else is refused,
+        # and nothing is written.
+        for mode in ("on", "", "OFF", None):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "one of the settings"):
+                balancer.write_membership(None, [], now=1200.0, mode=mode)  # type: ignore[arg-type]
+            self.assertEqual(json.loads(self.path.read_text())["written_at"], 1000.0)
         balancer.clear_membership()
         self.assertFalse(self.path.exists())
         balancer.clear_membership()  # nothing there: nothing happens
@@ -1054,8 +1068,10 @@ class MembershipTests(unittest.TestCase):
             "its time is infinitely late": (lambda: self.document(written_at=float("inf")), "has no time"),
             # An integer no float holds is no time either (round 8).
             "its time is too large for a float": (lambda: self.document(written_at=10 ** 400), "has no time"),
-            "it is of the version before": (lambda: self.document(version=1), "not of a version this reads"),
-            "it is of another version": (lambda: self.document(version=3), "not of a version this reads"),
+            # Version 2 said nothing of the setting the pass ran under.
+            "it is of the version before": (lambda: self.document(version=2), "not of a version this reads"),
+            "it is of an older version": (lambda: self.document(version=1), "not of a version this reads"),
+            "it is of another version": (lambda: self.document(version=4), "not of a version this reads"),
             # JSON true equals 1 in Python.
             "its version is a truth value": (lambda: self.document(version=True), "not of a version this reads"),
             "it has no version": (lambda: self.document(version=None), "not of a version this reads"),
@@ -1066,6 +1082,12 @@ class MembershipTests(unittest.TestCase):
             "its addresses are an empty list": (lambda: self.document(addresses=[]), "cannot be understood"),
             "an address is not text": (lambda: self.document(addresses=["203.0.113.1", 7]), "cannot be understood"),
             "its drains are not a list": (lambda: self.document(drained=None), "cannot be understood"),
+            # Never taken for `off` (or for a setting that is on): the copy
+            # goes on without the balancer's address only after `off`.
+            "it names no setting": (lambda: self.document(mode=ABSENT), "cannot be understood"),
+            "its setting is none": (lambda: self.document(mode=None), "cannot be understood"),
+            "its setting is not one": (lambda: self.document(mode="on"), "cannot be understood"),
+            "its setting is not text": (lambda: self.document(mode=["off"]), "cannot be understood"),
             "it has no published records": (lambda: self.document(published=None), "cannot be understood"),
             "a published record has no zone": (
                 lambda: self.document(published=[{"record": "r.", "addresses": []}]), "cannot be understood"),
@@ -1117,7 +1139,7 @@ class MembershipTests(unittest.TestCase):
                 target = balancer.json if failing == "json.dump" else balancer.os
                 with mock.patch.object(target, failing.split(".")[1], side_effect=OSError(28, "no space")), \
                         self.assertRaises(OSError):
-                    balancer.write_membership(["203.0.113.9"], [])
+                    balancer.write_membership(["203.0.113.9"], [], mode="mixed")
                 self.assertEqual(sorted(item.name for item in self.directory.iterdir()), ["membership.json"])
                 self.assertEqual(self.path.read_bytes(), before)
         # The temporary file is a new one of its own, made exclusively: a
@@ -1126,7 +1148,7 @@ class MembershipTests(unittest.TestCase):
         target = self.directory / "elsewhere"
         target.write_text("untouched", encoding="utf-8")
         (self.directory / f"membership.json.{os.getpid()}.tmp").symlink_to(target)
-        balancer.write_membership(["203.0.113.1", "203.0.113.2"], [])
+        balancer.write_membership(["203.0.113.1", "203.0.113.2"], [], mode="mixed")
         self.assertEqual(target.read_text(encoding="utf-8"), "untouched")
         self.assertEqual(balancer.read_membership().addresses, ["203.0.113.1", "203.0.113.2"])
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)

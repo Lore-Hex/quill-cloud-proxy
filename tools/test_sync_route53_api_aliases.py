@@ -263,7 +263,7 @@ class Fleet:
         self.commands: list[list[str]] = []
         self.changes: dict[str, list[str] | None] = {}
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(list(command))
         words = " ".join(command)
         for needle in list(self.once):
@@ -331,12 +331,15 @@ def handover_of(records: dict[tuple[str, str], list[str]] | None, membership: li
                 module=SYNC):
     """QUILL_MEMBERSHIP_FILE, in a directory of its own, holding what a
     reconcile pass hands over: what it published in `records`, under no
-    drains, and `membership` as the attested membership. None for
-    `records`: a pass that handed nothing over."""
+    drains, and `membership` as the attested membership, with a setting
+    that is on (`mixed`): the address is then read with the retries, and an
+    ordinary source is refused without it (test_sync_route53_balancer.py
+    covers a pass with `off`). None for `records`: a pass that handed
+    nothing over."""
     with tempfile.TemporaryDirectory() as directory, \
             mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": f"{directory}/handover.json"}):
         if records is not None:
-            module.balancer.write_membership(membership, (), published=records)
+            module.balancer.write_membership(membership, (), mode="mixed", published=records)
         yield
 
 
@@ -619,12 +622,12 @@ class CancelledAfterTheRefusedWrite(Fleet):
         super().__init__(*args, **kwargs)
         self.then, self.cancelled = then, False
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         if FIRST_CHANGE not in self.once and not self.cancelled:
             self.cancelled = True
             self.commands.append(list(command))
             raise self.then
-        return super().__call__(command)
+        return super().__call__(command, timeout)
 
 
 # Run in a fresh interpreter, which prints a failure that main() raises as a
@@ -635,7 +638,7 @@ sys.path.insert(0, sys.argv[1])
 import test_sync_route53_api_aliases as here
 address = here.LB if sys.argv[3] == "readable" else RuntimeError("gcloud compute addresses failed with exit 1")
 fleet, _, run = here.mixed_copy_whose_write_fails(sys.argv[2], address)
-here.SYNC.balancer.write_membership(None, (), published=here.published(fleet))
+here.SYNC.balancer.write_membership(None, (), mode="mixed", published=here.published(fleet))
 here.SYNC.subprocess.run = run
 here.SYNC.time.sleep = lambda seconds: None
 sys.argv = ["sync-route53-api-aliases.py", "--apply"]

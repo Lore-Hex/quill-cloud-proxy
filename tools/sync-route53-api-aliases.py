@@ -38,8 +38,15 @@ replaced by the attested membership the same pass handed over: the
 instances that attested in that pass, less excluded and drained regions,
 each listed by its own group as staying. With none handed over the source
 is not copied (NoMembership). If the address cannot be read, the ordinary
-source is refused, since any of its addresses could be the balancer's. Any
-other single address is still "too small".
+source is refused, since any of its addresses could be the balancer's,
+unless the pass ran with the setting `off`, as its handover says: such a
+pass publishes only attested instances, so what it published holds no
+address of the balancer's, and the copy, which takes nothing else, goes on
+with no address printed. After an `off` pass the address is read once,
+within REDACTION_READ_SECONDS; after any other, or none, with the retries.
+Any other single address is still "too small". Every gcloud and aws
+command is stopped after a time limit (run_json), so that none can hold up
+the copy, the withdrawal after it, or the job.
 
 The balancer's address is never printed: it is redacted where it appears,
 and with it unreadable every address list is replaced by a count (shown).
@@ -85,6 +92,16 @@ TRUSTED_SOURCE_RECORD = "api.trusted.trustedrouter.com."
 POLICY_SOURCES = {CONFIDENTIAL_SOURCE_RECORD, TRUSTED_SOURCE_RECORD}
 TTL = 60
 MIN_HEALTHY = 2
+# Every gcloud and aws command this runs is stopped after this long, and is
+# then a command that failed (run_json): one that hangs never holds up the
+# copy, the withdrawal after it, or the job, whose workflow sets no time limit
+# of its own (.github/workflows/reconcile-enclave-dns.yml).
+COMMAND_TIMEOUT_SECONDS = 60.0
+# The read of the balancer's address after a reconcile pass that ran with the
+# setting `off`: one attempt, stopped after this long (the reconciler's
+# start-of-run read has the same bound). Past it, or if it fails, the copy
+# goes on and prints no address (_read_balancer_view, source_copy).
+REDACTION_READ_SECONDS = 10.0
 
 
 class AliasRecord(NamedTuple):
@@ -103,21 +120,30 @@ ALIASES = (
 )
 
 
-def run_json(command: list[str]) -> Any:
+def run_json(command: list[str], *, timeout: float | None = None) -> Any:
     """One gcloud or aws command's JSON answer.
 
     Both answer every command this runs with JSON, never with nothing: an
     empty answer is a command that failed (RuntimeError), as one that is
-    not JSON is. Reads try it again (_read_json_with_retries); a write is
-    never sent twice.
+    not JSON is. So is one still running after `timeout` seconds
+    (COMMAND_TIMEOUT_SECONDS when not given), which is stopped: no command
+    runs without a time limit. Reads try it again
+    (_read_json_with_retries); a write is never sent twice.
     """
+    limit = COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
     try:
         result = subprocess.run(
             command,
             check=True,
             capture_output=True,
             text=True,
+            timeout=limit,
         )
+    except subprocess.TimeoutExpired:
+        # Not chained, for the reason below: TimeoutExpired names the whole
+        # command too. A write that ran out of time may still land; the run
+        # fails, and the withdrawal reads every name again.
+        raise RuntimeError(f"{' '.join(command[:3])} did not finish within {limit:g} s") from None
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "no command output").strip()
         operation = " ".join(command[:3])
@@ -166,6 +192,11 @@ class BalancerView(NamedTuple):
     # False when it could not be read: no address is printed then, because
     # any one of them could be the balancer's.
     printable: bool
+    # The reconcile pass before this copy ran with the setting `off`, as its
+    # handover says (_handed_over_off): it published only attested instances,
+    # so what is copied from what it published (source_copy) holds no address
+    # of the balancer's, read or not.
+    after_off: bool = False
 
 
 class NoMembership(ValueError):
@@ -214,10 +245,12 @@ _WITHDRAWAL_ADDRESS: list[str] = []
 READ_ATTEMPTS = 3
 
 
-def _read_json_with_retries(command: list[str], attempts: int = READ_ATTEMPTS) -> Any:
+def _read_json_with_retries(command: list[str], attempts: int = READ_ATTEMPTS,
+                            timeout: float | None = None) -> Any:
+    """run_json, tried `attempts` times, each within `timeout` (run_json's)."""
     for attempt in range(1, attempts + 1):
         try:
-            return run_json(command)
+            return run_json(command, timeout=timeout)
         except RuntimeError:
             if attempt == attempts:
                 raise
@@ -260,18 +293,37 @@ def current_drains() -> frozenset[str]:
 def _read_balancer_view() -> BalancerView:
     # In every setting: after the way back to `off`, a canonical record can
     # still hold the address (a pass below the floor leaves it), and a copy
-    # under `off` that did not look for it would pass it on.
+    # that did not look for it would pass it on.
+    after_off = _handed_over_off()
     try:
+        if after_off:
+            # One attempt, within REDACTION_READ_SECONDS: after an `off` pass
+            # only what the copy prints needs the address (source_copy), and
+            # the copy, the way back included, does not wait on it.
+            return BalancerView(_balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS), True, True)
         return BalancerView(_balancer_address(), True)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return BalancerView(None, False)
+        return BalancerView(None, False, after_off)
 
 
-def _balancer_address() -> str:
+def _handed_over_off() -> bool:
+    """Whether the reconcile pass before this copy handed over that it ran
+    with the setting `off`. False when it handed nothing over, or something
+    that cannot be used: the address is then read as after a pass with the
+    setting on, and an ordinary source is refused without it."""
+    try:
+        return handover().mode == "off"
+    except ValueError:
+        return False
+
+
+def _balancer_address(attempts: int = READ_ATTEMPTS, timeout: float | None = None) -> str:
     """The balancer's address, by resource name. Never print it."""
     described = _read_json_with_retries(
         ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
-         "--global", "--project", PROJECT, "--format=json"]
+         "--global", "--project", PROJECT, "--format=json"],
+        attempts,
+        timeout,
     )
     value = described.get("address") if isinstance(described, dict) else None
     if not isinstance(value, str):
@@ -423,8 +475,11 @@ def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], Drains]:
                              "it changed after that pass, and the backup names copied from it keep what "
                              "they hold")
         return normalized_ipv4(kept, minimum=0), drains
-    if view.address is None:
+    if view.address is None and not view.after_off:
         raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")
+    # With the address unread after an `off` pass, the copy goes on: `bound`
+    # is what that pass published, attested instances only (BalancerView.
+    # after_off), and no address is printed (shown).
     # A backup name never holds the balancer's address (module docstring).
     if values and all(_same_address(value) == view.address for value in values):
         print(f"{record} is the balancer's address alone; copying the attested membership "

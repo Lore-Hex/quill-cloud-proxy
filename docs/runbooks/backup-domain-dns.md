@@ -28,8 +28,8 @@ published there (or found there already) and that the record still holds,
 under the drains it published them under. A record the pass did not publish
 is not copied, and its backup names keep their last-good set: the canonical
 record below the floor, or every record after a pass that failed before it
-got to them. The pass hands this over in a file (`QUILL_MEMBERSHIP_FILE`)
-that every caller makes new for each pass, in a private directory it
+got to them. The pass hands this over, with the setting it ran under, in a
+file (`QUILL_MEMBERSHIP_FILE`) that every caller makes new for each pass, in a private directory it
 removes after the copy (`new_pass_handover` in
 `tools/enclave-rollout-drain-lib.sh`), so a copy never reads what an earlier
 pass wrote. The copy takes it only if it is a plain file of the runner's own
@@ -56,7 +56,13 @@ backup names keep their last-good set. No older list of addresses stands in
 client of a backup domain reaches the attested instances without the
 balancer, which is what the backup domains are for. Any other single address
 is still refused. If the balancer's address cannot be read, the ordinary
-source is refused, since any of its addresses could be the balancer's.
+source is refused, since any of its addresses could be the balancer's,
+except after a pass that handed over the setting `off`: such a pass
+published attested instances only, never the balancer's address, and the
+copy takes nothing that pass did not publish, so it goes on and prints
+every address list as a count. After an `off` pass the address is read
+once, within 10 seconds; after any other, or with no handover, with
+retries. No gcloud or aws command runs for more than 60 seconds.
 
 Every copy carries the drains its source was published under: those the
 pass pinned while it published that record (policy names included), or

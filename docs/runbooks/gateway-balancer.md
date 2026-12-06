@@ -39,7 +39,18 @@ Derived names are the mirror (`api.quillrouter.com`) and the plain NYTE name
 rollout's gates and the regional monitors need them. So do the backup
 domains' copies in Route 53 (`tools/sync-route53-api-aliases.py`): a backup
 name never holds the balancer's address, in any setting, and the copy reads
-the address and leaves it out under `off` too.
+the address and leaves it out under `off` too. How it reads it follows the
+setting the pass before it ran under, which the pass hands over with what it
+published (below). After a pass with `off`, it reads it once, within 10 s,
+and if that fails it still copies, printing every address list as a count:
+such a pass publishes only attested instances, never the balancer's
+address, and the copy takes nothing that pass did not publish. After a pass
+with the setting on, or with no handover, it reads it with the retries, and
+when it cannot be read it refuses the ordinary source (`... is not copied:
+the balancer's address could not be read, ...`). Every gcloud and aws
+command the copy runs is stopped after 60 s, and counts as one that failed,
+so a command that hangs never holds up the copy, the withdrawal after it, or
+the job.
 
 The copy copies only what the reconcile pass before it, in the same job,
 handed over: from each source record, the addresses that pass published
@@ -566,21 +577,19 @@ lease is released as failed. Two more records to know about:
   in place: ...`, saying why) and the run fails. A policy name that is the
   balancer's address alone is never given it, and is left so too: an address
   its probe did not qualify has no place there.
-  Two lines can still print the address in clear:
-  - the certificate delegation's failure
-    (`confidential certificate delegation failed: ...`), printed before the
-    address is read; its records are CNAMEs, so only a CLI's message could
-    name an address there;
-  - an address that a CLI's message writes other than as it was read.
-    With the address read, redaction replaces that exact text, so any
-    other way of writing it prints in clear: dotted but different
-    (zero-padded octets, or the octets reversed in an `in-addr.arpa`
-    name) or not dotted at all (with dashes, or as one integer). With the
-    address unreadable, every address written in dotted decimal with
-    octets of at most three digits is redacted, the reversed form and one
-    zero-padded to three digits included. Any other form can still print
-    in clear: dotted with octets zero-padded to four digits, dotted with
-    octets in hex, or not dotted at all.
+  The certificate delegation's failure (`confidential certificate
+  delegation failed: ...`), printed before the address is read, is
+  redacted as with the address unreadable. One thing can still print the
+  address in clear: an address that a CLI's message writes other than as
+  it was read. With the address read, redaction replaces that exact text,
+  so any other way of writing it prints in clear: dotted but different
+  (zero-padded octets, or the octets reversed in an `in-addr.arpa` name)
+  or not dotted at all (with dashes, or as one integer). With the address
+  unreadable, every address written in dotted decimal with octets of at
+  most three digits is redacted, the reversed form and one zero-padded to
+  three digits included. Any other form can still print in clear: dotted
+  with octets zero-padded to four digits, dotted with octets in hex, or
+  not dotted at all.
 
   Every step and script that copies after a pass goes through
   `tools/enclave-rollout-drain-lib.sh`, and each fails, or not, exactly
@@ -694,12 +703,18 @@ attestation, and for a policy name its tier's policy probe):
 So no hand step is needed for them, and none should be taken: an address
 another name holds has not passed their checks.
 
-A pass with the setting `off` below the floor reads the balancer's address
-whenever the canonical record or its mirror holds anything, and takes it out
+A pass with the setting `off` below the floor takes the balancer's address
+out of the canonical record and its mirror whenever they hold anything
 (above): after `mixed`, from beside the last-good instances; after `only`,
-by publishing what attests in that pass. It reads the groups only for a
-record that is the address alone, or the floor fallback. Above the floor, the first `off` pass
-publishes the attested instances as it always did.
+by publishing what attests in that pass. The address is the one the run
+read at its start, once, within 10 s; it is not read again. If that read
+failed, no record is known to hold it and none is changed for it, which is
+said (`reconcile: floor: the last-good records were not checked for the
+balancer's address, so one that holds it keeps it: it could not be read at
+the start of this run`); the floor fallback still follows what attests, and
+the next pass reads the address again. It reads the groups only for a
+record that is the address alone, or the floor fallback. Above the floor,
+the first `off` pass publishes the attested instances as it always did.
 
 ### Below the floor, by hand
 
