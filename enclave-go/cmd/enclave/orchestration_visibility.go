@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 // Orchestration subcalls (synth, combo, advisor, subagent, web search) are
@@ -32,10 +33,12 @@ func (item fusionCallResult) publicAuthorization() *trustedrouter.Authorization 
 
 // inheritHiddenVisibility makes call, which continues a step authorized as
 // parent (a web-search continuation, an overthinking rescue, a hidden preset's
-// final step), publish as that step does. call is still billed and settled
-// under its own authorization.
+// final step), publish as that step does. Like markHiddenUpstreamError, the
+// outermost hidden parent wins: a hidden preset whose final step is itself a
+// hidden step's rescue publishes the preset's name. A public parent changes
+// nothing. call is still billed and settled under its own authorization.
 func inheritHiddenVisibility(call *fusionCallResult, parent *trustedrouter.Authorization) {
-	if call != nil && hidesUpstreamIdentity(parent) && !hidesUpstreamIdentity(call.InheritedVisibility) {
+	if call != nil && hidesUpstreamIdentity(parent) {
 		call.InheritedVisibility = parent
 	}
 }
@@ -47,6 +50,18 @@ func publicCallModel(item fusionCallResult, model string) string {
 		return hiddenRouteModel(authorization)
 	}
 	return model
+}
+
+// orchestrationStepResponseModel is the response model of a run whose answer
+// is step's (a selector's pick, a map-reduce reducer): the step's public name,
+// or the caller's own model when that name is empty, as a hidden route with no
+// public name of its own has. An orchestration model the caller named wins.
+func orchestrationStepResponseModel(req *types.OpenAIChatRequest, step fusionCallResult, model string) string {
+	responseModel := publicCallModel(step, model)
+	if responseModel == "" && req != nil {
+		responseModel = req.Model
+	}
+	return requestOrchestrationResponseModel(req, responseModel)
 }
 
 // redactHiddenCallDetail rewrites a subcall's public detail when its route
@@ -101,15 +116,18 @@ func errorHidesUpstream(err error) bool {
 
 // publicOrchestrationCallError is callErr as orchestration error events
 // publish it. When err is marked hidden, it names only the hidden route's
-// public model, provider "trustedrouter" and the neutral class and text;
-// callErr itself keeps the original values.
+// public model and provider "trustedrouter", and a provider failure gets the
+// neutral class and text; a caller's own input error keeps both, as the
+// event's error text does. callErr itself keeps the original values.
 func publicOrchestrationCallError(err error, callErr *orchestrationCallError) orchestrationCallError {
 	public := *callErr
 	public.err = nil
 	var hidden *hiddenUpstreamError
 	if errors.As(err, &hidden) {
 		public.AttemptedModel, public.Endpoint, public.Provider = hidden.model, "", "trustedrouter"
-		public.ProviderErrorClass, public.ProviderErrorDetail = hiddenUpstreamErrorClass, hiddenUpstreamErrorMessage
+		if !isClientInputError(err) {
+			public.ProviderErrorClass, public.ProviderErrorDetail = hiddenUpstreamErrorClass, hiddenUpstreamErrorMessage
+		}
 	}
 	return public
 }
