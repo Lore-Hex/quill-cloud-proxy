@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import types
 import unittest
@@ -55,6 +56,7 @@ COMPUTE = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
 ADDRESS = "198.51.100.7"
 CENTRAL, EAST, WEST = base.CENTRAL, base.EAST, base.WEST
 CANONICAL, MIRROR = "api.trustedrouter.com.", "api.quillrouter.com."
+NYTE = "api.nytokenexchange.com."
 GROUPS = {
     "us-central1": "quill-enclave-mig-us",
     "us-east4": "quill-enclave-mig-useast4",
@@ -63,10 +65,20 @@ GROUPS = {
 }
 FOUR_REGIONS = frozenset(GROUPS)
 DIGEST = "sha256:release"  # what the harness's trust set holds
+# The real readers, before any test fakes them (ValueRuleReproTests).
+REAL_HEALTH = balancer.health
+REAL_GROUP_MEMBERS = balancer.group_members
 
 
 def setUpModule() -> None:
     base.setUpModule()
+    # The reconciler writes an error as a workflow annotation when it runs in
+    # one (_error): these tests read it as it is written anywhere else, also
+    # when they run in a workflow (AnnotationTests reads the annotation).
+    environment = mock.patch.dict(os.environ)
+    environment.start()
+    os.environ.pop("GITHUB_ACTIONS", None)
+    unittest.addModuleCleanup(environment.stop)
     # Every run reads the balancer's address first (read_balancer_address):
     # without a Balancer model installed, it is the model's all the same.
     patch = mock.patch.object(balancer, "address", return_value=ADDRESS)
@@ -100,11 +112,22 @@ class Balancer:
         self.health_error: Exception | None = None
         self.service_error: Exception | None = None
         self.capacity_error: Exception | None = None
-        # What the groups say they are deleting or abandoning, and whether the
-        # health check is the gateway's readiness answer (quill-router's switch).
+        # What the groups say of the harness's fleet: each instance of a
+        # group's region is listed under NONE, except those in `leaving`
+        # (DELETING), those in `actions` (that action) and those in
+        # `unlisted` (not listed at all). `leaving` may be an exception:
+        # then no group can be read; `unreadable` names regions whose group
+        # alone cannot. And whether the health check is the gateway's
+        # readiness answer (quill-router's switch).
         self.leaving: object = set()
+        self.actions: dict[str, str] = {}
+        self.unlisted: set[str] = set()
+        self.unreadable: set[str] = set()
         self.readiness: object = True
-        self.leaving_asked: list[dict] = []
+        # Each read of the groups: (region, group) for one group's own read
+        # (group_members), {region: group} for the membership's
+        # (instances_leaving).
+        self.leaving_asked: list[tuple[str, str] | dict[str, str]] = []
         self.calls: list[tuple] = []
         # How each read of the address was bounded (attempts, deadline).
         self.address_bounds: list[dict] = []
@@ -137,6 +160,22 @@ class Balancer:
         self.capacities[region] = float(value)
         return "changed"
 
+    def _group_members(self, region: str, group: str, **kwargs: object) -> dict[str, str]:
+        self.leaving_asked.append((region, group))
+        self.calls.append(("leaving",))
+        leaving = self.leaving({region: group}) if callable(self.leaving) else self.leaving
+        if isinstance(leaving, Exception):
+            raise leaving
+        if region in self.unreadable:
+            raise balancer.Unreadable(f"gcloud compute instance-groups managed failed after 3 attempts")
+        members: dict[str, str] = {}
+        for row in base.FLEET_ROWS:
+            name = row["name"]
+            if row["zone"].rsplit("/", 1)[-1].rsplit("-", 1)[0] != region or name in self.unlisted:
+                continue
+            members[name] = "DELETING" if name in leaving else self.actions.get(name, "NONE")  # type: ignore[operator]
+        return members
+
     @contextlib.contextmanager
     def installed(self):
         fakes = {
@@ -150,6 +189,7 @@ class Balancer:
             "spoof_handshake": lambda address, host: self._value("spoof", self.spoof),
             "control_handshake": lambda address, host: self._value("control", self.control),
             "set_capacity": self._set_capacity,
+            "group_members": self._group_members,
             # `leaving` may be a function of the groups asked about: a group
             # that cannot be read fails only the reads that include it.
             "instances_leaving": lambda groups, **kwargs: (self.leaving_asked.append(dict(groups)), self._value(
@@ -178,7 +218,7 @@ def untouched(allow: tuple[str, ...] = ()) -> contextlib.ExitStack:
 
     for name in ("address", "backend_service", "backends", "health", "capable_digests",
                  "require_proxies_write_the_line", "spoof_handshake", "control_handshake",
-                 "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving",
+                 "set_capacity", "current_mode", "gcloud_json", "_run", "group_members",
                  "health_check_requires_readiness"):
         if name in allow:
             continue
@@ -213,6 +253,11 @@ def run_pass(mode: str, fake: Balancer | None = None, *, later_mode: str | None 
     return result
 
 
+def handed(result) -> dict[tuple[str, str], list[str]]:
+    """What a pass published, by (zone, record), as its handover says."""
+    return {(entry["zone"], entry["record"]): entry["addresses"] for entry in result.handover["published"]}
+
+
 def old_reconciler() -> types.ModuleType:
     """The reconciler from before the balancer, loaded beside the current one."""
     module = types.ModuleType("reconcile_enclave_dns_before_balancer")
@@ -221,6 +266,18 @@ def old_reconciler() -> types.ModuleType:
     sys.modules[module.__name__] = module
     exec(compile(OLD_SOURCE.read_text(encoding="utf-8"), str(OLD_SOURCE), "exec"), module.__dict__)
     return module
+
+
+class AnnotationTests(unittest.TestCase):
+    def test_an_error_is_an_annotation_in_a_workflow_and_a_plain_line_anywhere_else(self) -> None:
+        for value, prefix in (("true", "::error::"), ("false", "ERROR: "), (None, "ERROR: ")):
+            with self.subTest(GITHUB_ACTIONS=value), mock.patch.dict(os.environ), \
+                    mock.patch.object(reconciler, "log") as logged:
+                os.environ.pop("GITHUB_ACTIONS", None)
+                if value is not None:
+                    os.environ["GITHUB_ACTIONS"] = value
+                reconciler._error("reconcile: something failed")
+            logged.assert_called_once_with(prefix + "reconcile: something failed")
 
 
 class RecordTests(unittest.TestCase):
@@ -350,6 +407,13 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
             for command in values["commands"]]
         return values
 
+    # The one thing `off` adds, and only below the floor: one read of the
+    # canonical record and one of its mirror, to see whether either is the
+    # balancer's address alone (the way back from `only`,
+    # canonical_below_the_floor). With neither, nothing more is read, written
+    # or logged.
+    BELOW_THE_FLOOR = {"below the floor", "a drain below the floor"}
+
     def test_every_scenario_is_identical_and_touches_no_balancer(self) -> None:
         # The membership records (reconcile_membership) are the one thing
         # `off` adds, in every setting; they are left out here and compared
@@ -363,6 +427,11 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
                 with untouched():
                     after = self.comparable(base.run_reconcile(
                         **kwargs, membership=False, real_membership_leaving=True))
+                if name in self.BELOW_THE_FLOOR:
+                    added = {record: count - before["a_reads"].get(record, 0)
+                             for record, count in after["a_reads"].items()}
+                    self.assertEqual({record: n for record, n in added.items() if n}, {CANONICAL: 1, MIRROR: 1})
+                    after["a_reads"] = before["a_reads"]
                 self.assertEqual(json.dumps(after["commands"]).encode(), json.dumps(before["commands"]).encode())
                 self.assertEqual(after["log"].encode(), before["log"].encode())
                 self.assertEqual(after, before)
@@ -377,7 +446,8 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         # not at all where nothing is published.
         for name, kwargs in self.SCENARIOS.items():
             with self.subTest(scenario=name):
-                self.assert_the_membership_is_all_that_off_adds(kwargs)
+                self.assert_the_membership_is_all_that_off_adds(
+                    kwargs, below_the_floor=name in self.BELOW_THE_FLOOR)
 
     def test_the_differential_sees_a_canonical_deletion_inside_a_membership_change(self) -> None:
         # The harness classifies a change by every name it adds or deletes,
@@ -408,8 +478,9 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         self.assertTrue(any(old["name"] == CANONICAL for _, change in result.changes for old in change["deletions"]))
         self.assertEqual(result.writes[CANONICAL], [CENTRAL, EAST])
 
-    def assert_the_membership_is_all_that_off_adds(self, kwargs: dict) -> None:
-        """test_the_membership_records_are_all_that_off_adds for one scenario."""
+    def assert_the_membership_is_all_that_off_adds(self, kwargs: dict, *, below_the_floor: bool = False) -> None:
+        """test_the_membership_records_are_all_that_off_adds for one scenario
+        (one of BELOW_THE_FLOOR if `below_the_floor`)."""
         names = {reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)}
         self.assertEqual(names, base.MEMBERSHIP_NAMES)
         groups = reconciler.gcp_enclave_groups()
@@ -435,6 +506,13 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         after["log"] = "".join(line for line in lines if not about_membership(line))
         for field in ("writes", "dns", "a_reads"):
             after[field] = {key: value for key, value in after[field].items() if key not in names}
+        if below_the_floor:
+            # The one other thing `off` adds, and only below the floor
+            # (BELOW_THE_FLOOR): a read of the canonical record and its mirror.
+            added = {record: count - before["a_reads"].get(record, 0)
+                     for record, count in after["a_reads"].items()}
+            self.assertEqual({record: n for record, n in added.items() if n}, {CANONICAL: 1, MIRROR: 1})
+            after["a_reads"] = before["a_reads"]
         # A membership change re-reads the drains first, as every
         # change does: every read the old pass made is still there, in
         # order, with one more for each membership change.
@@ -487,15 +565,19 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
             ({"us-central1": "rollout:33807667585"}, ("us-central1",), {"enabled": False}),
             ({}, ("us-east4",), {"enabled": True, "origin": "rollout:7"}),
         )
+        # The one thing `off` adds: whether a canonical record still holds
+        # the balancer's address (balancer_engaged). With none, nothing else.
         for drains, args, kwargs in cases:
             written = []
             for module in (self.old, reconciler):
                 with mock.patch.object(module, "persistent_drains", return_value=dict(drains)), \
-                        mock.patch.object(module, "set_dns_txt") as set_dns_txt, untouched():
+                        mock.patch.object(module, "set_dns_txt") as set_dns_txt, untouched(), \
+                        mock.patch.object(reconciler, "records_holding_the_balancer", return_value=[]) as asked:
                     returned = module.update_persistent_drain(*args, **kwargs)
                 written.append((returned, set_dns_txt.call_args_list))
             self.assertEqual(written[0], written[1])
             self.assertEqual(len(written[1][1]), 1)
+            asked.assert_called_once_with()
 
     def test_a_region_is_still_published_under_its_own_name_in_every_setting(self) -> None:
         fake = Balancer()
@@ -539,6 +621,32 @@ class MembershipTests(unittest.TestCase):
         result = run_pass("only", fake, serving=FOUR_REGIONS)
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+        for record in self.MEMBERSHIP:
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+
+    def test_after_a_whole_read_of_the_groups_the_membership_reads_none_again(self) -> None:
+        # With the setting on, the pass reads each region's group on its own
+        # (read_groups). When every one of them was read, the membership
+        # takes what they said, and reads no group again; when one could not
+        # be, it reads its members' own groups (membership_leaving), and
+        # takes what they say.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS, real_membership_leaving=True)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(fake.leaving_asked, [
+            ("us-central1", "quill-enclave-mig-us"), ("us-east4", "quill-enclave-mig-useast4"),
+            ("us-west1", "quill-enclave-mig-uswest1")])
+        for record in self.MEMBERSHIP:
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+        fake = four_regions()
+        fake.leaving = {"east"}
+        fake.unreadable = {"us-west1"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS, real_membership_leaving=True)
+        self.assertEqual(fake.leaving_asked, [
+            ("us-central1", "quill-enclave-mig-us"), ("us-east4", "quill-enclave-mig-useast4"),
+            ("us-west1", "quill-enclave-mig-uswest1"),
+            {"us-central1": "quill-enclave-mig-us", "us-west1": "quill-enclave-mig-uswest1"}])
         for record in self.MEMBERSHIP:
             self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
 
@@ -628,8 +736,12 @@ class MembershipTests(unittest.TestCase):
                 self.assertNotEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
                 self.assertNotIn("membership", "".join(
                     line for line in result.log.splitlines() if "ERROR" in line or "WARNING" in line))
-                self.assertEqual([sorted(read) for read in fake.leaving_asked], [
-                    ["us-central1", "us-east4", "us-west1"], ["us-central1", "us-west1"]])
+                # (Each region's group on its own, east's failing, then the
+                # members' groups together.)
+                self.assertEqual(fake.leaving_asked, [
+                    ("us-central1", "quill-enclave-mig-us"), ("us-east4", "quill-enclave-mig-useast4"),
+                    ("us-west1", "quill-enclave-mig-uswest1"),
+                    {"us-central1": "quill-enclave-mig-us", "us-west1": "quill-enclave-mig-uswest1"}])
                 for record in self.MEMBERSHIP:
                     self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
 
@@ -794,6 +906,23 @@ class WithdrawnTests(unittest.TestCase):
         fake = Balancer()
         fake.capacities["us-east4"] = None
         self.assert_withdrawn(fake, "us-east4's backend has no readable capacity")
+        # A capacity that is not a share from 0 to 1 is none (both reviewers,
+        # round 8): never a region out of the balancer whose targets go
+        # unjudged.
+        for value in (float("nan"), float("inf"), float("-inf"), -1.0, 1.5):
+            fake = Balancer()
+            fake.capacities["us-east4"] = value
+            with self.subTest(capacity=value):
+                self.assert_withdrawn(fake, "us-east4's backend has no readable capacity")
+        # Nor is one that is neither above 0 nor 0, however it was read.
+        real = balancer.backends
+
+        def unordered(service: dict) -> list:
+            return [backend._replace(capacity=float("nan")) if backend.region == "us-east4" else backend
+                    for backend in real(service)]
+
+        with mock.patch.object(balancer, "backends", side_effect=unordered):
+            self.assert_withdrawn(Balancer(), "us-east4's backend has no readable capacity")
 
     def test_p3_a_drained_region_that_is_still_a_target_fails_the_pass(self) -> None:
         for excluded in ({"drains": {"us-east4": "rollout:33807667585"}},
@@ -924,14 +1053,35 @@ class WithdrawnTests(unittest.TestCase):
         self.assertNotIn(ADDRESS, result.log)
 
     def test_below_the_floor_the_emergency_takes_the_address_out_too(self) -> None:
+        # The pass still fails (the floor), with the emergency's own status,
+        # and its lease is released as failed (into the failure cooldown).
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                fake = Balancer()
+                fake.spoof = True
+                result = run_pass(mode, fake, unhealthy=(EAST,), lease=True,
+                                  initial_dns=self.published(CENTRAL, EAST, ADDRESS))
+                self.assertEqual(result.code, reconciler.BALANCER_EMERGENCY_STATUS)
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertIn("reconcile: EMERGENCY gateway path check failed (B7)", result.log)
+                self.assertIn("[FAIL] only 1 healthy (< MIN_HEALTHY=2); the last-good record is left in "
+                              "place, and the B7 emergency stands", result.log)
+                self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST]))
+                self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, EAST]))
+
+    def test_below_the_floor_only_in_the_emergency_reports_the_balancer_alone(self) -> None:
+        # `only` keeps the balancer alone below the floor as a decision, but
+        # not in the B7 emergency: then it is kept as `mixed` keeps it, and
+        # that is an error.
         fake = Balancer()
         fake.spoof = True
-        result = run_pass("mixed", fake, unhealthy=(EAST,),
-                          initial_dns=self.published(CENTRAL, EAST, ADDRESS))
-        self.assertIn("refusing to shrink DNS", str(result.code))
-        self.assertIn("reconcile: EMERGENCY gateway path check failed (B7)", result.log)
-        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST]))
-        self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, EAST]))
+        result = run_pass("only", fake, unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
+        self.assertEqual(result.code, reconciler.BALANCER_EMERGENCY_STATUS)
+        self.assertEqual(result.writes, {})
+        self.assertNotIn("setting only: the canonical records are left as they are", result.log)
+        self.assertIn(f"ERROR: reconcile: floor: canonical {CANONICAL} is the balancer's address alone "
+                      "(setting only), and fewer than 2 instances attest", result.log)
+        self.assertNotIn(ADDRESS, result.log)
 
     def test_below_the_floor_records_without_the_address_are_left_alone(self) -> None:
         for initial in (self.published(CENTRAL, EAST), {}):
@@ -941,24 +1091,290 @@ class WithdrawnTests(unittest.TestCase):
             self.assertNotIn(MIRROR, result.writes)
             self.assertNotIn("reconcile: floor:", result.log)
 
-    def test_below_the_floor_a_record_that_is_the_balancer_alone_is_left(self) -> None:
-        # `only` below the floor: nothing attested can replace the address,
-        # and keeping it is the decision (the way back is `off`).
-        result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
+    def test_below_the_floor_only_keeps_the_balancer_alone(self) -> None:
+        # `only` below the floor: the decision is to keep the balancer's
+        # address (the balancer itself sends only to instances its readiness
+        # check passes); the way back is `off`. Not even the per-region
+        # records are read.
+        result = run_pass("only", Balancer(), unhealthy=(EAST,),
+                          initial_dns={**self.published(ADDRESS), **self.regional(CENTRAL, EAST)})
         self.assertIn("refusing to shrink DNS", str(result.code))
         self.assertNotIn(CANONICAL, result.writes)
         self.assertNotIn(MIRROR, result.writes)
-        self.assertIn(f"reconcile: floor: canonical {CANONICAL} is the balancer's address alone; "
-                      "left in place", result.log)
+        self.assertIn("reconcile: floor: setting only: the canonical records are left as they are, "
+                      "the balancer's address included", result.log)
+        self.assertNotIn(ADDRESS, result.log)
+
+    @staticmethod
+    def regional(*addresses: str, regions: tuple[str, ...] = ("us-central1", "us-east4")) -> dict:
+        """Per-region records, the addresses dealt out over `regions` in turn."""
+        records: dict[str, dict] = {}
+        for index, address in enumerate(addresses):
+            name = f"api-{regions[index % len(regions)]}.quillrouter.com."
+            records.setdefault(name, {"name": name, "type": "A", "ttl": 60, "rrdatas": []})["rrdatas"].append(address)
+        return records
+
+    def test_below_the_floor_mixed_keeps_the_balancer_alone_and_says_so(self) -> None:
+        # `mixed` after `only` while fewer than MIN_HEALTHY instances attest.
+        # The per-region records still name EAST, which fails attestation in
+        # this pass, and an address no instance has any more (a deleted one);
+        # neither stands in, and neither does anything else. The record
+        # `only` left is kept, and that is an error.
+        stale = "203.0.113.9"
+        result = run_pass("mixed", Balancer(), unhealthy=(EAST,),
+                          initial_dns={**self.published(ADDRESS), **self.regional(CENTRAL, EAST, stale)})
+        self.assertIn("refusing to shrink DNS", str(result.code))
+        self.assertNotIn(CANONICAL, result.writes)
+        self.assertNotIn(MIRROR, result.writes)
+        for label, record in (("canonical", CANONICAL), ("compatibility mirror", MIRROR)):
+            self.assertIn(f"ERROR: reconcile: floor: {label} {record} is the balancer's address alone "
+                          "(setting mixed), and fewer than 2 instances attest, so nothing current can "
+                          "take its place; left in place", result.log)
+        # No older list of addresses is even read.
+        self.assertFalse([record for record in result.a_reads if record.startswith("api-")], result.a_reads)
+        self.assertNotIn(ADDRESS, result.log)
+        # The handover holds no membership, and does not say the pass
+        # published the canonical record or its mirror: it did not.
+        self.assertIsNone(result.handover["addresses"])
+        self.assertNotIn(("trustedrouter-com", CANONICAL), handed(result))
+        self.assertNotIn(("quillrouter-com", MIRROR), handed(result))
+
+    def test_only_to_off_below_the_floor_publishes_the_one_instance_that_attests(self) -> None:
+        # The operator's way away from a balancer that may be what is broken:
+        # one attested instance serves callers, so it takes the balancer's
+        # place even below the floor. The pass still fails (the floor), and
+        # no older list of addresses is read: EAST and the stale address are
+        # not published.
+        stale = "203.0.113.9"
+        fake = Balancer()
+        result = run_pass("off", fake, unhealthy=(EAST,),
+                          initial_dns={**self.published(ADDRESS), **self.regional(CENTRAL, EAST, stale)})
+        # Still a failed pass, and it says the record is the floor fallback,
+        # not a last-good record it refused to shrink.
+        self.assertEqual(str(result.code),
+                         "[FAIL] only 1 healthy (< MIN_HEALTHY=2); the canonical record is the floor "
+                         "fallback of the setting off (the instances that attest now, in the balancer's "
+                         "place), not a last-good record")
+        self.assertEqual(result.writes[CANONICAL], [CENTRAL])
+        self.assertEqual(result.writes[MIRROR], [CENTRAL])
+        for label, record in (("canonical", CANONICAL), ("compatibility mirror", MIRROR)):
+            self.assertIn(f"reconcile: floor: {label} {record} is the balancer's address alone and the "
+                          f"setting is off: publishing the 1 instance(s) that attest in this pass "
+                          f"['{CENTRAL}'] in its place, below the floor of 2 (the floor fallback, TTL 59)",
+                          result.log)
+            self.assertIn(f"reconcile: floor: APPLIED {label} {record}", result.log)
+        # Written at the time to live that marks the floor fallback.
+        written = [command for command in result.commands if command[4] in (CANONICAL, MIRROR)]
+        self.assertEqual(len(written), 2)
+        for command in written:
+            self.assertEqual(command[command.index("--ttl") + 1], str(reconciler.FLOOR_FALLBACK_TTL))
+        self.assertEqual(reconciler.FLOOR_FALLBACK_TTL, 59)
+        # Whether its group lists it as staying was read, for its region alone, once.
+        self.assertEqual(fake.leaving_asked, [("us-central1", "quill-enclave-mig-us")])
+        self.assertFalse([record for record in result.a_reads if record.startswith("api-")], result.a_reads)
+        self.assertNotIn(ADDRESS, result.log)
+        # Nothing of it is handed to the Route 53 copy as published.
+        self.assertIsNone(result.handover["addresses"])
+        self.assertNotIn(("trustedrouter-com", CANONICAL), handed(result))
+        # A dry run says so and writes nothing.
+        result = run_pass("off", Balancer(), unhealthy=(EAST,), apply=False, initial_dns=self.published(ADDRESS))
+        self.assertIn(f"reconcile: floor: DRY-RUN canonical {CANONICAL}", result.log)
+        self.assertNotIn(CANONICAL, result.writes)
+        self.assertIn("refusing to shrink DNS", str(result.code))
+
+    def fallback(self, *addresses: str) -> dict:
+        """What the floor fallback left in the canonical record and its mirror."""
+        return {name: {"name": name, "type": "A", "ttl": reconciler.FLOOR_FALLBACK_TTL, "rrdatas": list(addresses)}
+                for name in (CANONICAL, MIRROR)}
+
+    def test_off_below_the_floor_the_fallback_follows_the_instance_that_attests(self) -> None:
+        # Pass one put CENTRAL in the balancer's place. In the next pass
+        # CENTRAL no longer attests and EAST does: the record is no longer
+        # the balancer's address alone, but it is the fallback, and EAST
+        # takes CENTRAL's place.
+        first = run_pass("off", Balancer(), unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
+        self.assertEqual(first.writes[CANONICAL], [CENTRAL])
+        second = run_pass("off", Balancer(), unhealthy=(CENTRAL,), initial_dns=self.fallback(CENTRAL))
+        self.assertEqual(second.writes[CANONICAL], [EAST])
+        self.assertEqual(second.writes[MIRROR], [EAST])
+        for label, record in (("canonical", CANONICAL), ("compatibility mirror", MIRROR)):
+            self.assertIn(f"reconcile: floor: {label} {record} is the floor fallback and the setting is off: "
+                          f"publishing the 1 instance(s) that attest in this pass ['{EAST}'] in its place",
+                          second.log)
+        written = [command for command in second.commands if command[4] in (CANONICAL, MIRROR)]
+        self.assertEqual({command[command.index("--ttl") + 1] for command in written}, {"59"})
+        self.assertIn("the canonical record is the floor fallback", str(second.code))
+        # The same instance still attesting: nothing is written, and it is
+        # still the fallback.
+        third = run_pass("off", Balancer(), unhealthy=(CENTRAL,), initial_dns=self.fallback(EAST))
+        self.assertNotIn(CANONICAL, third.writes)
+        self.assertIn(f"reconcile: floor: canonical {CANONICAL} is the floor fallback and holds the 1 "
+                      "instance(s) that attest in this pass; left as it is", third.log)
+        self.assertIn("the canonical record is the floor fallback", str(third.code))
+        # None attesting: left, as an error, and not said to be callers'
+        # way to the balancer.
+        fourth = run_pass("off", Balancer(), unhealthy=(CENTRAL, EAST), initial_dns=self.fallback(EAST))
+        self.assertNotIn(CANONICAL, fourth.writes)
+        self.assertIn(f"ERROR: reconcile: floor: canonical {CANONICAL} is the floor fallback and the setting "
+                      "is off, but nothing can take its place (no instance attests outside drained, pending "
+                      "and excluded regions); left in place. See", fourth.log)
+        self.assertIn("refusing to shrink DNS", str(fourth.code))
+        # Its address unreadable, the fallback still follows the survivors:
+        # it holds only instances a pass published.
+        fake = Balancer()
+        fake.address = balancer.Unreadable("the balancer's address could not be read")
+        fifth = run_pass("off", fake, unhealthy=(CENTRAL,), initial_dns=self.fallback(CENTRAL))
+        self.assertEqual(fifth.writes[CANONICAL], [EAST])
+        # A last-good record of the same addresses at the ordinary time to
+        # live is the floor's to keep, as it always was.
+        sixth = run_pass("off", Balancer(), unhealthy=(CENTRAL,), initial_dns=self.published(CENTRAL))
+        self.assertNotIn(CANONICAL, sixth.writes)
+        # With the setting on, a fallback below the floor is left as it is.
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                result = run_pass(mode, Balancer(), unhealthy=(CENTRAL,), initial_dns=self.fallback(CENTRAL))
+                self.assertNotIn(CANONICAL, result.writes)
+
+    def test_above_the_floor_the_fallback_is_an_ordinary_record_again(self) -> None:
+        # The floor is back with the same two instances the fallback holds:
+        # it is written again at the ordinary time to live, so that a later
+        # pass below the floor keeps it as a last-good record.
+        result = base.run_reconcile(pending=frozenset(), initial_dns=self.fallback(CENTRAL, EAST))
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST]))
+        self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, EAST]))
+        written = [command for command in result.commands if command[4] in (CANONICAL, MIRROR)]
+        self.assertEqual({command[command.index("--ttl") + 1] for command in written}, {"60"})
+        self.assertIn("(the floor fallback, at TTL 60 again)", result.log)
+        # An ordinary record of the same instances is left as it is.
+        result = base.run_reconcile(pending=frozenset(), initial_dns=self.published(CENTRAL, EAST))
+        self.assertNotIn(CANONICAL, result.writes)
+
+    def test_only_to_off_below_the_floor_with_no_instance_to_publish_keeps_it_and_fails_loudly(self) -> None:
+        leaving = Balancer()
+        leaving.leaving = {"central"}
+        unreadable = Balancer()
+        unreadable.leaving = balancer.Unreadable("gcloud compute instance-groups managed failed after 3 attempts")
+        # It attested, and its group no longer lists it: it may already be
+        # gone (deleted between its attestation and the group's listing).
+        gone = Balancer()
+        gone.unlisted = {"central"}
+        restarting = Balancer()
+        restarting.actions = {"central": "RESTARTING"}
+        unconfirmed = "no instance that attests is confirmed as staying in its group"
+        cases = {
+            "none attests": (Balancer(), {"unhealthy": (CENTRAL, EAST)},
+                             "no instance attests outside drained, pending and excluded regions"),
+            "the one that attests is being removed": (leaving, {"unhealthy": (EAST,)}, unconfirmed),
+            "the one that attests is drained": (
+                Balancer(), {"unhealthy": (EAST,), "drains": {"us-central1": "operator"}},
+                "no instance attests outside drained, pending and excluded regions"),
+            "whether it is being removed cannot be read": (unreadable, {"unhealthy": (EAST,)}, unconfirmed),
+            "its group no longer lists it": (gone, {"unhealthy": (EAST,)}, unconfirmed),
+            "its group is restarting it": (restarting, {"unhealthy": (EAST,)}, unconfirmed),
+        }
+        # The per-region records still name both instances and an address no
+        # instance has any more: none of them stands in.
+        stale = "203.0.113.9"
+        for name, (fake, kwargs, why) in cases.items():
+            with self.subTest(name):
+                result = run_pass("off", fake, **kwargs,
+                                  initial_dns={**self.published(ADDRESS), **self.regional(CENTRAL, EAST, stale)})
+                self.assertIn("refusing to shrink DNS", str(result.code))
+                self.assertFalse([record for record in result.a_reads if record.startswith("api-")], result.a_reads)
+                self.assertNotIn(CANONICAL, result.writes)
+                self.assertNotIn(MIRROR, result.writes)
+                for label, record in (("canonical", CANONICAL), ("compatibility mirror", MIRROR)):
+                    self.assertIn(f"ERROR: reconcile: floor: {label} {record} is the balancer's address alone "
+                                  f"and the setting is off, but nothing can take its place ({why}); left in "
+                                  "place, so callers still reach the balancer", result.log)
+                self.assertNotIn(ADDRESS, result.log)
+
+    def test_mixed_to_off_below_the_floor_takes_the_balancer_out_of_a_mixed_record(self) -> None:
+        # What `mixed` left: the balancer beside instances. `off` takes it out
+        # and keeps the last-good instance addresses, as the floor keeps them.
+        result = run_pass("off", Balancer(), unhealthy=(EAST,),
+                          initial_dns=self.published(CENTRAL, EAST, ADDRESS))
+        self.assertIn("refusing to shrink DNS", str(result.code))
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST]))
+        self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, EAST]))
+        self.assertIn(f"reconcile: floor: withdrawing the balancer's address from canonical {CANONICAL}; the "
+                      f"last-good instance addresses {sorted([CENTRAL, EAST])} stay", result.log)
+        self.assertNotIn(ADDRESS, result.log)
+        # A record without it, of one address or several: the address is
+        # read and nothing changes.
+        for initial in (self.published(CENTRAL, EAST), self.published(CENTRAL)):
+            with self.subTest(initial=initial[CANONICAL]["rrdatas"]):
+                fake = Balancer()
+                result = run_pass("off", fake, unhealthy=(EAST,), initial_dns=initial)
+                self.assertIn("refusing to shrink DNS", str(result.code))
+                self.assertEqual(result.writes, {})
+                self.assertNotIn("floor:", result.log)
+                self.assertEqual(fake.calls, [("address",)])
+
+    def test_below_the_floor_a_record_that_cannot_be_understood_is_an_error_and_the_rest_goes_on(self) -> None:
+        # Read and understood inside the same guard: one record whose values
+        # cannot be understood is reported, and the other is still handled.
+        broken = {"name": CANONICAL, "type": "A", "ttl": 60, "rrdatas": "not a list"}
+        result = run_pass("off", Balancer(), unhealthy=(EAST,),
+                          initial_dns={**self.published(ADDRESS), CANONICAL: broken})
+        self.assertIn("[FAIL] only 1 healthy", str(result.code))
+        self.assertIn(f"ERROR: reconcile: floor: canonical {CANONICAL} could not be read: the A record "
+                      f"{CANONICAL} could not be read: it has no list of values", result.log)
+        self.assertNotIn(CANONICAL, result.writes)
+        self.assertEqual(result.writes[MIRROR], [CENTRAL])
+
+    def test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record(self) -> None:
+        # Through the real reader (gcloud_json, then each record's listing):
+        # an empty answer, or one that is not a list of record sets, is a
+        # record that cannot be read, reported as an error, and the other
+        # record is still handled. Read as absent it was skipped in silence,
+        # and an answer that was not a list stopped the floor's handling.
+        for stdout in ("", "{}", "null", '{"error": 1}', "[1]"):
+            with self.subTest(stdout=stdout):
+                answer = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+                with Balancer().installed(), \
+                        mock.patch.object(reconciler.subprocess, "run", return_value=answer) as run, \
+                        mock.patch.object(reconciler.time, "sleep"), \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    replaced = reconciler.canonical_below_the_floor(
+                        "off", None, apply=True, survivors=lambda: ([CENTRAL], None))
+                self.assertFalse(replaced)
+                records = [("canonical", reconciler.RECORD)]
+                records += [("compatibility mirror", record) for _zone, record in reconciler.CANONICAL_MIRRORS]
+                self.assertEqual(len(records), 2)
+                for label, record in records:
+                    self.assertIn(f"ERROR: reconcile: floor: {label} {record} could not be read", log.getvalue())
+                self.assertTrue(all(call.args[0][1:4] == ["dns", "record-sets", "list"]
+                                    for call in run.call_args_list), run.call_args_list)
+        # [] is an absent record: nothing to handle, and nothing to report.
+        with Balancer().installed(), \
+                mock.patch.object(reconciler.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, stdout="[]", stderr="")), \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            self.assertFalse(reconciler.canonical_below_the_floor(
+                "off", None, apply=True, survivors=lambda: ([CENTRAL], None)))
+        self.assertNotIn("ERROR", log.getvalue())
+
+    def test_off_below_the_floor_a_drain_set_during_the_withdrawal_stops_it(self) -> None:
+        # The withdrawal's write re-reads the drains first, as every write of
+        # a pass does: one set meanwhile stops it.
+        result = run_pass("off", Balancer(), unhealthy=(EAST,), lease=True, initial_dns=self.published(ADDRESS),
+                          drain_during_dns_read=(CANONICAL, {"us-central1": "rollout:9"}, 2))
+        self.assertEqual(result.code, 1)
+        self.assertEqual(result.writes, {})
+        self.assertIn("A drain was set or cleared after this pass read the drain set", result.log)
 
     def test_below_the_floor_a_write_that_fails_still_fails_the_pass(self) -> None:
         # Every DNS change command fails.
         result = run_pass("mixed", Balancer(), unhealthy=(EAST,), fail_command=(),
                           initial_dns=self.published(CENTRAL, EAST, ADDRESS))
         self.assertIn("refusing to shrink DNS", str(result.code))
-        self.assertIn("reconcile: floor: could not withdraw the balancer's address from canonical", result.log)
-        self.assertIn("reconcile: floor: could not withdraw the balancer's address from compatibility mirror",
+        # An error, as every other failure below the floor is.
+        self.assertIn("ERROR: reconcile: floor: could not withdraw the balancer's address from canonical",
                       result.log)
+        self.assertIn("ERROR: reconcile: floor: could not withdraw the balancer's address from compatibility "
+                      "mirror", result.log)
         self.assertNotIn("reconcile: floor: APPLIED", result.log)
         # An address that cannot be read cannot be found in a record either.
         fake = Balancer()
@@ -983,14 +1399,6 @@ class WithdrawnTests(unittest.TestCase):
         self.assertNotIn(CANONICAL, result.writes)
         self.assertIn("the balancer setting changed during this pass: mixed -> off", result.log)
 
-    def test_off_below_the_floor_never_looks_for_a_balancer(self) -> None:
-        with untouched():
-            result = base.run_reconcile(pending=frozenset(), unhealthy=(EAST,),
-                                        initial_dns=self.published(CENTRAL, EAST, ADDRESS))
-        self.assertIn("refusing to shrink DNS", str(result.code))
-        self.assertEqual(result.writes.get(CANONICAL), None)
-        self.assertNotIn("floor:", result.log)
-
     def test_a_setting_that_changes_during_the_pass_stops_every_write(self) -> None:
         for later in ("off", "only"):
             result = run_pass("mixed", Balancer(), later_mode=later, lease=True)
@@ -999,6 +1407,259 @@ class WithdrawnTests(unittest.TestCase):
             self.assertIn(f"the balancer setting changed during this pass: mixed -> {later}", result.log)
             self.assertIn("Nothing more is written from the old setting", result.log)
             self.assertEqual(result.finished, [("execution-one", False)])
+
+
+class MembershipHandoverTests(unittest.TestCase):
+    """What a pass hands the Route 53 copy that runs after it in the same job
+    (balancer.write_membership): the drains it published under, what it
+    published in each record it reconciled, and with the setting on, once
+    the canonical record is published above the floor, the instances that
+    attested in this pass and that their own group lists as staying, less
+    excluded and drained regions. Below the floor and after a failure too,
+    without what it did not publish; nothing after its drains changed under
+    it. A file left by an earlier pass is removed first."""
+
+    STALE = json.dumps({"version": 2, "written_at": 0, "drained": [], "published": [],
+                        "addresses": ["198.51.100.7"]})
+
+    def assert_handed_over(self, result, addresses: list[str] | None, drained: list[str]) -> None:
+        self.assertEqual(result.handover["version"], 2)
+        self.assertEqual((result.handover["addresses"], result.handover["drained"]), (addresses, drained))
+        self.assertLess(abs(result.handover["written_at"] - time.time()), 60)
+
+    def test_a_pass_with_the_setting_on_hands_over_what_attested(self) -> None:
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                result = run_pass(mode, Balancer(), handed_over=self.STALE)
+                self.assertEqual(result.code, 0, result.log)
+                self.assert_handed_over(result, sorted([CENTRAL, EAST]), [])
+                # And what it published, the balancer's address in the
+                # canonical record and its mirror included: the copy leaves
+                # it out itself.
+                canonical = {"mixed": sorted([CENTRAL, EAST, ADDRESS]), "only": [ADDRESS]}[mode]
+                self.assertEqual(handed(result)[("trustedrouter-com", CANONICAL)], canonical)
+                self.assertEqual(handed(result)[("quillrouter-com", MIRROR)], canonical)
+                # The per-region names are no source of the copy, and are not vouched for.
+                self.assertNotIn(("quillrouter-com", "api-us-central1.quillrouter.com."), handed(result))
+                self.assertNotIn(ADDRESS, json.dumps(result.handover["addresses"]))
+
+    def test_every_setting_hands_over_what_it_published_under_its_drains(self) -> None:
+        # `off` too: the copy copies from a source only what the pass
+        # published in it, under the drains it published under.
+        fake = four_regions()
+        with untouched():
+            result = run_pass("off", fake, serving=FOUR_REGIONS, drains={"us-east4": "rollout:7"},
+                              real_confidential=True, handed_over=self.STALE)
+        self.assertEqual(result.code, 0, result.log)
+        self.assert_handed_over(result, None, ["us-east4"])
+        self.assertEqual(handed(result)[("trustedrouter-com", CANONICAL)], sorted([CENTRAL, WEST]))
+        self.assertEqual(handed(result)[("quillrouter-com", MIRROR)], sorted([CENTRAL, WEST]))
+        # The policy names, each as its own probe left it (the Trusted names
+        # go through the same function): one with no qualified instance is
+        # published as empty (fail closed), and a copy of it deletes its
+        # backup names.
+        self.assertEqual(handed(result)[("trustedrouter-com", "api.confidential.trustedrouter.com.")],
+                         sorted([CENTRAL, WEST]))
+        result = base.run_reconcile(pending=frozenset(), real_confidential=True, refuses_policy=(CENTRAL, EAST))
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(handed(result)[("trustedrouter-com", "api.confidential.trustedrouter.com.")], [])
+        self.assertEqual(handed(result)[("quillrouter-com", "api.confidential.quillrouter.com.")], [])
+        # And one whose record is deleted for it.
+        record = "api.confidential.trustedrouter.com."
+        result = base.run_reconcile(pending=frozenset(), real_confidential=True, refuses_policy=(CENTRAL, EAST),
+                                    initial_dns={record: {"name": record, "type": "A", "ttl": 60,
+                                                          "rrdatas": [CENTRAL]}})
+        self.assertEqual(result.code, 0, result.log)
+        self.assertIn("has no qualified instances; removing A record", result.log)
+        self.assertEqual(handed(result)[("trustedrouter-com", record)], [])
+        # A dry run publishes nothing, and hands nothing over.
+        result = base.run_reconcile(pending=frozenset(), apply=False)
+        self.assertIsNone(result.handover)
+
+    def test_below_the_floor_and_after_a_failure_only_what_was_published(self) -> None:
+        result = run_pass("only", Balancer(), unhealthy=(EAST,), real_confidential=True, handed_over=self.STALE)
+        self.assertIn("refusing to shrink DNS", str(result.code))
+        self.assert_handed_over(result, None, [])
+        self.assertNotIn(("trustedrouter-com", CANONICAL), handed(result))
+        self.assertEqual(handed(result)[("trustedrouter-com", "api.confidential.trustedrouter.com.")], [CENTRAL])
+        # Under `off` the floor fallback written in the balancer's place is
+        # not handed over either: it is fewer than the floor, and no copy
+        # takes it.
+        alone = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]} for name in (CANONICAL, MIRROR)}
+        result = run_pass("off", Balancer(), unhealthy=(EAST,), real_confidential=True, initial_dns=alone)
+        self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([CENTRAL], [CENTRAL]))
+        self.assertIn("the canonical record is the floor fallback", str(result.code))
+        self.assert_handed_over(result, None, [])
+        self.assertFalse({record for _zone, record in handed(result)} & {CANONICAL, MIRROR}, handed(result))
+        self.assertIn(("trustedrouter-com", "api.confidential.trustedrouter.com."), handed(result))
+        # A failure in the canonical write: the policy names it published
+        # before are still handed over, the canonical record is not.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "handover.json"
+            path.write_text(self.STALE, encoding="utf-8")
+            with mock.patch.object(balancer, "membership_file", return_value=path), \
+                    mock.patch.object(reconciler, "reconcile_canonical_record",
+                                      side_effect=RuntimeError("DNS down")), \
+                    self.assertRaisesRegex(RuntimeError, "DNS down"):
+                run_pass("only", Balancer(), real_confidential=True)
+            result = types.SimpleNamespace(handover=json.loads(path.read_text(encoding="utf-8")))
+        self.assert_handed_over(result, None, [])
+        self.assertNotIn(("trustedrouter-com", CANONICAL), handed(result))
+        self.assertIn(("trustedrouter-com", "api.confidential.trustedrouter.com."), handed(result))
+
+    def test_leaving_drained_and_excluded_instances_are_not_handed_over(self) -> None:
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS)
+        self.assertEqual(result.code, 0, result.log)
+        self.assert_handed_over(result, sorted([CENTRAL, WEST]), [])
+        fake = four_regions()
+        fake.capacities["us-east4"] = 0.0
+        result = run_pass("only", fake, serving=FOUR_REGIONS, drains={"us-east4": "rollout:7"})
+        self.assertEqual(result.code, 0, result.log)
+        self.assert_handed_over(result, sorted([CENTRAL, WEST]), ["us-east4"])
+        fake = four_regions()
+        fake.capacities["us-east4"] = 0.0
+        result = run_pass("only", fake, serving=FOUR_REGIONS, env_excluded=frozenset({"us-east4"}))
+        self.assertEqual(result.code, 0, result.log)
+        self.assert_handed_over(result, sorted([CENTRAL, WEST]), [])
+
+    def test_each_instance_handed_over_is_one_its_group_lists_as_staying(self) -> None:
+        # Attested, and then gone from its group before the group was read;
+        # being restarted; in a group that could not be read; in a region
+        # with no group of the inventory. Each is left out, said, and the
+        # rest still handed over.
+        groups = {region: group for region, group in reconciler.gcp_enclave_groups().items() if region != "us-west1"}
+        cases = {
+            "gone from its group": (lambda fake: fake.unlisted.add("east"), "east (its group does not list it)"),
+            "being restarted": (lambda fake: fake.actions.update(east="RESTARTING"),
+                                "east (its group is RESTARTING it)"),
+            "being recreated": (lambda fake: fake.actions.update(east="RECREATING"),
+                                "east (its group is RECREATING it)"),
+            "its group unreadable": (lambda fake: fake.unreadable.add("us-east4"),
+                                     "east (its region's group was not read)"),
+        }
+        for name, (change, why) in cases.items():
+            with self.subTest(name):
+                fake = four_regions()
+                change(fake)
+                result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
+                self.assertEqual(result.code, 0, result.log)
+                self.assert_handed_over(result, sorted([CENTRAL, WEST]), [])
+                self.assertIn("WARNING: reconcile: left out of the attested membership handed to the Route 53 "
+                              f"copy, as not confirmed staying in their group: {[why]!r}", result.log)
+        with self.subTest("a region with no group"), \
+                mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups):
+            fake = four_regions()
+            result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
+            self.assert_handed_over(result, sorted([CENTRAL, EAST]), [])
+            self.assertIn("west (its region's group was not read)", result.log)
+        # A new instance being checked, or one whose configuration changes in
+        # place, stays.
+        fake = four_regions()
+        fake.actions = {"east": "VERIFYING", "west": "REFRESHING"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS)
+        self.assert_handed_over(result, sorted([CENTRAL, EAST, WEST]), [])
+
+    def test_fewer_than_the_floor_confirmed_hands_no_membership_over(self) -> None:
+        fake = four_regions()
+        fake.leaving = balancer.Unreadable("gcloud compute instance-groups managed failed after 3 attempts")
+        result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+        self.assert_handed_over(result, None, [])
+        self.assertIn("WARNING: reconcile: no attested membership is handed to the Route 53 copy: 0 "
+                      "instance(s) confirmed staying (< MIN_HEALTHY=2)", result.log)
+        # What it published is still handed over.
+        self.assertEqual(handed(result)[("trustedrouter-com", CANONICAL)], [ADDRESS])
+
+    def test_one_confirmed_is_too_few_to_hand_over(self) -> None:
+        # Three attest; the groups of two of them cannot be read.
+        fake = four_regions()
+        fake.unreadable.update({"us-east4", "us-west1"})
+        result = run_pass("only", fake, serving=FOUR_REGIONS, handed_over=self.STALE)
+        self.assertEqual(result.code, 0, result.log)
+        self.assert_handed_over(result, None, [])
+        self.assertIn("no attested membership is handed to the Route 53 copy: 1 instance(s) confirmed "
+                      "staying (< MIN_HEALTHY=2)", result.log)
+
+    def test_a_record_already_correct_is_handed_over_as_published(self) -> None:
+        # The second pass finds every record as the first left it, and
+        # writes nothing: what it found is what it publishes.
+        first = base.run_reconcile(pending=frozenset(), real_confidential=True)
+        left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": ips} for name, ips in first.writes.items()}
+        again = base.run_reconcile(pending=frozenset(), real_confidential=True, initial_dns=left)
+        self.assertEqual(again.code, 0, again.log)
+        self.assertNotIn(CANONICAL, again.writes)
+        self.assertEqual(handed(again), handed(first))
+        self.assertEqual(handed(again)[("trustedrouter-com", CANONICAL)], sorted([CENTRAL, EAST]))
+
+    def test_a_pass_that_fails_before_it_publishes_anything_hands_nothing_over(self) -> None:
+        # The file an earlier pass left is removed before anything is read:
+        # a copy after this pass finds nothing, and copies nothing.
+        with mock.patch.object(reconciler, "discover_instances", return_value=[]):
+            result = run_pass("only", Balancer(), handed_over=self.STALE)
+        self.assertIn("no running enclave instances discovered", str(result.code))
+        self.assertIsNone(result.handover)
+
+    def test_nothing_is_handed_over_after_the_drains_or_the_setting_changed(self) -> None:
+        cases = {
+            "a setting changed during the pass": lambda: run_pass(
+                "mixed", Balancer(), later_mode="off", lease=True, handed_over=self.STALE),
+            "a drain set before the canonical write": lambda: run_pass(
+                "only", Balancer(), lease=True, handed_over=self.STALE,
+                drain_during_dns_read=(CANONICAL, {"us-east4": "rollout:9"}, 2)),
+            "a drain set under the setting off": lambda: base.run_reconcile(
+                pending=frozenset(), lease=True, handed_over=self.STALE,
+                drain_during_dns_read=(CANONICAL, {"us-east4": "rollout:9"}, 2)),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                result = case()
+                self.assertEqual(result.code, 1, result.log)
+                self.assertIsNone(result.handover, result.log)
+
+    def test_a_dry_run_leaves_the_file_as_it_is(self) -> None:
+        # A dry run changes nothing: it neither writes a membership nor
+        # removes one.
+        result = run_pass("only", Balancer(), apply=False, handed_over=self.STALE)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.handover, json.loads(self.STALE))
+
+    def test_a_file_that_cannot_be_removed_is_an_error_and_the_pass_goes_on(self) -> None:
+        # A directory where the file should be, as a pass run by hand with a
+        # name of its own might leave: it can be neither removed nor
+        # replaced, both are errors, and DNS is still reconciled. A copy then
+        # refuses it (not a plain file) as a failure, and never reads it as
+        # a handover.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "membership.json"
+            path.mkdir()
+            (path / "inside").write_text("x", encoding="utf-8")
+            with mock.patch.object(base, "SCRIPT", base.SCRIPT), \
+                    mock.patch.dict(os.environ, {}), \
+                    mock.patch.object(balancer, "membership_file", return_value=path):
+                result = run_pass("only", Balancer())
+            self.assertEqual(result.code, 0, result.log)
+            self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+            self.assertRegex(result.log, r"ERROR: reconcile: the file an earlier pass handed over could not be "
+                                         r"removed \((IsADirectoryError|PermissionError)\)")
+            self.assertRegex(result.log, r"ERROR: reconcile: nothing was handed to the Route 53 copy "
+                                         r"\((IsADirectoryError|PermissionError|OSError)\)")
+            self.assertTrue(path.is_dir())
+            with mock.patch.object(balancer, "membership_file", return_value=path), \
+                    self.assertRaisesRegex(ValueError, "not a plain file") as refused:
+                balancer.read_membership()
+            self.assertNotIsInstance(refused.exception, balancer.MembershipAbsent)
+
+    def test_a_membership_that_cannot_be_written_is_an_error_and_the_pass_goes_on(self) -> None:
+        with mock.patch.object(balancer, "write_membership", side_effect=PermissionError(13, "denied")):
+            result = run_pass("only", Balancer())
+        self.assertEqual(result.code, 0, result.log)
+        self.assertIn("ERROR: reconcile: nothing was handed to the Route 53 copy (PermissionError); every "
+                      "backup name keeps what it has", result.log)
+        # The pass still published what it publishes after the canonical record.
+        self.assertIn("api-us-central1.quillrouter.com.", result.writes)
 
 
 class PublisherTests(unittest.TestCase):
@@ -1225,10 +1886,11 @@ class LeavingTests(unittest.TestCase):
         self.assertIn("east in us-east4 is leaving its group", result.log)
         # The derived names are handed the same set.
         self.assertEqual(sorted(result.confidential), sorted([CENTRAL, WEST]))
-        # Only the groups of regions with an instance found by address are read.
-        self.assertEqual(fake.leaving_asked, [{
-            "us-central1": "quill-enclave-mig-us", "us-east4": "quill-enclave-mig-useast4",
-            "us-west1": "quill-enclave-mig-uswest1"}])
+        # Only the groups of regions with an instance found by address are
+        # read, each on its own.
+        self.assertEqual(fake.leaving_asked, [
+            ("us-central1", "quill-enclave-mig-us"), ("us-east4", "quill-enclave-mig-useast4"),
+            ("us-west1", "quill-enclave-mig-uswest1")])
 
     def test_a_leaving_instance_no_longer_sent_to_need_not_attest(self) -> None:
         # Shutting down, it no longer attests, and the balancer no longer
@@ -1282,7 +1944,9 @@ class LeavingTests(unittest.TestCase):
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
-        self.assertIn("could not read which instances their groups are deleting", result.log)
+        self.assertIn("reconcile: the instances of quill-enclave-mig-useast4 could not be read (gcloud "
+                      "compute instance-groups managed failed after 3 attempts); none of us-east4 is left "
+                      "out as leaving, or confirmed as staying, this pass", result.log)
         for record in (reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)):
             self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
         # Those cannot be read either: the membership records alone wait for
@@ -1554,7 +2218,7 @@ class SentToTests(unittest.TestCase):
             publisher = reconciler.assess_balancer("mixed")
         self.assertTrue(publisher.eligible, publisher.withdrawn)
         self.assertEqual(publisher.verdict.unsent, ("fresh in us-east4",))
-        self.assertEqual(fake.leaving_asked[0].keys(), {"us-central1", "us-east4", "us-west1"})
+        self.assertEqual({region for region, _group in fake.leaving_asked}, {"us-central1", "us-east4", "us-west1"})
 
     def test_with_the_setting_off_nothing_is_judged_at_all(self) -> None:
         with untouched():
@@ -1567,7 +2231,8 @@ class DrainFlagTests(unittest.TestCase):
     """With the balancer published, a drain takes the region out of it too."""
 
     def flag(self, mode: str, drains: dict, region: str, *, fake: Balancer | None = None,
-             refusal: object = None, **kwargs):
+             refusal: object = None, held: object = (), **kwargs):
+        """`held` is what records_holding_the_balancer answers (asked with `off` only)."""
         fake = fake or Balancer()
         events: list[tuple] = []
         fake_set = fake._set_capacity
@@ -1587,12 +2252,16 @@ class DrainFlagTests(unittest.TestCase):
                                   side_effect=lambda seconds: events.append(("sleep", seconds))), \
                 mock.patch.object(reconciler, "region_balancer_refusal", return_value=refusal,
                                   side_effect=refusal_effect) as checked, \
+                mock.patch.object(reconciler, "records_holding_the_balancer", return_value=list(held)
+                                  if not isinstance(held, Exception) else None,
+                                  side_effect=held if isinstance(held, Exception) else None) as asked, \
                 contextlib.redirect_stderr(io.StringIO()) as log:
             try:
                 returned = reconciler.update_persistent_drain(region, **kwargs)
             except Exception as exc:  # noqa: BLE001 - returned to the test
                 returned = exc
         self.checked = checked
+        self.asked = asked
         return returned, events, log.getvalue()
 
     def test_set_takes_the_region_out_then_waits_then_records_the_drain(self) -> None:
@@ -1677,16 +2346,121 @@ class DrainFlagTests(unittest.TestCase):
         self.assertEqual(returned, {"us-east4": "operator"})
         self.assertEqual(events[-1], ("txt", ['"v3;balancer=mixed;us-east4=operator"']))
 
-    def test_with_the_setting_off_no_capacity_is_touched(self) -> None:
+    def test_with_the_setting_off_no_capacity_is_touched_once_no_record_holds_the_balancer(self) -> None:
         for kwargs in ({"enabled": True}, {"enabled": False}):
             with untouched(), \
                     mock.patch.object(reconciler, "persistent_drains", return_value={"us-east4": "operator"}), \
                     mock.patch.object(reconciler, "set_dns_txt") as set_dns_txt, \
                     mock.patch.object(reconciler.time, "sleep", side_effect=AssertionError("slept")), \
                     mock.patch.object(reconciler, "region_balancer_refusal",
-                                      side_effect=AssertionError("checked")):
+                                      side_effect=AssertionError("checked")), \
+                    mock.patch.object(reconciler, "records_holding_the_balancer", return_value=[]):
                 reconciler.update_persistent_drain("us-east4", **kwargs)
             self.assertTrue(set_dns_txt.call_args.args[2][0].startswith('"v2'))
+
+    def test_with_the_setting_off_drains_follow_the_balancer_while_a_record_holds_it(self) -> None:
+        # The way back is not finished (below the floor with nothing to
+        # publish in its place, say): callers still reach the balancer, so a
+        # drain set now must take the region out of it, and a clear put it
+        # back, as with the setting on. Unknown counts as held.
+        for held in ([CANONICAL], [CANONICAL, MIRROR],
+                     balancer.Unreadable("the balancer's address could not be read")):
+            with self.subTest(held=str(held)):
+                returned, events, log = self.flag("off", {}, "us-east4", held=held,
+                                                  enabled=True, origin="rollout:7")
+                self.assertEqual(returned, {"us-east4": "rollout:7"})
+                self.assertEqual(events, [
+                    ("capacity", "us-east4", 0),
+                    ("sleep", reconciler.BALANCER_DRAIN_SETTLE_SECONDS),
+                    ("txt", ['"v2;us-east4=rollout:7"']),
+                ])
+                self.assertIn("drains still follow the balancer", log)
+                fake = Balancer()
+                fake.capacities["us-east4"] = 0.0
+                returned, events, _ = self.flag("off", {"us-east4": "rollout:7"}, "us-east4", fake=fake,
+                                                held=held, enabled=False)
+                self.assertEqual(returned, {})
+                self.assertEqual(events, [("txt", ['"v2"']), ("capacity", "us-east4", 1)])
+                self.checked.assert_called_once_with("us-east4")
+        # With the setting on the records are not asked about.
+        self.flag("mixed", {}, "us-east4", enabled=True)
+        self.asked.assert_not_called()
+
+    def test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held(self) -> None:
+        # Through the real reader (gcloud_json, then each record's listing):
+        # an empty answer, or one that is not a list of record sets, is a
+        # record that cannot be read, never one without the balancer's
+        # address. So a drain set under `off` still takes the region out of
+        # the balancer before it is recorded. Only [] is an absent record.
+        for stdout, held in (("", True), (" \n", True), ("{}", True), ("null", True), ('{"error": 1}', True),
+                             ("[1]", True), ('"text"', True), ("[]", False)):
+            with self.subTest(stdout=stdout):
+                fake = Balancer()
+                events: list[tuple] = []
+
+                def set_capacity(region: str, value: float, fake: Balancer = fake) -> str:
+                    events.append(("capacity", region, value))
+                    return fake._set_capacity(region, value)
+
+                answer = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+                with fake.installed(), \
+                        mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                        mock.patch.object(reconciler.subprocess, "run", return_value=answer) as run, \
+                        mock.patch.object(balancer, "set_capacity", side_effect=set_capacity), \
+                        mock.patch.object(reconciler, "persistent_drains", return_value={}), \
+                        mock.patch.object(reconciler, "observed_balancer_mode", return_value="off"), \
+                        mock.patch.object(reconciler, "set_dns_txt",
+                                          side_effect=lambda zone, record, values: events.append(("txt", values))), \
+                        mock.patch.object(reconciler.time, "sleep"), \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    returned = reconciler.update_persistent_drain("us-east4", enabled=True, origin="rollout:7")
+                self.assertEqual(returned, {"us-east4": "rollout:7"})
+                recorded = ("txt", ['"v2;us-east4=rollout:7"'])
+                if held:
+                    self.assertEqual(events, [("capacity", "us-east4", 0), recorded])
+                    self.assertIn("could not be read", log.getvalue())
+                    self.assertIn("drains still follow the balancer", log.getvalue())
+                else:
+                    self.assertEqual(events, [recorded])
+                self.assertNotIn(ADDRESS, log.getvalue())
+                # Every command was a record listing, through the real reader.
+                self.assertTrue(run.call_args_list)
+                self.assertTrue(all(call.args[0][1:4] == ["dns", "record-sets", "list"]
+                                    for call in run.call_args_list), run.call_args_list)
+
+    def test_whether_a_record_holds_the_balancer_is_read_from_the_records_and_its_address(self) -> None:
+        cases = {
+            "the canonical name": ({CANONICAL: [ADDRESS], MIRROR: [CENTRAL]}, [CANONICAL]),
+            "its mirror": ({CANONICAL: [CENTRAL, EAST], MIRROR: [CENTRAL, ADDRESS]}, [MIRROR]),
+            "neither": ({CANONICAL: [CENTRAL, EAST], MIRROR: [CENTRAL, EAST]}, []),
+            "no records": ({}, []),
+            # Where reconcile_nyte publishes the balancer's address too.
+            "the plain NYTE name": ({CANONICAL: [CENTRAL, EAST], NYTE: [ADDRESS]}, [NYTE]),
+            "a GEO record": ({CANONICAL: {"geo": [CENTRAL, ADDRESS]}}, [CANONICAL]),
+        }
+
+        def row(record: str, values) -> dict:
+            if isinstance(values, dict):
+                items = [{"location": "us-east4", "rrdatas": values["geo"]}]
+                return {"name": record, "type": "A", "routingPolicy": {"geo": {"items": items}}}
+            return {"name": record, "type": "A", "rrdatas": values}
+
+        for name, (records, held) in cases.items():
+            with self.subTest(name), Balancer().installed(), \
+                    mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                    mock.patch.object(reconciler, "current_dns_record", side_effect=lambda zone, record, kind: (
+                        row(record, records[record]) if record in records else None)):
+                self.assertEqual(reconciler.records_holding_the_balancer(), held)
+        # Not where the NYTE names are not published.
+        with Balancer().installed(), mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", False), \
+                mock.patch.object(reconciler, "current_dns_record", side_effect=lambda zone, record, kind: (
+                    row(record, [ADDRESS]) if record == NYTE else None)) as read:
+            self.assertEqual(reconciler.records_holding_the_balancer(), [])
+        self.assertNotIn(NYTE, [call.args[1] for call in read.call_args_list])
+        fake = Balancer()
+        fake.address = balancer.Unreadable("the balancer's address could not be read")
+        with fake.installed(), self.assertRaises(balancer.Unreadable):
+            reconciler.records_holding_the_balancer()
 
     # The record while a flag is busy. A set waits out the settle time and a
     # clear attests the region; an operator can write the record in either
@@ -2056,7 +2830,8 @@ class SetModeTests(unittest.TestCase):
         def gcloud_json(args: list[str]) -> object:
             asked.append(args)
             if args[:3] == ["compute", "instance-templates", "list"]:
-                return [template("t-2", f"{self.IMAGE}@{self.NEW}"), template("t-1", f"{self.IMAGE}:release")]
+                return [template("quill-enclave-tpl-useast4-002", f"{self.IMAGE}@{self.NEW}"),
+                        template("quill-enclave-tpl-useast4-001", f"{self.IMAGE}:release")]
             return {"image_summary": {"digest": self.NEW}}
 
         backends = [balancer.Backend("us-east4", "quill-enclave-mig-useast4", 1.0)]
@@ -2239,6 +3014,30 @@ class TheWayBackPrintsNoAddressTests(unittest.TestCase):
                     self.assertIn(f"canonical {CANONICAL} <{len(self.LEFT[mode])} address(es)> -> "
                                   "<2 address(es)>", result.log)
                     self.assertIn("the balancer's address could not be read", result.log)
+                    self.assertIsNone(ANY_ADDRESS.search(result.log + out), result.log)
+
+    def test_only_and_mixed_to_off_below_the_floor_print_no_address(self) -> None:
+        # One instance attests: the pass stops at the floor. reconcile_nyte
+        # qualifies its own instances in every pass, below the floor
+        # included, and runs before the floor handles the canonical records
+        # (canonical_below_the_floor): its change to the NYTE name, which
+        # still holds the balancer's address, is logged first. Nothing
+        # printed names the address, read or unreadable.
+        for mode, readable in self.CASES:
+            with self.subTest(mode=mode, readable=readable):
+                result, fake, out = self.back(mode, readable, unhealthy=(EAST,))
+                self.assertTrue(str(result.code).startswith("[FAIL] only 1 healthy"), result.log)
+                self.assertNotIn(ADDRESS, result.log + out)
+                # The NYTE name lost the address all the same, and the change
+                # was logged.
+                self.assertEqual(result.writes[self.NYTE], [CENTRAL])
+                if readable:
+                    # Read at the start of the run, so redacted, not counted.
+                    left = str(self.LEFT[mode]).replace(ADDRESS, "<balancer>")
+                    self.assertIn(f"NYTE API {self.NYTE} {left} -> ['{CENTRAL}']", result.log)
+                else:
+                    self.assertIn(f"NYTE API {self.NYTE} <{len(self.LEFT[mode])} address(es)> -> "
+                                  "<1 address(es)>", result.log)
                     self.assertIsNone(ANY_ADDRESS.search(result.log + out), result.log)
 
     def test_a_failed_write_on_the_way_back_prints_no_address(self) -> None:
@@ -2483,6 +3282,10 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
         partial = ADDRESS.rsplit(".", 1)[0]
 
         def failed(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv[1:4] == ["dns", "record-sets", "list"]:
+                # A read never quotes what gcloud printed (only its exit
+                # status), but it does quote an error of the command itself.
+                raise OSError(long)
             return subprocess.CompletedProcess(argv, 1, "", long)
 
         writes = {
@@ -2504,7 +3307,8 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                         contextlib.redirect_stderr(io.StringIO()) as log, \
                         self.assertRaises(RuntimeError):
                     write()
-                self.assertIn("error=" + "x" * 490 + "<", log.getvalue())
+                prefix = "error=OSError: " if name == "a read" else "error="
+                self.assertIn(prefix + "x" * 490 + "<", log.getvalue())
                 self.assertNotIn(partial, log.getvalue())
 
 
@@ -2795,21 +3599,35 @@ class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
     def test_below_the_floor_a_failed_read_is_not_waited_out_again(self) -> None:
         fake = Balancer()
         fake.address = balancer.Unreadable("gcloud compute addresses describe failed after 3 attempts")
-        result = run_pass("mixed", fake, unhealthy=(EAST,))
+        # The last-good records hold addresses, so the floor asks for the
+        # balancer's (canonical_below_the_floor returns before it otherwise).
+        last_good = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, EAST, ADDRESS]}
+                     for name in (CANONICAL, MIRROR)}
+        result = run_pass("mixed", fake, unhealthy=(EAST,), initial_dns=last_good)
         self.assertTrue(str(result.code).startswith("[FAIL] only 1 healthy"), result.log)
-        # The start's one attempt, the pass's full read, and no third.
+        # The start's one attempt, the pass's full read, and no third: below
+        # the floor the pass's failure stands, and the records keep what
+        # they hold, which is said.
         self.assertEqual(fake.calls.count(("address",)), 2)
         self.assertIn("the last-good records were not checked for the balancer's address", result.log)
+        self.assertNotIn(CANONICAL, result.writes)
+        self.assertNotIn(ADDRESS, result.log)
 
-    def test_below_the_floor_an_unread_address_reads_no_record(self) -> None:
-        publisher = types.SimpleNamespace(verdict=types.SimpleNamespace(address=None))
-        with mock.patch.object(reconciler, "current_dns_record") as read, \
+    def test_below_the_floor_an_unread_address_is_not_read_again_and_changes_nothing(self) -> None:
+        # With the setting on (here `mixed`), a pass whose read failed checks
+        # no last-good record for the address, reads it no third time, and
+        # writes nothing: a record that holds it keeps it, and that is said.
+        verdict = types.SimpleNamespace(address=None, emergency=False)
+        row = {"name": CANONICAL, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, ADDRESS]}
+        with mock.patch.object(reconciler, "current_dns_record", return_value=row), \
+                mock.patch.object(balancer, "address") as read, \
                 mock.patch.object(reconciler, "set_dns_ips") as write, \
                 contextlib.redirect_stderr(io.StringIO()) as log:
-            reconciler.withdraw_balancer_below_the_floor(publisher, apply=True)
+            self.assertFalse(reconciler.canonical_below_the_floor("mixed", verdict, apply=True))
         read.assert_not_called()
         write.assert_not_called()
         self.assertIn("the last-good records were not checked for the balancer's address", log.getvalue())
+        self.assertNotIn(ADDRESS, log.getvalue())
 
     def test_no_failure_to_read_it_refuses_the_way_back(self) -> None:
         # Whatever reading it raises, a RuntimeError included, `off` is written.
@@ -2992,6 +3810,79 @@ class OldCodeLockoutTests(unittest.TestCase):
         self.assertLess(refusal, first_drain)
 
 
+class ValueRuleReproTests(unittest.TestCase):
+    """The reviewers' repros (round 7), through the real readers: a value
+    the API never gives, read as if it said something."""
+
+    INSTANCES = [{"name": name, "region": region, "ip": ip, "zone": f"{region}-a"}
+                 for name, region, ip in (("central", "us-central1", CENTRAL), ("east", "us-east4", EAST),
+                                          ("west", "us-west1", WEST))]
+
+    def health_listing(self, east_state: str) -> list[dict]:
+        def row(region: str, name: str, state: str) -> dict:
+            return {"instance": f"{COMPUTE}/zones/{region}-a/instances/{name}", "healthState": state}
+
+        def entry(region: str, rows: list[dict]) -> dict:
+            return {"backend": f"{COMPUTE}/regions/{region}/instanceGroups/{GROUPS[region]}",
+                    "status": {"healthStatus": rows} if rows else {}}
+
+        return [entry("us-central1", [row("us-central1", "central", "HEALTHY")]),
+                entry("us-east4", [row("us-east4", "east", east_state)]),
+                entry("us-west1", [row("us-west1", "west", "HEALTHY")]),
+                entry("europe-west4", [])]
+
+    def verdict(self, east_state: str):
+        fake = four_regions()
+
+        def answer(args: list[str], **kwargs: object) -> object:
+            self.assertIn("get-health", args)
+            return self.health_listing(east_state)
+
+        with (fake.installed(), mock.patch.object(balancer, "health", side_effect=REAL_HEALTH),
+              mock.patch.object(balancer, "gcloud_json", side_effect=answer),
+              contextlib.redirect_stderr(io.StringIO())):
+            # East did not attest; central and west, healthy, did.
+            return reconciler.evaluate_balancer(
+                [(inst, inst["name"] != "east") for inst in self.INSTANCES], [DIGEST], set(), frozenset())
+
+    def test_a_health_state_that_says_nothing_is_not_one_the_balancer_sends_nothing(self) -> None:
+        # Read as a state other than HEALTHY, east (which did not attest)
+        # was taken as sent nothing and not judged, and the balancer stayed
+        # eligible on central and west.
+        for state in ("", " ", "NOT_A_KNOWN_VALUE"):
+            with self.subTest(state=state):
+                verdict = self.verdict(state)
+                self.assertFalse(verdict.eligible)
+                self.assertIn("a health entry names no instance or state", " ".join(verdict.reasons))
+        # Positive controls: UNHEALTHY is sent nothing, and not judged;
+        # HEALTHY is sent to, and judged.
+        self.assertTrue(self.verdict("UNHEALTHY").eligible, self.verdict("UNHEALTHY").reasons)
+        self.assertFalse(self.verdict("HEALTHY").eligible)
+
+    def test_an_instance_its_group_lists_twice_is_not_staying(self) -> None:
+        # East listed DELETING and then NONE: read as one entry over the
+        # other, the later one won, and a VM its group was deleting stood
+        # in as a survivor below the floor.
+        def entry(action: str) -> dict:
+            return {"instance": f"{COMPUTE}/zones/us-east4-a/instances/east", "currentAction": action}
+
+        east = [inst for inst in self.INSTANCES if inst["name"] == "east"]
+        for actions in (("DELETING", "NONE"), ("NONE", "DELETING")):
+            with (self.subTest(actions=actions),
+                  mock.patch.object(balancer, "group_members", side_effect=REAL_GROUP_MEMBERS),
+                  mock.patch.object(balancer, "gcloud_json", return_value=[entry(action) for action in actions]),
+                  contextlib.redirect_stderr(io.StringIO()) as printed):
+                listing = reconciler.read_groups(east)
+                staying, unconfirmed = reconciler.staying_instances(listing, east)
+                self.assertEqual(staying, [])
+                self.assertEqual(unconfirmed, ["east (its region's group was not read)"])
+                self.assertIn("quill-enclave-mig-useast4 lists an instance twice", printed.getvalue())
+        # Positive control: listed once, NONE, it stays.
+        with (mock.patch.object(balancer, "group_members", side_effect=REAL_GROUP_MEMBERS),
+              mock.patch.object(balancer, "gcloud_json", return_value=[entry("NONE")])):
+            self.assertEqual(reconciler.staying_instances(reconciler.read_groups(east), east), (east, []))
+
+
 class WiringTests(unittest.TestCase):
     def workflow(self, name: str) -> str:
         return (ROOT / ".github/workflows" / name).read_text()
@@ -3117,6 +4008,54 @@ class WiringTests(unittest.TestCase):
             and (override in path.read_text(errors="replace")
                  or "ONLY_" + "BLOCKERS" in path.read_text(errors="replace")))
         self.assertEqual(spelled, [])
+
+    # What was true before `only` could be set, and was then left behind in
+    # prose (the review of #1016 found five such sentences): that it cannot
+    # be set, is refused, or that what it does is still to be decided. Read
+    # per sentence, comment markers and line breaks removed, so a claim that
+    # wraps is still one sentence; only a sentence that names `only` counts.
+    STALE_ONLY = re.compile(
+        r"can(?:not|'t|\s+not)\s+be\s+set|not\s+(?:yet\s+)?settable|\bis\s+(?:still\s+)?(?:refused|unpublished)\b"
+        r"|\b(?:has|is\s+still|still)\s+to\s+be\s+decided\b|\bopen\s+choice\b|\bundecided\b"
+        r"|\brefuses\s+`only`|scale[\s-]?in\b[^.]{0,40}\bunder\s+`only`", re.IGNORECASE)
+    STALE_REFUSAL = re.compile(r"refusing\s+--set-balancer-mode\s+only\b")
+
+    @classmethod
+    def stale_only_sentences(cls, text: str) -> list[str]:
+        text = re.sub(r"(?m)^\s*(?:#+|//+|\*)[ \t]?", " ", text)
+        text = re.sub(r"\s+", " ", text)
+        found = [sentence for sentence in re.split(r"(?<=[.!?;:])\s+", text)
+                 if "`only`" in sentence and cls.STALE_ONLY.search(sentence)]
+        return found + [match.group(0) for match in cls.STALE_REFUSAL.finditer(text)]
+
+    def test_no_doc_workflow_or_tool_says_only_cannot_be_set(self) -> None:
+        # The check itself, on the sentences the review found (split here so
+        # that this file does not spell them).
+        for sentence in (
+            "A record that is the balancer's address alone (`only`) is left: what a pass "
+            "should do then has to be " "decided before `only` can be set at all.",
+            "nothing attested can take its place, and `only`, which writes that, cannot be " "set yet.",
+            "# `only`, which cannot be\n# " "set yet: nothing attested can replace the address.",
+            "Scale-in happens only then (the tooling lets an autoscaler scale " "in only under `only`).",
+            "Whether the backup domains should stay on instance addresses (`only`) is an open " "choice.",
+            "refusing --set-balancer-mode " "only. Two things have to change first",
+        ):
+            with self.subTest(sentence=sentence[:40]):
+                self.assertTrue(self.stale_only_sentences(sentence))
+        # And what is true now passes.
+        for sentence in ("That was one of the two reasons `only` was refused here.",
+                         "`only` is held to the same checks and to nothing more.",
+                         "A stale number is " "refused only at the candidate."):
+            with self.subTest(sentence=sentence[:40]):
+                self.assertFalse(self.stale_only_sentences(sentence))
+        stale = {
+            str(path.relative_to(ROOT)): found
+            for folder in (".github", "tools", "docs") for path in (ROOT / folder).rglob("*")
+            if path.is_file() and path.suffix in {".yml", ".yaml", ".sh", ".py", ".md"}
+            and "testdata" not in path.parts
+            for found in [self.stale_only_sentences(path.read_text(errors="replace"))] if found
+        }
+        self.assertEqual(stale, {})
 
 
 if __name__ == "__main__":

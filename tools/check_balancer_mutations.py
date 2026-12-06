@@ -8,18 +8,30 @@ test is run on the untouched copy first (it must pass), then on the mutant (it
 must fail), then on the restored copy. A mutant that does not compile or that
 times out is build-broken, not killed. The checkout is never altered.
 
-Tests are named `<suite>:<Class.method>`, or just the suite for the shell one,
-or `go:<package>:<TestName>` for a Go test of enclave-go (run with the GCP
-production build tags).
+Tests are named `<suite>:<Class.method>` (or `<suite>:<Class>`), or just the
+suite for the shell one, or `go:<package>:<TestName>` for a Go test of
+enclave-go (run with the GCP production build tags).
+
+Besides the list below, every reader of gcloud's and the aws CLI's answers is
+mutated mechanically (READERS, generated_mutations): each type check made to
+pass, each default a missing field is read as dropped, each literal an empty
+answer falls back to dropped, and each check of the value rule
+(cloud_dns_records: identity, members, unique, one_of) made to let through
+what it is there to stop. Every reader must also be swept by
+malformed_answers.value_shapes (malformed_answers.SWEPT,
+check_every_reader_is_swept).
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +49,8 @@ ROLLOUT = ".github/workflows/deploy-enclave-gcp.yml"
 MODE = ".github/workflows/set-gateway-balancer-mode.yml"
 SCHEDULED = ".github/workflows/reconcile-enclave-dns.yml"
 DOCKER = "tools/Dockerfile.reconciler"
+# The one rule every tool here reads a Cloud DNS record set by.
+RULE = "tools/cloud_dns_records.py"
 T_RECONCILE = "tools/test_reconcile_balancer.py"
 # Loads the verifier: needs its locked dependencies, as in ci.yml.
 T_CONTRACT = "tools/test_reconcile_verifier_contract.py"
@@ -46,6 +60,7 @@ T_SYNC = "tools/test_sync_route53_balancer.py"
 T_ALIASES = "tools/test_sync_route53_api_aliases.py"
 T_AUTOSCALER = "tools/tests/test-gcp-mig-autoscaler.sh"
 T_TRUST = "tools/test_write_trust_artifacts.py"
+T_RECOVER = "tools/test_recover_gcp_region.py"
 T_DNS = "tools/test_reconcile_enclave_dns.py"
 HEALTH = "enclave-go/cmd/enclave/shutdown.go"
 HTTPIO = "enclave-go/cmd/enclave/http_io.go"
@@ -56,6 +71,33 @@ STOCKOUT = ".github/workflows/relieve-mig-stockout.yml"
 PAIR = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
         "          python3 tools/sync-route53-api-aliases.py --apply\n")
 GO_ENCLAVE = "go:./cmd/enclave"
+
+# No mutant here changes a cleanup: what is removed (rm, rmdir, rmtree,
+# unlink, any remove, the reconciler's clear_membership, the library's
+# end_pass_handover), when, or
+# which file or folder it acts on (where a handover is made or named). One
+# such mutant once removed a shared temporary folder. Each of those behaviours
+# is asserted by its own test instead:
+#   - a folder of another shape is never removed, and the pass's own always
+#     is, none named under set -u and one whose name starts with a dash
+#     included: test_sync_route53_balancer.py CallerTests.
+#     test_only_a_folder_new_pass_handover_made_is_removed,
+#     test_the_cleanup_with_no_file_named_under_set_u_is_a_warning,
+#     test_a_handover_folder_whose_name_starts_with_a_dash_is_removed and
+#     test_each_call_hands_over_in_a_file_new_for_it;
+#   - a recovery's every pass gets a file new for it, removed after it:
+#     test_recover_gcp_region.py RecoverGCPRegionTests.
+#     test_every_pass_hands_its_copy_a_file_new_for_it;
+#   - the stockout finalizer's own file: CallerTests.
+#     test_the_stockout_finalizer_copies_only_what_its_own_pass_handed_over;
+#   - the reconciler clears an earlier file, never on a dry run, after
+#     drains moved, and goes on when it cannot (test_reconcile_balancer.py
+#     MembershipHandoverTests), names no default file and leaves no
+#     temporary one (test_gcp_gateway_balancer.py MembershipTests).
+# check_mutations_touch_no_cleanup below refuses to run a list that has one.
+CLEANUP_PATTERN = re.compile(
+    r"\brm\b|rmdir|rmtree|unlink|remove|clear_membership|end_pass_handover|new_pass_handover"
+    r"|mktemp|mkdtemp|TemporaryDirectory|QUILL_MEMBERSHIP_FILE|RUNNER_TEMP|TMPDIR")
 
 MUTATIONS = [
     # The setting and the record ------------------------------------------
@@ -100,9 +142,25 @@ MUTATIONS = [
      '    with_publisher = {"publisher": publisher}',
      f"{T_RECONCILE}:PublishedTests.test_the_derived_names_are_handed_the_publisher_and_off_is_handed_nothing"),
     ("a drain touches capacity with the setting off", R,
-     '    if mode == "off":\n        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))\n        return drains',
+     '    if mode == "off" and not balancer_engaged(mode):\n        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))\n        return drains',
      '    if False:\n        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))\n        return drains',
-     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_no_capacity_is_touched"),
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_no_capacity_is_touched_once_no_record_holds_the_balancer"),
+    ("with the setting off a drain leaves capacity alone while a record holds the balancer", R,
+     '    if mode == "off" and not balancer_engaged(mode):\n        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))',
+     '    if mode == "off":\n        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))',
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_drains_follow_the_balancer_while_a_record_holds_it"),
+    ("with the setting off a record that holds the balancer is ignored", R,
+     '    if held:\n        log(\n            f"balancer: the setting is off, but {held} still hold',
+     '    if False:\n        log(\n            f"balancer: the setting is off, but {held} still hold',
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_drains_follow_the_balancer_while_a_record_holds_it"),
+    ("with the setting off records that cannot be read count as free of the balancer", R,
+     '            f"balancer\'s address could not be read ({exc}); drains still follow the balancer"\n        )\n        return True',
+     '            f"balancer\'s address could not be read ({exc}); drains still follow the balancer"\n        )\n        return False',
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_drains_follow_the_balancer_while_a_record_holds_it"),
+    ('only the canonical record is looked at for the balancer', R,
+     '    records = [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]\n',
+     '    records = [(DNS_ZONE, RECORD)]\n',
+     f"{T_RECONCILE}:DrainFlagTests.test_whether_a_record_holds_the_balancer_is_read_from_the_records_and_its_address"),
     ("a roll's update policy changed for a group with no autoscaler", DEPLOY,
      '    --update-policy-max-surge="$ROLLOUT_SURGE" \\',
      '    --update-policy-max-surge="4" \\',
@@ -358,11 +416,6 @@ MUTATIONS = [
      "        raise\n",
      f"{T_RECONCILE}:AnUncaughtFailurePrintsNoAddressTests."
      "test_a_failure_whose_own_text_fails_keeps_its_kind"),
-    ("below the floor an unread address still reads the records", R,
-     "            \"balancer's address: it could not be read in this run\"\n        )\n        return\n",
-     "            \"balancer's address: it could not be read in this run\"\n        )\n",
-     f"{T_RECONCILE}:TheAddressIsReadOnceABoundedReadTests."
-     "test_below_the_floor_an_unread_address_reads_no_record"),
     ("an error is cut before it is redacted (a read)", R,
      "error={_redacted(last_error)[:500]}",
      "error={last_error[:500]}",
@@ -393,16 +446,19 @@ MUTATIONS = [
      "    except (balancer.Unreadable, OSError, ValueError, subprocess.SubprocessError) as exc:\n",
      f"{T_RECONCILE}:TheAddressIsReadOnceABoundedReadTests.test_no_failure_to_read_it_refuses_the_way_back"),
     ("a publishing pass reads the address again", R,
-     "        address = _BALANCER_ADDRESS or balancer.address()",
-     "        address = balancer.address()",
+     "only if that short read failed.\n        address = _BALANCER_ADDRESS or balancer.address()",
+     "only if that short read failed.\n        address = balancer.address()",
      f"{T_RECONCILE}:TheAddressIsReadOnceABoundedReadTests."
      "test_the_start_reads_once_briefly_and_a_publishing_pass_reuses_it"),
     ("the floor waits out a failed read again", R,
-     "    address = publisher.verdict.address\n    if address is None:\n        log(\n",
-     "    address = publisher.verdict.address\n    if address is None:\n"
-     "        with contextlib.suppress(balancer.Unreadable):\n            balancer.address()\n        log(\n",
+     "        address, unread = verdict.address, \"it could not be read in this run\"\n",
+     "        address, unread = verdict.address or balancer.address(), \"it could not be read in this run\"\n",
      f"{T_RECONCILE}:TheAddressIsReadOnceABoundedReadTests."
      "test_below_the_floor_a_failed_read_is_not_waited_out_again"),
+    ("the start of the run does not read the address", R,
+     "    read_balancer_address()\n\n    if args.set_drain_region:",
+     "\n    if args.set_drain_region:",
+     f"{T_RECONCILE}:TheWayBackPrintsNoAddressTests.test_only_and_mixed_to_off_below_the_floor_print_no_address"),
     ("flags that do not go together are checked after the read", R,
      "    # Flags that do not go together are refused before anything is read.\n",
      "    read_balancer_address()\n",
@@ -449,25 +505,13 @@ MUTATIONS = [
      "    if \"--withdrawal-only\" in sys.argv:\n        return withdrawal_only(apply=\"--apply\" in sys.argv)\n    try:\n        return _run()\n",
      f"{T_ALIASES}:BeforeTheAddressIsKnownTests.test_a_cancellation_while_the_address_is_read_prints_no_address"),
     ("the copy prints a delegation failure in clear", SYNC,
-     "{_redact(_text(exc), None)}",
-     "{exc}",
+     "confidential certificate delegation failed: {printable(exc)}",
+     "confidential certificate delegation failed: {exc}",
      f"{T_ALIASES}:BeforeTheAddressIsKnownTests.test_the_certificate_delegations_before_the_read_print_no_address"),
     ("an unknown address lets main() raise in clear", SYNC,
      "        raised = without_address(stopped, _redaction())\n",
      "        raised = without_address(stopped, _redaction()) if _redaction() is not None else stopped\n",
      f"{T_ALIASES}:BeforeTheAddressIsKnownTests.test_the_certificate_delegations_before_the_read_print_no_address"),
-    ("with off the copy's address read has no time limit", SYNC,
-     "_balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS))\n        except",
-     "_balancer_address(attempts=1))\n        except",
-     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
-    ("run_json drops its time limit", SYNC,
-     "            text=True,\n            timeout=timeout,\n",
-     "            text=True,\n",
-     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
-    ("the copy's retries drop their time limit", SYNC,
-     "            return run_json(command, timeout=timeout)",
-     "            return run_json(command)",
-     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_read_has_a_time_limit"),
     ("the copy prints every address before the view is read", SYNC,
      "        view = _VIEW[0] if _VIEW else _UNPRINTABLE",
      "        view = _VIEW[0] if _VIEW else BalancerView(None, True)",
@@ -601,95 +645,410 @@ MUTATIONS = [
      '            "no address is printed while it is unknown")\n        raise\n',
      f"{T_RECONCILE}:TheWayBackPrintsNoAddressTests.test_set_balancer_mode_off_prints_no_address_and_is_never_refused"),
     ("a failed read quotes gcloud", B,
-     '                last = f"exit status {result.returncode}"\n        if attempt < attempts:\n'
-     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
-     '                last = result.stderr\n        if attempt < attempts:\n'
-     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
+     '                last = f"exit status {result.returncode}"\n'
+     '            elif not (result.stdout and result.stdout.strip()):\n',
+     '                last = result.stderr\n'
+     '            elif not (result.stdout and result.stdout.strip()):\n',
      f"{T_MODULE}:ReadTests.test_a_read_is_retried_and_then_gives_up_without_quoting_gcloud"),
     ("the standing probe says what it found", B,
      "    if spoof_handshake(target, host):\n        print(GENERIC_FAILURE)",
      '    if spoof_handshake(target, host):\n        print("the balancer took a caller PROXY line")',
      f"{T_MODULE}:StandingProbeTests.test_a_completed_handshake_fails_with_one_generic_line"),
     ("the Route 53 copy prints the address", SYNC,
-     "    return balancer.redact(str(ips), view.address or view.redact_only)",
+     "    return balancer.redact(str(ips), view.address)",
      "    return str(ips)",
      f"{T_SYNC}:BalancerInTheSourceTests.test_the_balancers_address_is_never_printed"),
-    ("with off the Route 53 copy prints the address it read", SYNC,
-     "    return balancer.redact(str(ips), view.address or view.redact_only)",
-     "    return balancer.redact(str(ips), view.address)",
-     f"{T_ALIASES}:OffNeverPrintsTheBalancerTests.test_a_name_that_only_gains_or_is_emptied_prints_no_address"),
-    ("with off the Route 53 copy does not read the address", SYNC,
-     "            return BalancerView(None, True, _balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS))",
-     "            return BalancerView(None, True)",
-     f"{T_ALIASES}:OffNeverPrintsTheBalancerTests.test_a_name_that_only_gains_or_is_emptied_prints_no_address"),
-    ("with off the Route 53 copy waits out every retry", SYNC,
-     "            return BalancerView(None, True, _balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS))",
-     "            return BalancerView(None, True, _balancer_address(timeout=REDACTION_READ_SECONDS))",
-     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_is_read_only_to_be_redacted"),
-    ("with off an unreadable address lets every address print", SYNC,
-     "        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):\n            return _UNPRINTABLE\n",
-     "        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):\n            return BalancerView(None, True)\n",
-     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_the_address_is_read_only_to_be_redacted"),
-    ("with off a failure is raised again in clear", SYNC,
-     "        raised = without_address(stopped, _redaction())\n",
-     "        raised = without_address(stopped, _redaction()) if not _VIEW or _VIEW[0].redact_only is None else stopped\n",
-     f"{T_ALIASES}:RaisedAgainRedactedTests.test_with_the_setting_off_the_failure_is_raised_again_redacted"),
     ("the Route 53 copy prints addresses it cannot tell apart", SYNC,
      "        return BalancerView(None, False)",
      "        return BalancerView(None, True)",
      f"{T_SYNC}:BalancerInTheSourceTests.test_when_the_address_cannot_be_read_no_address_is_printed_or_trusted_alone"),
     # The Route 53 guard ---------------------------------------------------
-    ("the Route 53 copy accepts any single address", SYNC,
-     "            if view.address is not None and {str(value).strip() for value in values} == {view.address}:",
-     "            if len({str(value).strip() for value in values}) == 1:",
+    ('the Route 53 copy stands in for any single address', SYNC,
+     '    if values and all(_same_address(value) == view.address for value in values):',
+     '    if len(values) == 1:',
      f"{T_SYNC}:BalancerInTheSourceTests.test_any_other_single_address_is_one_instance_and_refused"),
-    ("the Route 53 copy never accepts the balancer alone", SYNC,
-     "                minimum = 1\n",
-     "                minimum = MIN_HEALTHY\n",
-     f"{T_SYNC}:BalancerInTheSourceTests.test_the_balancer_alone_is_enough_when_the_setting_publishes_it"),
-    ("with off the Route 53 copy trusts the address it read", SYNC,
-     "            return BalancerView(None, True, _balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS))",
-     "            return BalancerView(_balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS), True)",
-     f"{T_SYNC}:BalancerInTheSourceTests.test_with_the_setting_off_one_address_is_still_too_few"),
-    ("the Route 53 copy takes an unreadable setting for off", SYNC,
-     "    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):\n        mode = None",
-     '    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):\n        mode = "off"',
-     f"{T_SYNC}:BalancerInTheSourceTests.test_a_setting_that_cannot_be_read_never_reads_as_off"),
+    ('the Route 53 copy refuses the balancer alone instead of standing in for it', SYNC,
+     '        return attested_membership(view.address)\n',
+     '        return normalized_ipv4([], minimum=MIN_HEALTHY), drains\n',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_the_balancer_alone_is_replaced_by_the_attested_membership_handed_over"),
+    ('the Route 53 copy copies the balancer alone', SYNC,
+     '        return attested_membership(view.address)\n',
+     '        return [view.address], drains\n',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_the_balancer_alone_is_replaced_by_the_attested_membership_handed_over"),
+    ('the Route 53 copy keeps the balancer beside instances', SYNC,
+     '        return attested_membership(view.address)\n'
+     '    kept = [value for value in bound if _same_address(value) != view.address]\n',
+     '        return attested_membership(view.address)\n'
+     '    kept = list(bound)\n',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_mixed_copies_the_instances_without_the_balancer"),
+    ('the membership stand-in carries drains read now, not those it was computed under', SYNC,
+     '        return normalized_ipv4(kept, minimum=MIN_HEALTHY), Drains(found.drained)',
+     '        return normalized_ipv4(kept, minimum=MIN_HEALTHY), Drains(current_drains())',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_the_membership_carries_the_drains_it_was_computed_under"),
+    ('the membership stand-in takes one address', SYNC,
+     '        return normalized_ipv4(kept, minimum=MIN_HEALTHY), Drains(found.drained)',
+     '        return normalized_ipv4(kept, minimum=1), Drains(found.drained)',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_without_a_current_membership_the_balancer_alone_is_refused"),
+    ("the membership stand-in keeps the balancer's address", SYNC,
+     '    kept = [value for value in found.addresses if _same_address(value) != address]',
+     '    kept = list(found.addresses)',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_without_a_current_membership_the_balancer_alone_is_refused"),
+    ('the copy copies what the pass did not publish', SYNC,
+     '    bound = [value for value in values if _same_address(value) in published]',
+     '    bound = list(values)',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_only_what_the_pass_published_is_copied"),
+    ('a source the pass did not publish is copied as it stands', SYNC,
+     '    published, drains = published_under(record)\n',
+     '    try:\n'
+     '        published, drains = published_under(record)\n'
+     '    except NoMembership:\n'
+     '        published, drains = frozenset(map(_same_address, values)), Drains(current_drains(), record)\n',
+     f"{T_SYNC}:WithdrawalTests.test_after_mixed_to_off_below_the_floor_the_record_mixed_left_is_not_copied"),
+    ('a pass that published nothing in the record counts as one that published it empty', SYNC,
+     '    if published is None:\n'
+     '        raise NoMembership(',
+     '    if published is None:\n'
+     '        published = frozenset()\n'
+     '    if False:\n'
+     '        raise NoMembership(',
+     f"{T_SYNC}:WithdrawalTests.test_after_mixed_to_off_below_the_floor_the_record_mixed_left_is_not_copied"),
+    ('no handover stands in for nothing to copy', SYNC,
+     '    except balancer.MembershipAbsent as exc:\n'
+     '        raise NoMembership(_text(exc)) from None',
+     '    except balancer.MembershipAbsent as exc:\n'
+     '        return balancer.Membership(None, frozenset())',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_without_a_current_membership_the_balancer_alone_is_refused"),
+    ('a handover that cannot be used is taken for a missing one', SYNC,
+     '    except ValueError as exc:\n'
+     '        raise ValueError(f"what the reconcile pass handed over cannot be used',
+     '    except ValueError as exc:\n'
+     '        raise NoMembership(f"what the reconcile pass handed over cannot be used',
+     f"{T_SYNC}:WithdrawalTests.test_a_source_with_nothing_published_does_not_keep_the_others_from_being_copied"),
+    ('a stale membership stands in for the balancer', B,
+     '    if age > MEMBERSHIP_MAX_AGE_SECONDS:',
+     '    if False:',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_without_a_current_membership_the_balancer_alone_is_refused"),
+    ('drains that cannot be read pass the drain check', SYNC,
+     '        raise DrainsMoved(f"the drain record could not be read, so whether {subject} is still "',
+     '        return\n'
+     '        raise DrainsMoved(f"the drain record could not be read, so whether {subject} is still "',
+     f"{T_SYNC}:DrainsBeforeEveryWriteTests.test_a_drain_record_that_cannot_be_read_before_a_write_stops_it"),
+    ('the drain check ignores a changed drain', SYNC,
+     '    if current != drains.regions:',
+     '    if False:',
+     f"{T_SYNC}:DrainsBeforeEveryWriteTests.test_a_drain_set_after_the_pass_stops_every_write"),
+    ('the copy writes without checking the drains', SYNC,
+     '                        # Stop if a drain was set or cleared since the pass\n'
+     '                        # published what this copies: check_drains.\n'
+     '                        check_drains(drained)\n',
+     '',
+     f"{T_SYNC}:DrainsBeforeEveryWriteTests.test_a_drain_set_after_the_pass_stops_every_write"),
+    ('the copy checks the drains only for the membership stand-in', SYNC,
+     '                        # Stop if a drain was set or cleared since the pass\n'
+     '                        # published what this copies: check_drains.\n'
+     '                        check_drains(drained)\n',
+     '                        if drained.source is None:\n'
+     '                            check_drains(drained)\n',
+     f"{T_SYNC}:DrainsBeforeEveryWriteTests.test_a_drain_set_during_the_copy_stops_the_next_write_of_any_name"),
+    ('a source the pass published nothing current in stops the sources after it', SYNC,
+     '            except NoMembership as exc:\n'
+     '                unpublished.append(exc)',
+     '            except NoMembership as exc:\n'
+     '                raise',
+     f"{T_SYNC}:WithdrawalTests.test_a_source_with_nothing_published_does_not_keep_the_others_from_being_copied"),
+    ('one name that fails stops its siblings in the copy', SYNC,
+     '                except Exception as exc:  # noqa: BLE001 - one name never stops its siblings\n'
+     '                    failures.append(exc)',
+     '                except Exception as exc:  # noqa: BLE001 - one name never stops its siblings\n'
+     '                    raise',
+     f"{T_ALIASES}:AnyFailedCopyFollowsTheWithdrawalTests.test_a_failure_whose_address_cannot_be_read_says_so"),
+    ('a source is copied under drains read now, not those it was published under', SYNC,
+     '    return published, Drains(found.drained, record)',
+     '    return published, Drains(current_drains(), record)',
+     f"{T_SYNC}:DrainsBeforeEveryWriteTests.test_a_drain_set_after_the_pass_stops_every_write"),
+    ('a source is copied under no drains', SYNC,
+     '    return published, Drains(found.drained, record)',
+     '    return published, Drains(frozenset(), record)',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_every_source_carries_the_drains_it_was_published_under"),
+    ('a policy source carries no drains', SYNC,
+     '        return normalized_ipv4(kept, minimum=0), drains',
+     '        return normalized_ipv4(kept, minimum=0), Drains(frozenset(), record)',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_every_source_carries_the_drains_it_was_published_under"),
+    ('the withdrawal checks the drains only when it takes the membership', SYNC,
+     '        if drained is not None:\n'
+     '            try:\n'
+     '                check_drains(drained)',
+     '        if False:\n'
+     '            try:\n'
+     '                check_drains(drained)',
+     f"{T_SYNC}:WithdrawalTests.test_a_drain_set_after_the_membership_was_taken_stops_every_write_from_it"),
+    ('the Route 53 copy looks for no balancer with the setting off', SYNC,
+     '    try:\n'
+     '        return BalancerView(_balancer_address(), True)\n',
+     '    try:\n'
+     '        if not any("balancer=" in str(row) for row in _read_json_with_retries(\n'
+     '                ["gcloud", "dns", "record-sets", "list", "--project", PROJECT, "--zone", SOURCE_ZONE, "--name", balancer.STATE_RECORD, "--type", "TXT", "--format=json"])):\n'
+     '            return BalancerView("192.0.2.255", True)\n'
+     '        return BalancerView(_balancer_address(), True)\n',
+     f"{T_SYNC}:WithdrawalTests.test_after_mixed_to_off_below_the_floor_the_record_mixed_left_is_not_copied"),
+    ('the Route 53 copy trusts a source whose addresses it cannot tell apart', SYNC,
+     '    if view.address is None:\n'
+     '        raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")',
+     '    if view.address is None:\n'
+     '        return normalized_ipv4(bound, minimum=MIN_HEALTHY), drains',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_when_the_address_cannot_be_read_no_address_is_printed_or_trusted_alone"),
     # Below the floor ------------------------------------------------------
     ("below the floor the balancer's address stays in the last-good records", R,
-     "                if publisher is not None:\n                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)\n",
-     "",
+     '                replaced = canonical_below_the_floor(\n',
+     '                replaced = False and canonical_below_the_floor(\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_balancers_address_leaves_the_last_good_records"),
     ("below the floor the emergency leaves the address published", R,
-     "                if publisher is not None:\n                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)\n",
-     "                if publisher is not None and not publisher.verdict.emergency:\n"
-     "                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)\n",
+     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
+     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if verdict is not None and verdict.emergency:\n        return\n"
+     "    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_emergency_takes_the_address_out_too"),
     ("below the floor only the canonical record loses the address", R,
      '    records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]\n',
      "",
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_balancers_address_leaves_the_last_good_records"),
-    ("below the floor a record that is the balancer alone is emptied", R,
-     "            if not kept:\n                log(\n                    f\"reconcile: floor: {label} {record} is the balancer's address \"",
-     "            if False:\n                log(\n                    f\"reconcile: floor: {label} {record} is the balancer's address \"",
-     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_a_record_that_is_the_balancer_alone_is_left"),
-    ("below the floor the last-good instance addresses are dropped with it", R,
-     "            kept = sorted(ip for ip in ips if ip != address)",
-     "            kept = sorted(ip for ip in ips if ip != address)[:1]",
+    ("below the floor only replaces the balancer alone", R,
+     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
+     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if False:\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_only_keeps_the_balancer_alone"),
+    ("below the floor off leaves the balancer alone in place", R,
+     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
+     "    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD\n    if mode != \"mixed\" and not (verdict is not None and verdict.emergency):\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_only_to_off_below_the_floor_publishes_the_one_instance_that_attests"),
+    ("below the floor off leaves the balancer alone in place when it could be replaced", R,
+     "            if standing is None:\n                standing = survivors()\n",
+     "            if standing is None:\n                standing = ([], None)\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_only_to_off_below_the_floor_publishes_the_one_instance_that_attests"),
+    ('below the floor mixed empties a record that is the balancer alone', R,
+     '        elif alone:\n'
+     '            _error(\n',
+     '        elif alone:\n'
+     '            kept, change = [], f"emptying {label} {record}"\n'
+     '        elif False:\n'
+     '            _error(\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_mixed_keeps_the_balancer_alone_and_says_so"),
+    ("below the floor off empties a record that is the balancer alone", R,
+     "            kept, unconfirmed = standing\n            if not kept:\n",
+     "            kept, unconfirmed = standing\n            if False:\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_only_to_off_below_the_floor_with_no_instance_to_publish_keeps_it_and_fails_loudly"),
+    ("below the floor stale per-region records stand in for the balancer alone", R,
+     "            kept, unconfirmed = standing\n            if not kept:\n",
+     "            kept, unconfirmed = standing\n"
+     "            kept = kept or sorted({ip for region in sorted(GCP_ENCLAVE_REGIONS) for ip in current_dns_ips(\n"
+     "                REGIONAL_ZONE, regional_host(region) + \".\")} - {address})\n"
+     "            if not kept:\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_only_to_off_below_the_floor_with_no_instance_to_publish_keeps_it_and_fails_loudly"),
+    ('below the floor an instance its group is removing stands in', R,
+     '                    survivors = sorted({inst["ip"] for inst in staying})',
+     '                    survivors = sorted({inst["ip"] for inst in canonical_healthy})',
+     f"{T_RECONCILE}:WithdrawnTests.test_only_to_off_below_the_floor_with_no_instance_to_publish_keeps_it_and_fails_loudly"),
+    ('below the floor instances stand in though their groups could not be read', R,
+     '            unconfirmed.append(f"{inst[\'name\']} (its region\'s group was not read)")',
+     '            staying.append(inst)',
+     f"{T_RECONCILE}:WithdrawnTests.test_only_to_off_below_the_floor_with_no_instance_to_publish_keeps_it_and_fails_loudly"),
+    ('below the floor the last-good instance addresses are dropped with it', R,
+     '            kept = sorted(ip for ip in ips if ip != address)\n'
+     '            change = (f"withdrawing',
+     '            kept = sorted(ip for ip in ips if ip != address)[:1]\n'
+     '            change = (f"withdrawing',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_balancers_address_leaves_the_last_good_records"),
-    ("below the floor a dry run changes the record", R,
-     "            if apply:\n                set_dns_ips(zone, record, kept)",
-     "            if True:\n                set_dns_ips(zone, record, kept)",
+    ('below the floor a dry run changes the record', R,
+     '            if apply:\n'
+     '                set_dns_ips(zone, record, kept, **({} if ttl is None else {"ttl": ttl}))\n',
+     '            if True:\n'
+     '                set_dns_ips(zone, record, kept, **({} if ttl is None else {"ttl": ttl}))\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_a_dry_run_and_a_changed_setting_write_nothing"),
-    ("below the floor a failed write passes for a failed pass no longer", R,
-     "                if publisher is not None:\n                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)\n",
-     "                if publisher is not None:\n                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)\n"
-     "                    return 0\n",
+    ('below the floor a failed write passes for a failed pass no longer', R,
+     '                    sys.exit(BALANCER_EMERGENCY_STATUS)\n'
+     '                if replaced:',
+     '                    sys.exit(BALANCER_EMERGENCY_STATUS)\n'
+     '                return 0\n'
+     '                if replaced:',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_a_write_that_fails_still_fails_the_pass"),
-    ("with the setting off the floor looks for a balancer", R,
-     "                if publisher is not None:\n                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)\n",
-     "                withdraw_balancer_below_the_floor(publisher, apply=args.apply)\n",
-     f"{T_RECONCILE}:WithdrawnTests.test_off_below_the_floor_never_looks_for_a_balancer"),
+    # The attested membership handed to the Route 53 copy ---------------------
+    ('the pass hands over no membership', R,
+     '                    handed_over = confirmed\n',
+     '                    pass\n',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_a_pass_with_the_setting_on_hands_over_what_attested"),
+    ('the pass hands over leaving and excluded instances too', R,
+     '                confirmed = sorted({inst["ip"] for inst in staying})\n',
+     '                confirmed = sorted({inst["ip"] for inst, ok in results if ok})\n',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_leaving_drained_and_excluded_instances_are_not_handed_over"),
+    ('the pass hands over no drains', R,
+     '            _hand_over(handed_over, persistent, drains_moved=drains_moved)',
+     '            _hand_over(handed_over, {}, drains_moved=drains_moved)',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_every_setting_hands_over_what_it_published_under_its_drains"),
+    ('a record already correct is not handed over', R,
+     '        if apply:\n'
+     '            _published(zone, record, healthy_ips)\n'
+     '        return',
+     '        return',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_a_record_already_correct_is_handed_over_as_published"),
+    ('a policy record removed or absent is not handed over as empty', R,
+     '                _published(zone, record, [])\n'
+     '        elif apply:\n'
+     '            _published(zone, record, [])',
+     '                pass\n'
+     '        elif apply:\n'
+     '            pass',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_every_setting_hands_over_what_it_published_under_its_drains"),
+    ('below the floor the fallback write is handed over as published', R,
+     '                set_dns_ips(zone, record, kept, **({} if ttl is None else {"ttl": ttl}))\n',
+     '                set_dns_ips(zone, record, kept, **({} if ttl is None else {"ttl": ttl}))\n'
+     '                _published(zone, record, kept)\n',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_below_the_floor_and_after_a_failure_only_what_was_published"),
+    ('off reads the groups and hands over a membership', R,
+     '            if args.apply and publisher is not None:\n'
+     '                staying, unconfirmed = staying_instances(listing, canonical_healthy)',
+     '            if args.apply:\n'
+     '                staying, unconfirmed = staying_instances(read_groups(canonical_healthy), canonical_healthy)',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_every_setting_hands_over_what_it_published_under_its_drains"),
+    ('a dry run hands over a membership', R,
+     '        if args.apply:\n'
+     '            _hand_over(handed_over, persistent, drains_moved=drains_moved)',
+     '        if True:\n'
+     '            _hand_over(handed_over, persistent, drains_moved=drains_moved)',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_a_dry_run_leaves_the_file_as_it_is"),
+    ('a handover that cannot be written fails the pass', R,
+     '    except OSError as exc:\n'
+     '        _error(f"reconcile: nothing was handed to the Route 53 copy',
+     '    except ZeroDivisionError as exc:\n'
+     '        _error(f"reconcile: nothing was handed to the Route 53 copy',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_a_membership_that_cannot_be_written_is_an_error_and_the_pass_goes_on"),
+    ('a membership is handed over with fewer than the floor confirmed', R,
+     '                if len(confirmed) >= MIN_HEALTHY:\n'
+     '                    handed_over = confirmed',
+     '                if confirmed:\n'
+     '                    handed_over = confirmed',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_one_confirmed_is_too_few_to_hand_over"),
+    ('an instance whose group could not be read is handed over', R,
+     '            unconfirmed.append(f"{inst[\'name\']} (its region\'s group was not read)")',
+     '            staying.append(inst)',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_one_confirmed_is_too_few_to_hand_over"),
+    ('an instance its group does not list is handed over', R,
+     '            unconfirmed.append(f"{inst[\'name\']} (its group does not list it)")',
+     '            staying.append(inst)',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_each_instance_handed_over_is_one_its_group_lists_as_staying"),
+    ('an instance its group is restarting is handed over', B,
+     'STAYING_ACTIONS = frozenset({"NONE", "VERIFYING", "REFRESHING"})',
+     'STAYING_ACTIONS = frozenset({"NONE", "VERIFYING", "REFRESHING", "RESTARTING"})',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_each_instance_handed_over_is_one_its_group_lists_as_staying"),
+    ('an instance its group is verifying is not handed over', B,
+     'STAYING_ACTIONS = frozenset({"NONE", "VERIFYING", "REFRESHING"})',
+     'STAYING_ACTIONS = frozenset({"NONE", "REFRESHING"})',
+     f"{T_RECONCILE}:MembershipHandoverTests.test_each_instance_handed_over_is_one_its_group_lists_as_staying"),
+    ('a group that cannot be listed is an empty group', B,
+     '        raise Unreadable(f"the instances of {group} could not be listed")',
+     '        return {}',
+     f"{T_MODULE}:GroupMembersTests.test_an_answer_that_cannot_be_understood_is_never_an_empty_group"),
+    ('a health listing that is not a list is no backend', B,
+     '        raise Unreadable("the health listing was not a list")',
+     '        return {}',
+     f"{T_MODULE}:ReadTests.test_health_is_the_balancers_own_list_of_instances"),
+    ('an A record that cannot be listed does not hold the address', B,
+     '        row = listed(zone, record, "A")\n',
+     '        try:\n            row = listed(zone, record, "A")\n        except Unreadable:\n            continue\n',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ('a drain record with no list of values is off', RULE,
+     '            raise ValueError("it has no list of values") from None',
+     '            return None',
+     f"{T_MODULE}:ReadTests.test_a_drain_record_of_another_shape_is_never_off"),
+    ('the plain NYTE name is not looked at before a roll', B,
+     '                     ("exchange-nytokenexchange-com", "api.nytokenexchange.com."))',
+     '                     )',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ('the plain NYTE name is not looked at for the drain flag', R,
+     '        records.append((NYTE_API_ZONE, NYTE_API_HOSTS[0] + "."))',
+     '        pass',
+     f"{T_RECONCILE}:DrainFlagTests.test_whether_a_record_holds_the_balancer_is_read_from_the_records_and_its_address"),
+    ('a stale membership is read', B,
+     '    if age > MEMBERSHIP_MAX_AGE_SECONDS:',
+     '    if age > 100 * MEMBERSHIP_MAX_AGE_SECONDS:',
+     f"{T_MODULE}:MembershipTests.test_nothing_current_is_told_apart_from_a_file_that_cannot_be_used"),
+    ('a membership from the future is read', B,
+     '    if age < -60.0:',
+     '    if False:',
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("a membership others can write is read", B,
+     "    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:",
+     "    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid():",
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ('a membership of another user is read', B,
+     '    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:',
+     '    if not stat.S_ISREG(status.st_mode) or status.st_mode & 0o022:',
+     f"{T_MODULE}:MembershipTests.test_a_link_or_a_file_of_another_user_is_refused_before_a_byte_is_read"),
+    ('a linked membership is followed', B,
+     '        found = os.lstat(path)\n'
+     '        if stat.S_ISLNK(found.st_mode):\n'
+     '            raise ValueError("the attested membership file is a link")\n',
+     '        found = os.stat(path)\n'
+     '        if False:\n'
+     '            raise ValueError("the attested membership file is a link")\n',
+     f"{T_MODULE}:MembershipTests.test_a_link_or_a_file_of_another_user_is_refused_before_a_byte_is_read"),
+    ("a membership of another version is read", B,
+     "    if isinstance(version, bool) or version != MEMBERSHIP_VERSION:",
+     "    if False:",
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ('a membership without a time is read', B,
+     '    if not timed:\n'
+     '        raise ValueError("the attested membership has no time")\n',
+     '    if not timed:\n'
+     '        written = time.time()\n',
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ('a membership of addresses that are not text is read', B,
+     '        unique(identity(item) for item in value)\n',
+     '        list(value)\n',
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("a membership is written that others can read", B,
+     "    descriptor, temporary = tempfile.mkstemp(prefix=f\".{path.name}.\", suffix=\".tmp\", dir=path.parent)\n",
+     "    descriptor, temporary = tempfile.mkstemp(prefix=f\".{path.name}.\", suffix=\".tmp\", dir=path.parent)\n"
+     "    os.chmod(temporary, 0o666)\n",
+     f"{T_MODULE}:MembershipTests.test_what_is_written_is_read_back"),
+    ("a membership is written in place", B,
+     "    os.replace(temporary, path)",
+     "    os.replace(temporary, path.with_name(path.name + \".new\"))",
+     f"{T_MODULE}:MembershipTests.test_what_is_written_is_read_back"),
+    ('with the setting off the floor leaves the balancer in a record of several', R,
+     '        if address is not None and address in ips and not alone:',
+     '        if address is not None and address in ips and not alone and mode != "off":',
+     f"{T_RECONCILE}:WithdrawnTests.test_mixed_to_off_below_the_floor_takes_the_balancer_out_of_a_mixed_record"),
+    # The record is understood where it is read (listed_record): out of the
+    # guard, a record that cannot be understood stops the floor's handling.
+    ('below the floor a record that cannot be understood stops the rest', R,
+     '        try:\n'
+     '            current = current_dns_record(zone, record, "A")\n'
+     '            # A GEO policy is built from instances only and never holds it.\n',
+     '        current = current_dns_record(zone, record, "A")\n'
+     '        try:\n'
+     '            # A GEO policy is built from instances only and never holds it.\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_a_record_that_cannot_be_understood_is_an_error_and_the_rest_goes_on"),
+    ('the floor fallback is written at the ordinary time to live', R,
+     '            ttl = FLOOR_FALLBACK_TTL\n',
+     '            ttl = None\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_off_below_the_floor_the_fallback_follows_the_instance_that_attests"),
+    ('the floor fallback stays when its instance stops attesting', R,
+     '        elif mode == "off" and (alone or marked):',
+     '        elif mode == "off" and alone:',
+     f"{T_RECONCILE}:WithdrawnTests.test_off_below_the_floor_the_fallback_follows_the_instance_that_attests"),
+    ('the floor fallback is never an ordinary record again', R,
+     'floor_fallback=bool(current) and current.get("ttl") == FLOOR_FALLBACK_TTL)',
+     'floor_fallback=False)',
+     f"{T_RECONCILE}:WithdrawnTests.test_above_the_floor_the_fallback_is_an_ordinary_record_again"),
+    ('every record at the ordinary time to live is the floor fallback', R,
+     'FLOOR_FALLBACK_TTL = TTL - 1 if TTL > 1 else 2',
+     'FLOOR_FALLBACK_TTL = TTL',
+     f"{T_RECONCILE}:WithdrawnTests.test_off_below_the_floor_the_fallback_follows_the_instance_that_attests"),
+    ('with the address unreadable the floor fallback no longer follows the survivors', R,
+     '        if mode != "off":\n'
+     '            return False\n'
+     '        # The floor fallback holds only',
+     '        return False\n'
+     '        # The floor fallback holds only',
+     f"{T_RECONCILE}:WithdrawnTests.test_off_below_the_floor_the_fallback_follows_the_instance_that_attests"),
     # Drains ---------------------------------------------------------------
     ("set records the drain before the region is out", R,
      "    if enabled:\n        drain_balancer_backend(region)\n        # Taking the region out",
@@ -784,8 +1143,8 @@ MUTATIONS = [
      "    if value == 1:\n        return \"1\"\n    return str(value)\n    raise ValueError(",
      f"{T_MODULE}:CapacityTests.test_only_0_and_1_can_be_asked_for"),
     ("a missing capacity reads as 1", B,
-     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)):\n            capacity = None",
-     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)):\n            capacity = 1.0",
+     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 <= raw <= 1:\n            capacity = None",
+     "        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 <= raw <= 1:\n            capacity = 1.0",
      f"{T_MODULE}:ReadTests.test_backends_are_regional_groups_with_a_capacity_or_an_unknown_one"),
     # The setting flag -------------------------------------------------------
     ("only is refused again", R,
@@ -837,8 +1196,8 @@ MUTATIONS = [
      "        set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains, current))\n        log(\n            f\"balancer setting: {current} -> off.",
      f"{T_RECONCILE}:SetModeTests.test_off_is_never_refused_and_changes_no_capacity"),
     ("the new flags take the reconcile lease", R,
-     '        "--set-balancer-mode",\n    }',
-     "    }",
+     '        "--set-balancer-mode",\n    }\n    if any(',
+     '    }\n    if any(',
      f"{T_RECONCILE}:CommandLineTests.test_the_new_flags_take_no_reconcile_lease"),
     # The probes -------------------------------------------------------------
     ("the spoof probe sends no line", B,
@@ -862,8 +1221,8 @@ MUTATIONS = [
      "    if False:\n        print(\"inconclusive:",
      f"{T_MODULE}:StandingProbeTests.test_a_path_that_is_down_or_unreadable_is_inconclusive_not_ok"),
     ("the named proxy may omit the line", B,
-     "    if proxy.get(\"proxyHeader\") != WRITES_THE_LINE:\n        raise Refused(",
-     "    if False:\n        raise Refused(",
+     "    if proxy.get(\"proxyHeader\") != WRITES_THE_LINE:\n        raise Refused(f\"target TCP proxy {TARGET_PROXY}",
+     "    if False:\n        raise Refused(f\"target TCP proxy {TARGET_PROXY}",
      f"{T_MODULE}:ProxyHeaderTests.test_refuses_our_proxy_without_the_line_or_in_front_of_another_service"),
     ("the named proxy may front another service", B,
      '    if not isinstance(service, str) or not service.endswith(f"/global/backendServices/{BACKEND_SERVICE}"):',
@@ -928,9 +1287,25 @@ MUTATIONS = [
      '        print(f"balancer preroll check could not read production: {exc}", file=sys.stderr)\n        return 0',
      f"{T_MODULE}:PrerollTests.test_what_cannot_be_read_refuses_the_roll"),
     ("the preroll check reads the balancer with the setting off", B,
-     '        if mode == "off":\n            return 0\n        found',
-     '        if mode == "nothing":\n            return 0\n        found',
-     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_it_reads_the_setting_and_nothing_else"),
+     '        if mode == "off":\n            held = records_holding(address())\n            if not held:\n                return 0\n',
+     '        if mode == "nothing":\n            held = records_holding(address())\n            if not held:\n                return 0\n',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_it_reads_the_setting_and_the_canonical_records_and_nothing_else"),
+    ("with the setting off the preroll check passes a record that holds the address", B,
+     '            held = records_holding(address())\n            if not held:\n                return 0\n',
+     '            held = records_holding(address())\n            if True:\n                return 0\n',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ("a routing policy's addresses are not looked at", B,
+     '        if row is not None and address_value in record_ips(row):',
+     '        if row is not None and address_value in (row.get("rrdatas") or []):',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ("the preroll check looks at the canonical name only", B,
+     "records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS) -> list[str]:",
+     "records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS[:1]) -> list[str]:",
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ("a record list that is not a list holds nothing", RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = []\n',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ("tls on another port is accepted", DEPLOY,
      '  if [ "$mig_tls_port" != "-" ] && [ "$mig_tls_port" != "443" ]; then',
      "  if false; then",
@@ -956,9 +1331,33 @@ MUTATIONS = [
      '  echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2\n  mig_listing="[]"',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
     ("a read is not retried", DEPLOY,
-     "  for attempt in 1 2 3; do\n    if output=",
-     "  for attempt in 3; do\n    if output=",
+     '  for attempt in 1 2 3; do\n    # Every read here asks for a value',
+     '  for attempt in 3; do\n    # Every read here asks for a value',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
+    ("a JSON read is not retried", DEPLOY,
+     '  for attempt in 1 2 3; do\n    if "$@" >"$answer" 2>"$errors"',
+     '  for attempt in 3; do\n    if "$@" >"$answer" 2>"$errors"',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
+    ("an empty group listing is read", DEPLOY,
+     ' && output="$(cat "$answer")" && [[ "$output" == *[![:space:]]* ]] \\\n',
+     ' && output="$(cat "$answer")" \\\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a blank read is taken as the answer", DEPLOY,
+     '    if output="$("$@")" && [[ "$output" == *[![:space:]]* ]]; then\n',
+     '    if output="$("$@")"; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
+    ("a listing that could not reach a region is read", DEPLOY,
+     ']] \\\n        && ! grep -q -i -E \'did not succeed|unreachable|partial\' "$errors"; then\n',
+     ']]; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_the_round_7_reviewers_repros"),
+    ("the group listing asks every region", DEPLOY,
+     '    --regions="${REGION}" --filter="name=${MIG_NAME}" --format=json)"; then\n',
+     '    --filter="name=${MIG_NAME}" --format=json)"; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_the_round_8_reviewers_repros"),
+    ("a group the listing did not show is rolled", DEPLOY,
+     '  if [ "$mig_exists" != 1 ] || [ "$prerolled" != 1 ]; then\n',
+     '  if false; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_the_round_7_reviewers_repros"),
     # Autoscaled groups ------------------------------------------------------
     ("an autoscaled group is resized", DEPLOY,
      '  if [ "$mig_autoscaled" = 1 ]; then\n    # An autoscaled group\'s size',
@@ -1069,6 +1468,11 @@ MUTATIONS = [
      "      - name: Refuse only\n        timeout-minutes: 1\n        if: ${{ inputs.mode == 'only' }}\n"
      "        run: exit 1\n\n      - uses: actions/checkout",
      f"{T_RECONCILE}:WiringTests.test_the_mode_workflow_sets_every_value_alike_and_cannot_run_beside_a_rollout"),
+    ("a sentence that says only cannot be set comes back", R,
+     "  only   the balancer's address alone.\n",
+     # Split so that this file does not spell the sentence it puts back.
+     "  only   the balancer's address alone; `only` cannot be " "set yet.\n",
+     f"{T_RECONCILE}:WiringTests.test_no_doc_workflow_or_tool_says_only_cannot_be_set"),
     ("the mode workflow passes the old override", MODE,
      '--set-balancer-mode "${MODE}"',
      '--set-balancer-mode "${MODE}" --override-' 'only-blockers',
@@ -1192,95 +1596,280 @@ MUTATIONS = [
      "            healthy = [inst for inst in healthy if inst[\"name\"] not in leaving]",
      "            pass",
      f"{T_RECONCILE}:LeavingTests.test_a_leaving_instance_leaves_every_name_the_regional_one_included"),
-    ("every inventory group is read", R,
-     "    regions = sorted({inst[\"region\"] for inst, _ok in results if inst[\"region\"] in groups})",
-     "    regions = sorted(groups)",
+    ('every inventory group is read', R,
+     '    for region in sorted({inst["region"] for inst in instances if inst["region"] in groups}):',
+     '    for region in sorted(groups):',
      f"{T_RECONCILE}:LeavingTests.test_a_leaving_instance_leaves_every_name_the_regional_one_included"),
-    ("the groups are read with the setting off", R,
-     "    if balancer_mode != \"off\":\n        leaving_read = leaving_instances(results)",
-     "    if True:\n        leaving_read = leaving_instances(results)",
+    ('the groups are read with the setting off', R,
+     '    if balancer_mode != "off":\n'
+     '        listing = read_groups(',
+     '    if True:\n'
+     '        listing = read_groups(',
      f"{T_RECONCILE}:OffIsTheReconcilerFromBeforeTheBalancer.test_every_scenario_is_identical_and_touches_no_balancer"),
-    ("a recreated instance is leaving", B,
+    ('a recreated instance is leaving', B,
      'LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING"})',
      'LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING", "RECREATING"})',
-     f"{T_MODULE}:LeavingTests.test_deleting_and_abandoning_are_leaving_and_nothing_else_is"),
-    ("an instance with no action is not leaving", B,
-     "            if named is None or not isinstance(action, str) or not action:",
-     "            if named is None:",
-     f"{T_MODULE}:LeavingTests.test_an_answer_that_cannot_be_understood_is_never_nothing_leaving"),
+     f"{T_MODULE}:GroupMembersTests.test_each_instance_with_the_action_its_group_names"),
+    ('an instance with no action is listed', B,
+     '            actions.append(one_of(entry.get("currentAction"), KNOWN_ACTIONS))\n',
+     '            actions.append(entry.get("currentAction"))\n',
+     f"{T_MODULE}:GroupMembersTests.test_an_answer_that_cannot_be_understood_is_never_an_empty_group"),
     # The backup domains follow the withdrawal -----------------------------------
-    ("the withdrawal copies the source", SYNC,
-     "            kept = [ip for ip in current if ip != address]",
-     "            kept = [ip for ip in published if ip != address]",
+    ('the withdrawal copies the source', SYNC,
+     '        kept = [ip for ip in current if ip != address]\n',
+     '        kept = [ip for ip in published if ip != address]\n',
      f"{T_SYNC}:WithdrawalTests.test_it_never_adds_an_address_or_copies_the_source"),
-    ("the withdrawal changes nothing", SYNC,
-     "            if apply:\n                change_id = apply_alias(alias, kept)",
-     "            if False:\n                change_id = apply_alias(alias, kept)",
+    ('the withdrawal changes nothing', SYNC,
+     '        if not apply:\n'
+     '            return True\n',
+     '        if True:\n'
+     '            return True\n',
      f"{T_SYNC}:WithdrawalTests.test_after_a_failed_pass_the_address_leaves_every_backup_name_and_nothing_else_changes"),
-    ("a backup name that is the balancer alone is emptied", SYNC,
-     "            if not kept:\n                print(",
-     "            if False:\n                print(",
-     f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_is_left"),
-    ("a name whose source holds the address loses it", SYNC,
-     "    if address in published:\n        return",
-     "    if False:\n        return",
-     f"{T_SYNC}:WithdrawalTests.test_a_name_whose_source_holds_the_address_keeps_it"),
+    ('a backup name that is the balancer alone keeps it', SYNC,
+     '                kept, drained = union()\n',
+     '                kept, drained = [address], None\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attested_membership"),
+    ('a policy backup name that is the balancer alone gets the attested membership', SYNC,
+     '            if alias.source in POLICY_SOURCES:\n'
+     '                print(',
+     '            if False:\n'
+     '                print(',
+     f"{T_SYNC}:WithdrawalTests.test_a_policy_name_that_is_the_balancer_alone_never_gets_the_membership"),
+    ('a backup name left as the balancer alone passes the run', SYNC,
+     '            except NoMembership as exc:\n'
+     '                print(f"{alias.name} is the balancer\'s address alone; left in place: "\n'
+     '                      f"{balancer.redact(_text(exc), address)}", file=sys.stderr)\n'
+     '                return False\n',
+     '            except NoMembership as exc:\n'
+     '                print(f"{alias.name} is the balancer\'s address alone; left in place: "\n'
+     '                      f"{balancer.redact(_text(exc), address)}", file=sys.stderr)\n'
+     '                return True\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_is_left_when_nothing_can_stand_in"),
+    ("the withdrawal-only run never stands in for the balancer alone", SYNC,
+     "    return 0 if follow_withdrawal_everywhere(address, apply=apply, union=union) else 1",
+     "    return 0 if follow_withdrawal_everywhere(address, apply=apply) else 1",
+f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attested_membership"),
+    ('a refused copy never stands in for the balancer alone', SYNC,
+     '        withdrawn = follow_withdrawal_everywhere(address, apply=args.apply, union=union)',
+     '        withdrawn = follow_withdrawal_everywhere(address, apply=args.apply)',
+     f"{T_SYNC}:WithdrawalTests.test_a_refused_ordinary_source_still_gives_a_name_that_is_the_balancer_alone_the_membership"),
+    ('a name keeps the address while its source holds it', SYNC,
+     '    failed = False\n'
+     '    for alias in ALIASES:\n'
+     '        if alias.source != source:\n'
+     '            continue\n'
+     '        try:\n'
+     '            if not _withdraw_from(alias, address, apply=apply, union=union):\n',
+     '    if address in source_ips(source):\n'
+     '        return True\n'
+     '    failed = False\n'
+     '    for alias in ALIASES:\n'
+     '        if alias.source != source:\n'
+     '            continue\n'
+     '        try:\n'
+     '            if not _withdraw_from(alias, address, apply=apply, union=union):\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_name_loses_the_address_whatever_its_source_holds"),
     ("the withdrawal acts only under a published setting", SYNC,
-     "    _WITHDRAWAL_ADDRESS.append(address)\n",
-     "    _WITHDRAWAL_ADDRESS.append(address)\n    if balancer_view().address is None:\n        return 0\n",
+     "    union = _once(lambda: attested_membership(address))\n    return 0 if ",
+     "    if not any(\"balancer=\" in str(row) for row in _read_json_with_retries(\n"
+     "            [\"gcloud\", \"dns\", \"record-sets\", \"list\", \"--project\", PROJECT, \"--zone\", SOURCE_ZONE, \"--name\", balancer.STATE_RECORD, \"--type\", \"TXT\", \"--format=json\"])):\n"
+     "        return 0\n    union = _once(lambda: attested_membership(address))\n    return 0 if ",
      f"{T_SYNC}:WithdrawalTests.test_it_acts_in_every_setting_and_never_reads_the_setting"),
-    ("the withdrawal prints the address", SYNC,
-     "            print(f\"{alias.name} {balancer.redact(str(current), address)} -> \"",
-     "            print(f\"{alias.name} {current} -> \"",
+    ('the withdrawal prints the address', SYNC,
+     '        print(f"{alias.name} {balancer.redact(str(current), address)} -> "',
+     '        print(f"{alias.name} {current} -> "',
      f"{T_SYNC}:WithdrawalTests.test_after_a_failed_pass_the_address_leaves_every_backup_name_and_nothing_else_changes"),
+    ('the withdrawal writes unconditionally', SYNC,
+     '            change_id = apply_alias(alias, kept, decided_from=read)\n',
+     '            change_id = apply_alias(alias, kept)\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_in_between_is_never_undone"),
+    ("the withdrawal's change names only the new set", SYNC,
+     '            change_id = apply_alias(alias, kept, decided_from=read)\n',
+     '            change_id = apply_alias(alias, kept)\n',
+     f"{T_SYNC}:WithdrawalTests.test_its_change_holds_only_on_what_it_read"),
+    ('a refused withdrawal gives up at once', SYNC,
+     '            print(f"{balancer.redact(_text(exc), address)}; reading it again", file=sys.stderr)\n'
+     '            continue\n',
+     '            print(f"{balancer.redact(_text(exc), address)}; reading it again", file=sys.stderr)\n'
+     '            return False\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_in_between_is_never_undone"),
+    ('a name that keeps changing passes the run', SYNC,
+     '          "it may still hold the balancer\'s address", file=sys.stderr)\n'
+     '    return False\n'
+     '\n'
+     '\n'
+     'def withdrawal_only',
+     '          "it may still hold the balancer\'s address", file=sys.stderr)\n'
+     '    return True\n'
+     '\n'
+     '\n'
+     'def withdrawal_only',
+     f"{T_SYNC}:WithdrawalTests.test_a_name_that_keeps_changing_is_left_and_fails_the_run"),
+    ('the drains are read only before the first attempt', SYNC,
+     '        if drained is not None:\n'
+     '            try:\n'
+     '                check_drains(drained)',
+     '        if drained is not None and _attempt == 0:\n'
+     '            try:\n'
+     '                check_drains(drained)',
+     f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_reads_the_drains_again_before_each_attempt"),
+    ('a refused conditional change is not told from a failure', SYNC,
+     '        if conditional and "(InvalidChangeBatch)" in _text(exc):\n',
+     '        if False:\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_in_between_is_never_undone"),
+    ('a refused conditional deletion is a plain failure', SYNC,
+     '        if conditional and "(InvalidChangeBatch)" in _text(exc):\n',
+     '        if False:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_deletes_only_the_record_set_it_was_decided_from"),
+    ('the conditional change deletes nothing first', SYNC,
+     '        changes.append({"Action": "DELETE", "ResourceRecordSet": decided_from})\n',
+     '        pass\n',
+     f"{T_SYNC}:WithdrawalTests.test_its_change_holds_only_on_what_it_read"),
+    ('a deletion deletes a name that changed since it was decided', SYNC,
+     '        if conditional and _held(current) != _held(decided_from):\n',
+     '        if False:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_deletes_only_the_record_set_it_was_decided_from"),
+    ("a copy's deletion is not decided from what it read", SYNC,
+     '                                     else apply_alias(alias, ips, decided_from=read))\n',
+     '                                     else apply_alias(alias, ips))\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_deletes_only_the_record_set_it_was_decided_from"),
+    ('a policy record another writer changed is copied empty', SYNC,
+     '        if published and not kept:\n',
+     '        if False:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_record_that_changed_after_the_pass_is_not_copied_and_its_names_keep_what_they_hold"),
+    ('a policy record the pass published nothing in is refused', SYNC,
+     '        if published and not kept:\n',
+     '        if not kept:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_after_a_pass_that_published_nothing_in_it_its_names_are_deleted"),
+    ('an empty gcloud answer is an empty list', R,
+     '                if not (result.stdout and result.stdout.strip()):\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout)\n',
+     '                if False:\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout or "[]")\n',
+     f"{T_DNS}:GcloudReadTests.test_an_empty_answer_is_retried_and_never_read_as_an_empty_list"),
+    ('an empty gcloud answer under off says no record holds the balancer', R,
+     '                if not (result.stdout and result.stdout.strip()):\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout)\n',
+     '                if False:\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout or "[]")\n',
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held"),
+    ('an empty gcloud answer below the floor is skipped in silence', R,
+     '                if not (result.stdout and result.stdout.strip()):\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout)\n',
+     '                if False:\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout or "[]")\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
+    ('a record listing that is not a list is read as one', RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = [rows]\n',
+     f"{T_DNS}:GcloudReadTests.test_a_listing_that_is_not_a_list_of_record_sets_cannot_be_read"),
+    ('a listing that is not a list under off says no record holds the balancer', RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = []\n',
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held"),
+    ('a listing of something other than record sets is read', RULE,
+     '            raise ValueError("the answer holds an entry that is not a record set") from None\n',
+     '            continue\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
+    ('a membership whose time is not a number is read', B,
+     ' and math.isfinite(written)\n',
+     '\n',
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("an unlistable record's error names the address", B,
+     '        row = listed(zone, record, "A")\n',
+     '        try:\n            row = listed(zone, record, "A")\n'
+     '        except Unreadable as exc:\n            raise Unreadable(f"{exc} ({address_value})") from None\n',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ("an unreadable record's error says what the balancer read", B,
+     '        raise Unreadable(f"the {record_type} record {record} could not be read: {exc}") from None\n',
+     '        raise Unreadable(f"the {record_type} record {record} could not be read: {exc} ({rows})") from None\n',
+     f"{T_MODULE}:StrictReaderTests"),
+    ("an unreadable record's error says what the reconciler read", R,
+     '        raise RuntimeError(f"the {record_type} record {record} could not be read: {exc}") from None\n',
+     '        raise RuntimeError(f"the {record_type} record {record} could not be read: {exc} ({rows})") from None\n',
+     f"{T_DNS}:StrictReaderTests"),
+    ("a drain record's error says what it holds, to the balancer", B,
+     '    raise ValueError("unsupported drain record payload")\n',
+     '    raise ValueError(f"unsupported drain record payload {payload!r}")\n',
+     f"{T_MODULE}:StrictReaderTests"),
+    ("a drain record's error says what it holds, to the copy", B,
+     '    raise ValueError("unsupported drain record payload")\n',
+     '    raise ValueError(f"unsupported drain record payload {payload!r}")\n',
+     f"{T_ALIASES}:StrictReaderTests"),
+    ("a drain record's error says what it holds, to the reconciler", R,
+     '            f"{DRAIN_RECORD} has unsupported payload (not shown)"\n',
+     '            f"{DRAIN_RECORD} has unsupported payload {payload!r}"\n',
+     f"{T_DNS}:StrictReaderTests"),
+    ("an unreadable record's error says what the copy read", SYNC,
+     '        raise ValueError(f"the {record_type} record {record} could not be read: {exc}") from None\n',
+     '        raise ValueError(f"the {record_type} record {record} could not be read: {exc} ({rows})") from None\n',
+     f"{T_ALIASES}:StrictReaderTests"),
     ("a failed withdrawal prints the address", SYNC,
      "f\"balancer's address: {balancer.redact(_text(exc), address)}\"",
      "f\"balancer's address: {exc}\"",
-     f"{T_SYNC}:WithdrawalTests.test_a_source_that_cannot_be_read_leaves_its_names_and_fails"),
-    ("a copy that refuses its source leaves the address", SYNC,
-     "            follow_withdrawal_everywhere(view.address, apply=args.apply)\n",
-     "            pass\n",
+     f"{T_SYNC}:WithdrawalTests.test_a_source_whose_names_cannot_be_followed_does_not_stop_the_others"),
+    ('a copy that refuses its source leaves the address', SYNC,
+     '        withdrawn = follow_withdrawal_everywhere(address, apply=args.apply, union=union)',
+     '        withdrawn = True',
      f"{T_SYNC}:WithdrawalTests.test_a_copy_that_refuses_its_source_still_follows_the_withdrawal"),
-    ("a copy that refuses its source follows only that source", SYNC,
-     "            follow_withdrawal_everywhere(view.address, apply=args.apply)\n",
-     "            follow_withdrawal(alias.source, view.address, apply=args.apply)\n",
-     f"{T_SYNC}:WithdrawalTests.test_a_copy_that_refuses_its_source_still_follows_the_withdrawal"),
-    ("a refusal at the first source follows only that source", SYNC,
-     "            follow_withdrawal_everywhere(view.address, apply=args.apply)\n",
-     "            follow_withdrawal(alias.source, view.address, apply=args.apply)\n",
+    ('a copy that refuses its source follows only the canonical record', SYNC,
+     '        withdrawn = follow_withdrawal_everywhere(address, apply=args.apply, union=union)',
+     '        withdrawn = follow_withdrawal(SOURCE_RECORD, address, apply=args.apply, union=union)',
      f"{T_SYNC}:WithdrawalTests.test_a_refusal_at_any_source_follows_every_source"),
-    ("a refusal that cannot read the address says nothing", SYNC,
-     "        elif view is not None and not view.printable:\n            print(ADDRESS_UNREAD, file=sys.stderr)\n",
-     "        elif False:\n            print(ADDRESS_UNREAD, file=sys.stderr)\n",
+    ('a refusal at any source follows only the last source', SYNC,
+     '        withdrawn = follow_withdrawal_everywhere(address, apply=args.apply, union=union)',
+     '        withdrawn = follow_withdrawal(ALIASES[-1].source, address, apply=args.apply, union=union)',
+     f"{T_SYNC}:WithdrawalTests.test_a_refusal_at_any_source_follows_every_source"),
+    ('a refusal that cannot read the address says nothing', SYNC,
+     '    elif view is not None and not view.printable:\n'
+     '        print(ADDRESS_UNREAD, file=sys.stderr)',
+     '    elif False:\n'
+     '        print(ADDRESS_UNREAD, file=sys.stderr)',
      f"{T_SYNC}:WithdrawalTests.test_a_refusal_that_cannot_read_the_address_fails_and_says_so"),
-    ("a copy that fails any other way leaves the address", SYNC,
-     "    except BaseException:\n        # Stopped part way",
-     "    except ValueError:\n        # Stopped part way",
-     f"{T_ALIASES}:AnyFailedCopyFollowsTheWithdrawalTests.test_every_failure_withdraws_the_balancer_from_every_backup_name_and_off_is_unchanged"),
-    ("a cancelled copy leaves the address", SYNC,
-     "    except BaseException:\n        # Stopped part way",
-     "    except Exception:\n        # Stopped part way",
-     f"{T_ALIASES}:AnyFailedCopyFollowsTheWithdrawalTests.test_every_failure_withdraws_the_balancer_from_every_backup_name_and_off_is_unchanged"),
+    ('a source that fails any other way stops the copy', SYNC,
+     '            except Exception as exc:  # noqa: BLE001 - one source never stops the others\n'
+     '                failures.append(exc)',
+     '            except Exception as exc:  # noqa: BLE001 - one source never stops the others\n'
+     '                raise',
+     f"{T_SYNC}:WithdrawalTests.test_a_refused_source_does_not_keep_the_sources_after_it_from_being_copied"),
+    ('a cancelled copy leaves the address', SYNC,
+     '    except BaseException as exc:\n'
+     '        # A cancellation (KeyboardInterrupt, SystemExit) part way',
+     '    except Exception as exc:\n'
+     '        # A cancellation (KeyboardInterrupt, SystemExit) part way',
+     f"{T_ALIASES}:AnyFailedCopyFollowsTheWithdrawalTests.test_every_failure_withdraws_the_balancer_from_every_backup_name_in_every_setting"),
     ("a failed command's traceback prints its change batch", SYNC,
      "            f\"{operation} failed with exit {exc.returncode}: {detail}\"\n        ) from None",
      "            f\"{operation} failed with exit {exc.returncode}: {detail}\"\n        ) from exc",
-     f"{T_ALIASES}:Route53AliasSyncTests.test_command_failure_reports_stderr"),
-    ("the copy's way back to off prints the address", SYNC,
-     "not set(current) <= set(ips):\n        return _UNPRINTABLE\n",
-     "not set(current) <= set(ips):\n        return view\n",
-     f"{T_ALIASES}:OffNeverPrintsTheBalancerTests.test_the_way_back_prints_counts_and_reads_only_the_address"),
-    ("the copy's off counts cover a name that only gains addresses", SYNC,
-     "    if view.address is None and view.printable and ips and not set(current) <= set(ips):",
-     "    if view.address is None and view.printable:",
-     f"{T_SYNC}:TodaysCopyTests.test_every_scenario_is_todays"),
+     f"{T_ALIASES}:FailedCommandTracebackTests.test_a_failed_write_never_prints_its_change_batch"),
     ("one source that cannot be followed stops the others", SYNC,
      "            failed = True\n            print(f\"the backup names copied from {source}",
      "            raise\n            print(f\"the backup names copied from {source}",
-     f"{T_SYNC}:WithdrawalTests.test_a_source_that_cannot_be_read_leaves_its_names_and_fails"),
-    ("a refused copy looks at the backups with the setting off", SYNC,
-     "        if view is not None and view.address is not None:\n            follow_withdrawal_everywhere(",
-     "        if view is not None:\n            follow_withdrawal_everywhere(",
-     f"{T_SYNC}:TodaysCopyTests.test_every_scenario_is_todays"),
+     f"{T_SYNC}:WithdrawalTests.test_a_source_whose_names_cannot_be_followed_does_not_stop_the_others"),
+    ('a refusal with the address unreadable follows a withdrawal of no address', SYNC,
+     '    if view is not None and view.address is not None:\n'
+     '        address = view.address\n',
+     '    if view is not None:\n'
+     '        address = view.address\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_refusal_that_cannot_read_the_address_fails_and_says_so"),
     ("one backup name that cannot be followed stops its siblings", SYNC,
      "            failed = True\n            print(f\"{alias.name} could not be read or changed",
      "            raise\n            print(f\"{alias.name} could not be read or changed",
@@ -1292,8 +1881,8 @@ MUTATIONS = [
      f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
      "test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run"),
     ("a source whose backup names failed passes the run", SYNC,
-     "            if not follow_withdrawal(source, address, apply=apply):\n                failed = True",
-     "            follow_withdrawal(source, address, apply=apply)",
+     "            if not follow_withdrawal(source, address, apply=apply, union=union):\n                failed = True",
+     "            follow_withdrawal(source, address, apply=apply, union=union)",
      f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
      "test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run"),
     ("a backup name that cannot be followed prints the address", SYNC,
@@ -1317,37 +1906,40 @@ MUTATIONS = [
      "    printed = _printed(exc)\n    if _redact(printed, address) == printed:",
      "    printed = str(exc)\n    if _redact(printed, address) == printed:",
      f"{T_ALIASES}:RaisedAgainRedactedTests.test_a_chained_exception_that_names_the_address_is_not_printed"),
-    ("one backup name that fails in an unforeseen way stops its siblings", SYNC,
-     "        except Exception as exc:  # noqa: BLE001 - one name never stops its siblings",
-     "        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:",
-     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
-     "test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run"),
-    ("a backup name whose CLI cannot start or finish stops its siblings", SYNC,
-     "        except Exception as exc:  # noqa: BLE001 - one name never stops its siblings",
-     "        except (RuntimeError, ValueError) as exc:",
-     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
-     "test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run"),
-    ("one source that fails in an unforeseen way stops the others", SYNC,
-     "        except Exception as exc:  # noqa: BLE001 - one source never stops the others",
-     "        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:",
-     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
-     "test_a_source_that_fails_in_any_way_leaves_the_other_sources_withdrawn"),
+    ('one backup name that fails in an unforeseen way stops its siblings', SYNC,
+     '        except Exception as exc:  # noqa: BLE001 - one name never stops its siblings\n'
+     '            failed = True',
+     '        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:\n'
+     '            failed = True',
+     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests.test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run"),
+    ('a backup name whose CLI cannot start or finish stops its siblings', SYNC,
+     '        except Exception as exc:  # noqa: BLE001 - one name never stops its siblings\n'
+     '            failed = True',
+     '        except (RuntimeError, ValueError) as exc:\n'
+     '            failed = True',
+     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests.test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run"),
+    ('one source that fails in an unforeseen way stops the others', SYNC,
+     '        except Exception as exc:  # noqa: BLE001 - one source never stops the others\n'
+     '            failed = True',
+     '        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:\n'
+     '            failed = True',
+     f"{T_SYNC}:WithdrawalTests.test_a_source_whose_names_cannot_be_followed_does_not_stop_the_others"),
+    # The copy withdraws outside any handler, so a cancellation there carries
+    # no failure to redact; one while a failure is reported carries it.
     ("a cancelled withdrawal prints the copy's failure", SYNC,
      "    except BaseException as exc:\n        stopped = exc\n",
      "    except Exception as exc:\n        stopped = exc\n",
-     f"{T_ALIASES}:RaisedAgainRedactedTests.test_a_cancellation_during_the_withdrawal_is_raised_redacted"),
+     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
+     "test_a_cancellation_while_a_failure_is_reported_is_raised_redacted"),
     ("a redacted cancellation loses its exit status", SYNC,
      "        replacement = type(exc)(message) if message != text else type(exc)(*exc.args)",
      "        replacement = type(exc)(message)",
-     f"{T_ALIASES}:RaisedAgainRedactedTests.test_a_cancellation_during_the_withdrawal_is_raised_redacted"),
+     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
+     "test_a_cancellation_while_a_failure_is_reported_is_raised_redacted"),
     ("an unreadable address re-raises the failure in clear", SYNC,
      "        raised = without_address(stopped, _redaction())\n",
      "        raised = without_address(stopped, _redaction()) if not _VIEW or _VIEW[0].printable else stopped\n",
      f"{T_ALIASES}:RaisedAgainRedactedTests.test_with_the_address_unreadable_every_address_in_the_failure_is_redacted"),
-    ("off redacts every address, not the balancer's", SYNC,
-     "        return _VIEW[0].address or _VIEW[0].redact_only\n",
-     "        return _VIEW[0].address\n",
-     f"{T_ALIASES}:RaisedAgainRedactedTests.test_with_the_setting_off_a_failure_that_does_not_name_it_is_raised_as_it_is"),
     ("a kind that cannot be made from a message stops the redaction", SYNC,
      "        replacement = RuntimeError(message)\n",
      "        raise\n",
@@ -1367,12 +1959,14 @@ MUTATIONS = [
      "        raised = without_address(stopped, _redaction()) if not _WITHDRAWAL_ADDRESS else stopped\n",
      f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests.test_a_cancellation_while_a_failure_is_reported_is_raised_redacted"),
     ("a cancellation during the withdrawal ends as the copy's failure", SYNC,
-     "            follow_withdrawal_everywhere(view.address, apply=args.apply)\n",
-     "            try:\n                follow_withdrawal_everywhere(view.address, apply=args.apply)\n            except BaseException:\n                pass\n",
+     "        withdrawn = follow_withdrawal_everywhere(address, apply=args.apply, union=union)\n",
+     "        try:\n            withdrawn = follow_withdrawal_everywhere(address, apply=args.apply, union=union)\n"
+     "        except BaseException:\n            withdrawn = False\n",
      f"{T_ALIASES}:RaisedAgainRedactedTests.test_a_cancellation_during_the_withdrawal_is_raised_redacted"),
     ("--withdrawal-only turns a cancellation that names no address into a failed run", SYNC,
-     "    return 0 if follow_withdrawal_everywhere(address, apply=apply) else 1\n",
-     "    try:\n        return 0 if follow_withdrawal_everywhere(address, apply=apply) else 1\n    except BaseException:\n        return 1\n",
+     "    return 0 if follow_withdrawal_everywhere(address, apply=apply, union=union) else 1\n",
+     "    try:\n        return 0 if follow_withdrawal_everywhere(address, apply=apply, union=union) else 1\n"
+     "    except BaseException:\n        return 1\n",
      f"{T_ALIASES}:RaisedAgainRedactedTests.test_a_cancelled_withdrawal_only_that_names_no_address_is_raised_as_it_is"),
     ("a name whose failure cannot be put into words stops its siblings", SYNC,
      "could not be read or changed: {balancer.redact(_text(exc), address)}; \"",
@@ -1382,8 +1976,7 @@ MUTATIONS = [
     ("a source whose failure cannot be put into words stops the others", SYNC,
      "f\"balancer's address: {balancer.redact(_text(exc), address)}\"",
      "f\"balancer's address: {balancer.redact(str(exc), address)}\"",
-     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
-     "test_a_source_that_fails_in_any_way_leaves_the_other_sources_withdrawn"),
+     f"{T_SYNC}:WithdrawalTests.test_a_source_whose_names_cannot_be_followed_does_not_stop_the_others"),
     ("a failure that cannot be put into words stops its redaction", SYNC,
      "    text = _text(exc)\n",
      "    text = str(exc)\n",
@@ -1404,25 +1997,39 @@ MUTATIONS = [
      "        if not spans or start >= spans[-1][1]:\n            spans.append([start, end])\n",
      f"{T_ALIASES}:RaisedAgainRedactedTests."
      "test_with_the_address_unreadable_an_address_next_to_digits_or_dots_is_redacted_whole"),
-    ("a failed pass copies to the backup domains", LIB,
-     "  follow_backup_dns_withdrawal\n  return \"${status}\"",
-     "  python3 tools/sync-route53-api-aliases.py --apply\n  return \"${status}\"",
+    ('a failed pass copies to the backup domains', LIB,
+     '  else\n'
+     '    follow_backup_dns_withdrawal\n'
+     '  fi\n',
+     '  else\n'
+     '    python3 tools/sync-route53-api-aliases.py --apply\n'
+     '  fi\n',
      f"{T_OFF}:FailedPassTests.test_the_primary_steps_follow_and_keep_the_passes_status"),
-    ("a failed pass copies nothing and follows nothing", LIB,
-     "  follow_backup_dns_withdrawal\n  return \"${status}\"",
-     "  return \"${status}\"",
+    ('a failed pass copies nothing and follows nothing', LIB,
+     '  else\n'
+     '    follow_backup_dns_withdrawal\n'
+     '  fi\n',
+     '  else\n'
+     '    :\n'
+     '  fi\n',
      f"{T_SYNC}:CallerTests.test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure"),
-    ("a copy that fails after a pass that succeeded is not followed", LIB,
-     "    if [ \"${copied}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n      return \"${copied}\"\n",
-     "    if [ \"${copied}\" -ne 0 ]; then\n      return \"${copied}\"\n",
+    ('a copy that fails after a pass that succeeded is not followed', LIB,
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      status="${copied}"\n',
      f"{T_OFF}:FailedPassTests.test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_and_keeps_its_status"),
-    ("a copy that fails is not followed in the workflows", LIB,
-     "    if [ \"${copied}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n      return \"${copied}\"\n",
-     "    if [ \"${copied}\" -ne 0 ]; then\n      return \"${copied}\"\n",
+    ('a copy that fails is not followed in the workflows', LIB,
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      status="${copied}"\n',
      f"{T_SYNC}:CallerTests.test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_by_the_withdrawal"),
     ("a copy that fails after a pass that succeeded passes", LIB,
-     "      follow_backup_dns_withdrawal\n      return \"${copied}\"",
-     "      follow_backup_dns_withdrawal\n      return 0",
+     "      follow_backup_dns_withdrawal\n      status=\"${copied}\"",
+     "      follow_backup_dns_withdrawal\n      status=0",
      f"{T_OFF}:FailedPassTests.test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_and_keeps_its_status"),
     ("a copy that fails after a pass that succeeded fails with the withdrawal's status", LIB,
      "    if [ \"${copied}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n",
@@ -1437,13 +2044,21 @@ MUTATIONS = [
      "  if [ \"${status}\" -eq 0 ] || [ \"${status}\" -eq \"${RECONCILE_MEMBERSHIP_FAILED_STATUS}\" ]; then\n",
      "  if [ \"${status}\" -eq 0 ]; then\n",
      f"{T_SYNC}:CallerTests.test_entering_only_refuses_a_membership_only_failure"),
-    ("a membership-only failure passes entering only after the copy", LIB,
-     "      return \"${copied}\"\n    fi\n    return \"${status}\"\n",
-     "      return \"${copied}\"\n    fi\n    return 0\n",
+    ('a membership-only failure passes entering only after the copy', LIB,
+     '      status="${copied}"\n'
+     '    fi\n'
+     '  else\n',
+     '      status="${copied}"\n'
+     '    else\n'
+     '      status=0\n'
+     '    fi\n'
+     '  else\n',
      f"{T_SYNC}:CallerTests.test_entering_only_refuses_a_membership_only_failure"),
-    ("a membership-only failure stops a rollout step", LIB,
-     "    return 0\n  fi\n  return \"${status}\"\n}",
-     "    return \"${status}\"\n  fi\n  return \"${status}\"\n}",
+    ('a membership-only failure stops a rollout step', LIB,
+     '    echo "::warning::the gateway membership records were not all reconciled (the reconciler\'s ERROR lines say why); every name customers resolve was, so this goes on" >&2\n'
+     '    return 0\n',
+     '    echo "::warning::the gateway membership records were not all reconciled (the reconciler\'s ERROR lines say why); every name customers resolve was, so this goes on" >&2\n'
+     '    return "${status}"\n',
      f"{T_OFF}:MembershipFailureTests.test_a_rollout_step_copies_and_goes_on"),
     ("every failed pass is a warning", LIB,
      "  if [ \"${status}\" -eq \"${RECONCILE_MEMBERSHIP_FAILED_STATUS}\" ] && \\\n",
@@ -1489,10 +2104,24 @@ MUTATIONS = [
      "              reconcile_dns_pass\n              exit 0\n",
      "              uv run --script tools/reconcile-enclave-dns.py --apply\n              exit 0\n",
      f"{T_OFF}:MembershipFailureTests.test_the_rollouts_passes_that_copy_nothing_go_on"),
-    ("a failed pass passes", LIB,
-     "  follow_backup_dns_withdrawal\n  return \"${status}\"",
-     "  follow_backup_dns_withdrawal\n  return 0",
+    ('a failed pass passes', LIB,
+     '  return "${status}"\n'
+     '}\n'
+     '\n'
+     '# The one caller that has always gone on',
+     '  return 0\n'
+     '}\n'
+     '\n'
+     '# The one caller that has always gone on',
      f"{T_OFF}:FailedPassTests.test_the_primary_steps_follow_and_keep_the_passes_status"),
+    ('a missing membership after the drain lets the roll go on', LIB,
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ] && [ "${1-}" = draining ]; then',
+     '  if false; then',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("the roll's drain step is not the draining one", SECONDARY,
+     'rollout_step reconcile_dns draining\n',
+     'rollout_step reconcile_dns\n',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
     ("the five-minute workflow copies straight after its pass", SCHEDULED,
      "          source tools/enclave-rollout-drain-lib.sh\n          reconcile_and_copy_backup_dns\n",
      "          " + PAIR,
@@ -1505,34 +2134,188 @@ MUTATIONS = [
      "          reconcile_and_copy_backup_dns\n          bash tools/wait-canonical-drained.sh us-central1\n",
      "          " + PAIR + "          bash tools/wait-canonical-drained.sh us-central1\n",
      f"{T_OFF}:FailedPassTests.test_the_primary_steps_follow_and_keep_the_passes_status"),
-    ("a secondary roll copies straight after its pass", SECONDARY,
-     "      reconcile_and_copy_backup_dns_going_on\n",
-     "      uv run --script tools/reconcile-enclave-dns.py --apply\n    python3 tools/sync-route53-api-aliases.py --apply\n",
+    ('a secondary roll copies straight after its pass', SECONDARY,
+     '      reconcile_and_copy_backup_dns_going_on "${mode}"\n',
+     '      uv run --script tools/reconcile-enclave-dns.py --apply\n'
+     '    python3 tools/sync-route53-api-aliases.py --apply\n',
      f"{T_SYNC}:CallerTests.test_every_reconcile_before_a_copy_goes_through_the_shared_function"),
-    ("a secondary roll fails on a failed pass", SECONDARY,
-     "      reconcile_and_copy_backup_dns_going_on\n",
-     "      reconcile_and_copy_backup_dns\n",
+    ('a secondary roll fails on a failed pass', SECONDARY,
+     '      reconcile_and_copy_backup_dns_going_on "${mode}"\n',
+     '      reconcile_and_copy_backup_dns\n',
      f"{T_OFF}:FailedPassTests.test_a_secondary_roll_goes_on_after_a_failed_pass_as_it_always_did"),
     ("a going-on pass stops at a failed pass", LIB,
      "  uv run --script tools/reconcile-enclave-dns.py --apply || true\n",
      "  uv run --script tools/reconcile-enclave-dns.py --apply || return\n",
      f"{T_OFF}:FailedPassTests.test_a_secondary_roll_goes_on_after_a_failed_pass_as_it_always_did"),
     ("a going-on pass only withdraws after a failure", LIB,
-     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply\n}",
-     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only\n}",
+     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply || status=$?\n",
+     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only || status=$?\n",
      f"{T_OFF}:FailedPassTests.test_a_secondary_roll_goes_on_after_a_failed_pass_as_it_always_did"),
     ("a going-on pass ignores a failed copy", LIB,
-     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply\n}",
-     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply || true\n}",
+     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply || status=$?\n",
+     "|| true\n  python3 tools/sync-route53-api-aliases.py --apply || true\n",
      f"{T_OFF}:FailedPassTests.test_a_secondary_roll_fails_where_it_failed_before"),
     ("a failed recovery does not follow the withdrawal", RECOVER,
-     "    with_wave_dns_lock follow_backup_dns_withdrawal || true\n",
+     "    with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true\n",
      "",
      f"{T_OFF}:FailedPassTests.test_a_recovery_that_fails_follows_on_its_way_out"),
     ("the stockout drain copies straight after its pass", STOCKOUT,
      "          reconcile_and_copy_backup_dns\n          bash tools/wait-canonical-drained.sh",
      "          " + PAIR + "          bash tools/wait-canonical-drained.sh",
      f"{T_SYNC}:CallerTests.test_the_stockout_drain_follows_and_its_final_pass_always_copies"),
+    # Round 3: the floor under the B7 emergency, the handover file, the copy's status
+    ("below the floor only in the emergency keeps the balancer alone quietly", R,
+     "    if mode == \"only\" and not (verdict is not None and verdict.emergency):\n",
+     "    if mode == \"only\":\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_only_in_the_emergency_reports_the_balancer_alone"),
+    ("below the floor the emergency loses its own status", R,
+     "                    sys.exit(BALANCER_EMERGENCY_STATUS)\n",
+     "                    pass\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_emergency_takes_the_address_out_too"),
+    ("below the floor the emergency releases the lease as succeeded", R,
+     "                    sys.exit(BALANCER_EMERGENCY_STATUS)\n",
+     "                    return BALANCER_EMERGENCY_STATUS\n",
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_emergency_takes_the_address_out_too"),
+    ('a membership of the version before is read', B,
+     '    if isinstance(version, bool) or version != MEMBERSHIP_VERSION:',
+     '    if isinstance(version, bool) or version not in (1, MEMBERSHIP_VERSION):',
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("a membership that is no plain file is opened and read", B,
+     "        if not stat.S_ISREG(found.st_mode):\n"
+     "            raise ValueError(\"the attested membership file is not a plain file\")\n",
+     "",
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("a membership of any size is read", B,
+     "        if len(raw) > MEMBERSHIP_MAX_BYTES:\n            raise",
+     "        if False:\n            raise",
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("a membership is written through a name left for it", B,
+     "    descriptor, temporary = tempfile.mkstemp(prefix=f\".{path.name}.\", suffix=\".tmp\", dir=path.parent)\n",
+     "    temporary = str(path.with_name(f\"{path.name}.{os.getpid()}.tmp\"))\n"
+     "    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n",
+     f"{T_MODULE}:MembershipTests.test_a_write_leaves_nothing_behind_and_follows_no_name_left_for_it"),
+    ("a drain listing that is not a list reads as no drains", RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = []\n',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
+    ("a drain record without a list of values reads as no drains", RULE,
+     '            raise ValueError("it has no list of values") from None',
+     '            return None',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
+    ("a drain record the copy cannot read reads as no drains", SYNC,
+     '    row = listed_source(balancer.STATE_RECORD, "TXT")\n',
+     '    try:\n        row = listed_source(balancer.STATE_RECORD, "TXT")\n    except ValueError:\n        row = None\n',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
+    ('a missing membership fails the copy as any other failure does', SYNC,
+     '            if withdrawn and not delegation_failed:\n'
+     '                print("nothing more is copied',
+     '            if False:\n'
+     '                print("nothing more is copied',
+     f"{T_ALIASES}:OffLeavesTheBalancerOutTests.test_the_balancer_alone_under_off_is_refused_and_withdrawn"),
+    ('a missing membership has its own status though the withdrawal failed', SYNC,
+     '            if withdrawn and not delegation_failed:\n'
+     '                print("nothing more is copied',
+     '            if not delegation_failed:\n'
+     '                print("nothing more is copied',
+     f"{T_ALIASES}:OffLeavesTheBalancerOutTests.test_only_a_missing_membership_alone_has_its_own_status"),
+    ('a missing membership has its own status though a delegation failed', SYNC,
+     '            if withdrawn and not delegation_failed:\n'
+     '                print("nothing more is copied',
+     '            if withdrawn:\n'
+     '                print("nothing more is copied',
+     f"{T_ALIASES}:OffLeavesTheBalancerOutTests.test_only_a_missing_membership_alone_has_its_own_status"),
+    ("every failed copy has the missing membership's status", SYNC,
+     '        if first is None:\n'
+     '            # Only sources',
+     '        if True:\n'
+     '            # Only sources',
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_that_refuses_its_source_still_follows_the_withdrawal"),
+    ('a going-on pass fails on a missing membership', LIB,
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ]; then\n',
+     '  if false; then\n',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ('a going-on pass ignores every failed copy', LIB,
+     'and the roll goes on" >&2\n'
+     '    return 0\n'
+     '  fi\n'
+     '  return "${status}"\n'
+     '}',
+     'and the roll goes on" >&2\n'
+     '    return 0\n'
+     '  fi\n'
+     '  return 0\n'
+     '}',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("a going-on roll takes the reconciler's membership status for the copy's", LIB,
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ]; then\n',
+     '  if [ "${status}" -eq "${RECONCILE_MEMBERSHIP_FAILED_STATUS}" ]; then\n',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("the draining step takes the reconciler's membership status for the copy's", LIB,
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ] && [ "${1-}" = draining ]; then',
+     '  if [ "${status}" -eq "${RECONCILE_MEMBERSHIP_FAILED_STATUS}" ] && [ "${1-}" = draining ]; then',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("the copy's own status is the reconciler's membership status", LIB,
+     '\n'
+     'COPY_NOTHING_HANDED_OVER_STATUS=5\n',
+     '\n'
+     'COPY_NOTHING_HANDED_OVER_STATUS=4\n',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("the copy exits with the reconciler's membership status", SYNC,
+     'NOTHING_HANDED_OVER_STATUS = 5\n',
+     'NOTHING_HANDED_OVER_STATUS = 4\n',
+     f"{T_SYNC}:CallerTests.test_the_copys_own_status_is_never_a_reconcile_passs"),
+    ('a copy that found nothing handed over passes the step', LIB,
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     '    if [ "${copied}" -ne 0 ] && [ "${copied}" -ne "${COPY_NOTHING_HANDED_OVER_STATUS}" ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     f"{T_SYNC}:CallerTests.test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure"),
+    ('the membership takes a partial read of the groups for a whole one', R,
+     '        if not listing.unread:\n'
+     '            leaving_read = leaving\n',
+     '        if True:\n'
+     '            leaving_read = leaving\n',
+     f"{T_RECONCILE}:MembershipTests.test_a_region_without_canonical_traffic_never_keeps_the_membership_from_being_written"),
+    ('the membership reads the groups again after a whole read', R,
+     '        if not listing.unread:\n'
+     '            leaving_read = leaving\n',
+     '        if False:\n'
+     '            leaving_read = leaving\n',
+     f"{T_RECONCILE}:MembershipTests.test_after_a_whole_read_of_the_groups_the_membership_reads_none_again"),
+    ('a group that could not be read is not counted as unread', R,
+     '            unread.add(region)\n',
+     '            pass\n',
+     f"{T_RECONCILE}:MembershipTests.test_a_region_without_canonical_traffic_never_keeps_the_membership_from_being_written"),
+    ("the leaving read is not bounded by the membership's deadline", B,
+     '        members = group_members(region, group, deadline=deadline)\n',
+     '        members = group_members(region, group)\n',
+     f"{T_MODULE}:ReadTests.test_a_read_with_a_deadline_never_runs_past_it"),
+    ("a group's read is not bounded by its deadline", B,
+     '        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],\n'
+     '        deadline=deadline,\n'
+     '    )\n'
+     '    if not isinstance(listed, list):\n',
+     '        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],\n'
+     '    )\n'
+     '    if not isinstance(listed, list):\n',
+     f"{T_MODULE}:ReadTests.test_a_read_with_a_deadline_never_runs_past_it"),
+    ("a recovery's pass and its copy take the wave's lock apart", RECOVER,
+     "  with_wave_dns_lock reconcile_gcp_dns_and_sync_backup_dns_unlocked \"$@\"\n",
+     "  reconcile_gcp_dns || return $?\n"
+     "  with_wave_dns_lock python3 tools/sync-route53-api-aliases.py --apply || echo \"$1\" >&2\n",
+     f"{T_RECOVER}:RecoverGCPRegionTests.test_in_a_wave_a_pass_and_the_copy_after_it_hold_the_lock_together"),
+    ("a failed recovery's pass and withdrawal take the wave's lock apart", RECOVER,
+     "    with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true\n",
+     "    reconcile_gcp_dns >/dev/null 2>&1 || true\n    with_wave_dns_lock follow_backup_dns_withdrawal || true\n",
+     f"{T_RECOVER}:RecoverGCPRegionTests.test_in_a_wave_a_pass_and_the_copy_after_it_hold_the_lock_together"),
+    ("a recovery's failed pass is copied after anyway", RECOVER,
+     '  reconcile_gcp_dns_unlocked || status=$?\n'
+     '  if [ "${status}" -eq 0 ]; then',
+     '  reconcile_gcp_dns_unlocked || true\n'
+     '  if [ "${status}" -eq 0 ]; then',
+     f"{T_OFF}:FailedPassTests.test_a_recovery_that_fails_follows_on_its_way_out"),
     # The readiness check before the setting can stand -----------------------------
     ("a pass publishes under the liveness check", R,
      "        if not balancer.health_check_requires_readiness(service):\n            reasons.append(READINESS_REFUSAL)",
@@ -1610,14 +2393,704 @@ MUTATIONS = [
      "replace_dns_record(zone, desired, conflict_rereads=0)",
      "replace_dns_record(zone, desired)",
      f"{T_DNS}:MembershipRecordTests.test_a_conflict_on_a_membership_write_is_one_change_request_an_attempt"),
+    # Round 8: each address field of a GEO item read by itself, no whitespace
+    # around an address, VM names by zone, a CNAME's TTL, capacities from 0
+    # to 1, named ports by name and port, record sets compared as Route 53 does
+    ("a GEO item's null targets beside rrdatas read as none", RULE,
+     '        if "healthCheckedTargets" in item:\n            targets = item["healthCheckedTargets"]\n',
+     '        if item.get("healthCheckedTargets") is not None:\n            targets = item["healthCheckedTargets"]\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item's empty endpoints beside rrdatas read as none", RULE,
+     '            values += _values(targets["externalEndpoints"])\n',
+     '            values += _values(targets["externalEndpoints"]) if targets["externalEndpoints"] else []\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item's empty rrdatas beside endpoints read as none", RULE,
+     '            values += _values(item["rrdatas"])\n',
+     '            values += _values(item["rrdatas"]) if item["rrdatas"] else []\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item's targets without endpoints beside rrdatas read as none", RULE,
+     '                    or set(targets) - {"externalEndpoints", "kind"}\n'
+     '                    or "externalEndpoints" not in targets):\n'
+     '                raise ValueError("invalid GEO external endpoints")\n'
+     '            values += _values(targets["externalEndpoints"])\n',
+     '                    or set(targets) - {"externalEndpoints", "kind"}):\n'
+     '                raise ValueError("invalid GEO external endpoints")\n'
+     '            values += (_values(targets["externalEndpoints"]) if "externalEndpoints" in targets else [])\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO item without either address field reads as none", RULE,
+     '        if "healthCheckedTargets" not in item and "rrdatas" not in item:\n'
+     '            raise ValueError("missing GEO targets")\n',
+     '',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO record's rrdatas of its own are not looked at", RULE,
+     '    if "rrdatas" in record:\n'
+     '        raise ValueError("a record with a routing policy lists rrdatas of its own")\n',
+     '',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("an address with whitespace around it is read", RULE,
+     '    if any(address != address.strip() for address in addresses):\n',
+     '    if False:\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a static record's addresses are read with whitespace around them", RULE,
+     '        return _bare(_values(record.get("rrdatas")))\n',
+     '        return _values(record.get("rrdatas"))\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a GEO record's addresses are read with whitespace around them", RULE,
+     '    return _bare(addresses)\n',
+     '    return addresses\n',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("a listed A record's addresses are not looked at for whitespace", RULE,
+     '        if record_type == "A":\n'
+     '            # Raises for an address with whitespace around it.\n'
+     '            record_ips(record)\n',
+     '',
+     f"{T_DNS}:StrictReaderTests.test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent"),
+    ("an instance name is unique over every zone", R,
+     '        unique(places)\n',
+     '        unique(name for _zone, name in places)\n',
+     f"{T_DNS}:StrictReaderTests.test_an_instance_listing_that_says_nothing_is_not_an_empty_fleet"),
+    ("a CNAME's negative TTL is written", R,
+     ' or cname_ttl < 0:\n',
+     ':\n',
+     f"{T_DNS}:StrictReaderTests.test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten"),
+    ("a CNAME's TTL of 0 becomes TTL", R,
+     '    cname_ttl = cname.get("ttl", TTL)\n',
+     '    cname_ttl = cname.get("ttl") or TTL\n',
+     f"{T_DNS}:StrictReaderTests.test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten"),
+    ("a capacity above 1 is read", B,
+     ' or not 0 <= raw <= 1:\n',
+     ' or not 0 <= raw:\n',
+     f"{T_MODULE}:ReadTests.test_backends_are_regional_groups_with_a_capacity_or_an_unknown_one"),
+    ("a capacity below 0 is read", B,
+     ' or not 0 <= raw <= 1:\n',
+     ' or not raw <= 1:\n',
+     f"{T_MODULE}:ReadTests.test_backends_are_regional_groups_with_a_capacity_or_an_unknown_one"),
+    ("a capacity neither above 0 nor 0 is a region out of the balancer", R,
+     '        elif backend.capacity == 0:\n',
+     '        elif True:\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_p3_backends_must_be_inventory_groups_with_a_readable_capacity"),
+    ("the named port tls may name two ports", DEPLOY,
+     'if len(tls) > 1:\n',
+     'if False:\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a named port of 0 is read", DEPLOY,
+     ' and 1 <= value <= 65535\n',
+     ' and 0 <= value <= 65535\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a named port above 65535 is read", DEPLOY,
+     ' and 1 <= value <= 65535\n',
+     ' and 1 <= value\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("named ports are unique by name", DEPLOY,
+     '    ports = unique((identity(p.get("name")), p["port"]) for p in listed_ports)\n',
+     '    ports = [(identity(p.get("name")), p["port"]) for p in listed_ports]\n'
+     '    unique(name for name, _port in ports)\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
+    ("a deletion compares a record set's values in order", SYNC,
+     '        if conditional and _held(current) != _held(decided_from):\n',
+     '        if conditional and current != decided_from:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_reads_the_values_of_a_record_set_as_a_set"),
+    ("a deletion compares only a record set's values", SYNC,
+     '    return {**row, "ResourceRecords": sorted(',
+     '    return {"ResourceRecords": sorted(',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_reads_the_values_of_a_record_set_as_a_set"),
 ]
 
 
+# Generated mutants -----------------------------------------------------------
+#
+# Every function that reads gcloud's or the aws CLI's answers, or reads a DNS
+# record, the drain and mode record, the handed-over membership or a
+# backend's capacity, by file, with the strict-reader tests that must kill
+# every mutant made from it (malformed_answers.py, StrictReaderTests). In
+# each, mechanically:
+#   - every type check (an isinstance call) is made to pass: `(... or True)`;
+#   - every default a missing field is read as (a literal second argument of
+#     `.get`) is dropped;
+#   - every literal an empty answer falls back to (`or ""`, `or "{}"`,
+#     `or "null"`, `or "[]"`, `or []`, `or {}`) is dropped;
+#   - every check of the value rule (cloud_dns_records) is made to let
+#     through what it stops, and nothing else: a blank name (identity), an
+#     empty list (members), a key listed twice (unique) and a state or
+#     action it does not know (one_of). Its type check is kept, so only an
+#     answer of the value shape it stops (malformed_answers.value_shapes)
+#     can kill the mutant.
+# A reader that skips an entry it cannot understand (an `if` on an
+# isinstance call whose body is only `continue`, or an isinstance call in a
+# comprehension's filter) is refused outright: the skip is the defect, and
+# no mutant of it would say so. Functions that only pass a reader's answer
+# on (balancer_engaged, preroll, the copy's main) are tested through it, by
+# the same tests, and hold nothing of their own to mutate.
+READERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (RULE, f"{T_DNS}:StrictReaderTests", (
+        "identity", "members", "unique", "one_of", "_values", "record_ips", "listed_record",
+        "listed_record_ips")),
+    (R, f"{T_DNS}:StrictReaderTests", (
+        "gcloud_json", "_access_configs", "discover_instances", "current_dns_record", "current_dns_ips",
+        "current_dns_txt", "parse_drain_record", "_template_names",
+        "persistent_drains", "records_holding_the_balancer", "verify_geo_zones", "replace_cname_with_ips",
+        "submit_dns_change", "membership_marker", "membership_marker_age", "_template_image_digest",
+        "rollback_template_refusals", "provision_challenge_delegations",
+        "provision_confidential_challenge_delegation")),
+    (B, f"{T_MODULE}:StrictReaderTests", (
+        "gcloud_json", "state_drains", "listed", "current_mode", "address", "_ipv4", "records_holding",
+        "backend_service",
+        "backends", "health", "health_check_requires_readiness", "group_members", "require_proxies_write_the_line",
+        "_access_token", "_capability_tag_digests", "set_capacity", "preroll")),
+    # The membership a pass hands the copy: a file of its own, not an answer.
+    (B, f"{T_MODULE}:MembershipTests", ("_strings", "read_membership")),
+    (SYNC, f"{T_ALIASES}:StrictReaderTests", (
+        "run_json", "_read_json_with_retries", "listed_source", "current_drains", "_balancer_address",
+        "source_copy", "current_alias_record", "_record_values", "alias_ips", "apply_alias",
+        "provision_confidential_challenge_delegations")),
+)
+# Readers written in Python inside a shell script: (file, the text that
+# opens the program, the text that closes it, its name, its test).
+EMBEDDED_READERS = (
+    (DEPLOY, "mig_facts=\"$(python3 -c '\n", "\n' \"$MIG_NAME\" \"$REGION\"", "mig_facts",
+     f"{T_OFF}:NamedPortAndBalancerGuard"),
+)
+_FALLBACKS = ("", "{}", "null", "[]")
+# The value rule's checks (cloud_dns_records), and what each is made into:
+# the same type check, without the value check.
+_VALUE_RULE = {
+    "identity": ("a blank name passes", "({0} if isinstance({0}, str) else identity({args}))"),
+    "members": ("an empty list passes", "({0} if isinstance({0}, list) else members({args}))"),
+    "unique": ("a key listed twice passes", "list({0})"),
+    "one_of": ("an unknown state passes", "({0} if isinstance({0}, str) else one_of({args}))"),
+}
+
+
+def _literal(node: ast.AST) -> bool:
+    return (isinstance(node, (ast.List, ast.Dict, ast.Tuple))
+            or (isinstance(node, ast.Constant) and node.value is not None))
+
+
+def _fallback(node: ast.AST) -> bool:
+    if isinstance(node, (ast.List, ast.Dict)):
+        return not (node.elts if isinstance(node, ast.List) else node.keys)
+    return isinstance(node, ast.Constant) and node.value in _FALLBACKS
+
+
+def _has_isinstance(node: ast.AST) -> bool:
+    return any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "isinstance"
+               for inner in ast.walk(node))
+
+
+class SkipsWhatItCannotRead(Exception):
+    """A reader skips an entry it cannot understand."""
+
+
+def _sites(function: ast.AST, segment) -> list[tuple[str, ast.AST, str]]:
+    """(kind, node, replacement) for every mutation of one reader."""
+    found: list[tuple[str, ast.AST, str]] = []
+    for node in ast.walk(function):
+        if isinstance(node, ast.If) and _has_isinstance(node.test) and all(
+                isinstance(statement, ast.Continue) for statement in node.body):
+            raise SkipsWhatItCannotRead(f"{function.name} skips what it cannot read at line {node.lineno}")
+        if isinstance(node, ast.comprehension) and any(_has_isinstance(test) for test in node.ifs):
+            # A comprehension carries no line of its own; its filter does.
+            line = next(test.lineno for test in node.ifs if _has_isinstance(test))
+            raise SkipsWhatItCannotRead(f"{function.name} filters out what it cannot read at line {line}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance":
+            found.append(("type check passes", node, f"({segment(node)} or True)"))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+              and len(node.args) == 2 and not node.keywords and _literal(node.args[1])):
+            found.append(("default dropped", node, f"{segment(node.func)}({segment(node.args[0])})"))
+        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and _fallback(node.values[-1]):
+            kept = " or ".join(segment(value) for value in node.values[:-1])
+            found.append(("fallback dropped", node, f"({kept})" if len(node.values) > 2 else kept))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _VALUE_RULE
+              and node.args and not node.keywords and function.name != node.func.id):
+            kind, form = _VALUE_RULE[node.func.id]
+            first = segment(node.args[0])
+            if isinstance(node.args[0], ast.GeneratorExp):
+                first = f"({first})" if not first.startswith("(") else first
+            found.append((kind, node, form.format(first, args=", ".join(segment(arg) for arg in node.args))))
+    return found
+
+
+def _anchor(text: str, start: int, end: int, replacement: str, bounds: tuple[int, int]) -> tuple[str, str]:
+    """The smallest run of whole lines around [start, end) inside `bounds`
+    that occurs once in `text` and touches no cleanup, and that run mutated."""
+    first = text.rfind("\n", 0, start) + 1
+    last = text.find("\n", end)
+    last = len(text) if last < 0 else last
+    for grow in range(0, 40):
+        for up in range(grow, -1, -1):
+            down = grow - up
+            low, high = first, last
+            for _ in range(up):
+                low = text.rfind("\n", 0, max(low - 1, 0)) + 1
+            for _ in range(down):
+                following = text.find("\n", high + 1)
+                high = len(text) if following < 0 else following
+            if low < bounds[0] or high > bounds[1]:
+                continue
+            old = text[low:high]
+            new = old[:start - low] + replacement + old[end - low:]
+            if text.count(old) == 1 and not CLEANUP_PATTERN.search(old) and not CLEANUP_PATTERN.search(new):
+                return old, new
+    raise ValueError(f"no anchor for {text[start:end]!r}")
+
+
+def _mutations_of(relative: str, text: str, offset: int, tree: ast.AST, names: tuple[str, ...], test: str,
+                  bounds: tuple[int, int] | None = None) -> list[tuple[str, str, str, str, str]]:
+    source = text[offset:] if bounds is None else text[offset:bounds[1]]
+    lines = source.splitlines(keepends=True)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+
+    def at(lineno: int, column: int) -> int:
+        # ast columns count UTF-8 bytes.
+        line = lines[lineno - 1]
+        return offset + starts[lineno - 1] + len(line.encode()[:column].decode())
+
+    def segment(node: ast.AST) -> str:
+        return text[at(node.lineno, node.col_offset):at(node.end_lineno, node.end_col_offset)]
+
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.Module))
+                 and hasattr(node, "name")}
+    mutations = []
+    for name in names:
+        function = functions.get(name) if name in functions else (tree if name == "<program>" else None)
+        if function is None:
+            raise ValueError(f"{relative}: no reader {name}")
+        if function is tree:
+            limits = (offset, len(text) if bounds is None else bounds[1])
+            function.name = name  # type: ignore[attr-defined]
+            label = name
+        else:
+            limits = (at(function.lineno, 0), at(function.end_lineno, function.end_col_offset))
+            label = name
+        for kind, node, replacement in _sites(function, segment):
+            start, end = at(node.lineno, node.col_offset), at(node.end_lineno, node.end_col_offset)
+            old, new = _anchor(text, start, end, replacement, limits)
+            where = node.lineno - getattr(function, "lineno", 1)
+            mutations.append((f"generated {Path(relative).name} {label} +{where}: {kind}: {segment(node)[:70]}",
+                              relative, old, new, test))
+    return mutations
+
+
+def generated_mutations(root: Path = ROOT) -> list[tuple[str, str, str, str, str]]:
+    """The mechanical mutants of every reader (READERS, EMBEDDED_READERS)."""
+    mutations: list[tuple[str, str, str, str, str]] = []
+    for relative, test, names in READERS:
+        text = (root / relative).read_text()
+        mutations += _mutations_of(relative, text, 0, ast.parse(text), names, test)
+    for relative, opening, closing, name, test in EMBEDDED_READERS:
+        text = (root / relative).read_text()
+        start = text.index(opening) + len(opening)
+        end = text.index(closing, start)
+        tree = ast.parse(text[start:end])
+        mutations += _mutations_of(relative, text, start, tree, ("<program>",), test, bounds=(start, end))
+        mutations = [(entry[0].replace("<program>", name), *entry[1:]) for entry in mutations]
+    names = [entry[0] for entry in mutations]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"generated mutants share a name: {duplicates}")
+    return mutations
+
+
+MUTATIONS += generated_mutations()
+
+
+# What a test of the value rule feeds a reader (malformed_answers).
+_SHAPE_MAKERS = frozenset({"value_shapes", "cloud_dns_listings", "route53_listings", "drain_payloads"})
+# The makers whose answers the sweep trace follows to a reader (_trace_sweep).
+# The listings make their value-rule answers with value_shapes, so those are
+# followed all the same; their other labels ("null", "an empty answer") are
+# what a test's own answer can be labelled too, and are not.
+_TRACED_MAKERS = frozenset({"value_shapes", "drain_payloads"})
+# What a reader that refuses by its answer, not by raising, returns when it
+# refuses (malformed_answers.REFUSALS).
+_REFUSED_BY = {
+    "None": lambda value: value is None,
+    "False": lambda value: value is False,
+    "a nonzero status": lambda value: isinstance(value, int) and not isinstance(value, bool) and value != 0,
+    "refusals": lambda value: isinstance(value, list) and bool(value),
+}
+# sys.monitoring's tool slot the sweep trace takes (any free one).
+_TRACE_TOOL = 4
+
+
+def _shape_marks(good: object, answer: object) -> tuple[list, list]:
+    """What holds a value shape (malformed_answers.value_shapes) of `good`:
+    the containers from `answer` down to the value that differs from
+    `good` (each holds that value), and, as leaves, that value as it is and,
+    if it is text, stripped and unquoted, unless it is a container that
+    holds something."""
+    chain = [answer]
+    while (isinstance(good, (dict, list)) and type(good) is type(answer) and len(good) == len(answer)
+           and (not isinstance(good, dict) or set(good) == set(answer))):
+        steps = list(good) if isinstance(good, dict) else range(len(good))
+        differing = [step for step in steps if good[step] != answer[step]]
+        if len(differing) != 1:
+            break
+        good, answer = good[differing[0]], answer[differing[0]]
+        chain.append(answer)
+    containers = [node for node in chain if isinstance(node, (dict, list)) and node]
+    leaves = [] if isinstance(chain[-1], (dict, list)) and chain[-1] else [chain[-1]]
+    leaves += [leaf.strip().strip('"') for leaf in leaves if isinstance(leaf, str)]
+    return containers, leaves
+
+
+def _payload_marks(text: str) -> tuple[list, list]:
+    """What holds a drain payload (malformed_answers.drain_payloads): the
+    listing and each of its rows and value lists, and, as leaves, the
+    listing's text and each value, as it is and as a drain record is read
+    (stripped, unquoted)."""
+    listing = json.loads(text)
+    rows = [row for row in listing if isinstance(row, dict)] if isinstance(listing, list) else []
+    lists = [row["rrdatas"] for row in rows if isinstance(row.get("rrdatas"), list) and row["rrdatas"]]
+    values = [value for found in lists for value in found if isinstance(value, str)]
+    return [listing, *rows, *lists], [text, *values, *(value.strip().strip('"') for value in values)]
+
+
+def _same(value: object, mark: object) -> bool:
+    try:
+        return type(value) is type(mark) and bool(value == mark)
+    except Exception:  # noqa: BLE001 - an object whose == fails is no mark
+        return False
+
+
+# The iterators over a sequence, which say what they walk (__reduce__).
+_SEQUENCE_ITERATORS = (type(iter([])), type(iter(())))
+
+
+def _inside(value: object) -> tuple:
+    """What `value` holds: a dict's values, a list's or a tuple's entries,
+    what a generator not yet run walks (its frame's locals: a generator
+    expression's iterator), and the sequence an iterator over one walks.
+    Nothing is consumed."""
+    if isinstance(value, dict):
+        return tuple(value.values())
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    if isinstance(value, types.GeneratorType) and value.gi_frame is not None:
+        return tuple(value.gi_frame.f_locals.values())
+    if isinstance(value, _SEQUENCE_ITERATORS):
+        reduced = value.__reduce__()
+        return tuple(reduced[1]) if len(reduced) > 1 else ()
+    return ()
+
+
+def _holds(value: object, containers: list, depth: int = 0) -> bool:
+    """Is `value`, or a value inside it (_inside), one of `containers`? Text
+    that is JSON is read as what it says."""
+    if isinstance(value, str):
+        if not containers or value[:64].lstrip()[:1] not in ("[", "{") or len(value) > 1_000_000:
+            return False
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return False
+    if isinstance(value, (dict, list)) and value and any(_same(value, mark) for mark in containers):
+        return True
+    return depth < 8 and any(_holds(item, containers, depth + 1) for item in _inside(value))
+
+
+def _handed(arguments: list, candidates: list) -> bool:
+    """Do `arguments` (what a reader was called with) hold one of the
+    candidate shapes: one of its containers, inside them or as JSON text,
+    or one of its leaves as an argument of its own?"""
+    return any(_holds(value, containers) or any(_same(value, leaf) for leaf in leaves)
+               for value in arguments for containers, leaves in candidates)
+
+
+def _trace_sweep(spec: dict) -> dict:
+    """Run one test with every reader in spec["readers"] watched (sys.monitoring):
+    each call's outcome, what it returned (as _REFUSED_BY reads it), the
+    subtests it ran in, whether it was handed an answer a traced shape maker
+    (_TRACED_MAKERS) made for one of those subtests, and, for a text reader,
+    the answers its command runner gave it (its `result`'s stdout, when that
+    command succeeded, and that of a text reader it called). Runs in its own
+    process (check_every_reader_is_swept).
+
+    A reader is handed a shape when one of its arguments holds it (the shape
+    or a value inside it, its JSON text included, what a generator it is
+    handed walks, or the value that makes it a shape), or a function it
+    calls returns what holds it (a command runner that parses the JSON, a
+    mock, a file that is read): the shape reaches the reader, not only the
+    subtest's label."""
+    import contextlib
+    import unittest
+    import unittest.case
+
+    root = Path(spec["root"]).resolve()
+    sys.path.insert(0, str(root / "tools"))
+    wanted = {}
+    for reader in spec["readers"]:
+        relative, _, name = reader.partition(":")
+        wanted[(os.path.realpath(root / relative), name)] = reader
+    makers = {(os.path.realpath(root / "tools/malformed_answers.py"), name) for name in _TRACED_MAKERS}
+    calls: dict[str, list[dict]] = {reader: [] for reader in spec["readers"]}
+    # label -> the marks (_shape_marks, _payload_marks) of each answer made
+    # with that label.
+    marks: dict[str, list[tuple[list, list]]] = {}
+    subtests: list[list[str]] = []
+    # (code, reader, record, the candidate shapes of its subtests)
+    running: list[tuple[object, str, dict, list]] = []
+    roles: dict[object, str | None] = {}
+    chosen: dict[tuple, list] = {}
+    monitoring = sys.monitoring
+
+    def role(code) -> str | None:
+        if code not in roles:
+            key = (os.path.realpath(code.co_filename), code.co_qualname)
+            roles[code] = wanted.get(key) or ("<maker>" if key in makers else None)
+        return roles[code]
+
+    def candidates(values: list[str]) -> list:
+        key = (tuple(values), len(marks), sum(len(found) for found in marks.values()))
+        if key not in chosen:
+            chosen[key] = [found for label, made in marks.items()
+                           if any(value.endswith(label) for value in values) for found in made]
+        return chosen[key]
+
+    def waiting() -> list[dict]:
+        return [record for _code, _who, record, shapes in running if shapes and not record["handed"]]
+
+    def started(code, offset):
+        who = role(code)
+        if who is None:
+            return monitoring.DISABLE
+        if who != "<maker>":
+            values = [value for level in subtests for value in level]
+            shapes = candidates(values)
+            record = {"subtests": values, "answers": [], "handed": False}
+            if shapes:
+                record["handed"] = _handed(list(sys._getframe(1).f_locals.values()), shapes)
+            running.append((code, who, record, shapes))
+            if shapes and not record["handed"]:
+                # What it calls returns may hand it the shape: watch every
+                # return again until it is handed one.
+                monitoring.restart_events()
+        return None
+
+    def finished(code, who: str, outcome: str, value: object, frame) -> None:
+        for index in range(len(running) - 1, -1, -1):
+            if running[index][0] is code:
+                _code, _who, record, _shapes = running.pop(index)
+                break
+        else:
+            return
+        record["outcome"] = outcome
+        record["returned"] = sorted(kind for kind, refused in _REFUSED_BY.items()
+                                    if outcome == "returned" and refused(value))
+        # Only what a command that succeeded printed: an empty answer from
+        # one that failed is a failure, which any reader refuses.
+        result = frame.f_locals.get("result")
+        stdout = getattr(result, "stdout", None)
+        if isinstance(stdout, str) and getattr(result, "returncode", None) == 0:
+            record["answers"].append(stdout)
+        # What a text reader's runner gave it is what the text readers that
+        # called it were given too.
+        for _code, _who, outer, _shapes in running:
+            outer["answers"].extend(record["answers"])
+        calls[who].append(record)
+
+    def take(name: str, frame, made) -> None:
+        for label, answer in made:
+            found = (_shape_marks(frame.f_locals.get("good"), answer) if name == "value_shapes"
+                     else _payload_marks(answer))
+            marks.setdefault(label, []).append(found)
+
+    def returned(code, offset, value):
+        who = role(code)
+        if who == "<maker>":
+            take(code.co_name, sys._getframe(1), value)
+            return None
+        if who is not None:
+            finished(code, who, "returned", value, sys._getframe(1))
+        # What it returned hands the shape to the readers that called it.
+        unhanded = waiting()
+        if unhanded and isinstance(value, (dict, list, str)):
+            for _code, _who, record, shapes in running:
+                if shapes and not record["handed"] and any(_holds(value, containers) for containers, _ in shapes):
+                    record["handed"] = True
+        if who is None and not unhanded:
+            return monitoring.DISABLE
+        return None
+
+    def unwound(code, offset, exc):
+        who = role(code)
+        if who is not None and who != "<maker>":
+            finished(code, who, "raised", exc, sys._getframe(1))
+
+    original = unittest.case.TestCase.subTest
+
+    @contextlib.contextmanager
+    def watched_subtest(self, msg=unittest.case._subtest_msg_sentinel, **params):
+        level = [str(value) for value in params.values()]
+        if msg is not unittest.case._subtest_msg_sentinel:
+            level.append(str(msg))
+        subtests.append(level)
+        try:
+            with original(self, msg, **params):
+                yield
+        finally:
+            subtests.pop()
+
+    unittest.case.TestCase.subTest = watched_subtest
+    suite_path = root / spec["suite"]
+    import importlib.util
+    module_spec = importlib.util.spec_from_file_location(suite_path.stem, suite_path)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[suite_path.stem] = module
+    events = monitoring.events
+    monitoring.use_tool_id(_TRACE_TOOL, "check_every_reader_is_swept")
+    monitoring.register_callback(_TRACE_TOOL, events.PY_START, started)
+    monitoring.register_callback(_TRACE_TOOL, events.PY_RETURN, returned)
+    monitoring.register_callback(_TRACE_TOOL, events.PY_UNWIND, unwound)
+    monitoring.set_events(_TRACE_TOOL, events.PY_START | events.PY_RETURN | events.PY_UNWIND)
+    try:
+        module_spec.loader.exec_module(module)
+        test = unittest.defaultTestLoader.loadTestsFromName(spec["test"], module)
+        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(test)
+    finally:
+        monitoring.set_events(_TRACE_TOOL, 0)
+        monitoring.free_tool_id(_TRACE_TOOL)
+    return {"passed": result.wasSuccessful() and result.testsRun == 1, "calls": calls}
+
+
+def _refused(record: dict, refusal: str | None) -> bool:
+    return record["outcome"] == "raised" or (refusal is not None and refusal in record["returned"])
+
+
+def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str | None) -> list[str]:
+    """What the trace of `test` says is missing for `reader`: that it was
+    handed the answers it is swept by and refused them, and read a good one."""
+    if not trace["passed"]:
+        return [f"{reader}: {test} does not pass"]
+    calls = trace["calls"][reader]
+    if not calls:
+        return [f"{reader}: {test} never calls it"]
+    problems = []
+    if not any(not _refused(record, refusal) for record in calls):
+        problems.append(f"{reader}: {test} never has it read a good answer")
+    if kind == "shapes":
+        handed = [record for record in calls if record["handed"]]
+        if not any(_refused(record, refusal) for record in handed):
+            problems.append(f"{reader}: {test} never has it refuse an answer a value shape maker made "
+                            f"and handed it ({len(calls)} calls, {len(handed)} handed such an answer)")
+    else:
+        refused = [record for record in calls if _refused(record, refusal)]
+        if not any("" in record["answers"] for record in refused):
+            problems.append(f"{reader}: {test} never has it refuse an empty answer")
+        if not any(any(text and not text.strip() for text in record["answers"]) for record in refused):
+            problems.append(f"{reader}: {test} never has it refuse a blank answer")
+    return problems
+
+
+def check_every_reader_is_swept(root: Path = ROOT, *, swept: dict | None = None, gates: dict | None = None,
+                                refusals: dict | None = None) -> list[str]:
+    """What keeps a reader from being fed every answer one value away from a
+    good one (malformed_answers.SWEPT): a reader missing there, one named
+    there that is no reader, a test that is not there, not in the reader's
+    gate (so that it runs against every mutant of the reader), or does not
+    run the reader on what it is swept by.
+
+    The last is seen, not read from the test's text: each test is run with
+    its readers watched (_trace_sweep). A test of the value shapes must hand
+    its reader an answer a traced shape maker made for the subtest it runs
+    in (_TRACED_MAKERS; the listings' value-rule answers are value_shapes'),
+    and have it refuse that answer (raise, or answer as
+    malformed_answers.REFUSALS says it refuses): a subtest's label alone is
+    not the answer. A test of a text reader must have it refuse an empty
+    answer and a blank one from a command runner whose command succeeded.
+    Each must also have it read a good answer.
+    A reader written in Python inside a shell script runs where no trace
+    sees it; its test must be in its gate and make value shapes, and the
+    value-rule mutants of its program, run against that gate, show the rest.
+    """
+    sys.path.insert(0, str(root / "tools"))
+    try:
+        import malformed_answers
+    finally:
+        sys.path.remove(str(root / "tools"))
+    swept = malformed_answers.SWEPT if swept is None else swept
+    refusals = malformed_answers.REFUSALS if refusals is None else refusals
+    if gates is None:
+        gates = {f"{relative}:{name}": test for relative, test, names in READERS for name in names}
+        gates |= {f"{relative}:{name}": test for relative, _opening, _closing, name, test in EMBEDDED_READERS}
+    embedded = {f"{relative}:{name}" for relative, _opening, _closing, name, _test in EMBEDDED_READERS}
+    problems = [f"{reader}: not in malformed_answers.SWEPT" for reader in sorted(set(gates) - set(swept))]
+    problems += [f"{reader}: in malformed_answers.SWEPT, but no reader" for reader in sorted(set(swept) - set(gates))]
+    problems += [f"{reader}: in malformed_answers.REFUSALS, but not swept" for reader in sorted(set(refusals) - set(swept))]
+    problems += [f"{reader}: refuses by {refusal!r}, which is not a way to refuse"
+                 for reader, refusal in sorted(refusals.items()) if refusal not in _REFUSED_BY]
+    traced: dict[str, dict[str, str]] = {}
+    for reader, (kind, test) in sorted(swept.items()):
+        if kind not in ("shapes", "text"):
+            problems.append(f"{reader}: {kind!r} is not a way to sweep a reader")
+            continue
+        suite, _, qualified = test.partition(":")
+        class_name, _, method = qualified.partition(".")
+        path = root / suite
+        tree = ast.parse(path.read_text()) if path.is_file() else ast.Module(body=[], type_ignores=[])
+        found = [node for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == class_name
+                 for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method]
+        if len(found) != 1:
+            problems.append(f"{reader}: {test} is not a test")
+            continue
+        if reader in gates and f"{suite}:{class_name}" != gates[reader]:
+            problems.append(f"{reader}: {test} is not in its gate, {gates[reader]}")
+        if reader in embedded:
+            names = {node.id for node in ast.walk(found[0]) if isinstance(node, ast.Name)}
+            if kind != "shapes" or not names & _SHAPE_MAKERS:
+                problems.append(f"{reader}: {test} makes it no value shapes")
+            continue
+        traced.setdefault(test, {})[reader] = kind
+    for test, readers in sorted(traced.items()):
+        suite, _, qualified = test.partition(":")
+        with tempfile.TemporaryDirectory(prefix="sweep-trace-") as directory:
+            spec_file, out_file = Path(directory) / "spec.json", Path(directory) / "trace.json"
+            spec_file.write_text(json.dumps({"root": str(root), "suite": suite, "test": qualified,
+                                             "readers": sorted(readers), "out": str(out_file)}))
+            scratch = Path(directory) / "tmp"
+            scratch.mkdir()
+            completed = subprocess.run(  # noqa: S603 - this file, on a test of the checkout
+                [sys.executable, str(Path(__file__).resolve()), "--trace-sweep", str(spec_file)],
+                cwd=root, capture_output=True, text=True, timeout=900, check=False,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(scratch),
+                     "RUNNER_TEMP": str(scratch)})
+            if completed.returncode != 0 or not out_file.is_file():
+                problems += [f"{reader}: {test} could not be traced ({completed.stderr.strip()[-300:]})"
+                             for reader in sorted(readers)]
+                continue
+            trace = json.loads(out_file.read_text())
+        for reader, kind in sorted(readers.items()):
+            problems += _swept_problems(reader, kind, test, trace, refusals.get(reader))
+    return problems
+
+
+def check_mutations_touch_no_cleanup() -> list[str]:
+    """The mutations whose anchor or change touches a cleanup (CLEANUP_PATTERN)."""
+    return [name for name, _relative, old, new, _test in MUTATIONS
+            if CLEANUP_PATTERN.search(old) or CLEANUP_PATTERN.search(new)]
+
+
 def main(names: set[str]) -> int:
+    touching = check_mutations_touch_no_cleanup()
+    if touching:
+        print(f"refused: these mutations touch a cleanup: {touching}", file=sys.stderr)
+        return 2
+    unswept = check_every_reader_is_swept()
+    if unswept:
+        print("refused: these readers are not swept by the value shapes:", *unswept, sep="\n  ", file=sys.stderr)
+        return 2
     results = []
     with tempfile.TemporaryDirectory(prefix="balancer-mutations-") as directory:
         copy = Path(directory) / "repo"
         copy.mkdir()
+        # Every test runs with its temporary folders inside this one, never
+        # the caller's.
+        scratch = {"TMPDIR": Path(directory) / "tmp", "RUNNER_TEMP": Path(directory) / "runner-temp"}
+        for folder in scratch.values():
+            folder.mkdir()
         shutil.copytree(ROOT / "tools", copy / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / ".github", copy / ".github")
         # The trust page tests read the published page; the readiness answer
@@ -1640,7 +3113,9 @@ def main(names: set[str]) -> int:
                 command = [sys.executable, suite, *([case] if case else [])]
             try:
                 completed = subprocess.run(  # noqa: S603 - fixed test command on the copy
-                    command, cwd=cwd, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    command, cwd=cwd,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                         **{key: str(value) for key, value in scratch.items()}},
                     capture_output=True, text=True, timeout=600, check=False,
                 )
             except subprocess.TimeoutExpired:
@@ -1687,4 +3162,8 @@ def main(names: set[str]) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--trace-sweep"]:
+        _spec = json.loads(Path(sys.argv[2]).read_text())
+        Path(_spec["out"]).write_text(json.dumps(_trace_sweep(_spec)))
+        raise SystemExit(0)
     raise SystemExit(main(set(sys.argv[1:])))

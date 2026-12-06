@@ -27,8 +27,9 @@ reconciler's setting, carried in the persistent drain record:
 
   off    (the default, and what a missing record means) this reconciler takes
          no balancer branch at all: no probe, the records of the paragraphs
-         above. It reads two things beside them: the balancer's address, at
-         the start of the run and only so that nothing it prints names it
+         above, save the reads that finish the way back (next paragraph). It
+         reads two things beside them: the balancer's address, at the start
+         of the run and only so that nothing it prints names it
          (read_balancer_address: a record can still hold it after the way
          back), and which instances the members' groups are deleting or
          abandoning, for the membership records alone (reconcile_membership).
@@ -37,12 +38,23 @@ reconciler's setting, carried in the persistent drain record:
 
 `mixed` and `only` apply to the canonical name and the names derived from it;
 per-region names and policy names (confidential, trusted, NYTE confidential)
-always keep instance addresses. The balancer's address is
-published under a name only in a pass that verified it (evaluate_balancer and
-BalancerPublisher below); any failure publishes instance addresses, exactly as
-`off` would, less what the next sentence leaves out. With the setting on, an
-instance its group is deleting or abandoning is left out of every name, and
-an instance the balancer reports not healthy is judged only if it attested
+always keep instance addresses, and so do the Route 53 backup names
+(tools/sync-route53-api-aliases.py). Each pass hands the copy after it what
+it published, under the drains it published it under, and with the setting
+on the attested membership that takes the place of a record that is the
+balancer's address alone (_hand_over, balancer.write_membership). Below the floor, `mixed`
+and `off` take the balancer's address out of a last-good canonical record
+that holds instances beside it; a record that is the balancer's address
+alone is kept under `only`, kept as an error under `mixed`, and under `off`
+replaced by the instances that attest in the pass, even one, or kept as an
+error if there are none (canonical_below_the_floor). Until no canonical
+record holds the address, `off` still keeps the drains in the balancer
+(balancer_engaged). The balancer's address is published under a
+name only in a pass that verified it (evaluate_balancer and BalancerPublisher
+below); any failure publishes instance addresses, exactly as `off` would,
+less what the next sentence leaves out. With the setting on, an instance its
+group is deleting or abandoning is left out of every name, and an instance
+the balancer reports not healthy is judged only if it attested
 (evaluate_balancer, P4). Setting, drains and the way back:
 docs/runbooks/gateway-balancer.md.
 
@@ -91,10 +103,10 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Iterator, NamedTuple, NoReturn, TypeVar
+from typing import Callable, Iterable, Iterator, NamedTuple, NoReturn, TypeVar
 
 import gcp_gateway_balancer as balancer
-from cloud_dns_records import record_ips
+from cloud_dns_records import identity, listed_record, members, record_ips, unique
 from dns_geo_health import verify_health_check
 
 GCP_ENCLAVE_INVENTORY = Path(__file__).with_name("gcp-enclave-migs.txt")
@@ -336,10 +348,12 @@ DRAIN_RECORD = os.environ.get(
     f"_rollout-drain.{API_HOST.rstrip('.')}.",
 )
 DRAIN_TTL = _setting("QUILL_DRAIN_TTL", "30", int)
-_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+# The drain record's grammar is the balancer module's (state_drains), so
+# that every tool reads the record by one rule.
+_REGION_RE = balancer.REGION_RE
 _DRAIN_VERSION = "v2"
-_LEGACY_DRAIN_VERSION = "v1"
-_DRAIN_ORIGIN_RE = re.compile(r"^(?:operator|rollout:[1-9][0-9]*)$")
+_LEGACY_DRAIN_VERSION = balancer.LEGACY_DRAIN_VERSION
+_DRAIN_ORIGIN_RE = balancer.DRAIN_ORIGIN_RE
 # The drain record also carries the balancer setting (module docstring). `off`
 # is the payload above, byte for byte; `mixed` and `only` are written as
 # `v3;balancer=<mode>;<region>=<origin>;...` (gcp_gateway_balancer.py
@@ -371,6 +385,42 @@ MEMBERSHIP_FAILED_STATUS = 4
 # replaces, and prints, records that a pass under `mixed` or `only` left
 # holding it.
 _BALANCER_ADDRESS: str | None = None
+# The time to live that marks a canonical record (or a mirror) the floor
+# fallback of the setting `off` published: the instances that attested then,
+# in place of a record that was the balancer's address alone
+# (canonical_below_the_floor). A later pass below the floor under `off`
+# replaces it with the instances that attest then; the first pass above the
+# floor republishes it at TTL, and with that it is an ordinary record again
+# (reconcile_dns_record). Carried by the record itself, in the same write, so
+# no other record has to agree with it.
+FLOOR_FALLBACK_TTL = TTL - 1 if TTL > 1 else 2
+# What this pass published, or found already published, in each record it
+# reconciled: (zone, record) -> addresses, under the drains it pinned. Handed
+# to the Route 53 copy (_hand_over), which copies from a source record only
+# what this pass published in it.
+_PUBLISHED: dict[tuple[str, str], list[str]] = {}
+
+
+def _published(zone: str, record: str, ips: list[str]) -> None:
+    _PUBLISHED[(zone, record)] = sorted(set(ips))
+
+
+def _hand_over(addresses: list[str] | None, drained: dict[str, str], *, drains_moved: bool) -> None:
+    """Hand the Route 53 copy what this pass published (balancer.write_membership).
+
+    Nothing after the drains changed under the pass: what it published was
+    computed under drains that are no longer the drains. A write that fails
+    is an error and fails nothing: DNS is reconciled, and the copy then
+    finds nothing and copies nothing.
+    """
+    try:
+        if drains_moved:
+            balancer.clear_membership()
+        else:
+            balancer.write_membership(addresses, drained, published=_PUBLISHED)
+    except OSError as exc:
+        _error(f"reconcile: nothing was handed to the Route 53 copy ({type(exc).__name__}); every "
+               "backup name keeps what it has")
 # Set until this run has read it, and when it could not. Any address could
 # then be the balancer's, so none is printed (_redacted), and a record's
 # addresses are printed as a count (_shown). Unknown is the state a run starts
@@ -700,7 +750,7 @@ def _sleep_bounded(seconds: float) -> None:
 
 
 def gcloud_json(args: list[str]) -> object:
-    """Run a bounded read with retries and preserve the useful error text.
+    """Run a bounded read with retries; its errors never carry gcloud's output.
 
     The reconciler is a fail-closed control loop, but one transient metadata,
     token, or Google API timeout must not discard a complete attestation pass.
@@ -727,14 +777,22 @@ def gcloud_json(args: list[str]) -> object:
             last_error = f"{type(exc).__name__}: {exc}"
         else:
             if result.returncode == 0:
-                try:
-                    return json.loads(result.stdout or "[]")
-                except json.JSONDecodeError as exc:
-                    last_error = f"invalid JSON: {exc}"
+                # gcloud answers an empty listing with [] and a describe
+                # with an object, never with nothing. An empty answer says
+                # nothing: read as [] it would be "no such record", and a
+                # canonical record that still holds the balancer's address
+                # would read as one that does not (balancer_engaged).
+                if not (result.stdout and result.stdout.strip()):
+                    last_error = "the answer was empty"
+                else:
+                    try:
+                        return json.loads(result.stdout)
+                    except json.JSONDecodeError as exc:
+                        last_error = f"invalid JSON: {exc}"
             else:
-                last_error = (result.stderr or result.stdout).strip() or (
-                    f"exit status {result.returncode}"
-                )
+                # Not what gcloud said: an error about a record can quote
+                # what the record holds, the balancer's address included.
+                last_error = f"exit status {result.returncode}"
         log(
             "reconcile: gcloud read failed "
             f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={_redacted(last_error)[:500]}"
@@ -747,24 +805,58 @@ def gcloud_json(args: list[str]) -> object:
     )
 
 
+def _access_configs(nic: object) -> list[dict]:
+    """An interface's access configs: none when the API leaves them out,
+    else a list that is not empty, of objects (ValueError otherwise)."""
+    if not isinstance(nic, dict):
+        raise ValueError("an interface that is not an object")
+    configs = members(nic["accessConfigs"]) if "accessConfigs" in nic else []
+    if not all(isinstance(config, dict) for config in configs):
+        raise ValueError("an access config that is not an object")
+    return configs
+
+
 def discover_instances() -> list[dict]:
     """RUNNING enclave instances, in a serving or pending region, with an external IP."""
     rows = gcloud_json([
         "compute", "instances", "list",
         "--filter", f"tags.items={ENCLAVE_TAG} AND status=RUNNING",
     ])
+    # gcloud lists no instance as []. Anything else that is not a list of
+    # instances, each named once, in a zone, with its interfaces, says
+    # nothing about the fleet (cloud_dns_records' value rule). The API
+    # leaves out what is not there: an interface with no external address
+    # lists no accessConfigs, and one whose address is not assigned no
+    # natIP; neither is ever listed empty. Every interface is read, not
+    # only those before the first address.
+    #
+    # Compute Engine names an instance once in its zone: no zone and name
+    # may be listed twice. The fleet is keyed by name (its addresses, its
+    # groups' members), so no name may be in it twice either; two instances
+    # of one name in zones the inventory leaves out are ignored as any
+    # instance there is.
+    if not isinstance(rows, list):
+        raise RuntimeError("the instance listing could not be understood")
     known_regions = known_enclave_regions()
     fleet = []
+    places: list[tuple[str, str]] = []
     for r in rows:
-        ip = None
-        for nic in r.get("networkInterfaces", []):
-            for ac in nic.get("accessConfigs", []) or []:
-                if ac.get("natIP"):
-                    ip = ac["natIP"]
-                    break  # first external IP wins — deterministic on multi-NIC
-            if ip:
-                break
-        zone = (r.get("zone") or "").rsplit("/", 1)[-1]
+        try:
+            if not isinstance(r, dict):
+                raise ValueError("an instance that is not an object")
+            name = identity(r.get("name"))
+            # A zone is listed as its URL; its last part is its name.
+            zone_url = r.get("zone")
+            if not isinstance(zone_url, str):
+                raise ValueError("a zone that is not text")
+            zone = identity(zone_url.rsplit("/", 1)[-1])
+            places.append((zone, name))
+            addresses = [identity(config["natIP"]) for nic in members(r.get("networkInterfaces"))
+                         for config in _access_configs(nic) if "natIP" in config]
+        except ValueError:
+            raise RuntimeError("the instance listing could not be understood") from None
+        # The first external address wins: deterministic on multi-NIC.
+        ip = addresses[0] if addresses else None
         region = zone.rsplit("-", 1)[0]
         if region not in known_regions:
             log(
@@ -775,6 +867,11 @@ def discover_instances() -> list[dict]:
         if ip:
             fleet.append({"name": r["name"], "zone": zone,
                           "region": region, "ip": ip})
+    try:
+        unique(places)
+        unique(instance["name"] for instance in fleet)
+    except ValueError:
+        raise RuntimeError("the instance listing could not be understood") from None
     return fleet
 
 
@@ -934,14 +1031,22 @@ def current_dns_record(
     record: str,
     record_type: str,
 ) -> dict | None:
+    """The record set `record` of `record_type`; None only if gcloud lists none.
+
+    Read by the one rule every tool here reads a record set by
+    (cloud_dns_records.listed_record): an answer that is empty, not a list
+    of record sets, names the record twice, or gives it no values raises
+    RuntimeError, never "absent". What the answer held is not said, since
+    it can be the balancer's address.
+    """
     rows = gcloud_json([
         "dns", "record-sets", "list", "--zone", zone,
         "--name", record, "--type", record_type,
     ])
-    for r in rows:
-        if r.get("name") == record and r.get("type") == record_type:
-            return dict(r)
-    return None
+    try:
+        return listed_record(rows, record, record_type)
+    except ValueError as exc:
+        raise RuntimeError(f"the {record_type} record {record} could not be read: {exc}") from None
 
 
 def current_dns_ips(zone: str, record: str) -> list[str]:
@@ -952,14 +1057,10 @@ def current_dns_ips(zone: str, record: str) -> list[str]:
 
 
 def current_dns_txt(zone: str, record: str) -> list[str]:
-    rows = gcloud_json([
-        "dns", "record-sets", "list", "--zone", zone,
-        "--name", record, "--type", "TXT",
-    ])
-    for row in rows:
-        if row.get("name") == record and row.get("type") == "TXT":
-            return list(row.get("rrdatas", []))
-    return []
+    """The TXT values of `record`: [] only if gcloud lists no such record
+    (current_dns_record); never [] for one it lists without values."""
+    row = current_dns_record(zone, record, "TXT")
+    return [] if row is None else list(row["rrdatas"])
 
 
 def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
@@ -978,39 +1079,17 @@ def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
         )
     payload = rrdatas[0].strip().strip('"')
     try:
-        mode, entries = balancer.split_state_payload(payload)
+        balancer.split_state_payload(payload)
     except ValueError:
         raise RuntimeError(
-            f"{DRAIN_RECORD} has unsupported payload {payload!r}"
+            f"{DRAIN_RECORD} has unsupported payload (not shown)"
         ) from None
-
-    drains: dict[str, str] = {}
-    if payload.split(";")[0] == _LEGACY_DRAIN_VERSION:
-        drains = {part: "operator" for part in entries if part}
-    else:
-        for entry in entries:
-            if not entry:
-                continue
-            region, separator, origin = entry.partition("=")
-            if not separator or region in drains:
-                raise RuntimeError(
-                    f"{DRAIN_RECORD} has invalid drain entry {entry!r}"
-                )
-            drains[region] = origin
-
-    invalid = sorted(region for region in drains if not _REGION_RE.fullmatch(region))
-    if invalid:
-        raise RuntimeError(f"{DRAIN_RECORD} has invalid region(s): {invalid}")
-    invalid_origins = sorted(
-        f"{region}={origin}"
-        for region, origin in drains.items()
-        if not _DRAIN_ORIGIN_RE.fullmatch(origin)
-    )
-    if invalid_origins:
-        raise RuntimeError(
-            f"{DRAIN_RECORD} has invalid drain origin(s): {invalid_origins}"
-        )
-    return mode, drains
+    try:
+        return balancer.state_drains(payload)
+    except ValueError as exc:
+        # Its message never says what the record holds (state_drains): an
+        # entry, a region or an origin can be anything.
+        raise RuntimeError(f"{DRAIN_RECORD} has {exc}") from None
 
 
 def parse_drain_rrdatas(rrdatas: list[str]) -> dict[str, str]:
@@ -1164,6 +1243,60 @@ def _check_pinned_drains() -> None:
         require_drains_unchanged(_PINNED_DRAINS, mode=_PINNED_MODE)
 
 
+def records_holding_the_balancer() -> list[str]:
+    """The canonical record, its mirrors and the plain NYTE name (where this
+    reconciler publishes it, reconcile_nyte) that hold the balancer's address
+    now.
+
+    Raises if the address or a record cannot be read: then it is not known.
+    An empty answer, or one that is not a list of record sets, is a record
+    that cannot be read (current_dns_record), never one that is absent.
+    """
+    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
+    # The run's read (read_balancer_address), or, if that one failed, a read
+    # with the full retries, kept for the rest of the run.
+    address = _BALANCER_ADDRESS or balancer.address()
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
+    held: list[str] = []
+    records = [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]
+    if NYTE_API_ALIASES_ENABLED and API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}:
+        records.append((NYTE_API_ZONE, NYTE_API_HOSTS[0] + "."))
+    for zone, record in records:
+        current = current_dns_record(zone, record, "A")
+        if current is not None and address in record_ips(current):
+            held.append(record)
+    return held
+
+
+def balancer_engaged(mode: str) -> bool:
+    """Do drains still have to follow the balancer (its backend capacities)?
+
+    With `mixed` or `only`, always. With `off`, until no canonical record
+    holds its address: `off` takes the address out at the next pass that
+    has an attested instance to publish in its place (canonical_below_the_floor),
+    and until then callers still reach it, so a drained region must still be
+    out of it. If that cannot be read, yes. Once the records are read without
+    it, `off` is what it always was.
+    """
+    if mode != "off":
+        return True
+    try:
+        held = records_holding_the_balancer()
+    except (balancer.Unreadable, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        _warn(
+            "balancer: the setting is off, but whether a canonical record still holds the "
+            f"balancer's address could not be read ({exc}); drains still follow the balancer"
+        )
+        return True
+    if held:
+        log(
+            f"balancer: the setting is off, but {held} still hold the balancer's address; "
+            "drains still follow the balancer until a pass takes it out"
+        )
+        return True
+    return False
+
+
 def update_persistent_drain(
     region: str,
     *,
@@ -1184,11 +1317,12 @@ def update_persistent_drain(
             drains[region] = origin
     else:
         drains.pop(region, None)
-    if mode == "off":
+    if mode == "off" and not balancer_engaged(mode):
         set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))
         return drains
-    # The balancer is published, so "drained" has to mean out of the balancer
-    # too. The order keeps an interruption on the safe side: a region is taken
+    # The balancer is published (or, with `off`, a canonical record still
+    # holds its address: balancer_engaged), so "drained" has to mean out of
+    # the balancer too. The order keeps an interruption on the safe side: a region is taken
     # out of the balancer BEFORE its drain is recorded and put back only AFTER
     # the drain is cleared, so what a crash can leave is "capacity 0, not
     # marked drained" (less capacity), never "marked drained, still a target".
@@ -1334,24 +1468,75 @@ class BalancerVerdict(NamedTuple):
     unsent: tuple[str, ...] = ()
 
 
-def leaving_instances(results: list[tuple[dict, bool]]) -> frozenset[str] | None:
-    """Instances that their group is deleting or abandoning, or None if unknown.
+class GroupListing(NamedTuple):
+    """What the gateway groups said about their instances in one pass."""
 
-    Only the groups of regions with an instance in `results` are read: an
-    instance outside them is not one this pass could publish. None means a
-    group could not be read; the caller then leaves nothing out, which is
-    what every pass did before groups were read at all.
+    # (region, instance name) -> current action, for every instance of every
+    # group that was read.
+    actions: dict[tuple[str, str], str]
+    # The regions whose group was read.
+    read: frozenset[str]
+    # The regions of the inventory, each holding one of the instances asked
+    # about, whose group could not be read.
+    unread: frozenset[str] = frozenset()
+
+
+def read_groups(instances: Iterable[dict]) -> GroupListing:
+    """The groups of the inventory's regions that hold one of `instances`,
+    each read on its own.
+
+    A group that cannot be read is logged and left out of `read`: what it
+    says of its own instances is then unknown, and every other region's
+    instances are still judged by their own group. An instance in a region
+    with no group of the inventory is in none.
     """
     groups = gcp_enclave_groups()
-    regions = sorted({inst["region"] for inst, _ok in results if inst["region"] in groups})
-    try:
-        return frozenset(balancer.instances_leaving({region: groups[region] for region in regions}))
-    except (balancer.Unreadable, ValueError) as exc:
-        log(
-            "reconcile: could not read which instances their groups are deleting "
-            f"({exc}); none is left out this pass"
-        )
-        return None
+    actions: dict[tuple[str, str], str] = {}
+    read: set[str] = set()
+    unread: set[str] = set()
+    for region in sorted({inst["region"] for inst in instances if inst["region"] in groups}):
+        try:
+            members = balancer.group_members(region, groups[region])
+        except (balancer.Unreadable, ValueError) as exc:
+            log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); none of "
+                f"{region} is left out as leaving, or confirmed as staying, this pass")
+            unread.add(region)
+            continue
+        actions.update({(region, name): action for name, action in members.items()})
+        read.add(region)
+    return GroupListing(actions, frozenset(read), frozenset(unread))
+
+
+def leaving_instances(listing: GroupListing) -> frozenset[str]:
+    """The instances that their group is deleting or abandoning."""
+    return frozenset(name for (_region, name), action in listing.actions.items()
+                     if action in balancer.LEAVING_ACTIONS)
+
+
+def staying_instances(listing: GroupListing, instances: list[dict]) -> tuple[list[dict], list[str]]:
+    """(staying, unconfirmed): the instances of `instances` that their own
+    region's group, read in this pass, lists under one of STAYING_ACTIONS,
+    and each other one as "<name> (<why>)".
+
+    An instance attests by its address, and it can leave its group after
+    that and before the group is read: one the group no longer lists, or
+    lists as leaving it, restarting or recreating it, is no member that
+    stands in for the balancer or survives below the floor. Nor is one
+    whose group could not be read.
+    """
+    staying: list[dict] = []
+    unconfirmed: list[str] = []
+    for inst in instances:
+        action = listing.actions.get((inst["region"], inst["name"]))
+        if inst["region"] not in listing.read:
+            unconfirmed.append(f"{inst['name']} (its region's group was not read)")
+        elif action is None:
+            unconfirmed.append(f"{inst['name']} (its group does not list it)")
+        elif action not in balancer.STAYING_ACTIONS:
+            unconfirmed.append(f"{inst['name']} (its group is {action} it)")
+        else:
+            staying.append(inst)
+    return staying, unconfirmed
 
 
 def evaluate_balancer(
@@ -1479,12 +1664,16 @@ def evaluate_balancer(
                 )
         elif backend.capacity > 0:
             serving.append(backend)
-        else:
+        elif backend.capacity == 0:
             log(
                 f"reconcile: balancer: {backend.region} is not drained but its backend "
                 f"is at capacity 0, so it is out of the balancer; --clear-drain-region "
                 f"{backend.region} re-admits it"
             )
+        else:
+            # Neither above 0 nor 0 (balancer.backends reads no such capacity):
+            # not a region out of the balancer.
+            reasons.append(f"{backend.region}'s backend has no readable capacity")
 
     attested = {inst["name"]: (inst, ok) for inst, ok in results}
     healthy = 0
@@ -1646,37 +1835,76 @@ class BalancerPublisher:
         return sorted({*qualified_ips, self.verdict.address})
 
 
-def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bool) -> None:
-    """Below the floor nothing is reconciled, so the balancer's address is taken out here.
+def _error(message: str) -> None:
+    # An error annotation in a workflow run; a plain line anywhere else.
+    prefix = "::error::" if os.environ.get("GITHUB_ACTIONS") == "true" else "ERROR: "
+    log(prefix + message)
+
+
+def canonical_below_the_floor(
+    mode: str,
+    verdict: BalancerVerdict | None,
+    *,
+    apply: bool,
+    survivors: Callable[[], tuple[list[str], str | None]] = lambda: ([], "nothing was asked"),
+) -> bool:
+    """Below the floor nothing is reconciled, so the balancer's address is handled here.
 
     The floor leaves the last-good canonical records in place when fewer than
-    MIN_HEALTHY instances attest. With the setting on, such a record can hold
-    the balancer's address from an earlier pass, and this pass verified
-    nothing that stands behind it: fewer than MIN_HEALTHY attested instances
-    cannot satisfy P4, and the caller's-line finding (B7) ends here too. The
-    instance addresses stay, as the floor has always left them; the
-    balancer's goes.
+    MIN_HEALTHY instances attest. Such a record can hold the balancer's
+    address from an earlier pass, and this pass verified nothing that stands
+    behind it: fewer than MIN_HEALTHY attested instances cannot satisfy P4,
+    and the caller's-line finding (B7) ends here too.
 
-    A record that is the balancer's address alone (the setting `only`) is
-    left as it is: nothing attested can take its place, and keeping it is
-    what `only` does below the floor. The way back is `off`
-    (docs/runbooks/gateway-balancer.md, "Below the floor").
+      only   The records are left as they are, the balancer's address
+             included: it is what the setting publishes, and the balancer
+             itself sends connections only to instances its readiness check
+             reports ready. The way back is `off`. Except in the B7
+             emergency (the balancer takes a caller's PROXY line for its
+             own): then as `mixed`, below.
+      mixed  The balancer's address goes from a record that holds instance
+             addresses beside it; they stay, as the floor has always left
+             them. A record that is the balancer's address alone is left as
+             it is, and that is logged as an error.
+      off    The operator's way away from the balancer, which may be what is
+             broken, so its address goes in every case where something can
+             take its place. From a record that holds instance addresses
+             beside it, as with `mixed`. A record that is the balancer's
+             address alone gets `survivors()`: the instances that attest in
+             this pass, outside drained, pending and excluded regions, that
+             their own group lists as staying. One is enough: one attested
+             instance serves callers, a balancer the operator turned away
+             from may not. It is written at FLOOR_FALLBACK_TTL, and every
+             later pass below the floor under `off` gives a record that
+             carries it the survivors of that pass in turn, until a pass
+             above the floor republishes it: an instance that stops
+             attesting does not stay the one address callers get. With no
+             survivors the record is left and that is logged as an error.
 
-    A failed read or write is logged and not raised: the caller exits
-    non-zero either way. A drain set or a setting that changed meanwhile
-    still stops the pass (DrainsChangedError, from the write's own re-check).
+    No older list of addresses (the per-region records, say) ever takes the
+    balancer's place: it can hold instances that no longer attest or are
+    being deleted.
+
+    True if a record is the floor fallback after this pass (written now, or
+    left as it was because it already held the survivors). A failed read or
+    write is an error and is not raised: the caller exits non-zero either
+    way. A drain set or a setting that changed meanwhile still stops the
+    pass (DrainsChangedError, from the write's own re-check).
     """
-    # Read once a run: evaluate_balancer, which this pass ran, read it or
-    # failed to with the full retries; that failure is not waited out again.
-    address = publisher.verdict.address
-    if address is None:
+    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
+    if mode == "only" and not (verdict is not None and verdict.emergency):
         log(
-            "reconcile: floor: the last-good records were not checked for the "
-            "balancer's address: it could not be read in this run"
+            "reconcile: floor: setting only: the canonical records are left as they "
+            "are, the balancer's address included; `--set-balancer-mode off` is the "
+            "way back (docs/runbooks/gateway-balancer.md, \"Below the floor\")"
         )
-        return
+        return False
     records = [(DNS_ZONE, RECORD, "canonical")]
     records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]
+    # The plain NYTE name is not here: reconcile_nyte qualifies its own
+    # instances in every pass, below the floor included, and never keeps the
+    # balancer's address there (it needs a publishable balancer).
+    published: list[tuple[str, str, str, list[str], bool]] = []
     for zone, record, label in records:
         try:
             current = current_dns_record(zone, record, "A")
@@ -1684,29 +1912,90 @@ def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bo
             if current is None or "routingPolicy" in current:
                 continue
             ips = record_ips(current)
-            if address not in ips:
-                continue
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            _error(f"reconcile: floor: {label} {record} could not be read: {exc}")
+            continue
+        if ips:
+            published.append((zone, record, label, ips, current.get("ttl") == FLOOR_FALLBACK_TTL))
+    if not published:
+        return False
+    if verdict is not None:
+        # Read once a run: evaluate_balancer, which this pass ran, read it or
+        # failed to with the full retries; that failure is not waited out again.
+        address, unread = verdict.address, "it could not be read in this run"
+    else:
+        # `off` ran no evaluate_balancer: the run's read (read_balancer_address),
+        # or, if that one failed, a read with the full retries.
+        try:
+            address = _BALANCER_ADDRESS or balancer.address()
+            _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
+        except balancer.Unreadable as exc:
+            address, unread = None, str(exc)
+    if address is None:
+        _error(
+            "reconcile: floor: the last-good records were not checked for the "
+            f"balancer's address, so one that holds it keeps it: {unread}"
+        )
+        if mode != "off":
+            return False
+        # The floor fallback holds only instances a pass published, never
+        # the balancer's address: it still follows the survivors (below,
+        # `marked`). No other record is touched: none is `alone`.
+    standing: tuple[list[str], str | None] | None = None
+    fallback = False
+    for zone, record, label, ips, marked in published:
+        alone = address is not None and set(ips) == {address}
+        ttl: int | None = None
+        if address is not None and address in ips and not alone:
             kept = sorted(ip for ip in ips if ip != address)
+            change = (f"withdrawing the balancer's address from {label} {record}; the "
+                      f"last-good instance addresses {kept} stay")
+        elif mode == "off" and (alone or marked):
+            what = "the balancer's address alone" if alone else "the floor fallback"
+            if standing is None:
+                standing = survivors()
+            kept, unconfirmed = standing
             if not kept:
-                log(
-                    f"reconcile: floor: {label} {record} is the balancer's address "
-                    "alone; left in place, nothing attested can replace it"
+                why = unconfirmed or "no instance attests outside drained, pending and excluded regions"
+                _error(
+                    f"reconcile: floor: {label} {record} is {what} and the setting is off, but "
+                    f"nothing can take its place ({why}); left in place"
+                    + (", so callers still reach the balancer" if alone else "")
+                    + ". See docs/runbooks/gateway-balancer.md, \"Below the floor\""
                 )
                 continue
-            log(
-                f"reconcile: floor: withdrawing the balancer's address from {label} "
-                f"{record}; the last-good instance addresses {kept} stay"
+            if marked and sorted(ips) == kept:
+                fallback = True
+                log(f"reconcile: floor: {label} {record} is the floor fallback and holds the "
+                    f"{len(kept)} instance(s) that attest in this pass; left as it is")
+                continue
+            ttl = FLOOR_FALLBACK_TTL
+            change = (f"{label} {record} is {what} and the setting is off: publishing the "
+                      f"{len(kept)} instance(s) that attest in this pass {kept} in its place, "
+                      f"below the floor of {MIN_HEALTHY} (the floor fallback, TTL {ttl})")
+        elif alone:
+            _error(
+                f"reconcile: floor: {label} {record} is the balancer's address alone "
+                f"(setting {mode}), and fewer than {MIN_HEALTHY} instances attest, so "
+                "nothing current can take its place; left in place. See "
+                "docs/runbooks/gateway-balancer.md, \"Below the floor\""
             )
+            continue
+        else:
+            continue
+        try:
+            log(f"reconcile: floor: {change}")
             if apply:
-                set_dns_ips(zone, record, kept)
+                set_dns_ips(zone, record, kept, **({} if ttl is None else {"ttl": ttl}))
+                fallback = fallback or ttl is not None
                 log(f"reconcile: floor: APPLIED {label} {record}")
             else:
                 log(f"reconcile: floor: DRY-RUN {label} {record} (pass --apply to change DNS)")
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            log(
-                f"reconcile: floor: could not withdraw the balancer's address from "
-                f"{label} {record}: {exc}"
-            )
+            what = ("publish the floor fallback in" if ttl is not None
+                    else "withdraw the balancer's address from")
+            _error(f"reconcile: floor: could not {what} {label} {record}: {exc}")
+    return fallback
 
 
 def replace_cname_with_ips(
@@ -1714,12 +2003,24 @@ def replace_cname_with_ips(
     record: str,
     cname: dict,
     ips: list[str],
+    *,
+    ttl: int | None = None,
 ) -> None:
-    """Atomically replace an existing CNAME with an attested A record."""
-    cname_values = [str(value) for value in cname.get("rrdatas", [])]
-    cname_ttl = int(cname.get("ttl") or TTL)
-    if not cname_values:
-        raise RuntimeError(f"CNAME {record} has no rrdatas")
+    """Atomically replace an existing CNAME with an attested A record.
+
+    `cname` is the record set as current_dns_record read it. What the
+    transaction removes must be exactly what the record holds, so both are
+    read here by the value rule: its rrdatas a non-empty list of names that
+    are not blank, none twice, and its TTL, if listed, a whole number of
+    seconds (0 included; absent is TTL). Anything else raises RuntimeError,
+    which does not say what it held, before any transaction starts."""
+    try:
+        cname_values = unique(identity(value) for value in members(cname.get("rrdatas")))
+    except ValueError:
+        raise RuntimeError(f"the CNAME {record} could not be read: it has no list of values") from None
+    cname_ttl = cname.get("ttl", TTL)
+    if isinstance(cname_ttl, bool) or not isinstance(cname_ttl, int) or cname_ttl < 0:
+        raise RuntimeError(f"the CNAME {record} could not be read: its TTL is not a number of seconds")
 
     with tempfile.TemporaryDirectory(prefix="quill-dns-transaction-") as temp_dir:
         transaction_file = str(Path(temp_dir) / "transaction.yaml")
@@ -1752,7 +2053,7 @@ def replace_cname_with_ips(
             "add", *ips,
             "--name", record,
             "--type", "A",
-            "--ttl", str(TTL),
+            "--ttl", str(TTL if ttl is None else ttl),
         ])
         # The transaction file is local until this call; nothing has changed
         # in the zone yet, so this is the last moment the drains can be checked.
@@ -1760,7 +2061,7 @@ def replace_cname_with_ips(
         _run(["execute"])
 
 
-def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
+def set_dns_ips(zone: str, record: str, ips: list[str], *, ttl: int | None = None) -> None:
     """Atomically set the A record to `ips` (replace; no transaction race).
 
     `record-sets update` overwrites the record's rrdatas + ttl regardless of the
@@ -1777,7 +2078,7 @@ def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
     cname = current_dns_record(zone, record, "CNAME")
     if cname is not None:
         try:
-            replace_cname_with_ips(zone, record, cname, ips)
+            replace_cname_with_ips(zone, record, cname, ips, **({} if ttl is None else {"ttl": ttl}))
             return
         except RuntimeError:
             # A concurrent reconciler may have completed the promotion. Re-read
@@ -1797,7 +2098,7 @@ def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
         return subprocess.run(
             ["gcloud", "dns", "record-sets", verb, record,
              "--zone", zone, "--project", PROJECT,
-             "--type", "A", "--ttl", str(TTL), "--rrdatas", ",".join(ips)],
+             "--type", "A", "--ttl", str(TTL if ttl is None else ttl), "--rrdatas", ",".join(ips)],
             capture_output=True, text=True)
 
     verb = "update" if cur else "create"
@@ -1819,16 +2120,26 @@ def reconcile_dns_record(
     apply: bool,
     label: str,
     current_ips: list[str] | None = None,
+    floor_fallback: bool = False,
 ) -> None:
-    """Reconcile one canonical or compatibility record to one healthy set."""
+    """Reconcile one canonical or compatibility record to one healthy set.
+
+    `floor_fallback`: the record carries FLOOR_FALLBACK_TTL, and is written
+    again, at TTL, even if it holds `healthy_ips` already, so that a later
+    pass below the floor does not take it for the fallback. Applied, what
+    the record holds is handed to the Route 53 copy (_published)."""
     current = sorted(current_dns_ips(zone, record) if current_ips is None else current_ips)
-    if current == healthy_ips:
+    if current == healthy_ips and not floor_fallback:
         log(f"reconcile: {label} {record} already correct ({len(healthy_ips)} A)")
+        if apply:
+            _published(zone, record, healthy_ips)
         return
 
-    log(f"reconcile: {label} {record} {_shown(current)} -> {_shown(healthy_ips)}")
+    log(f"reconcile: {label} {record} {_shown(current)} -> {_shown(healthy_ips)}"
+        + (f" (the floor fallback, at TTL {TTL} again)" if floor_fallback else ""))
     if apply:
         set_dns_ips(zone, record, healthy_ips)
+        _published(zone, record, healthy_ips)
         log(f"reconcile: APPLIED {label} {record}")
     else:
         log(f"reconcile: DRY-RUN {label} {record} (pass --apply to change DNS)")
@@ -1859,7 +2170,8 @@ def verify_geo_zones(healthy: list[dict]) -> None:
         config = gcloud_json(["dns", "managed-zones", "describe", zone])
         if not isinstance(config, dict) or config.get("visibility") != "public":
             raise ValueError("GEO external health checks require a public managed zone")
-        dnssec = config.get("dnssecConfig", {}).get("state")
+        dnssec_config = config.get("dnssecConfig")
+        dnssec = dnssec_config.get("state") if isinstance(dnssec_config, dict) else None
         if dnssec not in {"off", "on"}:
             raise ValueError("GEO requires a known managed-zone DNSSEC state")
         if dnssec == "on" and any(len(ips) > 1 for ips in counts.values()):
@@ -1931,8 +2243,10 @@ def submit_dns_change(zone: str, change: dict) -> None:
             result = json.load(response)
     else:
         result = json.loads(_dns_change_by_the_deadline(request, _CALL_DEADLINE))
-    if not result.get("id"):
-        raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
+    try:
+        identity(result.get("id") if isinstance(result, dict) else None)
+    except ValueError:
+        raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying") from None
 
 
 # The most one receive of a change request's answer asks for
@@ -2016,8 +2330,11 @@ def replace_dns_record(zone: str, desired: dict, *, conflict_rereads: int = 1) -
     (reconcile_membership_record), passes 0, so that each of its attempts is
     one change request.
     """
-    if not record_ips(desired):
-        raise ValueError("refusing to publish an empty canonical record")
+    try:
+        record_ips(desired)
+    except ValueError as exc:
+        # record_ips raises for a policy that holds no address.
+        raise ValueError(f"refusing to publish an empty canonical record ({exc})") from None
     for attempt in range(conflict_rereads + 1):
         current = current_dns_record(zone, desired["name"], "A")
         if _same_dns_record(current, desired):
@@ -2050,16 +2367,20 @@ def reconcile_canonical_record(
     if not CANONICAL_GEO and not (current and "routingPolicy" in current):
         # Preserve the default flat writer and logs, including its race retry.
         reconcile_dns_record(zone, record, healthy_ips, apply=apply, label=label,
-                             current_ips=record_ips(current) if current else [])
+                             current_ips=record_ips(current) if current else [],
+                             floor_fallback=bool(current) and current.get("ttl") == FLOOR_FALLBACK_TTL)
         return
     desired = (canonical_geo_record(record, healthy) if CANONICAL_GEO and not force_flat else
                {"name": record, "type": "A", "ttl": TTL, "rrdatas": healthy_ips})
     if _same_dns_record(current, desired):
         log(f"reconcile: {label} {record} already correct")
+        if apply:
+            _published(zone, record, record_ips(desired))
         return
     log(f"reconcile: {label} {record} -> {json.dumps(desired, sort_keys=True)}")
     if apply:
         replace_dns_record(zone, desired)
+        _published(zone, record, record_ips(desired))
         log(f"reconcile: APPLIED {label} {record}")
     else:
         log(f"reconcile: DRY-RUN {label} {record} (pass --apply to change DNS)")
@@ -2671,6 +2992,9 @@ def reconcile_confidential(
                      "--project", PROJECT, "--type", "A", "--quiet"],
                     check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
                 )
+                _published(zone, record, [])
+        elif apply:
+            _published(zone, record, [])
     if not ips:
         log(f"reconcile: ERROR: no policy-qualified {tier} gateway; {tier} DNS remains fail-closed")
 
@@ -2832,7 +3156,7 @@ def assess_balancer(mode: str) -> BalancerPublisher:
         sys.exit("[FAIL] no running enclave instances discovered")
     results, allowed = attest_fleet_with_release_fallback(fleet, trusted)
     excluded = canonical_excluded_regions() | set(persistent_drains())
-    leaving = leaving_instances(results) or frozenset()
+    leaving = leaving_instances(read_groups(inst for inst, _ok in results))
     publisher = BalancerPublisher(mode, evaluate_balancer(results, allowed, excluded, leaving))
     publisher.require_canonical(API_HOST.rstrip("."))
     return publisher
@@ -2871,18 +3195,45 @@ _TEMPLATE_IMAGE_KEY = "tee-image-reference"
 
 
 def _template_image_digest(template: dict) -> str | None:
-    items = ((template.get("properties") or {}).get("metadata") or {}).get("items") or []
-    references = [item.get("value") for item in items
-                  if isinstance(item, dict) and item.get("key") == _TEMPLATE_IMAGE_KEY]
-    if len(references) != 1 or not isinstance(references[0], str):
+    """The digest of the image `template` runs; None (a refusal) if it cannot be read.
+
+    Its metadata items must be a list of objects, each with a key of its
+    own (cloud_dns_records' value rule), one of them the image's, whose
+    value is text that is not blank; an item that is not an object is not
+    skipped."""
+    properties = template.get("properties")
+    metadata = properties.get("metadata") if isinstance(properties, dict) else None
+    items = metadata.get("items") if isinstance(metadata, dict) else None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         return None
-    reference = references[0]
+    try:
+        # Each key once, as the API keeps them, and the image's value text.
+        keys = unique(identity(item.get("key")) for item in items)
+        reference = identity(items[keys.index(_TEMPLATE_IMAGE_KEY)].get("value"))
+    except ValueError:
+        return None
     pinned = re.search(r"@(sha256:[0-9a-f]{64})$", reference)
     if pinned:
         return pinned.group(1)
     described = balancer.gcloud_json(["artifacts", "docker", "images", "describe", reference])
-    digest = (described.get("image_summary") or {}).get("digest") if isinstance(described, dict) else None
+    summary = described.get("image_summary") if isinstance(described, dict) else None
+    digest = summary.get("digest") if isinstance(summary, dict) else None
     return digest if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
+
+
+def _template_names(templates: list, prefix: str) -> list[str]:
+    """The names of an instance template listing: each an object named
+    `<prefix>-<n>`, none twice. ValueError, saying no name, otherwise."""
+    names: list[str] = []
+    for template in templates:
+        if not isinstance(template, dict):
+            raise ValueError("a template that is not an object")
+        # Text of the region's pattern, which no blank name is.
+        name = template.get("name")
+        if not isinstance(name, str) or not re.fullmatch(rf"{re.escape(prefix)}-[0-9]+", name):
+            raise ValueError("a template named otherwise")
+        names.append(name)
+    return unique(names)
 
 
 def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
@@ -2907,9 +3258,16 @@ def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
         if not isinstance(templates, list) or not templates:
             refusals.append(f"{backend.region}: no instance template was found")
             continue
+        # Each an object named as asked for, and none twice: a name is said
+        # below only once it is known to be one of these.
+        try:
+            _template_names(templates, prefix)
+        except ValueError:
+            refusals.append(f"{backend.region}: the instance template listing could not be understood")
+            continue
         for template in templates:
-            name = template.get("name") if isinstance(template, dict) else None
-            digest = _template_image_digest(template) if isinstance(template, dict) else None
+            name = template["name"]
+            digest = _template_image_digest(template)
             if digest is None or digest not in capable:
                 refusals.append(
                     f"{backend.region}: template {name} carries an image that is not "
@@ -3133,6 +3491,23 @@ def _main_unlocked() -> int:
     if args.set_balancer_mode:
         return set_balancer_mode(args.set_balancer_mode)
 
+    # Before anything is read: a pass that fails before its records are
+    # published, or whose drains change under it, hands the Route 53 copy
+    # nothing (balancer.membership_file, written below). A dry run changes
+    # nothing, this file included. Every caller names a new file for each
+    # pass (enclave-rollout-drain-lib.sh, new_pass_handover), so there is
+    # nothing to remove; a file named again by hand that cannot be removed
+    # is an error, and the pass goes on, since DNS comes first. Such a file
+    # may well not be replaceable either (a directory, say): never name the
+    # same file for two passes.
+    _PUBLISHED.clear()
+    if args.apply:
+        try:
+            balancer.clear_membership()
+        except OSError as exc:
+            _error(f"reconcile: the file an earlier pass handed over could not be removed "
+                   f"({type(exc).__name__}); see QUILL_MEMBERSHIP_FILE")
+
     # DNS membership is gated first on the signed trust digest set. Artifact
     # Registry is a recovery-only fallback: consult it only when a live instance
     # fails the signed set, rather than scanning release history every two
@@ -3185,15 +3560,24 @@ def _main_unlocked() -> int:
     # names included, and is no balancer target. The tooling never lets an
     # autoscaler scale in (tools/gcp-mig-autoscaler.sh); a roll, the stockout
     # relief or the group itself can still remove an instance. With `off`
-    # the groups are read for the membership records alone (reconcile_membership,
-    # below), and every other name is what it always was.
+    # the groups are not read here (below the floor, canonical_below_the_floor
+    # reads them; above it, reconcile_membership reads the members' groups
+    # for the membership records alone), and every other name is what it
+    # always was. Each region's group is read on its own (read_groups): one
+    # that cannot be read leaves nothing of its own region out, and none of
+    # its instances is in the attested membership handed to the Route 53
+    # copy (staying_instances).
     leaving: frozenset[str] = frozenset()
-    # What the groups said, kept for the membership records: None if they
-    # could not be read (or, with `off`, were not read here).
+    listing = GroupListing({}, frozenset())
+    # What the groups said, kept for the membership records: None if one
+    # could not be read (or, with `off`, they were not read here); the
+    # membership then reads its members' own groups (membership_leaving).
     leaving_read: frozenset[str] | None = None
     if balancer_mode != "off":
-        leaving_read = leaving_instances(results)
-        leaving = leaving_read or frozenset()
+        listing = read_groups(inst for inst, _ok in results)
+        leaving = leaving_instances(listing)
+        if not listing.unread:
+            leaving_read = leaving
         gone = sorted(inst["name"] for inst in healthy if inst["name"] in leaving)
         if gone:
             log(
@@ -3212,7 +3596,13 @@ def _main_unlocked() -> int:
     healthy_ips = sorted({i["ip"] for i in canonical_healthy})
     # With the setting `off` nothing below knows a balancer exists: no read
     # (but of its address, for redaction, at the start of the run), no probe,
-    # no extra argument, the records of every pass before it.
+    # no extra argument, the records of every pass before it. The
+    # one exception is below the floor, where a last-good canonical record is
+    # checked against the balancer's address (canonical_below_the_floor): the
+    # address goes from a record that holds instances beside it, and a record
+    # that is the balancer's address alone gets the instances that attest
+    # now and are confirmed not to be leaving (floor_survivors), or is
+    # reported as an error.
     publisher: BalancerPublisher | None = None
     if balancer_mode != "off":
         publisher = BalancerPublisher(
@@ -3242,6 +3632,11 @@ def _main_unlocked() -> int:
             )
         )
 
+    # The attested membership handed to the Route 53 copy with what this pass
+    # published (_hand_over, below); set only with the setting on, above the
+    # floor.
+    handed_over: list[str] | None = None
+    drains_moved = False
     try:
         with pinned_drains(persistent, mode=balancer_mode):
             try:
@@ -3262,8 +3657,37 @@ def _main_unlocked() -> int:
                 log(f"reconcile: Trusted membership update failed: {exc}")
 
             if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):
-                if publisher is not None:
-                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)
+
+                def floor_survivors() -> tuple[list[str], str | None]:
+                    # Only `off` asks, and with `off` the groups were not read.
+                    # Each survivor is one its own group lists as staying.
+                    staying, unconfirmed = staying_instances(read_groups(canonical_healthy),
+                                                             canonical_healthy)
+                    if unconfirmed:
+                        log(f"reconcile: floor: not confirmed as staying in their group: {unconfirmed}")
+                    survivors = sorted({inst["ip"] for inst in staying})
+                    if not survivors and unconfirmed:
+                        return [], "no instance that attests is confirmed as staying in its group"
+                    return survivors, None
+
+                replaced = canonical_below_the_floor(
+                    balancer_mode,
+                    None if publisher is None else publisher.verdict,
+                    apply=args.apply,
+                    survivors=floor_survivors,
+                )
+                if publisher is not None and publisher.verdict.emergency:
+                    # The floor fails the pass as it always has; the B7
+                    # emergency keeps its own status (BALANCER_EMERGENCY_STATUS),
+                    # raised so the lease is still released as failed.
+                    log(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
+                        "the last-good record is left in place, and the B7 emergency stands")
+                    sys.exit(BALANCER_EMERGENCY_STATUS)
+                if replaced:
+                    sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
+                             "the canonical record is the floor fallback of the setting off (the "
+                             "instances that attest now, in the balancer's place), not a last-good "
+                             "record")
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                          "refusing to shrink DNS — leaving last-good record in place")
             # The floor above counts attested instances, not addresses in the
@@ -3319,6 +3743,26 @@ def _main_unlocked() -> int:
                     label="compatibility mirror",
                     force_flat=geo_degraded,
                 )
+            # The canonical record is published above the floor: the copy
+            # that runs next gets, in place of a record that is the
+            # balancer's address alone, what attested in this pass and its
+            # own group lists as staying (staying_instances): each instance
+            # handed over is confirmed by name. With the setting on only,
+            # where the groups are read; `off` never publishes the
+            # balancer's address alone. At least MIN_HEALTHY, or none.
+            if args.apply and publisher is not None:
+                staying, unconfirmed = staying_instances(listing, canonical_healthy)
+                if unconfirmed:
+                    _warn(f"reconcile: left out of the attested membership handed to the Route 53 "
+                          f"copy, as not confirmed staying in their group: {unconfirmed}")
+                confirmed = sorted({inst["ip"] for inst in staying})
+                if len(confirmed) >= MIN_HEALTHY:
+                    handed_over = confirmed
+                else:
+                    _warn(f"reconcile: no attested membership is handed to the Route 53 copy: "
+                          f"{len(confirmed)} instance(s) confirmed staying (< MIN_HEALTHY="
+                          f"{MIN_HEALTHY}); a backup name copied from a record that is the "
+                          "balancer's address alone keeps what it has")
 
             if PUBLISH_REGIONAL:
                 regional_by_region = attest_regional_instances(healthy, digest)
@@ -3328,6 +3772,7 @@ def _main_unlocked() -> int:
                     drained_regions=persistent_excludes,
                 )
     except DrainsChangedError as exc:
+        drains_moved = True
         if "balancer setting" in str(exc):
             log(
                 f"reconcile: REFUSED: {exc}. Nothing more is written from the "
@@ -3342,6 +3787,12 @@ def _main_unlocked() -> int:
         # Raised, not returned: main() turns it into exit 1 after the lease
         # has been released through its failure path.
         raise
+    finally:
+        # Below the floor and after a failure in the records too: the copy
+        # copies what this pass did publish, and nothing of a record it did
+        # not (the canonical record below the floor).
+        if args.apply:
+            _hand_over(handed_over, persistent, drains_moved=drains_moved)
     # Surface failures to monitoring, but only after ordinary DNS is reconciled.
     if membership_failed:
         # A line that starts with the marker, at column 0 on stderr, is what
