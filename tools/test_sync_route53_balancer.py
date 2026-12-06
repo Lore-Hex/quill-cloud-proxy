@@ -534,6 +534,7 @@ def run_step(script: str, **env: str) -> tuple[int, list[str], str]:
 RECONCILE = "uv run --script tools/reconcile-enclave-dns.py --apply"
 COPY = "python3 tools/sync-route53-api-aliases.py --apply"
 WITHDRAW = "python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only"
+MEMBERSHIP_WARNING = "::warning::the gateway membership records were not all reconciled"
 
 
 class CallerTests(unittest.TestCase):
@@ -549,6 +550,12 @@ class CallerTests(unittest.TestCase):
         code, commands, output = run_step(script, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
         self.assertEqual((code, commands), (1, [RECONCILE, WITHDRAW]))
         self.assertIn("::warning::the backup domains could not be checked for the balancer's address", output)
+        # A pass whose one failure is the membership records gets the full
+        # copy and is a warning, so the checks after this step still run.
+        code, commands, output = run_step(script, RECONCILE_STATUS="4")
+        self.assertEqual((code, commands), (0, [RECONCILE, COPY]))
+        self.assertIn(MEMBERSHIP_WARNING, output)
+        self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2")[:2], (2, [RECONCILE, COPY, WITHDRAW]))
 
     def test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_by_the_withdrawal(self) -> None:
         # Today's step stopped at the failed copy. The copy withdraws the
@@ -596,10 +603,12 @@ class CallerTests(unittest.TestCase):
         for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
             with self.subTest(path=path.name):
                 self.assertIsNone(pair.search(path.read_text()))
-        callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 2,
+        callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 3,
                    ".github/workflows/deploy-enclave-gcp.yml": 3, ".github/workflows/relieve-mig-stockout.yml": 1}
         for name, count in callers.items():
-            self.assertEqual((ROOT / name).read_text().count("reconcile_and_copy_backup_dns\n"), count, name)
+            text = (ROOT / name).read_text()
+            calls = text.count("reconcile_and_copy_backup_dns\n") + text.count("reconcile_and_copy_backup_dns --")
+            self.assertEqual(calls, count, name)
         # The secondary rolls go on after a failed pass with the copy, as they
         # always have (tools/test_balancer_off_is_today.py, FailedPassTests).
         secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
@@ -607,6 +616,74 @@ class CallerTests(unittest.TestCase):
         self.assertNotIn("reconcile_and_copy_backup_dns\n", secondary)
         self.assertIn("with_wave_dns_lock follow_backup_dns_withdrawal || true",
                       (ROOT / "tools/recover-gcp-region.sh").read_text())
+
+    def test_an_operators_change_goes_on_after_a_membership_only_failure(self) -> None:
+        # Status 4: every name customers resolve was reconciled. The mode
+        # change, its way back and the stockout drain copy and go on, with a
+        # warning, as after a pass that succeeded; a copy that fails still
+        # fails them.
+        off = "uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off"
+        drain = ("uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-east4 "
+                 "--drain-origin rollout --github-run-id 7")
+        for workflow, step, before, after, mode in (
+                ("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting", [], [], "mixed"),
+                ("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting", [], [], "off"),
+                ("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation", [off], [], "only"),
+                ("relieve-mig-stockout.yml", "Drain the region from canonical API DNS", [drain],
+                 ["bash tools/wait-canonical-drained.sh us-east4"], ""),
+                ("reconcile-enclave-dns.yml", "Reconcile canonical and regional DNS", [], [], "")):
+            script = step_script(workflow, step)
+            with self.subTest(workflow=workflow, step=step, mode=mode):
+                code, commands, output = run_step(script, RECONCILE_STATUS="4", MODE=mode)
+                self.assertEqual((code, commands), (0, [*before, RECONCILE, COPY, *after]))
+                self.assertIn(MEMBERSHIP_WARNING, output)
+                self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2", MODE=mode)[:2],
+                                 (2, [*before, RECONCILE, COPY, WITHDRAW]))
+                self.assertEqual(run_step(script, RECONCILE_STATUS="5", MODE=mode)[:2],
+                                 (5, [*before, RECONCILE, WITHDRAW]))
+
+    def test_entering_only_refuses_a_membership_only_failure(self) -> None:
+        # Under `only` the membership records are the one place the attested
+        # gateways are published together: the pass is strict, so that any
+        # membership record it could not reconcile fails it whatever the
+        # record's marker's age (tools/test_reconcile_enclave_dns.py,
+        # StrictMembershipEndToEndTests, runs it against the real reconciler),
+        # the step fails after the full copy, and the workflow's next step
+        # sets `off` again.
+        strict = f"{RECONCILE} --strict-membership"
+        script = step_script("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting")
+        code, commands, output = run_step(script, RECONCILE_STATUS="4", MODE="only")
+        self.assertEqual((code, commands), (4, [strict, COPY]))
+        self.assertNotIn(MEMBERSHIP_WARNING, output)
+        self.assertEqual(run_step(script, MODE="only")[:2], (0, [strict, COPY]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="1", MODE="only")[:2], (1, [strict, WITHDRAW]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2", MODE="only")[:2],
+                         (2, [strict, COPY, WITHDRAW]))
+
+    def test_only_entering_only_fails_on_a_membership_only_failure(self) -> None:
+        # Every other pass in a workflow or a script goes through the shared
+        # library's pass, which makes it a warning, or ignores its status.
+        flag = "--fail-on-membership"
+        lib = ROOT / "tools/enclave-rollout-drain-lib.sh"
+        for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
+            text = path.read_text()
+            with self.subTest(path=path.name):
+                if path.name == "set-gateway-balancer-mode.yml":
+                    self.assertEqual(text.count(flag), 1)
+                    self.assertIn(f'if [ "${{MODE}}" = "only" ]; then\n'
+                                  f"            reconcile_and_copy_backup_dns {flag}\n", text)
+                elif path != lib:
+                    self.assertNotIn(flag, text)
+                # The strict pass is the library's, for that flag alone.
+                code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+                self.assertEqual(sum(line.count("--strict-membership") for line in code), 1 if path == lib else 0)
+                for line in text.splitlines():
+                    if "reconcile-enclave-dns.py --apply" not in line:
+                        continue
+                    if path == lib and line.strip() == (
+                            'uv run --script tools/reconcile-enclave-dns.py --apply ${strict:+"${strict}"} || status=$?'):
+                        continue
+                    self.assertTrue(line.rstrip().endswith("|| true"), line)
 
     def test_the_mode_workflows_way_back_does_the_same(self) -> None:
         script = step_script("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation")
