@@ -117,8 +117,11 @@ jobs:
         # A pass whose one failure is the gateway membership records is a
         # warning, except when entering `only`: the canonical name is then
         # the balancer's address alone, and those records are the one place
-        # the attested gateways are published together, so the step fails
-        # after the copy and the step below sets `off` again.
+        # the attested gateways are published together. So that pass is
+        # strict (--strict-membership, from the shared library): any
+        # membership record it could not reconcile fails it, whatever the
+        # record's marker's age, and the step fails after the copy and the
+        # step below sets `off` again.
         run: |
           source tools/enclave-rollout-drain-lib.sh
           if [ "${MODE}" = "only" ]; then

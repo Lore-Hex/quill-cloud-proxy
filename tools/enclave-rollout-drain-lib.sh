@@ -54,16 +54,21 @@ RECONCILE_MEMBERSHIP_FAILED_STATUS=4
 # with its region drained, a recovery before its template is restored, a
 # drain clearing with the region drained again, or the five-minute
 # workflow's later checks. With --fail-on-membership (the mode workflow
-# entering `only`, alone) it is returned as it is. What pages on it is the
+# entering `only`, alone) the pass runs with --strict-membership, so that any
+# membership record it could not reconcile fails it, whatever the record's
+# marker's age, and the status is returned as it is. What pages on it is the
 # scheduled Cloud Run reconciler's own `[FAIL] ` line and exit status
 # (docs/runbooks/gateway-balancer.md, "The membership record"). Every other
 # status is returned as it is. Variables the caller puts in front of the
 # call reach the pass.
 reconcile_dns_pass() {
-  local status=0
-  uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
+  local status=0 strict=""
+  if [ "${1-}" = "--fail-on-membership" ]; then
+    strict="--strict-membership"
+  fi
+  uv run --script tools/reconcile-enclave-dns.py --apply ${strict:+"${strict}"} || status=$?
   if [ "${status}" -eq "${RECONCILE_MEMBERSHIP_FAILED_STATUS}" ] && \
-      [ "${1-}" != "--fail-on-membership" ]; then
+      [ -z "${strict}" ]; then
     echo "::warning::the gateway membership records were not all reconciled (the reconciler's ERROR lines say why); every name customers resolve was, so this goes on" >&2
     return 0
   fi

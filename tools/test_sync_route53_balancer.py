@@ -644,16 +644,21 @@ class CallerTests(unittest.TestCase):
 
     def test_entering_only_refuses_a_membership_only_failure(self) -> None:
         # Under `only` the membership records are the one place the attested
-        # gateways are published together: the step fails after the full
-        # copy, and the workflow's next step sets `off` again.
+        # gateways are published together: the pass is strict, so that any
+        # membership record it could not reconcile fails it whatever the
+        # record's marker's age (tools/test_reconcile_enclave_dns.py,
+        # StrictMembershipEndToEndTests, runs it against the real reconciler),
+        # the step fails after the full copy, and the workflow's next step
+        # sets `off` again.
+        strict = f"{RECONCILE} --strict-membership"
         script = step_script("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting")
         code, commands, output = run_step(script, RECONCILE_STATUS="4", MODE="only")
-        self.assertEqual((code, commands), (4, [RECONCILE, COPY]))
+        self.assertEqual((code, commands), (4, [strict, COPY]))
         self.assertNotIn(MEMBERSHIP_WARNING, output)
-        self.assertEqual(run_step(script, MODE="only")[:2], (0, [RECONCILE, COPY]))
-        self.assertEqual(run_step(script, RECONCILE_STATUS="1", MODE="only")[:2], (1, [RECONCILE, WITHDRAW]))
+        self.assertEqual(run_step(script, MODE="only")[:2], (0, [strict, COPY]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="1", MODE="only")[:2], (1, [strict, WITHDRAW]))
         self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2", MODE="only")[:2],
-                         (2, [RECONCILE, COPY, WITHDRAW]))
+                         (2, [strict, COPY, WITHDRAW]))
 
     def test_only_entering_only_fails_on_a_membership_only_failure(self) -> None:
         # Every other pass in a workflow or a script goes through the shared
@@ -669,10 +674,14 @@ class CallerTests(unittest.TestCase):
                                   f"            reconcile_and_copy_backup_dns {flag}\n", text)
                 elif path != lib:
                     self.assertNotIn(flag, text)
+                # The strict pass is the library's, for that flag alone.
+                code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+                self.assertEqual(sum(line.count("--strict-membership") for line in code), 1 if path == lib else 0)
                 for line in text.splitlines():
                     if "reconcile-enclave-dns.py --apply" not in line:
                         continue
-                    if path == lib and line.strip() == "uv run --script tools/reconcile-enclave-dns.py --apply || status=$?":
+                    if path == lib and line.strip() == (
+                            'uv run --script tools/reconcile-enclave-dns.py --apply ${strict:+"${strict}"} || status=$?'):
                         continue
                     self.assertTrue(line.rstrip().endswith("|| true"), line)
 
