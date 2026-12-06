@@ -637,7 +637,8 @@ def finish_reconcile_lease(lease: ReconcileLease, *, succeeded: bool) -> None:
     # In the scheduled job the token and the write together answer by
     # cleanup_deadline, or the release is abandoned: their own timeouts bound
     # each socket operation, so an answer sent a little at a time would hold
-    # them past the job's timeout. Every [FAIL] line is printed by now.
+    # them past the job's timeout. The pass's own [FAIL] lines are printed by
+    # now; a guard's, that of a run stopped by sys.exit, as the run ends.
     started = job_started()
     generation = release() if started is None else _answer_by(
         cleanup_deadline(started), release,
