@@ -23,13 +23,17 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import urllib.error
 import urllib.parse
 from pathlib import Path
+from typing import Callable
 from unittest import mock
 
 import gcp_gateway_balancer as balancer
+from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_listings,
+                               drain_payloads, leaks)
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPUTE = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
@@ -397,7 +401,6 @@ class ReadTests(ModuleTest):
             {"name": f"{self.TAGS}/gcp-proxy-line-3", "version": f"{package}/versions/{'sha256:' + 'f' * 64}x"},
             {"name": f"{self.TAGS}/gcp-proxy-line-4", "version": f"x{package}/versions/{'sha256:' + '1' * 64}"},
             {"name": f"{self.TAGS}/gcp-proxy-line-5", "version": f"{package}/versions/{'sha256:' + 'A' * 64}"},
-            {"name": f"{self.TAGS}/gcp-proxy-line-6"},
             {"name": f"{self.TAGS}/gcp-proxy-line-7", "version": "sha256:" + "2" * 64},
             # The API's filter ignores case: such a tag is answered, and left out.
             {"name": f"{self.TAGS}/GCP-Proxy-Line-8", "version": f"{package}/versions/{'sha256:' + '3' * 64}"},
@@ -1032,6 +1035,12 @@ class MembershipTests(unittest.TestCase):
                 lambda: self.document(published=[dict(self.PUBLISHED[0], addresses=[7])]), "cannot be understood"),
             "a published record is not an object": (
                 lambda: self.document(published=["api.trustedrouter.com."]), "cannot be understood"),
+            "a published record is a list of its field names": (
+                lambda: self.document(published=[["zone", "record", "addresses"]]), "cannot be understood"),
+            "a published zone is not text": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], zone=5)]), "cannot be understood"),
+            "a published record name is not text": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], record=["r."])]), "cannot be understood"),
             "a record is published twice": (
                 lambda: self.document(published=self.PUBLISHED * 2), "names a record twice"),
             "others can write it": (lambda: (self.document(), self.path.chmod(0o620)), "no one else can write"),
@@ -1224,15 +1233,15 @@ class PrerollTests(ModuleTest):
             self.gcloud.a_list_answer = {"name": "api.trustedrouter.com.", "rrdatas": [ADDRESS]}
             code, message = self.run_preroll()
             self.assertEqual(code, 1)
-            self.assertIn("could not be listed", message)
+            self.assertIn("could not be read: the answer is not a list of record sets", message)
         self.gcloud.a_list_answer = None
         # An empty answer is not an absent record, and a record that cannot
         # be understood is not one without the address.
-        for answer, reason in ((None, "could not be listed"),
+        for answer, reason in ((None, "not a list of record sets"),
                                ([{"name": "api.trustedrouter.com.", "type": "A", "rrdatas": None}],
-                                "cannot be understood"),
+                                "has no list of values"),
                                ([{"name": "api.trustedrouter.com.", "type": "A",
-                                  "routingPolicy": {"wrr": {}}}], "cannot be understood")):
+                                  "routingPolicy": {"wrr": {}}}], "unsupported DNS routing policy")):
             with self.subTest(answer=answer), mock.patch.object(balancer, "gcloud_json", return_value=answer), \
                     self.assertRaisesRegex(balancer.Unreadable, reason) as raised:
                 balancer.records_holding(ADDRESS)
@@ -1243,7 +1252,7 @@ class PrerollTests(ModuleTest):
             with self.subTest(stdout=stdout), \
                     mock.patch.object(balancer, "_run", return_value=subprocess.CompletedProcess(
                         [], 0, stdout=stdout, stderr="")), mock.patch.object(balancer, "_sleep"), \
-                    self.assertRaisesRegex(balancer.Unreadable, "could not be listed|not JSON") as raised:
+                    self.assertRaisesRegex(balancer.Unreadable, "could not be read|empty|not JSON") as raised:
                 balancer.records_holding(ADDRESS)
             self.assertNotIn(ADDRESS, str(raised.exception))
         self.assertEqual(self.gcloud.mutations(), [])
@@ -1538,6 +1547,284 @@ class TagScriptTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", build)
         self.assertIn('      - "tools/tag-proxy-line-image.sh"\n', workflow)
         self.assertEqual(len(balancer.FLOOR_COMMIT), 40)
+
+
+class StrictReaderTests(unittest.TestCase):
+    """Every reader of this module, fed every answer that says nothing
+    (malformed_answers) through its real command runner (gcloud_json over
+    _run): each raises Unreadable (or Refused), and each guard on top of it
+    refuses: no roll into a region the balancer may still serve, no
+    capacity reported set that did not read back. Nothing raised or printed
+    says what the answer held. Only a well-formed empty listing is an absent
+    record, and a well-formed answer still reads."""
+
+    STATE, CANONICAL = balancer.STATE_RECORD, balancer.CANONICAL_RECORDS[0][1]
+
+    def setUp(self) -> None:
+        patch = mock.patch.object(balancer, "_sleep")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
+        """call(), with gcloud printing `answer_for(command)`: what it
+        returned or raised, and what it printed."""
+        printed = io.StringIO()
+        with mock.patch.object(balancer, "_run", side_effect=lambda command, timeout: completed(answer_for(command))), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                outcome: object = call()
+            except Exception as exc:  # noqa: BLE001 - the outcome under test
+                outcome = exc
+        return outcome, printed.getvalue()
+
+    def assert_unreadable(self, outcome: object, printed: str,
+                          kinds: tuple[type, ...] = (balancer.Unreadable,)) -> None:
+        self.assertIsInstance(outcome, kinds)
+        assert isinstance(outcome, BaseException)
+        shown = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertFalse(leaks(shown + printed), shown + printed)
+
+    @staticmethod
+    def production(state: str = "[]", canonical: str = "[]", address: str | None = None,
+                   backend: str | None = None) -> Callable[[list[str]], str]:
+        """gcloud's answers: the drain record, the canonical record (the
+        others are absent), the address resource and the backend service."""
+        address = json.dumps({"name": balancer.ADDRESS, "address": ADDRESS}) if address is None else address
+        backend = json.dumps(service()) if backend is None else backend
+
+        def answer(command: list[str]) -> str:
+            if "record-sets" in command:
+                name = command[command.index("--name") + 1]
+                return {StrictReaderTests.STATE: state, StrictReaderTests.CANONICAL: canonical}.get(name, "[]")
+            if "addresses" in command:
+                return address
+            if "backend-services" in command:
+                return backend
+            raise AssertionError(f"unexpected command: {command}")
+        return answer
+
+    def test_an_empty_answer_is_a_read_that_failed_and_is_tried_again(self) -> None:
+        answers = iter(["", " \n", "[]"])
+        self.assertEqual(self.read(lambda command: next(answers), lambda: balancer.gcloud_json(["x"]))[0], [])
+        for label, answer in NOTHING:
+            with self.subTest(answer=label):
+                calls: list[list[str]] = []
+                outcome, printed = self.read(lambda command: calls.append(command) or answer,
+                                             lambda: balancer.gcloud_json(["dns", "record-sets", "list"]))
+                self.assert_unreadable(outcome, printed)
+                self.assertEqual(len(calls), balancer.READ_ATTEMPTS)
+
+    def test_a_setting_that_says_nothing_is_not_off(self) -> None:
+        for label, answer in (*cloud_dns_listings(self.STATE, "TXT", '"v2"'), *drain_payloads(self.STATE)):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(self.production(state=answer), balancer.current_mode))
+        for label, answer in cloud_dns_absent(self.STATE, "TXT", '"v3;balancer=only"'):
+            with self.subTest(absent=label):
+                self.assertEqual(self.read(self.production(state=answer), balancer.current_mode)[0], "off")
+        mixed = json.dumps([{"name": self.STATE, "type": "TXT", "rrdatas": ['"v3;balancer=mixed"']}])
+        self.assertEqual(self.read(self.production(state=mixed), balancer.current_mode)[0], "mixed")
+
+    def test_a_canonical_record_that_says_nothing_is_not_one_without_the_balancer(self) -> None:
+        for label, answer in cloud_dns_listings(self.CANONICAL, "A", "203.0.113.5"):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(self.production(canonical=answer),
+                                                  lambda: balancer.records_holding(ADDRESS)))
+        for label, answer in cloud_dns_absent(self.CANONICAL, "A", ADDRESS):
+            with self.subTest(absent=label):
+                self.assertEqual(self.read(self.production(canonical=answer),
+                                           lambda: balancer.records_holding(ADDRESS))[0], [])
+        holding = json.dumps([{"name": self.CANONICAL, "type": "A", "rrdatas": ["203.0.113.5", ADDRESS]}])
+        self.assertEqual(self.read(self.production(canonical=holding),
+                                   lambda: balancer.records_holding(ADDRESS))[0], [self.CANONICAL])
+
+    def test_the_roll_guard_refuses_whatever_says_nothing(self) -> None:
+        off = json.dumps([{"name": self.STATE, "type": "TXT", "rrdatas": ['"v2"']}])
+        mixed = json.dumps([{"name": self.STATE, "type": "TXT", "rrdatas": ['"v3;balancer=mixed"']}])
+        holding = json.dumps([{"name": self.CANONICAL, "type": "A", "rrdatas": [ADDRESS]}])
+        drained = json.dumps(service({"us-east4": 0.0}))
+        cases: list[tuple[str, Callable[[list[str]], str]]] = []
+        cases += [(f"the setting: {label}", self.production(state=answer, backend=drained))
+                  for label, answer in cloud_dns_listings(self.STATE, "TXT", '"v2"')]
+        cases += [(f"off, the canonical record: {label}", self.production(state=off, canonical=answer))
+                  for label, answer in cloud_dns_listings(self.CANONICAL, "A", "203.0.113.5")]
+        cases += [(f"off, the address: {label}", self.production(state=off, address=answer))
+                  for label, answer in (*NOT_AN_OBJECT, ("no address", json.dumps({"name": balancer.ADDRESS})),
+                                        ("an address that is not text", json.dumps({"address": [SENTINEL]})),
+                                        ("an address that is not one", json.dumps({"address": SENTINEL + ".1"})))]
+        backend_shapes = [*NOT_AN_OBJECT, ("no name", json.dumps({"backends": []})),
+                          ("backends that are not a list", json.dumps(service(backends=SENTINEL))),
+                          ("backends null", json.dumps(service(backends=None))),
+                          ("backends a number", json.dumps(service(backends=5))),
+                          ("a backend that is not an object", json.dumps(service(backends=[SENTINEL]))),
+                          ("a backend without a group", json.dumps(service(backends=[{"capacityScaler": 0}]))),
+                          ("a group that is not text", json.dumps(service(backends=[{"group": 5}])))]
+        for label, answer in backend_shapes:
+            cases.append((f"mixed, the backend service: {label}", self.production(state=mixed, backend=answer)))
+            cases.append((f"off and held, the backend service: {label}",
+                          self.production(state=off, canonical=holding, backend=answer)))
+        # A capacity that is not a number is unknown: neither drained nor serving.
+        for label, capacity in (("text", "0"), ("true", True), ("false", False), ("null", None),
+                                ("missing", "missing")):
+            backend = {"group": group_url("us-east4")}
+            if capacity != "missing":
+                backend["capacityScaler"] = capacity
+            cases.append((f"mixed, a capacity that is {label}",
+                          self.production(state=mixed, backend=json.dumps(service(backends=[backend])))))
+        for label, answer_for in cases:
+            with self.subTest(case=label):
+                code, printed = self.read(answer_for, lambda: balancer.preroll("us-east4"))
+                self.assertEqual(code, 1, printed)
+                self.assertFalse(leaks(printed) or ADDRESS in printed, printed)
+        # Positive controls: under off with no record holding the address it
+        # rolls without reading the backends; drained, it rolls; a region
+        # that is no backend (a service that lists none) is not served.
+        for label, answer_for in (
+                ("off, held by no record", self.production(state=off, backend="not read")),
+                ("absent setting, held by no record", self.production(backend="not read")),
+                ("mixed, drained", self.production(state=mixed, backend=drained)),
+                ("off and held, drained", self.production(state=off, canonical=holding, backend=drained)),
+                ("mixed, no backends", self.production(state=mixed, backend=json.dumps(
+                    {"name": balancer.BACKEND_SERVICE})))):
+            with self.subTest(well_formed=label):
+                self.assertEqual(self.read(answer_for, lambda: balancer.preroll("us-east4")), (0, ""))
+
+    def test_a_health_listing_that_says_nothing_is_not_an_empty_one(self) -> None:
+        instance = f"{COMPUTE}/zones/us-east4-a/instances/e-1"
+
+        def entry(**fields: object) -> dict[str, object]:
+            return {"backend": group_url("us-east4"),
+                    "status": {"healthStatus": [{"instance": instance, "healthState": "HEALTHY"}]}, **fields}
+
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("[null]", "[null]"), ("[1]", "[1]"),
+                  ("[{}]", "[{}]")]
+        shapes += [(label, json.dumps([value])) for label, value in (
+            ("a backend that is not text", entry(backend=5)),
+            ("no status", {"backend": group_url("us-east4")}),
+            ("a status that is not an object", entry(status=SENTINEL)),
+            ("health that is not a list", entry(status={"healthStatus": SENTINEL})),
+            ("health of [1]", entry(status={"healthStatus": [1]})),
+            ("health of [{}]", entry(status={"healthStatus": [{}]})),
+            ("an instance that is not text", entry(status={"healthStatus": [{"instance": 5, "healthState": "HEALTHY"}]})),
+            ("a state that is not text", entry(status={"healthStatus": [{"instance": instance, "healthState": 5}]})),
+        )]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, balancer.health))
+        # Positive controls: a group with no instances lists no healthStatus.
+        self.assertEqual(self.read(lambda command: json.dumps([entry(status={"kind": "health"})]), balancer.health)[0],
+                         {"us-east4": []})
+        self.assertEqual(self.read(lambda command: json.dumps([entry()]), balancer.health)[0],
+                         {"us-east4": [("e-1", "HEALTHY")]})
+        self.assertEqual(self.read(lambda command: "[]", balancer.health)[0], {})
+
+    def test_a_health_check_that_says_nothing_cannot_be_the_readiness_answer(self) -> None:
+        backend = service(healthChecks=[HEALTH_CHECK_URL])
+        for label, answer in (*NOT_AN_OBJECT, ("no name", json.dumps({"type": "HTTP"}))):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer,
+                                                  lambda: balancer.health_check_requires_readiness(backend)))
+        # The backend service's own list of health checks.
+        for label, checks in (("missing", None), ("text", HEALTH_CHECK_URL), ("an object", {"0": HEALTH_CHECK_URL}),
+                              ("[null]", [None]), ("[5]", [5]), ("two", [HEALTH_CHECK_URL, HEALTH_CHECK_URL])):
+            with self.subTest(health_checks=label):
+                named = service() if checks is None else service(healthChecks=checks)
+                self.assert_unreadable(*self.read(lambda command: json.dumps(health_check()),
+                                                  lambda: balancer.health_check_requires_readiness(named)))
+        # An HTTP check whose HTTP settings cannot be read is not the
+        # readiness answer.
+        for label, http in (("missing", "missing"), ("null", None), ("text", SENTINEL), ("a list", [SENTINEL])):
+            check = {key: value for key, value in health_check().items() if key != "httpHealthCheck"}
+            if http != "missing":
+                check["httpHealthCheck"] = http
+            with self.subTest(http=label):
+                self.assertIs(self.read(lambda command: json.dumps(check),
+                                        lambda: balancer.health_check_requires_readiness(backend))[0], False)
+        # Positive controls: the API leaves out a field at its default.
+        for check in (health_check(), health_check(portSpecification=None, proxyHeader=None)):
+            self.assertIs(self.read(lambda command: json.dumps(check),
+                                    lambda: balancer.health_check_requires_readiness(backend))[0], True)
+
+    def test_a_group_listing_that_says_nothing_is_not_an_empty_group(self) -> None:
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("[null]", "[null]"), ("[1]", "[1]"),
+                  ("[{}]", "[{}]"), ("no action", json.dumps([dict(managed("e-1", "NONE"), currentAction=None)])),
+                  ("an empty action", json.dumps([dict(managed("e-1", "NONE"), currentAction="")])),
+                  ("an action that is a number", json.dumps([dict(managed("e-1", "NONE"), currentAction=5)])),
+                  ("an action that is a list", json.dumps([dict(managed("e-1", "NONE"), currentAction=["NONE"])])),
+                  ("an instance that is not text", json.dumps([dict(managed("e-1", "NONE"), instance=5)]))]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer,
+                                                  lambda: balancer.group_members("us-east4", GROUPS["us-east4"])))
+        self.assertEqual(self.read(lambda command: "[]",
+                                   lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0], {})
+        self.assertEqual(self.read(lambda command: json.dumps([managed("e-1", "NONE")]),
+                                   lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0], {"e-1": "NONE"})
+
+    def test_a_target_proxy_that_says_nothing_does_not_write_the_line(self) -> None:
+        import check_gcp_balancer_proxy_header as gate
+
+        proxy = {"name": balancer.TARGET_PROXY, "proxyHeader": "PROXY_V1",
+                 "service": f"{COMPUTE}/global/backendServices/{balancer.BACKEND_SERVICE}"}
+        with mock.patch.object(gate, "check"):
+            for label, answer in (*NOT_AN_OBJECT, ("no name", json.dumps({"proxyHeader": "PROXY_V1"})),
+                                  ("a header that is not text", json.dumps(dict(proxy, proxyHeader=[1]))),
+                                  ("a service that is not text", json.dumps(dict(proxy, service=5)))):
+                with self.subTest(answer=label):
+                    self.assert_unreadable(*self.read(lambda command: answer, balancer.require_proxies_write_the_line),
+                                           kinds=(balancer.Unreadable, balancer.Refused))
+            self.assertIsNone(self.read(lambda command: json.dumps(proxy), balancer.require_proxies_write_the_line)[0])
+
+    def test_a_tag_listing_that_says_nothing_names_no_capable_image(self) -> None:
+        tags = ReadTests.TAGS
+        digest = "sha256:" + "d" * 64
+        good = {"name": f"{tags}/gcp-proxy-line-1", "version": f"{tags[:-5]}/versions/{digest}"}
+        for label, answer in (("null", None), ("a list", []), ("a string", SENTINEL), ("a number", 5),
+                              ("tags that are not a list", {"tags": SENTINEL}), ("tags of [1]", {"tags": [1]}),
+                              ("tags null", {"tags": None}), ("tags an empty object", {"tags": {}}),
+                              ("tags an empty string", {"tags": ""}),
+                              ("tags of [{}]", {"tags": [{}]}),
+                              ("a tag without a version", {"tags": [{"name": good["name"]}]}),
+                              ("a version that is not text", {"tags": [dict(good, version=[SENTINEL])]}),
+                              ("a name that is not text", {"tags": [dict(good, name=5)]}),
+                              ("a page token that is not text", {"tags": [good], "nextPageToken": 5})):
+            with self.subTest(answer=label), mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", return_value=answer) as fetched:
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.capable_digests()
+                self.assertFalse(leaks(str(raised.exception)))
+                # Each attempt stops at the page it cannot read: a page token
+                # that is not text is not followed.
+                self.assertEqual(fetched.call_count, balancer.READ_ATTEMPTS)
+        # An access token that is empty is a read that failed too.
+        with mock.patch.object(balancer, "_run", return_value=completed(" \n")), \
+                mock.patch.object(balancer, "_get_json", return_value={"tags": [good]}), \
+                self.assertRaises(balancer.Unreadable):
+            balancer.capable_digests()
+        # Positive controls: a page with no tags lists none.
+        for answer, expected in (({}, set()), ({"tags": [good]}, {digest})):
+            with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", return_value=answer):
+                self.assertEqual(balancer.capable_digests(), expected)
+
+    def test_a_capacity_that_reads_back_as_nothing_is_not_set(self) -> None:
+        for label, answer in (*NOT_AN_OBJECT, ("no name", json.dumps({"backends": []})),
+                              ("backends that are not a list", json.dumps(service(backends=SENTINEL))),
+                              ("a capacity that is not a number",
+                               json.dumps(service(backends=[{"group": group_url("us-east4"), "capacityScaler": "0"}])))):
+            describes = iter([json.dumps(service({"us-east4": 1.0}))])
+
+            def answer_for(command: list[str], answer: str = answer) -> str:
+                if "update-backend" in command:
+                    return ""
+                return next(describes, answer)
+
+            with self.subTest(answer=label):
+                outcome, printed = self.read(answer_for, lambda: balancer.set_capacity("us-east4", 0))
+                self.assert_unreadable(outcome, printed)
+        # Positive control: one that reads back.
+        describes = iter([json.dumps(service({"us-east4": 1.0})), json.dumps(service({"us-east4": 0.0}))])
+        self.assertEqual(self.read(lambda command: "" if "update-backend" in command else next(describes),
+                                   lambda: balancer.set_capacity("us-east4", 0))[0], "changed")
 
 
 if __name__ == "__main__":

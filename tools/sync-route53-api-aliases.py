@@ -73,7 +73,7 @@ import traceback
 from typing import Any, Callable, NamedTuple
 
 import gcp_gateway_balancer as balancer
-from cloud_dns_records import record_ips
+from cloud_dns_records import listed_record, record_ips
 
 PROJECT = "quill-cloud-proxy"
 SOURCE_ZONE = "trustedrouter-com"
@@ -102,6 +102,13 @@ ALIASES = (
 
 
 def run_json(command: list[str]) -> Any:
+    """One gcloud or aws command's JSON answer.
+
+    Both answer every command this runs with JSON, never with nothing: an
+    empty answer is a command that failed (RuntimeError), as one that is
+    not JSON is. Reads try it again (_read_json_with_retries); a write is
+    never sent twice.
+    """
     try:
         result = subprocess.run(
             command,
@@ -118,11 +125,14 @@ def run_json(command: list[str]) -> Any:
         raise RuntimeError(
             f"{operation} failed with exit {exc.returncode}: {detail}"
         ) from None
+    operation = " ".join(command[:3])
+    if not (result.stdout and result.stdout.strip()):
+        raise RuntimeError(f"{operation} returned nothing")
     try:
-        return json.loads(result.stdout or "{}")
-    except json.JSONDecodeError as exc:
-        operation = " ".join(command[:3])
-        raise RuntimeError(f"{operation} returned invalid JSON") from exc
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        # Not chained: the error's message quotes the answer.
+        raise RuntimeError(f"{operation} returned invalid JSON") from None
 
 
 def normalized_ipv4(
@@ -193,7 +203,11 @@ _NO_BALANCER = BalancerView(None, True)
 _VIEW: list[BalancerView] = []
 
 
-def _read_json_with_retries(command: list[str], attempts: int = 3) -> Any:
+# How many times a read is tried (_read_json_with_retries).
+READ_ATTEMPTS = 3
+
+
+def _read_json_with_retries(command: list[str], attempts: int = READ_ATTEMPTS) -> Any:
     for attempt in range(1, attempts + 1):
         try:
             return run_json(command)
@@ -203,28 +217,35 @@ def _read_json_with_retries(command: list[str], attempts: int = 3) -> Any:
             time.sleep(float(attempt))
 
 
+def listed_source(record: str, record_type: str) -> dict | None:
+    """The Cloud DNS record set `record` of `record_type`, read now; None
+    only if gcloud lists none.
+
+    Read by the one rule every tool here reads a record set by
+    (cloud_dns_records.listed_record): an answer that is empty, not a list
+    of record sets, names the record twice, or gives it no values raises
+    ValueError, never "absent". What it held is not said.
+    """
+    rows = _read_json_with_retries(_source_command(record, record_type))
+    try:
+        return listed_record(rows, record, record_type)
+    except ValueError as exc:
+        raise ValueError(f"the {record_type} record {record} could not be read: {exc}") from None
+
+
+def _source_command(record: str, record_type: str = "A") -> list[str]:
+    return ["gcloud", "dns", "record-sets", "list", "--project", PROJECT,
+            "--zone", SOURCE_ZONE, "--name", record, "--type", record_type, "--format=json"]
+
+
 def current_drains() -> frozenset[str]:
     """The drained regions, from the drain record, read now."""
-    rows = _read_json_with_retries(
-        ["gcloud", "dns", "record-sets", "list", "--project", PROJECT,
-         "--zone", SOURCE_ZONE, "--name", balancer.STATE_RECORD,
-         "--type", "TXT", "--format=json"]
-    )
-    # gcloud lists an absent record as []; anything that is not a list (an
-    # empty answer reads as {}) says nothing about the drains.
-    if not isinstance(rows, list):
-        raise ValueError("the drain record listing was not a list")
-    values: list[str] = []
-    for row in rows:
-        if isinstance(row, dict) and row.get("name") == balancer.STATE_RECORD and row.get("type") == "TXT":
-            rrdatas = row.get("rrdatas")
-            if not isinstance(rrdatas, list):
-                raise ValueError("the drain record has no list of values")
-            values += [str(value) for value in rrdatas]
+    row = listed_source(balancer.STATE_RECORD, "TXT")
+    if row is None:
+        return frozenset()
+    values: list[str] = row["rrdatas"]
     if len(values) > 1:
         raise ValueError("the drain record holds more than one value")
-    if not values:
-        return frozenset()
     _, entries = balancer.split_state_payload(values[0].strip().strip('"'))
     return frozenset(entry.partition("=")[0] for entry in entries if entry)
 
@@ -246,7 +267,13 @@ def _balancer_address() -> str:
          "--global", "--project", PROJECT, "--format=json"]
     )
     value = described.get("address") if isinstance(described, dict) else None
-    address = ipaddress.ip_address(str(value))
+    if not isinstance(value, str):
+        raise ValueError("the balancer's address resource names no address")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        # Not chained: the error quotes what it could not read.
+        raise ValueError("the balancer's address resource names no IP address") from None
     if address.version != 4:
         raise ValueError("the balancer's address is not IPv4")
     return str(address)
@@ -266,24 +293,6 @@ def shown(ips: list[str], view: BalancerView | None = None) -> str:
     if not view.printable:
         return f"<{len(ips)} address(es)>"
     return balancer.redact(str(ips), view.address)
-
-
-def _source_command(record: str) -> list[str]:
-    return [
-        "gcloud",
-        "dns",
-        "record-sets",
-        "list",
-        "--project",
-        PROJECT,
-        "--zone",
-        SOURCE_ZONE,
-        "--name",
-        record,
-        "--type",
-        "A",
-        "--format=json",
-    ]
 
 
 ADDRESS_UNREAD_FOR_COPY = (
@@ -380,23 +389,14 @@ def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], Drains]:
     the record no longer holds any of is refused (ValueError).
     """
     view = balancer_view()
-    rows = run_json(_source_command(record))
-    if not isinstance(rows, list):
-        raise ValueError("canonical DNS query returned a non-list response")
-    values: list[str] | None = None
-    for row in rows:
-        if (
-            isinstance(row, dict)
-            and row.get("name") == record
-            and row.get("type") == "A"
-        ):
-            # Copy the complete attested membership, not one GEO location.
-            # Independent Route53 backups intentionally remain flat A records.
-            values = record_ips(row)
-            break
-    if values is None:
-        if record not in POLICY_SOURCES:
-            raise ValueError(f"canonical A record {record} was not found")
+    row = listed_source(record, "A")
+    if row is not None:
+        # Copy the complete attested membership, not one GEO location.
+        # Independent Route53 backups intentionally remain flat A records.
+        values = record_ips(row)
+    elif record not in POLICY_SOURCES:
+        raise ValueError(f"canonical A record {record} was not found")
+    else:
         values = []
     published, drains = published_under(record)
     bound = [value for value in values if _same_address(value) in published]
@@ -607,7 +607,18 @@ def follow_withdrawal_everywhere(
 
 
 def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str, Any] | None:
-    payload = run_json(
+    """The record set `alias.name` of `record_type`; None only if Route 53 lists none.
+
+    The listing starts at that name and type and holds at most one record
+    set: the one asked for, the next one in the zone (then it is absent),
+    or none. An answer that is empty, not an object whose ResourceRecordSets
+    is a list of record sets (objects whose Name and Type are strings), that
+    lists more than one, or that gives the one asked for no ResourceRecords
+    (a list of objects, each with a string Value) raises, never "absent":
+    an empty answer RuntimeError (run_json), the others ValueError. What it
+    held is not said: it can be the balancer's address.
+    """
+    payload = _read_json_with_retries(
         [
             "aws",
             "route53",
@@ -624,24 +635,35 @@ def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str
             "json",
         ]
     )
-    rows = payload.get("ResourceRecordSets", []) if isinstance(payload, dict) else []
-    if not rows or not isinstance(rows[0], dict):
+    rows = payload.get("ResourceRecordSets") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) > 1 or not all(
+            isinstance(row, dict) and isinstance(row.get("Name"), str) and isinstance(row.get("Type"), str)
+            for row in rows):
+        raise ValueError(f"the Route 53 listing of {alias.name} could not be understood")
+    if not rows or rows[0]["Name"] != alias.name or rows[0]["Type"] != record_type:
         return None
-    row = rows[0]
-    if row.get("Name") != alias.name or row.get("Type") != record_type:
-        return None
-    return row
+    _record_values(rows[0])
+    return rows[0]
+
+
+def _record_values(row: dict[str, Any]) -> list[str]:
+    """The values of a Route 53 record set: its ResourceRecords, a non-empty
+    list of objects, each with a non-empty string Value. Anything else (an
+    alias record among them) raises ValueError, without what it held."""
+    resources = row.get("ResourceRecords")
+    if not (isinstance(resources, list) and resources and all(
+            isinstance(item, dict) and isinstance(item.get("Value"), str) and item["Value"]
+            for item in resources)):
+        raise ValueError("a backup name's record set has no list of values")
+    return [item["Value"] for item in resources]
 
 
 def alias_ips(row: dict[str, Any] | None) -> list[str]:
-    """The addresses of a record set as current_alias_record reads it."""
+    """The addresses of a record set as current_alias_record reads it; []
+    only for none (None)."""
     if row is None:
         return []
-    resources = row.get("ResourceRecords", [])
-    if not isinstance(resources, list):
-        return []
-    values = [item.get("Value") for item in resources if isinstance(item, dict)]
-    return normalized_ipv4(values, minimum=0) if values else []
+    return normalized_ipv4(_record_values(row), minimum=0)
 
 
 def change_batch(alias: AliasRecord, ips: list[str]) -> dict[str, object]:
@@ -725,7 +747,7 @@ def apply_alias(alias: AliasRecord, ips: list[str], *, decided_from: Any = _UNRE
             raise ChangedSinceRead(f"Route 53 refused the change to {alias.name}: it no longer holds "
                                    "what the change was decided from") from None
         raise
-    change = payload.get("ChangeInfo", {}) if isinstance(payload, dict) else {}
+    change = payload.get("ChangeInfo") if isinstance(payload, dict) else None
     change_id = change.get("Id") if isinstance(change, dict) else None
     if not isinstance(change_id, str) or not change_id:
         raise RuntimeError(f"Route53 did not return a change ID for {alias.name}")

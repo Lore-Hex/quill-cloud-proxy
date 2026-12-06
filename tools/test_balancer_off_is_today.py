@@ -140,7 +140,11 @@ elif " instance-groups managed update " in words:
     if wanted is not None and not state.get("redistribution_is_lost"):
         state["redistribution"] = wanted.upper()
 elif " instance-groups managed list " in words:
-    print(json.dumps([group()] if state["exists"] else []))
+    if "group_listing" in state:
+        # What gcloud printed, as it is (StrictListingTests).
+        sys.stdout.write(state["group_listing"])
+    else:
+        print(json.dumps([group()] if state["exists"] else []))
 elif " instance-groups get-named-ports " in words:
     for port in state["named_ports"]:
         print(f"{port['name']}\t{port['port']}")
@@ -1016,9 +1020,14 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
         self.assertNotIn(READ_SETTING, commands)
 
     def test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change(self) -> None:
-        harness = Harness(self, fail={" managed list ": 2})
-        result = deploy_mig_block(harness)
-        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        # The group listing (retry_read_json), a record read (the balancer
+        # module's own retries) and the read-back of a named port it sets
+        # (retry_read).
+        for needle in (" managed list ", " dns record-sets list ", " get-named-ports "):
+            harness = Harness(self, named_ports=[], fail={needle: 2})
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, f"{needle}: {result.stderr[-2000:]}")
+            self.assertIn(" instance-groups set-named-ports ", "\n".join(harness.commands()))
         for needle in (" managed list ", " dns record-sets list "):
             harness = Harness(self, fail={needle: 9})
             result = deploy_mig_block(harness)
@@ -1057,6 +1066,74 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
                           a_records={"api.trustedrouter.com.": ["203.0.113.11", "203.0.113.12"]})
         result = deploy_mig_block(harness)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+    def test_a_group_listing_that_says_nothing_refuses_before_any_change(self) -> None:
+        # Read as "no such group", it would skip the balancer check and then
+        # update the group the describe finds: a roll into a region the
+        # balancer still serves.
+        from malformed_answers import NOTHING, SENTINEL
+
+        regional = {"name": MIG, "region": f"https://www.googleapis.com/compute/v1/projects/p/regions/{REGION}",
+                    "targetSize": 2, "namedPorts": [{"name": "tls", "port": 443}]}
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("a number", "5"), ("[null]", "[null]"),
+                  ("[1]", "[1]"), ("[{}]", "[{}]"), ("a list of strings", json.dumps([SENTINEL]))]
+        shapes += [(label, json.dumps(rows)) for label, rows in (
+            ("a group without a name", [{key: value for key, value in regional.items() if key != "name"}]),
+            ("a group without a region or zone", [{key: value for key, value in regional.items() if key != "region"}]),
+            ("a name that is not text", [dict(regional, name=[MIG])]),
+            ("a region that is not text", [dict(regional, region=5)]),
+            ("the group beside an entry that is not one", [regional, 1]),
+            ("named ports that are not a list", [dict(regional, namedPorts=SENTINEL)]),
+            ("named ports null", [dict(regional, namedPorts=None)]),
+            ("named ports a number", [dict(regional, namedPorts=5)]),
+            ("a named port that is not an object", [dict(regional, namedPorts=[1])]),
+            ("a named port without a name", [dict(regional, namedPorts=[{"port": 443}])]),
+            ("a port that is text", [dict(regional, namedPorts=[{"name": "tls", "port": "443"}])]),
+            ("a port that is true", [dict(regional, namedPorts=[{"name": "tls", "port": True}])]),
+            ("the tls port twice", [dict(regional, namedPorts=[{"name": "tls", "port": 443}] * 2)]),
+            ("a status that is not an object", [dict(regional, status=SENTINEL)]),
+            ("a distribution policy that is not an object", [dict(regional, distributionPolicy=SENTINEL)]),
+            ("zones that are not a list", [dict(regional, distributionPolicy={"zones": SENTINEL})]),
+            ("zones null", [dict(regional, distributionPolicy={"zones": None})]),
+            ("zones a number", [dict(regional, distributionPolicy={"zones": 5})]),
+            ("a zone that is not an object", [dict(regional, distributionPolicy={"zones": [SENTINEL]})]),
+            ("a zone without its name", [dict(regional, distributionPolicy={"zones": [{"zone": 5}]})]),
+            ("an update policy that is not an object", [dict(regional, updatePolicy=SENTINEL)]),
+            ("a redistribution type that is not text",
+             [dict(regional, updatePolicy={"instanceRedistributionType": 5})]),
+            ("no target size", [{key: value for key, value in regional.items() if key != "targetSize"}]),
+            ("a target size that is text", [dict(regional, targetSize="2")]),
+            ("a target size that is true", [dict(regional, targetSize=True)]),
+        )]
+        for label, listing in shapes:
+            with self.subTest(listing=label):
+                harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, group_listing=listing)
+                result = deploy_mig_block(harness)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, "could not (understand the listing|read whether)")
+                # Refused by the reader's own check, not by a crash.
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn(SENTINEL, result.stdout + result.stderr)
+                self.assertEqual(changes(harness.commands()), [])
+                self.assertFalse([line for line in harness.commands() if line.startswith("prune-")])
+                # An empty answer was read again.
+                if not listing.strip():
+                    self.assertEqual(harness.commands().count(LIST_GROUP), 3)
+        # Positive controls: a zonal group of the same name is another
+        # group; the regional one is read, and the balancer check refuses.
+        # The API leaves out what a group does not have (no named ports,
+        # status, zones or update policy): read as none, not as unreadable.
+        zonal = {"name": MIG, "zone": f"https://www.googleapis.com/compute/v1/projects/p/zones/{REGION}-a"}
+        bare = {key: value for key, value in regional.items() if key != "namedPorts"}
+        for listing in ([zonal, regional], [bare]):
+            harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, group_listing=json.dumps(listing))
+            result = deploy_mig_block(harness)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not at capacity 0", result.stderr)
+        harness = Harness(self, exists=False, named_ports=[], group_listing=json.dumps([zonal]))
+        result = deploy_mig_block(harness, MIG_ZONES="us-west1-a,us-west1-b")
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertTrue([line for line in harness.commands() if " managed create " in line])
 
     def test_the_guard_reads_come_before_anything_is_pruned_or_created(self) -> None:
         harness = Harness(self)

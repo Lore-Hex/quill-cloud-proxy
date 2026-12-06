@@ -645,7 +645,23 @@ retry_read() {
   done
   return 1
 }
-if ! mig_listing="$(retry_read gc compute instance-groups managed list \
+# A JSON read, retried as retry_read is. gcloud answers one with JSON ([] for
+# a listing of nothing), never with nothing: an empty answer is a read that
+# failed, and is tried again too.
+retry_read_json() {
+  local attempt output
+  for attempt in 1 2 3; do
+    if output="$("$@")" && [[ "$output" == *[![:space:]]* ]]; then
+      printf '%s' "$output"
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 2))
+    fi
+  done
+  return 1
+}
+if ! mig_listing="$(retry_read_json gc compute instance-groups managed list \
     --filter="name=${MIG_NAME}" --format=json)"; then
   echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2
   exit 1
@@ -653,28 +669,56 @@ fi
 # exists(0/1) tls-port(-|N) autoscaled(0/1) size zones redistribution(-|NONE|PROACTIVE|...)
 # other-named-ports(-|a:1,b:2). A group whose update policy names no
 # redistribution type has the API's default, PROACTIVE.
+# gcloud lists no group as []. An answer that is empty, not a list, or holds
+# an entry that is not a group (an object with a string name, and a string
+# region or zone) says nothing about whether this one exists: it refuses the
+# roll, as it would otherwise skip the balancer check below.
 mig_facts="$(python3 -c '
 import json, re, sys
 name, region = sys.argv[1], sys.argv[2]
-groups = [g for g in json.load(sys.stdin)
-          if g.get("name") == name and (g.get("region") or "").rsplit("/", 1)[-1] == region]
+try:
+    listed = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit("the group listing is not JSON") from None
+if not isinstance(listed, list) or not all(
+        isinstance(g, dict) and isinstance(g.get("name"), str)
+        and isinstance(g.get("region", g.get("zone")), str) for g in listed):
+    raise SystemExit("the group listing is not a list of groups")
+groups = [g for g in listed if g["name"] == name and g.get("region", "").rsplit("/", 1)[-1] == region]
 if len(groups) > 1:
     raise SystemExit("more than one group has this name and region")
 if not groups:
     print("0 - 0 0 0 - -")
     raise SystemExit(0)
 group = groups[0]
-ports = [(p.get("name"), p.get("port")) for p in group.get("namedPorts") or []]
+def part(key):
+    # The API leaves out what a group does not have: an absent part is
+    # empty, one of another shape is unreadable.
+    value = group.get(key, {})
+    if not isinstance(value, dict):
+        raise SystemExit(f"unreadable {key}")
+    return value
+def number(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+listed_ports = group.get("namedPorts", [])
+if not isinstance(listed_ports, list) or not all(
+        isinstance(p, dict) and isinstance(p.get("name"), str) and number(p.get("port")) for p in listed_ports):
+    raise SystemExit("unreadable named ports")
+ports = [(p["name"], p["port"]) for p in listed_ports]
 tls = [port for port_name, port in ports if port_name == "tls"]
-if len(tls) > 1 or any(not isinstance(port, int) for _, port in ports):
+if len(tls) > 1:
     raise SystemExit("unreadable named ports")
 others = ",".join(f"{port_name}:{port}" for port_name, port in ports if port_name != "tls")
-autoscaled = bool(group.get("autoscaler") or (group.get("status") or {}).get("autoscaler"))
-zones = (group.get("distributionPolicy") or {}).get("zones") or []
-redistribution = (group.get("updatePolicy") or {}).get("instanceRedistributionType") or "PROACTIVE"
+autoscaled = bool(group.get("autoscaler") or part("status").get("autoscaler"))
+zones = part("distributionPolicy").get("zones", [])
+if not isinstance(zones, list) or not all(isinstance(z, dict) and isinstance(z.get("zone"), str) for z in zones):
+    raise SystemExit("unreadable zones")
+redistribution = part("updatePolicy").get("instanceRedistributionType", "PROACTIVE")
 if not isinstance(redistribution, str) or not re.fullmatch(r"[A-Z_]+", redistribution):
     raise SystemExit("unreadable instance redistribution type")
-print(1, tls[0] if tls else "-", int(autoscaled), int(group["targetSize"]), len(zones), redistribution,
+if not number(group.get("targetSize")):
+    raise SystemExit("unreadable target size")
+print(1, tls[0] if tls else "-", int(autoscaled), group["targetSize"], len(zones), redistribution,
       others or "-")
 ' "$MIG_NAME" "$REGION" <<<"$mig_listing")" || {
   echo "could not understand the listing of ${MIG_NAME}; refusing to roll" >&2

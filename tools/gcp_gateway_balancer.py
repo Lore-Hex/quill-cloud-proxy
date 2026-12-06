@@ -48,7 +48,7 @@ import urllib.request
 from pathlib import Path
 from typing import Iterable, Mapping, NamedTuple
 
-from cloud_dns_records import record_ips
+from cloud_dns_records import listed_record, record_ips
 
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
 ADDRESS = "tr-gateway-lb"
@@ -178,10 +178,12 @@ def gcloud_json(
     """One read-only gcloud command, with bounded retries, as parsed JSON.
 
     The error never carries gcloud's output: an answer about the address
-    resource would carry the address. With `deadline` (_monotonic), no
-    attempt starts after it, and neither an attempt nor a backoff runs past
-    it: the read then fails with DeadlineReached, an Unreadable that says
-    the deadline cut it short.
+    resource would carry the address. gcloud answers a listing of nothing
+    with [] and a describe with an object, never with nothing: an empty
+    answer is a read that failed, and is tried again. With `deadline`
+    (_monotonic), no attempt starts after it, and neither an attempt nor a
+    backoff runs past it: the read then fails with DeadlineReached, an
+    Unreadable that says the deadline cut it short.
     """
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     described = "gcloud " + " ".join(args[:3])
@@ -198,13 +200,15 @@ def gcloud_json(
         except (OSError, subprocess.SubprocessError) as exc:
             last = type(exc).__name__
         else:
-            if result.returncode == 0:
+            if result.returncode != 0:
+                last = f"exit status {result.returncode}"
+            elif not (result.stdout and result.stdout.strip()):
+                last = "the answer was empty"
+            else:
                 try:
-                    return json.loads(result.stdout or "null")
+                    return json.loads(result.stdout)
                 except ValueError:
                     last = "the answer was not JSON"
-            else:
-                last = f"exit status {result.returncode}"
         if attempt < attempts:
             if deadline is not None and _monotonic() + attempt >= deadline:
                 raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")
@@ -232,7 +236,8 @@ def split_state_payload(payload: str) -> tuple[str, list[str]]:
         key, separator, mode = parts[1].partition("=")
         if key == "balancer" and separator and mode in {"mixed", "only"}:
             return mode, parts[2:]
-    raise ValueError(f"unsupported drain record payload {payload!r}")
+    # Not said: what a record holds is not echoed (it could be anything).
+    raise ValueError("unsupported drain record payload")
 
 
 def state_version(mode: str) -> list[str]:
@@ -244,23 +249,27 @@ def state_version(mode: str) -> list[str]:
     raise ValueError(f"invalid balancer mode: {mode!r}")
 
 
+def listed(zone: str, record: str, record_type: str) -> dict | None:
+    """The record set `record` of `record_type`; None only if gcloud lists none.
+
+    Read by the one rule every tool here reads a record set by
+    (cloud_dns_records.listed_record): an answer that is empty, not a list
+    of record sets, names the record twice, or gives it no values raises
+    Unreadable, never "absent". What it held is not said.
+    """
+    rows = gcloud_json(["dns", "record-sets", "list", "--zone", zone, "--name", record, "--type", record_type])
+    try:
+        return listed_record(rows, record, record_type)
+    except ValueError as exc:
+        raise Unreadable(f"the {record_type} record {record} could not be read: {exc}") from None
+
+
 def current_mode() -> str:
     """The setting, read from the production drain record."""
-    rows = gcloud_json(
-        ["dns", "record-sets", "list", "--zone", STATE_ZONE,
-         "--name", STATE_RECORD, "--type", "TXT"]
-    )
-    if not isinstance(rows, list):
-        raise Unreadable("the drain record listing was not a list")
-    values: list[str] = []
-    for row in rows:
-        if isinstance(row, dict) and row.get("name") == STATE_RECORD and row.get("type") == "TXT":
-            rrdatas = row.get("rrdatas")
-            if not isinstance(rrdatas, list):
-                raise Unreadable("the drain record has no list of values")
-            values += [str(value) for value in rrdatas]
-    if not values:
+    row = listed(STATE_ZONE, STATE_RECORD, "TXT")
+    if row is None:
         return "off"
+    values: list[str] = row["rrdatas"]
     if len(values) != 1:
         raise Unreadable("the drain record holds more than one value")
     try:
@@ -471,17 +480,9 @@ def records_holding(address_value: str, records: tuple[tuple[str, str], ...] = C
     """
     held: list[str] = []
     for zone, record in records:
-        rows = gcloud_json(["dns", "record-sets", "list", "--zone", zone, "--name", record, "--type", "A"])
-        if not isinstance(rows, list):
-            raise Unreadable(f"the A record {record} could not be listed")
-        for row in rows:
-            if isinstance(row, dict) and row.get("name") == record and row.get("type") == "A":
-                try:
-                    values = record_ips(row)
-                except ValueError as exc:
-                    raise Unreadable(f"the A record {record} cannot be understood ({exc})") from None
-                if address_value in [value.strip() for value in values]:
-                    held.append(record)
+        row = listed(zone, record, "A")
+        if row is not None and address_value in [value.strip() for value in record_ips(row)]:
+            held.append(record)
     return held
 
 
@@ -541,9 +542,13 @@ def health() -> dict[str, list[tuple[str, str]]]:
         match = _GROUP_URL.search(url) if isinstance(url, str) else None
         if match is None:
             raise Unreadable("a health entry names no regional instance group")
-        status = entry.get("status") or {}
+        # A group with no instances lists no healthStatus.
+        status = entry.get("status")
+        rows = status.get("healthStatus", []) if isinstance(status, dict) else None
+        if not isinstance(rows, list):
+            raise Unreadable("a health entry cannot be understood")
         members: list[tuple[str, str]] = []
-        for row in status.get("healthStatus", []) or []:
+        for row in rows:
             instance = row.get("instance") if isinstance(row, dict) else None
             named = _INSTANCE_URL.search(instance) if isinstance(instance, str) else None
             state = row.get("healthState") if isinstance(row, dict) else None
@@ -796,21 +801,26 @@ def _capability_tag_digests() -> set[str]:
         answer = _get_json(url, token, deadline)
         if not isinstance(answer, dict):
             raise TypeError("the tag listing was not an object")
+        # A page with no tags lists none.
         listed = answer.get("tags", [])
         if not isinstance(listed, list):
             raise TypeError("the tag listing's tags were not a list")
         for tag in listed:
-            name = str(tag.get("name", "")) if isinstance(tag, dict) else ""
+            name = tag.get("name") if isinstance(tag, dict) else None
+            version = tag.get("version") if isinstance(tag, dict) else None
+            if not isinstance(name, str) or not isinstance(version, str):
+                raise TypeError("the tag listing holds an entry that is not a tag")
             if not name.lower().startswith(prefix.lower()):
                 raise ValueError("the tag listing named a tag outside the filter")
-            version = str(tag.get("version", ""))
             if (name.startswith(prefix) and version.startswith(versions_of)
                     and _DIGEST.fullmatch(version.removeprefix(versions_of))):
                 digests.add(version.removeprefix(versions_of))
         page_token = answer.get("nextPageToken")
         if not page_token:
             return digests
-        query["pageToken"] = str(page_token)
+        if not isinstance(page_token, str):
+            raise TypeError("the tag listing's page token is not a string")
+        query["pageToken"] = page_token
     raise ValueError(f"the tag listing ran past {CAPABLE_LISTING_MAX_PAGES} pages")
 
 

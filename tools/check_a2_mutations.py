@@ -93,7 +93,7 @@ MUTATIONS = [
     ("GeoReaderTests::test_reconciler_reads_flat_and_geo_for_either_name", RECONCILER,
      '        return record_ips(row)', '        return list(row.get("rrdatas", []))'),
     ("GeoReaderTests::test_route53_copies_complete_flat_and_geo_membership", "tools/sync-route53-api-aliases.py",
-     '            values = record_ips(row)', '            values = row.get("rrdatas", [])'),
+     '        values = record_ips(row)', '        values = row.get("rrdatas", [])'),
     ("GeoReaderTests::test_unknown_or_malformed_policies_fail_closed", PARSER,
      'raise ValueError("unsupported DNS routing policy")', 'return []'),
     ("GeoReaderTests::test_shell_drain_gate_cannot_mistake_geo_for_empty", PARSER,
@@ -247,6 +247,8 @@ def main() -> None:
         "tools/wait-canonical-drained.sh",
         # The reconciler imports it (and calls nothing in it while its balancer setting is off).
         "tools/gcp_gateway_balancer.py",
+        # The answers the tests' strict-reader cases are fed.
+        "tools/malformed_answers.py",
     }
     with tempfile.TemporaryDirectory(prefix="a2-mutations-") as tmp:
         copy = Path(tmp)

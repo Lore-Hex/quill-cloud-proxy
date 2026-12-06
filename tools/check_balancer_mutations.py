@@ -8,12 +8,18 @@ test is run on the untouched copy first (it must pass), then on the mutant (it
 must fail), then on the restored copy. A mutant that does not compile or that
 times out is build-broken, not killed. The checkout is never altered.
 
-Tests are named `<suite>:<Class.method>`, or just the suite for the shell one,
-or `go:<package>:<TestName>` for a Go test of enclave-go (run with the GCP
-production build tags).
+Tests are named `<suite>:<Class.method>` (or `<suite>:<Class>`), or just the
+suite for the shell one, or `go:<package>:<TestName>` for a Go test of
+enclave-go (run with the GCP production build tags).
+
+Besides the list below, every reader of gcloud's and the aws CLI's answers is
+mutated mechanically (READERS, generated_mutations): each type check made to
+pass, each default a missing field is read as dropped, and each literal an
+empty answer falls back to dropped.
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -37,6 +43,8 @@ ROLLOUT = ".github/workflows/deploy-enclave-gcp.yml"
 MODE = ".github/workflows/set-gateway-balancer-mode.yml"
 SCHEDULED = ".github/workflows/reconcile-enclave-dns.yml"
 DOCKER = "tools/Dockerfile.reconciler"
+# The one rule every tool here reads a Cloud DNS record set by.
+RULE = "tools/cloud_dns_records.py"
 T_RECONCILE = "tools/test_reconcile_balancer.py"
 # Loads the verifier: needs its locked dependencies, as in ci.yml.
 T_CONTRACT = "tools/test_reconcile_verifier_contract.py"
@@ -362,10 +370,10 @@ MUTATIONS = [
      '        print("  - " + reason)',
      f"{T_RECONCILE}:CommandLineTests.test_status_says_why_without_the_address"),
     ("a failed read quotes gcloud", B,
-     '                last = f"exit status {result.returncode}"\n        if attempt < attempts:\n'
-     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
-     '                last = result.stderr\n        if attempt < attempts:\n'
-     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
+     '                last = f"exit status {result.returncode}"\n'
+     '            elif not (result.stdout and result.stdout.strip()):\n',
+     '                last = result.stderr\n'
+     '            elif not (result.stdout and result.stdout.strip()):\n',
      f"{T_MODULE}:ReadTests.test_a_read_is_retried_and_then_gives_up_without_quoting_gcloud"),
     ("the standing probe says what it found", B,
      "    if spoof_handshake(target, host):\n        print(GENERIC_FAILURE)",
@@ -667,12 +675,12 @@ MUTATIONS = [
      '        return {}',
      f"{T_MODULE}:ReadTests.test_health_is_the_balancers_own_list_of_instances"),
     ('an A record that cannot be listed does not hold the address', B,
-     '            raise Unreadable(f"the A record {record} could not be listed")',
-     '            continue',
+     '        row = listed(zone, record, "A")\n',
+     '        try:\n            row = listed(zone, record, "A")\n        except Unreadable:\n            continue\n',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
-    ('a drain record with no list of values is off', B,
-     '                raise Unreadable("the drain record has no list of values")',
-     '                continue',
+    ('a drain record with no list of values is off', RULE,
+     '            raise ValueError("it has no list of values")',
+     '            return None',
      f"{T_MODULE}:ReadTests.test_a_drain_record_of_another_shape_is_never_off"),
     ('the plain NYTE name is not looked at before a roll', B,
      '                     ("exchange-nytokenexchange-com", "api.nytokenexchange.com."))',
@@ -735,16 +743,15 @@ MUTATIONS = [
      '        if address is not None and address in ips and not alone:',
      '        if address is not None and address in ips and not alone and mode != "off":',
      f"{T_RECONCILE}:WithdrawnTests.test_mixed_to_off_below_the_floor_takes_the_balancer_out_of_a_mixed_record"),
+    # The record is understood where it is read (listed_record): out of the
+    # guard, a record that cannot be understood stops the floor's handling.
     ('below the floor a record that cannot be understood stops the rest', R,
-     '            ips = record_ips(current)\n'
-     '        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:\n'
-     '            _error(f"reconcile: floor: {label} {record} could not be read: {exc}")\n'
-     '            continue\n',
-     '            pass\n'
-     '        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:\n'
-     '            _error(f"reconcile: floor: {label} {record} could not be read: {exc}")\n'
-     '            continue\n'
-     '        ips = record_ips(current)\n',
+     '        try:\n'
+     '            current = current_dns_record(zone, record, "A")\n'
+     '            # A GEO policy is built from instances only and never holds it.\n',
+     '        current = current_dns_record(zone, record, "A")\n'
+     '        try:\n'
+     '            # A GEO policy is built from instances only and never holds it.\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_a_record_that_cannot_be_understood_is_an_error_and_the_rest_goes_on"),
     ('the floor fallback is written at the ordinary time to live', R,
      '            ttl = FLOOR_FALLBACK_TTL\n',
@@ -1013,16 +1020,16 @@ MUTATIONS = [
      '            held = records_holding(address())\n            if True:\n                return 0\n',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ("a routing policy's addresses are not looked at", B,
-     '                    values = record_ips(row)',
-     '                    values = row.get("rrdatas") or []',
+     '        if row is not None and address_value in [value.strip() for value in record_ips(row)]:',
+     '        if row is not None and address_value in [value.strip() for value in row.get("rrdatas") or []]:',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ("the preroll check looks at the canonical name only", B,
      "records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS) -> list[str]:",
      "records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS[:1]) -> list[str]:",
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
-    ("a record list that is not a list holds nothing", B,
-     '        if not isinstance(rows, list):\n            raise Unreadable(f"the A record {record} could not be listed")',
-     '        if not isinstance(rows, list):\n            rows = []',
+    ("a record list that is not a list holds nothing", RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = []\n',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ("tls on another port is accepted", DEPLOY,
      '  if [ "$mig_tls_port" != "-" ] && [ "$mig_tls_port" != "443" ]; then',
@@ -1049,9 +1056,17 @@ MUTATIONS = [
      '  echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2\n  mig_listing="[]"',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
     ("a read is not retried", DEPLOY,
-     "  for attempt in 1 2 3; do\n    if output=",
-     "  for attempt in 3; do\n    if output=",
+     '  for attempt in 1 2 3; do\n    if output="$("$@")"; then\n',
+     '  for attempt in 3; do\n    if output="$("$@")"; then\n',
      f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
+    ("a JSON read is not retried", DEPLOY,
+     '  for attempt in 1 2 3; do\n    if output="$("$@")" && [[',
+     '  for attempt in 3; do\n    if output="$("$@")" && [[',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change"),
+    ("an empty group listing is read", DEPLOY,
+     '    if output="$("$@")" && [[ "$output" == *[![:space:]]* ]]; then\n',
+     '    if output="$("$@")"; then\n',
+     f"{T_OFF}:NamedPortAndBalancerGuard.test_a_group_listing_that_says_nothing_refuses_before_any_change"),
     # Autoscaled groups ------------------------------------------------------
     ("an autoscaled group is resized", DEPLOY,
      '  if [ "$mig_autoscaled" = 1 ]; then\n    # An autoscaled group\'s size',
@@ -1436,7 +1451,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '        if not kept:\n',
      f"{T_SYNC}:PolicyCopyTests.test_after_a_pass_that_published_nothing_in_it_its_names_are_deleted"),
     ('an empty gcloud answer is an empty list', R,
-     '                if not (result.stdout or "").strip():\n'
+     '                if not (result.stdout and result.stdout.strip()):\n'
      '                    last_error = "the answer was empty"\n'
      '                else:\n'
      '                    try:\n'
@@ -1448,7 +1463,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '                        return json.loads(result.stdout or "[]")\n',
      f"{T_DNS}:GcloudReadTests.test_an_empty_answer_is_retried_and_never_read_as_an_empty_list"),
     ('an empty gcloud answer under off says no record holds the balancer', R,
-     '                if not (result.stdout or "").strip():\n'
+     '                if not (result.stdout and result.stdout.strip()):\n'
      '                    last_error = "the answer was empty"\n'
      '                else:\n'
      '                    try:\n'
@@ -1460,7 +1475,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '                        return json.loads(result.stdout or "[]")\n',
      f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held"),
     ('an empty gcloud answer below the floor is skipped in silence', R,
-     '                if not (result.stdout or "").strip():\n'
+     '                if not (result.stdout and result.stdout.strip()):\n'
      '                    last_error = "the answer was empty"\n'
      '                else:\n'
      '                    try:\n'
@@ -1471,30 +1486,51 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '                    try:\n'
      '                        return json.loads(result.stdout or "[]")\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
-    ('a record listing that is not a list is read as one', R,
-     '    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):\n',
-     '    if False:\n',
+    ('a record listing that is not a list is read as one', RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = [rows]\n',
      f"{T_DNS}:GcloudReadTests.test_a_listing_that_is_not_a_list_of_record_sets_cannot_be_read"),
-    ('a listing that is not a list under off says no record holds the balancer', R,
-     '    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):\n',
-     '    if not isinstance(rows, (list, dict)) or not all(isinstance(row, (dict, str)) for row in rows):\n',
+    ('a listing that is not a list under off says no record holds the balancer', RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = []\n',
      f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held"),
-    ('a listing of something other than record sets is read', R,
-     '    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):\n',
-     '    if not isinstance(rows, list):\n',
+    ('a listing of something other than record sets is read', RULE,
+     '            raise ValueError("the answer holds an entry that is not a record set")\n',
+     '            continue\n',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
     ('a membership whose time is not a number is read', B,
      ' or not math.isfinite(written):\n',
      ':\n',
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ("an unlistable record's error names the address", B,
-     '            raise Unreadable(f"the A record {record} could not be listed")\n',
-     '            raise Unreadable(f"the A record {record} could not be listed ({address_value})")\n',
+     '        row = listed(zone, record, "A")\n',
+     '        try:\n            row = listed(zone, record, "A")\n'
+     '        except Unreadable as exc:\n            raise Unreadable(f"{exc} ({address_value})") from None\n',
      f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
-    ('a record that cannot be understood names the address in its error', B,
-     '                    raise Unreadable(f"the A record {record} cannot be understood ({exc})") from None\n',
-     '                    raise Unreadable(f"the A record {record} cannot be understood ({exc}, {address_value})") from None\n',
-     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ("an unreadable record's error says what the balancer read", B,
+     '        raise Unreadable(f"the {record_type} record {record} could not be read: {exc}") from None\n',
+     '        raise Unreadable(f"the {record_type} record {record} could not be read: {exc} ({rows})") from None\n',
+     f"{T_MODULE}:StrictReaderTests"),
+    ("an unreadable record's error says what the reconciler read", R,
+     '        raise RuntimeError(f"the {record_type} record {record} could not be read: {exc}") from None\n',
+     '        raise RuntimeError(f"the {record_type} record {record} could not be read: {exc} ({rows})") from None\n',
+     f"{T_DNS}:StrictReaderTests"),
+    ("a drain record's error says what it holds, to the balancer", B,
+     '    raise ValueError("unsupported drain record payload")\n',
+     '    raise ValueError(f"unsupported drain record payload {payload!r}")\n',
+     f"{T_MODULE}:StrictReaderTests"),
+    ("a drain record's error says what it holds, to the copy", B,
+     '    raise ValueError("unsupported drain record payload")\n',
+     '    raise ValueError(f"unsupported drain record payload {payload!r}")\n',
+     f"{T_ALIASES}:StrictReaderTests"),
+    ("a drain record's error says what it holds, to the reconciler", R,
+     '            f"{DRAIN_RECORD} has unsupported payload (not shown)"\n',
+     '            f"{DRAIN_RECORD} has unsupported payload {payload!r}"\n',
+     f"{T_DNS}:StrictReaderTests"),
+    ("an unreadable record's error says what the copy read", SYNC,
+     '        raise ValueError(f"the {record_type} record {record} could not be read: {exc}") from None\n',
+     '        raise ValueError(f"the {record_type} record {record} could not be read: {exc} ({rows})") from None\n',
+     f"{T_ALIASES}:StrictReaderTests"),
     ("a failed withdrawal prints the address", SYNC,
      "f\"balancer's address: {balancer.redact(_text(exc), address)}\"",
      "f\"balancer's address: {exc}\"",
@@ -1871,13 +1907,17 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "    temporary = str(path.with_name(f\"{path.name}.{os.getpid()}.tmp\"))\n"
      "    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n",
      f"{T_MODULE}:MembershipTests.test_a_write_leaves_nothing_behind_and_follows_no_name_left_for_it"),
-    ("a drain listing that is not a list reads as no drains", SYNC,
-     "    if not isinstance(rows, list):\n        raise ValueError(\"the drain record listing was not a list\")\n",
-     "    if not isinstance(rows, list):\n        rows = []\n",
+    ("a drain listing that is not a list reads as no drains", RULE,
+     '    if not isinstance(rows, list):\n        raise ValueError("the answer is not a list of record sets")\n',
+     '    if not isinstance(rows, list):\n        rows = []\n',
      f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
-    ("a drain record without a list of values reads as no drains", SYNC,
-     "            if not isinstance(rrdatas, list):\n                raise ValueError(\"the drain record has no list of values\")\n",
-     "            if not isinstance(rrdatas, list):\n                rrdatas = []\n",
+    ("a drain record without a list of values reads as no drains", RULE,
+     '            raise ValueError("it has no list of values")',
+     '            return None',
+     f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
+    ("a drain record the copy cannot read reads as no drains", SYNC,
+     '    row = listed_source(balancer.STATE_RECORD, "TXT")\n',
+     '    try:\n        row = listed_source(balancer.STATE_RECORD, "TXT")\n    except ValueError:\n        row = None\n',
      f"{T_SYNC}:BalancerInTheSourceTests.test_a_drain_record_listing_that_says_nothing_is_not_no_drains"),
     ('a missing membership fails the copy as any other failure does', SYNC,
      '            if withdrawn and not delegation_failed:\n'
@@ -2067,6 +2107,181 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "replace_dns_record(zone, desired)",
      f"{T_DNS}:MembershipRecordTests.test_a_conflict_on_a_membership_write_is_one_change_request_an_attempt"),
 ]
+
+
+# Generated mutants -----------------------------------------------------------
+#
+# Every function that reads gcloud's or the aws CLI's answers, or reads a DNS
+# record, the drain and mode record, the handed-over membership or a
+# backend's capacity, by file, with the strict-reader tests that must kill
+# every mutant made from it (malformed_answers.py, StrictReaderTests). In
+# each, mechanically:
+#   - every type check (an isinstance call) is made to pass: `(... or True)`;
+#   - every default a missing field is read as (a literal second argument of
+#     `.get`) is dropped;
+#   - every literal an empty answer falls back to (`or ""`, `or "{}"`,
+#     `or "null"`, `or "[]"`, `or []`, `or {}`) is dropped.
+# A reader that skips an entry it cannot understand (an `if` on an
+# isinstance call whose body is only `continue`, or an isinstance call in a
+# comprehension's filter) is refused outright: the skip is the defect, and
+# no mutant of it would say so. Functions that only pass a reader's answer
+# on (balancer_engaged, preroll, the copy's main) are tested through it, by
+# the same tests, and hold nothing of their own to mutate.
+READERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (RULE, f"{T_DNS}:StrictReaderTests", (
+        "record_ips", "listed_record", "listed_record_ips")),
+    (R, f"{T_DNS}:StrictReaderTests", (
+        "gcloud_json", "discover_instances", "current_dns_record", "current_dns_ips", "current_dns_txt",
+        "persistent_drains", "records_holding_the_balancer", "verify_geo_zones", "replace_cname_with_ips",
+        "submit_dns_change", "membership_marker", "membership_marker_age", "_template_image_digest",
+        "rollback_template_refusals", "provision_challenge_delegations",
+        "provision_confidential_challenge_delegation")),
+    (B, f"{T_MODULE}:StrictReaderTests", (
+        "gcloud_json", "listed", "current_mode", "address", "_ipv4", "records_holding", "backend_service",
+        "backends", "health", "health_check_requires_readiness", "group_members", "require_proxies_write_the_line",
+        "_access_token", "_capability_tag_digests", "set_capacity", "preroll")),
+    # The membership a pass hands the copy: a file of its own, not an answer.
+    (B, f"{T_MODULE}:MembershipTests", ("_strings", "read_membership")),
+    (SYNC, f"{T_ALIASES}:StrictReaderTests", (
+        "run_json", "_read_json_with_retries", "listed_source", "current_drains", "_balancer_address",
+        "source_copy", "current_alias_record", "_record_values", "alias_ips", "apply_alias",
+        "provision_confidential_challenge_delegations")),
+)
+# Readers written in Python inside a shell script: (file, the text that
+# opens the program, the text that closes it, its name, its test).
+EMBEDDED_READERS = (
+    (DEPLOY, "mig_facts=\"$(python3 -c '\n", "\n' \"$MIG_NAME\" \"$REGION\"", "mig_facts",
+     f"{T_OFF}:NamedPortAndBalancerGuard"),
+)
+_FALLBACKS = ("", "{}", "null", "[]")
+
+
+def _literal(node: ast.AST) -> bool:
+    return (isinstance(node, (ast.List, ast.Dict, ast.Tuple))
+            or (isinstance(node, ast.Constant) and node.value is not None))
+
+
+def _fallback(node: ast.AST) -> bool:
+    if isinstance(node, (ast.List, ast.Dict)):
+        return not (node.elts if isinstance(node, ast.List) else node.keys)
+    return isinstance(node, ast.Constant) and node.value in _FALLBACKS
+
+
+def _has_isinstance(node: ast.AST) -> bool:
+    return any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "isinstance"
+               for inner in ast.walk(node))
+
+
+class SkipsWhatItCannotRead(Exception):
+    """A reader skips an entry it cannot understand."""
+
+
+def _sites(function: ast.AST, segment) -> list[tuple[str, ast.AST, str]]:
+    """(kind, node, replacement) for every mutation of one reader."""
+    found: list[tuple[str, ast.AST, str]] = []
+    for node in ast.walk(function):
+        if isinstance(node, ast.If) and _has_isinstance(node.test) and all(
+                isinstance(statement, ast.Continue) for statement in node.body):
+            raise SkipsWhatItCannotRead(f"{function.name} skips what it cannot read at line {node.lineno}")
+        if isinstance(node, ast.comprehension) and any(_has_isinstance(test) for test in node.ifs):
+            # A comprehension carries no line of its own; its filter does.
+            line = next(test.lineno for test in node.ifs if _has_isinstance(test))
+            raise SkipsWhatItCannotRead(f"{function.name} filters out what it cannot read at line {line}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance":
+            found.append(("type check passes", node, f"({segment(node)} or True)"))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+              and len(node.args) == 2 and not node.keywords and _literal(node.args[1])):
+            found.append(("default dropped", node, f"{segment(node.func)}({segment(node.args[0])})"))
+        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and _fallback(node.values[-1]):
+            kept = " or ".join(segment(value) for value in node.values[:-1])
+            found.append(("fallback dropped", node, f"({kept})" if len(node.values) > 2 else kept))
+    return found
+
+
+def _anchor(text: str, start: int, end: int, replacement: str, bounds: tuple[int, int]) -> tuple[str, str]:
+    """The smallest run of whole lines around [start, end) inside `bounds`
+    that occurs once in `text` and touches no cleanup, and that run mutated."""
+    first = text.rfind("\n", 0, start) + 1
+    last = text.find("\n", end)
+    last = len(text) if last < 0 else last
+    for grow in range(0, 40):
+        for up in range(grow, -1, -1):
+            down = grow - up
+            low, high = first, last
+            for _ in range(up):
+                low = text.rfind("\n", 0, max(low - 1, 0)) + 1
+            for _ in range(down):
+                following = text.find("\n", high + 1)
+                high = len(text) if following < 0 else following
+            if low < bounds[0] or high > bounds[1]:
+                continue
+            old = text[low:high]
+            new = old[:start - low] + replacement + old[end - low:]
+            if text.count(old) == 1 and not CLEANUP_PATTERN.search(old) and not CLEANUP_PATTERN.search(new):
+                return old, new
+    raise ValueError(f"no anchor for {text[start:end]!r}")
+
+
+def _mutations_of(relative: str, text: str, offset: int, tree: ast.AST, names: tuple[str, ...], test: str,
+                  bounds: tuple[int, int] | None = None) -> list[tuple[str, str, str, str, str]]:
+    source = text[offset:] if bounds is None else text[offset:bounds[1]]
+    lines = source.splitlines(keepends=True)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+
+    def at(lineno: int, column: int) -> int:
+        # ast columns count UTF-8 bytes.
+        line = lines[lineno - 1]
+        return offset + starts[lineno - 1] + len(line.encode()[:column].decode())
+
+    def segment(node: ast.AST) -> str:
+        return text[at(node.lineno, node.col_offset):at(node.end_lineno, node.end_col_offset)]
+
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.Module))
+                 and hasattr(node, "name")}
+    mutations = []
+    for name in names:
+        function = functions.get(name) if name in functions else (tree if name == "<program>" else None)
+        if function is None:
+            raise ValueError(f"{relative}: no reader {name}")
+        if function is tree:
+            limits = (offset, len(text) if bounds is None else bounds[1])
+            function.name = name  # type: ignore[attr-defined]
+            label = name
+        else:
+            limits = (at(function.lineno, 0), at(function.end_lineno, function.end_col_offset))
+            label = name
+        for kind, node, replacement in _sites(function, segment):
+            start, end = at(node.lineno, node.col_offset), at(node.end_lineno, node.end_col_offset)
+            old, new = _anchor(text, start, end, replacement, limits)
+            where = node.lineno - getattr(function, "lineno", 1)
+            mutations.append((f"generated {Path(relative).name} {label} +{where}: {kind}: {segment(node)[:70]}",
+                              relative, old, new, test))
+    return mutations
+
+
+def generated_mutations(root: Path = ROOT) -> list[tuple[str, str, str, str, str]]:
+    """The mechanical mutants of every reader (READERS, EMBEDDED_READERS)."""
+    mutations: list[tuple[str, str, str, str, str]] = []
+    for relative, test, names in READERS:
+        text = (root / relative).read_text()
+        mutations += _mutations_of(relative, text, 0, ast.parse(text), names, test)
+    for relative, opening, closing, name, test in EMBEDDED_READERS:
+        text = (root / relative).read_text()
+        start = text.index(opening) + len(opening)
+        end = text.index(closing, start)
+        tree = ast.parse(text[start:end])
+        mutations += _mutations_of(relative, text, start, tree, ("<program>",), test, bounds=(start, end))
+        mutations = [(entry[0].replace("<program>", name), *entry[1:]) for entry in mutations]
+    names = [entry[0] for entry in mutations]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"generated mutants share a name: {duplicates}")
+    return mutations
+
+
+MUTATIONS += generated_mutations()
 
 
 def check_mutations_touch_no_cleanup() -> list[str]:

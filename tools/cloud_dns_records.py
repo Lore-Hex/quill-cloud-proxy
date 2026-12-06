@@ -45,14 +45,56 @@ def record_ips(record: dict) -> list[str]:
     return list(values)
 
 
-def listed_record_ips(rows: object, name: str) -> list[str]:
+def listed_record(rows: object, name: str, record_type: str) -> dict | None:
+    """The record set `name` of `record_type` in a Cloud DNS listing; None if it lists none.
+
+    `rows` is what `gcloud dns record-sets list --format=json` printed,
+    parsed. Every tool here reads a record set through this one rule:
+
+      * only a list is a listing, and each of its entries must be a record
+        set: an object whose name and type are strings;
+      * the record set asked for must carry its values: rrdatas a non-empty
+        list of non-empty strings, or, for an A record, a routing policy
+        that record_ips reads;
+      * two record sets of that name and type are not one record.
+
+    None only for a well-formed listing that names none: gcloud lists an
+    absent record as []. Anything else raises ValueError, whose message
+    never carries the answer (it can hold the balancer's address); the
+    caller names the record.
+    """
     if not isinstance(rows, list):
-        raise ValueError("DNS query returned a non-list response")
-    records = [row for row in rows if isinstance(row, dict)
-               and row.get("name") == name and row.get("type") == "A"]
-    if len(records) != 1:
+        raise ValueError("the answer is not a list of record sets")
+    found = []
+    for row in rows:
+        if not (isinstance(row, dict) and isinstance(row.get("name"), str)
+                and isinstance(row.get("type"), str)):
+            raise ValueError("the answer holds an entry that is not a record set")
+        if row["name"] == name and row["type"] == record_type:
+            found.append(row)
+    if len(found) > 1:
+        raise ValueError(f"the answer lists it {len(found)} times")
+    if not found:
+        return None
+    record = dict(found[0])
+    if record_type == "A" and "routingPolicy" in record:
+        record_ips(record)
+    else:
+        values = record.get("rrdatas")
+        if not (isinstance(values, list) and values
+                and all(isinstance(value, str) and value for value in values)):
+            raise ValueError("it has no list of values")
+    return record
+
+
+def listed_record_ips(rows: object, name: str) -> list[str]:
+    try:
+        record = listed_record(rows, name, "A")
+    except ValueError as exc:
+        raise ValueError(f"the A record {name} could not be read: {exc}") from None
+    if record is None:
         raise ValueError(f"expected exactly one A record for {name}")
-    ips = sorted(set(record_ips(records[0])))
+    ips = sorted(set(record_ips(record)))
     if not ips:
         raise ValueError(f"empty A record for {name}; refusing to infer a drain")
     return ips

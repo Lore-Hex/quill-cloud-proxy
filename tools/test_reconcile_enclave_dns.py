@@ -15,14 +15,18 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 from unittest import mock
 
-from cloud_dns_records import listed_record_ips, record_ips
+from cloud_dns_records import listed_record, listed_record_ips, record_ips
 import dns_geo_health
+from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_geo,
+                               cloud_dns_listings, drain_payloads, leaks)
 
 
 def setUpModule() -> None:
@@ -124,12 +128,13 @@ class GcloudReadTests(unittest.TestCase):
     def test_a_listing_that_is_not_a_list_of_record_sets_cannot_be_read(self) -> None:
         # Not "no such record": not "no drains" for the drain record, not "no
         # balancer" for a canonical one. What it held is not said.
-        for rows in ({}, None, {"error": "198.51.100.7"}, [1], ["198.51.100.7"], "text"):
+        record_set = {"name": "r.", "type": "A", "rrdatas": ["198.51.100.7"]}
+        for rows in ({}, None, {"error": "198.51.100.7"}, [1], ["198.51.100.7"], "text", record_set):
             with self.subTest(rows=rows), mock.patch.object(reconciler, "gcloud_json", return_value=rows):
-                with self.assertRaisesRegex(RuntimeError, "the A record r. could not be listed") as raised:
+                with self.assertRaisesRegex(RuntimeError, "the A record r. could not be read") as raised:
                     reconciler.current_dns_record("z", "r.", "A")
                 self.assertNotIn("198.51.100.7", str(raised.exception))
-                with self.assertRaisesRegex(RuntimeError, "the TXT record r. could not be listed"):
+                with self.assertRaisesRegex(RuntimeError, "the TXT record r. could not be read"):
                     reconciler.current_dns_txt("z", "r.")
         with mock.patch.object(reconciler, "gcloud_json", return_value=[]):
             self.assertIsNone(reconciler.current_dns_record("z", "r.", "A"))
@@ -3959,6 +3964,343 @@ class NyteDNSPolicyTests(unittest.TestCase):
         for call in run.call_args_list:
             self.assertIn("delete", call.args[0])
             self.assertNotIn("nytokenexchange.com.", call.args[0])
+
+
+def gcloud_answers(answer_for: Callable[[list[str]], str]) -> Callable[..., subprocess.CompletedProcess]:
+    """subprocess.run for every read of this tool: gcloud succeeds, and
+    prints `answer_for(command)`."""
+    def run(command, *args, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=answer_for(command), stderr="")
+    return run
+
+
+def naming(record: str, answer: str, otherwise: str = "[]") -> Callable[[list[str]], str]:
+    """gcloud's answer: `answer` to a listing of `record`, `otherwise` to anything else."""
+    return lambda command: answer if command[command.index("--name") + 1] == record else otherwise
+
+
+class StrictReaderTests(unittest.TestCase):
+    """Every reader of this tool, fed every answer that says nothing
+    (malformed_answers) through its real command runner (gcloud_json, and
+    the balancer module's for what it reads through it): each raises the
+    error a failed read raises, or its guard fails closed, and nothing it
+    raises or prints says what the answer held. Only a well-formed empty
+    listing is an absent record, and a well-formed record still reads."""
+
+    A, TXT, CNAME = "203.0.113.5", '"v2"', "target.example."
+
+    def setUp(self) -> None:
+        for patch in (mock.patch.object(reconciler.time, "sleep"),
+                      mock.patch.object(reconciler.balancer, "_sleep"),
+                      mock.patch.object(reconciler, "_BALANCER_ADDRESS", None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
+        """call(), with gcloud answering `answer_for(command)`: what it
+        returned or raised, and what it printed."""
+        printed = io.StringIO()
+        run = gcloud_answers(answer_for)
+        with mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                mock.patch.object(reconciler.balancer, "_run", side_effect=lambda command, timeout: run(command)), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                outcome: object = call()
+            except Exception as exc:  # noqa: BLE001 - the outcome under test
+                outcome = exc
+        return outcome, printed.getvalue()
+
+    def assert_unreadable(self, outcome: object, printed: str, kinds: tuple[type, ...] = (RuntimeError,)) -> None:
+        self.assertIsInstance(outcome, kinds)
+        assert isinstance(outcome, BaseException)
+        shown = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertFalse(leaks(shown + printed), shown + printed)
+
+    def test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent(self) -> None:
+        for record_type, good in (("A", self.A), ("TXT", self.TXT), ("CNAME", self.CNAME)):
+            for label, answer in cloud_dns_listings("r.", record_type, good):
+                with self.subTest(record_type=record_type, answer=label):
+                    outcome, printed = self.read(lambda command: answer,
+                                                 lambda: reconciler.current_dns_record("z", "r.", record_type))
+                    self.assert_unreadable(outcome, printed)
+                    self.assertRegex(str(outcome), f"the {record_type} record r. could not be read|failed after")
+            # Positive controls: absent only from a well-formed listing, and
+            # a well-formed record read as it is.
+            for label, answer in cloud_dns_absent("r.", record_type, good):
+                with self.subTest(record_type=record_type, absent=label):
+                    self.assertIsNone(self.read(lambda command: answer,
+                                                lambda: reconciler.current_dns_record("z", "r.", record_type))[0])
+            well_formed = json.dumps([{"name": "r.", "type": record_type, "ttl": 60, "rrdatas": [good]}])
+            self.assertEqual(self.read(lambda command: well_formed,
+                                       lambda: reconciler.current_dns_record("z", "r.", record_type))[0],
+                             {"name": "r.", "type": record_type, "ttl": 60, "rrdatas": [good]})
+        # The TXT and A readers on top of it.
+        for label, answer in cloud_dns_listings("r.", "TXT", self.TXT):
+            with self.subTest(reader="current_dns_txt", answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: reconciler.current_dns_txt("z", "r.")))
+        for label, answer in cloud_dns_listings("r.", "A", self.A):
+            with self.subTest(reader="current_dns_ips", answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: reconciler.current_dns_ips("z", "r.")))
+        self.assertEqual(self.read(lambda command: "[]", lambda: reconciler.current_dns_txt("z", "r."))[0], [])
+        self.assertEqual(self.read(lambda command: "[]", lambda: reconciler.current_dns_ips("z", "r."))[0], [])
+        self.assertEqual(self.read(lambda command: json.dumps([{"name": "r.", "type": "TXT", "rrdatas": ["a", "b"]}]),
+                                   lambda: reconciler.current_dns_txt("z", "r."))[0], ["a", "b"])
+
+    def test_the_shared_rule_and_the_drain_gates_cli_refuse_what_says_nothing(self) -> None:
+        # cloud_dns_records.listed_record, which every tool here reads a
+        # record set by, and listed_record_ips (wait-canonical-drained.sh).
+        for label, answer in cloud_dns_listings("r.", "A", self.A):
+            try:
+                rows = json.loads(answer)
+            except ValueError:
+                continue  # not JSON: each tool's runner refuses it first
+            with self.subTest(answer=label):
+                with self.assertRaises(ValueError) as raised:
+                    listed_record(rows, "r.", "A")
+                self.assertFalse(leaks(str(raised.exception)))
+                with self.assertRaises(ValueError) as raised:
+                    listed_record_ips(rows, "r.")
+                self.assertFalse(leaks(str(raised.exception)))
+        # record_ips, which the readers built on the rule call on a record
+        # set they hold, refuses values that are not a list of addresses.
+        for values in (SENTINEL, None, 5, [5], [""], {"0": SENTINEL}):
+            with self.subTest(record_ips=repr(values)), self.assertRaises(ValueError) as raised:
+                record_ips({"name": "r.", "type": "A", "rrdatas": values})
+            self.assertFalse(leaks(str(raised.exception)))
+        self.assertIsNone(listed_record([], "r.", "A"))
+        self.assertEqual(listed_record_ips([{"name": "r.", "type": "A", "rrdatas": [self.A]}], "r."), [self.A])
+        # A GEO record is read whole: its rrdatas and its endpoints.
+        self.assertEqual(listed_record_ips(json.loads(cloud_dns_geo("r.", self.A)), "r."), [self.A])
+        self.assertEqual(self.read(lambda command: cloud_dns_geo("r.", self.A),
+                                   lambda: reconciler.current_dns_ips("z", "r."))[0], [self.A, self.A])
+
+    def test_a_drain_record_that_says_nothing_is_not_the_setting_off_without_drains(self) -> None:
+        record = reconciler.DRAIN_RECORD
+        for label, answer in (*cloud_dns_listings(record, "TXT", self.TXT), *drain_payloads(record)):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(naming(record, answer), reconciler.persistent_drains))
+        self.assertEqual(self.read(naming(record, "[]"), reconciler.persistent_drains)[0], {})
+        self.assertEqual(reconciler.observed_balancer_mode(), "off")
+        published = json.dumps([{"name": record, "type": "TXT", "rrdatas": ['"v3;balancer=mixed;us-east4=operator"']}])
+        self.assertEqual(self.read(naming(record, published), reconciler.persistent_drains)[0],
+                         {"us-east4": "operator"})
+        self.assertEqual(reconciler.observed_balancer_mode(), "mixed")
+
+    def test_with_the_setting_off_a_canonical_record_that_says_nothing_keeps_drains_following_the_balancer(self) -> None:
+        address = "198.51.100.7"
+        drain_record = json.dumps([{"name": reconciler.DRAIN_RECORD, "type": "TXT", "rrdatas": ['"v2"']}])
+
+        def answers(canonical: str) -> Callable[[list[str]], str]:
+            def answer(command: list[str]) -> str:
+                name = command[command.index("--name") + 1]
+                return {reconciler.RECORD: canonical, reconciler.DRAIN_RECORD: drain_record}.get(name, "[]")
+            return answer
+
+        with mock.patch.object(reconciler.balancer, "address", return_value=address):
+            for label, answer in cloud_dns_listings(reconciler.RECORD, "A", self.A):
+                with self.subTest(answer=label):
+                    engaged, printed = self.read(answers(answer), lambda: reconciler.balancer_engaged("off"))
+                    self.assertIs(engaged, True)
+                    self.assertIn("could not be read", printed)
+                    self.assertFalse(leaks(printed), printed)
+                    # The guard: the region is out of the balancer (capacity
+                    # 0) before its drain is recorded.
+                    steps = mock.Mock()
+                    with mock.patch.object(reconciler, "drain_balancer_backend", steps.drain), \
+                            mock.patch.object(reconciler, "set_dns_txt", steps.record):
+                        outcome, printed = self.read(answers(answer), lambda: reconciler.update_persistent_drain(
+                            "us-east4", enabled=True))
+                    self.assertEqual(outcome, {"us-east4": "operator"})
+                    self.assertEqual([call[0] for call in steps.mock_calls], ["drain", "record"])
+                    self.assertFalse(leaks(printed), printed)
+            # A drain record that says nothing records no drain, and takes
+            # nothing out of the balancer.
+            for label, answer in cloud_dns_listings(reconciler.DRAIN_RECORD, "TXT", self.TXT):
+                with self.subTest(drain_record=label):
+                    steps = mock.Mock()
+                    with mock.patch.object(reconciler, "drain_balancer_backend", steps.drain), \
+                            mock.patch.object(reconciler, "set_dns_txt", steps.record):
+                        outcome, printed = self.read(naming(reconciler.DRAIN_RECORD, answer),
+                                                     lambda: reconciler.update_persistent_drain("us-east4", enabled=True))
+                    self.assert_unreadable(outcome, printed)
+                    self.assertEqual(steps.mock_calls, [])
+            # Positive controls: read without the address, `off` is what it
+            # always was; read holding it, drains follow the balancer.
+            self.assertIs(self.read(answers("[]"), lambda: reconciler.balancer_engaged("off"))[0], False)
+            holding = json.dumps([{"name": reconciler.RECORD, "type": "A", "rrdatas": [self.A, address]}])
+            self.assertIs(self.read(answers(holding), lambda: reconciler.balancer_engaged("off"))[0], True)
+
+    def test_a_membership_marker_that_says_nothing_is_one_no_reader_trusts(self) -> None:
+        for label, answer in cloud_dns_listings("m.", "TXT", self.TXT):
+            with self.subTest(answer=label):
+                age, printed = self.read(lambda command: answer, lambda: reconciler.membership_marker_age("z", "m."))
+                self.assertIsNone(age)
+                self.assertIn("could not be read", printed)
+                self.assertFalse(leaks(printed), printed)
+        now = reconciler.membership_now()
+        marker = json.dumps([{"name": "m.", "type": "TXT", "rrdatas": [
+            reconciler.membership_marker_value(now - 5, [self.A])]}])
+        age = self.read(lambda command: marker, lambda: reconciler.membership_marker_age("z", "m.", [self.A]))[0]
+        self.assertIsInstance(age, int)
+        self.assertIsNone(self.read(lambda command: "[]", lambda: reconciler.membership_marker_age("z", "m."))[0])
+
+    def test_an_instance_listing_that_says_nothing_is_not_an_empty_fleet(self) -> None:
+        zone = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a"
+
+        def instance(**fields: object) -> dict[str, object]:
+            return {"name": "i", "zone": zone,
+                    "networkInterfaces": [{"accessConfigs": [{"natIP": SENTINEL}]}], **fields}
+
+        def nic(**fields: object) -> dict[str, object]:
+            return instance(networkInterfaces=[fields])
+
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("a number", "5"), ("[null]", "[null]"),
+                  ("[1]", "[1]"), ("[{}]", "[{}]"), ("a list of strings", json.dumps([SENTINEL]))]
+        shapes += [(label, json.dumps([row])) for label, row in (
+            ("an instance without a name", {key: value for key, value in instance().items() if key != "name"}),
+            ("an instance without a zone", {key: value for key, value in instance().items() if key != "zone"}),
+            ("an instance without interfaces",
+             {key: value for key, value in instance().items() if key != "networkInterfaces"}),
+            ("a name that is not text", instance(name=5)),
+            ("a zone that is not text", instance(zone=[zone])),
+            ("interfaces that are not a list", instance(networkInterfaces={"accessConfigs": []})),
+            ("an interface that is not an object", instance(networkInterfaces=[SENTINEL])),
+            ("access configs that are not a list", nic(accessConfigs={"natIP": SENTINEL})),
+            ("an access config that is not an object", nic(accessConfigs=[SENTINEL])),
+            ("an address that is not text", nic(accessConfigs=[{"natIP": [SENTINEL]}])),
+        )]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, reconciler.discover_instances))
+        # Positive controls: no instance, an interface with no external
+        # address (no accessConfigs), one whose address is not assigned (no
+        # natIP), and one with an address.
+        for answer, fleet in (
+                ("[]", []),
+                (json.dumps([nic()]), []),
+                (json.dumps([nic(accessConfigs=[{"name": "external"}])]), []),
+                (json.dumps([nic(accessConfigs=[{"natIP": self.A}])]),
+                 [{"name": "i", "zone": "us-central1-a", "region": "us-central1", "ip": self.A}])):
+            with self.subTest(well_formed=answer):
+                self.assertEqual(self.read(lambda command: answer, reconciler.discover_instances)[0], fleet)
+
+    def test_a_managed_zone_that_says_nothing_refuses_geo(self) -> None:
+        shapes = [*NOT_AN_OBJECT, ("an object without visibility", "{}")]
+        shapes += [(label, json.dumps({"visibility": "public", **fields})) for label, fields in (
+            ("no DNSSEC configuration", {}),
+            ("a DNSSEC configuration that is not an object", {"dnssecConfig": SENTINEL}),
+            ("a DNSSEC state that is not text", {"dnssecConfig": {"state": 5}}),
+        )]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: reconciler.verify_geo_zones([])),
+                                       kinds=(RuntimeError, ValueError))
+        public = json.dumps({"visibility": "public", "dnssecConfig": {"state": "off"}})
+        self.assertIsNone(self.read(lambda command: public, lambda: reconciler.verify_geo_zones([]))[0])
+
+    def test_a_template_or_an_image_that_says_nothing_is_a_refusal(self) -> None:
+        digest = "sha256:" + "c" * 64
+        backend = reconciler.balancer.Backend("us-east4", "quill-enclave-mig-useast4", 0.0)
+
+        def template(**fields: object) -> dict[str, object]:
+            return {"name": "quill-enclave-tpl-useast4-001", "properties": {"metadata": {"items": [
+                {"key": "tee-image-reference", "value": f"registry.example/enclave@{digest}"}]}}, **fields}
+
+        def answers(listing: str, image: str = "{}") -> Callable[[list[str]], str]:
+            return lambda command: image if "images" in command else listing
+
+        shapes = [(label, answers(answer)) for label, answer in (
+            *NOTHING, ("null", "null"), ("an object", "{}"), ("a number", "5"), ("[null]", "[null]"),
+            ("[1]", "[1]"), ("[{}]", "[{}]"),
+            ("properties that are not an object", json.dumps([template(properties=SENTINEL)])),
+            ("metadata that is not an object", json.dumps([template(properties={"metadata": SENTINEL})])),
+            ("items that are not a list", json.dumps([template(properties={"metadata": {"items": SENTINEL}})])),
+            ("items missing", json.dumps([template(properties={"metadata": {}})])),
+            ("an image reference that is a number", json.dumps([template(properties={"metadata": {"items": [
+                {"key": "tee-image-reference", "value": 5}]}})])),
+            ("an image reference that is a list", json.dumps([template(properties={"metadata": {"items": [
+                {"key": "tee-image-reference", "value": [SENTINEL]}]}})])),
+            ("an item that is not an object", json.dumps([template(properties={"metadata": {"items": [
+                SENTINEL, {"key": "tee-image-reference", "value": f"registry.example/enclave@{digest}"}]}})])),
+        )]
+        by_tag = json.dumps([template(properties={"metadata": {"items": [
+            {"key": "tee-image-reference", "value": "registry.example/enclave:tag"}]}})])
+        shapes += [(f"an image that says nothing: {label}", answers(by_tag, answer)) for label, answer in (
+            *NOT_AN_OBJECT,
+            ("a summary that is not an object", json.dumps({"image_summary": SENTINEL})),
+            ("a digest that is not text", json.dumps({"image_summary": {"digest": 5}})),
+        )]
+        with mock.patch.object(reconciler.balancer, "capable_digests", return_value={digest}):
+            for label, answer_for in shapes:
+                with self.subTest(answer=label):
+                    outcome, printed = self.read(answer_for, lambda: reconciler.rollback_template_refusals([backend]))
+                    if isinstance(outcome, BaseException):
+                        self.assert_unreadable(outcome, printed, kinds=(reconciler.balancer.Unreadable,))
+                    else:
+                        self.assertTrue(outcome)
+                        self.assertFalse(leaks(str(outcome) + printed))
+            # Positive controls: a pinned capable image, and one by tag
+            # whose digest is capable.
+            self.assertEqual(self.read(answers(json.dumps([template()])),
+                                       lambda: reconciler.rollback_template_refusals([backend]))[0], [])
+            image = json.dumps({"image_summary": {"digest": digest}})
+            self.assertEqual(self.read(answers(by_tag, image),
+                                       lambda: reconciler.rollback_template_refusals([backend]))[0], [])
+
+    def test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten(self) -> None:
+        writes: list[list[str]] = []
+
+        def answers(cname: str) -> Callable[[list[str]], str]:
+            def answer(command: list[str]) -> str:
+                if "list" not in command:
+                    writes.append(command)
+                    return ""
+                return cname if command[command.index("--type") + 1] == "CNAME" else "[]"
+            return answer
+
+        record = "_acme-challenge.api.confidential.quillrouter.com."
+        target = "_acme-challenge.api-confidential-quillrouter.trustedrouter.com."
+        calls = {
+            "set_dns_ips": ("r.", lambda: reconciler.set_dns_ips("z", "r.", [self.A, "203.0.113.6"])),
+            "the confidential delegation": (
+                record, lambda: reconciler.provision_confidential_challenge_delegation(apply=True)),
+            "a NYTE delegation": ("_acme-challenge.api.example.com.", lambda: reconciler.provision_challenge_delegations(
+                [("z", "api.example.com")], apply=True)),
+        }
+        with mock.patch.object(reconciler, "_check_pinned_drains"):
+            for reader, (name, call) in calls.items():
+                for label, answer in cloud_dns_listings(name, "CNAME", self.CNAME):
+                    with self.subTest(reader=reader, answer=label):
+                        self.assert_unreadable(*self.read(answers(answer), call))
+                        self.assertEqual(writes, [])
+            # Positive control: the delegation already in place is left as it is.
+            in_place = json.dumps([{"name": record, "type": "CNAME", "ttl": 60, "rrdatas": [target]}])
+            self.assertIsNone(self.read(answers(in_place),
+                                        lambda: reconciler.provision_confidential_challenge_delegation(apply=True))[0])
+            self.assertEqual(writes, [])
+
+    def test_a_change_answer_that_says_nothing_is_no_change(self) -> None:
+        def sent(body: str) -> Callable[..., object]:
+            return lambda request, timeout: contextlib.nullcontext(io.BytesIO(body.encode()))
+
+        # A change request's answer that is not JSON at all fails as the
+        # transport does; one that is JSON must name the change.
+        shapes = [(label, answer) for label, answer in NOT_AN_OBJECT if answer not in dict(NOTHING).values()]
+        shapes += [("no change ID", "{}"), ("an ID that is not text", json.dumps({"id": 5})),
+                   ("an empty ID", json.dumps({"id": ""}))]
+        token = subprocess.CompletedProcess(["gcloud"], 0, "token\n", "")
+        for label, answer in shapes:
+            with self.subTest(answer=label), \
+                    mock.patch.object(reconciler.subprocess, "run", return_value=token), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=sent(answer)), \
+                    self.assertRaisesRegex(RuntimeError, "no change ID") as raised:
+                reconciler.submit_dns_change("z", {"additions": [], "deletions": []})
+            self.assertFalse(leaks(str(raised.exception)))
+        with mock.patch.object(reconciler.subprocess, "run", return_value=token), \
+                mock.patch.object(reconciler, "_check_pinned_drains"), \
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=sent('{"id": "7"}')):
+            self.assertIsNone(reconciler.submit_dns_change("z", {"additions": [], "deletions": []}))
 
 
 if __name__ == "__main__":

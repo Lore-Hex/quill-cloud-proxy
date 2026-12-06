@@ -1255,8 +1255,8 @@ class WithdrawnTests(unittest.TestCase):
         result = run_pass("off", Balancer(), unhealthy=(EAST,),
                           initial_dns={**self.published(ADDRESS), CANONICAL: broken})
         self.assertIn("[FAIL] only 1 healthy", str(result.code))
-        self.assertIn(f"ERROR: reconcile: floor: canonical {CANONICAL} could not be read: invalid A record "
-                      "rrdatas", result.log)
+        self.assertIn(f"ERROR: reconcile: floor: canonical {CANONICAL} could not be read: the A record "
+                      f"{CANONICAL} could not be read: it has no list of values", result.log)
         self.assertNotIn(CANONICAL, result.writes)
         self.assertEqual(result.writes[MIRROR], [CENTRAL])
 

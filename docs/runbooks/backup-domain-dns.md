@@ -65,6 +65,14 @@ reads the drains again before every write and stops if they changed or
 cannot be read, so a drain set after the pass is not undone by a copy of
 what it published before it.
 
+The copy reads every record by the rule the reconciler reads by (see "The
+way back" in `gateway-balancer.md`): an empty answer from gcloud or the aws
+CLI is a read that failed and is tried again, and an answer that is not of
+the shape asked for, lists a record twice, or gives it values that are not
+a list of strings is an error, never an absent record. So a backup name
+that cannot be read is never reported free of the balancer's address, and
+a policy name the copy cannot read is not skipped: the run fails.
+
 Every source and every backup name is copied on its own: one that is
 refused or fails does not keep the others from being copied, the policy
 names above all.

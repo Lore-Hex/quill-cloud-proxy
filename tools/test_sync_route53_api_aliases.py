@@ -13,8 +13,11 @@ import tempfile
 import traceback
 import unittest
 from pathlib import Path
+from typing import Callable, NamedTuple
 from unittest import mock
 
+from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_listings,
+                               drain_payloads, leaks, route53_absent, route53_listings)
 
 MODULE_PATH = Path(__file__).with_name("sync-route53-api-aliases.py")
 SPEC = importlib.util.spec_from_file_location("sync_route53_api_aliases", MODULE_PATH)
@@ -211,13 +214,26 @@ def route53_change(backups: dict[str, list[str]], changes: dict[str, list[str] |
     ttls.update(after_ttls)
 
 
+class Times(NamedTuple):
+    """An answer of Fleet's `once`, given the first `count` times."""
+
+    count: int
+    answer: object
+
+
+def every_attempt(answer: object) -> Times:
+    """`answer` to every attempt of one read (READ_ATTEMPTS), and not after."""
+    return Times(SYNC.READ_ATTEMPTS, answer)
+
+
 class Fleet:
     """What gcloud and the aws CLI answer, and what Route 53 holds.
 
     `once` maps words of a command to one answer given in place of the real
-    one, the first time only: an exception is raised, anything else returned.
-    `always` does the same every time, raising a new exception of the same
-    kind and message each time.
+    one, the first time only (a Times: the first `count` times): an
+    exception is raised, anything else returned. `always` does the same
+    every time, raising a new exception of the same kind and message each
+    time.
     """
 
     def __init__(self, state: object, *, address: object = LB, sources: dict[str, object] | None = None,
@@ -241,6 +257,10 @@ class Fleet:
         for needle in list(self.once):
             if needle in words:
                 answer = self.once.pop(needle)
+                if isinstance(answer, Times):
+                    if answer.count > 1:
+                        self.once[needle] = Times(answer.count - 1, answer.answer)
+                    answer = answer.answer
                 if isinstance(answer, BaseException):
                     raise answer
                 return answer
@@ -353,11 +373,12 @@ class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
 
     # Each fails once, then answers: the withdrawal that follows can complete.
     FAILURES: dict[str, tuple[str, object]] = {
-        "a canonical record cannot be read": (
-            ORDINARY_READ, RuntimeError("gcloud dns record-sets failed with exit 1: backend unavailable")),
+        # A read that fails is tried again: these fail every attempt.
+        "a canonical record cannot be read": (ORDINARY_READ, every_attempt(
+            RuntimeError("gcloud dns record-sets failed with exit 1: backend unavailable"))),
         "gcloud cannot be started": (ORDINARY_READ, FileNotFoundError(2, "No such file or directory", "gcloud")),
-        "a backup name cannot be read": (
-            BACKUP_READ, RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")),
+        "a backup name cannot be read": (BACKUP_READ, every_attempt(
+            RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled"))),
         "a backup name holds what no copy writes": (BACKUP_READ, {"ResourceRecordSets": [
             {"Name": "api.allyrouter.com.", "Type": "A", "TTL": 60, "ResourceRecords": [{"Value": "10.0.0.9"}]}]}),
         "Route 53 refuses a change": (
@@ -376,8 +397,9 @@ class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
                     outcome, out, err = copy(fleet, "--apply")
                     # It still fails, with what stopped it.
                     self.assertIsInstance(outcome, BaseException)
-                    if isinstance(answer, BaseException):
-                        self.assertIs(outcome, answer)
+                    raised = answer.answer if isinstance(answer, Times) else answer
+                    if isinstance(raised, BaseException):
+                        self.assertIs(outcome, raised)
                     self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
                     self.assertNotIn(LB, out + err)
                     self.assertEqual(fleet.reads("addresses describe"), 1)
@@ -391,7 +413,8 @@ class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
         outcome, out, err = copy(fleet, "--apply")
         self.assertIs(outcome, failure)
         self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
-        self.assertEqual(fleet.reads(ORDINARY_READ), 1)  # the copy's own read, and no other
+        # The copy's own read, every attempt of it, and no other.
+        self.assertEqual(fleet.reads(ORDINARY_READ), SYNC.READ_ATTEMPTS)
         self.assertNotIn(LB, out + err)
 
     def test_a_failure_whose_address_cannot_be_read_says_so(self) -> None:
@@ -436,9 +459,12 @@ class OneBackupNameDoesNotStopItsSiblingsTests(unittest.TestCase):
             2, "No such file or directory", "aws")}),
         "the aws CLI does not finish": dict(always={BACKUP_READ: subprocess.TimeoutExpired(
             ["aws", "route53", "list-resource-record-sets"], 60)}),
-        # Errors of kinds no one listed: a KeyError and a TypeError.
+        # Answers the strict reader refuses (StrictReaderTests has them all).
         "its answer cannot be understood": dict(always={BACKUP_READ: {"ResourceRecordSets": {"oops": 1}}}),
         "its answer is not a list": dict(always={BACKUP_READ: {"ResourceRecordSets": 5}}),
+        # Errors of kinds no one listed.
+        "its read fails with a KeyError": dict(always={BACKUP_READ: KeyError("ResourceRecordSets")}),
+        "its read fails with a TypeError": dict(always={BACKUP_READ: TypeError("not subscriptable")}),
     }
 
     def test_a_name_that_keeps_failing_leaves_its_siblings_withdrawn_and_fails_the_run(self) -> None:
@@ -807,7 +833,8 @@ class RaisedAgainRedactedTests(unittest.TestCase):
         # Python prints the exceptions chained to a failure too.
         failure = RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")
         failure.__cause__ = ValueError(f"unexpected value {LB}")
-        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, once={BACKUP_READ: failure})
+        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
+                      once={BACKUP_READ: every_attempt(failure)})
         outcome, out, err = copy(fleet, "--apply")
         self.assertIsInstance(outcome, RuntimeError)
         self.assertEqual(str(outcome), str(failure))
@@ -817,7 +844,8 @@ class RaisedAgainRedactedTests(unittest.TestCase):
 
     def test_a_failure_that_does_not_name_it_is_raised_as_it_is(self) -> None:
         failure = RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")
-        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, once={BACKUP_READ: failure})
+        fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
+                      once={BACKUP_READ: every_attempt(failure)})
         self.assertIs(copy(fleet, "--apply")[0], failure)
 
 
@@ -934,6 +962,225 @@ class FailedCommandTracebackTests(unittest.TestCase):
                               printed)
                 self.assertNotIn("--change-batch", printed)
                 self.assertNotIn(LB, printed + err.getvalue() + out.getvalue())
+
+
+def through_the_cli(fleet: Fleet, raw: dict[str, str]) -> Callable[..., subprocess.CompletedProcess]:
+    """subprocess.run for every command of the copy: what `fleet` answers,
+    printed as JSON, except that a command holding a key of `raw` prints
+    its value as it is."""
+    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        words = " ".join(command)
+        for needle, text in raw.items():
+            if needle in words:
+                fleet.commands.append(list(command))
+                return subprocess.CompletedProcess(command, 0, stdout=text, stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(fleet(command)), stderr="")
+    return run
+
+
+class StrictReaderTests(unittest.TestCase):
+    """Every reader of the copy, fed every answer that says nothing
+    (malformed_answers) through its real command runner (run_json over
+    subprocess.run): each raises, and each guard on top of it fails closed:
+    no withdrawal reported done, no deletion of a policy name skipped and
+    no copy made from what was not read. Nothing raised or printed says
+    what the answer held. Only a well-formed empty listing is an absent
+    record, and a well-formed answer still reads."""
+
+    ALLY = "api.allyrouter.com."
+    CONFIDENTIAL = "api.confidential.allyrouter.com."
+
+    def setUp(self) -> None:
+        patch = mock.patch.object(SYNC.time, "sleep")
+        patch.start()
+        self.addCleanup(patch.stop)
+        SYNC._VIEW.clear()
+        self.addCleanup(SYNC._VIEW.clear)
+
+    def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
+        """call(), with every command printing `answer_for(command)`: what
+        it returned or raised, and what it printed."""
+        printed = io.StringIO()
+        with mock.patch.object(SYNC.subprocess, "run", side_effect=lambda command, **_: subprocess.CompletedProcess(
+                command, 0, stdout=answer_for(command), stderr="")), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                outcome: object = call()
+            except Exception as exc:  # noqa: BLE001 - the outcome under test
+                outcome = exc
+        return outcome, printed.getvalue()
+
+    def assert_unreadable(self, outcome: object, printed: str,
+                          kinds: tuple[type, ...] = (RuntimeError, ValueError)) -> None:
+        self.assertIsInstance(outcome, kinds)
+        assert isinstance(outcome, BaseException)
+        shown = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertFalse(leaks(shown + printed), shown + printed)
+
+    def run_copy(self, fleet: Fleet, raw: dict[str, str], *arguments: str) -> tuple[object, str]:
+        """main() through the CLI (through_the_cli), right after a pass that
+        published what `fleet`'s sources hold: what it returned or raised,
+        and what it printed."""
+        SYNC._VIEW.clear()
+        printed = io.StringIO()
+        with handover_of(published(fleet)), \
+                mock.patch.object(SYNC.subprocess, "run", side_effect=through_the_cli(fleet, raw)), \
+                mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", *arguments]), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                outcome: object = SYNC.main()
+            except BaseException as exc:  # noqa: BLE001 - the outcome under test
+                outcome = exc
+        SYNC._VIEW.clear()
+        return outcome, printed.getvalue()
+
+    def test_an_empty_answer_is_a_command_that_failed_and_a_read_tries_it_again(self) -> None:
+        for label, answer in NOTHING:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer,
+                                                  lambda: SYNC.run_json(["aws", "route53", "list-resource-record-sets"])),
+                                       kinds=(RuntimeError,))
+        answers = iter(["", " \n", "[]"])
+        calls: list[list[str]] = []
+        self.assertEqual(self.read(lambda command: calls.append(command) or next(answers),
+                                   lambda: SYNC._read_json_with_retries(["gcloud", "dns", "record-sets"]))[0], [])
+        self.assertEqual(len(calls), SYNC.READ_ATTEMPTS)
+
+    def test_a_drain_record_that_says_nothing_is_not_no_drains(self) -> None:
+        for label, answer in (*cloud_dns_listings(DRAIN_RECORD, "TXT", OFF), *drain_payloads(DRAIN_RECORD)):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, SYNC.current_drains))
+                outcome, printed = self.read(lambda command: answer,
+                                             lambda: SYNC.check_drains(SYNC.Drains(frozenset())))
+                self.assert_unreadable(outcome, printed, kinds=(SYNC.DrainsMoved,))
+        for label, answer in cloud_dns_absent(DRAIN_RECORD, "TXT", '"v3;balancer=only;us-east4=operator"'):
+            with self.subTest(absent=label):
+                self.assertEqual(self.read(lambda command: answer, SYNC.current_drains)[0], frozenset())
+        drained = json.dumps([{"name": DRAIN_RECORD, "type": "TXT", "rrdatas": ['"v3;balancer=mixed;us-east4=operator"']}])
+        self.assertEqual(self.read(lambda command: drained, SYNC.current_drains)[0], frozenset({"us-east4"}))
+
+    def test_an_address_resource_that_says_nothing_checks_nothing_and_says_so(self) -> None:
+        shapes = (*NOT_AN_OBJECT, ("no address", json.dumps({"name": "tr-gateway-lb"})),
+                  ("an address that is not text", json.dumps({"address": [SENTINEL]})),
+                  ("an address that is a number", json.dumps({"address": 5})),
+                  ("an address that is not one", json.dumps({"address": SENTINEL + ".1"})))
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, SYNC._balancer_address))
+                fleet = Fleet(MIXED)
+                code, printed = self.run_copy(fleet, {"addresses describe": answer}, "--apply", "--withdrawal-only")
+                self.assertEqual(code, 1)
+                self.assertIn(SYNC.ADDRESS_UNREAD, printed)
+                self.assertFalse(leaks(printed), printed)
+                self.assertEqual(fleet.changes, {})
+        self.assertEqual(self.read(lambda command: json.dumps({"address": LB}), SYNC._balancer_address)[0], LB)
+
+    def test_a_source_that_says_nothing_is_not_copied(self) -> None:
+        address = json.dumps({"name": "tr-gateway-lb", "address": LB})
+        for source in (SYNC.SOURCE_RECORD, SYNC.CONFIDENTIAL_SOURCE_RECORD):
+            for label, answer in cloud_dns_listings(source, "A", VM_A):
+                def answer_for(command: list[str], answer: str = answer) -> str:
+                    return address if "addresses" in command else answer
+
+                with self.subTest(source=source, answer=label):
+                    self.assert_unreadable(*self.read(answer_for, lambda: SYNC.source_copy(source)))
+                SYNC._VIEW.clear()
+        # The guard: a copy whose source says nothing fails, and the
+        # withdrawal still takes the balancer's address out of every name.
+        for label, answer in cloud_dns_listings(SYNC.SOURCE_RECORD, "A", VM_A):
+            with self.subTest(copy=label):
+                fleet = Fleet(MIXED)
+                outcome, printed = self.run_copy(fleet, {"--name api.trustedrouter.com. --type A": answer}, "--apply")
+                self.assertIsInstance(outcome, (RuntimeError, ValueError))
+                self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
+                self.assertFalse(leaks(printed + str(outcome)), printed)
+
+    def test_a_backup_name_that_says_nothing_is_never_absent(self) -> None:
+        alias = SYNC.AliasRecord("Z0", self.ALLY)
+        for label, answer in route53_listings(self.ALLY, "A", VM_A):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: SYNC.current_alias_record(alias)))
+        for label, answer in route53_absent(self.ALLY, "A", VM_A):
+            with self.subTest(absent=label):
+                self.assertIsNone(self.read(lambda command: answer, lambda: SYNC.current_alias_record(alias))[0])
+        row = {"Name": self.ALLY, "Type": "A", "TTL": 60, "ResourceRecords": [{"Value": VM_A}, {"Value": VM_B}]}
+        self.assertEqual(self.read(lambda command: json.dumps({"ResourceRecordSets": [row]}),
+                                   lambda: SYNC.current_alias_record(alias))[0], row)
+        # alias_ips reads a record set by the same rule.
+        for resources in (None, "", 5, SENTINEL, [], [1], [{}], [{"Value": 5}], [{"Value": ""}], [{"Value": [SENTINEL]}]):
+            with self.subTest(resources=resources), self.assertRaises(ValueError) as raised:
+                SYNC.alias_ips(dict(row, ResourceRecords=resources))
+            self.assertFalse(leaks(str(raised.exception)))
+        with self.assertRaises(ValueError):
+            SYNC.alias_ips({"Name": self.ALLY, "Type": "A", "AliasTarget": {"DNSName": SENTINEL}})
+        self.assertEqual(SYNC.alias_ips(None), [])
+        self.assertEqual(SYNC.alias_ips(row), [VM_A, VM_B])
+
+    def test_a_withdrawal_from_a_name_that_says_nothing_is_never_reported_done(self) -> None:
+        for arguments in (("--apply", "--withdrawal-only"), ("--apply",)):
+            for label, answer in route53_listings(self.ALLY, "A", VM_A):
+                with self.subTest(arguments=arguments, answer=label):
+                    fleet = Fleet(MIXED)
+                    outcome, printed = self.run_copy(fleet, {BACKUP_READ: answer}, *arguments)
+                    if "--withdrawal-only" in arguments:
+                        self.assertEqual(outcome, 1, printed)
+                    else:
+                        self.assertIsInstance(outcome, (RuntimeError, ValueError))
+                    expected = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES}
+                    expected[self.ALLY] = [VM_A, VM_B, LB]
+                    self.assertEqual(fleet.backups, expected)
+                    self.assertNotIn(self.ALLY, fleet.changes)
+                    self.assertIn(self.ALLY, printed)
+                    self.assertFalse(leaks(printed) or LB in printed, printed)
+        # Positive control: every name read, every name withdrawn.
+        fleet = Fleet(MIXED)
+        self.assertEqual(self.run_copy(fleet, {}, "--apply", "--withdrawal-only")[0], 0)
+        self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
+
+    def test_a_policy_name_that_says_nothing_is_not_skipped_as_already_deleted(self) -> None:
+        # The pass published nothing in the confidential record: its names
+        # are deleted. One whose answer says nothing is neither deleted nor
+        # taken for one already absent: the copy fails and says so.
+        for label, answer in route53_listings(self.CONFIDENTIAL, "A", VM_A):
+            with self.subTest(answer=label):
+                fleet = Fleet(MIXED, sources={SYNC.CONFIDENTIAL_SOURCE_RECORD: None})
+                outcome, printed = self.run_copy(fleet, {CONFIDENTIAL_BACKUP_READ: answer}, "--apply")
+                self.assertIsInstance(outcome, (RuntimeError, ValueError))
+                self.assertIn(f"{self.CONFIDENTIAL} was not updated", printed)
+                self.assertNotIn(self.CONFIDENTIAL, fleet.changes)
+                self.assertNotIn("api.confidential.uptimerouter.com.", fleet.backups)
+                self.assertFalse(leaks(printed), printed)
+        # Positive control: read, and deleted.
+        fleet = Fleet(MIXED, sources={SYNC.CONFIDENTIAL_SOURCE_RECORD: None})
+        self.assertEqual(self.run_copy(fleet, {}, "--apply")[0], 0)
+        self.assertNotIn(self.CONFIDENTIAL, fleet.backups)
+
+    def test_a_certificate_delegation_that_says_nothing_is_not_overwritten(self) -> None:
+        name = "_acme-challenge." + self.CONFIDENTIAL
+        for label, answer in route53_listings(name, "CNAME", "_acme-challenge.api-confidential-allyrouter.trustedrouter.com."):
+            with self.subTest(answer=label):
+                writes: list[list[str]] = []
+
+                def answer_for(command: list[str], answer: str = answer) -> str:
+                    if "change-resource-record-sets" in command:
+                        writes.append(command)
+                        return json.dumps({"ChangeInfo": {"Id": "/change/1"}})
+                    return answer if name in command else json.dumps({"ResourceRecordSets": []})
+
+                self.assert_unreadable(*self.read(answer_for, lambda: SYNC.provision_confidential_challenge_delegations(
+                    apply=True)))
+                self.assertEqual(writes, [])
+
+    def test_a_change_answer_that_says_nothing_names_no_change(self) -> None:
+        alias = SYNC.AliasRecord("Z0", self.ALLY)
+        for label, answer in (*NOT_AN_OBJECT, ("no change", "{}"), ("a change that is not an object",
+                                                                    json.dumps({"ChangeInfo": SENTINEL})),
+                              ("an ID that is not text", json.dumps({"ChangeInfo": {"Id": 5}}))):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: SYNC.apply_alias(alias, [VM_A, VM_B])),
+                                       kinds=(RuntimeError,))
+        self.assertEqual(self.read(lambda command: json.dumps({"ChangeInfo": {"Id": "/change/1"}}),
+                                   lambda: SYNC.apply_alias(alias, [VM_A, VM_B]))[0], "/change/1")
 
 
 if __name__ == "__main__":

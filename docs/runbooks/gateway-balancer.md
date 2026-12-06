@@ -157,8 +157,18 @@ region whose backend is not at capacity 0. Each reads those records to tell
 (`balancer: the setting is off, but [...] still hold the balancer's address;
 drains still follow the balancer until a pass takes it out`), and a record
 that cannot be read counts as still holding it: an empty answer from gcloud,
-or one that is not a list of record sets, included. Once no record holds it,
-`off` is what it always was.
+one that is not a list of record sets, one that lists the record twice, and
+one whose values are not a list of strings, included. Once no record holds
+it, `off` is what it always was.
+
+Every tool here (the reconciler, `gcp_gateway_balancer.py`, the Route 53
+copy and `deploy-gcp-mig.sh`) reads what gcloud and the aws CLI answer by
+the same rule; for a Cloud DNS record set it is one function,
+`cloud_dns_records.listed_record`. An empty answer is a read that failed,
+and is tried again. Every entry must be of the shape asked for, and a
+record's values must be a list of strings. What cannot be read is the
+tool's error for an unreadable answer, which never says what the answer
+held, and never an absent record: only a well-formed empty listing is one.
 
 The backup domains never hold the balancer's address, so the way back
 changes nothing there by itself; the next copy after that pass (the

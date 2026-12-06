@@ -104,7 +104,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, NamedTuple
 
 import gcp_gateway_balancer as balancer
-from cloud_dns_records import record_ips
+from cloud_dns_records import listed_record, record_ips
 from dns_geo_health import verify_health_check
 
 GCP_ENCLAVE_INVENTORY = Path(__file__).with_name("gcp-enclave-migs.txt")
@@ -707,7 +707,7 @@ def gcloud_json(args: list[str]) -> object:
                 # nothing: read as [] it would be "no such record", and a
                 # canonical record that still holds the balancer's address
                 # would read as one that does not (balancer_engaged).
-                if not (result.stdout or "").strip():
+                if not (result.stdout and result.stdout.strip()):
                     last_error = "the answer was empty"
                 else:
                     try:
@@ -736,18 +736,33 @@ def discover_instances() -> list[dict]:
         "compute", "instances", "list",
         "--filter", f"tags.items={ENCLAVE_TAG} AND status=RUNNING",
     ])
+    # gcloud lists no instance as []. Anything else that is not a list of
+    # instances, each named, in a zone, with its interfaces, says nothing
+    # about the fleet; an interface with no external address lists no
+    # accessConfigs, and one whose address is not assigned no natIP.
+    unreadable = RuntimeError("the instance listing could not be understood")
+    if not isinstance(rows, list):
+        raise unreadable
     known_regions = known_enclave_regions()
     fleet = []
     for r in rows:
+        if not (isinstance(r, dict) and isinstance(r.get("name"), str) and isinstance(r.get("zone"), str)
+                and isinstance(r.get("networkInterfaces"), list)):
+            raise unreadable
         ip = None
-        for nic in r.get("networkInterfaces", []):
-            for ac in nic.get("accessConfigs", []) or []:
+        for nic in r["networkInterfaces"]:
+            configs = nic.get("accessConfigs", []) if isinstance(nic, dict) else None
+            if not isinstance(configs, list):
+                raise unreadable
+            for ac in configs:
+                if not isinstance(ac, dict) or not isinstance(ac.get("natIP", ""), str):
+                    raise unreadable
                 if ac.get("natIP"):
                     ip = ac["natIP"]
                     break  # first external IP wins — deterministic on multi-NIC
             if ip:
                 break
-        zone = (r.get("zone") or "").rsplit("/", 1)[-1]
+        zone = r["zone"].rsplit("/", 1)[-1]
         region = zone.rsplit("-", 1)[0]
         if region not in known_regions:
             log(
@@ -917,28 +932,22 @@ def current_dns_record(
     record: str,
     record_type: str,
 ) -> dict | None:
-    rows = _record_listing(zone, record, record_type)
-    for r in rows:
-        if r.get("name") == record and r.get("type") == record_type:
-            return dict(r)
-    return None
+    """The record set `record` of `record_type`; None only if gcloud lists none.
 
-
-def _record_listing(zone: str, record: str, record_type: str) -> list[dict]:
-    """The record sets gcloud lists for `record` and `record_type`.
-
-    Raises RuntimeError for an answer that is not a list of objects: only
-    [] says the record is absent. What the answer held is not said, since it
-    can be the balancer's address.
+    Read by the one rule every tool here reads a record set by
+    (cloud_dns_records.listed_record): an answer that is empty, not a list
+    of record sets, names the record twice, or gives it no values raises
+    RuntimeError, never "absent". What the answer held is not said, since
+    it can be the balancer's address.
     """
     rows = gcloud_json([
         "dns", "record-sets", "list", "--zone", zone,
         "--name", record, "--type", record_type,
     ])
-    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise RuntimeError(f"the {record_type} record {record} could not be listed: "
-                           "the answer was not a list of record sets")
-    return rows
+    try:
+        return listed_record(rows, record, record_type)
+    except ValueError as exc:
+        raise RuntimeError(f"the {record_type} record {record} could not be read: {exc}") from None
 
 
 def current_dns_ips(zone: str, record: str) -> list[str]:
@@ -949,11 +958,10 @@ def current_dns_ips(zone: str, record: str) -> list[str]:
 
 
 def current_dns_txt(zone: str, record: str) -> list[str]:
-    rows = _record_listing(zone, record, "TXT")
-    for row in rows:
-        if row.get("name") == record and row.get("type") == "TXT":
-            return list(row.get("rrdatas", []))
-    return []
+    """The TXT values of `record`: [] only if gcloud lists no such record
+    (current_dns_record); never [] for one it lists without values."""
+    row = current_dns_record(zone, record, "TXT")
+    return [] if row is None else list(row["rrdatas"])
 
 
 def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
@@ -975,7 +983,7 @@ def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
         mode, entries = balancer.split_state_payload(payload)
     except ValueError:
         raise RuntimeError(
-            f"{DRAIN_RECORD} has unsupported payload {payload!r}"
+            f"{DRAIN_RECORD} has unsupported payload (not shown)"
         ) from None
 
     drains: dict[str, str] = {}
@@ -1165,7 +1173,7 @@ def records_holding_the_balancer() -> list[str]:
 
     Raises if the address or a record cannot be read: then it is not known.
     An empty answer, or one that is not a list of record sets, is a record
-    that cannot be read (_record_listing), never one that is absent.
+    that cannot be read (current_dns_record), never one that is absent.
     """
     global _BALANCER_ADDRESS
     address = balancer.address()
@@ -1906,11 +1914,12 @@ def replace_cname_with_ips(
     *,
     ttl: int | None = None,
 ) -> None:
-    """Atomically replace an existing CNAME with an attested A record."""
-    cname_values = [str(value) for value in cname.get("rrdatas", [])]
+    """Atomically replace an existing CNAME with an attested A record.
+
+    `cname` is the record set as current_dns_record read it: its rrdatas a
+    non-empty list of strings."""
+    cname_values = list(cname["rrdatas"])
     cname_ttl = int(cname.get("ttl") or TTL)
-    if not cname_values:
-        raise RuntimeError(f"CNAME {record} has no rrdatas")
 
     with tempfile.TemporaryDirectory(prefix="quill-dns-transaction-") as temp_dir:
         transaction_file = str(Path(temp_dir) / "transaction.yaml")
@@ -2060,7 +2069,8 @@ def verify_geo_zones(healthy: list[dict]) -> None:
         config = gcloud_json(["dns", "managed-zones", "describe", zone])
         if not isinstance(config, dict) or config.get("visibility") != "public":
             raise ValueError("GEO external health checks require a public managed zone")
-        dnssec = config.get("dnssecConfig", {}).get("state")
+        dnssec_config = config.get("dnssecConfig")
+        dnssec = dnssec_config.get("state") if isinstance(dnssec_config, dict) else None
         if dnssec not in {"off", "on"}:
             raise ValueError("GEO requires a known managed-zone DNSSEC state")
         if dnssec == "on" and any(len(ips) > 1 for ips in counts.values()):
@@ -2132,7 +2142,8 @@ def submit_dns_change(zone: str, change: dict) -> None:
             result = json.load(response)
     else:
         result = json.loads(_dns_change_by_the_deadline(request, _CALL_DEADLINE))
-    if not result.get("id"):
+    change_id = result.get("id") if isinstance(result, dict) else None
+    if not isinstance(change_id, str) or not change_id:
         raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
 
 
@@ -3079,9 +3090,16 @@ _TEMPLATE_IMAGE_KEY = "tee-image-reference"
 
 
 def _template_image_digest(template: dict) -> str | None:
-    items = ((template.get("properties") or {}).get("metadata") or {}).get("items") or []
-    references = [item.get("value") for item in items
-                  if isinstance(item, dict) and item.get("key") == _TEMPLATE_IMAGE_KEY]
+    """The digest of the image `template` runs; None (a refusal) if it cannot be read.
+
+    Its metadata items must be a list of objects naming the image exactly
+    once; an item that is not an object is not skipped."""
+    properties = template.get("properties")
+    metadata = properties.get("metadata") if isinstance(properties, dict) else None
+    items = metadata.get("items") if isinstance(metadata, dict) else None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return None
+    references = [item.get("value") for item in items if item.get("key") == _TEMPLATE_IMAGE_KEY]
     if len(references) != 1 or not isinstance(references[0], str):
         return None
     reference = references[0]
@@ -3089,7 +3107,8 @@ def _template_image_digest(template: dict) -> str | None:
     if pinned:
         return pinned.group(1)
     described = balancer.gcloud_json(["artifacts", "docker", "images", "describe", reference])
-    digest = (described.get("image_summary") or {}).get("digest") if isinstance(described, dict) else None
+    summary = described.get("image_summary") if isinstance(described, dict) else None
+    digest = summary.get("digest") if isinstance(summary, dict) else None
     return digest if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
 
 
@@ -3116,8 +3135,11 @@ def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
             refusals.append(f"{backend.region}: no instance template was found")
             continue
         for template in templates:
-            name = template.get("name") if isinstance(template, dict) else None
-            digest = _template_image_digest(template) if isinstance(template, dict) else None
+            if not isinstance(template, dict):
+                refusals.append(f"{backend.region}: the instance template listing could not be understood")
+                continue
+            name = template.get("name")
+            digest = _template_image_digest(template)
             if digest is None or digest not in capable:
                 refusals.append(
                     f"{backend.region}: template {name} carries an image that is not "
