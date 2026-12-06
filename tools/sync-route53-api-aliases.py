@@ -52,6 +52,10 @@ TRUSTED_SOURCE_RECORD = "api.trusted.trustedrouter.com."
 POLICY_SOURCES = {CONFIDENTIAL_SOURCE_RECORD, TRUSTED_SOURCE_RECORD}
 TTL = 60
 MIN_HEALTHY = 2
+# The `off` read of the balancer's address, which only redaction needs: one
+# attempt, killed after this long (the reconciler's start-of-run read has the
+# same bound). Past it, no address is printed instead.
+REDACTION_READ_SECONDS = 10.0
 
 
 class AliasRecord(NamedTuple):
@@ -70,13 +74,14 @@ ALIASES = (
 )
 
 
-def run_json(command: list[str]) -> Any:
+def run_json(command: list[str], *, timeout: float | None = None) -> Any:
     try:
         result = subprocess.run(
             command,
             check=True,
             capture_output=True,
             text=True,
+            timeout=timeout,
         )
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "no command output").strip()
@@ -129,15 +134,16 @@ class BalancerView(NamedTuple):
     redact_only: str | None = None
 
 
-_NO_BALANCER = BalancerView(None, True)
 _UNPRINTABLE = BalancerView(None, False)
+# Read once per run (balancer_view). Until it is, nothing is known of the
+# balancer's address, and what is printed is printed as with it unreadable.
 _VIEW: list[BalancerView] = []
 
 
-def _read_json_with_retries(command: list[str], attempts: int = 3) -> Any:
+def _read_json_with_retries(command: list[str], attempts: int = 3, timeout: float | None = None) -> Any:
     for attempt in range(1, attempts + 1):
         try:
-            return run_json(command)
+            return run_json(command, timeout=timeout)
         except RuntimeError:
             if attempt == attempts:
                 raise
@@ -164,9 +170,11 @@ def _read_balancer_view() -> BalancerView:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         mode = None
     if mode == "off":
-        # One attempt: the copy does not wait on what only its output needs.
+        # One attempt, within REDACTION_READ_SECONDS: the copy does not wait on
+        # what only its output needs. A read that runs out of time
+        # (subprocess.TimeoutExpired) is one that failed.
         try:
-            return BalancerView(None, True, _balancer_address(attempts=1))
+            return BalancerView(None, True, _balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return _UNPRINTABLE
     try:
@@ -175,12 +183,13 @@ def _read_balancer_view() -> BalancerView:
         return BalancerView(None, False)
 
 
-def _balancer_address(attempts: int = 3) -> str:
+def _balancer_address(attempts: int = 3, timeout: float | None = None) -> str:
     """The balancer's address, by resource name. Never print it."""
     described = _read_json_with_retries(
         ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
          "--global", "--project", PROJECT, "--format=json"],
         attempts,
+        timeout,
     )
     value = described.get("address") if isinstance(described, dict) else None
     address = ipaddress.ip_address(str(value))
@@ -197,9 +206,10 @@ def balancer_view() -> BalancerView:
 
 
 def shown(ips: list[str], view: BalancerView | None = None) -> str:
-    """An address list as it may be printed."""
+    """An address list as it may be printed: a count before the view is read,
+    as when the address cannot be read."""
     if view is None:
-        view = _VIEW[0] if _VIEW else _NO_BALANCER
+        view = _VIEW[0] if _VIEW else _UNPRINTABLE
     if not view.printable:
         return f"<{len(ips)} address(es)>"
     return balancer.redact(str(ips), view.address or view.redact_only)
@@ -366,6 +376,12 @@ def withdrawal_only(*, apply: bool) -> int:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         print(ADDRESS_UNREAD, file=sys.stderr)
         return 1
+    except BaseException as during:
+        # A cancellation between two attempts is raised while the failed one
+        # is handled, and that one can quote the address. Not known yet, it
+        # could be any: every IPv4 address is redacted.
+        raise_without_address(during, None)
+        raise
     try:
         withdrawn = follow_withdrawal_everywhere(address, apply=apply)
     except BaseException as during:
@@ -606,11 +622,17 @@ def main() -> int:
     if getattr(args, "withdrawal_only", False) is True:
         return withdrawal_only(apply=args.apply)
     delegation_failed = False
+    # Before the balancer's view is read (by the first source read): what is
+    # printed or raised here has every IPv4 address redacted, as with the
+    # address unreadable.
     try:
         provision_confidential_challenge_delegations(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         delegation_failed = True
-        print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
+        print(f"confidential certificate delegation failed: {_redact(_text(exc), None)}", file=sys.stderr)
+    except BaseException as exc:
+        raise_without_address(exc, None)
+        raise
     sources: dict[str, list[str]] = {}
     changed = False
     try:
@@ -644,8 +666,14 @@ def main() -> int:
         # raised again redacted too: a backup name or a source can still
         # hold the address after the way back, and an aws or gcloud error
         # can quote it (BalancerView.redact_only). A view that was never read
-        # means no source was, and nothing was copied.
-        view = _VIEW[0] if _VIEW else _NO_BALANCER
+        # means no source was, and nothing was copied; it may have been
+        # stopped while it was read (a cancellation between two attempts is
+        # raised while the failed one, which can quote the address, is
+        # handled), so every IPv4 address is redacted, as with it unreadable.
+        if not _VIEW:
+            raise_without_address(exc, None)
+            raise
+        view = _VIEW[0]
         if view.address is not None:
             try:
                 follow_withdrawal_everywhere(view.address, apply=args.apply)

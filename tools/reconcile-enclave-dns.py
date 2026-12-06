@@ -362,10 +362,14 @@ MEMBERSHIP_FAILED_STATUS = 4
 # replaces, and prints, records that a pass under `mixed` or `only` left
 # holding it.
 _BALANCER_ADDRESS: str | None = None
-# Set when this run could not read it. Any address could then be the
-# balancer's, so none is printed (_redacted), and a record's addresses are
-# printed as a count (_shown).
-_BALANCER_ADDRESS_UNREAD = False
+# Set until this run has read it, and when it could not. Any address could
+# then be the balancer's, so none is printed (_redacted), and a record's
+# addresses are printed as a count (_shown). Unknown is the state a run starts
+# in (main), and the state during the read: what is printed before the read
+# (the lease) or raised while it is under way (a cancellation between two
+# attempts, raised while a failed one that quotes the address is handled) is
+# redacted as if it could not be read.
+_BALANCER_ADDRESS_UNREAD = True
 # Every dotted IPv4 address, whatever digits or dots it is glued to.
 _IPV4_RUN = re.compile(r"[0-9]+(?:\.[0-9]+){3,}")
 
@@ -409,17 +413,18 @@ def read_balancer_address() -> None:
     REDACTION_READ_SECONDS: an emergency `off` does not wait out the retries.
     """
     global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
-    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, False
+    # Unknown while it is read: a failure raised during the read is redacted
+    # as if it could not be read.
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, True
     try:
         address = balancer.address(
             attempts=1, deadline=balancer._monotonic() + REDACTION_READ_SECONDS,
         )
     except Exception as exc:  # noqa: BLE001 - never refuses a run
-        _BALANCER_ADDRESS_UNREAD = True
         log(f"reconcile: the balancer's address could not be read ({_text(exc)}); "
             "no address is printed while it is unknown")
         return
-    _BALANCER_ADDRESS = address
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
 
 
 def log(msg: str) -> None:
@@ -3039,6 +3044,8 @@ def _main_unlocked() -> int:
     args = ap.parse_args()
     run_started = _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
     # Flags that do not go together are refused before anything is read.
+    if args.regions_only and not args.list_drain_regions:
+        ap.error("--regions-only requires --list-drain-regions")
     origin = "operator"
     if args.set_drain_region:
         if args.drain_origin == "rollout":
@@ -3055,8 +3062,6 @@ def _main_unlocked() -> int:
         if args.drain_origin != "operator" or args.github_run_id:
             ap.error("--drain-origin/--github-run-id require --set-drain-region")
     else:
-        if args.regions_only:
-            ap.error("--regions-only requires --list-drain-regions")
         if args.drain_origin != "operator" or args.github_run_id:
             ap.error("--drain-origin/--github-run-id require --set-drain-region")
     # Before anything that can print a record, whatever the setting and the
@@ -3372,7 +3377,9 @@ def _without_the_address(run):
     main() still tells a DrainsChangedError and an exit keeps its status,
     with its message redacted and from None; a RuntimeError of that message
     when its kind cannot be made from one. sync-route53-api-aliases.py's
-    without_address does the same for the copy.
+    without_address does the same for the copy. main() runs the whole run
+    through it, the lease included, with the address unknown until it is
+    read: any address in what is printed before then is redacted.
     """
     try:
         return run()
@@ -3399,10 +3406,13 @@ _RUN_STARTED: float | None = None
 
 
 def main() -> int:
-    global _RUN_STARTED
+    global _RUN_STARTED, _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     _RUN_STARTED = balancer._monotonic()
+    # Unknown until this run reads it (read_balancer_address, after the
+    # lease): nothing printed or raised before then names an address.
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, True
     try:
-        return _main_once()
+        return _without_the_address(_main_once)
     finally:
         _RUN_STARTED = None
 

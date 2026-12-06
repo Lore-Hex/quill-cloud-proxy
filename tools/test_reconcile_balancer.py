@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -2154,10 +2155,13 @@ class CommandLineTests(unittest.TestCase):
             reconciler._without_the_address(fails)
         self.assertNotIn(ADDRESS, str(raised.exception))
         self.assertIn("<balancer>", str(raised.exception))
+        # Not read (yet, or at all): any address could be it.
         with mock.patch.object(reconciler, "_BALANCER_ADDRESS", None), \
+                mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", True), \
                 self.assertRaises(RuntimeError) as raised:
             reconciler._without_the_address(fails)
-        self.assertIn(ADDRESS, str(raised.exception))
+        self.assertNotIn(ADDRESS, str(raised.exception))
+        self.assertIn("<address>", str(raised.exception))
         with mock.patch.object(reconciler, "_BALANCER_ADDRESS", ADDRESS), contextlib.redirect_stderr(
                 io.StringIO()) as log:
             reconciler.log(f"canonical -> ['{ADDRESS}', '{CENTRAL}']")
@@ -2375,8 +2379,6 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                     raise error
             return run
 
-        noted = RuntimeError("the change was refused")
-        noted.add_note(f"while the record held {ADDRESS}")
         for readable in (True, False):
             redacted = "<balancer>" if readable else "<address>"
             with self.subTest(readable=readable), address_as_read(readable):
@@ -2388,8 +2390,16 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                     reconciler._without_the_address(raised_while_handled(SystemExit(4)))
                 self.assertEqual(exit_.exception.code, 4)
                 self.assertNotIn(ADDRESS, printed(exit_.exception))
+                # A note alone: nothing else of the failure names the address.
+                noted = RuntimeError("the change was refused")
+                noted.add_note(f"while the record held {ADDRESS}")
+
+                def refused() -> None:
+                    raise noted
+
                 with self.assertRaises(RuntimeError) as error:
-                    reconciler._without_the_address(raised_while_handled(noted))
+                    reconciler._without_the_address(refused)
+                self.assertIsNone(noted.__context__)
                 self.assertNotIn(ADDRESS, printed(error.exception))
                 self.assertIn("the change was refused", printed(error.exception))
                 # main() still tells a changed drain from any other failure.
@@ -2428,6 +2438,76 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                     write()
                 self.assertIn("error=" + "x" * 490 + "<", log.getvalue())
                 self.assertNotIn(partial, log.getvalue())
+
+
+class BeforeTheReadNothingIsKnownTests(unittest.TestCase):
+    """Until a run has read the balancer's address, any address could be it:
+    what is printed or raised before the read (the lease) and during it is
+    redacted as if it could not be read."""
+
+    QUOTED = f"gcloud compute addresses describe failed after 1 attempts: ERROR: {ADDRESS} timed out"
+
+    def as_run(self, *arguments: str, **patches: object) -> tuple[object, str]:
+        """main() as the process runs it: its status, and what it printed."""
+        with contextlib.ExitStack() as stack:
+            # A state in which nothing is redacted, as an earlier run in this
+            # process could leave it: main() must not start in it.
+            stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS", None))
+            stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", False))
+            stack.enter_context(mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]))
+            for name, value in patches.items():
+                target = balancer if name == "address" else reconciler
+                stack.enter_context(mock.patch.object(target, name, side_effect=value))
+            out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                code: object = as_the_process(reconciler.main)()
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue() + err.getvalue()
+
+    def test_a_cancellation_during_the_start_read_prints_no_address(self) -> None:
+        # GitHub cancels a step with SIGINT, wherever the run is: here while a
+        # failed read that quotes the address is handled.
+        def address(**bounds: object) -> str:
+            try:
+                raise balancer.Unreadable(self.QUOTED)
+            except balancer.Unreadable:
+                raise KeyboardInterrupt()
+
+        lease = lambda: contextlib.nullcontext(True)  # noqa: E731 - the lease, taken
+        for arguments in (("--set-balancer-mode", "off"), ("--apply",)):
+            with self.subTest(arguments=arguments):
+                code, out = self.as_run(*arguments, address=address, reconcile_singleflight=lease)
+                self.assertEqual(code, 130, out)
+                self.assertIn("KeyboardInterrupt", out)
+                self.assertNotIn(ADDRESS, out)
+
+    def test_the_lease_prints_and_raises_no_address(self) -> None:
+        # Taken before the read: its lines, and a failure raised while it is
+        # taken, are printed with every address redacted.
+        def skipped() -> None:
+            reconciler.log(f"reconcile: single-flight skip; owner=job state=running at {ADDRESS}")
+
+        code, out = self.as_run("--apply", acquire_reconcile_lease=skipped,
+                                address=AssertionError("read without the lease"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("single-flight skip", out)
+        self.assertIn("<address>", out)
+        self.assertNotIn(ADDRESS, out)
+        code, out = self.as_run("--apply", acquire_reconcile_lease=RuntimeError(f"lease write refused by {ADDRESS}"),
+                                address=AssertionError("read without the lease"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("lease write refused by <address>", out)
+        self.assertNotIn(ADDRESS, out)
+
+    def test_a_module_that_never_read_it_prints_no_address(self) -> None:
+        spec = importlib.util.spec_from_file_location("reconcile_enclave_dns_unread", base.SCRIPT)
+        assert spec is not None and spec.loader is not None
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        self.assertEqual(fresh._shown([ADDRESS, CENTRAL]), "<2 address(es)>")
+        self.assertEqual(fresh._redacted(f"rejected {ADDRESS}"), "rejected <address>")
 
 
 class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
@@ -2507,6 +2587,8 @@ class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
                           ("--set-drain-region", "us-east4", "--github-run-id", "7"),
                           ("--clear-drain-region", "us-east4", "--github-run-id", "7"),
                           ("--list-drain-regions", "--drain-origin", "rollout"),
+                          ("--set-drain-region", "us-east4", "--regions-only"),
+                          ("--clear-drain-region", "us-east4", "--regions-only"),
                           ("--set-balancer-mode", "on")):
             with self.subTest(arguments=arguments), base.balancer_address_unread(), \
                     mock.patch.object(balancer, "address") as read, \

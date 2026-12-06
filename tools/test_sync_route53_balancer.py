@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -46,10 +47,14 @@ class Cloud:
     def __init__(self, state: object = None, address: object = BALANCER, source: list[str] | None = None) -> None:
         self.state, self.address, self.source = state, address, source or [VM_ONE, VM_TWO]
         self.commands: list[list[str]] = []
+        # Each command run with a time limit (run_json's timeout), and the limit.
+        self.timed: list[tuple[str, float]] = []
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(command)
         words = " ".join(command)
+        if timeout is not None:
+            self.timed.append((words, timeout))
         if "record-sets list" in words and "TXT" in command:
             if isinstance(self.state, Exception):
                 raise self.state
@@ -170,8 +175,33 @@ class BalancerInTheSourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
                     self.source(Cloud('"v3;balancer=only"', address=address, source=[BALANCER]))
 
-    def test_a_run_that_never_read_a_source_prints_as_before(self) -> None:
-        self.assertEqual(SYNC.shown([VM_ONE]), str([VM_ONE]))
+    def test_with_the_setting_off_the_address_read_has_a_time_limit(self) -> None:
+        # Only what is printed needs it: a stalled read must not hold up the
+        # way back's copy. Past the limit it is a read that failed, and no
+        # address is printed; the source is copied all the same.
+        cloud = Cloud('"v2"')
+        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
+        describe = " ".join(cloud.commands[1])
+        self.assertIn("addresses describe", describe)
+        self.assertEqual([words for words, _ in cloud.timed], [describe])
+        self.assertLessEqual(cloud.timed[0][1], 10.0)
+        self.assertEqual(cloud.timed[0][1], SYNC.REDACTION_READ_SECONDS)
+        SYNC._VIEW.clear()
+        stalled = Cloud('"v2"', address=subprocess.TimeoutExpired(cloud.commands[1], SYNC.REDACTION_READ_SECONDS))
+        self.assertEqual(self.source(stalled), [VM_ONE, VM_TWO])
+        self.assertEqual(stalled.reads("addresses describe"), 1)
+        self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
+        self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), "<2 address(es)>")
+        # And run_json hands the limit to the command it runs.
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            SYNC.run_json([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_a_run_that_never_read_the_balancer_prints_no_address(self) -> None:
+        # Nothing is known of its address until the view is read: any address
+        # could be it.
+        self.assertEqual(SYNC.shown([VM_ONE]), "<1 address(es)>")
 
 
 # The whole run: gcloud and Route 53 together ---------------------------------
@@ -208,7 +238,7 @@ class World:
         self.commands: list[list[str]] = []
         self.changes: dict[str, list[str] | None] = {}
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(list(command))
         words = " ".join(command)
         if command[:3] == ["gcloud", "dns", "record-sets"] and "TXT" in command:

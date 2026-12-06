@@ -208,10 +208,14 @@ class Fleet:
         self.always = dict(always or {})
         self.commands: list[list[str]] = []
         self.changes: dict[str, list[str] | None] = {}
+        # Each command run with a time limit (run_json's timeout), and the limit.
+        self.timed: list[tuple[str, float]] = []
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(list(command))
         words = " ".join(command)
+        if timeout is not None:
+            self.timed.append((words, timeout))
         for needle in list(self.once):
             if needle in words:
                 answer = self.once.pop(needle)
@@ -262,12 +266,14 @@ class Fleet:
         return sum(needle in " ".join(command) for command in self.commands)
 
 
-def copy(fleet: Fleet, *arguments: str, module=SYNC, stderr: io.StringIO | None = None) -> tuple[object, str, str]:
+def copy(fleet: Fleet, *arguments: str, module=SYNC, stderr: io.StringIO | None = None,
+         sleep: object = None) -> tuple[object, str, str]:
     """main() against `fleet`: what it returned or raised, and what it printed
-    (on `stderr`, if given, as its standard error)."""
+    (on `stderr`, if given, as its standard error). `sleep` is what a wait
+    between two attempts raises, if anything."""
     module._VIEW.clear()
     with mock.patch.object(module, "run_json", side_effect=fleet), \
-            mock.patch.object(module.time, "sleep"), \
+            mock.patch.object(module.time, "sleep", side_effect=sleep), \
             mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", *arguments]), \
             contextlib.redirect_stdout(io.StringIO()) as out, \
             contextlib.redirect_stderr(io.StringIO() if stderr is None else stderr) as err:
@@ -536,12 +542,12 @@ class CancelledAfterTheRefusedWrite(Fleet):
         super().__init__(*args, **kwargs)
         self.then, self.cancelled = then, False
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         if FIRST_CHANGE not in self.once and not self.cancelled:
             self.cancelled = True
             self.commands.append(list(command))
             raise self.then
-        return super().__call__(command)
+        return super().__call__(command, timeout)
 
 
 # Run in a fresh interpreter, which prints a failure that main() raises as a
@@ -782,6 +788,51 @@ class RaisedAgainRedactedTests(unittest.TestCase):
         failure = RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")
         fleet = Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, once={BACKUP_READ: failure})
         self.assertIs(copy(fleet, "--apply")[0], failure)
+
+
+class BeforeTheAddressIsKnownTests(unittest.TestCase):
+    """Until the balancer's address is read, any address could be it: what is
+    printed or raised before then, or while it is read, has every IPv4
+    address redacted, on both entry points."""
+
+    QUOTED = ("gcloud compute addresses failed with exit 1: ERROR: (gcloud.compute.addresses.describe) "
+              f"{LB} did not answer")
+
+    def test_a_cancellation_while_the_address_is_read_prints_no_address(self) -> None:
+        # GitHub cancels a step with SIGINT: here during the wait after a
+        # first attempt that failed quoting the address, so the cancellation
+        # is raised while that failure is handled.
+        for arguments in (("--apply",), ("--apply", "--withdrawal-only")):
+            for then in (KeyboardInterrupt(), SystemExit(2)):
+                with self.subTest(arguments=arguments, then=type(then).__name__):
+                    fleet = Fleet(MIXED, once={ADDRESS_READ: RuntimeError(self.QUOTED)})
+                    outcome, out, err = copy(fleet, *arguments, sleep=type(then)(*then.args))
+                    self.assertIs(type(outcome), type(then))
+                    self.assertEqual(fleet.reads(ADDRESS_READ), 1)  # stopped before a second attempt
+                    printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+                    self.assertNotIn(LB, printed + out + err)
+                    self.assertEqual(fleet.changes, {})  # nothing was copied or withdrawn
+                    if isinstance(then, SystemExit):
+                        self.assertEqual(outcome.code, 2)  # its status is kept
+
+    def test_the_certificate_delegations_before_the_read_print_no_address(self) -> None:
+        # They run before the first source read, which reads the balancer.
+        refused = RuntimeError(f"aws route53 list-resource-record-sets failed with exit 254: {LB} was refused")
+        fleet = Fleet(MIXED, once={"CNAME": refused})
+        outcome, out, err = copy(fleet, "--apply")
+        self.assertEqual(outcome, 1, err)
+        self.assertIn("confidential certificate delegation failed: aws route53 list-resource-record-sets "
+                      "failed with exit 254: <address> was refused", err)
+        self.assertNotIn(LB, out + err)
+        # A cancellation there, raised while such a failure is handled.
+        cancelled = KeyboardInterrupt()
+        cancelled.__context__ = refused
+        fleet = Fleet(MIXED, once={"CNAME": cancelled})
+        outcome, out, err = copy(fleet, "--apply")
+        self.assertIs(type(outcome), KeyboardInterrupt)
+        printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertNotIn(LB, printed + out + err)
+        self.assertEqual(fleet.reads(ADDRESS_READ), 0)
 
 
 class OffNeverPrintsTheBalancerTests(unittest.TestCase):

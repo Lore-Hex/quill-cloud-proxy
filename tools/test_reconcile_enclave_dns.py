@@ -48,10 +48,11 @@ def setUpModule() -> None:
 
 
 def balancer_address_unread() -> contextlib.ExitStack:
-    """What read_balancer_address sets, as a run finds it (unread), and put
-    back after: what an earlier test left never stands in for this run's read."""
+    """What read_balancer_address sets, as a run finds it (not read yet, so
+    unknown), and put back after: what an earlier test left never stands in
+    for this run's read."""
     stack = contextlib.ExitStack()
-    for name, unread in (("_BALANCER_ADDRESS", None), ("_BALANCER_ADDRESS_UNREAD", False)):
+    for name, unread in (("_BALANCER_ADDRESS", None), ("_BALANCER_ADDRESS_UNREAD", True)):
         if hasattr(reconciler, name):
             stack.enter_context(mock.patch.object(reconciler, name, unread))
     return stack
