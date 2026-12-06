@@ -140,6 +140,12 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 	if c.provider == "privatemode" || provider == "privatemode" {
 		return nil, &DecideError{Provider: "privatemode", Class: DecideErrConfig}
 	}
+	if req == nil || ((c.provider == googleDecisionHost || provider == googleDecisionHost || req.Model == googleDecisionModel) &&
+		(c.provider != googleDecisionHost || provider != googleDecisionHost || req.Model != googleDecisionModel ||
+			(option.UpstreamModel != "" && option.UpstreamModel != "gemini-decision-1") || len(req.Images) > 0 ||
+			option.ProviderAPIKey != "" || strings.EqualFold(option.UsageType, "BYOK"))) {
+		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+	}
 	var apiKey string
 	baseURL := c.baseURL
 	if option.ProviderAPIKey != "" || strings.EqualFold(option.UsageType, "BYOK") {
@@ -167,6 +173,9 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 		return nil, &DecideError{Provider: "tinfoil", Class: DecideErrConfig}
 	}
 	model := req.Model
+	if provider == googleDecisionHost {
+		return invokeGoogleDecision(ctx, httpc, apiKey, req)
+	}
 	if upstream := strings.TrimSpace(option.UpstreamModel); upstream != "" {
 		model = upstream
 	}
@@ -212,7 +221,12 @@ func postDecideJSON(ctx context.Context, httpc *http.Client, provider, url, apiK
 	if err != nil {
 		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
 	}
-	if provider == "azure" {
+	if provider == googleDecisionHost {
+		if url != googleDecisionURL {
+			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+		}
+		httpReq.Header.Set("x-goog-api-key", apiKey)
+	} else if provider == "azure" {
 		httpReq.Header.Set("api-key", apiKey)
 	} else {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)

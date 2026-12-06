@@ -220,6 +220,26 @@ class BalancerProxyHeaderPreflightTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("reported an incomplete answer", result.stderr)
 
+    def test_gcloud_messages_reach_the_log_without_any_address(self):
+        # The job log may be public, and this check does not know the
+        # balancer's address: none is written, gcloud's words are.
+        addresses = ("198.51.100.7", "203.0.113.9")
+        said = f"ERROR: (gcloud.compute.target-tcp-proxies.list) {addresses[0]} refused; via {addresses[1]}:443\n"
+        for case in ("failed", "warned"):
+            with self.subTest(case=case):
+                if case == "failed":
+                    self.answer(Fails(said))
+                else:
+                    self.answer([proxy("PROXY_V1")])
+                    (self.stub / "list.warn").write_text(said)
+                result = subprocess.run([sys.executable, str(SCRIPT)], env=self.environment(),
+                                        capture_output=True, text=True, check=False, timeout=90)
+                for address in addresses:
+                    self.assertNotIn(address, result.stderr + result.stdout)
+                self.assertIn("(gcloud.compute.target-tcp-proxies.list) <address> refused; via <address>:443",
+                              result.stderr)
+                self.assertEqual(result.returncode != 0, case == "failed", result.stdout)
+
     def test_refuses_when_the_backend_service_cannot_be_established(self):
         for link in (None, "", SERVICE, f"https://www.googleapis.com/compute/v1/projects/another-project/global/backendServices/{SERVICE}",
                      f"{COMPUTE}/global/backendServices/{SERVICE}/extra", f"{COMPUTE}/global/backendBuckets/{SERVICE}",

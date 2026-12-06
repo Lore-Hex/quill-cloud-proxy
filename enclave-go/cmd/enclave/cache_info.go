@@ -90,11 +90,11 @@ func cacheEstimateAnchor(ctx context.Context, fallback time.Time) time.Time {
 	return fallback
 }
 
-// hidesServingModelFamily is the redaction rule route metadata already
-// follows (inference_location.go, chat_stream_usage.go): private-proxy models
-// (HidePublicMetadata) and custom models both hide what serves them.
+// hidesServingModelFamily is the redaction rule every public reply follows
+// (hidesUpstreamIdentity): private-proxy models (HidePublicMetadata) and
+// custom models both hide what serves them.
 func hidesServingModelFamily(authorization *trustedrouter.Authorization) bool {
-	return hidesPublicRouteMetadata(authorization) || (authorization != nil && authorization.CustomModel != nil)
+	return hidesUpstreamIdentity(authorization)
 }
 
 func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, authorization *trustedrouter.Authorization, started time.Time) cacheRequestHints {

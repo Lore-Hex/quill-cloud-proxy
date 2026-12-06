@@ -4,7 +4,8 @@
 The copy follows the canonical record. Two things must hold when the
 reconciler's balancer setting publishes the balancer there: one address is
 accepted only if it is the balancer's, and the balancer's address is never
-printed. With the setting off the copy behaves, and prints, as it always did.
+printed. With the setting off the copy behaves, and prints, as it always did,
+but that it reads the balancer's address, only to redact it.
 tools/test_sync_route53_api_aliases.py is unchanged and covers the rest.
 """
 
@@ -19,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -45,10 +47,14 @@ class Cloud:
     def __init__(self, state: object = None, address: object = BALANCER, source: list[str] | None = None) -> None:
         self.state, self.address, self.source = state, address, source or [VM_ONE, VM_TWO]
         self.commands: list[list[str]] = []
+        # Each command run with a time limit (run_json's timeout), and the limit.
+        self.timed: list[tuple[str, float]] = []
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(command)
         words = " ".join(command)
+        if timeout is not None:
+            self.timed.append((words, timeout))
         if "record-sets list" in words and "TXT" in command:
             if isinstance(self.state, Exception):
                 raise self.state
@@ -78,14 +84,24 @@ class BalancerInTheSourceTests(unittest.TestCase):
         with mock.patch.object(SYNC, "run_json", side_effect=cloud):
             return SYNC.source_ips(record)
 
-    def test_with_the_setting_off_the_balancer_is_never_read(self) -> None:
+    def test_with_the_setting_off_the_address_is_read_only_to_be_redacted(self) -> None:
+        # Once, in one attempt, and never trusted (one address is still too
+        # few): a source or a backup name can hold it after the way back.
         for state in (None, '"v2"', '"v2;us-east4=operator"', '"v1;us-east4"'):
             SYNC._VIEW.clear()
             cloud = Cloud(state)
             self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
-            self.assertEqual(cloud.reads("addresses describe"), 0)
-            self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, True))
+            self.assertEqual(cloud.reads("addresses describe"), 1)
+            self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, True, BALANCER))
             self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), str([VM_ONE, VM_TWO]))
+            self.assertEqual(SYNC.shown([VM_ONE, BALANCER]), str([VM_ONE, "<balancer>"]))
+        # Unreadable, it costs one attempt, and no address is printed.
+        SYNC._VIEW.clear()
+        cloud = Cloud('"v2"', address=RuntimeError("gcloud compute addresses failed with exit 1"))
+        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
+        self.assertEqual(cloud.reads("addresses describe"), 1)
+        self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
+        self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), "<2 address(es)>")
 
     def test_with_the_setting_off_one_address_is_still_too_few(self) -> None:
         with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
@@ -159,8 +175,33 @@ class BalancerInTheSourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
                     self.source(Cloud('"v3;balancer=only"', address=address, source=[BALANCER]))
 
-    def test_a_run_that_never_read_a_source_prints_as_before(self) -> None:
-        self.assertEqual(SYNC.shown([VM_ONE]), str([VM_ONE]))
+    def test_with_the_setting_off_the_address_read_has_a_time_limit(self) -> None:
+        # Only what is printed needs it: a stalled read must not hold up the
+        # way back's copy. Past the limit it is a read that failed, and no
+        # address is printed; the source is copied all the same.
+        cloud = Cloud('"v2"')
+        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
+        describe = " ".join(cloud.commands[1])
+        self.assertIn("addresses describe", describe)
+        self.assertEqual([words for words, _ in cloud.timed], [describe])
+        self.assertLessEqual(cloud.timed[0][1], 10.0)
+        self.assertEqual(cloud.timed[0][1], SYNC.REDACTION_READ_SECONDS)
+        SYNC._VIEW.clear()
+        stalled = Cloud('"v2"', address=subprocess.TimeoutExpired(cloud.commands[1], SYNC.REDACTION_READ_SECONDS))
+        self.assertEqual(self.source(stalled), [VM_ONE, VM_TWO])
+        self.assertEqual(stalled.reads("addresses describe"), 1)
+        self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
+        self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), "<2 address(es)>")
+        # And run_json hands the limit to the command it runs.
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            SYNC.run_json([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_a_run_that_never_read_the_balancer_prints_no_address(self) -> None:
+        # Nothing is known of its address until the view is read: any address
+        # could be it.
+        self.assertEqual(SYNC.shown([VM_ONE]), "<1 address(es)>")
 
 
 # The whole run: gcloud and Route 53 together ---------------------------------
@@ -197,7 +238,7 @@ class World:
         self.commands: list[list[str]] = []
         self.changes: dict[str, list[str] | None] = {}
 
-    def __call__(self, command: list[str]) -> object:
+    def __call__(self, command: list[str], timeout: float | None = None) -> object:
         self.commands.append(list(command))
         words = " ".join(command)
         if command[:3] == ["gcloud", "dns", "record-sets"] and "TXT" in command:
@@ -371,14 +412,15 @@ class WithdrawalTests(unittest.TestCase):
         alone = self.withdrawn_world()
         run(SYNC, alone, "--apply", "--withdrawal-only")
         self.assertEqual(alone.backups, world.backups)
-        # With `off` the same refusal reads no balancer and stops where it
-        # always stopped: the names copied before it are copied, the rest
-        # are left.
+        # With `off` the same refusal reads the address only to redact it,
+        # and stops where it always stopped: the names copied before it are
+        # copied, the rest are left.
         world = self.withdrawn_world('"v2"')
         result = run(SYNC, world, "--apply")
         self.assertTrue(str(result["outcome"]).startswith("ValueError: only 1 healthy API addresses"))
-        self.assertEqual(world.reads("addresses describe"), 0)
+        self.assertEqual(world.reads("addresses describe"), 1)
         self.assertEqual(set(world.changes), set(CONFIDENTIAL))
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"] + str(result["outcome"]))
 
     def test_a_refusal_at_any_source_follows_every_source(self) -> None:
         # The first source refused (an address no copy accepts), and the last.
@@ -406,7 +448,9 @@ class TodaysCopyTests(unittest.TestCase):
     """The ordinary copy against the script as it was before this change, kept
     under tools/testdata/before-step4/. Same scenarios, same fake world: the
     same commands, output and outcome, except where the copy refused its
-    source while a backup name still held the balancer's address."""
+    source while a backup name still held the balancer's address, and one
+    read with `off`: the balancer's address, only so that nothing printed
+    names it."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -449,6 +493,10 @@ class TodaysCopyTests(unittest.TestCase):
                     after = run(SYNC, World(**world), *arguments)
                     added = list(after.pop("commands"))
                     expected = before.pop("commands")
+                    if name.startswith("off"):
+                        reads = [command for command in added if "addresses describe" in " ".join(command)]
+                        self.assertEqual(len(reads), 1, "with `off` the address is read once, to redact it")
+                        added.remove(reads[0])
                     if name == "mixed, an address that cannot be read":
                         # A refusal that could not check the backup names says so.
                         self.assertEqual(after["stderr"], before["stderr"] + SYNC.ADDRESS_UNREAD + "\n")
@@ -490,7 +538,8 @@ class TodaysCopyTests(unittest.TestCase):
 ROOT = Path(__file__).resolve().parents[1]
 STUB = '#!/bin/bash\necho "$(basename "$0") $*" >> "${COMMAND_LOG}"\n'
 UV_STUB = STUB + 'case "$*" in *" --apply"*) exit "${RECONCILE_STATUS:-0}" ;; esac\nexit 0\n'
-PYTHON_STUB = STUB + 'case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;; esac\nexit 0\n'
+PYTHON_STUB = STUB + ('case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;;\n'
+                      '  *"sync-route53-api-aliases.py --apply") exit "${COPY_STATUS:-0}" ;; esac\nexit 0\n')
 BASH_STUB = STUB + 'case "$*" in *cleanup-enclave-rollout-drains.sh*) exit "${CLEANUP_STATUS:-0}" ;; esac\nexit 0\n'
 # The step as it was before this change. A pass that succeeds must still run
 # exactly these commands.
@@ -533,6 +582,7 @@ def run_step(script: str, **env: str) -> tuple[int, list[str], str]:
 RECONCILE = "uv run --script tools/reconcile-enclave-dns.py --apply"
 COPY = "python3 tools/sync-route53-api-aliases.py --apply"
 WITHDRAW = "python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only"
+MEMBERSHIP_WARNING = "::warning::the gateway membership records were not all reconciled"
 
 
 class CallerTests(unittest.TestCase):
@@ -548,6 +598,37 @@ class CallerTests(unittest.TestCase):
         code, commands, output = run_step(script, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
         self.assertEqual((code, commands), (1, [RECONCILE, WITHDRAW]))
         self.assertIn("::warning::the backup domains could not be checked for the balancer's address", output)
+        # A pass whose one failure is the membership records gets the full
+        # copy and is a warning, so the checks after this step still run.
+        code, commands, output = run_step(script, RECONCILE_STATUS="4")
+        self.assertEqual((code, commands), (0, [RECONCILE, COPY]))
+        self.assertIn(MEMBERSHIP_WARNING, output)
+        self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2")[:2], (2, [RECONCILE, COPY, WITHDRAW]))
+
+    def test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_by_the_withdrawal(self) -> None:
+        # Today's step stopped at the failed copy. The copy withdraws the
+        # balancer's address on its own only under a published setting with
+        # the address read; the withdrawal follows it in every setting, and
+        # the step still fails with the copy's status.
+        self.assertEqual(run_step(TODAYS_RECONCILE_STEP, COPY_STATUS="2")[:2], (2, [RECONCILE, COPY]))
+        off = "uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off"
+        drain = ("uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-east4 "
+                 "--drain-origin rollout --github-run-id 7")
+        for workflow, step, before in (
+                ("reconcile-enclave-dns.yml", "Reconcile canonical and regional DNS", []),
+                ("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation", [off]),
+                ("relieve-mig-stockout.yml", "Drain the region from canonical API DNS", [drain])):
+            script = step_script(workflow, step)
+            for status in ("1", "2"):
+                with self.subTest(workflow=workflow, status=status):
+                    code, commands, _ = run_step(script, COPY_STATUS=status)
+                    # Nothing after it runs: the stockout drain does not wait.
+                    self.assertEqual((code, commands), (int(status), [*before, RECONCILE, COPY, WITHDRAW]))
+            with self.subTest(workflow=workflow, withdrawal="fails"):
+                code, commands, output = run_step(script, COPY_STATUS="2", WITHDRAWAL_STATUS="1")
+                self.assertEqual((code, commands), (2, [*before, RECONCILE, COPY, WITHDRAW]))
+                self.assertIn("::warning::the backup domains could not be checked for the balancer's address",
+                              output)
 
     def test_the_stockout_drain_follows_and_its_final_pass_always_copies(self) -> None:
         script = step_script("relieve-mig-stockout.yml", "Drain the region from canonical API DNS")
@@ -570,10 +651,12 @@ class CallerTests(unittest.TestCase):
         for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
             with self.subTest(path=path.name):
                 self.assertIsNone(pair.search(path.read_text()))
-        callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 2,
+        callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 3,
                    ".github/workflows/deploy-enclave-gcp.yml": 3, ".github/workflows/relieve-mig-stockout.yml": 1}
         for name, count in callers.items():
-            self.assertEqual((ROOT / name).read_text().count("reconcile_and_copy_backup_dns\n"), count, name)
+            text = (ROOT / name).read_text()
+            calls = text.count("reconcile_and_copy_backup_dns\n") + text.count("reconcile_and_copy_backup_dns --")
+            self.assertEqual(calls, count, name)
         # The secondary rolls go on after a failed pass with the copy, as they
         # always have (tools/test_balancer_off_is_today.py, FailedPassTests).
         secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
@@ -581,6 +664,74 @@ class CallerTests(unittest.TestCase):
         self.assertNotIn("reconcile_and_copy_backup_dns\n", secondary)
         self.assertIn("with_wave_dns_lock follow_backup_dns_withdrawal || true",
                       (ROOT / "tools/recover-gcp-region.sh").read_text())
+
+    def test_an_operators_change_goes_on_after_a_membership_only_failure(self) -> None:
+        # Status 4: every name customers resolve was reconciled. The mode
+        # change, its way back and the stockout drain copy and go on, with a
+        # warning, as after a pass that succeeded; a copy that fails still
+        # fails them.
+        off = "uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off"
+        drain = ("uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-east4 "
+                 "--drain-origin rollout --github-run-id 7")
+        for workflow, step, before, after, mode in (
+                ("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting", [], [], "mixed"),
+                ("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting", [], [], "off"),
+                ("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation", [off], [], "only"),
+                ("relieve-mig-stockout.yml", "Drain the region from canonical API DNS", [drain],
+                 ["bash tools/wait-canonical-drained.sh us-east4"], ""),
+                ("reconcile-enclave-dns.yml", "Reconcile canonical and regional DNS", [], [], "")):
+            script = step_script(workflow, step)
+            with self.subTest(workflow=workflow, step=step, mode=mode):
+                code, commands, output = run_step(script, RECONCILE_STATUS="4", MODE=mode)
+                self.assertEqual((code, commands), (0, [*before, RECONCILE, COPY, *after]))
+                self.assertIn(MEMBERSHIP_WARNING, output)
+                self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2", MODE=mode)[:2],
+                                 (2, [*before, RECONCILE, COPY, WITHDRAW]))
+                self.assertEqual(run_step(script, RECONCILE_STATUS="5", MODE=mode)[:2],
+                                 (5, [*before, RECONCILE, WITHDRAW]))
+
+    def test_entering_only_refuses_a_membership_only_failure(self) -> None:
+        # Under `only` the membership records are the one place the attested
+        # gateways are published together: the pass is strict, so that any
+        # membership record it could not reconcile fails it whatever the
+        # record's marker's age (tools/test_reconcile_enclave_dns.py,
+        # StrictMembershipEndToEndTests, runs it against the real reconciler),
+        # the step fails after the full copy, and the workflow's next step
+        # sets `off` again.
+        strict = f"{RECONCILE} --strict-membership"
+        script = step_script("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting")
+        code, commands, output = run_step(script, RECONCILE_STATUS="4", MODE="only")
+        self.assertEqual((code, commands), (4, [strict, COPY]))
+        self.assertNotIn(MEMBERSHIP_WARNING, output)
+        self.assertEqual(run_step(script, MODE="only")[:2], (0, [strict, COPY]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="1", MODE="only")[:2], (1, [strict, WITHDRAW]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2", MODE="only")[:2],
+                         (2, [strict, COPY, WITHDRAW]))
+
+    def test_only_entering_only_fails_on_a_membership_only_failure(self) -> None:
+        # Every other pass in a workflow or a script goes through the shared
+        # library's pass, which makes it a warning, or ignores its status.
+        flag = "--fail-on-membership"
+        lib = ROOT / "tools/enclave-rollout-drain-lib.sh"
+        for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
+            text = path.read_text()
+            with self.subTest(path=path.name):
+                if path.name == "set-gateway-balancer-mode.yml":
+                    self.assertEqual(text.count(flag), 1)
+                    self.assertIn(f'if [ "${{MODE}}" = "only" ]; then\n'
+                                  f"            reconcile_and_copy_backup_dns {flag}\n", text)
+                elif path != lib:
+                    self.assertNotIn(flag, text)
+                # The strict pass is the library's, for that flag alone.
+                code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+                self.assertEqual(sum(line.count("--strict-membership") for line in code), 1 if path == lib else 0)
+                for line in text.splitlines():
+                    if "reconcile-enclave-dns.py --apply" not in line:
+                        continue
+                    if path == lib and line.strip() == (
+                            'uv run --script tools/reconcile-enclave-dns.py --apply ${strict:+"${strict}"} || status=$?'):
+                        continue
+                    self.assertTrue(line.rstrip().endswith("|| true"), line)
 
     def test_the_mode_workflows_way_back_does_the_same(self) -> None:
         script = step_script("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation")

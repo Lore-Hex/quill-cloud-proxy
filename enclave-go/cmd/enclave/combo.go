@@ -80,11 +80,7 @@ func serveSelectorNonStreaming(
 		return
 	}
 	totalIn, totalOut := fusionUsageTotals(panel, selectorAttempts)
-	responseModel := selected.Model
-	if responseModel == "" {
-		responseModel = selectedRouteModel(selected, req.Model)
-	}
-	responseModel = requestOrchestrationResponseModel(req, responseModel)
+	responseModel := orchestrationStepResponseModel(req, selected, selectedRouteModel(selected, req.Model))
 	details := selectorResponseDetails(config, panel, selectorAttempts, selected, decision, responseModel)
 	var body bytes.Buffer
 	if err := writeFusionChatCompletionResponse(
@@ -155,7 +151,7 @@ func serveSelectorStreaming(
 		"decision": decision,
 		"selected": fusionCallDetails(selected),
 	})
-	responseModel := requestOrchestrationResponseModel(req, selected.Model)
+	responseModel := orchestrationStepResponseModel(req, selected, selected.Model)
 	if len(selected.Result.ToolCalls) > 0 {
 		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, selected.Result.ToolCalls); err != nil {
 			return
@@ -340,7 +336,7 @@ func serveMapReduceNonStreaming(
 		return
 	}
 	totalIn, totalOut := mapReduceUsageTotals(details)
-	responseModel := requestOrchestrationResponseModel(req, result.Model)
+	responseModel := orchestrationStepResponseModel(req, result, result.Model)
 	responseDetails := mapReduceResponseDetails(config, details, result, responseModel)
 	var body bytes.Buffer
 	if err := writeFusionChatCompletionResponse(
@@ -400,9 +396,9 @@ func serveMapReduceStreaming(
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
 		"event":   "mapreduce.done",
 		"mode":    fusionModeMapReduce,
-		"details": mapReduceResponseDetails(config, details, result, requestOrchestrationResponseModel(req, result.Model)),
+		"details": mapReduceResponseDetails(config, details, result, orchestrationStepResponseModel(req, result, result.Model)),
 	})
-	responseModel := requestOrchestrationResponseModel(req, result.Model)
+	responseModel := orchestrationStepResponseModel(req, result, result.Model)
 	if len(result.Result.ToolCalls) > 0 {
 		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, result.Result.ToolCalls); err != nil {
 			return
@@ -812,7 +808,7 @@ func selectorResponseDetails(config fusionConfig, panel []fusionCallResult, sele
 		"mode":               fusionModeSelector,
 		"preset":             config.Preset,
 		"selection_strategy": fusionSelectorSelectionStrategy,
-		"selected_model":     selected.Model,
+		"selected_model":     publicCallModel(selected, selected.Model),
 		"selected_index":     decision.SelectedIndex,
 		"panel":              fusionCallDetailsList(panel),
 		"selector_attempts":  fusionCallDetailsList(selectorAttempts),
@@ -831,7 +827,7 @@ func mapReduceResponseDetails(config fusionConfig, details mapReduceRunDetails, 
 		"mode":               fusionModeMapReduce,
 		"preset":             config.Preset,
 		"selection_strategy": fusionModeMapReduce,
-		"selected_model":     reducer.Model,
+		"selected_model":     publicCallModel(reducer, reducer.Model),
 		"mapper_attempts":    fusionCallDetailsList(details.MapperAttempts),
 		"parts":              mapReducePartDetails(details.Plan, details.Parts),
 		"reducer_attempts":   fusionCallDetailsList(details.ReducerAttempts),

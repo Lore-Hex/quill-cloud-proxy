@@ -348,7 +348,7 @@ func serveSubagentNonStreaming(
 		return
 	}
 	totalIn, totalOut := advisorUsageTotals(controllers, workers)
-	selectedModel := final.Model
+	selectedModel := publicCallModel(final, final.Model)
 	if selectedModel == "" {
 		selectedModel = config.ControllerModel
 	}
@@ -400,7 +400,7 @@ func serveSubagentStreaming(
 		_ = writeSubagentStreamError(statsW, requestID, req.Model, created, err, controllers, workers)
 		return
 	}
-	selectedModel := final.Model
+	selectedModel := publicCallModel(final, final.Model)
 	if selectedModel == "" {
 		selectedModel = config.ControllerModel
 	}
@@ -880,10 +880,11 @@ func writeSubagentStreamError(w io.Writer, requestID string, model string, creat
 	}
 	event := map[string]any{
 		"event": "subagent.error",
-		"error": err.Error(),
+		"error": publicOrchestrationErrorText(err),
 	}
 	var callErr *orchestrationCallError
 	if errors.As(err, &callErr) && callErr != nil {
+		callErr := publicOrchestrationCallError(err, callErr)
 		event["stage"] = callErr.Stage
 		event["model"] = callErr.AttemptedModel
 		event["attempted_model"] = callErr.AttemptedModel

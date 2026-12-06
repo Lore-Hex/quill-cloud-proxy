@@ -67,8 +67,8 @@ func receiptClaims(
 	selectedModel := selectedRoute.Model(req.Model, authorization)
 	selectedProvider := selectedRoute.Provider("", authorization)
 	selectedEndpoint := selectedRoute.Endpoint("", authorization)
-	if hidesPublicRouteMetadata(authorization) {
-		selectedModel = authorizationResponseModel(selectedModel, authorization)
+	if hidesUpstreamIdentity(authorization) {
+		selectedModel = hiddenRouteModel(authorization)
 		selectedProvider = "trustedrouter"
 		selectedEndpoint = ""
 		upstream = receipt.Upstream{Tier: upstream.Tier}

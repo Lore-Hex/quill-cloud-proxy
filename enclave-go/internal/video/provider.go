@@ -359,9 +359,7 @@ func IsRetryableProviderError(err error) bool {
 	if AsHTTPError(err, &httpErr) {
 		return httpErr.Retryable
 	}
-	// Transport failures happen before an HTTP status exists and are safe to
-	// roll over because no provider job id was returned.
-	return true
+	return false
 }
 
 func AsInputError(err error, target **InputError) bool {

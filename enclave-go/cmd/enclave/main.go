@@ -39,6 +39,7 @@ import (
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/bootstrap"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/design"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/entropy"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
@@ -320,6 +321,10 @@ func main() {
 	trGateway.SetCredentialGuard(authProtector)
 	authProtector.StartStats(ctx, os.Stderr, time.Minute)
 	startProviderCircuitStats(ctx, os.Stderr, time.Minute)
+	if key := boot.ProviderAPIKeys["juice"]; key != "" && !pqtransport.Required {
+		juiceGateway, _ = design.NewJuice(key, llm.NewProviderHTTPClient().Transport)
+		startDesignWorker(ctx, trGateway, juiceGateway)
+	}
 	videoGateway = newVideoService(videoProviderKeys(boot), trGateway)
 	if !pqtransport.Required {
 		videoGateway.Start(ctx)
@@ -1200,6 +1205,9 @@ func serveOneRequest(
 		return
 	}
 
+	if maybeServeDesign(ctx, conn, method, routePath, body, trGateway, bearer, idempotencyKey, attribution.IdempotencyRepeated) {
+		return
+	}
 	if maybeServeVideoRoute(ctx, conn, method, routePath, body, trGateway, bearer, idempotencyKey) {
 		return
 	}
@@ -2017,7 +2025,7 @@ func serveResponsesNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2138,12 +2146,18 @@ func serveChatNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
+	searchResults, decision := result.SearchResults, result.Decision
+	if hidesUpstreamIdentity(authorization) {
+		// A search result's source is the provider's label, and only one
+		// provider sends a routing decision.
+		searchResults, decision = adapter.WithoutProviderSource(searchResults), nil
+	}
 	var body bytes.Buffer
 	if err := adapter.WriteChatCompletionResponseWithProviderMetadata(
 		&body, requestID, responseModel, result.Text, adapter.VisibleThinking(req, result.Thinking),
 		result.ToolCalls, inputTokens, outputTokens, result.Usage, time.Now().Unix(),
-		result.FinishReason, result.Citations, result.SearchResults, result.Decision,
+		result.FinishReason, result.Citations, searchResults, decision,
 	); err != nil {
 		// Nothing is delivered and nothing has been settled: close the hold.
 		refundHold(ctx, trGateway, authorization, 500, "response_encoding_error", time.Since(requestStarted).Seconds(), req.Metadata)
@@ -2305,7 +2319,7 @@ func serveStreaming(
 		}
 		defer stageDController.stopCadence()
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2650,6 +2664,8 @@ func serveStreaming(
 		stageDControl = &adapter.StreamControl{}
 	}
 	stageDControl.ExposeCacheWriteTokens = routeType == "chat.completions" && !cacheHints.HideRoute
+	// The provider's word for the ordinary tier tells which provider served.
+	stageDControl.HideUpstreamIdentity = hidesUpstreamIdentity(authorization)
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
@@ -2707,7 +2723,7 @@ func serveStreaming(
 		if !trGateway.AsyncSettlementNegotiated(authorization) {
 			terminalSettlement = nil
 		}
-		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesPublicRouteMetadata(authorization), terminalSettlement); writeErr == nil {
+		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesUpstreamIdentity(authorization), terminalSettlement); writeErr == nil {
 			// An explicit terminal SSE failure is a complete HTTP message,
 			// not a truncated successful stream. Preserve chunk framing only
 			// when the error and terminal event were both delivered.
@@ -2894,7 +2910,7 @@ func serveMessages(
 		if selectedModel != "" {
 			req.Model = selectedModel
 		}
-		responseModel := authorizationResponseModel(req.Model, authorization)
+		responseModel := publicResponseModel(native.Model, req.Model, authorization)
 		var envelope bytes.Buffer
 		if err := adapter.WriteMessagesResponse(&envelope, messageID, responseModel, result, inputTokens, outputTokens); err != nil {
 			// Nothing is delivered and nothing has been settled: close the hold.
@@ -2954,7 +2970,7 @@ func serveMessages(
 	if streamModel := selectedRoute.Model(req.Model, authorization); streamModel != "" {
 		req.Model = streamModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(native.Model, req.Model, authorization)
 	providerErr, headErr := selectedRoute.WriteStreamHead(conn)
 	if providerErr != nil {
 		_ = pr.Close()
@@ -3031,9 +3047,13 @@ func serveMessages(
 	}
 	// Display-only, after settlement: streams without a gateway report it too.
 	beforeTerminal = cacheInfoTerminalHook(beforeTerminal, cacheHints, func() string { return selectedRoute.Model(req.Model, authorization) })
+	// Private-proxy and custom-model routes hide what serves them, as their
+	// chat, Responses and JSON Messages replies already do: a native
+	// message_start carries the gateway's message ID and public model name.
 	result, err := adapter.RelayAnthropicStreamWithOptions(pr, statsW, messageID, responseModel, adapter.AnthropicRelayOptions{
-		BeforeTerminal:  beforeTerminal,
-		HideCacheWrites: cacheHints.HideRoute,
+		BeforeTerminal:       beforeTerminal,
+		HideUpstreamIdentity: hidesUpstreamIdentity(authorization),
+		HideCacheWrites:      cacheHints.HideRoute,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
@@ -3041,7 +3061,7 @@ func serveMessages(
 		if trEnabled && !settledBeforeTerminal {
 			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesPublicRouteMetadata(authorization)); writeErr == nil {
+		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesUpstreamIdentity(authorization)); writeErr == nil {
 			_ = chunkW.Complete()
 		}
 		return

@@ -1099,13 +1099,23 @@ printf '%s\\n' "${GCLOUD_JSON}"
         for flag in (
             '    "${MIG_ZONE_ARGS[@]}" \\\n',
             "    --target-distribution-shape=balanced \\\n",
-            "    --instance-redistribution-type=none \\\n",
         ):
             with self.subTest(flag=flag):
                 self.assertIn(flag, create)
                 # An existing MIG keeps its zones and shape: changing them is an
                 # operator decision (tools/relieve-mig-stockout.py), not a deploy's.
                 self.assertNotIn(flag.strip(" \\\n"), update)
+        # Redistribution is the exception: a created group never has it, and
+        # an existing one that still does (the EU group) loses it on its next
+        # roll, since PROACTIVE redistribution deletes a serving VM with no
+        # drain. Only ever to none, only when it is not already, and only on a
+        # group gcloud allows it on (no autoscaler).
+        self.assertIn("    --instance-redistribution-type=none \\\n", create)
+        self.assertEqual(update.count("--instance-redistribution-type="), 1)
+        self.assertIn("REDISTRIBUTION_ARGS=(--instance-redistribution-type=none)", update)
+        self.assertNotIn("--instance-redistribution-type=proactive", update.lower())
+        self.assertIn('if [ "$mig_redistribution" != "NONE" ]; then', update)
+        self.assertIn('if [ "$mig_autoscaled" = 1 ]; then', update.split("REDISTRIBUTION_ARGS=()")[1])
 
     def _roll_us_west1(
         self, previous_template: str

@@ -95,6 +95,7 @@ func TestOtherProvidersVoiceListsUnchanged(t *testing.T) {
 	for model, voices := range map[string][]string{
 		"x-ai/grok-voice-tts-1.0":          {"eve", "ara", "rex", "sal", "leo"},
 		"mistralai/voxtral-mini-tts-2603":  {"en_paul_neutral"},
+		"mistralai/voxtral-mini-tts-3":     {"en_paul_neutral"},
 		"google/gemini-3.8-flash-tts":      gemini,
 		"google/gemini-3.8-flash-lite-tts": gemini,
 		"microsoft/mai-voice-2.1":          {"en-US-Harper", "en-US-Grant"},

@@ -2,8 +2,8 @@
 # Offline tests for tools/gcp-mig-autoscaler.sh.
 #
 # gcloud is a stateful fake: one regional group, its autoscaler if it has one,
-# and the drain record that carries the reconciler's balancer setting. Unknown
-# calls and flags are errors. How the rollout scripts call this script, and
+# and the drain record that carries the reconciler's balancer setting (there
+# to show that no command reads it). Unknown calls and flags are errors. How the rollout scripts call this script, and
 # that a group with no autoscaler is rolled with the commands it always was,
 # is tested in tools/test_balancer_off_is_today.py.
 set -euo pipefail
@@ -232,38 +232,39 @@ run_autoscaler suspend AUTOSCALER_READBACK_ATTEMPTS=2
 expect_status 1 "suspend whose change is lost"
 grep -Fq 'does not read back as off' "${tmp}/err" || fail "suspend did not report the lost change"
 
-# --- 3. resume: the steady mode depends on the reconciler's balancer setting.
-for case in '|ONLY_SCALE_OUT|only-scale-out' '"v2;us-east4=operator"|ONLY_SCALE_OUT|only-scale-out' \
-    '"v3;balancer=mixed"|ONLY_SCALE_OUT|only-scale-out' '"v3;balancer=only"|ON|on'; do
-  IFS='|' read -r setting steady flag <<<"${case}"
-  set_state OFF "${setting}"
-  run_autoscaler resume
-  expect_status 0 "resume under setting '${setting}'"
-  expect_mutations 1 "resume under setting '${setting}'"
-  grep -Fxq "gcloud --project quill-cloud-proxy compute instance-groups managed update-autoscaling quill-enclave-mig-uswest1 --region=us-west1 --mode=${flag} --quiet" \
-    "${gcloud_log}" || fail "resume under '${setting}' did not set ${flag}: $(mutations)"
-  expect_state 'mig["autoscaler"]["policy"]["mode"]' "${steady}" "resume under '${setting}'"
-  : >"${gcloud_log}"
-  run_autoscaler resume
-  expect_mutations 0 "resume under setting '${setting}' (second run)"
+# --- 3. resume: ONLY_SCALE_OUT in every balancer setting, `only` included.
+# Scale-in deletes an instance with no drain before it, which the balancer
+# cannot hide either, so no setting earns it. The setting is not even read:
+# one that cannot be read, or that this script does not know, changes nothing.
+for setting in '' '"v2;us-east4=operator"' '"v3;balancer=mixed"' '"v3;balancer=only"' \
+    '"v3;balancer=only;us-east4=operator"' '"v3;balancer=sideways"'; do
+  for start in OFF ON; do
+    set_state "${start}" "${setting}"
+    run_autoscaler resume
+    expect_status 0 "resume from ${start} under setting '${setting}'"
+    expect_mutations 1 "resume from ${start} under setting '${setting}'"
+    grep -Fxq "gcloud --project quill-cloud-proxy compute instance-groups managed update-autoscaling quill-enclave-mig-uswest1 --region=us-west1 --mode=only-scale-out --quiet" \
+      "${gcloud_log}" || fail "resume from ${start} under '${setting}' did not set only-scale-out: $(mutations)"
+    expect_state 'mig["autoscaler"]["policy"]["mode"]' ONLY_SCALE_OUT "resume from ${start} under '${setting}'"
+    ! grep -Fq -- '--mode=on ' "${gcloud_log}" || fail "resume under '${setting}' set the autoscaler on: $(mutations)"
+    ! grep -Fq 'dns record-sets' "${gcloud_log}" || fail "resume read the balancer setting: $(cat "${gcloud_log}")"
+    : >"${gcloud_log}"
+    run_autoscaler resume
+    expect_mutations 0 "resume from ${start} under setting '${setting}' (second run)"
+  done
 done
 
-# Scale-in is taken away again when the setting leaves `only`.
-set_state ON '"v3;balancer=mixed"'
+# A setting that cannot be read does not stop a resume either.
+set_state OFF '"v3;balancer=only"' '{"setting_unreadable": true}'
 run_autoscaler resume
-expect_status 0 "resume from ON under mixed"
-expect_state 'mig["autoscaler"]["policy"]["mode"]' ONLY_SCALE_OUT
+expect_status 0 "resume with an unreadable setting"
+expect_state 'mig["autoscaler"]["policy"]["mode"]' ONLY_SCALE_OUT "resume with an unreadable setting"
 
-# A setting that cannot be read leaves the autoscaler as it is, and says so.
-set_state OFF "" '{"setting_unreadable": true}'
-run_autoscaler resume
-expect_status 1 "resume with an unreadable setting"
-expect_mutations 0 "resume with an unreadable setting"
-expect_state 'mig["autoscaler"]["policy"]["mode"]' OFF
-set_state OFF '"v3;balancer=sideways"'
-run_autoscaler resume
-expect_status 1 "resume with an unknown setting"
-expect_mutations 0 "resume with an unknown setting"
+# A resume whose change does not read back is a failure.
+set_state OFF '"v3;balancer=only"' '{"mode_updates_are_lost": true}'
+run_autoscaler resume AUTOSCALER_READBACK_ATTEMPTS=2
+expect_status 1 "resume whose change is lost"
+grep -Fq 'does not read back as ONLY_SCALE_OUT' "${tmp}/err" || fail "resume did not report the lost change"
 
 # --- 4. detach: delete the autoscaler, keep the size.
 set_state ONLY_SCALE_OUT

@@ -33,6 +33,24 @@ func (f *fakeDecider) InvokeDecide(_ context.Context, req *llm.DecideRequest, _ 
 
 type chatOnlyClient struct{}
 
+func TestGoogleDecisionRejectsChangedOrDuplicateRoute(t *testing.T) {
+	o := llm.InvokeOptions{Model: "google/gemini-decision-1", Provider: "google-ai-studio", UpstreamModel: "gemini-decision-1", EndpointID: "google/gemini-decision-1@google-ai-studio/prepaid", UsageType: "Credits"}
+	if !exactGoogleDecisionRoute([]llm.InvokeOptions{o}) || exactGoogleDecisionRoute(nil) || exactGoogleDecisionRoute([]llm.InvokeOptions{o, o}) {
+		t.Fatal("expected exactly one Google prepaid candidate")
+	}
+	for _, mutate := range []func(*llm.InvokeOptions){
+		func(o *llm.InvokeOptions) { o.Model = "other" }, func(o *llm.InvokeOptions) { o.Provider = "google-vertex" },
+		func(o *llm.InvokeOptions) { o.UpstreamModel = "other" }, func(o *llm.InvokeOptions) { o.EndpointID += "-other" },
+		func(o *llm.InvokeOptions) { o.UsageType = "BYOK" }, func(o *llm.InvokeOptions) { o.ProviderAPIKey = "fixture" },
+	} {
+		changed := o
+		mutate(&changed)
+		if exactGoogleDecisionRoute([]llm.InvokeOptions{changed}) {
+			t.Fatal("accepted a different route")
+		}
+	}
+}
+
 func (chatOnlyClient) InvokeStreaming(context.Context, *types.OpenAIChatRequest, *types.AnthropicMessagesRequest, io.Writer, ...llm.InvokeOptions) error {
 	return nil
 }

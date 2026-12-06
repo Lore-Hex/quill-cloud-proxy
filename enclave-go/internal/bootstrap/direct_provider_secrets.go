@@ -21,7 +21,7 @@ func resolveDirectProviderSecretNames(prefix string) (map[string]string, error) 
 		return nil, err
 	}
 	names := make(map[string]string)
-	for _, spec := range directproviders.All() {
+	for _, spec := range directproviders.GCP() {
 		raw, present := os.LookupEnv(spec.SecretEnv)
 		if !present || raw == "" {
 			continue

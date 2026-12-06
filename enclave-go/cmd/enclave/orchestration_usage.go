@@ -247,7 +247,8 @@ func providerUsageNested(value any) map[string]any {
 	}
 	out := map[string]any{}
 	if details, ok := m["advisor"].(map[string]any); ok {
-		out["advisor"] = advisorProviderUsage(details)
+		// A nested preset that hides its composition publishes only counts.
+		out["advisor"] = advisorPublicProviderUsage(details)
 	}
 	if details, ok := m["subagent"].(map[string]any); ok {
 		out["subagent"] = subagentProviderUsage(details)

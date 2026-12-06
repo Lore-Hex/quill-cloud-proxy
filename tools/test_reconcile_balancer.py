@@ -7,7 +7,8 @@ Three kinds of test:
     commit before this change is kept under tools/testdata/before-balancer/
     (its git blob hash is checked), and every scenario is run through both
     with the same harness: log, DNS commands, writes and exit status must be
-    identical, and no balancer function may be touched.
+    identical, and no balancer function may be touched but the one read of
+    its address, for redaction, that every run makes first.
   * `mixed` and `only`: what is published, and that every failed
     precondition publishes instance addresses instead.
   * Code from before the balancer, given a record that says the balancer is
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -30,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import types
 import unittest
 from pathlib import Path
@@ -39,6 +42,10 @@ import test_reconcile_enclave_dns as base
 
 reconciler = base.reconciler
 balancer = reconciler.balancer
+# The harness's setUpModule replaces the trusted phase with a mock for every
+# pass; the tests that run every phase of a pass put this one back.
+RECONCILE_TRUSTED = reconciler.reconcile_trusted
+assert isinstance(RECONCILE_TRUSTED, types.FunctionType), "loaded after the harness replaced it"
 ROOT = Path(__file__).resolve().parents[1]
 OLD_SOURCE = ROOT / "tools/testdata/before-balancer/reconcile-enclave-dns.py"
 # git rev-parse 2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c:tools/reconcile-enclave-dns.py
@@ -60,6 +67,11 @@ DIGEST = "sha256:release"  # what the harness's trust set holds
 
 def setUpModule() -> None:
     base.setUpModule()
+    # Every run reads the balancer's address first (read_balancer_address):
+    # without a Balancer model installed, it is the model's all the same.
+    patch = mock.patch.object(balancer, "address", return_value=ADDRESS)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
 
 
 def tearDownModule() -> None:
@@ -94,6 +106,8 @@ class Balancer:
         self.readiness: object = True
         self.leaving_asked: list[dict] = []
         self.calls: list[tuple] = []
+        # How each read of the address was bounded (attempts, deadline).
+        self.address_bounds: list[dict] = []
 
     def service(self) -> dict:
         backends = []
@@ -126,7 +140,9 @@ class Balancer:
     @contextlib.contextmanager
     def installed(self):
         fakes = {
-            "address": lambda: self._value("address", self.address),
+            # A list is one answer a read, in order.
+            "address": lambda **bounds: (self.address_bounds.append(bounds), self._value(
+                "address", self.address.pop(0) if isinstance(self.address, list) else self.address))[1],
             "backend_service": lambda: self._value("backend_service", self.service_error or self.service()),
             "health": lambda: self._value("health", self.health_error or dict(self.members)),
             "capable_digests": lambda: self._value("capable_digests", self.capable),
@@ -134,27 +150,48 @@ class Balancer:
             "spoof_handshake": lambda address, host: self._value("spoof", self.spoof),
             "control_handshake": lambda address, host: self._value("control", self.control),
             "set_capacity": self._set_capacity,
-            "instances_leaving": lambda groups: (self.leaving_asked.append(dict(groups)),
-                                                 self._value("leaving", self.leaving))[1],
+            # `leaving` may be a function of the groups asked about: a group
+            # that cannot be read fails only the reads that include it.
+            "instances_leaving": lambda groups, **kwargs: (self.leaving_asked.append(dict(groups)), self._value(
+                "leaving", self.leaving(groups) if callable(self.leaving) else self.leaving))[1],
             "health_check_requires_readiness": lambda service: self._value("readiness", self.readiness),
         }
         with contextlib.ExitStack() as stack:
             for name, fake in fakes.items():
                 stack.enter_context(mock.patch.object(balancer, name, side_effect=fake))
-            stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS", None))
+            stack.enter_context(base.balancer_address_unread())
             yield self
 
 
-def untouched() -> contextlib.ExitStack:
-    """Every balancer function fails the test if a pass so much as calls it."""
+def untouched(allow: tuple[str, ...] = ()) -> contextlib.ExitStack:
+    """Every balancer function but `allow` fails the test if a pass so much as calls it,
+    but its address: a run reads that once, first, in every setting
+    (read_balancer_address), and a second read fails the test too."""
     stack = contextlib.ExitStack()
+    reads: list[str] = []
+
+    def address(**bounds: object) -> str:
+        reads.append(ADDRESS)
+        if len(reads) > 1:
+            raise AssertionError("off read balancer.address more than once")
+        return ADDRESS
+
     for name in ("address", "backend_service", "backends", "health", "capable_digests",
                  "require_proxies_write_the_line", "spoof_handshake", "control_handshake",
                  "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving",
                  "health_check_requires_readiness"):
+        if name in allow:
+            continue
         stack.enter_context(mock.patch.object(
-            balancer, name, side_effect=AssertionError(f"off touched balancer.{name}")))
+            balancer, name,
+            side_effect=address if name == "address" else AssertionError(f"off touched balancer.{name}")))
     return stack
+
+
+def is_subsequence(short: list, long: list) -> bool:
+    """Whether every item of `short` is in `long`, in the same order."""
+    rest = iter(long)
+    return all(any(item == other for other in rest) for item in short)
 
 
 def run_pass(mode: str, fake: Balancer | None = None, *, later_mode: str | None = None, **kwargs):
@@ -314,15 +351,124 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         return values
 
     def test_every_scenario_is_identical_and_touches_no_balancer(self) -> None:
+        # The membership records (reconcile_membership) are the one thing
+        # `off` adds, in every setting; they are left out here and compared
+        # on their own below. Their read of the groups is real here, and
+        # untouched() fails on it: without the membership step, nothing reads
+        # a group.
         for name, kwargs in self.SCENARIOS.items():
             with self.subTest(scenario=name):
                 with mock.patch.object(base, "reconciler", self.old):
                     before = self.comparable(base.run_reconcile(**kwargs))
                 with untouched():
-                    after = self.comparable(base.run_reconcile(**kwargs))
+                    after = self.comparable(base.run_reconcile(
+                        **kwargs, membership=False, real_membership_leaving=True))
                 self.assertEqual(json.dumps(after["commands"]).encode(), json.dumps(before["commands"]).encode())
                 self.assertEqual(after["log"].encode(), before["log"].encode())
                 self.assertEqual(after, before)
+
+    def test_the_membership_records_are_all_that_off_adds(self) -> None:
+        # Every scenario again, the membership step real, its read of the
+        # groups included: with its two records, their markers, their reads
+        # and their log lines taken out, the pass is the one from before the
+        # balancer. Each record holds what the canonical name got, and only
+        # where the canonical name was written. The one balancer function it
+        # may call is instances_leaving, for the members' regions alone, and
+        # not at all where nothing is published.
+        for name, kwargs in self.SCENARIOS.items():
+            with self.subTest(scenario=name):
+                self.assert_the_membership_is_all_that_off_adds(kwargs)
+
+    def test_the_differential_sees_a_canonical_deletion_inside_a_membership_change(self) -> None:
+        # The harness classifies a change by every name it adds or deletes,
+        # and applies its deletions: a membership change that also deleted
+        # the canonical record would otherwise pass for a membership change,
+        # and its deletion would never be seen. Inject one, and the
+        # differential must fail.
+        real = reconciler.replace_dns_record
+
+        def replace_and_delete_the_canonical(zone: str, desired: dict, **kwargs: int) -> None:
+            if desired["name"] in base.MEMBERSHIP_NAMES:
+                canonical = reconciler.current_dns_record(zone, desired["name"][len("_gateway-vms."):], "A")
+                if canonical is not None:
+                    reconciler.submit_dns_change(zone, {
+                        "additions": [desired], "deletions": [reconciler._dns_record_data(canonical)]})
+                    return
+            real(zone, desired, **kwargs)
+
+        kwargs = self.SCENARIOS["records that already match"]
+        self.assert_the_membership_is_all_that_off_adds(kwargs)
+        with mock.patch.object(reconciler, "replace_dns_record", side_effect=replace_and_delete_the_canonical):
+            with self.assertRaises(self.failureException):
+                self.assert_the_membership_is_all_that_off_adds(kwargs)
+            result = base.run_reconcile(**kwargs)
+        # Seen as a change of the canonical record, which it deleted: the
+        # canonical writer then reads it gone, and writes it again.
+        self.assertEqual(result.membership_changes, [])
+        self.assertTrue(any(old["name"] == CANONICAL for _, change in result.changes for old in change["deletions"]))
+        self.assertEqual(result.writes[CANONICAL], [CENTRAL, EAST])
+
+    def assert_the_membership_is_all_that_off_adds(self, kwargs: dict) -> None:
+        """test_the_membership_records_are_all_that_off_adds for one scenario."""
+        names = {reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)}
+        self.assertEqual(names, base.MEMBERSHIP_NAMES)
+        groups = reconciler.gcp_enclave_groups()
+        region_of = {CENTRAL: "us-central1", EAST: "us-east4", WEST: "us-west1"}
+
+        def about_membership(line: str) -> bool:
+            return any(name in line for name in names)
+
+        with mock.patch.object(base, "reconciler", self.old):
+            before = self.comparable(base.run_reconcile(**kwargs))
+        asked: list[dict] = []
+        with untouched(allow=("instances_leaving",)), mock.patch.object(
+                balancer, "instances_leaving",
+                side_effect=lambda read, **_: (asked.append(dict(read)), set())[1]):
+            result = base.run_reconcile(**kwargs, real_membership_leaving=True)
+        after = self.comparable(result)
+        lines = after["log"].splitlines(keepends=True)
+        # The markers are gcloud commands; the records, atomic changes
+        # (base.run_reconcile keeps those apart from `changes`).
+        changes = [argv for argv in after["commands"] if argv[4] in names]
+        changes += result.membership_changes
+        after["commands"] = [argv for argv in after["commands"] if argv[4] not in names]
+        after["log"] = "".join(line for line in lines if not about_membership(line))
+        for field in ("writes", "dns", "a_reads"):
+            after[field] = {key: value for key, value in after[field].items() if key not in names}
+        # A membership change re-reads the drains first, as every
+        # change does: every read the old pass made is still there, in
+        # order, with one more for each membership change.
+        self.assertTrue(is_subsequence(before["drain_reads"], after["drain_reads"]),
+                        (before["drain_reads"], after["drain_reads"]))
+        self.assertEqual(len(after["drain_reads"]), len(before["drain_reads"]) + len(changes))
+        after["drain_reads"] = before["drain_reads"]
+        self.assertEqual(after, before)
+        membership = {key: value for key, value in result.writes.items() if key in names}
+        # What the canonical name holds after the pass: written by it,
+        # or already right before it.
+        published = before["writes"].get(CANONICAL) or (
+            sorted(base.record_ips(result.dns[CANONICAL])) if kwargs.get("initial_dns") else None)
+        for read in asked:
+            self.assertEqual(read, {region: groups[region] for region in read})
+        asked_regions = [sorted(read) for read in asked]
+        if published is not None and kwargs.get("apply", True):
+            self.assertEqual(membership, {record: published for record in names})
+            # Each record verified, then its freshness marker written.
+            self.assertEqual(result.txt_writes, {record: [base.marker(base.NOW, tuple(published))]
+                                                 for record in names})
+            self.assertEqual(asked_regions, [sorted({region_of[ip] for ip in published} & set(groups))])
+        elif not kwargs.get("apply", True):
+            # A dry run reads and says what it would write, and writes nothing.
+            self.assertEqual(changes, [])
+            self.assertEqual(result.txt_writes, {})
+            self.assertTrue([line for line in lines if about_membership(line)])
+            self.assertEqual(asked_regions, [["us-central1", "us-east4"]])
+        else:
+            self.assertEqual(changes, [], "no canonical write, no membership write")
+            self.assertEqual(result.txt_writes, {})
+            self.assertEqual([line for line in lines if about_membership(line)], [])
+            self.assertEqual([key for key in result.a_reads if key in names], [])
+            self.assertEqual(asked, [], "nothing published, no group read")
 
     def test_the_scenarios_cover_both_outcomes_and_real_writes(self) -> None:
         # A differential that compared nothing would pass too.
@@ -361,6 +507,143 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
             self.assertEqual({n: i for n, i in result.writes.items() if n.startswith("api-")}, regional)
 
 
+class MembershipTests(unittest.TestCase):
+    """The membership records (reconcile_membership) hold the instances the
+    canonical name would get with `off`, in every setting: never the
+    balancer's address, never an instance its group is removing."""
+
+    MEMBERSHIP = tuple(reconciler.membership_record(record) for record in (CANONICAL, MIRROR))
+
+    def test_the_membership_is_the_attested_instances_in_every_setting(self) -> None:
+        off = base.run_reconcile(pending=frozenset())
+        withdrawn = Balancer()
+        withdrawn.spoof = False
+        withdrawn.control = False
+        for mode, fake, canonical in (
+            ("mixed", Balancer(), sorted([CENTRAL, EAST, ADDRESS])),
+            ("only", Balancer(), [ADDRESS]),
+            ("only", withdrawn, [CENTRAL, EAST]),
+        ):
+            with self.subTest(mode=mode, canonical=canonical):
+                result = run_pass(mode, fake)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual(result.writes[CANONICAL], canonical)
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], [CENTRAL, EAST])
+                    self.assertEqual(result.writes[record], off.writes[record])
+                self.assertNotIn(ADDRESS, result.log)
+
+    def test_an_instance_its_group_is_removing_is_no_member(self) -> None:
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+        for record in self.MEMBERSHIP:
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+
+    def test_after_only_then_off_an_instance_its_group_is_removing_stays_out(self) -> None:
+        # The way back from `only` while a group is deleting an instance that
+        # still attests: with `off` the canonical name has it again, as it
+        # always did, and the membership does not.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        only = run_pass("only", fake, serving=FOUR_REGIONS)
+        self.assertEqual(only.code, 0, only.log)
+        for record in self.MEMBERSHIP:
+            self.assertEqual(only.writes[record], sorted([CENTRAL, WEST]))
+        published = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": ips}
+                     for name, ips in only.writes.items()}
+        with untouched():
+            off = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS, initial_dns=published,
+                                     initial_txt=only.txt, off_leaving=frozenset({"east"}))
+        self.assertEqual(off.code, 0, off.log)
+        self.assertEqual(off.writes[CANONICAL], sorted([CENTRAL, EAST, WEST]))
+        self.assertEqual([argv for argv in off.commands
+                          if argv[4].startswith(reconciler.MEMBERSHIP_PREFIX)], [])
+        for record in self.MEMBERSHIP:
+            self.assertIn(f"reconcile: membership {record} already correct (2 A)", off.log)
+        # Without the groups' read the instance would have come back.
+        with untouched():
+            unread = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS, initial_dns=published,
+                                        initial_txt=only.txt, off_leaving=frozenset())
+        for record in self.MEMBERSHIP:
+            self.assertEqual(unread.writes[record], sorted([CENTRAL, EAST, WEST]))
+
+    def test_the_membership_reads_the_groups_of_its_members_regions_alone(self) -> None:
+        groups = dict(GROUPS)
+        members = [{"name": "central", "region": "us-central1"},
+                   {"name": "east", "region": "us-east4"},
+                   {"name": "retired", "region": "southamerica-east1"}]
+        asked: list[dict] = []
+
+        def instances_leaving(read: dict, **kwargs: object) -> set[str]:
+            asked.append(dict(read))
+            return {"east"}
+
+        with mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups), \
+                mock.patch.object(balancer, "instances_leaving", side_effect=instances_leaving):
+            self.assertEqual(reconciler.membership_leaving(members), frozenset({"east"}))
+        self.assertEqual(asked, [{"us-central1": GROUPS["us-central1"], "us-east4": GROUPS["us-east4"]}])
+        for error in (balancer.Unreadable("an instance names no action"), RuntimeError("gcloud failed"),
+                      ValueError("bad inventory"), OSError("no gcloud")):
+            with self.subTest(error=error):
+                with mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups), \
+                        mock.patch.object(balancer, "instances_leaving", side_effect=error), \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.assertIsNone(reconciler.membership_leaving(members))
+                self.assertIn("could not read which instances their groups are deleting", log.getvalue())
+
+    def test_a_region_without_canonical_traffic_never_keeps_the_membership_from_being_written(self) -> None:
+        # Its group may be the one that cannot be read: a drained region in a
+        # regional outage, or a pending one whose group does not exist yet.
+        def leaving(read: dict) -> set[str]:
+            if "us-east4" in read:
+                raise balancer.Unreadable("us-east4: gcloud compute instance-groups managed failed")
+            return set()
+
+        cases = {
+            "drained": {"drains": {"us-east4": "operator"}},
+            "not attesting": {"unhealthy": (EAST,)},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(case=name, mode="off"):
+                asked: list[dict] = []
+                with untouched(allow=("instances_leaving",)), mock.patch.object(
+                        balancer, "instances_leaving",
+                        side_effect=lambda read, **kwargs: (asked.append(dict(read)), leaving(read))[1]):
+                    result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS,
+                                                real_membership_leaving=True, **kwargs)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual([sorted(read) for read in asked], [["us-central1", "us-west1"]])
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+            with self.subTest(case=name, mode="mixed"):
+                # The pass's own read covers every region with an instance and
+                # fails; the membership then reads its members' groups alone.
+                fake = four_regions()
+                fake.capacities["us-east4"] = 0.0
+                fake.leaving = leaving
+                result = run_pass("mixed", fake, serving=FOUR_REGIONS, real_membership_leaving=True, **kwargs)
+                self.assertNotEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+                self.assertNotIn("membership", "".join(
+                    line for line in result.log.splitlines() if "ERROR" in line or "WARNING" in line))
+                self.assertEqual([sorted(read) for read in fake.leaving_asked], [
+                    ["us-central1", "us-east4", "us-west1"], ["us-central1", "us-west1"]])
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+
+    def test_below_the_floor_under_only_the_membership_keeps_its_last_good_value(self) -> None:
+        last_good = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, EAST]}
+                     for name in self.MEMBERSHIP}
+        last_good[CANONICAL] = {"name": CANONICAL, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]}
+        result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=last_good)
+        self.assertIn("refusing to shrink DNS", str(result.code))
+        self.assertEqual([argv for argv in result.commands
+                          if argv[4].startswith(reconciler.MEMBERSHIP_PREFIX)], [])
+        self.assertEqual(result.dns, last_good)
+
+
 class PublishedTests(unittest.TestCase):
     def test_mixed_publishes_the_balancer_beside_the_attested_instances(self) -> None:
         result = run_pass("mixed", Balancer())
@@ -375,6 +658,22 @@ class PublishedTests(unittest.TestCase):
         self.assertEqual(result.code, 0)
         self.assertEqual(result.writes[CANONICAL], [ADDRESS])
         self.assertEqual(result.writes[MIRROR], [ADDRESS])
+
+    def test_the_way_back_from_only_republishes_the_attested_instances(self) -> None:
+        # After `--set-balancer-mode off`, the next pass above the floor
+        # replaces the record `only` left (the balancer's address alone) with
+        # the attested instances' addresses, reading nothing of the balancer
+        # but its address, which it never prints.
+        only = run_pass("only", Balancer())
+        self.assertEqual(only.writes[CANONICAL], [ADDRESS])
+        left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]} for name in (CANONICAL, MIRROR)}
+        with untouched():
+            back = run_pass("off", initial_dns=left)
+        self.assertEqual(back.code, 0, back.log)
+        self.assertEqual(back.writes[CANONICAL], [CENTRAL, EAST])
+        self.assertEqual(back.writes[MIRROR], [CENTRAL, EAST])
+        self.assertIn(f"canonical {CANONICAL} ['<balancer>'] -> ['{CENTRAL}', '{EAST}']", back.log)
+        self.assertNotIn(ADDRESS, back.log)
 
     def test_the_address_is_never_printed(self) -> None:
         for mode in ("mixed", "only"):
@@ -643,8 +942,8 @@ class WithdrawnTests(unittest.TestCase):
             self.assertNotIn("reconcile: floor:", result.log)
 
     def test_below_the_floor_a_record_that_is_the_balancer_alone_is_left(self) -> None:
-        # `only`, which cannot be set yet: nothing attested can replace the
-        # address, and what a pass should do then is still to be decided.
+        # `only` below the floor: nothing attested can replace the address,
+        # and keeping it is the decision (the way back is `off`).
         result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
         self.assertIn("refusing to shrink DNS", str(result.code))
         self.assertNotIn(CANONICAL, result.writes)
@@ -727,24 +1026,47 @@ class PublisherTests(unittest.TestCase):
             published = publisher.addresses("canonical", ["api.example"], [CENTRAL, EAST])
         self.assertEqual(published, sorted([CENTRAL, EAST, ADDRESS]))
         self.assertEqual(self.attested, [(ADDRESS, "sha256:new", {
-            "api_host": "api.example", "confidential_host": None, "require_exporter": True})])
+            "api_host": "api.example", "require_exporter": True})])
         self.assertEqual(publisher.published, ["canonical"])
 
-    def test_the_verifier_keeps_its_exporter_check_only_when_asked(self) -> None:
-        done = mock.Mock(returncode=0, stdout="", stderr="")
-        with mock.patch.object(reconciler.subprocess, "run", return_value=done) as run:
-            self.assertTrue(reconciler.attest(ADDRESS, "sha256:new", api_host="api.example",
-                                              confidential_host="api.confidential.trustedrouter.com",
-                                              require_exporter=True))
-            through = run.call_args.args[0]
-            reconciler.attest(CENTRAL, "sha256:new")
-            direct = run.call_args.args[0]
-        self.assertNotIn("--no-require-exporter-binding", through)
-        self.assertIn("--no-require-exporter-binding", direct)
-        self.assertEqual(through[through.index("--connect-ip") + 1], ADDRESS)
-        self.assertEqual(through[through.index("--require-confidential-host") + 1],
-                         "api.confidential.trustedrouter.com")
-        self.assertEqual(through[through.index("--expect-digest") + 1], "sha256:new")
+    def test_instance_probes_are_unchanged_and_the_check_through_the_balancer_keeps_the_binding(self) -> None:
+        prefix = ["uv", "run", "--script", str(reconciler.VERIFIER)]
+        samples = ["--samples", str(reconciler.ATTESTATION_SAMPLES)]
+        host = "api.confidential.trustedrouter.com"
+        # By address, exactly the commands from before the balancer.
+        self.assertEqual(reconciler.verifier_command(CENTRAL, "sha256:new"), prefix + [
+            "--api-host", reconciler.API_HOST, "--connect-ip", CENTRAL, "--expect-digest", "sha256:new",
+            *samples, "--no-require-exporter-binding"])
+        self.assertEqual(reconciler.verifier_command(CENTRAL, "sha256:new", api_host=host, confidential_host=host),
+                         prefix + ["--api-host", host, "--connect-ip", CENTRAL, "--expect-digest", "sha256:new",
+                                   *samples, "--no-require-exporter-binding", "--require-confidential-host", host])
+        # Through the balancer: one run, with the exporter binding and no
+        # policy flag; a policy name asks for nothing through it.
+        verdict = reconciler.BalancerVerdict(
+            eligible=True, reasons=(), emergency=False, inconsistent=False,
+            address=ADDRESS, targets=self.TARGETS, capable="sha256:new")
+        runs: list[list[str]] = []
+        publisher = reconciler.BalancerPublisher("mixed", verdict)
+        with mock.patch.object(reconciler.subprocess, "run",
+                               side_effect=lambda argv, **kw: runs.append(argv) or mock.Mock(returncode=0)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(publisher.addresses("confidential names", [host], [CENTRAL, EAST], policy=True),
+                             [CENTRAL, EAST])
+            self.assertEqual(runs, [])
+            self.assertEqual(publisher.addresses("canonical", ["api.example"], [CENTRAL, EAST]),
+                             sorted([CENTRAL, EAST, ADDRESS]))
+        self.assertEqual(runs, [prefix + ["--api-host", "api.example", "--connect-ip", ADDRESS,
+                                          "--expect-digest", "sha256:new", *samples]])
+
+    def test_attest_runs_exactly_the_command_that_is_built(self) -> None:
+        host = "api.trusted.trustedrouter.com"
+        for args, kwargs in (((CENTRAL, "d"), {}), ((CENTRAL, "d", "api-us-central1.quillrouter.com"), {}),
+                             ((CENTRAL, "d"), {"api_host": host, "confidential_host": host}),
+                             ((ADDRESS, "d"), {"api_host": host, "require_exporter": True})):
+            with self.subTest(args=args, kwargs=kwargs), \
+                    mock.patch.object(reconciler.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                self.assertTrue(reconciler.attest(*args, **kwargs))
+                self.assertEqual(run.call_args.args[0], reconciler.verifier_command(*args, **kwargs))
 
     def test_q1_every_target_must_be_in_the_names_own_qualified_set(self) -> None:
         publisher = self.publisher()
@@ -754,27 +1076,35 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.attested, [])
         self.assertEqual(publisher.published, [])
 
-    def test_q2_one_host_of_a_tier_failing_keeps_the_whole_tier_on_instances(self) -> None:
+    def test_q2_one_host_of_a_name_failing_keeps_the_whole_name_on_instances(self) -> None:
         publisher = self.publisher(failing=("b.example",))
         with contextlib.redirect_stderr(io.StringIO()) as log:
             self.assertEqual(
-                publisher.addresses("confidential names", ["a.example", "b.example", "c.example"],
-                                    [CENTRAL, EAST], confidential=True),
+                publisher.addresses("names", ["a.example", "b.example", "c.example"], [CENTRAL, EAST]),
                 [CENTRAL, EAST])
         self.assertIn("attestation through the balancer failed for b.example", log.getvalue())
-        self.assertEqual([call[2]["confidential_host"] for call in self.attested], ["a.example", "b.example"])
+        self.assertEqual([call[2]["api_host"] for call in self.attested], ["a.example", "b.example"])
         # Another name is judged on its own hosts, and a host is asked once.
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(publisher.addresses("other", ["a.example"], [CENTRAL, EAST], confidential=True),
-                             [ADDRESS])
+            self.assertEqual(publisher.addresses("other", ["a.example"], [CENTRAL, EAST]), [ADDRESS])
         self.assertEqual(len(self.attested), 2)
 
-    def test_a_confidential_verdict_is_not_reused_for_a_plain_name(self) -> None:
-        publisher = self.publisher()
-        with contextlib.redirect_stderr(io.StringIO()):
-            publisher.addresses("plain", ["a.example"], [CENTRAL, EAST])
-            publisher.addresses("confidential", ["a.example"], [CENTRAL, EAST], confidential=True)
-        self.assertEqual([call[2]["confidential_host"] for call in self.attested], [None, "a.example"])
+    def test_a_policy_name_never_takes_the_balancer_in_any_setting(self) -> None:
+        # Everything the balancer could be asked would pass, and it is still
+        # not asked: a policy name keeps the instances that passed its probe.
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                publisher = self.publisher(mode)
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(publisher.addresses("confidential names", ["a.example", "b.example"],
+                                                         [CENTRAL, EAST], policy=True), [CENTRAL, EAST])
+                    self.assertEqual(publisher.addresses("trusted names", ["c.example"], [EAST], policy=True),
+                                     [EAST])
+                self.assertEqual((self.attested, publisher.published, log.getvalue()), ([], [], ""))
+                # The same host as a plain name is judged as one.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertIn(ADDRESS, publisher.addresses("plain", ["a.example"], [CENTRAL, EAST]))
+                self.assertEqual(publisher.published, ["plain"])
 
     def test_the_canonical_check_withdraws_every_name(self) -> None:
         publisher = self.publisher(failing=("api.example",))
@@ -799,56 +1129,59 @@ class DerivedNameTests(PublisherTests):
 
     def confidential(self, publisher, *, qualified: tuple = (CENTRAL, EAST), trusted: bool = False):
         writes: dict[str, list[str]] = {}
+        self.probed: list[tuple] = []
         healthy = [dict(inst) for inst in self.TARGETS]
         with mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"), \
                 mock.patch.object(reconciler, "reconcile_dns_record",
                                   side_effect=lambda zone, record, ips, **kw: writes.__setitem__(record, ips)), \
                 mock.patch.object(reconciler, "current_dns_ips", return_value=[]), \
                 contextlib.redirect_stderr(io.StringIO()) as log:
-            # Direct probes of the instances; the publisher's own go through self.attested.
+            # Direct probes of the instances go to self.probed; anything asked
+            # through the balancer's address goes to self.attested.
             direct = mock.patch.object(
                 reconciler, "attest",
                 side_effect=lambda ip, digest, **kw: (
-                    self.attested.append((ip, digest, kw)) or kw["api_host"] not in self.failing
-                ) if ip == ADDRESS else ip in qualified)
+                    self.attested.append((ip, digest, kw)) or True
+                ) if ip == ADDRESS else (self.probed.append((ip, digest, kw)) or ip in qualified))
             with direct:
                 reconciler.reconcile_confidential(healthy, "sha256:new", apply=True,
                                                   trusted_only=trusted, publisher=publisher)
         return writes, log.getvalue()
 
-    def test_a_tier_is_published_through_the_balancer_only_if_every_host_passes_through_it(self) -> None:
-        self.failing: tuple = ()
-        writes, _ = self.confidential(self.publisher("only"))
-        self.assertEqual(writes, {"api.confidential.trustedrouter.com.": [ADDRESS],
-                                  "api.confidential.quillrouter.com.": [ADDRESS]})
-        self.assertEqual([call[2]["api_host"] for call in self.attested], list(reconciler.CONFIDENTIAL_HOSTS))
-        self.assertTrue(all(call[2]["confidential_host"] == call[2]["api_host"] and call[2]["require_exporter"]
-                            for call in self.attested))
-        self.failing = (reconciler.CONFIDENTIAL_HOSTS[3],)
-        writes, log = self.confidential(self.publisher("only"))
-        self.assertEqual(set(map(tuple, writes.values())), {(CENTRAL, EAST)})
-        self.assertIn("attestation through the balancer failed for " + reconciler.CONFIDENTIAL_HOSTS[3], log)
+    def test_the_confidential_names_keep_their_instances_in_every_setting(self) -> None:
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                writes, log = self.confidential(self.publisher(mode))
+                self.assertEqual(writes, {"api.confidential.trustedrouter.com.": [CENTRAL, EAST],
+                                          "api.confidential.quillrouter.com.": [CENTRAL, EAST]})
+                self.assertEqual(self.attested, [])
+                self.assertNotIn("balancer", log)
+                # Each instance, each host of the tier, by its own address.
+                self.assertEqual(sorted((ip, kw["api_host"], kw["confidential_host"]) for ip, _, kw in self.probed),
+                                 sorted((ip, host, host) for ip in (CENTRAL, EAST)
+                                        for host in reconciler.CONFIDENTIAL_HOSTS))
 
-    def test_a_target_that_did_not_qualify_for_the_tier_keeps_it_on_instances(self) -> None:
-        self.failing = ()
-        writes, log = self.confidential(self.publisher("mixed"), qualified=(CENTRAL,))
+    def test_the_names_hold_only_the_instances_that_passed_the_probe(self) -> None:
+        writes, _ = self.confidential(self.publisher("mixed"), qualified=(CENTRAL,))
         self.assertEqual(set(map(tuple, writes.values())), {(CENTRAL,)})
-        self.assertIn("balancer target(s) ['east'] did not qualify", log)
+        self.assertEqual(self.attested, [])
 
     def test_no_qualified_instance_still_removes_the_record(self) -> None:
-        self.failing = ()
         writes, log = self.confidential(self.publisher("only"), qualified=())
         self.assertEqual(writes, {})
         self.assertIn("no policy-qualified confidential gateway", log)
 
-    def test_the_trusted_tier_asks_for_its_own_hosts(self) -> None:
-        self.failing = ()
-        writes, _ = self.confidential(self.publisher("mixed"), trusted=True)
-        self.assertEqual(set(map(tuple, writes.values())), {tuple(sorted([CENTRAL, EAST, ADDRESS]))})
-        self.assertEqual([call[2]["api_host"] for call in self.attested], list(reconciler.TRUSTED_HOSTS))
+    def test_the_trusted_tier_asks_for_its_own_hosts_and_keeps_its_instances(self) -> None:
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                writes, _ = self.confidential(self.publisher(mode), trusted=True)
+                self.assertEqual(set(map(tuple, writes.values())), {(CENTRAL, EAST)})
+                self.assertEqual(len(writes), len(reconciler.TRUSTED_GCP_ZONES))
+                self.assertEqual(self.attested, [])
+                self.assertEqual({kw["api_host"] for _, _, kw in self.probed}, set(reconciler.TRUSTED_HOSTS))
 
     def test_each_nyte_name_is_judged_alone(self) -> None:
-        self.failing = (reconciler.NYTE_API_HOSTS[1],)
+        # The plain name through the balancer; the confidential one never.
         publisher = self.publisher("only")
         writes: dict[str, list[str]] = {}
         healthy = [dict(inst) for inst in self.TARGETS]
@@ -857,12 +1190,13 @@ class DerivedNameTests(PublisherTests):
                 mock.patch.object(reconciler, "reconcile_dns_record",
                                   side_effect=lambda zone, record, ips, **kw: writes.__setitem__(record, ips)), \
                 mock.patch.object(reconciler, "attest",
-                                  side_effect=lambda ip, digest, **kw: kw["api_host"] not in self.failing
-                                  if ip == ADDRESS else True), \
+                                  side_effect=lambda ip, digest, **kw: (
+                                      self.attested.append((ip, digest, kw)) or True) if ip == ADDRESS else True), \
                 contextlib.redirect_stderr(io.StringIO()):
             reconciler.reconcile_nyte(healthy, "sha256:new", apply=True, publisher=publisher)
         self.assertEqual(writes, {"api.nytokenexchange.com.": [ADDRESS],
                                   "api.confidential.nytokenexchange.com.": [CENTRAL, EAST]})
+        self.assertEqual([kw["api_host"] for _, _, kw in self.attested], [reconciler.NYTE_API_HOSTS[0]])
 
 
 def four_regions() -> Balancer:
@@ -940,11 +1274,25 @@ class LeavingTests(unittest.TestCase):
     def test_groups_that_cannot_be_read_leave_nothing_out(self) -> None:
         fake = four_regions()
         fake.leaving = balancer.Unreadable("gcloud compute instance-groups managed failed after 3 attempts")
-        result = run_pass("mixed", fake, serving=FOUR_REGIONS)
+        # The membership then reads its members' own groups (faked here:
+        # MembershipTests runs the real read), which say east is leaving.
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=frozenset({"east"}))
+        # Every name a customer resolves is published as before, east
+        # included; the membership records leave east out.
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
         self.assertIn("could not read which instances their groups are deleting", result.log)
+        for record in (reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)):
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+        # Those cannot be read either: the membership records alone wait for
+        # groups that can be, and with no marker the pass says so.
+        fake = four_regions()
+        fake.leaving = balancer.Unreadable("unreadable")
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=None)
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
+        self.assertFalse([name for name in result.writes if name.startswith(reconciler.MEMBERSHIP_PREFIX)])
         # And every listed instance must attest, as it always had to.
         fake = four_regions()
         fake.leaving = balancer.Unreadable("unreadable")
@@ -952,10 +1300,156 @@ class LeavingTests(unittest.TestCase):
         self.assertIn("balancer target east in us-east4 does not attest", result.log)
 
     def test_with_the_setting_off_no_group_is_read_and_nothing_is_left_out(self) -> None:
+        # No name is read from the groups with `off` but the membership
+        # records (membership_leaving, faked by the harness and tested in
+        # MembershipTests): every other name keeps an instance that is leaving.
         with untouched():
-            result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS)
+            result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS,
+                                        off_leaving=frozenset({"east"}))
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST]))
-        self.assertNotIn("leaving", result.log)
+        self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
+        self.assertEqual([line for line in result.log.splitlines() if "leav" in line],
+                         ["reconcile: membership leaves out ['east']: their group is deleting or abandoning them"])
+
+
+# The policy names: every record whose instances must pass a policy probe.
+POLICY_RECORDS = (
+    "api.confidential.trustedrouter.com.", "api.confidential.quillrouter.com.",
+    *(f"{name}." for _zone, name in reconciler.TRUSTED_GCP_ZONES),
+    f"{reconciler.NYTE_API_HOSTS[1]}.",
+)
+POLICY_HOSTS = frozenset({*reconciler.CONFIDENTIAL_HOSTS, *reconciler.TRUSTED_HOSTS, reconciler.NYTE_API_HOSTS[1]})
+
+
+def host_of(call: tuple[str, str, tuple, dict]) -> str:
+    """The server name of one attestation the harness recorded."""
+    _ip, _digest, args, kwargs = call
+    return str(kwargs.get("api_host") or (args[0] if args else reconciler.API_HOST))
+
+
+def policy_pass(mode: str, fake: Balancer | None = None, **kwargs):
+    """One whole pass with every policy tier real (confidential, trusted and
+    NYTE), over the four regions; returns it and every attestation it asked."""
+    calls: list[tuple[str, str, tuple, dict]] = []
+    with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+            mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED):
+        if mode == "off":
+            with untouched():
+                result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS, real_confidential=True,
+                                            attested=calls, **kwargs)
+        else:
+            result = run_pass(mode, fake or four_regions(), serving=FOUR_REGIONS, real_confidential=True,
+                              attested=calls, **kwargs)
+    return result, calls
+
+
+class PolicyNameTests(unittest.TestCase):
+    """The rule: a policy name (the confidential and trusted names, and
+    NYTE's confidential name) never takes the balancer's address, in any
+    setting. It holds the instances that passed its tier's probe in this
+    pass, by their own addresses, and nothing of it is asked through the
+    balancer. The balancer can reach instances that probe has not covered:
+    a region put back by --clear-drain-region, and an instance its group is
+    deleting while the balancer still reports it HEALTHY."""
+
+    def assert_policy_names(self, result, calls, instances: list[str]) -> None:
+        self.assertEqual(result.code, 0, result.log)
+        for record in POLICY_RECORDS:
+            self.assertEqual(result.writes[record], instances, record)
+        self.assertEqual([call for call in calls if call[0] == ADDRESS and host_of(call) in POLICY_HOSTS], [])
+
+    def test_in_every_setting_a_policy_name_holds_the_instances_that_passed_its_probe(self) -> None:
+        for mode in ("off", "mixed", "only"):
+            for refused in ((), (WEST,)):
+                with self.subTest(mode=mode, refused=refused):
+                    result, calls = policy_pass(mode, refuses_policy=refused)
+                    self.assert_policy_names(result, calls, sorted({CENTRAL, EAST, WEST} - set(refused)))
+                    # The balancer was published where it may be, so the
+                    # rule, not a withdrawal, kept it out of the policy names.
+                    canonical = {"off": sorted([CENTRAL, EAST, WEST]), "mixed": sorted([CENTRAL, EAST, WEST, ADDRESS]),
+                                 "only": [ADDRESS]}[mode]
+                    self.assertEqual(result.writes[CANONICAL], canonical)
+                    self.assertEqual(ADDRESS in result.writes[f"{reconciler.NYTE_API_HOSTS[0]}."], mode != "off")
+
+    def test_an_instance_leaving_its_group_is_in_no_policy_name(self) -> None:
+        # Its group is deleting it and the balancer still reports it HEALTHY,
+        # so the balancer may still send it connections; it is never probed.
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                fake = four_regions()
+                fake.leaving = {"east"}
+                self.assertIn(("east", "HEALTHY"), fake.members["us-east4"])
+                result, calls = policy_pass(mode, fake)
+                self.assertNotIn("BALANCER WITHDRAWN", result.log)
+                self.assert_policy_names(result, calls, [CENTRAL, WEST])
+                self.assertEqual([call for call in calls if call[0] == EAST and call[3].get("confidential_host")], [])
+        # With `off` no group is read, as before the balancer: the policy
+        # names hold whatever passed their probe (the test above).
+
+    def test_a_readmitted_region_cannot_put_a_policy_name_on_the_balancer(self) -> None:
+        drained = {"us-east4": "rollout:7"}
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                fake = four_regions()
+                fake.capacities["us-east4"] = 0.0
+                # A pass while us-east4 is drained: its instance is in no name
+                # and was never policy-probed.
+                result, calls = policy_pass(mode, fake, drains=drained)
+                self.assert_policy_names(result, calls, [CENTRAL, WEST])
+                self.assertEqual([call for call in calls if call[0] == EAST and call[3].get("confidential_host")], [])
+                # The clear: the region's capacity comes back after the
+                # canonical attestation alone, and no A record is written.
+                reads = iter([dict(drained)])
+                readmission: list[tuple[str, dict]] = []
+                with fake.installed(), \
+                        mock.patch.object(reconciler, "persistent_drains", side_effect=lambda: next(reads, {})), \
+                        mock.patch.object(reconciler, "observed_balancer_mode", return_value=mode), \
+                        mock.patch.object(reconciler, "set_dns_txt"), \
+                        mock.patch.object(reconciler, "canonical_excluded_regions", return_value=set()), \
+                        mock.patch.object(reconciler, "discover_instances", return_value=[
+                            {"name": "east", "zone": "us-east4-b", "region": "us-east4", "ip": EAST}]), \
+                        mock.patch.object(reconciler, "trust_digests", return_value=[DIGEST]), \
+                        mock.patch.object(reconciler, "recent_release_digests", return_value=[]), \
+                        mock.patch.object(reconciler, "attest",
+                                          side_effect=lambda ip, digest, *a, **kw: readmission.append((ip, kw)) or True), \
+                        mock.patch.object(reconciler, "reconcile_dns_record",
+                                          side_effect=AssertionError("the clear wrote an A record")), \
+                        mock.patch.object(reconciler, "set_dns_ips",
+                                          side_effect=AssertionError("the clear wrote an A record")), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    reconciler.update_persistent_drain("us-east4", enabled=False)
+                self.assertEqual(fake.capacities["us-east4"], 1.0)
+                self.assertEqual(readmission, [(EAST, {})])
+                # The next pass, us-east4 behind the balancer again: its
+                # instance joins the policy names only by its own address and
+                # only if it passed their probe, and the balancer never does.
+                for refused, instances in (((EAST,), [CENTRAL, WEST]), ((), [CENTRAL, EAST, WEST])):
+                    result, calls = policy_pass(mode, fake, refuses_policy=refused)
+                    self.assertIn(ADDRESS, result.writes[CANONICAL])
+                    self.assert_policy_names(result, calls, instances)
+
+    def test_nothing_trusted_goes_through_the_balancer_and_its_probes_use_only_the_signed_set(self) -> None:
+        # The fleet attests only with Artifact Registry's fallback, so the
+        # canonical set widens to a release outside the signed trust set. The
+        # check through the balancer uses that wider set; the trusted probes
+        # use only the signed one, and no trusted run goes through it.
+        widened = "sha256:unsigned"
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                fake = four_regions()
+                fake.capable = {DIGEST, widened}
+                with mock.patch.object(reconciler, "attest_fleet_with_release_fallback",
+                                       side_effect=lambda fleet, trusted: (
+                                           [(inst, True) for inst in fleet], [*trusted, widened])):
+                    result, calls = policy_pass(mode, fake)
+                self.assert_policy_names(result, calls, [CENTRAL, EAST, WEST])
+                trusted = [call for call in calls if host_of(call) in reconciler.TRUSTED_HOSTS]
+                self.assertTrue(trusted)
+                self.assertEqual({call[1] for call in trusted}, {DIGEST})
+                self.assertEqual({call[0] for call in trusted}, {CENTRAL, EAST, WEST})
+                through = [call for call in calls if call[0] == ADDRESS]
+                self.assertTrue(through)
+                self.assertEqual({call[1] for call in through}, {f"{DIGEST},{widened}"})
 
 
 class SentToTests(unittest.TestCase):
@@ -1472,25 +1966,25 @@ class SetModeTests(unittest.TestCase):
             set_dns_txt.assert_called_once_with(
                 reconciler.DNS_ZONE, reconciler.DRAIN_RECORD, ['"v2;us-east4=rollout:7"'])
 
-    def test_only_is_refused_naming_its_two_blockers(self) -> None:
-        with untouched():
-            code, events, log = self.set_mode("only")
-        self.assertEqual((code, events), (1, []))
-        self.assertIn("receipt keys from one target per address", log)
-        self.assertIn("no region can be tested through the balancer before it takes balancer traffic", log)
-
-    def test_only_with_the_explicit_override_is_held_to_everything_mixed_is(self) -> None:
-        code, events, _ = self.set_mode("only", override_only=True)
+    def test_only_is_held_to_everything_mixed_is_and_needs_no_override(self) -> None:
+        # The refusal of `only` (and the flag that overrode it) is gone: `only`
+        # earns the setting by the checks `mixed` does, and nothing more.
+        fake = Balancer()
+        fake.capacities.update({"us-central1": 0.0, "us-east4": 1.0})
+        code, events, _ = self.set_mode("only", fake=fake, drains={"us-east4": "operator"})
         self.assertEqual(code, 0)
-        self.assertEqual(events[-1], ("txt", ['"v3;balancer=only"']))
-        code, events, _ = self.set_mode("only", override_only=True, eligible=False)
+        self.assertEqual(events, [
+            ("assess", "only", {"us-central1": 1.0, "us-east4": 0.0, "europe-west4": 1.0}),
+            ("txt", ['"v3;balancer=only;us-east4=operator"']),
+        ])
+        code, events, log = self.set_mode("only", eligible=False)
+        self.assertEqual(code, 1)
+        self.assertEqual([event[0] for event in events], ["assess"])
+        self.assertIn("balancer setting unchanged (off)", log)
+        code, events, log = self.set_mode("only", later_drains={"us-east4": "rollout:7"})
         self.assertEqual(code, 1)
         self.assertFalse([event for event in events if event[0] == "txt"])
-        liveness = Balancer()
-        liveness.readiness = False
-        code, events, log = self.set_mode("only", override_only=True, fake=liveness)
-        self.assertEqual((code, events), (1, []))
-        self.assertIn("not the gateway's readiness answer", log)
+        self.assertIn("persistent drains changed", log)
 
     def test_mixed_normalizes_capacities_verifies_and_then_writes(self) -> None:
         fake = Balancer()
@@ -1528,13 +2022,14 @@ class SetModeTests(unittest.TestCase):
                 "templates": unpinned},
             "us-east4: no instance template was found": {"templates": {"us-east4": []}},
         }
-        for message, kwargs in cases.items():
-            with self.subTest(message=message):
-                code, events, log = self.set_mode("mixed", **kwargs)
-                self.assertEqual((code, events), (1, []))
-                self.assertIn(message, log)
-                self.assertIn("nothing was changed", log)
-                self.assertFalse([call for call in self.fake.calls if call[0] == "set_capacity"])
+        for target in ("mixed", "only"):
+            for message, kwargs in cases.items():
+                with self.subTest(target=target, message=message):
+                    code, events, log = self.set_mode(target, **kwargs)
+                    self.assertEqual((code, events), (1, []))
+                    self.assertIn(message, log)
+                    self.assertIn("nothing was changed", log)
+                    self.assertFalse([call for call in self.fake.calls if call[0] == "set_capacity"])
 
     def test_a_balancer_that_is_not_publishable_now_leaves_the_setting_alone(self) -> None:
         code, events, log = self.set_mode("mixed", eligible=False)
@@ -1584,6 +2079,7 @@ class SetModeTests(unittest.TestCase):
 class CommandLineTests(unittest.TestCase):
     def run_main(self, *arguments: str, **patches: object):
         with contextlib.ExitStack() as stack:
+            stack.enter_context(base.balancer_address_unread())
             stack.enter_context(mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]))
             mocks = {name: stack.enter_context(mock.patch.object(reconciler, name, **spec))
                      for name, spec in patches.items()}
@@ -1606,19 +2102,20 @@ class CommandLineTests(unittest.TestCase):
             "--set-balancer-mode", "off", reconcile_singleflight=lease,
             set_balancer_mode={"return_value": 0})
         self.assertEqual(code, 0)
-        mocks["set_balancer_mode"].assert_called_once_with("off", override_only=False)
+        mocks["set_balancer_mode"].assert_called_once_with("off")
         code, _, _, mocks = self.run_main(
-            "--set-balancer-mode=only", "--override-only-blockers", reconcile_singleflight=lease,
+            "--set-balancer-mode=only", reconcile_singleflight=lease,
             set_balancer_mode={"return_value": 1})
         self.assertEqual(code, 1)
-        mocks["set_balancer_mode"].assert_called_once_with("only", override_only=True)
+        mocks["set_balancer_mode"].assert_called_once_with("only")
         code, _, _, _ = self.run_main("--balancer-status", reconcile_singleflight=lease,
                                       report_balancer_status={"return_value": 1})
         self.assertEqual(code, 1)
 
-    def test_the_override_belongs_to_only_and_the_setting_to_the_three_values(self) -> None:
-        for arguments in (("--set-balancer-mode", "mixed", "--override-only-blockers"),
-                          ("--override-only-blockers",), ("--set-balancer-mode", "on"),
+    def test_the_setting_takes_the_three_values_and_the_old_override_is_gone(self) -> None:
+        override = "--override-" + "only-blockers"  # spelled in two parts: see WiringTests
+        for arguments in (("--set-balancer-mode", "only", override),
+                          (override,), ("--set-balancer-mode", "on"),
                           ("--set-balancer-mode", "mixed", "--apply"),
                           ("--balancer-mode", "--balancer-status")):
             with mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]), \
@@ -1634,17 +2131,20 @@ class CommandLineTests(unittest.TestCase):
             eligible=False, reasons=(f"something about {ADDRESS}",), emergency=False, inconsistent=False,
             address=ADDRESS, targets=(), capable="")
         publisher = reconciler.BalancerPublisher("mixed", verdict)
-        with mock.patch.object(reconciler, "_BALANCER_ADDRESS", ADDRESS):
-            code, out, err, mocks = self.run_main(
-                "--balancer-status", persistent_drains={"return_value": {}},
-                observed_balancer_mode={"return_value": "off"},
-                assess_balancer={"return_value": publisher})
-        self.assertEqual(code, 1)
-        self.assertIn("balancer setting: off", out)
-        self.assertIn("something about <balancer>", out)
-        self.assertNotIn(ADDRESS, out + err)
-        # With the setting off it asks what mixed would need.
-        mocks["assess_balancer"].assert_called_once_with("mixed")
+        # Read at the start of the run, or not: no address is printed either way.
+        for answer, shown in ((ADDRESS, "<balancer>"), (balancer.Unreadable("no address"), "<address>")):
+            with self.subTest(readable=not isinstance(answer, Exception)), \
+                    mock.patch.object(balancer, "address", side_effect=[answer]):
+                code, out, err, mocks = self.run_main(
+                    "--balancer-status", persistent_drains={"return_value": {}},
+                    observed_balancer_mode={"return_value": "off"},
+                    assess_balancer={"return_value": publisher})
+            self.assertEqual(code, 1)
+            self.assertIn("balancer setting: off", out)
+            self.assertIn(f"something about {shown}", out)
+            self.assertNotIn(ADDRESS, out + err)
+            # With the setting off it asks what mixed would need.
+            mocks["assess_balancer"].assert_called_once_with("mixed")
 
     def test_an_uncaught_error_does_not_print_the_address(self) -> None:
         def fails():
@@ -1655,14 +2155,708 @@ class CommandLineTests(unittest.TestCase):
             reconciler._without_the_address(fails)
         self.assertNotIn(ADDRESS, str(raised.exception))
         self.assertIn("<balancer>", str(raised.exception))
+        # Not read (yet, or at all): any address could be it.
         with mock.patch.object(reconciler, "_BALANCER_ADDRESS", None), \
+                mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", True), \
                 self.assertRaises(RuntimeError) as raised:
             reconciler._without_the_address(fails)
-        self.assertIn(ADDRESS, str(raised.exception))
+        self.assertNotIn(ADDRESS, str(raised.exception))
+        self.assertIn("<address>", str(raised.exception))
         with mock.patch.object(reconciler, "_BALANCER_ADDRESS", ADDRESS), contextlib.redirect_stderr(
                 io.StringIO()) as log:
             reconciler.log(f"canonical -> ['{ADDRESS}', '{CENTRAL}']")
         self.assertEqual(log.getvalue(), f"canonical -> ['<balancer>', '{CENTRAL}']\n")
+
+
+def as_the_process(main):
+    """`main` as `sys.exit(main())` runs it: a failure it raises, a
+    cancellation (KeyboardInterrupt) included, is printed to stderr as Python
+    prints it, and the status is not 0. An exit is raised as it is: Python
+    prints only its message, which the test reads from its code."""
+    def run() -> object:
+        try:
+            return main()
+        except SystemExit:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - printed, as the interpreter would
+            sys.excepthook(type(exc), exc, exc.__traceback__)
+            raise SystemExit(130 if isinstance(exc, KeyboardInterrupt) else 1) from None
+    return run
+
+
+# Any dotted IPv4 address, printed in any form.
+ANY_ADDRESS = re.compile(r"[0-9]+(?:\.[0-9]+){3}")
+
+
+class TheWayBackPrintsNoAddressTests(unittest.TestCase):
+    """The way back (`off`) prints the balancer's address nowhere.
+
+    A pass under `mixed` or `only` leaves the canonical name, its mirror and
+    the NYTE name derived from it holding the balancer's address. The first
+    pass under `off` takes it out of them, in the mode workflow's public log
+    among others, and every run of the reconciler, whatever its setting and
+    its flag, reads the address first so that it can redact it. If it cannot
+    be read, no address is printed at all, and the run goes on as before.
+    """
+
+    NYTE = f"{reconciler.NYTE_API_HOSTS[0]}."
+    LEFT = {"only": [ADDRESS], "mixed": sorted([CENTRAL, EAST, ADDRESS])}
+    CASES = tuple((mode, readable) for mode in ("only", "mixed") for readable in (True, False))
+
+    def fake(self, readable: bool) -> Balancer:
+        fake = Balancer()
+        if not readable:
+            fake.address = balancer.Unreadable(f"address resource {balancer.ADDRESS} has no address")
+        return fake
+
+    def back(self, mode: str, readable: bool, **kwargs):
+        """The first pass under `off` after one under `mode`: it, its balancer
+        and what it printed on stdout."""
+        left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": list(self.LEFT[mode])}
+                for name in (CANONICAL, MIRROR, self.NYTE)}
+        fake = self.fake(readable)
+        with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "main", side_effect=as_the_process(reconciler.main)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            result = run_pass("off", fake, initial_dns=left, **kwargs)
+        return result, fake, out.getvalue()
+
+    def test_only_and_mixed_to_off_above_the_floor_print_no_address(self) -> None:
+        for mode, readable in self.CASES:
+            with self.subTest(mode=mode, readable=readable):
+                result, fake, out = self.back(mode, readable)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertNotIn(ADDRESS, result.log + out)
+                # Read once, first, and nothing else of the balancer.
+                self.assertEqual(fake.calls, [("address",)])
+                # An address that cannot be read holds nothing up.
+                for name in (CANONICAL, MIRROR, self.NYTE):
+                    self.assertEqual(result.writes[name], [CENTRAL, EAST])
+                if readable:
+                    left = str(self.LEFT[mode]).replace(ADDRESS, "<balancer>")
+                    self.assertIn(f"canonical {CANONICAL} {left} -> ['{CENTRAL}', '{EAST}']", result.log)
+                else:
+                    self.assertIn(f"canonical {CANONICAL} <{len(self.LEFT[mode])} address(es)> -> "
+                                  "<2 address(es)>", result.log)
+                    self.assertIn("the balancer's address could not be read", result.log)
+                    self.assertIsNone(ANY_ADDRESS.search(result.log + out), result.log)
+
+    def test_a_failed_write_on_the_way_back_prints_no_address(self) -> None:
+        # A refused change's message carries what gcloud printed, and that can
+        # quote the record as it stands. The NYTE name's failure is logged and
+        # the pass goes on; the canonical name's ends the pass, uncaught.
+        said = f"ERROR: (gcloud.dns.record-sets) the record holds {ADDRESS}"
+        failing = {(verb, name): said for verb in ("update", "create") for name in (CANONICAL, self.NYTE)}
+        for mode, readable in self.CASES:
+            with self.subTest(mode=mode, readable=readable):
+                result, fake, out = self.back(mode, readable, failing=failing)
+                self.assertEqual(result.code, 1, result.log)
+                self.assertNotIn(CANONICAL, result.writes)
+                self.assertIn(f"reconcile: NYTE membership update failed: set_dns_ips({self.NYTE}) failed",
+                              result.log)
+                self.assertIn(f"RuntimeError: set_dns_ips({CANONICAL}) failed", result.log)
+                self.assertNotIn(ADDRESS, result.log + out)
+                self.assertIn(f"the record holds {'<balancer>' if readable else '<address>'}", result.log)
+                if not readable:
+                    self.assertIsNone(ANY_ADDRESS.search(result.log + out), result.log)
+
+    def test_set_balancer_mode_off_prints_no_address_and_is_never_refused(self) -> None:
+        # The mode workflow's first step with `off`, and its rollback's: the
+        # pass that follows is the one above. Its write's error carries what
+        # gcloud printed too.
+        said = f"ERROR: (gcloud.dns.record-sets) refused while the zone held {ADDRESS}"
+        for mode, readable in self.CASES:
+            for fails in (False, True):
+                with self.subTest(mode=mode, readable=readable, fails=fails):
+                    commands: list[list[str]] = []
+
+                    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                        commands.append(list(argv))
+                        return subprocess.CompletedProcess(argv, 1 if fails else 0, "", said if fails else "")
+
+                    fake = self.fake(readable)
+                    record = [{"name": reconciler.DRAIN_RECORD, "type": "TXT",
+                               "rrdatas": [f'"v3;balancer={mode}"']}]
+                    with contextlib.ExitStack() as stack:
+                        # What the run sets is put back after it, as run_reconcile does.
+                        stack.enter_context(mock.patch.object(
+                            reconciler, "_OBSERVED_BALANCER_MODE", reconciler._OBSERVED_BALANCER_MODE))
+                        stack.enter_context(fake.installed())
+                        stack.enter_context(mock.patch.object(
+                            sys, "argv", [str(base.SCRIPT), "--set-balancer-mode", "off"]))
+                        stack.enter_context(mock.patch.object(reconciler, "gcloud_json", return_value=record))
+                        stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
+                        out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                        err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                        try:
+                            code = as_the_process(reconciler.main)()
+                        except SystemExit as exc:
+                            code = exc.code
+                    printed = out.getvalue() + err.getvalue()
+                    self.assertNotIn(ADDRESS, printed)
+                    self.assertEqual(fake.calls, [("address",)])
+                    # Written whatever the address: the way back is never refused.
+                    self.assertEqual([argv[3:5] for argv in commands[:1]], [["update", reconciler.DRAIN_RECORD]])
+                    self.assertEqual(commands[0][commands[0].index("--rrdatas") + 1], '"v2"')
+                    if fails:
+                        self.assertEqual(code, 1, printed)
+                        self.assertIn(f"RuntimeError: set_dns_txt({reconciler.DRAIN_RECORD}) failed", printed)
+                        self.assertIn(f"the zone held {'<balancer>' if readable else '<address>'}", printed)
+                    else:
+                        self.assertEqual(code, 0, printed)
+                        self.assertIn(f"balancer setting: {mode} -> off", printed)
+                    if not readable:
+                        self.assertIsNone(ANY_ADDRESS.search(printed), printed)
+
+
+
+def printed(exc: BaseException) -> str:
+    """What Python prints for `exc`, chained exceptions and notes included."""
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+@contextlib.contextmanager
+def address_as_read(readable: bool):
+    """The run's start read the balancer's address, or could not."""
+    with mock.patch.object(reconciler, "_BALANCER_ADDRESS", ADDRESS if readable else None), \
+            mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", not readable):
+        yield
+
+
+class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
+    """Whatever Python prints for a failure main() does not catch, not only its
+    message: an error chained to it, a note, a cancellation or an exit raised
+    while an error that names the address was handled."""
+
+    ZONE = "quillrouter-com"
+    CNAME = {"name": MIRROR, "type": "CNAME", "ttl": 300, "rrdatas": ["cold.quillrouter.com."]}
+    SAID = f"DNS transaction for {MIRROR} failed: ERROR: (gcloud.dns.record-sets.transaction) {ADDRESS} rejected"
+
+    def promote(self, again: BaseException) -> BaseException:
+        """set_dns_ips promoting a CNAME: the transaction fails, quoting the
+        address, and the read after it, which looks for a concurrent
+        promotion, fails with `again`."""
+        reads = iter([self.CNAME, again])
+
+        def read(zone: str, record: str, kind: str) -> dict | None:
+            answer = next(reads)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        with mock.patch.object(reconciler, "current_dns_record", side_effect=read), \
+                mock.patch.object(reconciler, "replace_cname_with_ips", side_effect=RuntimeError(self.SAID)), \
+                self.assertRaises(BaseException) as raised:
+            reconciler._without_the_address(
+                lambda: reconciler.set_dns_ips(self.ZONE, MIRROR, [CENTRAL, ADDRESS]))
+        return raised.exception
+
+    def test_a_failure_chained_to_one_that_names_the_address_prints_no_address(self) -> None:
+        for readable in (True, False):
+            with self.subTest(readable=readable), address_as_read(readable):
+                again = RuntimeError("gcloud dns record-sets failed after 3 attempts: exit status 1")
+                raised = self.promote(again)
+                self.assertIs(type(raised), RuntimeError)
+                self.assertEqual(str(raised), str(again))
+                self.assertNotIn(ADDRESS, printed(raised))
+                self.assertIn("exit status 1", printed(raised))
+
+    def test_a_cancellation_while_such_a_failure_is_handled_prints_no_address(self) -> None:
+        # GitHub cancels a step with SIGINT: a KeyboardInterrupt, raised
+        # wherever the run is, here in the read after the failed transaction.
+        for readable in (True, False):
+            with self.subTest(readable=readable), address_as_read(readable):
+                raised = self.promote(KeyboardInterrupt())
+                self.assertIs(type(raised), KeyboardInterrupt)
+                self.assertNotIn(ADDRESS, printed(raised))
+
+    def test_an_exit_a_note_and_a_changed_drain_print_no_address_and_keep_their_kind(self) -> None:
+        def raised_while_handled(error: BaseException):
+            def run() -> None:
+                try:
+                    raise RuntimeError(self.SAID)
+                except RuntimeError:
+                    raise error
+            return run
+
+        for readable in (True, False):
+            redacted = "<balancer>" if readable else "<address>"
+            with self.subTest(readable=readable), address_as_read(readable):
+                with self.assertRaises(SystemExit) as exit_:
+                    reconciler._without_the_address(raised_while_handled(SystemExit(f"[FAIL] {ADDRESS} refused")))
+                self.assertEqual(exit_.exception.code, f"[FAIL] {redacted} refused")
+                # An exit keeps its status; Python prints nothing else of it.
+                with self.assertRaises(SystemExit) as exit_:
+                    reconciler._without_the_address(raised_while_handled(SystemExit(4)))
+                self.assertEqual(exit_.exception.code, 4)
+                self.assertNotIn(ADDRESS, printed(exit_.exception))
+                # A note alone: nothing else of the failure names the address.
+                noted = RuntimeError("the change was refused")
+                noted.add_note(f"while the record held {ADDRESS}")
+
+                def refused() -> None:
+                    raise noted
+
+                with self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(refused)
+                self.assertIsNone(noted.__context__)
+                self.assertNotIn(ADDRESS, printed(error.exception))
+                self.assertIn("the change was refused", printed(error.exception))
+                # main() still tells a changed drain from any other failure.
+                with self.assertRaises(reconciler.DrainsChangedError) as changed:
+                    reconciler._without_the_address(raised_while_handled(
+                        reconciler.DrainsChangedError("the drains changed during the pass")))
+                self.assertNotIn(ADDRESS, printed(changed.exception))
+
+    def test_a_failure_that_names_no_address_is_raised_as_it_was(self) -> None:
+        for readable in (True, False):
+            cause = ValueError("the zone answered 503")
+            failure = RuntimeError("gcloud dns record-sets failed after 3 attempts: exit status 1")
+
+            def run() -> None:
+                try:
+                    raise cause
+                except ValueError:
+                    raise failure
+
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(run)
+                self.assertIs(error.exception, failure)
+                self.assertIs(error.exception.__context__, cause)
+                # Its chain is printed with it, as Python would print it.
+                self.assertFalse(error.exception.__suppress_context__)
+                self.assertIn("the zone answered 503", printed(error.exception))
+
+    def test_a_kind_that_cannot_be_made_from_a_message_is_raised_as_a_runtime_error(self) -> None:
+        for readable in (True, False):
+            redacted = "<balancer>" if readable else "<address>"
+            failure = subprocess.CalledProcessError(
+                1, ["gcloud", "dns", "record-sets", "update", MIRROR, f"--rrdatas={CENTRAL},{ADDRESS}"])
+
+            def run() -> None:
+                raise failure
+
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(run)
+                self.assertIs(type(error.exception), RuntimeError)
+                self.assertIn(redacted, str(error.exception))
+                self.assertNotIn(ADDRESS, printed(error.exception))
+
+    def test_a_replacement_that_still_names_it_is_a_runtime_error(self) -> None:
+        class Computed(Exception):
+            def __str__(self) -> str:
+                return f"computed from {ADDRESS}"
+
+        def run() -> None:
+            raise Computed("x")
+
+        for readable in (True, False):
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(run)
+                self.assertIs(type(error.exception), RuntimeError)
+                self.assertNotIn(ADDRESS, printed(error.exception))
+
+    def test_a_failure_whose_own_text_fails_keeps_its_kind(self) -> None:
+        class Unprintable(Exception):
+            def __str__(self) -> str:
+                raise ValueError("no text")
+
+        def run() -> None:
+            try:
+                raise RuntimeError(self.SAID)
+            except RuntimeError:
+                raise Unprintable()
+
+        for readable in (True, False):
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(Unprintable) as error:
+                    reconciler._without_the_address(run)
+                self.assertNotIn(ADDRESS, printed(error.exception))
+
+    def test_an_error_cut_short_is_redacted_before_it_is_cut(self) -> None:
+        # Cut at 500 characters, an address across the cut would leave its
+        # first octets behind, which neither redaction matches.
+        long = "x" * 490 + ADDRESS + " and the rest"
+        partial = ADDRESS.rsplit(".", 1)[0]
+
+        def failed(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1, "", long)
+
+        writes = {
+            "a read": lambda: reconciler.gcloud_json(["dns", "record-sets", "list"]),
+            "a membership marker": lambda: reconciler.set_membership_marker(
+                "zone", "_membership.example.", '"t"', exists=True),
+            "a membership record": lambda: reconciler.reconcile_membership_record(
+                "zone", "members.example.", [CENTRAL], apply=True),
+        }
+        for readable in (True, False):
+            for name, write in writes.items():
+                with self.subTest(readable=readable, write=name), address_as_read(readable), \
+                        mock.patch.object(reconciler.subprocess, "run", side_effect=failed), \
+                        mock.patch.object(reconciler, "_sleep_bounded"), \
+                        mock.patch.object(reconciler, "_check_pinned_drains"), \
+                        mock.patch.object(reconciler, "current_dns_txt", return_value=['"t0"']), \
+                        mock.patch.object(reconciler, "current_dns_record", return_value=None), \
+                        mock.patch.object(reconciler, "replace_dns_record", side_effect=RuntimeError(long)), \
+                        contextlib.redirect_stderr(io.StringIO()) as log, \
+                        self.assertRaises(RuntimeError):
+                    write()
+                self.assertIn("error=" + "x" * 490 + "<", log.getvalue())
+                self.assertNotIn(partial, log.getvalue())
+
+
+def run_as_the_process(*arguments: str, **patches: object) -> tuple[object, str]:
+    """main() as the process runs it: its status, and what it printed.
+    `patches` replace the reconciler's functions (balancer.address for
+    `address`) with side effects."""
+    with contextlib.ExitStack() as stack:
+        # A state in which nothing is redacted, as an earlier run in this
+        # process could leave it: main() must not start in it.
+        stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS", None))
+        stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", False))
+        stack.enter_context(mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]))
+        for name, value in patches.items():
+            target = balancer if name == "address" else reconciler
+            stack.enter_context(mock.patch.object(target, name, side_effect=value))
+        out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        try:
+            code: object = as_the_process(reconciler.main)()
+        except SystemExit as exc:
+            code = exc.code
+    return code, out.getvalue() + err.getvalue()
+
+
+class BeforeTheReadNothingIsKnownTests(unittest.TestCase):
+    """Until a run has read the balancer's address, any address could be it:
+    what is printed or raised before the read (the lease) and during it is
+    redacted as if it could not be read."""
+
+    QUOTED = f"gcloud compute addresses describe failed after 1 attempts: ERROR: {ADDRESS} timed out"
+
+    def as_run(self, *arguments: str, **patches: object) -> tuple[object, str]:
+        return run_as_the_process(*arguments, **patches)
+
+    def test_a_cancellation_during_the_start_read_prints_no_address(self) -> None:
+        # GitHub cancels a step with SIGINT, wherever the run is: here while a
+        # failed read that quotes the address is handled.
+        def address(**bounds: object) -> str:
+            try:
+                raise balancer.Unreadable(self.QUOTED)
+            except balancer.Unreadable:
+                raise KeyboardInterrupt()
+
+        lease = lambda: contextlib.nullcontext(True)  # noqa: E731 - the lease, taken
+        for arguments in (("--set-balancer-mode", "off"), ("--apply",)):
+            with self.subTest(arguments=arguments):
+                code, out = self.as_run(*arguments, address=address, reconcile_singleflight=lease)
+                self.assertEqual(code, 130, out)
+                self.assertIn("KeyboardInterrupt", out)
+                self.assertNotIn(ADDRESS, out)
+
+    def test_the_lease_prints_and_raises_no_address(self) -> None:
+        # Taken before the read: its lines, and a failure raised while it is
+        # taken, are printed with every address redacted.
+        def skipped() -> None:
+            reconciler.log(f"reconcile: single-flight skip; owner=job state=running at {ADDRESS}")
+
+        code, out = self.as_run("--apply", acquire_reconcile_lease=skipped,
+                                address=AssertionError("read without the lease"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("single-flight skip", out)
+        self.assertIn("<address>", out)
+        self.assertNotIn(ADDRESS, out)
+        code, out = self.as_run("--apply", acquire_reconcile_lease=RuntimeError(f"lease write refused by {ADDRESS}"),
+                                address=AssertionError("read without the lease"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("lease write refused by <address>", out)
+        self.assertNotIn(ADDRESS, out)
+
+    def test_a_refused_argument_is_printed_redacted(self) -> None:
+        # argparse quotes the argument it refuses, and prints it itself,
+        # before anything is read.
+        lease = lambda: contextlib.nullcontext(True)  # noqa: E731 - the lease, taken
+        for arguments in (("--set-balancer-mode", ADDRESS), (ADDRESS,), ("--drain-origin", ADDRESS),
+                          ("--apply", f"--zone={ADDRESS}")):
+            with self.subTest(arguments=len(arguments)):
+                code, out = self.as_run(*arguments, address=AssertionError("read the address"),
+                                        reconcile_singleflight=lease)
+                self.assertEqual(code, 2, out)
+                self.assertIn("usage:", out)
+                self.assertIn("error:", out)
+                self.assertIn("<address>", out)
+                self.assertNotIn(ADDRESS, out)
+
+    def test_a_module_that_never_read_it_prints_no_address(self) -> None:
+        spec = importlib.util.spec_from_file_location("reconcile_enclave_dns_unread", base.SCRIPT)
+        assert spec is not None and spec.loader is not None
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        self.assertEqual(fresh._shown([ADDRESS, CENTRAL]), "<2 address(es)>")
+        self.assertEqual(fresh._redacted(f"rejected {ADDRESS}"), "rejected <address>")
+
+    # Every number read from the environment at import, before main().
+    NUMBER_SETTINGS = {
+        "QUILL_DNS_TTL": int, "QUILL_GCLOUD_ATTEMPTS": int, "QUILL_GCLOUD_TIMEOUT_SECONDS": float,
+        "QUILL_ATTESTATION_SAMPLES": int, "QUILL_ATTESTATION_TIMEOUT_SECONDS": float,
+        "QUILL_RECONCILE_LOCK_LEASE_SECONDS": float, "QUILL_RECONCILE_MIN_INTERVAL_SECONDS": float,
+        "QUILL_RECONCILE_FAILURE_COOLDOWN_SECONDS": float, "QUILL_MIN_HEALTHY": int,
+        "QUILL_MIN_HEALTHY_REGIONAL": int, "QUILL_ACCEPT_RECENT_RELEASE_DIGESTS": int, "QUILL_DRAIN_TTL": int,
+        "QUILL_BALANCER_DRAIN_SETTLE_SECONDS": float,
+    }
+
+    def test_a_setting_that_is_no_number_is_refused_without_its_value(self) -> None:
+        # Read at import, before main() redacts anything: the refusal names
+        # the setting, never its value, which could be an address.
+        for name, kind in self.NUMBER_SETTINGS.items():
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: ADDRESS}):
+                spec = importlib.util.spec_from_file_location("reconcile_enclave_dns_refused", base.SCRIPT)
+                assert spec is not None and spec.loader is not None
+                fresh = importlib.util.module_from_spec(spec)
+                with self.assertRaises(ValueError) as refused:
+                    spec.loader.exec_module(fresh)
+                self.assertNotIn(ADDRESS, printed(refused.exception))
+                self.assertEqual(str(refused.exception),
+                                 f"{name} must be {'an integer' if kind is int else 'a number'}")
+        # As the process prints it. --help reads and changes nothing, should
+        # the setting ever be taken.
+        completed = subprocess.run(  # noqa: S603 - this interpreter, the script under test
+            [sys.executable, str(base.SCRIPT), "--help"], capture_output=True, text=True, timeout=120,
+            check=False, env={**os.environ, "QUILL_DNS_TTL": ADDRESS, "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        self.assertIn("ValueError: QUILL_DNS_TTL must be an integer", completed.stderr)
+        self.assertNotIn(ADDRESS, completed.stdout + completed.stderr)
+
+    def test_every_number_setting_is_read_without_its_value_in_a_refusal(self) -> None:
+        source = base.SCRIPT.read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"\b(?:int|float)\(\s*os\.environ", source))
+        read = dict(re.findall(r'_setting\(\s*"([A-Z_]+)",\s*"[^"]*",\s*(int|float)\)', source))
+        self.assertEqual(read, {name: kind.__name__ for name, kind in self.NUMBER_SETTINGS.items()})
+
+
+def interrupted_in_a_handler(address: str) -> KeyboardInterrupt:
+    """A cancellation raised inside one of the check's own handlers, as
+    traceback's are while a __str__ that failed is handled: chained to what
+    it handled, here an error that quotes the address."""
+    interrupt = KeyboardInterrupt()
+    interrupt.__context__ = RuntimeError(f"str() failed for {address}")
+    return interrupt
+
+
+# What the check of a stopped run can fail with.
+FAILURES_OF_THE_CHECK = {
+    "an interrupt": lambda address: KeyboardInterrupt(),
+    "an interrupt in a handler": interrupted_in_a_handler,
+    "an error": lambda address: RuntimeError("the check failed"),
+}
+
+
+@contextlib.contextmanager
+def check_fails(at: str, failure: BaseException):
+    """The check of what stops a run fails with `failure`: its formatting of
+    the stopped failure ("the failure"), of the replacement made for it ("its
+    replacement"), or its redaction of a traceback ("the redaction"). Yields
+    a list that holds True once it has failed."""
+    failed: list[bool] = []
+    formatted, redacted = reconciler._printed, reconciler._redacted
+    calls = {"count": 0}
+
+    def formats(exc: BaseException) -> str:
+        calls["count"] += 1
+        if (at, calls["count"]) in (("the failure", 1), ("its replacement", 2)):
+            failed.append(True)
+            raise failure
+        return formatted(exc)
+
+    def redacts(text: str) -> str:
+        if at == "the redaction" and "Traceback (most recent call last)" in text:
+            failed.append(True)
+            raise failure
+        return redacted(text)
+
+    with mock.patch.object(reconciler, "_printed", side_effect=formats), \
+            mock.patch.object(reconciler, "_redacted", side_effect=redacts):
+        yield failed
+
+
+class AFailedCheckPrintsNoAddressTests(unittest.TestCase):
+    """_without_the_address checks what stops a run for the address by
+    formatting its traceback (_printed) and redacting that (_redacted). The
+    check runs with nothing being handled, and a cancellation or an error
+    that it raises is not what is raised: one of the stopped failure's broad
+    kind, that carries nothing, is (_value_free)."""
+
+    QUOTED = BeforeTheReadNothingIsKnownTests.QUOTED
+
+    def stopped_by(self, then: BaseException):
+        """The start read, failing with an error that quotes the address and
+        stopped by `then` while that error is handled."""
+        def address(**bounds: object) -> str:
+            try:
+                raise balancer.Unreadable(self.QUOTED)
+            except balancer.Unreadable:
+                raise then
+        return address
+
+    def test_a_cancellation_or_an_error_in_the_check_prints_no_address(self) -> None:
+        lease = lambda: contextlib.nullcontext(True)  # noqa: E731 - the lease, taken
+        runs = {
+            # Raised to main()'s own check: the lease, refused quoting it.
+            "a refused lease": (lambda: (("--apply",), {
+                "acquire_reconcile_lease": RuntimeError(f"lease write refused by {ADDRESS}"),
+                "address": AssertionError("read without the lease")}), 1),
+            # Raised to the pass's check, inside the lease: a cancelled read.
+            "a cancelled read": (lambda: (("--apply",), {
+                "address": self.stopped_by(KeyboardInterrupt()), "reconcile_singleflight": lease}), 130),
+            # The way back, stopped by an exit with a status.
+            "an exit during the read": (lambda: (("--set-balancer-mode", "off"), {
+                "address": self.stopped_by(SystemExit(4))}), 4),
+        }
+        for run, (setup, status) in runs.items():
+            for at in ("the failure", "its replacement", "the redaction"):
+                for kind, failure_of in FAILURES_OF_THE_CHECK.items():
+                    with self.subTest(run=run, at=at, failure=kind):
+                        failure = failure_of(ADDRESS)
+                        arguments, patches = setup()
+                        with check_fails(at, failure) as failed:
+                            code, out = run_as_the_process(*arguments, **patches)
+                        self.assertTrue(failed)
+                        self.assertNotIn(ADDRESS, out)
+                        self.assertNotIn("the check failed", out)
+                        self.assertEqual(code, 130 if isinstance(failure, KeyboardInterrupt) else status, out)
+                        if status == 1 and not isinstance(failure, KeyboardInterrupt):
+                            self.assertIn(f"RuntimeError: {reconciler.UNCHECKED_FAILURE}", out)
+
+    def test_a_changed_drain_whose_check_failed_is_still_one(self) -> None:
+        # main() still tells it, and ends the run as a failure.
+        def run() -> None:
+            raise reconciler.DrainsChangedError(f"the drains changed while {ADDRESS} was written")
+
+        for at in ("the failure", "its replacement", "the redaction"):
+            with self.subTest(at=at):
+                with address_as_read(False), check_fails(at, RuntimeError("the check failed")) as failed, \
+                        self.assertRaises(reconciler.DrainsChangedError) as changed:
+                    reconciler._without_the_address(run)
+                self.assertTrue(failed)
+                self.assertEqual(str(changed.exception), reconciler.UNCHECKED_FAILURE)
+                self.assertNotIn(ADDRESS, printed(changed.exception))
+                self.assertNotIn("the check failed", printed(changed.exception))
+
+    def test_what_is_raised_in_place_keeps_only_the_kind(self) -> None:
+        free = reconciler._value_free
+        for code, kept in ((None, None), (3, 3), (f"[FAIL] {ADDRESS} refused", reconciler.UNCHECKED_FAILURE)):
+            with self.subTest(code=type(code).__name__):
+                replaced = free(SystemExit(code), RuntimeError("the check failed"))
+                self.assertIs(type(replaced), SystemExit)
+                self.assertEqual(replaced.code, kept)
+        self.assertIs(type(free(ValueError(ADDRESS), KeyboardInterrupt())), KeyboardInterrupt)
+        self.assertEqual(str(free(KeyboardInterrupt(ADDRESS), RuntimeError(ADDRESS))), "")
+        self.assertIs(type(free(KeyboardInterrupt(ADDRESS), RuntimeError(ADDRESS))), KeyboardInterrupt)
+        self.assertIs(type(free(ValueError(ADDRESS), RuntimeError(ADDRESS))), RuntimeError)
+        self.assertEqual(str(free(ValueError(ADDRESS), RuntimeError(ADDRESS))), reconciler.UNCHECKED_FAILURE)
+
+
+class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
+    """The start of every run reads the balancer's address for redaction: one
+    attempt, within REDACTION_READ_SECONDS, and never a refusal. A pass that
+    may publish it reuses that read, and reads again, with the full retries,
+    only if it failed; nothing waits out the same failure twice in a run."""
+
+    def test_the_start_reads_once_briefly_and_a_publishing_pass_reuses_it(self) -> None:
+        fake = Balancer()
+        with mock.patch.object(balancer, "_monotonic", return_value=1000.0):
+            result = run_pass("mixed", fake)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, ADDRESS]))
+        self.assertEqual(fake.calls.count(("address",)), 1)
+        self.assertEqual(fake.address_bounds, [
+            {"attempts": 1, "deadline": 1000.0 + reconciler.REDACTION_READ_SECONDS}])
+        self.assertLessEqual(reconciler.REDACTION_READ_SECONDS, 10.0)
+        self.assertNotIn(ADDRESS, result.log)
+
+    def test_a_start_that_could_not_read_it_is_followed_by_one_full_read(self) -> None:
+        fake = Balancer()
+        fake.address = [balancer.Unreadable("gcloud compute addresses describe failed after 1 attempts"), ADDRESS]
+        result = run_pass("mixed", fake)
+        self.assertEqual(result.code, 0, result.log)
+        # Published: the second read, with every retry, found it.
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, ADDRESS]))
+        self.assertEqual([sorted(bounds) for bounds in fake.address_bounds], [["attempts", "deadline"], []])
+        self.assertNotIn(ADDRESS, result.log)
+        # Known now, it is redacted, not counted.
+        canonical = [line for line in result.log.splitlines() if line.startswith(f"reconcile: canonical {CANONICAL} ")]
+        self.assertTrue(canonical, result.log)
+        self.assertIn("<balancer>", canonical[0])
+        self.assertNotIn("address(es)", canonical[0])
+
+    def test_below_the_floor_a_failed_read_is_not_waited_out_again(self) -> None:
+        fake = Balancer()
+        fake.address = balancer.Unreadable("gcloud compute addresses describe failed after 3 attempts")
+        result = run_pass("mixed", fake, unhealthy=(EAST,))
+        self.assertTrue(str(result.code).startswith("[FAIL] only 1 healthy"), result.log)
+        # The start's one attempt, the pass's full read, and no third.
+        self.assertEqual(fake.calls.count(("address",)), 2)
+        self.assertIn("the last-good records were not checked for the balancer's address", result.log)
+
+    def test_below_the_floor_an_unread_address_reads_no_record(self) -> None:
+        publisher = types.SimpleNamespace(verdict=types.SimpleNamespace(address=None))
+        with mock.patch.object(reconciler, "current_dns_record") as read, \
+                mock.patch.object(reconciler, "set_dns_ips") as write, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            reconciler.withdraw_balancer_below_the_floor(publisher, apply=True)
+        read.assert_not_called()
+        write.assert_not_called()
+        self.assertIn("the last-good records were not checked for the balancer's address", log.getvalue())
+
+    def test_no_failure_to_read_it_refuses_the_way_back(self) -> None:
+        # Whatever reading it raises, a RuntimeError included, `off` is written.
+        for failure in (RecursionError("maximum recursion depth exceeded"), ValueError("no address"),
+                        balancer.DeadlineReached("reached its deadline"), OSError("gcloud not found")):
+            with self.subTest(failure=type(failure).__name__):
+                fake = Balancer()
+                fake.address = failure
+                commands: list[list[str]] = []
+
+                def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                    commands.append(list(argv))
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+
+                record = [{"name": reconciler.DRAIN_RECORD, "type": "TXT", "rrdatas": ['"v3;balancer=only"']}]
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(
+                        reconciler, "_OBSERVED_BALANCER_MODE", reconciler._OBSERVED_BALANCER_MODE))
+                    stack.enter_context(fake.installed())
+                    stack.enter_context(mock.patch.object(
+                        sys, "argv", [str(base.SCRIPT), "--set-balancer-mode", "off"]))
+                    stack.enter_context(mock.patch.object(reconciler, "gcloud_json", return_value=record))
+                    stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    log = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                    code = reconciler.main()
+                self.assertEqual(code, 0, log.getvalue())
+                self.assertEqual(commands[0][commands[0].index("--rrdatas") + 1], '"v2"')
+                self.assertIn("the balancer's address could not be read", log.getvalue())
+
+    def test_flags_that_do_not_go_together_are_refused_before_anything_is_read(self) -> None:
+        for arguments in (("--regions-only",), ("--github-run-id", "7"), ("--drain-origin", "rollout"),
+                          ("--set-drain-region", "us-east4", "--drain-origin", "rollout"),
+                          ("--set-drain-region", "us-east4", "--github-run-id", "7"),
+                          ("--clear-drain-region", "us-east4", "--github-run-id", "7"),
+                          ("--list-drain-regions", "--drain-origin", "rollout"),
+                          ("--set-drain-region", "us-east4", "--regions-only"),
+                          ("--clear-drain-region", "us-east4", "--regions-only"),
+                          ("--set-balancer-mode", "on")):
+            with self.subTest(arguments=arguments), base.balancer_address_unread(), \
+                    mock.patch.object(balancer, "address") as read, \
+                    mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as refused:
+                reconciler._main_unlocked()
+            self.assertEqual(refused.exception.code, 2)
+            read.assert_not_called()
 
 
 # Code from before the balancer, as the real script ----------------------------
@@ -1844,6 +3038,26 @@ class WiringTests(unittest.TestCase):
                         "bash tools/tests/test-gcp-mig-autoscaler.sh"):
             self.assertIn(f"          {command}\n", ci)
 
+    def test_the_verifier_contract_runs_where_the_verifier_is_installed(self) -> None:
+        # It loads the verifier, which needs the locked attestation
+        # dependencies: ci.yml installs them, in the same job, before the
+        # step that runs it. The deploy workflows' test jobs use the runner's
+        # own Python, so this file stays out of them, and the suites they run
+        # load no verifier.
+        ci = self.workflow("ci.yml")
+        command = "          python3 tools/test_reconcile_verifier_contract.py\n"
+        self.assertEqual(ci.count(command), 1)
+        install = ci.index("      - name: Install locked attestation dependencies in isolation\n")
+        self.assertIn("--require-hashes -r \"$RUNNER_TEMP/attestation-requirements.txt\"", ci[install:])
+        self.assertLess(install, ci.index(command))
+        jobs = [match.start() for match in re.finditer(r"^  [\w-]+:\n", ci, re.MULTILINE)]
+        self.assertEqual(max(job for job in jobs if job < install),
+                         max(job for job in jobs if job < ci.index(command)))
+        for workflow in ("deploy-enclave-gcp.yml", "deploy-enclave-dns-reconciler.yml"):
+            self.assertNotIn("test_reconcile_verifier_contract", self.workflow(workflow))
+        for suite in ("test_reconcile_balancer.py", "test_reconcile_enclave_dns.py", "test_gcp_gateway_balancer.py"):
+            self.assertNotRegex((ROOT / "tools" / suite).read_text(), r"(?m)^(import|from) test_verify_attestation")
+
     def test_the_standing_probe_is_the_last_step_of_the_five_minute_workflow(self) -> None:
         scheduled = self.workflow("reconcile-enclave-dns.yml")
         step = ("      - name: Check the gateway load balancer's path\n"
@@ -1854,19 +3068,16 @@ class WiringTests(unittest.TestCase):
                       scheduled)
         self.assertNotIn("continue-on-error", scheduled)
 
-    def test_the_mode_workflow_cannot_set_only_and_cannot_run_beside_a_rollout(self) -> None:
+    def test_the_mode_workflow_sets_every_value_alike_and_cannot_run_beside_a_rollout(self) -> None:
         mode = self.workflow("set-gateway-balancer-mode.yml")
         self.assertIn("concurrency:\n  group: deploy-enclave-gcp\n  cancel-in-progress: false\n", mode)
         self.assertIn('        options: ["off", "mixed", "only"]\n', mode)
-        refuse = mode.index("      - name: Refuse only\n        if: ${{ inputs.mode == 'only' }}\n")
-        block = mode[refuse:mode.index("\n\n", refuse)]
-        self.assertIn("          exit 1", block)
-        self.assertIn("receipt keys from one target per address", block)
-        self.assertIn("no region can be tested through the balancer", block)
-        # Before any identity is taken, and nothing can skip or soften it.
-        self.assertLess(refuse, mode.index("Authenticate to GCP via WIF"))
+        # `only` takes the path `mixed` does: no step of its own, no condition
+        # on it but the revert's (which skips `off`), and no override.
+        self.assertNotIn("Refuse only", mode)
+        self.assertNotIn("inputs.mode == 'only'", mode)
+        self.assertNotIn("inputs.mode == 'mixed'", mode)
         self.assertNotIn("continue-on-error", mode)
-        # The override that the flag would need is never passed.
         self.assertNotIn("override", mode)
         self.assertEqual(mode.count('--set-balancer-mode "${MODE}"'), 1)
         self.assertEqual(mode.count("reconcile-enclave-dns.py --set-balancer-mode off"), 1)
@@ -1882,10 +3093,10 @@ class WiringTests(unittest.TestCase):
         # the job's limit cannot end the run before that last step has run.
         steps = re.findall(r"^      - (?:name|uses): .*\n(?:(?!      - )(?:.*\n))*", mode, re.MULTILINE)
         limits = [re.findall(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE) for step in steps]
-        self.assertEqual(len(steps), 10)
+        self.assertEqual(len(steps), 9)
         self.assertTrue(all(len(limit) == 1 for limit in limits), limits)
         total = sum(int(limit[0]) for limit in limits)
-        self.assertEqual(total, 41)
+        self.assertEqual(total, 40)
         job_limit = re.findall(r"^    timeout-minutes: (\d+)$", mode, re.MULTILINE)
         self.assertEqual(len(job_limit), 1)
         self.assertGreater(int(job_limit[0]), total)
@@ -1894,14 +3105,18 @@ class WiringTests(unittest.TestCase):
                      "QUILL_API_HOST: api.trustedrouter.com", "QUILL_DNS_ZONE: trustedrouter-com"):
             self.assertIn(line, mode)
 
-    def test_no_workflow_or_tool_spells_the_override_but_the_reconciler_and_its_docs(self) -> None:
+    def test_no_workflow_or_tool_spells_the_old_override(self) -> None:
+        # The flag that overrode the refusal of `only` went with it. Nothing
+        # may pass it, and nothing may bring the refusal back by its name.
+        override = "--override-" + "only-blockers"
         spelled = sorted(
             str(path.relative_to(ROOT))
-            for folder in (".github", "tools") for path in (ROOT / folder).rglob("*")
-            if path.is_file() and path.suffix in {".yml", ".sh", ".py"}
-            and "testdata" not in path.parts and "--override-only-blockers" in path.read_text(errors="replace"))
-        self.assertEqual(spelled, ["tools/check_balancer_mutations.py", "tools/reconcile-enclave-dns.py",
-                                   "tools/test_reconcile_balancer.py"])
+            for folder in (".github", "tools", "docs") for path in (ROOT / folder).rglob("*")
+            if path.is_file() and path.suffix in {".yml", ".sh", ".py", ".md"}
+            and "testdata" not in path.parts
+            and (override in path.read_text(errors="replace")
+                 or "ONLY_" + "BLOCKERS" in path.read_text(errors="replace")))
+        self.assertEqual(spelled, [])
 
 
 if __name__ == "__main__":

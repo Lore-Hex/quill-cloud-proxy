@@ -176,6 +176,7 @@ ENV QUILL_INCEPTION_SECRET=trustedrouter-inception-api-key
 ENV QUILL_INCEPTRON_SECRET=trustedrouter-inceptron-api-key
 ENV QUILL_IO_NET_SECRET=trustedrouter-io-net-api-key
 ENV QUILL_JINA_SECRET=trustedrouter-jina-api-key
+ENV QUILL_JUICE_SECRET=trustedrouter-juice-api-key
 ENV QUILL_KEEPALIVE=on
 ENV QUILL_KIMI_SECRET=trustedrouter-kimi-api-key
 ENV QUILL_KLING_SECRET=trustedrouter-kling-api-key

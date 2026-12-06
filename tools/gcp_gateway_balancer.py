@@ -7,8 +7,9 @@ quill-router docs/design/gateway-load-balancer.md). It relays TCP: TLS still
 ends inside the measured workload and the balancer holds no key. Whether any
 API name resolves to it is the DNS reconciler's setting
 (tools/reconcile-enclave-dns.py), which is `off` unless an operator changes
-it. With `off` no name points at the balancer and nothing here is called by a
-reconcile pass.
+it. With `off` no name points at the balancer, and a reconcile run calls
+nothing here but address, so that it can redact it, and instances_leaving,
+for its membership records alone.
 
 This module holds every read of the balancer (its health check included), the
 one read of the gateway groups a pass needs beside it (which instances a group is removing), the two
@@ -27,11 +28,13 @@ import argparse
 import http.client
 import json
 import os
+import queue
 import re
 import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -106,6 +109,10 @@ class Unreadable(Exception):
     """A fact about the balancer could not be read. Never taken as good news."""
 
 
+class DeadlineReached(Unreadable):
+    """A read given a deadline (gcloud_json) could not finish before it."""
+
+
 class Refused(Exception):
     """A fact about the balancer was read and does not allow what was asked."""
 
@@ -139,18 +146,29 @@ def _run(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]
     )
 
 
-def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
+def gcloud_json(
+    args: list[str], *, attempts: int = READ_ATTEMPTS, deadline: float | None = None
+) -> object:
     """One read-only gcloud command, with bounded retries, as parsed JSON.
 
     The error never carries gcloud's output: an answer about the address
-    resource would carry the address.
+    resource would carry the address. With `deadline` (_monotonic), no
+    attempt starts after it, and neither an attempt nor a backoff runs past
+    it: the read then fails with DeadlineReached, an Unreadable that says
+    the deadline cut it short.
     """
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     described = "gcloud " + " ".join(args[:3])
     last = "no attempt was made"
     for attempt in range(1, attempts + 1):
+        timeout = READ_TIMEOUT_SECONDS
+        if deadline is not None:
+            left = deadline - _monotonic()
+            if left <= 0:
+                raise DeadlineReached(f"{described} reached its deadline after {attempt - 1} attempts ({last})")
+            timeout = min(timeout, left)
         try:
-            result = _run(command, READ_TIMEOUT_SECONDS)
+            result = _run(command, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             last = type(exc).__name__
         else:
@@ -162,6 +180,8 @@ def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
             else:
                 last = f"exit status {result.returncode}"
         if attempt < attempts:
+            if deadline is not None and _monotonic() + attempt >= deadline:
+                raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")
             _sleep(float(attempt))
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
@@ -223,9 +243,14 @@ def current_mode() -> str:
 # Reads -------------------------------------------------------------------
 
 
-def address() -> str:
-    """The balancer's address, by resource name. Never print the result."""
-    described = gcloud_json(["compute", "addresses", "describe", ADDRESS, "--global"])
+def address(*, attempts: int = READ_ATTEMPTS, deadline: float | None = None) -> str:
+    """The balancer's address, by resource name. Never print the result.
+
+    `attempts` and `deadline` bound the read as in gcloud_json."""
+    described = gcloud_json(
+        ["compute", "addresses", "describe", ADDRESS, "--global"],
+        attempts=attempts, deadline=deadline,
+    )
     value = described.get("address") if isinstance(described, dict) else None
     if not isinstance(value, str):
         raise Unreadable(f"address resource {ADDRESS} has no address")
@@ -341,19 +366,22 @@ def health_check_requires_readiness(service: dict) -> bool:
     )
 
 
-def instances_leaving(groups: dict[str, str]) -> set[str]:
+def instances_leaving(groups: dict[str, str], *, deadline: float | None = None) -> set[str]:
     """Names of the instances that these groups are deleting or abandoning.
 
     `groups` is region -> managed instance group. One read per group. An
     instance under one of LEAVING_ACTIONS takes no new balancer connection
     and is about to stop answering on its own address. Raises Unreadable if
     a group cannot be read, or names an instance or an action it cannot be
-    understood to: no answer is taken as "nothing is leaving".
+    understood to: no answer is taken as "nothing is leaving". With
+    `deadline`, every read is bounded by it (gcloud_json), and one it cuts
+    short raises DeadlineReached.
     """
     leaving: set[str] = set()
     for region, group in sorted(groups.items()):
         listed = gcloud_json(
-            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region]
+            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],
+            deadline=deadline,
         )
         if listed is None:
             listed = []
@@ -426,27 +454,38 @@ def _access_token() -> str:
 
 
 CAPABLE_LISTING_READ_BYTES = 65536
+# The most one answer of the tag listing may hold. A page of 1000 tags is a
+# few hundred kilobytes, so this bounds a runaway answer, not a real one.
+CAPABLE_LISTING_MAX_BYTES = 4 * 1024 * 1024
 
 
-def _get_json(url: str, token: str, deadline: float) -> object:
-    """GET a JSON answer that must be whole by `deadline` (a _monotonic time).
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is an HTTPError, never followed: the listing is read from
+    the API's own address or not at all."""
 
-    urlopen's timeout bounds each socket operation, not the answer, so the
-    body is read one receive at a time (read1) and the deadline is checked
-    between them: an answer that trickles in is a TimeoutError, not a read
-    without end, and one cut short is an IncompleteRead. Name resolution is the resolver's to bound. The token is an
-    unredirected header, so a redirect never carries it to another host.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "a redirect is refused", headers, fp)
+
+
+def _read_answer(url: str, token: str, deadline: float, timeout: float) -> bytes:
+    """The body of one GET, at most CAPABLE_LISTING_MAX_BYTES, on the worker
+    thread of _get_json.
+
+    The body is read one receive at a time (read1), and both the size and
+    the deadline are checked between receives: a body past the cap is a
+    ValueError, and one cut short of its Content-Length an IncompleteRead.
+    A redirect is an HTTPError. The token is an unredirected header as well.
     """
-    left = deadline - _monotonic()
-    if left <= 0:
-        raise TimeoutError("the tag listing ran past its deadline")
     request = urllib.request.Request(url)
     request.add_unredirected_header("Authorization", f"Bearer {token}")
+    opener = urllib.request.build_opener(_RefuseRedirects)
     try:
-        with urllib.request.urlopen(request, timeout=left) as response:
+        with opener.open(request, timeout=timeout) as response:
             body = bytearray()
             while chunk := response.read1(CAPABLE_LISTING_READ_BYTES):
                 body += chunk
+                if len(body) > CAPABLE_LISTING_MAX_BYTES:
+                    raise ValueError(f"the tag listing's answer is over {CAPABLE_LISTING_MAX_BYTES} bytes")
                 if _monotonic() >= deadline:
                     raise TimeoutError("the tag listing ran past its deadline")
             # read1, unlike read, ends quietly where a body stops short of
@@ -456,7 +495,47 @@ def _get_json(url: str, token: str, deadline: float) -> object:
     except urllib.error.HTTPError as exc:
         exc.close()  # an error status's body is not read
         raise
-    return json.loads(bytes(body))
+    return bytes(body)
+
+
+def _get_json(url: str, token: str, deadline: float) -> object:
+    """GET a JSON answer: returned, or raised, by `deadline` (a _monotonic time).
+
+    urlopen's timeout bounds each socket operation, not the request: a
+    status line or headers sent a little at a time hold it as long as the
+    server likes. So the request runs on a worker thread (_read_answer) and
+    this call waits for it only until the deadline, then raises TimeoutError
+    whatever the request is doing: resolving the name, connecting, the TLS
+    handshake, sending, or reading the status line, the headers or the body.
+    The worker is left behind, not stopped: it changes nothing, its answer
+    is dropped, and it is a daemon thread, so it never keeps the process
+    alive. It ends when a socket operation times out (every operation is
+    given the time that was left when the request began), at its next check
+    between body receives, or when the answer ends; a server that goes on
+    sending its status line or headers, or a name that does not resolve,
+    keeps it longer. The JSON is decoded here, on the caller's thread.
+    """
+    left = deadline - _monotonic()
+    if left <= 0:
+        raise TimeoutError("the tag listing ran past its deadline")
+    outcome: queue.SimpleQueue[tuple[bool, object]] = queue.SimpleQueue()
+
+    def fetch() -> None:
+        try:
+            outcome.put((True, _read_answer(url, token, deadline, left)))
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller, which raises it
+            outcome.put((False, exc))
+
+    threading.Thread(target=fetch, name="capability-tag-listing", daemon=True).start()
+    try:
+        ok, value = outcome.get(timeout=left)
+    except queue.Empty:
+        raise TimeoutError("the tag listing ran past its deadline") from None
+    if not ok:
+        assert isinstance(value, BaseException)
+        raise value
+    assert isinstance(value, bytes)
+    return json.loads(value)
 
 
 def _capability_tag_digests() -> set[str]:
@@ -468,7 +547,7 @@ def _capability_tag_digests() -> set[str]:
     name (a trailing `*`) answers with only the capability tags.
 
     The whole listing, every page, must be read within READ_TIMEOUT_SECONDS
-    of the token, as one read must (_get_json checks it between receives). A
+    of the token, as one read must (_get_json returns or raises by then). A
     tag whose version is not a digest of this very package is left out, as
     is one whose name matches the filter only when case is ignored (the
     API's filter ignores case): either can only make fewer images capable,

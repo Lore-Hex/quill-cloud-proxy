@@ -148,10 +148,11 @@ func TestMultiInvokeEmbeddingDispatch(t *testing.T) {
 	m := &multiClient{
 		direct:         map[string]*openAICompatibleClient{"jina": stub("jina")},
 		voyage:         stub("voyage"),
+		mistral:        stub("mistral"),
 		deepinfra:      stub("deepinfra"),
 		googleAIStudio: stub("google-ai-studio"),
 	}
-	for _, prov := range []string{"jina", "voyage", "deepinfra", "google-ai-studio", "gemini"} {
+	for _, prov := range []string{"jina", "voyage", "deepinfra", "mistral", "google-ai-studio", "gemini"} {
 		resp, err := m.InvokeEmbedding(context.Background(), &qtypes.EmbeddingRequest{Model: "x/y", Input: "hi"}, InvokeOptions{Provider: prov})
 		if err != nil {
 			t.Errorf("%s dispatch: %v", prov, err)
@@ -163,6 +164,24 @@ func TestMultiInvokeEmbeddingDispatch(t *testing.T) {
 	}
 	if _, err := m.InvokeEmbedding(context.Background(), &qtypes.EmbeddingRequest{Model: "google/gemini-embedding-001", Input: "hi"}, InvokeOptions{Provider: "google-vertex"}); err == nil {
 		t.Fatal("Vertex embeddings must fail until the native adapter is implemented")
+	}
+}
+
+func TestMistralEmbeddingDimensionsAndEncoding(t *testing.T) {
+	n := 256
+	req := &qtypes.EmbeddingRequest{Model: "mistralai/codestral-embed", Input: "test", EncodingFormat: "base64", Dimensions: &n}
+	for _, p := range []string{"mistral", "openai"} {
+		body, err := openAICompatibleEmbeddingWirePayload(p, req, "codestral-embed-2505")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, absent := "dimensions", "output_dimension"
+		if p == "mistral" {
+			want, absent = absent, want
+		}
+		if body[want] != n || body[absent] != nil || body["encoding_format"] != "base64" || body["model"] != "codestral-embed-2505" {
+			t.Fatalf("incorrect %s embedding request: %v", p, body)
+		}
 	}
 }
 

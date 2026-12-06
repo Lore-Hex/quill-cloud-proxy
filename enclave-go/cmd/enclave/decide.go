@@ -394,6 +394,16 @@ func serveDecide(
 	serveNativeDecide(ctx, conn, br, &req, specs, native, chatAttribution, trGateway, trEnabled, bearer, secretCache, idempotencyKey, requestLogID)
 }
 
+func exactGoogleDecisionRoute(options []llm.InvokeOptions) bool {
+	if len(options) != 1 {
+		return false
+	}
+	o := options[0]
+	return o.Model == "google/gemini-decision-1" && o.Provider == "google-ai-studio" &&
+		o.UpstreamModel == "gemini-decision-1" && o.EndpointID == o.Model+"@google-ai-studio/prepaid" &&
+		o.UsageType == "Credits" && o.ProviderAPIKey == ""
+}
+
 func serveHostedDecide(
 	ctx context.Context,
 	conn io.Writer,
@@ -467,6 +477,11 @@ func serveHostedDecide(
 	// to the next host on ANY upstream failure can neither duplicate output nor
 	// double-bill. Settlement names whichever host actually served.
 	candidates := invokeOptions
+	if publicModel == "google/gemini-decision-1" && !exactGoogleDecisionRoute(candidates) {
+		refund(503, "decision_route_unavailable")
+		writeError(conn, 503, "no eligible Google Decisions route")
+		return
+	}
 	if len(candidates) == 0 {
 		candidates = []llm.InvokeOptions{{}}
 	}

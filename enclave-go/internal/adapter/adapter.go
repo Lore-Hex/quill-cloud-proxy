@@ -847,6 +847,41 @@ type StreamControl struct {
 	// Opt-in: the chat usage chunk reports cache writes as
 	// prompt_tokens_details.cache_write_tokens (see AddCacheWriteTokens).
 	ExposeCacheWriteTokens bool
+	// HideUpstreamIdentity is for routes that hide what serves them. The
+	// stream publishes NeutralServiceTier in place of the provider's service
+	// tier, and none of a provider's own extensions: no search result's
+	// source, the provider's label for it, and no routing decision, which
+	// only one provider sends. The StreamResult keeps the provider's values.
+	HideUpstreamIdentity bool
+}
+
+// publicServiceTier is the service tier a chat or Responses stream shows.
+func (control *StreamControl) publicServiceTier(reported string) string {
+	if control.hidesUpstreamIdentity() {
+		return NeutralServiceTier(reported, false)
+	}
+	return reported
+}
+
+// hidesUpstreamIdentity reports whether the stream is for a route that hides
+// what serves it.
+func (control *StreamControl) hidesUpstreamIdentity() bool {
+	return control != nil && control.HideUpstreamIdentity
+}
+
+// WithoutProviderSource is results without the source each names, a
+// provider's own label for where a result came from, for a route that hides
+// what serves it.
+func WithoutProviderSource(results []types.ProviderSearchResult) []types.ProviderSearchResult {
+	if results == nil {
+		return nil
+	}
+	out := make([]types.ProviderSearchResult, len(results))
+	for i, result := range results {
+		result.Source = ""
+		out[i] = result
+	}
+	return out
 }
 
 type StreamTerminal struct {
@@ -978,8 +1013,12 @@ func TransformStreamCaptureControlled(
 			if err := sendRole(); err != nil {
 				return StreamResult{}, err
 			}
+			published := searchResults
+			if control.hidesUpstreamIdentity() {
+				published = WithoutProviderSource(searchResults)
+			}
 			if err := writeProviderProvenanceChunk(
-				w, requestID, model, created, captured.String(), citations, searchResults,
+				w, requestID, model, created, captured.String(), citations, published,
 			); err != nil {
 				return StreamResult{}, err
 			}
@@ -1008,7 +1047,7 @@ func TransformStreamCaptureControlled(
 		}
 		usageFields := map[string]any{}
 		emit := func() error {
-			if decision != nil {
+			if decision != nil && !control.hidesUpstreamIdentity() {
 				if err := writeDecisionChunk(w, requestID, model, created, decision); err != nil {
 					return err
 				}
@@ -1030,7 +1069,14 @@ func TransformStreamCaptureControlled(
 				return err
 			}
 			if emitUsageChunk && (usage != nil || len(usageFields) > 0) {
-				if err := writeUsageChunk(w, requestID, model, created, usage, usageFields, control != nil && control.ExposeCacheWriteTokens); err != nil {
+				chunkUsage := usage
+				if usage != nil && control.publicServiceTier(usage.ServiceTier) != usage.ServiceTier {
+					// A copy, so the StreamResult keeps the provider's tier.
+					public := *usage
+					public.ServiceTier = control.publicServiceTier(usage.ServiceTier)
+					chunkUsage = &public
+				}
+				if err := writeUsageChunk(w, requestID, model, created, chunkUsage, usageFields, control != nil && control.ExposeCacheWriteTokens); err != nil {
 					return err
 				}
 			}
@@ -1759,6 +1805,9 @@ func getInt(m map[string]any, key string) int {
 		return int(value)
 	case int:
 		return value
+	case json.Number: // a hidden route's lossless reading (losslessObject)
+		f, _ := value.Float64()
+		return int(f)
 	default:
 		return 0
 	}

@@ -924,7 +924,7 @@ func chatAuthorizeBody(c *Client, lookupHash, idempotencyKey string, minted bool
 	if req.RequestFingerprint != "" {
 		body["request_fingerprint"] = req.RequestFingerprint
 	}
-	if routeType == "tools.fetch" {
+	if routeType == "tools.fetch" || routeType == "designs" {
 		body["estimated_input_tokens"] = 0
 	}
 	if routeType == "videos" && req.VideoResolution != "" {

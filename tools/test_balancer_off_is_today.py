@@ -85,6 +85,10 @@ def group():
         "distributionPolicy": {"zones": [{"zone": f"{API}/zones/{zone}"} for zone in state["zones"]]},
         "status": {"isStable": True},
     }
+    # A redistribution of None stands for a group whose describe omits the
+    # field, which the deploy reads as the API's default, PROACTIVE.
+    if state.get("redistribution", "NONE") is not None:
+        document["updatePolicy"] = {"instanceRedistributionType": state.get("redistribution", "NONE")}
     if state.get("autoscaler"):
         document["status"]["autoscaler"] = f"{API}/regions/{state['region']}/autoscalers/a"
         document["autoscaler"] = {"name": "a", "autoscalingPolicy": {"mode": state["autoscaler"]}}
@@ -112,6 +116,12 @@ if " instance-groups managed describe " in words:
         print(state["template"])
     elif fmt in ("value(instanceTemplate)", "value(versions[0].instanceTemplate)"):
         print(f"{API}/global/instanceTemplates/{state['template']}")
+    elif fmt == "value(updatePolicy.instanceRedistributionType)":
+        print(state.get("redistribution", "NONE"))
+elif " instance-groups managed update " in words:
+    wanted = flag("instance-redistribution-type")
+    if wanted is not None and not state.get("redistribution_is_lost"):
+        state["redistribution"] = wanted.upper()
 elif " instance-groups managed list " in words:
     print(json.dumps([group()] if state["exists"] else []))
 elif " instance-groups get-named-ports " in words:
@@ -293,12 +303,12 @@ def recover(harness: Harness, state: str = "active", origin: str = "none", **ext
                         f"quill-enclave-tpl-{SHORT}-040", state, origin], **extra)
 
 
-def cleanup(harness: Harness):
+def cleanup(harness: Harness, **extra: str):
     listing = harness.temp / "drains.txt"
     listing.write_text(f"us-central1\trollout:{RUN_ID}\neurope-west4\toperator\nus-west1\trollout:1\n")
     return harness.run([TEST_BASH, str(harness.root / "tools/cleanup-enclave-rollout-drains.sh")],
                        DRAIN_LIST_FIXTURE=str(listing),
-                       QUILL_GCP_ENCLAVE_PENDING_INVENTORY=str(harness.temp / "no-pending.txt"))
+                       QUILL_GCP_ENCLAVE_PENDING_INVENTORY=str(harness.temp / "no-pending.txt"), **extra)
 
 
 DEPLOY_PREAMBLE = r'''
@@ -371,6 +381,8 @@ def primary_step(harness: Harness, name: str, **extra: str):
 
 DRAIN_STEP = "Drain us-central1 from canonical API DNS"
 RESTORE_STEP = "Restore us-central1 canonical drain state"
+STABLE_STEP = "Wait for us-central1 MIG to be stable"
+CANARY_STEP = "Reconcile DNS before us-central1 canary"
 SCENARIOS = {
     "secondary-promoted": lambda h: roll_secondary(h),
     "secondary-first-deployment": lambda h: roll_secondary(h, previous=""),
@@ -541,10 +553,18 @@ class OffIsToday(unittest.TestCase):
         pair = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
                 "python3 tools/sync-route53-api-aliases.py --apply\n")
         sourced = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns\n"
+        # And two passes that copy nothing became the shared pass
+        # (reconcile_dns_pass): the same command, with a pass whose one
+        # failure is the membership records a warning (MembershipFailureTests).
+        alone = "uv run --script tools/reconcile-enclave-dns.py --apply\n"
         replaced = {
             "Reconcile enclave DNS": (sourced, pair),
             DRAIN_STEP: (sourced, pair),
             RESTORE_STEP: ("reconcile_and_copy_backup_dns\n", pair),
+            STABLE_STEP: ("    source tools/enclave-rollout-drain-lib.sh\n    reconcile_dns_pass\n    exit 0\n",
+                          "    " + alone + "    exit 0\n"),
+            # A one-line step before, so with no newline at its end.
+            CANARY_STEP: ("source tools/enclave-rollout-drain-lib.sh\nreconcile_dns_pass\n", alone.rstrip("\n")),
         }
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
@@ -647,6 +667,29 @@ class FailedPassTests(unittest.TestCase):
         self.assertIn(f"uv run --script tools/reconcile-enclave-dns.py --set-drain-region {REGION} "
                       f"--drain-origin rollout --github-run-id {RUN_ID}", commands)
 
+    def test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_and_keeps_its_status(self) -> None:
+        # The one deliberate change to a pass that succeeds. Before, the step
+        # stopped at the failed copy; the copy withdraws the balancer's
+        # address on its own only under a published setting with the address
+        # read, so the withdrawal follows it, in every setting, and the step
+        # still fails with the copy's status, with nothing after it run.
+        for step, extra in ((DRAIN_STEP, {}), ("Reconcile enclave DNS", {}),
+                            (RESTORE_STEP, {"PREV_DRAIN_STATE": "active", "PREV_DRAIN_ORIGIN": "none"})):
+            for status in ("1", "2"):
+                with self.subTest(step=step, status=status):
+                    harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+                    result = primary_step(harness, step, COPY_STATUS=status, **extra)
+                    self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                    commands = harness.commands()
+                    copied = commands.index(COPY)
+                    self.assertEqual(commands[copied - 1:], [RECONCILE, COPY, WITHDRAW])
+        # A withdrawal that fails as well is a warning; the copy's status stands.
+        harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+        result = primary_step(harness, DRAIN_STEP, COPY_STATUS="2", WITHDRAWAL_STATUS="1")
+        self.assertEqual(result.returncode, 2, result.stderr[-2000:])
+        self.assertIn("::warning::the backup domains could not be checked for the balancer's address",
+                      result.stderr)
+
     def test_a_pass_that_succeeds_copies_as_before(self) -> None:
         harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
         self.assertEqual(primary_step(harness, DRAIN_STEP).returncode, 0)
@@ -656,6 +699,128 @@ class FailedPassTests(unittest.TestCase):
         harness = Harness(self)
         self.assertEqual(recover(harness).returncode, 0)
         self.assertNotIn(WITHDRAW, harness.commands())
+
+
+MEMBERSHIP_WARNING = (
+    "::warning::the gateway membership records were not all reconciled (the reconciler's ERROR lines "
+    "say why); every name customers resolve was, so this goes on")
+
+
+class MembershipFailureTests(unittest.TestCase):
+    """Status 4 (reconcile-enclave-dns.py, MEMBERSHIP_FAILED_STATUS): every name
+    customers resolve was reconciled, and only the gateway membership records
+    were not. In a rollout, a recovery and the drain cleanup that ends a
+    rollout it is a warning, and everything after the pass runs, the full
+    backup copy included. Every other failed pass, and every failed copy,
+    still fails them. (So it is in the five-minute workflow and an
+    operator's change; only the mode workflow entering `only` fails on it,
+    with a strict pass: tools/test_sync_route53_balancer.py, CallerTests,
+    and tools/test_reconcile_enclave_dns.py, StrictMembershipEndToEndTests.
+    What pages on it is the scheduled job's `[FAIL]` line.)"""
+
+    PRIMARY = {"mig": "quill-enclave-mig-us", "region": "us-central1"}
+    STEPS = ((DRAIN_STEP, {}), ("Reconcile enclave DNS", {}),
+             (RESTORE_STEP, {"PREV_DRAIN_STATE": "active", "PREV_DRAIN_ORIGIN": "none"}))
+
+    def test_a_rollout_step_copies_and_goes_on(self) -> None:
+        for step, extra in self.STEPS:
+            with self.subTest(step=step):
+                harness = Harness(self, **self.PRIMARY)
+                result = primary_step(harness, step, RECONCILE_STATUS="4", **extra)
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+                self.assertIn(MEMBERSHIP_WARNING, result.stderr)
+                commands = harness.commands()
+                # Exactly what a pass that succeeded runs, from the pass on.
+                ok = Harness(self, **self.PRIMARY)
+                self.assertEqual(primary_step(ok, step, **extra).returncode, 0)
+                self.assertEqual(commands, ok.commands())
+                self.assertEqual(commands[commands.index(RECONCILE) + 1], COPY)
+                self.assertNotIn(WITHDRAW, commands)
+            with self.subTest(step=step, copy="fails"):
+                # A copy that fails after it still fails the step, followed.
+                harness = Harness(self, **self.PRIMARY)
+                result = primary_step(harness, step, RECONCILE_STATUS="4", COPY_STATUS="2", **extra)
+                self.assertEqual(result.returncode, 2, result.stderr[-2000:])
+                commands = harness.commands()
+                self.assertEqual(commands[commands.index(RECONCILE):], [RECONCILE, COPY, WITHDRAW])
+            for status in ("1", "3", "5"):
+                with self.subTest(step=step, status=status):
+                    harness = Harness(self, **self.PRIMARY)
+                    result = primary_step(harness, step, RECONCILE_STATUS=status, **extra)
+                    self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                    self.assertNotIn(MEMBERSHIP_WARNING, result.stderr)
+                    commands = harness.commands()
+                    self.assertEqual(commands[commands.index(RECONCILE):], [RECONCILE, WITHDRAW])
+
+    def test_the_rollouts_passes_that_copy_nothing_go_on(self) -> None:
+        for step in (STABLE_STEP, CANARY_STEP):
+            with self.subTest(step=step):
+                harness = Harness(self, **self.PRIMARY)
+                result = primary_step(harness, step, RECONCILE_STATUS="4")
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+                self.assertIn(MEMBERSHIP_WARNING, result.stderr)
+                self.assertEqual(harness.commands().count(RECONCILE), 1)
+            for status in ("1", "5"):
+                with self.subTest(step=step, status=status):
+                    harness = Harness(self, **self.PRIMARY)
+                    result = primary_step(harness, step, RECONCILE_STATUS=status)
+                    self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                    self.assertNotIn(MEMBERSHIP_WARNING, result.stderr)
+
+    def test_a_recovery_restores_and_clears_its_drain(self) -> None:
+        # Every pass of the recovery fails only on the membership. Before,
+        # the first one stopped it before the template was restored, and its
+        # exit path drained the region again.
+        harness = Harness(self)
+        result = recover(harness, RECONCILE_STATUS="4")
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(result.stderr.count(MEMBERSHIP_WARNING), 3)
+        commands = harness.commands()
+        ok = Harness(self)
+        self.assertEqual(recover(ok).returncode, 0)
+        self.assertEqual(commands, ok.commands())
+        self.assertTrue(any("set-instance-template" in line for line in changes(commands)))
+        cleared = f"uv run --script tools/reconcile-enclave-dns.py --clear-drain-region {REGION}"
+        self.assertIn(cleared, commands)
+        drained = f"uv run --script tools/reconcile-enclave-dns.py --set-drain-region {REGION} "
+        self.assertEqual(len([line for line in commands if line.startswith(drained)]), 1)
+        # The full copy after the drain is cleared.
+        self.assertGreater(len(commands) - 1 - commands[::-1].index(COPY), commands.index(cleared))
+        self.assertEqual(harness.state()["template"], f"quill-enclave-tpl-{SHORT}-040")
+        # Any other failed pass still stops it and re-drains on the way out.
+        for status in ("1", "5"):
+            with self.subTest(status=status):
+                harness = Harness(self)
+                result = recover(harness, RECONCILE_STATUS=status)
+                self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                commands = harness.commands()
+                self.assertNotIn(cleared, commands)
+                self.assertEqual(len([line for line in commands if line.startswith(drained)]), 2)
+                self.assertEqual(harness.state()["template"], f"quill-enclave-tpl-{SHORT}-041")
+
+    def test_the_drain_cleanup_clears_and_passes(self) -> None:
+        # The finalizer's last pass fails only on the membership: the drains
+        # it cleared stay cleared, and it passes.
+        ok = Harness(self, **self.PRIMARY)
+        self.assertEqual(cleanup(ok).returncode, 0)
+        harness = Harness(self, **self.PRIMARY)
+        result = cleanup(harness, RECONCILE_STATUS="4")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output[-2000:])
+        self.assertIn(MEMBERSHIP_WARNING, result.stderr)
+        self.assertNotIn("failed to apply canonical DNS", output)
+        self.assertEqual(harness.commands(), ok.commands())
+        self.assertIn("uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-central1",
+                      harness.commands())
+        self.assertEqual(harness.commands()[-1], RECONCILE)
+        for status in ("1", "5"):
+            with self.subTest(status=status):
+                harness = Harness(self, **self.PRIMARY)
+                result = cleanup(harness, RECONCILE_STATUS=status)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output[-2000:])
+                self.assertIn("::error::failed to apply canonical DNS after rollout-drain cleanup", output)
+                self.assertNotIn(MEMBERSHIP_WARNING, output)
 
 
 class AutoscaledGroups(unittest.TestCase):
@@ -693,8 +858,9 @@ class AutoscaledGroups(unittest.TestCase):
         self.assertFalse([line for line in harness.commands() if line.startswith("bash tools/")])
 
     def test_a_resume_that_fails_does_not_fail_a_promoted_region(self) -> None:
-        # The setting cannot be read, so resume fails; the region is promoted all the same.
-        harness = Harness(self, autoscaler="ONLY_SCALE_OUT", fail={" dns record-sets list ": 9})
+        # The autoscaler cannot be set back, so resume fails; the region is
+        # promoted all the same.
+        harness = Harness(self, autoscaler="ONLY_SCALE_OUT", fail={" --mode=only-scale-out ": 9})
         result = roll_secondary(harness)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assertIn("could not be resumed", result.stderr)
@@ -855,6 +1021,78 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
                            if line.startswith("prune-") or line in changes(commands))
         self.assertLess(commands.index(LIST_GROUP), first_effect)
         self.assertLess(commands.index(READ_SETTING), first_effect)
+
+
+class InstanceRedistribution(unittest.TestCase):
+    """deploy-gcp-mig.sh turns instance redistribution off on an existing
+    group that still has it (the EU group: PROACTIVE redistribution deletes a
+    serving VM with no drain) and reads it back before the roll. gcloud sets
+    the type only on a group with no autoscaler, so an autoscaled one is left
+    as it is and said. The groups the fixtures stand for already have none,
+    and roll with the fixtures' commands (OffIsToday)."""
+
+    READ_BACK = (f"gcloud --project quill-cloud-proxy compute instance-groups managed describe {MIG} "
+                 f"--region={REGION} --format=value(updatePolicy.instanceRedistributionType)")
+
+    def test_a_group_with_redistribution_gets_none_and_it_is_read_back(self) -> None:
+        harness = Harness(self, redistribution="PROACTIVE")
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(harness.state()["redistribution"], "NONE")
+        self.assertIn("turning instance redistribution off on quill-enclave-mig-uswest1 (was PROACTIVE)",
+                      result.stderr)
+        before = changes((FIXTURES / "deploy-update.log").read_text().splitlines())
+        commands = harness.commands()
+        after = changes(commands)
+        self.assertEqual(len(after), len(before))
+        for old, new in zip(before, after):
+            if " managed update " in old:
+                self.assertEqual(new, old + " --instance-redistribution-type=none")
+            else:
+                self.assertEqual(new, old)
+        update = next(i for i, line in enumerate(commands) if " managed update " in line)
+        roll = next(i for i, line in enumerate(commands) if " set-instance-template " in line)
+        self.assertEqual(commands.index(self.READ_BACK), update + 1)
+        self.assertLess(update + 1, roll)
+
+    def test_a_group_that_does_not_read_back_none_is_not_rolled(self) -> None:
+        harness = Harness(self, redistribution="PROACTIVE", redistribution_is_lost=True)
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not read back instance redistribution NONE; refusing to roll", result.stderr)
+        self.assertFalse([line for line in harness.commands() if " set-instance-template " in line])
+
+    def test_an_autoscaled_group_is_left_as_it_is_and_said(self) -> None:
+        harness = Harness(self, redistribution="PROACTIVE", autoscaler="ONLY_SCALE_OUT")
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("has instance redistribution PROACTIVE and an autoscaler; left as it is", result.stderr)
+        self.assertEqual(harness.state()["redistribution"], "PROACTIVE")
+        self.assertFalse([line for line in harness.commands() if "--instance-redistribution-type" in line])
+        self.assertNotIn(self.READ_BACK, harness.commands())
+
+    def test_a_group_with_none_is_not_touched(self) -> None:
+        harness = Harness(self, redistribution="NONE")
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertFalse([line for line in harness.commands() if "redistribution" in line.lower()])
+        self.assertEqual(changes(harness.commands()),
+                         changes((FIXTURES / "deploy-update.log").read_text().splitlines()))
+
+    def test_a_group_whose_describe_omits_the_field_is_read_as_proactive(self) -> None:
+        # The API's default for a regional group is PROACTIVE, so a describe
+        # with no updatePolicy.instanceRedistributionType is set to NONE and
+        # read back, like an explicit PROACTIVE.
+        harness = Harness(self, redistribution=None)
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("turning instance redistribution off on quill-enclave-mig-uswest1 (was PROACTIVE)",
+                      result.stderr)
+        self.assertEqual(harness.state()["redistribution"], "NONE")
+        commands = harness.commands()
+        update = next(line for line in commands if " managed update " in line)
+        self.assertTrue(update.endswith(" --instance-redistribution-type=none"))
+        self.assertEqual(commands.index(self.READ_BACK), commands.index(update) + 1)
 
 
 if __name__ == "__main__":

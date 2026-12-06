@@ -22,18 +22,22 @@ The gateway load balancer
 A Google Cloud proxy Network Load Balancer also stands in front of the four
 gateway groups (quill-router infra/gateway_lb.tf and
 docs/design/gateway-load-balancer.md). It relays TCP and holds no key: TLS
-still ends in the workload. It is unpublished: no API name resolves to it, and
-clients are served as described above. Whether its address is ever published
-is this reconciler's setting, carried in the persistent drain record:
+still ends in the workload. Whether its address is published is this
+reconciler's setting, carried in the persistent drain record:
 
   off    (the default, and what a missing record means) this reconciler takes
-         no balancer branch at all: no read, no probe, the records of the
-         paragraphs above.
+         no balancer branch at all: no probe, the records of the paragraphs
+         above. It reads two things beside them: the balancer's address, at
+         the start of the run and only so that nothing it prints names it
+         (read_balancer_address: a record can still hold it after the way
+         back), and which instances the members' groups are deleting or
+         abandoning, for the membership records alone (reconcile_membership).
   mixed  the balancer's address beside the attested instance addresses.
   only   the balancer's address alone.
 
 `mixed` and `only` apply to the canonical name and the names derived from it;
-per-region names always keep instance addresses. The balancer's address is
+per-region names and policy names (confidential, trusted, NYTE confidential)
+always keep instance addresses. The balancer's address is
 published under a name only in a pass that verified it (evaluate_balancer and
 BalancerPublisher below); any failure publishes instance addresses, exactly as
 `off` would, less what the next sentence leaves out. With the setting on, an
@@ -70,19 +74,24 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
+import http.client
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Iterator, NamedTuple, NoReturn, TypeVar
 
 import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
@@ -169,35 +178,46 @@ def canonical_excluded_regions() -> set[str]:
     return EXCLUDE_CANONICAL_REGIONS | GCP_ENCLAVE_PENDING_REGIONS
 
 
+_Number = TypeVar("_Number", int, float)
+
+
+def _setting(name: str, default: str, kind: type[_Number]) -> _Number:
+    """The environment's `name` as `kind`, int or float, or `default`.
+
+    Refused naming the setting alone: the value could be anything, an
+    address included, and this runs at import, before main() redacts what is
+    raised. The refusal is raised out of the handler, so nothing is chained
+    to it either.
+    """
+    text = os.environ.get(name, default)
+    try:
+        return kind(text)
+    except ValueError:
+        pass
+    raise ValueError(f"{name} must be {'an integer' if kind is int else 'a number'}")
+
+
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
 DNS_ZONE = os.environ.get("QUILL_DNS_ZONE", "quillrouter-com")
 API_HOST = os.environ.get("QUILL_API_HOST", "api.quillrouter.com")
 RECORD = API_HOST.rstrip(".") + "."
-TTL = int(os.environ.get("QUILL_DNS_TTL", "60"))
+TTL = _setting("QUILL_DNS_TTL", "60", int)
 # Independent of the enclave/billing rollout. All writers must use the same
 # value; unset/0 preserves the existing flat canonical answer.
 CANONICAL_GEO = os.environ.get("QUILL_CANONICAL_GEO", "0") == "1"
 GEO_HEALTH_CHECK = os.environ.get("QUILL_GEO_HEALTH_CHECK", "").strip()
-GCLOUD_ATTEMPTS = int(os.environ.get("QUILL_GCLOUD_ATTEMPTS", "3"))
-GCLOUD_TIMEOUT_SECONDS = float(os.environ.get("QUILL_GCLOUD_TIMEOUT_SECONDS", "10"))
-ATTESTATION_SAMPLES = int(os.environ.get("QUILL_ATTESTATION_SAMPLES", "1"))
-ATTESTATION_TIMEOUT_SECONDS = float(
-    os.environ.get("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30")
-)
+GCLOUD_ATTEMPTS = _setting("QUILL_GCLOUD_ATTEMPTS", "3", int)
+GCLOUD_TIMEOUT_SECONDS = _setting("QUILL_GCLOUD_TIMEOUT_SECONDS", "10", float)
+ATTESTATION_SAMPLES = _setting("QUILL_ATTESTATION_SAMPLES", "1", int)
+ATTESTATION_TIMEOUT_SECONDS = _setting("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30", float)
 RECONCILE_LOCK_BUCKET = os.environ.get("QUILL_RECONCILE_LOCK_BUCKET", "").strip()
 RECONCILE_LOCK_OBJECT = os.environ.get(
     "QUILL_RECONCILE_LOCK_OBJECT",
     "enclave-dns-reconciler/singleflight.json",
 ).strip()
-RECONCILE_LOCK_LEASE_SECONDS = float(
-    os.environ.get("QUILL_RECONCILE_LOCK_LEASE_SECONDS", "240")
-)
-RECONCILE_MIN_INTERVAL_SECONDS = float(
-    os.environ.get("QUILL_RECONCILE_MIN_INTERVAL_SECONDS", "90")
-)
-RECONCILE_FAILURE_COOLDOWN_SECONDS = float(
-    os.environ.get("QUILL_RECONCILE_FAILURE_COOLDOWN_SECONDS", "30")
-)
+RECONCILE_LOCK_LEASE_SECONDS = _setting("QUILL_RECONCILE_LOCK_LEASE_SECONDS", "240", float)
+RECONCILE_MIN_INTERVAL_SECONDS = _setting("QUILL_RECONCILE_MIN_INTERVAL_SECONDS", "90", float)
+RECONCILE_FAILURE_COOLDOWN_SECONDS = _setting("QUILL_RECONCILE_FAILURE_COOLDOWN_SECONDS", "30", float)
 _METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/"
     "service-accounts/default/token"
@@ -260,13 +280,13 @@ ENCLAVE_TAG = os.environ.get("QUILL_ENCLAVE_TAG", "quill-enclave")
 # Never let DNS drop below this many healthy backends. If a reconcile finds
 # fewer (e.g. a probe-side network blip), it refuses to shrink the record —
 # stale-but-serving beats blanking the API.
-MIN_HEALTHY = int(os.environ.get("QUILL_MIN_HEALTHY", "2"))
+MIN_HEALTHY = _setting("QUILL_MIN_HEALTHY", "2", int)
 # Per-REGION floor for the region-pinned retry hostnames. Each region has only 2
 # VMs, so the canonical floor of 2 is wrong here (a region at 1 healthy should
 # publish that 1, not freeze on a dead pair). Default 1 = publish whatever is
 # healthy, never blank (0 healthy is skipped). Raise it to refuse shrinking a
 # regional record below N.
-MIN_HEALTHY_REGIONAL = int(os.environ.get("QUILL_MIN_HEALTHY_REGIONAL", "1"))
+MIN_HEALTHY_REGIONAL = _setting("QUILL_MIN_HEALTHY_REGIONAL", "1", int)
 VERIFIER = Path(__file__).parent / "verify-attestation.py"
 # Artifact Registry repo holding the enclave image. The reconciler also accepts
 # a short window of recent gcp-release-* digests from here. That covers both
@@ -277,7 +297,7 @@ AR_IMAGE = os.environ.get(
     "QUILL_AR_IMAGE",
     "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi",
 )
-ACCEPT_RECENT_RELEASE_DIGESTS = int(os.environ.get("QUILL_ACCEPT_RECENT_RELEASE_DIGESTS", "4"))
+ACCEPT_RECENT_RELEASE_DIGESTS = _setting("QUILL_ACCEPT_RECENT_RELEASE_DIGESTS", "4", int)
 # Per-region retry hostnames. Each enclave only whitelists its OWN region's
 # regional SNI (a us VM rejects api-us-east4.* with a TLS alert), so these MUST
 # resolve to ONLY that region's VMs — not the canonical all-region set. When
@@ -315,7 +335,7 @@ DRAIN_RECORD = os.environ.get(
     "QUILL_DRAIN_RECORD",
     f"_rollout-drain.{API_HOST.rstrip('.')}.",
 )
-DRAIN_TTL = int(os.environ.get("QUILL_DRAIN_TTL", "30"))
+DRAIN_TTL = _setting("QUILL_DRAIN_TTL", "30", int)
 _REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
 _DRAIN_VERSION = "v2"
 _LEGACY_DRAIN_VERSION = "v1"
@@ -332,19 +352,92 @@ BALANCER_MODES = balancer.MODES
 # handing that region new connections. Measured on 2026-12-04: new
 # connections stopped within 69 s of the write beginning, the write itself
 # taking 38 s (docs/runbooks/gateway-balancer.md).
-BALANCER_DRAIN_SETTLE_SECONDS = float(
-    os.environ.get("QUILL_BALANCER_DRAIN_SETTLE_SECONDS", "90")
-)
+BALANCER_DRAIN_SETTLE_SECONDS = _setting("QUILL_BALANCER_DRAIN_SETTLE_SECONDS", "90", float)
 # Exit status of a pass that found the balancer taking a caller's own PROXY
 # line for its own. Distinct so a job log and a rollout step show it apart.
 BALANCER_EMERGENCY_STATUS = 3
-# Set once a pass has read the balancer's address; log() and the top-level
-# error path replace it in everything they print. Empty with the setting `off`.
+# Exit status of a pass whose one failure is the gateway membership records
+# (reconcile_membership): every name customers resolve was reconciled, so a
+# caller copies the records to the backup domains as after a pass that
+# succeeded, and then goes on with a warning: a rollout, a recovery, the
+# five-minute workflow, an operator's change. The mode workflow entering
+# `only` alone fails with it (tools/enclave-rollout-drain-lib.sh,
+# RECONCILE_MEMBERSHIP_FAILED_STATUS, and its --fail-on-membership); the
+# scheduled job's run fails with it, beside its `[FAIL]` line.
+MEMBERSHIP_FAILED_STATUS = 4
+# The balancer's address, read at the start of every run in every setting
+# (read_balancer_address); log() and the top-level error path replace it in
+# everything they print. With `off` too: the first pass after the way back
+# replaces, and prints, records that a pass under `mixed` or `only` left
+# holding it.
 _BALANCER_ADDRESS: str | None = None
+# Set until this run has read it, and when it could not. Any address could
+# then be the balancer's, so none is printed (_redacted), and a record's
+# addresses are printed as a count (_shown). Unknown is the state a run starts
+# in (main), and the state during the read: what is printed before the read
+# (the lease) or raised while it is under way (a cancellation between two
+# attempts, raised while a failed one that quotes the address is handled) is
+# redacted as if it could not be read.
+_BALANCER_ADDRESS_UNREAD = True
+# Every dotted IPv4 address, whatever digits or dots it is glued to.
+_IPV4_RUN = re.compile(r"[0-9]+(?:\.[0-9]+){3,}")
+
+
+def _redacted(text: str) -> str:
+    if _BALANCER_ADDRESS:
+        return balancer.redact(text, _BALANCER_ADDRESS)
+    if _BALANCER_ADDRESS_UNREAD:
+        return _IPV4_RUN.sub("<address>", text)
+    return text
+
+
+def _shown(ips: list[str]) -> str:
+    """A record's addresses as they may be printed: their count while the
+    balancer's address is unknown, since any of them could be it."""
+    if _BALANCER_ADDRESS is None and _BALANCER_ADDRESS_UNREAD:
+        return f"<{len(ips)} address(es)>"
+    return str(ips)
+
+
+# The start of the run's read: one attempt, bounded, since nothing waits on
+# it but what the run prints. A pass that may publish the address reads it
+# again, with the full retries, only if this read failed (evaluate_balancer).
+REDACTION_READ_SECONDS = 10.0
+
+
+def _text(exc: BaseException) -> str:
+    """str(exc), or the name of its kind if its own __str__ fails."""
+    try:
+        return str(exc)
+    except Exception:  # noqa: BLE001 - any failure of a __str__ no one wrote here
+        return type(exc).__name__
+
+
+def read_balancer_address() -> None:
+    """Read the balancer's address, for redaction only, before a run prints anything.
+
+    Never refuses: an address that cannot be read, for any reason, keeps no
+    run from going on, the way back (`off`) least of all; it only makes what
+    the run prints say less (_redacted, _shown). One attempt, within
+    REDACTION_READ_SECONDS: an emergency `off` does not wait out the retries.
+    """
+    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
+    # Unknown while it is read: a failure raised during the read is redacted
+    # as if it could not be read.
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, True
+    try:
+        address = balancer.address(
+            attempts=1, deadline=balancer._monotonic() + REDACTION_READ_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - never refuses a run
+        log(f"reconcile: the balancer's address could not be read ({_text(exc)}); "
+            "no address is printed while it is unknown")
+        return
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
 
 
 def log(msg: str) -> None:
-    print(balancer.redact(msg, _BALANCER_ADDRESS), file=sys.stderr, flush=True)
+    print(_redacted(msg), file=sys.stderr, flush=True)
 
 
 def _storage_access_token() -> str:
@@ -566,12 +659,53 @@ def reconcile_singleflight() -> Iterator[bool]:
         finish_reconcile_lease(lease, succeeded=True)
 
 
+# The deadline that every bounded call below honours while it is set. The
+# membership records' phase sets one (reconcile_membership), so that no retry
+# of theirs can keep a pass from reaching the canonical names. It is None
+# otherwise, and then every call is bounded by its own timeout alone, as it
+# always was.
+_CALL_DEADLINE: float | None = None
+
+
+class DeadlineExceeded(RuntimeError):
+    """The phase that set _CALL_DEADLINE ran out of time."""
+
+
+@contextlib.contextmanager
+def _calls_until(deadline: float | None) -> Iterator[None]:
+    """Bound every call made inside by `deadline` (balancer._monotonic), if one is given."""
+    global _CALL_DEADLINE
+    previous, _CALL_DEADLINE = _CALL_DEADLINE, deadline
+    try:
+        yield
+    finally:
+        _CALL_DEADLINE = previous
+
+
+def _bounded(timeout: float) -> float:
+    """`timeout`, cut to what is left before _CALL_DEADLINE; raises once it has passed."""
+    if _CALL_DEADLINE is None:
+        return timeout
+    left = _CALL_DEADLINE - balancer._monotonic()
+    if left <= 0:
+        raise DeadlineExceeded("the membership phase reached its deadline")
+    return min(timeout, left)
+
+
+def _sleep_bounded(seconds: float) -> None:
+    """Sleep `seconds` before a retry; raises instead if that would pass _CALL_DEADLINE."""
+    if _CALL_DEADLINE is not None and balancer._monotonic() + seconds >= _CALL_DEADLINE:
+        raise DeadlineExceeded("the membership phase reached its deadline")
+    time.sleep(seconds)
+
+
 def gcloud_json(args: list[str]) -> object:
     """Run a bounded read with retries and preserve the useful error text.
 
     The reconciler is a fail-closed control loop, but one transient metadata,
     token, or Google API timeout must not discard a complete attestation pass.
-    Every attempt is bounded so retries cannot outlive the Cloud Run job.
+    Every attempt is bounded so retries cannot outlive the Cloud Run job, and
+    by _CALL_DEADLINE while one is set.
     """
     if GCLOUD_ATTEMPTS < 1:
         raise ValueError("QUILL_GCLOUD_ATTEMPTS must be positive")
@@ -586,7 +720,7 @@ def gcloud_json(args: list[str]) -> object:
                 command,
                 capture_output=True,
                 text=True,
-                timeout=GCLOUD_TIMEOUT_SECONDS,
+                timeout=_bounded(GCLOUD_TIMEOUT_SECONDS),
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
@@ -603,10 +737,10 @@ def gcloud_json(args: list[str]) -> object:
                 )
         log(
             "reconcile: gcloud read failed "
-            f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={last_error[:500]}"
+            f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={_redacted(last_error)[:500]}"
         )
         if attempt < GCLOUD_ATTEMPTS:
-            time.sleep(0.5 * (2 ** (attempt - 1)))
+            _sleep_bounded(0.5 * (2 ** (attempt - 1)))
     raise RuntimeError(
         f"gcloud {' '.join(args[:3])} failed after {GCLOUD_ATTEMPTS} attempts: "
         f"{last_error}"
@@ -701,6 +835,33 @@ def recent_release_digests() -> list[str]:
     return []
 
 
+def verifier_command(
+    ip: str,
+    digest: str,
+    api_host: str = API_HOST,
+    *,
+    confidential_host: str | None = None,
+    require_exporter: bool = False,
+) -> list[str]:
+    """The verifier command attest() runs, argument for argument.
+
+    The verifier runs the confidential policy probe only in its liveness
+    mode, and refuses `--require-confidential-host` together with the
+    exporter binding before it connects. So `confidential_host` with
+    `require_exporter` is never asked for: the policy probes run by instance
+    address in liveness mode, and the check through the balancer asks for
+    the binding alone, for names without a policy probe (BalancerPublisher).
+    tools/test_reconcile_verifier_contract.py feeds every command a pass
+    builds through the verifier's own parser and checks, up to its first
+    connection.
+    """
+    return ["uv", "run", "--script", str(VERIFIER),
+            "--api-host", api_host, "--connect-ip", ip,
+            "--expect-digest", digest, "--samples", str(ATTESTATION_SAMPLES),
+            *([] if require_exporter else ["--no-require-exporter-binding"]),
+            *(["--require-confidential-host", confidential_host] if confidential_host else [])]
+
+
 def attest(
     ip: str,
     digest: str,
@@ -725,11 +886,8 @@ def attest(
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
         p = subprocess.run(
-            ["uv", "run", "--script", str(VERIFIER),
-             "--api-host", api_host, "--connect-ip", ip,
-             "--expect-digest", digest, "--samples", str(ATTESTATION_SAMPLES),
-             *([] if require_exporter else ["--no-require-exporter-binding"]),
-             *(["--require-confidential-host", confidential_host] if confidential_host else [])],
+            verifier_command(ip, digest, api_host, confidential_host=confidential_host,
+                             require_exporter=require_exporter),
             capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
         )
         return p.returncode == 0
@@ -1242,7 +1400,7 @@ def evaluate_balancer(
       P5  A plain handshake through the address completes, and one that
           follows a PROXY line of our own does not.
     """
-    global _BALANCER_ADDRESS
+    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     reasons: list[str] = []
     emergency = inconsistent = False
     address: str | None = None
@@ -1265,8 +1423,10 @@ def evaluate_balancer(
     if CANONICAL_GEO:
         reasons.append("GEO routing is on; the balancer is not published together with it")
     try:
-        address = balancer.address()
-        _BALANCER_ADDRESS = address
+        # The one read at the start of the run (read_balancer_address); read
+        # again here, with the full retries, only if that short read failed.
+        address = _BALANCER_ADDRESS or balancer.address()
+        _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
     except balancer.Unreadable as exc:
         reasons.append(str(exc))
     # The alarm first, so that no other read can keep it from being raised.
@@ -1394,8 +1554,20 @@ def evaluate_balancer(
 class BalancerPublisher:
     """What a pass publishes of the balancer, name by name.
 
-    The balancer's address goes under a name only if the pass-wide verdict
-    holds and, for that name:
+    A policy name never takes the balancer's address, in any setting: the
+    confidential and trusted names, and NYTE's confidential name, the names
+    whose instances must pass a policy probe (`policy=True`). They keep the
+    instances that passed their tier's probe in this pass. The balancer can
+    send a connection to an instance that probe has not covered: a region
+    that --clear-drain-region puts back gets its capacity after only the
+    canonical attestation (region_balancer_refusal), and an instance its
+    group is deleting, while the balancer still reports it HEALTHY, is left
+    out of this pass's probes (main) but can still be sent connections. A
+    check of the balancer's own path cannot see either, so these names stay
+    on instance addresses.
+
+    For any other name the balancer's address goes under it only if the
+    pass-wide verdict holds and, for that name:
 
       Q1  every balancer target is in the name's own qualified instance set
           (the probe each name already has), and
@@ -1413,28 +1585,27 @@ class BalancerPublisher:
         self.verdict = verdict
         self.withdrawn: list[str] = list(verdict.reasons)
         self.published: list[str] = []
-        self._through: dict[tuple[str, str | None], bool] = {}
+        self._through: dict[str, bool] = {}
 
     @property
     def eligible(self) -> bool:
         return not self.withdrawn
 
-    def _attests_through(self, host: str, confidential_host: str | None) -> bool:
-        key = (host, confidential_host)
-        if key not in self._through:
+    def _attests_through(self, host: str) -> bool:
+        """Q2 for the server name `host`, asked at most once a pass."""
+        if host not in self._through:
             assert self.verdict.address is not None
-            self._through[key] = attest(
+            self._through[host] = attest(
                 self.verdict.address,
                 self.verdict.capable,
                 api_host=host,
-                confidential_host=confidential_host,
                 require_exporter=True,
             )
-        return self._through[key]
+        return self._through[host]
 
     def require_canonical(self, host: str) -> None:
         """The canonical name's own check through the balancer decides for every name."""
-        if self.eligible and not self._attests_through(host, None):
+        if self.eligible and not self._attests_through(host):
             self.withdrawn.append(f"attestation through the balancer failed for {host}")
 
     def addresses(
@@ -1443,9 +1614,14 @@ class BalancerPublisher:
         hosts: list[str],
         qualified_ips: list[str],
         *,
-        confidential: bool = False,
+        policy: bool = False,
     ) -> list[str]:
-        """What to publish for a name whose attested instance set is `qualified_ips`."""
+        """What to publish for a name whose attested instance set is `qualified_ips`.
+
+        A policy name gets `qualified_ips` in every setting (class docstring).
+        """
+        if policy:
+            return qualified_ips
         if not self.eligible:
             return qualified_ips
         outside = sorted({inst["name"] for inst in self.verdict.targets
@@ -1457,7 +1633,7 @@ class BalancerPublisher:
             )
             return qualified_ips
         for host in hosts:
-            if not self._attests_through(host, host if confidential else None):
+            if not self._attests_through(host):
                 log(
                     f"reconcile: balancer: not published under {label}: attestation "
                     f"through the balancer failed for {host}; publishing instance addresses"
@@ -1482,25 +1658,23 @@ def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bo
     balancer's goes.
 
     A record that is the balancer's address alone (the setting `only`) is
-    left as it is: nothing attested can take its place. What a pass should do
-    then has to be decided before `only` can be set at all.
+    left as it is: nothing attested can take its place, and keeping it is
+    what `only` does below the floor. The way back is `off`
+    (docs/runbooks/gateway-balancer.md, "Below the floor").
 
     A failed read or write is logged and not raised: the caller exits
     non-zero either way. A drain set or a setting that changed meanwhile
     still stops the pass (DrainsChangedError, from the write's own re-check).
     """
-    global _BALANCER_ADDRESS
+    # Read once a run: evaluate_balancer, which this pass ran, read it or
+    # failed to with the full retries; that failure is not waited out again.
     address = publisher.verdict.address
     if address is None:
-        try:
-            address = balancer.address()
-            _BALANCER_ADDRESS = address
-        except balancer.Unreadable as exc:
-            log(
-                "reconcile: floor: the last-good records were not checked for the "
-                f"balancer's address: {exc}"
-            )
-            return
+        log(
+            "reconcile: floor: the last-good records were not checked for the "
+            "balancer's address: it could not be read in this run"
+        )
+        return
     records = [(DNS_ZONE, RECORD, "canonical")]
     records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]
     for zone, record, label in records:
@@ -1652,7 +1826,7 @@ def reconcile_dns_record(
         log(f"reconcile: {label} {record} already correct ({len(healthy_ips)} A)")
         return
 
-    log(f"reconcile: {label} {record} {current} -> {healthy_ips}")
+    log(f"reconcile: {label} {record} {_shown(current)} -> {_shown(healthy_ips)}")
     if apply:
         set_dns_ips(zone, record, healthy_ips)
         log(f"reconcile: APPLIED {label} {record}")
@@ -1732,10 +1906,14 @@ def submit_dns_change(zone: str, change: dict) -> None:
     gcloud's transaction YAML reader (including SDK 575) discards routingPolicy.
     Send the native API shape instead. Never issue a standalone delete. On an
     ambiguous transport failure the next pass re-reads the authoritative set.
+    While a deadline is set (_calls_until, the membership phase), the request
+    answers or raises by it, the reading of its answer included
+    (_dns_change_by_the_deadline); otherwise urlopen's timeout bounds each
+    socket operation, as it always did.
     """
     token = subprocess.run(
         ["gcloud", "auth", "print-access-token", "--project", PROJECT],
-        check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
+        check=True, capture_output=True, text=True, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS),
     ).stdout.strip()
     if not token:
         raise RuntimeError("gcloud returned no DNS access token")
@@ -1748,17 +1926,99 @@ def submit_dns_change(zone: str, change: dict) -> None:
     )
     # Token acquisition can take time; check immediately before the mutation.
     _check_pinned_drains()
-    with urllib.request.urlopen(request, timeout=GCLOUD_TIMEOUT_SECONDS) as response:
-        result = json.load(response)
+    if _CALL_DEADLINE is None:
+        with urllib.request.urlopen(request, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS)) as response:
+            result = json.load(response)
+    else:
+        result = json.loads(_dns_change_by_the_deadline(request, _CALL_DEADLINE))
     if not result.get("id"):
         raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
 
 
-def replace_dns_record(zone: str, desired: dict) -> None:
-    """Replace either A shape in one atomic change, with one conflict re-read."""
+# The most one receive of a change request's answer asks for
+# (_dns_change_answer). The answer echoes the change, a few kilobytes at
+# most: this sizes a receive; it does not cap the answer.
+_DNS_CHANGE_READ_BYTES = 65536
+
+
+def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline: float) -> bytes:
+    """Send one change request and read its answer: the worker thread of
+    _dns_change_by_the_deadline.
+
+    `timeout` bounds each socket operation, as urlopen's always did. The
+    body is read one receive at a time (read1), and the deadline is checked
+    before each: once it has passed, the worker stops at its next receive.
+    A body cut short of its Content-Length is an IncompleteRead, as read()
+    would have raised.
+    """
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = bytearray()
+        while True:
+            if balancer._monotonic() >= deadline:
+                raise DeadlineExceeded("the membership phase reached its deadline")
+            chunk = response.read1(_DNS_CHANGE_READ_BYTES)
+            if not chunk:
+                break
+            body += chunk
+        # read1, unlike read, ends quietly where a body stops short of its
+        # Content-Length; what is still owed says it did.
+        if response.length:
+            raise http.client.IncompleteRead(bytes(body), response.length)
+    return bytes(body)
+
+
+def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float) -> bytes:
+    """A change request's answer, returned, or raised, by `deadline` (_CALL_DEADLINE).
+
+    urlopen's timeout bounds each socket operation, not the request: an
+    answer sent a little at a time, its status line, its headers or its
+    body, holds it as long as the server likes, past the phase's deadline
+    and the job's own timeout. So the request runs on a worker thread
+    (_dns_change_answer), and this call waits for it only until the
+    deadline, then raises DeadlineExceeded whatever the request is doing:
+    connecting, sending, or reading the status line, the headers or the
+    body. The worker is left behind, not stopped. It is a daemon thread, so
+    it never keeps the process alive, and its answer is dropped. The change
+    it sent may still land, as after any timeout: the next pass reads the
+    record again. (gcp_gateway_balancer._get_json bounds the capability tag
+    listing the same way.)
+    """
+    timeout = _bounded(GCLOUD_TIMEOUT_SECONDS)
+    left = deadline - balancer._monotonic()
+    if left <= 0:
+        raise DeadlineExceeded("the membership phase reached its deadline")
+    outcome: queue.SimpleQueue[tuple[bool, object]] = queue.SimpleQueue()
+
+    def send() -> None:
+        try:
+            outcome.put((True, _dns_change_answer(request, timeout, deadline)))
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller, which raises it
+            outcome.put((False, exc))
+
+    threading.Thread(target=send, name="dns-change-request", daemon=True).start()
+    try:
+        ok, value = outcome.get(timeout=left)
+    except queue.Empty:
+        raise DeadlineExceeded(
+            "the membership phase reached its deadline before the change request answered"
+        ) from None
+    if not ok:
+        assert isinstance(value, BaseException)
+        raise value
+    assert isinstance(value, bytes)
+    return value
+
+
+def replace_dns_record(zone: str, desired: dict, *, conflict_rereads: int = 1) -> None:
+    """Replace either A shape in one atomic change, with `conflict_rereads` conflict re-reads.
+
+    One by default. A caller that retries a conflict itself, after a backoff
+    (reconcile_membership_record), passes 0, so that each of its attempts is
+    one change request.
+    """
     if not record_ips(desired):
         raise ValueError("refusing to publish an empty canonical record")
-    for attempt in range(2):
+    for attempt in range(conflict_rereads + 1):
         current = current_dns_record(zone, desired["name"], "A")
         if _same_dns_record(current, desired):
             return
@@ -1772,8 +2032,8 @@ def replace_dns_record(zone: str, desired: dict) -> None:
             return
         except urllib.error.HTTPError as exc:
             # An exact deletion mismatch/concurrent change is safe: Cloud DNS
-            # rejects the ENTIRE change. Re-read once, never delete separately.
-            if attempt or exc.code not in {409, 412}:
+            # rejects the ENTIRE change. Re-read, never delete separately.
+            if attempt >= conflict_rereads or exc.code not in {409, 412}:
                 raise
 
 
@@ -1803,6 +2063,456 @@ def reconcile_canonical_record(
         log(f"reconcile: APPLIED {label} {record}")
     else:
         log(f"reconcile: DRY-RUN {label} {record} (pass --apply to change DNS)")
+
+
+# The attested membership, published as a record of its own beside the
+# canonical name and each of its mirrors: _gateway-vms.api.trustedrouter.com
+# and _gateway-vms.api.quillrouter.com. It holds the instances this pass would
+# publish under the canonical name with the balancer `off` (attested, of a
+# region that gets canonical traffic), less any instance its group is
+# deleting or abandoning, in every setting, so it never holds the balancer's
+# address. quill-router's receipt-key collector reads it to reach every
+# instance once: under `only` the canonical name is the balancer's address
+# alone, and the per-region names neither list every member nor only members.
+MEMBERSHIP_PREFIX = "_gateway-vms."
+# Beside each A record, one TXT value `v2 at=<unix seconds> set=<digest>`:
+# when a pass last verified the record (wrote it, or read it back as right),
+# and which addresses it verified. The digest is the first 16 hex digits of
+# the SHA-256 of those addresses, each as its dotted quad, without
+# duplicates, sorted as strings and joined by newlines, with no newline at
+# the end (membership_set_digest). A reader refuses a membership whose marker
+# is missing, not of this form, old (quill-router: older than 15 minutes) or
+# ahead of its clock, or names another set of addresses than the A record
+# beside it, so a record that stopped being reconciled, or that anything but
+# a verifying pass changed, is refused rather than trusted. The marker is
+# written only after the A record is verified, and names the addresses
+# verified. Rewritten at most every MEMBERSHIP_MARKER_REFRESH_SECONDS, and
+# whenever the set changes: with passes two minutes apart, about one Cloud
+# DNS write per name every six minutes, and a marker at most about seven
+# minutes old while passes succeed. (There was a `v1 at=<seconds>`, with no
+# digest, before any reader: no reader accepts it, and a pass rewrites it.)
+MEMBERSHIP_MARKER_REFRESH_SECONDS = 300
+# A membership record that a pass could not reconcile because a read failed
+# (the groups', or the record's own before any write), or whose marker alone
+# could not be rewritten, is a warning while its marker is younger than this
+# and, unless the groups could not be read, names the set the pass would
+# publish: the next pass tries again, and the reader still has at least
+# seven minutes, three passes, before its 15-minute limit, trusting a set
+# that is still right. The first pass to see a marker this old is
+# under ten minutes from its last refresh, at least five before the limit.
+# From this age on, with no marker that can be read, and for every other
+# failure (_membership_not_reconciled), the pass fails, with the line the
+# reconciler's alert reads.
+MEMBERSHIP_MARKER_ALERT_SECONDS = 480
+# How far ahead of this clock a marker may be and still count as written
+# now: another pass's clock, a little ahead of this one's. Further ahead,
+# it is not trusted, and is rewritten.
+MEMBERSHIP_MARKER_SKEW_SECONDS = 30
+# One marker write is tried this many times in all, after a backoff that
+# doubles from MEMBERSHIP_MARKER_RETRY_SECONDS (set_membership_marker).
+MEMBERSHIP_MARKER_WRITE_ATTEMPTS = 3
+MEMBERSHIP_MARKER_RETRY_SECONDS = 2.0
+# The same for one membership A record's write (reconcile_membership_record):
+# each attempt reads the record again, re-checks the drains and sends one
+# change request (replace_dns_record, with no conflict retry of its own).
+# One that still fails fails the pass at once.
+MEMBERSHIP_RECORD_WRITE_ATTEMPTS = 3
+MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
+# The membership phase's deadline (membership_deadline): at most this long,
+# and over no later than MEMBERSHIP_RESERVED_SECONDS before the scheduled
+# job's timeout, RECONCILE_JOB_SECONDS after the run began, so that the
+# canonical name, its mirrors and the regional names after it keep the time
+# they had before the membership existed. Every read, write and backoff of
+# the phase, a change request's answer included, is bounded by it
+# (_calls_until); one it cuts short fails the pass.
+MEMBERSHIP_PHASE_SECONDS = 45.0
+MEMBERSHIP_RESERVED_SECONDS = 60.0
+RECONCILE_JOB_SECONDS = 180.0
+_MEMBERSHIP_MARKER = re.compile(r"v2 at=([0-9]{1,12}) set=([0-9a-f]{16})")
+
+
+class MembershipRecordNotWritten(RuntimeError):
+    """A membership A record's write failed, after its retries if it was transient."""
+
+
+class MembershipMarkerNotWritten(RuntimeError):
+    """A membership record's freshness marker could not be written."""
+
+
+def membership_record(record: str) -> str:
+    """The membership record of the canonical or mirror record `record`."""
+    return MEMBERSHIP_PREFIX + record.rstrip(".") + "."
+
+
+def membership_now() -> int:
+    """The time a freshness marker records, in Unix seconds."""
+    return int(time.time())
+
+
+def membership_set_digest(ips: list[str]) -> str:
+    """The digest of a set of addresses that a freshness marker names."""
+    joined = "\n".join(sorted(set(ips)))
+    return hashlib.sha256(joined.encode("ascii")).hexdigest()[:16]
+
+
+def membership_marker_value(at: int, ips: list[str]) -> str:
+    """The TXT value of a freshness marker, quoted as Cloud DNS takes it."""
+    return f'"v2 at={at} set={membership_set_digest(ips)}"'
+
+
+def membership_marker(rrdatas: list[str]) -> tuple[int, str] | None:
+    """(time, digest) of a freshness marker's one TXT value; None if it has none.
+
+    One pair of outer quotes is taken off, as Cloud DNS lists a TXT value;
+    nothing else is.
+    """
+    if len(rrdatas) != 1:
+        return None
+    value = rrdatas[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        value = value[1:-1]
+    match = _MEMBERSHIP_MARKER.fullmatch(value)
+    return (int(match.group(1)), match.group(2)) if match else None
+
+
+def _marker_age(at: int, now: int) -> int | None:
+    """Seconds since `at`; 0 up to MEMBERSHIP_MARKER_SKEW_SECONDS ahead, None further."""
+    age = now - at
+    if age < -MEMBERSHIP_MARKER_SKEW_SECONDS:
+        return None
+    return max(age, 0)
+
+
+def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -> None:
+    """Write `value` as `record`'s one TXT value, re-checking the drains first.
+
+    `exists` says whether the record has a TXT value now: an update if so, a
+    create if not. A write that fails is tried again, up to
+    MEMBERSHIP_MARKER_WRITE_ATTEMPTS in all, after a backoff that doubles from
+    MEMBERSHIP_MARKER_RETRY_SECONDS. Before each retry the record is read
+    again, and the verb changes only if the record appeared or disappeared
+    meanwhile (another writer); otherwise the failure was transient, and the
+    same verb is tried again. Raises MembershipMarkerNotWritten if every
+    attempt fails.
+    """
+
+    def _run(verb: str) -> tuple[int, str]:
+        # As in set_dns_ips: every attempt to change a record re-checks the
+        # drains and the setting this pass read, the retries included.
+        _check_pinned_drains()
+        try:
+            p = subprocess.run(
+                ["gcloud", "dns", "record-sets", verb, record,
+                 "--zone", zone, "--project", PROJECT,
+                 "--type", "TXT", "--ttl", str(TTL), "--rrdatas", value],
+                capture_output=True, text=True, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS))
+        except subprocess.TimeoutExpired as exc:
+            # The write may still have landed: the read before the retry says.
+            return 1, f"TimeoutExpired: {exc}"
+        return p.returncode, (p.stderr or p.stdout).strip()
+
+    failure = ""
+    for attempt in range(1, MEMBERSHIP_MARKER_WRITE_ATTEMPTS + 1):
+        if attempt > 1:
+            _sleep_bounded(MEMBERSHIP_MARKER_RETRY_SECONDS * 2 ** (attempt - 2))
+            exists = bool(current_dns_txt(zone, record))
+        code, failure = _run("update" if exists else "create")
+        if code == 0:
+            return
+        log(f"reconcile: membership marker {record} not written "
+            f"attempt={attempt}/{MEMBERSHIP_MARKER_WRITE_ATTEMPTS} error={_redacted(failure)[:500]}")
+    raise MembershipMarkerNotWritten(
+        f"set_membership_marker({record}) failed after "
+        f"{MEMBERSHIP_MARKER_WRITE_ATTEMPTS} attempts: {failure}")
+
+
+def refresh_membership_marker(zone: str, record: str, ips: list[str], *, apply: bool) -> None:
+    """Rewrite `record`'s freshness marker for the verified set `ips`, unless it is recent.
+
+    Called once the record is verified to hold `ips`. A marker that is
+    missing, malformed, more than MEMBERSHIP_MARKER_SKEW_SECONDS ahead of this
+    clock, MEMBERSHIP_MARKER_REFRESH_SECONDS old, or for another set, is
+    rewritten with the time now and the digest of `ips`; a recent one for
+    `ips` is left as it is. On a dry run the marker is read and what would be
+    written is said, and nothing is written. A read or a rewrite that fails
+    is raised: whether it fails the pass is reconcile_membership's call
+    (_membership_not_reconciled).
+    """
+    current = current_dns_txt(zone, record)
+    now = membership_now()
+    marker = membership_marker(current)
+    if marker is not None and marker[1] == membership_set_digest(ips):
+        age = _marker_age(marker[0], now)
+        if age is not None and age < MEMBERSHIP_MARKER_REFRESH_SECONDS:
+            if not apply:
+                log(f"reconcile: membership marker {record} is current ({age} s old)")
+            return
+    value = membership_marker_value(now, ips)
+    if not apply:
+        log(f"reconcile: DRY-RUN membership marker {record} -> {value} (pass --apply to change DNS)")
+        return
+    set_membership_marker(zone, record, value, exists=bool(current))
+    log(f"reconcile: APPLIED membership marker {record} at={now} set={membership_set_digest(ips)}")
+
+
+# What reading a record or a marker can raise: a gcloud failure, the
+# deadline (a RuntimeError), an answer that cannot be parsed, or the
+# transport.
+_READ_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, http.client.HTTPException)
+
+
+def membership_marker_age(zone: str, record: str, ips: list[str] | None = None) -> int | None:
+    """How many seconds ago `record`'s freshness marker was written.
+
+    None if no reader would trust it: missing, unreadable, not one value of
+    the form `v2 at=<seconds> set=<digest>`, or more than
+    MEMBERSHIP_MARKER_SKEW_SECONDS ahead of this clock; or, given `ips`, for
+    another set than `ips`.
+    """
+    try:
+        marker = membership_marker(current_dns_txt(zone, record))
+    except _READ_ERRORS as exc:
+        log(f"reconcile: membership marker {record} could not be read ({exc})")
+        return None
+    if marker is None:
+        return None
+    if ips is not None and marker[1] != membership_set_digest(ips):
+        log(f"reconcile: membership marker {record} names another set than {sorted(set(ips))}")
+        return None
+    return _marker_age(marker[0], membership_now())
+
+
+def _membership_not_reconciled(
+    names: list[tuple[str, str]],
+    why: str,
+    *,
+    may_wait: bool,
+    ips: list[str] | None = None,
+) -> bool:
+    """Log that the membership records `names` were not reconciled; True if only a warning.
+
+    `may_wait` says whether the failure may wait for the next pass: a read
+    that failed, or a marker alone not written, on a pass that applies and
+    is not strict (reconcile_membership). Then a record whose freshness
+    marker is younger than MEMBERSHIP_MARKER_ALERT_SECONDS is a warning: its
+    reader still trusts it for at least seven minutes, and the next pass
+    tries again. Given `ips`, the set the pass would publish (verified, for
+    a marker write; for a failed read of the record, the set it would have
+    written), the marker must also name that set: one for another set is
+    refused by its reader now, or names a record that holds a set this pass
+    would not publish.
+    Any other record is an error, and fails the pass, with the `[FAIL]` line
+    the reconciler's alert reads: a marker that old, missing, unreadable,
+    too far ahead of this clock, or for another set, and every failure that
+    may not wait (an A record not written after its retries, no instance
+    left, the phase's deadline, a strict pass, a dry run).
+    """
+    warning_only = True
+    for zone, name in names:
+        age = membership_marker_age(zone, name, ips) if may_wait else None
+        if age is not None and age < MEMBERSHIP_MARKER_ALERT_SECONDS:
+            log(f"reconcile: WARNING: membership {name} not reconciled ({why}); "
+                f"its marker is {age} s old, and the next pass tries again")
+        else:
+            warning_only = False
+            log(f"reconcile: ERROR: membership {name} not reconciled: {why}")
+    return warning_only
+
+
+def membership_leaving(members: list[dict], *, deadline: float | None = None) -> frozenset[str] | None:
+    """Which of `members` their groups are deleting or abandoning; None if unknown.
+
+    Only the groups of the members' regions are read, so a group the
+    membership cannot draw from (a drained, pending or excluded region's)
+    never keeps it from being written. Read after the floor, for the
+    membership records alone: with `off`, so that every other name is what it
+    always was and nothing else reads the groups; with the setting on, when
+    the pass's own read of every group (leaving_instances) failed. Every read
+    is bounded by `deadline` (balancer.instances_leaving). A read that the
+    deadline cuts short is not a read that failed: it raises
+    DeadlineExceeded, which fails the pass whatever the markers say.
+    """
+    try:
+        groups = gcp_enclave_groups()
+        read = {inst["region"]: groups[inst["region"]] for inst in members if inst["region"] in groups}
+        return frozenset(balancer.instances_leaving(read, deadline=deadline))
+    except DeadlineExceeded:
+        raise
+    except balancer.DeadlineReached as exc:
+        raise DeadlineExceeded(f"the membership phase reached its deadline: {exc}") from exc
+    except (balancer.Unreadable, *_READ_ERRORS) as exc:
+        log(f"reconcile: could not read which instances their groups are deleting ({exc})")
+        return None
+
+
+def _transient_write_failure(exc: BaseException) -> bool:
+    """Whether a membership A record's write that raised `exc` is worth another attempt.
+
+    A server error, a conflict or a rate limit, the transport (a refused or
+    reset connection, a timeout, a truncated answer), the access token, a
+    read before the write, or an answer with no change ID: yes. Another HTTP
+    status (a 400 or a 403 is the same next time), or the deadline: no.
+    """
+    if isinstance(exc, DeadlineExceeded):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in {409, 412, 429} or exc.code >= 500
+    return isinstance(exc, (OSError, http.client.HTTPException, subprocess.SubprocessError,
+                            RuntimeError, json.JSONDecodeError))
+
+
+def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply: bool) -> None:
+    """Reconcile one membership record to a flat A record of `ips` with TTL TTL.
+
+    Compared whole, where the canonical names' flat writer
+    (reconcile_dns_record) compares addresses only: a record with the right
+    addresses but another TTL, a routing policy, or a CNAME in its place is
+    replaced, in one atomic change (replace_dns_record), so that no resolver
+    keeps an instance that left for longer than TTL seconds. A write that
+    fails transiently (_transient_write_failure) is tried again, up to
+    MEMBERSHIP_RECORD_WRITE_ATTEMPTS in all, after a backoff that doubles from
+    MEMBERSHIP_RECORD_RETRY_SECONDS, each attempt reading the record again,
+    re-checking the drains and sending one change request: a conflict is
+    retried here alone, not also inside replace_dns_record. A write that
+    still fails, or fails otherwise, raises MembershipRecordNotWritten; the
+    first read raises as it is.
+    """
+    desired = {"name": record, "type": "A", "ttl": TTL, "rrdatas": ips}
+    current = current_dns_record(zone, record, "A")
+    if _same_dns_record(current, desired):
+        log(f"reconcile: membership {record} already correct ({len(ips)} A)")
+        return
+    shown: object = []
+    replacing: list[str] = []
+    if current is not None:
+        try:
+            shown = sorted(record_ips(current))
+        except ValueError:
+            shown = "<a record it cannot read>"
+        if current.get("ttl") != TTL:
+            replacing.append(f"TTL {current.get('ttl')}")
+        if "routingPolicy" in current:
+            replacing.append("a routing policy")
+    drift = f" (replacing {' and '.join(replacing)})" if replacing else ""
+    log(f"reconcile: membership {record} {shown} -> {ips}{drift}")
+    if not apply:
+        log(f"reconcile: DRY-RUN membership {record} (pass --apply to change DNS)")
+        return
+    failure: BaseException | None = None
+    for attempt in range(1, MEMBERSHIP_RECORD_WRITE_ATTEMPTS + 1):
+        if attempt > 1:
+            _sleep_bounded(MEMBERSHIP_RECORD_RETRY_SECONDS * 2 ** (attempt - 2))
+        try:
+            replace_dns_record(zone, desired, conflict_rereads=0)
+        except _READ_ERRORS as exc:
+            if isinstance(exc, DeadlineExceeded):
+                raise
+            if not _transient_write_failure(exc):
+                raise MembershipRecordNotWritten(f"membership {record} not written: {exc}") from exc
+            failure = exc
+            log(f"reconcile: membership {record} not written "
+                f"attempt={attempt}/{MEMBERSHIP_RECORD_WRITE_ATTEMPTS} error={_redacted(str(exc))[:500]}")
+            continue
+        log(f"reconcile: APPLIED membership {record}")
+        return
+    raise MembershipRecordNotWritten(
+        f"membership {record} not written after {MEMBERSHIP_RECORD_WRITE_ATTEMPTS} attempts: {failure}"
+    ) from failure
+
+
+def membership_deadline(run_started: float) -> float:
+    """When the membership phase must be over (balancer._monotonic).
+
+    MEMBERSHIP_PHASE_SECONDS from now, and no later than
+    MEMBERSHIP_RESERVED_SECONDS before the job's timeout, which counts from
+    `run_started`, about when the run began.
+    """
+    return min(balancer._monotonic() + MEMBERSHIP_PHASE_SECONDS,
+               run_started + RECONCILE_JOB_SECONDS - MEMBERSHIP_RESERVED_SECONDS)
+
+
+def reconcile_membership(
+    members: list[dict],
+    leaving: frozenset[str] | None,
+    *,
+    apply: bool,
+    strict: bool = False,
+    deadline: float | None = None,
+) -> bool:
+    """Reconcile the membership records; False if the pass should fail on them.
+
+    `members` is what the canonical name gets with `off`, `leaving` the
+    instances their groups are deleting or abandoning, as the pass read them
+    with the setting on; None if it did not read them (`off`) or could not,
+    in which case the members' own groups are read here (membership_leaving).
+    The records get `members` less `leaving`, in every setting; with
+    `leaving` unknown, or nothing left, they are not written. Each record is
+    then verified whole, TTL and shape included (reconcile_membership_record),
+    and only then its freshness marker refreshed for the set verified
+    (refresh_membership_marker); a dry run reads the marker and says what it
+    would write. Only a production API host has them: an ad hoc run under
+    another host writes none, as reconcile_confidential and the others do.
+
+    Called after the floor, so below it the records keep their last-good
+    value, as the canonical name does, and their markers age. Called before
+    the canonical record, so an instance joins the membership no later than
+    the name and leaves it no later either. Every call is bounded by
+    `deadline` (membership_deadline), so that the phase cannot keep the pass
+    from the canonical names; one it cuts short fails the pass. A record that
+    is not reconciled is a warning only if the failure may wait for the next
+    pass and its marker is young (_membership_not_reconciled); with `strict`
+    (the mode workflow entering `only`), or on a dry run, none may wait.
+    Either way the caller reconciles the canonical record as usual, and on a
+    failure then ends the pass with a `[FAIL]` line and
+    MEMBERSHIP_FAILED_STATUS. A drain or setting that changed meanwhile still
+    stops the pass (DrainsChangedError, from replace_dns_record or
+    set_membership_marker).
+    """
+    if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
+        log(f"reconcile: membership not published: {API_HOST} is not a production API host")
+        return True
+    names = [(zone, membership_record(record)) for zone, record in [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]]
+    may_wait = apply and not strict
+    with _calls_until(deadline):
+        if leaving is None:
+            try:
+                leaving = membership_leaving(members, deadline=deadline)
+            except DeadlineExceeded as exc:
+                return _membership_not_reconciled(names, str(exc), may_wait=False)
+        if leaving is None:
+            return _membership_not_reconciled(
+                names, "which instances their groups are deleting or abandoning could not be read",
+                may_wait=may_wait)
+        gone = sorted(inst["name"] for inst in members if inst["name"] in leaving)
+        if gone:
+            log(f"reconcile: membership leaves out {gone}: their group is deleting or abandoning them")
+        ips = sorted({inst["ip"] for inst in members if inst["name"] not in leaving})
+        if not ips:
+            return _membership_not_reconciled(names, "no instance is left to publish", may_wait=False)
+        reconciled = True
+        for zone, name in names:
+            try:
+                reconcile_membership_record(zone, name, ips, apply=apply)
+            except (DeadlineExceeded, MembershipRecordNotWritten) as exc:
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+                continue
+            except _READ_ERRORS as exc:
+                # The record could not be read, so whether it holds `ips` is
+                # not known; its marker says which set a pass last verified
+                # there. One for another set means the record was verified
+                # holding a set this pass would not publish, which its reader
+                # trusts until the marker is old: that may not wait.
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
+                                                         ips=ips)
+                continue
+            try:
+                refresh_membership_marker(zone, name, ips, apply=apply)
+            except DeadlineExceeded as exc:
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+            except _READ_ERRORS as exc:
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
+                                                         ips=ips)
+        return reconciled
 
 
 CONFIDENTIAL_HOSTS = tuple(
@@ -1874,7 +2584,7 @@ def reconcile_nyte(
             publish = ips
             if publisher is not None:
                 publish = publisher.addresses(
-                    f"NYTE {host}", [host], ips, confidential=host == NYTE_API_HOSTS[1],
+                    f"NYTE {host}", [host], ips, policy=host == NYTE_API_HOSTS[1],
                 )
             reconcile_dns_record(NYTE_API_ZONE, record, publish, apply=apply, label="NYTE API")
         elif current_dns_ips(NYTE_API_ZONE, record):
@@ -1945,9 +2655,9 @@ def reconcile_confidential(
     log(f"reconcile: {tier} readiness qualified={len(ips)}/{len(healthy)}")
     publish = ips
     if publisher is not None and ips:
-        # One verdict for the tier: a gateway qualifies only if it passes every
-        # host of the tier, and so does the balancer.
-        publish = publisher.addresses(f"{tier} names", list(hosts), ips, confidential=True)
+        # A gateway qualifies only if it passes every host of the tier. These
+        # are policy names, so the balancer's address never joins them.
+        publish = publisher.addresses(f"{tier} names", list(hosts), ips, policy=True)
     for zone, name in zones:
         record = name + "."
         if ips:
@@ -2142,7 +2852,7 @@ def report_balancer_status() -> int:
         return 0
     print("the balancer could not be published now:")
     for reason in publisher.withdrawn:
-        print("  - " + balancer.redact(reason, _BALANCER_ADDRESS))
+        print("  - " + _redacted(reason))
     return 1
 
 
@@ -2157,15 +2867,6 @@ READINESS_REFUSAL = (
     "sent connections before it can attest; see docs/runbooks/gateway-balancer.md"
 )
 
-# Why nothing in this change may set `only`. Lifting it is a reviewed change.
-ONLY_BLOCKERS = (
-    "refusing --set-balancer-mode only. Two things have to change first, in a "
-    "reviewed change: (1) the control plane collects receipt keys from one "
-    "target per address of the canonical name, so with the balancer's address "
-    "alone it would collect one instance's key per run; (2) no region can be "
-    "tested through the balancer before it takes balancer traffic. See "
-    "docs/runbooks/gateway-balancer.md."
-)
 _TEMPLATE_IMAGE_KEY = "tee-image-reference"
 
 
@@ -2218,8 +2919,10 @@ def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
     return refusals
 
 
-def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
-    """--set-balancer-mode. `off` is never refused; the others must earn it."""
+def set_balancer_mode(target: str) -> int:
+    """--set-balancer-mode. `off` is never refused; `mixed` and `only` must earn it,
+    each by the same checks. Neither ever puts the balancer under a policy name
+    (BalancerPublisher)."""
     drains = persistent_drains()
     current = observed_balancer_mode()
     if target == "off":
@@ -2232,9 +2935,6 @@ def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
             "addresses. Backend capacities were left as they are."
         )
         return 0
-    if target == "only" and not override_only:
-        log(ONLY_BLOCKERS)
-        return 1
 
     refusals: list[str] = []
     rolling = sorted(region for region, origin in drains.items() if origin != "operator")
@@ -2293,8 +2993,17 @@ def set_balancer_mode(target: str, *, override_only: bool = False) -> int:
     return 0
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse's parser, whose diagnostics go through _redacted: a refused
+    argument is quoted in them, and they are printed before the balancer's
+    address is read, while any address could be it."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(_redacted(message))
+
+
 def _main_unlocked() -> int:
-    ap = argparse.ArgumentParser()
+    ap = _Parser()
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true",
                    help="(default) print the would-be healthy set; change nothing")
@@ -2330,11 +3039,6 @@ def _main_unlocked() -> int:
         help="change the balancer setting (off is never refused)",
     )
     ap.add_argument(
-        "--override-only-blockers",
-        action="store_true",
-        help="with --set-balancer-mode only: proceed although its blockers stand",
-    )
-    ap.add_argument(
         "--drain-origin",
         choices=("operator", "rollout"),
         default="operator",
@@ -2349,8 +3053,18 @@ def _main_unlocked() -> int:
         action="store_true",
         help="with --list-drain-regions, print only region names",
     )
+    ap.add_argument(
+        "--strict-membership",
+        action="store_true",
+        help="with --apply, fail the pass (exit status 4) on any membership record "
+             "not reconciled, whatever its marker's age",
+    )
     args = ap.parse_args()
-
+    run_started = _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
+    # Flags that do not go together are refused before anything is read.
+    if args.regions_only and not args.list_drain_regions:
+        ap.error("--regions-only requires --list-drain-regions")
+    origin = "operator"
     if args.set_drain_region:
         if args.drain_origin == "rollout":
             if not args.github_run_id or not re.fullmatch(
@@ -2360,10 +3074,16 @@ def _main_unlocked() -> int:
                     "--drain-origin=rollout requires a numeric --github-run-id"
                 )
             origin = f"rollout:{args.github_run_id}"
-        else:
-            if args.github_run_id:
-                ap.error("--github-run-id requires --drain-origin=rollout")
-            origin = "operator"
+        elif args.github_run_id:
+            ap.error("--github-run-id requires --drain-origin=rollout")
+    elif args.drain_origin != "operator" or args.github_run_id:
+        ap.error("--drain-origin/--github-run-id require --set-drain-region")
+    # Before anything that can print a record, whatever the setting and the
+    # flag: a record can hold the balancer's address in any setting (the
+    # first pass after the way back, `off`, replaces what `only` left).
+    read_balancer_address()
+
+    if args.set_drain_region:
         try:
             drains = update_persistent_drain(
                 args.set_drain_region,
@@ -2381,8 +3101,6 @@ def _main_unlocked() -> int:
         )
         return 0
     if args.clear_drain_region:
-        if args.drain_origin != "operator" or args.github_run_id:
-            ap.error("--drain-origin/--github-run-id require --set-drain-region")
         drains = update_persistent_drain(args.clear_drain_region, enabled=False)
         log(
             "persistent canonical drains: "
@@ -2396,8 +3114,6 @@ def _main_unlocked() -> int:
         )
         return 0
     if args.list_drain_regions:
-        if args.drain_origin != "operator" or args.github_run_id:
-            ap.error("--drain-origin/--github-run-id require --set-drain-region")
         drains = persistent_drains()
         if args.regions_only:
             print("\n".join(sorted(drains)))
@@ -2408,12 +3124,6 @@ def _main_unlocked() -> int:
                 )
             )
         return 0
-    if args.regions_only:
-        ap.error("--regions-only requires --list-drain-regions")
-    if args.drain_origin != "operator" or args.github_run_id:
-        ap.error("--drain-origin/--github-run-id require --set-drain-region")
-    if args.override_only_blockers and args.set_balancer_mode != "only":
-        ap.error("--override-only-blockers requires --set-balancer-mode only")
     if args.balancer_mode:
         persistent_drains()
         print(observed_balancer_mode())
@@ -2421,15 +3131,14 @@ def _main_unlocked() -> int:
     if args.balancer_status:
         return report_balancer_status()
     if args.set_balancer_mode:
-        return set_balancer_mode(
-            args.set_balancer_mode, override_only=args.override_only_blockers
-        )
+        return set_balancer_mode(args.set_balancer_mode)
 
     # DNS membership is gated first on the signed trust digest set. Artifact
     # Registry is a recovery-only fallback: consult it only when a live instance
     # fails the signed set, rather than scanning release history every two
     # minutes during steady state.
     confidential_failed = False
+    membership_failed = False
     try:
         provision_nyte_challenge_delegation(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -2473,12 +3182,18 @@ def _main_unlocked() -> int:
     balancer_mode = observed_balancer_mode()
     # With the setting on, an instance its group is deleting or abandoning is
     # no member: it leaves every name this pass publishes, the per-region
-    # names included, and is no balancer target. Scale-in happens only then
-    # (the tooling lets an autoscaler scale in only under `only`). With
-    # `off` the groups are not read and every name is what it always was.
+    # names included, and is no balancer target. The tooling never lets an
+    # autoscaler scale in (tools/gcp-mig-autoscaler.sh); a roll, the stockout
+    # relief or the group itself can still remove an instance. With `off`
+    # the groups are read for the membership records alone (reconcile_membership,
+    # below), and every other name is what it always was.
     leaving: frozenset[str] = frozenset()
+    # What the groups said, kept for the membership records: None if they
+    # could not be read (or, with `off`, were not read here).
+    leaving_read: frozenset[str] | None = None
     if balancer_mode != "off":
-        leaving = leaving_instances(results) or frozenset()
+        leaving_read = leaving_instances(results)
+        leaving = leaving_read or frozenset()
         gone = sorted(inst["name"] for inst in healthy if inst["name"] in leaving)
         if gone:
             log(
@@ -2495,8 +3210,9 @@ def _main_unlocked() -> int:
         i for i in healthy if i["region"] not in canonical_excludes
     ]
     healthy_ips = sorted({i["ip"] for i in canonical_healthy})
-    # With the setting `off` nothing below knows a balancer exists: no read,
-    # no probe, no extra argument, the records of every pass before it.
+    # With the setting `off` nothing below knows a balancer exists: no read
+    # (but of its address, for redaction, at the start of the run), no probe,
+    # no extra argument, the records of every pass before it.
     publisher: BalancerPublisher | None = None
     if balancer_mode != "off":
         publisher = BalancerPublisher(
@@ -2573,6 +3289,17 @@ def _main_unlocked() -> int:
             if CANONICAL_GEO and not geo_degraded:
                 verify_geo_zones(canonical_healthy)
 
+            # No setting puts an instance its group is deleting or abandoning
+            # in the membership. With the setting on the pass has read the
+            # groups; with `off`, or if that read failed, the members' own
+            # groups are read there, after the floor, for the membership alone.
+            # Bounded by its own deadline, so that it leaves the names after
+            # it the time they had before it (membership_deadline).
+            membership_failed = not reconcile_membership(
+                canonical_healthy, leaving_read, apply=args.apply,
+                strict=args.strict_membership, deadline=membership_deadline(run_started),
+            )
+
             reconcile_canonical_record(
                 DNS_ZONE,
                 RECORD,
@@ -2616,6 +3343,20 @@ def _main_unlocked() -> int:
         # has been released through its failure path.
         raise
     # Surface failures to monitoring, but only after ordinary DNS is reconciled.
+    if membership_failed:
+        # A line that starts with the marker, at column 0 on stderr, is what
+        # the reconciler's alert reads: quill-router infra/
+        # dns_reconciler_alerts.tf (quill-router#3203), the policy "TR
+        # Gateway: the DNS reconciler stopped a pass on a [FAIL] guard", on
+        # textPayload=~"^\[FAIL\] ". Only an ERROR gets here
+        # (_membership_not_reconciled): a write that failed after its
+        # retries, no instance left, the phase's deadline, a strict pass, or
+        # a failure that could wait but whose marker is
+        # MEMBERSHIP_MARKER_ALERT_SECONDS old or untrustworthy. A failure
+        # that could wait, with a younger marker, was a warning.
+        log("[FAIL] the gateway membership records were not all reconciled (the "
+            "ERROR lines above say why); the canonical names do not depend on them "
+            "and were reconciled as usual")
     if publisher is not None:
         # A balancer that was not published is not a failed pass: instance
         # addresses went out, as they would with `off`, and the withdrawal
@@ -2626,26 +3367,118 @@ def _main_unlocked() -> int:
             return BALANCER_EMERGENCY_STATUS
         if publisher.verdict.inconsistent:
             return 1
+    if membership_failed and not (confidential_failed or geo_degraded):
+        return MEMBERSHIP_FAILED_STATUS
     return 1 if confidential_failed or geo_degraded else 0
 
 
-def _without_the_address(run):
-    """Run `run`; an error that would print the balancer's address is reworded.
+def _printed(exc: BaseException) -> str:
+    """What Python prints for `exc`: its frames, notes, group members and
+    every exception chained to it."""
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
 
-    log() already redacts. This covers what is not logged: an uncaught error
-    whose message quotes a record, in a job log that may be public.
+
+def _without_the_address(run):
+    """Run `run`; a failure whose traceback would print the balancer's address
+    (any address, while it is unknown) is raised again without it.
+
+    log() already redacts. This covers what is not logged: an uncaught
+    failure, in a job log that may be public. All of what Python prints for
+    it is checked, not only its message: an error chained to it (a write
+    that quoted a record, then a read after it that failed), its notes, and
+    a cancellation (KeyboardInterrupt) or an exit raised while such an error
+    was handled. Such a failure is raised again as one of its kind, so that
+    main() still tells a DrainsChangedError and an exit keeps its status,
+    with its message redacted and from None; a RuntimeError of that message
+    when its kind cannot be made from one. sync-route53-api-aliases.py's
+    without_address does the same for the copy. main() runs the whole run
+    through it, the lease included, with the address unknown until it is
+    read: any address in what is printed before then is redacted.
+
+    The check (_printable) runs after the handler is left, with nothing
+    being handled: what it raises, a cancellation while it formats the
+    traceback say, has nothing chained to it. Even so, that is not raised:
+    a failure of the stopped run's kind that carries nothing of either is
+    (_value_free).
     """
     try:
         return run()
-    except DrainsChangedError:
-        raise
-    except Exception as exc:
-        if _BALANCER_ADDRESS and _BALANCER_ADDRESS in str(exc):
-            raise RuntimeError(balancer.redact(str(exc), _BALANCER_ADDRESS)) from None
-        raise
+    except BaseException as exc:
+        stopped = exc
+    failed: BaseException | None = None
+    try:
+        raised = _printable(stopped)
+    except BaseException as exc:  # noqa: BLE001 - a cancellation of the check too
+        failed = exc
+    if failed is not None:
+        raise _value_free(stopped, failed) from None
+    if raised is stopped:
+        raise stopped
+    raise raised from None
+
+
+def _printable(exc: BaseException) -> BaseException:
+    """`exc` if nothing Python prints for it names the address; otherwise one
+    of its kind with the message redacted and the same frames, to be raised
+    from None: made from its own arguments when only what is chained to it
+    names the address, a RuntimeError of the redacted message when its kind
+    cannot be made from one or still names it."""
+    printed = _printed(exc)
+    if _redacted(printed) == printed:
+        return exc
+    text = _text(exc)
+    message = _redacted(text)
+    try:
+        replacement = type(exc)(message) if message != text else type(exc)(*exc.args)
+    except Exception:  # noqa: BLE001 - a kind made from other arguments
+        replacement = RuntimeError(message)
+    if _redacted(_printed(replacement)) != _printed(replacement):
+        replacement = RuntimeError(message)
+    return replacement.with_traceback(exc.__traceback__)
+
+
+# What _without_the_address raises in place of a failure it could not check
+# for the balancer's address: this, and nothing of the failure.
+UNCHECKED_FAILURE = ("the run failed, and its failure could not be checked for the balancer's address, "
+                     "so nothing more of it is printed")
+
+
+def _value_free(exc: BaseException, failed: BaseException) -> BaseException:
+    """What _without_the_address raises when checking `exc` raised `failed`:
+    a failure of `exc`'s broad kind that carries nothing of either. A
+    cancellation, of the run or of the check, stays a KeyboardInterrupt; an
+    exit keeps its status (1, with this said, for an exit with a message); a
+    DrainsChangedError stays one, so that main() still tells it; anything
+    else is a RuntimeError that says only this."""
+    if isinstance(failed, KeyboardInterrupt) or isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt()
+    if isinstance(exc, SystemExit):
+        return SystemExit(exc.code if exc.code is None or isinstance(exc.code, int) else UNCHECKED_FAILURE)
+    if isinstance(exc, DrainsChangedError):
+        return DrainsChangedError(UNCHECKED_FAILURE)
+    return RuntimeError(UNCHECKED_FAILURE)
+
+
+# When main() began this run (balancer._monotonic), the lease's acquisition
+# included: the scheduled job's timeout, RECONCILE_JOB_SECONDS, counts from
+# about then (membership_deadline). None outside main(), where a pass counts
+# from its own start.
+_RUN_STARTED: float | None = None
 
 
 def main() -> int:
+    global _RUN_STARTED, _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
+    _RUN_STARTED = balancer._monotonic()
+    # Unknown until this run reads it (read_balancer_address, after the
+    # lease): nothing printed or raised before then names an address.
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, True
+    try:
+        return _without_the_address(_main_once)
+    finally:
+        _RUN_STARTED = None
+
+
+def _main_once() -> int:
     drain_flags = {
         "--set-drain-region",
         "--clear-drain-region",

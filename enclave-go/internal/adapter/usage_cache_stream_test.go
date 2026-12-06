@@ -395,3 +395,53 @@ data: {"type":"message_stop"}
 		}
 	}
 }
+
+// A route that hides what serves it sets both redactions. However the relay
+// publishes an event there (relayed as received, re-encoded for the terminal
+// hook, or read again by the SSE rules from a CRLF-framed block), it carries
+// no cache-write count, while settlement still reads them.
+// HideUpstreamIdentity alone keeps the standard cache detail.
+func TestRelayAnthropicHiddenRouteHidesCacheWrites(t *testing.T) {
+	// The relay splits blocks at LF line ends, so the CRLF-framed events
+	// after message_start reach it as one block.
+	start, rest, _ := strings.Cut(cacheWritingAnthropicStream, "\n\n")
+	crlfAfterStart := start + "\n\n" + toLineEnding(rest, "\r\n")
+	annotate := func(terminal StreamTerminal) error {
+		terminal.UsageFields["cost_microdollars"] = 7
+		return terminal.Emit()
+	}
+	for _, tc := range []struct {
+		name   string
+		stream string
+		hook   func(StreamTerminal) error
+	}{
+		{"relayed", cacheWritingAnthropicStream, nil},
+		{"terminal hook", cacheWritingAnthropicStream, annotate},
+		{"crlf after start", crlfAfterStart, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, hideWrites := range []bool{false, true} {
+				var out bytes.Buffer
+				result, err := RelayAnthropicStreamWithOptions(strings.NewReader(tc.stream), &out, "msg_public", "public-model", AnthropicRelayOptions{
+					BeforeTerminal: tc.hook, HideUpstreamIdentity: true, HideCacheWrites: hideWrites,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.Usage == nil || result.Usage.CacheCreationInputTokens != 2000 || result.Usage.CacheCreation1hInputTokens != 2000 || result.Usage.CacheReadInputTokens != 6034 {
+					t.Fatalf("hideWrites=%t: settlement usage = %+v", hideWrites, result.Usage)
+				}
+				got := out.String()
+				if strings.Contains(got, "msg_03") || strings.Contains(got, "claude-haiku") || !strings.Contains(got, `"cache_read_input_tokens":6034`) || !strings.Contains(got, `"output_tokens":10`) || !strings.Contains(got, "event: message_stop") {
+					t.Fatalf("hideWrites=%t: hidden relay output:\n%s", hideWrites, got)
+				}
+				if tc.hook != nil && !strings.Contains(got, `"cost_microdollars":7`) {
+					t.Fatalf("hideWrites=%t: terminal hook's field missing:\n%s", hideWrites, got)
+				}
+				if wrote := strings.Contains(got, "cache_creation"); wrote == hideWrites {
+					t.Fatalf("hideWrites=%t: cache writes published = %t:\n%s", hideWrites, wrote, got)
+				}
+			}
+		})
+	}
+}
