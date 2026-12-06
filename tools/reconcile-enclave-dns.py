@@ -627,23 +627,27 @@ def finish_reconcile_lease(lease: ReconcileLease, *, succeeded: bool) -> None:
         "expires_at": expires_at,
     }
 
-    def release() -> int | None:
-        return _write_reconcile_lock(
-            _storage_access_token(),
-            payload,
-            if_generation_match=lease.generation,
-        )
-
     # In the scheduled job the token and the write together answer by
     # cleanup_deadline, or the release is abandoned: their own timeouts bound
     # each socket operation, so an answer sent a little at a time would hold
     # them past the job's timeout. The pass's own [FAIL] lines are printed by
     # now; a guard's, that of a run stopped by sys.exit, as the run ends.
     started = job_started()
-    generation = release() if started is None else _answer_by(
-        cleanup_deadline(started), release,
-        "the lease's release reached its deadline", worker="lease-release",
-    )
+    deadline = None if started is None else cleanup_deadline(started)
+    cut = "the lease's release reached its deadline"
+
+    def release() -> int | None:
+        token = _storage_access_token()
+        if deadline is not None and balancer._monotonic() >= deadline:
+            # Nobody is waiting for it any more: no write is begun.
+            raise DeadlineExceeded(cut)
+        return _write_reconcile_lock(
+            token,
+            payload,
+            if_generation_match=lease.generation,
+        )
+
+    generation = release() if deadline is None else _answer_by(deadline, release, cut, worker="lease-release")
     if generation is None:
         raise RuntimeError("reconcile lease ownership changed before completion")
     log(
@@ -674,7 +678,7 @@ def reconcile_singleflight() -> Iterator[bool]:
 # The deadline that every bounded call below honours while it is set, and
 # the phase it ends, which a DeadlineExceeded names. The membership records'
 # phase always has one (reconcile_membership, membership_deadline), so that
-# no retry of theirs can keep a pass from the names after it. In the
+# no retry of theirs can keep a pass from reaching the canonical names. In the
 # scheduled job (job_started) the derived names and the canonical phase have
 # one each too (derived_deadline, canonical_deadline), so that the pass ends,
 # its lease released, before the job's timeout. It is None otherwise, and
@@ -2209,22 +2213,23 @@ MEMBERSHIP_MARKER_RETRY_SECONDS = 2.0
 # One that still fails fails the pass at once.
 MEMBERSHIP_RECORD_WRITE_ATTEMPTS = 3
 MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
-# The membership phase, in every pass: at most MEMBERSHIP_PHASE_SECONDS
-# (membership_deadline). With flat records it comes first, before the derived
-# names, whose probes and writes took 80 s on 2026-12-06; with GEO routing
-# after the derived names and the GEO checks.
+# The membership phase's deadline (membership_deadline), in every pass: at
+# most this long, and over no later than MEMBERSHIP_RESERVED_SECONDS before
+# RECONCILE_JOB_SECONDS, the scheduled job's timeout, counted from when the
+# run began, so that the names after it keep the time they had before the
+# membership existed.
 #
 # The rest bind only an execution of the scheduled job (job_started), which
-# has a timeout, RECONCILE_JOB_SECONDS, and a lease to release before it. A
-# pass that a workflow, a recovery or an operator runs has neither: there the
-# names after the membership take the time they need, as they always did,
-# because a pass that fails can stop a rollout or a recovery halfway. In the
-# job, counted from when the run began:
-#
-#   The membership phase ends MEMBERSHIP_RESERVED_SECONDS before the timeout.
+# has that timeout and a lease to release before it. With flat records it
+# writes the membership first, before the derived names, whose probes and
+# writes took 80 s on 2026-12-06 and left a membership after them no time. A
+# pass that a workflow, a recovery or an operator runs keeps the order it
+# always had, the membership just before the canonical name, and the time:
+# one that fails, or outlasts its step's own timeout, can stop a rollout or a
+# recovery halfway. In the job, counted from when the run began:
 #
 #   The derived names, NYTE, confidential and Trusted (derived_deadline), end
-#   DERIVED_RESERVED_SECONDS before it. With the membership first,
+#   DERIVED_RESERVED_SECONDS before the timeout. With the membership first,
 #   2026-12-06's slowest pass would have finished them 133 s after taking its
 #   lease (40.5 s to the first write, 12.1 s of membership writes, then their
 #   80.4 s), and the run began a little before the lease.
@@ -2234,9 +2239,9 @@ MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
 #
 #   The lease's release (cleanup_deadline), after the [FAIL] lines, ends
 #   CLEANUP_RESERVED_SECONDS before it. What is left is for the task's
-#   start-up, which the timeout counts and the run does not: under 10 s in
-#   99 of 100 executions on 2026-12-06. A release that starts later than that
-#   still gets CLEANUP_MINIMUM_SECONDS.
+#   start-up, which the timeout counts and the run does not: almost always
+#   under 10 s. A release that starts too late for that still gets
+#   CLEANUP_MINIMUM_SECONDS.
 #
 # Every probe, read, write and backoff of a phase, a change request's answer
 # included, is bounded by its deadline (_calls_until, _run_by_the_deadline).
@@ -2408,10 +2413,12 @@ def _membership_not_reconciled(
     names: list[tuple[str, str]],
     why: str,
     *,
+    failed: list[str],
     may_wait: bool,
     ips: list[str] | None = None,
-) -> bool:
-    """Log that the membership records `names` were not reconciled; True if only a warning.
+) -> None:
+    """Log that the membership records `names` were not reconciled, adding to
+    `failed` each that is more than a warning.
 
     `may_wait` says whether the failure may wait for the next pass: a read
     that failed, or a marker alone not written, on a pass that applies and
@@ -2429,16 +2436,14 @@ def _membership_not_reconciled(
     may not wait (an A record not written after its retries, no instance
     left, the phase's deadline, a strict pass, a dry run).
     """
-    warning_only = True
     for zone, name in names:
         age = membership_marker_age(zone, name, ips) if may_wait else None
         if age is not None and age < MEMBERSHIP_MARKER_ALERT_SECONDS:
             log(f"reconcile: WARNING: membership {name} not reconciled ({why}); "
                 f"its marker is {age} s old, and the next pass tries again")
         else:
-            warning_only = False
+            failed.append(name)
             log(f"reconcile: ERROR: membership {name} not reconciled: {why}")
-    return warning_only
 
 
 def membership_leaving(members: list[dict], *, deadline: float | None = None) -> frozenset[str] | None:
@@ -2555,17 +2560,15 @@ def job_started() -> float | None:
     return _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
 
 
-def membership_deadline(started: float | None) -> float:
+def membership_deadline(run_started: float) -> float:
     """When the membership phase must be over (balancer._monotonic).
 
-    MEMBERSHIP_PHASE_SECONDS from now, and in the scheduled job, which
-    `started` (job_started), no later than MEMBERSHIP_RESERVED_SECONDS before
-    its timeout.
+    MEMBERSHIP_PHASE_SECONDS from now, and no later than
+    MEMBERSHIP_RESERVED_SECONDS before the job's timeout, which counts from
+    `run_started`, about when the run began.
     """
-    phase = balancer._monotonic() + MEMBERSHIP_PHASE_SECONDS
-    if started is None:
-        return phase
-    return min(phase, started + RECONCILE_JOB_SECONDS - MEMBERSHIP_RESERVED_SECONDS)
+    return min(balancer._monotonic() + MEMBERSHIP_PHASE_SECONDS,
+               run_started + RECONCILE_JOB_SECONDS - MEMBERSHIP_RESERVED_SECONDS)
 
 
 def derived_deadline(started: float | None) -> float | None:
@@ -2600,6 +2603,7 @@ def reconcile_membership(
     apply: bool,
     strict: bool = False,
     deadline: float | None = None,
+    failed: list[str] | None = None,
 ) -> bool:
     """Reconcile the membership records; False if the pass should fail on them.
 
@@ -2618,13 +2622,11 @@ def reconcile_membership(
     Called only above the floor, so below it the records keep their
     last-good value, as the canonical name does, and their markers age.
     Called before the canonical record, so an instance joins the membership
-    no later than the name and leaves it no later either: with flat records
-    before the NYTE, confidential and Trusted names too, whose probes and
-    writes would otherwise use up its deadline; with GEO routing after its
-    checks. Every call is bounded by `deadline` (membership_deadline), at
-    most MEMBERSHIP_PHASE_SECONDS; one it cuts short fails the pass. The
-    names after it start later by what the phase took; in the scheduled job
-    they have deadlines of their own (derived_deadline, canonical_deadline). A
+    no later than the name and leaves it no later either: just before it, or,
+    in the scheduled job with flat records, before the NYTE, confidential and
+    Trusted names too, whose probes and writes would otherwise use up its
+    deadline. Every call is bounded by `deadline` (membership_deadline), at
+    most MEMBERSHIP_PHASE_SECONDS; one it cuts short fails the pass. A
     record that is not reconciled is a warning only if the failure
     may wait for the next pass and its marker is young
     (_membership_not_reconciled); with `strict`
@@ -2633,35 +2635,39 @@ def reconcile_membership(
     failure then ends the pass with a `[FAIL]` line and
     MEMBERSHIP_FAILED_STATUS. A drain or setting that changed meanwhile still
     stops the pass (DrainsChangedError, from replace_dns_record or
-    set_membership_marker).
+    set_membership_marker). The records that fail the pass are added to
+    `failed` as they do, so that the caller has them then, too.
     """
     if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
         log(f"reconcile: membership not published: {API_HOST} is not a production API host")
         return True
     names = [(zone, membership_record(record)) for zone, record in [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]]
     may_wait = apply and not strict
+    failed = [] if failed is None else failed
     with _calls_until(deadline):
         if leaving is None:
             try:
                 leaving = membership_leaving(members, deadline=deadline)
             except DeadlineExceeded as exc:
-                return _membership_not_reconciled(names, str(exc), may_wait=False)
+                _membership_not_reconciled(names, str(exc), failed=failed, may_wait=False)
+                return not failed
         if leaving is None:
-            return _membership_not_reconciled(
+            _membership_not_reconciled(
                 names, "which instances their groups are deleting or abandoning could not be read",
-                may_wait=may_wait)
+                failed=failed, may_wait=may_wait)
+            return not failed
         gone = sorted(inst["name"] for inst in members if inst["name"] in leaving)
         if gone:
             log(f"reconcile: membership leaves out {gone}: their group is deleting or abandoning them")
         ips = sorted({inst["ip"] for inst in members if inst["name"] not in leaving})
         if not ips:
-            return _membership_not_reconciled(names, "no instance is left to publish", may_wait=False)
-        reconciled = True
+            _membership_not_reconciled(names, "no instance is left to publish", failed=failed, may_wait=False)
+            return not failed
         for zone, name in names:
             try:
                 reconcile_membership_record(zone, name, ips, apply=apply)
             except (DeadlineExceeded, MembershipRecordNotWritten) as exc:
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=False)
                 continue
             except _READ_ERRORS as exc:
                 # The record could not be read, so whether it holds `ips` is
@@ -2669,17 +2675,15 @@ def reconcile_membership(
                 # there. One for another set means the record was verified
                 # holding a set this pass would not publish, which its reader
                 # trusts until the marker is old: that may not wait.
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
-                                                         ips=ips)
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=may_wait, ips=ips)
                 continue
             try:
                 refresh_membership_marker(zone, name, ips, apply=apply)
             except DeadlineExceeded as exc:
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=False)
             except _READ_ERRORS as exc:
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
-                                                         ips=ips)
-        return reconciled
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=may_wait, ips=ips)
+        return not failed
 
 
 CONFIDENTIAL_HOSTS = tuple(
@@ -3227,7 +3231,9 @@ def _main_unlocked() -> int:
              "not reconciled, whatever its marker's age",
     )
     args = ap.parse_args()
-    # None unless this is the scheduled job: only it has deadlines to keep.
+    run_started = _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
+    # When the job started, if this is the scheduled job: only it writes the
+    # membership first, and has deadlines for the names after it.
     started = job_started()
     # Flags that do not go together are refused before anything is read.
     if args.regions_only and not args.list_drain_regions:
@@ -3306,7 +3312,8 @@ def _main_unlocked() -> int:
     # fails the signed set, rather than scanning release history every two
     # minutes during steady state.
     confidential_failed = False
-    membership_failed = False
+    # The membership records that fail the pass, as reconcile_membership finds them.
+    membership_failed: list[str] = []
     try:
         provision_nyte_challenge_delegation(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -3414,16 +3421,26 @@ def _main_unlocked() -> int:
     # floor is known here, before the derived names.
     below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)
 
-    def membership() -> bool:
+    # Where the membership records are written. They need nothing the derived
+    # names find, whose probes and writes can take most of a pass (80 s on
+    # 2026-12-06, when a membership phase after them started 121 s in and was
+    # left no time), so the scheduled job writes them first. Every other pass
+    # writes them where it always did, just before the canonical name, and so
+    # does the job with GEO routing, whose checks come before them. Like the
+    # canonical name, they are written only above the floor.
+    membership_first = started is not None and not CANONICAL_GEO and not below_the_floor
+
+    def membership() -> None:
         # No setting puts an instance its group is deleting or abandoning
         # in the membership. With the setting on the pass has read the
         # groups; with `off`, or if that read failed, the members' own
         # groups are read there, for the membership alone. Bounded by its
-        # own deadline (membership_deadline); in the job the names after it
-        # have theirs.
-        return not reconcile_membership(
+        # own deadline, so that it leaves the names after it the time they
+        # had before it (membership_deadline).
+        reconcile_membership(
             canonical_healthy, leaving_read, apply=args.apply,
-            strict=args.strict_membership, deadline=membership_deadline(started),
+            strict=args.strict_membership, deadline=membership_deadline(run_started),
+            failed=membership_failed,
         )
 
     # Whether the derived names' or the canonical phase's deadline cut it
@@ -3432,15 +3449,8 @@ def _main_unlocked() -> int:
     geo_degraded = False
     try:
         with pinned_drains(persistent, mode=balancer_mode):
-            # Above the floor, and with flat records, the membership records
-            # come first: they need nothing the derived names find, and the
-            # derived names' probes and writes can take most of a pass (80 s
-            # on 2026-12-06, when the membership phase then started 121 s in
-            # and was left no time). Like the canonical name, only above the
-            # floor are they written. With GEO routing they still come after
-            # its checks, below.
-            if not CANONICAL_GEO and not below_the_floor:
-                membership_failed = membership()
+            if membership_first:
+                membership()
             # In the job, the derived names have until derived_deadline. One whose
             # probes or writes it cuts short keeps its last-good record: a probe cut
             # short raises (attest), so it never reads as an instance that
@@ -3504,8 +3514,8 @@ def _main_unlocked() -> int:
                     if CANONICAL_GEO and not geo_degraded:
                         verify_geo_zones(canonical_healthy)
 
-                    if CANONICAL_GEO:
-                        membership_failed = membership()
+                    if not membership_first:
+                        membership()
 
                     reconcile_canonical_record(
                         DNS_ZONE,

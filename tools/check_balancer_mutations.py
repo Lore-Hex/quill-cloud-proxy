@@ -57,10 +57,10 @@ PAIR = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
         "          python3 tools/sync-route53-api-aliases.py --apply\n")
 GO_ENCLAVE = "go:./cmd/enclave"
 
-# Where the pass writes the membership records: with flat records first, before
-# the derived names (above the floor); with GEO routing late, after its checks.
-EARLY_MEMBERSHIP = "            if not CANONICAL_GEO and not below_the_floor:\n                membership_failed = membership()\n"
-LATE_MEMBERSHIP = "                    if CANONICAL_GEO:\n                        membership_failed = membership()\n"
+# Where the pass writes the membership records: the one choice, and its two places.
+MEMBERSHIP_FIRST = "    membership_first = started is not None and not CANONICAL_GEO and not below_the_floor\n"
+EARLY_MEMBERSHIP = "            if membership_first:\n                membership()\n"
+LATE_MEMBERSHIP = "                    if not membership_first:\n                        membership()\n"
 
 MUTATIONS = [
     # The setting and the record ------------------------------------------
@@ -1608,7 +1608,7 @@ MUTATIONS = [
      'raise Unreadable(f"{described} reached its deadline after {attempt - 1} attempts ({last})")',
      f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
     ("an unreadable membership record's marker is not checked against the set", R,
-     "may_wait=may_wait,\n                                                         ips=ips)\n                continue\n",
+     "may_wait=may_wait, ips=ips)\n                continue\n",
      "may_wait=may_wait)\n                continue\n",
      f"{T_DNS}:MembershipRecordTests.test_an_unreadable_record_whose_marker_names_another_set_fails_the_pass"),
     ("a membership conflict is also retried inside each attempt", R,
@@ -1616,34 +1616,47 @@ MUTATIONS = [
      "replace_dns_record(zone, desired)",
      f"{T_DNS}:MembershipRecordTests.test_a_conflict_on_a_membership_write_is_one_change_request_an_attempt"),
     # Where the membership falls in a pass (PassOrderTests) -------------------
-    ("the flat membership is never written before the derived names", R,
-     EARLY_MEMBERSHIP, "",
-     f"{T_DNS}:PassOrderTests.test_flat_the_membership_is_written_before_the_derived_names_and_with_geo_after"),
-    ("the early membership is written below the floor too", R,
-     EARLY_MEMBERSHIP, "            if not CANONICAL_GEO:\n                membership_failed = membership()\n",
+    ("every pass writes the membership first", R,
+     MEMBERSHIP_FIRST, "    membership_first = not CANONICAL_GEO and not below_the_floor\n",
+     f"{T_DNS}:PassOrderTests.test_outside_the_job_a_pass_has_the_order_the_time_and_the_exit_it_always_had"),
+    ("no pass writes the membership first", R,
+     MEMBERSHIP_FIRST, "    membership_first = False\n",
+     f"{T_DNS}:PassOrderTests.test_only_the_job_with_flat_records_writes_the_membership_before_the_derived_names"),
+    ("the job writes the membership below the floor too", R,
+     MEMBERSHIP_FIRST, "    membership_first = started is not None and not CANONICAL_GEO\n",
      f"{T_DNS}:PassOrderTests.test_below_the_floor_the_membership_and_canonical_names_keep_their_values"),
-    ("the early membership is written under GEO routing too", R,
-     EARLY_MEMBERSHIP, "            if not below_the_floor:\n                membership_failed = membership()\n",
-     f"{T_DNS}:PassOrderTests.test_flat_the_membership_is_written_before_the_derived_names_and_with_geo_after"),
-    ("the early membership's failure is dropped", R,
-     EARLY_MEMBERSHIP, "            if not CANONICAL_GEO and not below_the_floor:\n                membership()\n",
-     f"{T_DNS}:PassOrderTests.test_a_membership_phase_cut_at_its_deadline_leaves_the_derived_names_their_time"),
+    ("the job writes the membership first under GEO routing too", R,
+     MEMBERSHIP_FIRST, "    membership_first = started is not None and not below_the_floor\n",
+     f"{T_DNS}:PassOrderTests.test_only_the_job_with_flat_records_writes_the_membership_before_the_derived_names"),
+    ("the early membership is never written", R,
+     EARLY_MEMBERSHIP, "",
+     f"{T_DNS}:PassOrderTests.test_only_the_job_with_flat_records_writes_the_membership_before_the_derived_names"),
     ("a Trusted name is written before the membership", R,
      EARLY_MEMBERSHIP,
      "            reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher)\n"
      + EARLY_MEMBERSHIP,
-     f"{T_DNS}:PassOrderTests.test_flat_the_membership_is_written_before_the_derived_names_and_with_geo_after"),
+     f"{T_DNS}:PassOrderTests.test_only_the_job_with_flat_records_writes_the_membership_before_the_derived_names"),
     ("the membership is written between the NYTE and confidential names", R,
      '                    log(f"reconcile: NYTE membership update failed: {exc}")\n',
      '                    log(f"reconcile: NYTE membership update failed: {exc}")\n'
-     "                membership_failed = membership()\n",
-     f"{T_DNS}:PassOrderTests.test_flat_the_membership_is_written_before_the_derived_names_and_with_geo_after"),
-    ("the GEO membership is never written", R,
+     "                membership()\n",
+     f"{T_DNS}:PassOrderTests.test_only_the_job_with_flat_records_writes_the_membership_before_the_derived_names"),
+    ("the late membership is never written", R,
      LATE_MEMBERSHIP, "",
-     f"{T_DNS}:PassOrderTests.test_flat_the_membership_is_written_before_the_derived_names_and_with_geo_after"),
-    ("the late membership is written in every mode", R,
-     LATE_MEMBERSHIP, "                    if True:\n                        membership_failed = membership()\n",
+     f"{T_DNS}:PassOrderTests.test_only_the_job_with_flat_records_writes_the_membership_before_the_derived_names"),
+    ("the late membership is written in every pass", R,
+     LATE_MEMBERSHIP, "                    if True:\n                        membership()\n",
      f"{T_DNS}:PassOrderTests.test_each_phase_has_its_own_deadline_and_none_outlives_it"),
+    ("a workflow's membership phase has its 45 s however late it starts", R,
+     "deadline=membership_deadline(run_started),", "deadline=membership_deadline(balancer._monotonic()),",
+     f"{T_DNS}:PassOrderTests.test_outside_the_job_a_pass_has_the_order_the_time_and_the_exit_it_always_had"),
+    ("the membership's failures are not the pass's", R,
+     "            failed=membership_failed,\n", "",
+     f"{T_DNS}:PassOrderTests.test_a_membership_phase_cut_at_its_deadline_leaves_the_derived_names_their_time"),
+    ("the membership's failures are the pass's only once the phase ends", R,
+     "            failed=membership_failed,\n        )\n",
+     "            failed=(found := []),\n        )\n        membership_failed.extend(found)\n",
+     f"{T_DNS}:PassOrderTests.test_a_membership_phase_that_stops_the_pass_still_prints_what_had_failed"),
     ("the GEO membership comes before its zone checks", R,
      "                    if CANONICAL_GEO and not geo_degraded:\n                        verify_geo_zones(canonical_healthy)\n\n"
      + LATE_MEMBERSHIP,
@@ -1741,7 +1754,7 @@ MUTATIONS = [
     # The job's deadlines are the job's alone --------------------------------
     ("a workflow's pass has the job's deadlines", R,
      '    if not os.environ.get("CLOUD_RUN_EXECUTION"):\n        return None\n', "",
-     f"{T_DNS}:PassOrderTests.test_outside_the_job_a_stalled_membership_and_a_slow_pass_fail_the_membership_alone"),
+     f"{T_DNS}:PassOrderTests.test_outside_the_job_a_pass_has_the_order_the_time_and_the_exit_it_always_had"),
     ("the job's pass has no deadlines", R,
      '    if not os.environ.get("CLOUD_RUN_EXECUTION"):\n', "    if True:\n",
      f"{T_DNS}:PassOrderTests.test_each_phase_has_its_own_deadline_and_none_outlives_it"),
@@ -1749,22 +1762,18 @@ MUTATIONS = [
      '    if not os.environ.get("CLOUD_RUN_EXECUTION"):\n',
      '    if not (os.environ.get("CLOUD_RUN_EXECUTION") or os.environ.get("QUILL_RECONCILE_LOCK_BUCKET")):\n',
      f"{T_DNS}:PassOrderTests.test_only_an_execution_of_the_job_counts_from_its_start"),
-    ("a workflow's membership phase ends where the job's would", R,
-     "deadline=membership_deadline(started),", "deadline=membership_deadline(_RUN_STARTED),",
-     f"{T_DNS}:MembershipRecordTests.test_the_phase_deadline_is_45_seconds_and_leaves_a_minute_of_the_job"),
-    ("a workflow's membership phase has no deadline", R,
-     "    if started is None:\n        return phase\n", '    if started is None:\n        return float("inf")\n',
-     f"{T_DNS}:PassOrderTests.test_outside_the_job_a_stalled_membership_and_a_slow_pass_fail_the_membership_alone"),
     # The release of the job's lease (LeaseReleaseTests) -----------------------
     ("the release of the job's lease has no deadline", R,
-     "    generation = release() if started is None else _answer_by(\n",
-     "    generation = release() if True else _answer_by(\n",
+     "    generation = release() if deadline is None else _answer_by(",
+     "    generation = release() if True else _answer_by(",
      f"{T_DNS}:LeaseReleaseTests.test_a_release_that_trickles_in_is_cut_at_its_deadline_after_the_fail_lines"),
     ("the release's token is fetched outside its deadline", R,
-     "    def release() -> int | None:\n        return _write_reconcile_lock(\n            _storage_access_token(),\n",
-     "    token = _storage_access_token()\n\n    def release() -> int | None:\n"
-     "        return _write_reconcile_lock(\n            token,\n",
+     "    def release() -> int | None:\n        token = _storage_access_token()\n",
+     "    token = _storage_access_token()\n\n    def release() -> int | None:\n",
      f"{T_DNS}:LeaseReleaseTests.test_a_release_that_trickles_in_is_cut_at_its_deadline_after_the_fail_lines"),
+    ("a release abandoned while it fetched its token still writes", R,
+     "        if deadline is not None and balancer._monotonic() >= deadline:\n", "        if False:\n",
+     f"{T_DNS}:LeaseReleaseTests.test_a_release_abandoned_while_it_fetched_its_token_writes_nothing"),
     ("the release has until 175 s in", R,
      "CLEANUP_RESERVED_SECONDS = 15.0\n", "CLEANUP_RESERVED_SECONDS = 5.0\n",
      f"{T_DNS}:LeaseReleaseTests.test_the_release_ends_fifteen_seconds_before_the_jobs_timeout"),
@@ -1772,8 +1781,8 @@ MUTATIONS = [
      "               balancer._monotonic() + CLEANUP_MINIMUM_SECONDS)\n", "               0.0)\n",
      f"{T_DNS}:LeaseReleaseTests.test_a_prompt_release_is_made_and_follows_the_fail_lines"),
     ("a release outside the job has the job's deadline", R,
-     "    started = job_started()\n    generation = release()",
-     "    started = job_started() or balancer._monotonic()\n    generation = release()",
+     "    started = job_started()\n    deadline = None",
+     "    started = job_started() or balancer._monotonic()\n    deadline = None",
      f"{T_DNS}:LeaseReleaseTests.test_outside_the_job_the_release_is_what_it_always_was"),
     # What a pass that stops says ----------------------------------------------
     ("a pass that stops after a cut prints no [FAIL] line", R,

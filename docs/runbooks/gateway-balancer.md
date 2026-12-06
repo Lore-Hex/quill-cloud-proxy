@@ -690,12 +690,11 @@ a verifying pass changed, is refused rather than trusted.
   both keep their last-good value, and the marker ages. Fifteen minutes on,
   receipt-key collection stops succeeding; the `[FAIL] only N healthy` alert
   will have fired long before.
-- It is written before the canonical record, so an instance joins it no
-  later than the name, and leaves it no later either. With flat records it
-  is written before the NYTE, confidential and Trusted names too, whose
-  probes and writes can take most of a pass and would otherwise use up its
-  deadline (below); with GEO routing, after them and after its checks, just
-  before the canonical record.
+- It is written just before the canonical record, so an instance joins it no
+  later than the name, and leaves it no later either. The scheduled job, with
+  flat records, writes it earlier: before the NYTE, confidential and Trusted
+  names, whose probes and writes can take most of a pass and would otherwise
+  use up its deadline (below).
 - The groups read for it are those of its members' regions alone, so a
   drained, pending or excluded region's group, which may be the one that
   cannot be read, never keeps it from being written. With `off` they are
@@ -712,33 +711,35 @@ a verifying pass changed, is refused rather than trusted.
   record again, re-checks the drains and sends one change request. One that
   still fails, or fails otherwise (a 403, say), fails the pass at once.
 - The whole phase, the groups' read included, has a deadline
-  (`MEMBERSHIP_PHASE_SECONDS`, 45 s; in the scheduled job also no later than
-  a minute before its 180 s timeout, counted from when the run began). Every
-  read, write and backoff in it is bounded by the deadline, a change
-  request's answer included: one that is still arriving at the deadline,
-  however steadily, is abandoned there (it may still land, and the next pass
-  reads the record again). A phase the deadline cuts short, the groups' read
-  included, fails the pass.
-- The names after it start later by what the phase took. In the scheduled
-  job, which Cloud Run stops after 180 s, they have deadlines of their own,
-  counted from when the run began: the derived names (NYTE, confidential and
-  Trusted) 140 s in (`DERIVED_RESERVED_SECONDS`, 40 s before the timeout),
-  and the canonical phase (the canonical name, its mirrors and the regional
-  names) 155 s in (`CANONICAL_RESERVED_SECONDS`, 25 s before it). Every
-  probe, read, write and delete in them is bounded the same way, and one that
-  a deadline cuts short raises rather than answering: a derived name whose
-  probes were cut short is not a name with no qualified instance, so it keeps
-  its last-good record, as does every name its phase did not reach. The pass
-  then ends with `[FAIL] the derived names (NYTE, confidential, Trusted) were
-  not all reconciled: ...` or `[FAIL] the canonical phase reached its
-  deadline ...`, releases its lease and exits 1. The release comes after
-  those lines and must be over 165 s in (`CLEANUP_RESERVED_SECONDS`); one
-  that is cut short leaves the lease to expire (240 s).
-- A pass that a workflow, a recovery or an operator runs has no such timeout
-  and none of those three deadlines, only the membership phase's 45 s: there
-  a pass that fails can stop a rollout or a recovery with a region drained.
-  What tells the two apart is `CLOUD_RUN_EXECUTION`, which Cloud Run sets in
-  the job and nothing else does.
+  (`MEMBERSHIP_PHASE_SECONDS`, 45 s, and no later than a minute before the
+  job's 180 s timeout, counted from when the run began), so that its retries
+  never keep the pass from the canonical names, the mirror and the regional
+  names after it. Every read, write and backoff in it is bounded by the
+  deadline, a change request's answer included: one that is still arriving
+  at the deadline, however steadily, is abandoned there (it may still land,
+  and the next pass reads the record again). A phase the deadline cuts
+  short, the groups' read included, fails the pass.
+- In the scheduled job, which Cloud Run stops after 180 s, the names after it
+  have deadlines of their own, counted from when the run began: the derived
+  names (NYTE, confidential and Trusted) 140 s in (`DERIVED_RESERVED_SECONDS`,
+  40 s before the timeout), and the canonical phase (the canonical name, its
+  mirrors and the regional names) 155 s in (`CANONICAL_RESERVED_SECONDS`, 25 s
+  before it). Every probe, read, write and delete in them is bounded the same
+  way, and one that a deadline cuts short raises rather than answering: a
+  derived name whose probes were cut short is not a name with no qualified
+  instance, so it keeps its last-good record, as does every name its phase
+  did not reach. The pass then ends with `[FAIL] the derived names (NYTE,
+  confidential, Trusted) were not all reconciled: ...` or `[FAIL] the
+  canonical phase reached its deadline ...`, releases its lease and exits 1.
+  The release comes after those lines and must be over 165 s in
+  (`CLEANUP_RESERVED_SECONDS`), or 2 s after it begins if that is later
+  (`CLEANUP_MINIMUM_SECONDS`); one that is cut short leaves the lease to
+  expire (240 s).
+- A pass that a workflow, a recovery or an operator runs has neither the
+  job's order nor those three deadlines: one that fails there, or outlasts
+  its step's own timeout, can stop a rollout or a recovery with a region
+  drained. What tells the two apart is `CLOUD_RUN_EXECUTION`, which Cloud Run
+  sets in the job and nothing else does.
 - Only two failures may wait for the next pass: a read that failed (the
   groups', or the record's own before any write), and a marker that alone
   could not be rewritten. Each is a warning while the record's marker is
