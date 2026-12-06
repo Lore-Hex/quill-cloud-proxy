@@ -357,7 +357,7 @@ func TestShadowV2InvocationVideoHandler(t *testing.T) {
 					called = append(called, r.URL.Host)
 					body = `{"model":"minimax-h3-text-to-video","queue_id":"provider-job"}`
 					if r.URL.Host == "primary.test" {
-						status = 503
+						status = http.StatusTooManyRequests
 						body = `{"error":"temporary"}`
 					} else if fail {
 						status = 400

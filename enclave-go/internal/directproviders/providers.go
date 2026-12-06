@@ -116,7 +116,7 @@ func Validate() error {
 	providers := make(map[string]struct{}, len(specs))
 	envs := make(map[string]struct{}, len(specs))
 	names := make(map[string]struct{}, len(specs))
-	for _, spec := range specs {
+	for _, spec := range GCP() {
 		if spec.Provider == "" || spec.BaseURL == "" || spec.SecretEnv == "" || spec.SecretName == "" || spec.SecretLabel == "" {
 			return fmt.Errorf("direct providers: malformed provider spec")
 		}

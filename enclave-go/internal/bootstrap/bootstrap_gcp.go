@@ -933,7 +933,7 @@ func fetchDirectProviderAPIKeys(
 		return nil, nil
 	}
 	keys := make(map[string]string, len(names))
-	for _, spec := range directproviders.All() {
+	for _, spec := range directproviders.GCP() {
 		name := names[spec.Provider]
 		if name == "" {
 			continue
