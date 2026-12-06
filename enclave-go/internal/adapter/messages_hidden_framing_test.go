@@ -202,11 +202,13 @@ func TestRelayAnthropicStreamHiddenFieldTypes(t *testing.T) {
 				"\"usage\":{\"input_tokens\":\"bedrock\",\"output_tokens\":1,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2,\"bedrock_region\":\"us-east-1\"},\"server_tool_use\":{\"web_search_requests\":1,\"bedrock_tool\":\"x\"}}}}\n\n" + stop,
 			"event: message_start\ndata: {\"message\":{\"id\":\"msg_gateway\",\"model\":\"private/proxy-model\",\"role\":\"assistant\",\"stop_sequence\":null,\"type\":\"message\",\"usage\":{\"cache_creation\":{\"ephemeral_5m_input_tokens\":2},\"output_tokens\":1,\"server_tool_use\":{\"web_search_requests\":1}}},\"type\":\"message_start\"}\n\n",
 		},
+		// A block or delta that is not an object of a standard type is not
+		// published at all.
 		"block fields": {
 			strings.SplitAfter(upstreamIdentityStream, "\n\n")[0] +
 				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":\"bedrock-0\",\"content_block\":\"bedrock\"}\n\n" +
 				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":\"bedrock\"}\n\n" + stop,
-			"event: content_block_start\ndata: {\"type\":\"content_block_start\"}\n\nevent: content_block_delta\ndata: {\"index\":0,\"type\":\"content_block_delta\"}\n\n",
+			"\"type\":\"message_start\"}\n\n" + stop,
 		},
 		"delta fields": {
 			strings.SplitAfter(upstreamIdentityStream, "\n\n")[0] +
@@ -297,10 +299,10 @@ func TestRelayAnthropicStreamHiddenLastEventLineNames(t *testing.T) {
 }
 
 // SSE joins an event's data lines with "\n", so a JSON object split between
-// tokens parses and one split inside a string does not; a block that repeats
-// its data line falls back to the last line that is an object on its own, as
-// the relay's reading does. Any CR makes a block not plain: SSE ends a line
-// there, where the relay's reading does not.
+// tokens parses and one split inside a string does not, nor does a block
+// that repeats its data line, though the relay's reading finds an object in
+// one line of each. Any CR makes a block not plain: SSE ends a line there,
+// where the relay's reading does not.
 func TestSSEEventsReadBySSERules(t *testing.T) {
 	for _, tc := range []struct {
 		data []string
@@ -308,7 +310,9 @@ func TestSSEEventsReadBySSERules(t *testing.T) {
 	}{
 		{[]string{`{"a":`, `1}`}, `{"a":1}`},
 		{[]string{`{"text":"h`, `i"}`}, `null`},
-		{[]string{`{"stale":true}`, `[1]`, `{"a":1}`, `{`}, `{"a":1}`},
+		{[]string{`{"stale":true}`, `[1]`, `{"a":1}`, `{`}, `null`},
+		{[]string{`{"a":1}`, `{"a":2}`}, `null`},
+		{[]string{`null`}, `null`},
 	} {
 		got, _ := json.Marshal(sseEvent{data: tc.data}.payload())
 		if string(got) != tc.want {

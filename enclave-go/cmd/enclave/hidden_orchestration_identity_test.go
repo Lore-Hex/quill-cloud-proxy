@@ -1093,10 +1093,11 @@ func TestNestedHiddenAdvisorPresetFailureIsHidden(t *testing.T) {
 		t.Fatalf("public preset failure %q names no inner model, so this proves nothing", text)
 	}
 	var callErr *orchestrationCallError
-	if errors.As(hidden, &callErr) {
-		if public := publicOrchestrationCallError(hidden, callErr); public.AttemptedModel != trustedRouterAthenaModel || public.Endpoint != "" {
-			t.Fatalf("hidden preset call error published %#v", public)
-		}
+	if !errors.As(hidden, &callErr) {
+		t.Fatalf("hidden preset failure %T is not an orchestration call error, so its published fields go unchecked", hidden)
+	}
+	if public := publicOrchestrationCallError(hidden, callErr); public.AttemptedModel != trustedRouterAthenaModel || public.Endpoint != "" {
+		t.Fatalf("hidden preset call error published %#v", public)
 	}
 }
 

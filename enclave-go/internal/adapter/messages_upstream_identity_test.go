@@ -422,9 +422,10 @@ func TestHiddenRelayBlockAllocatesNothingForCanonicalBlocks(t *testing.T) {
 		name, data := parseSSEBlock(raw)
 		for _, wantOut := range []bool{true, false} {
 			var out []byte
+			hidden := hiddenRelay{messageID: "msg_gateway", model: "private/proxy-model"}
 			allocs := testing.AllocsPerRun(100, func() {
 				var err error
-				if _, out, err = hiddenRelayBlock(raw, name, data, false, wantOut, "msg_gateway", "private/proxy-model"); err != nil {
+				if _, out, err = hidden.block(raw, name, data, false, wantOut); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -435,8 +436,9 @@ func TestHiddenRelayBlockAllocatesNothingForCanonicalBlocks(t *testing.T) {
 	}
 	ping := []byte(blocks[0])
 	name, data := parseSSEBlock(ping)
+	hidden := hiddenRelay{messageID: "msg_gateway", model: "private/proxy-model"}
 	if allocs := testing.AllocsPerRun(100, func() {
-		_, _, _ = hiddenRelayBlock(ping, name, data, false, true, "msg_gateway", "private/proxy-model")
+		_, _, _ = hidden.block(ping, name, data, false, true)
 	}); allocs != 0 {
 		t.Fatalf("ping: %.1f allocations", allocs)
 	}
