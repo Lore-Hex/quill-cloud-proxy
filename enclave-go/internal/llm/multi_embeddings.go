@@ -39,6 +39,8 @@ func (m *multiClient) InvokeEmbedding(
 		return m.tinfoil.InvokeEmbedding(ctx, req, options...)
 	case "openai":
 		return m.openai.InvokeEmbedding(ctx, req, options...)
+	case "mistral":
+		return m.mistral.InvokeEmbedding(ctx, req, options...)
 	case "together":
 		return m.together.InvokeEmbedding(ctx, req, options...)
 	case "cohere":

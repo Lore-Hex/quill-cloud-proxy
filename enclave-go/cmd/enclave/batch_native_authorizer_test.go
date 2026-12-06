@@ -491,3 +491,48 @@ type batchRoundTripFunc func(*http.Request) (*http.Response, error)
 func (f batchRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return f(request)
 }
+
+// A route that hides what serves it never takes a provider's native Batch
+// path: its results would carry the routed model, provider, endpoint, region
+// and raw response IDs. A public route with the same native eligibility
+// still may.
+func TestBatchNativeAuthorizeKeepsHiddenRoutesOnTheManagedPath(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name        string
+		extra       string
+		managedOnly bool
+	}{
+		{name: "public route", managedOnly: false},
+		{name: "private proxy", extra: `,"hide_public_metadata":true,"requested_model":"private/alias"`, managedOnly: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			httpClient := &http.Client{Transport: batchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body: io.NopCloser(strings.NewReader(
+						`{"data":{"authorization_id":"auth-native","model":"openai/gpt-5.5","endpoint_id":"openai/gpt-5.5@openai/credit","provider":"openai","usage_type":"Credits","native_batch_eligible":true` + test.extra + `,"route_candidates":[{"endpoint_id":"openai/gpt-5.5@openai/credit","model":"openai/gpt-5.5","upstream_model":"gpt-5.5","provider":"openai","usage_type":"Credits"}]}}`,
+					)),
+				}, nil
+			})}
+			authorizer := &batchNativeAuthorizer{
+				gateway: trustedrouter.New("https://trustedrouter.com", "internal", httpClient),
+			}
+			authorized, err := authorizer.Authorize(
+				t.Context(), strings.Repeat("a", 64), "/v1/chat/completions",
+				[]byte(`{"model":"private/alias","messages":[{"role":"user","content":"PONG"}]}`),
+				"tr-native-batch:test:0",
+			)
+			if err != nil {
+				t.Fatalf("Authorize: %v", err)
+			}
+			if !authorized.NativeBatchEligible || authorized.ManagedPathOnly != test.managedOnly {
+				t.Fatalf("NativeBatchEligible = %t, ManagedPathOnly = %t, want managed only %t",
+					authorized.NativeBatchEligible, authorized.ManagedPathOnly, test.managedOnly)
+			}
+		})
+	}
+}

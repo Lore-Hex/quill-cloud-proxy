@@ -91,6 +91,7 @@ func serveEmbeddings(
 		return
 	}
 	inputTokens := types.EstimateEmbeddingInputTokens(inputs)
+	requestedModel := req.Model
 
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
@@ -157,8 +158,13 @@ func serveEmbeddings(
 		writeProviderError(conn, 502, "provider error")
 		return
 	}
-	// Always echo the public model id, never the upstream-native one.
+	// Always echo the public model id, never the upstream-native one. A route
+	// that hides what serves it names its public model, not the routed one;
+	// settlement below still records the routed model.
 	resp.Model = req.Model
+	if hidesUpstreamIdentity(authorization) {
+		resp.Model = publicResponseModel(requestedModel, req.Model, authorization)
+	}
 
 	if trEnabled {
 		billedInput := resp.Usage.PromptTokens
