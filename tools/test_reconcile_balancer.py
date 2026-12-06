@@ -598,7 +598,8 @@ class MembershipTests(unittest.TestCase):
                     self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
             with self.subTest(case=name, mode="mixed"):
                 # The pass's own read covers every region with an instance and
-                # fails; the membership then reads its members' groups alone.
+                # fails; the derived names' read again (instances_staying) and
+                # then the membership read their instances' groups alone.
                 fake = four_regions()
                 fake.capacities["us-east4"] = 0.0
                 fake.leaving = leaving
@@ -607,7 +608,8 @@ class MembershipTests(unittest.TestCase):
                 self.assertNotIn("membership", "".join(
                     line for line in result.log.splitlines() if "ERROR" in line or "WARNING" in line))
                 self.assertEqual([sorted(read) for read in fake.leaving_asked], [
-                    ["us-central1", "us-east4", "us-west1"], ["us-central1", "us-west1"]])
+                    ["us-central1", "us-east4", "us-west1"], ["us-central1", "us-west1"],
+                    ["us-central1", "us-west1"]])
                 for record in self.MEMBERSHIP:
                     self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
 
@@ -1207,10 +1209,12 @@ class LeavingTests(unittest.TestCase):
         self.assertIn("east in us-east4 is leaving its group", result.log)
         # The derived names are handed the same set.
         self.assertEqual(sorted(result.confidential), sorted([CENTRAL, WEST]))
-        # Only the groups of regions with an instance found by address are read.
+        # Only the groups of regions with an instance found by address are
+        # read; before the derived names, those of the instances they get.
         self.assertEqual(fake.leaving_asked, [{
             "us-central1": "quill-enclave-mig-us", "us-east4": "quill-enclave-mig-useast4",
-            "us-west1": "quill-enclave-mig-uswest1"}])
+            "us-west1": "quill-enclave-mig-uswest1"},
+            {"us-central1": "quill-enclave-mig-us", "us-west1": "quill-enclave-mig-uswest1"}])
 
     def test_a_leaving_instance_no_longer_sent_to_need_not_attest(self) -> None:
         # Shutting down, it no longer attests, and the balancer no longer
@@ -1471,6 +1475,45 @@ class PipelineTests(unittest.TestCase):
                 for record in POLICY_RECORDS:
                     self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
                 self.assertEqual([call for call in calls if call[0] == ADDRESS and host_of(call) in POLICY_HOSTS], [])
+
+
+class StayingTests(unittest.TestCase):
+    """An instance that begins leaving its group after the derived names'
+    probes started (start_derived_probes) and before their steps: the pass
+    reads the groups again (instances_staying) and leaves it out of those
+    names, though its probes started ahead passed."""
+
+    def test_an_instance_that_begins_leaving_after_its_probes_started_is_in_no_derived_name(self) -> None:
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                fake = four_regions()
+                # The pass's own read finds nothing leaving; every read after it, east.
+                fake.leaving = lambda groups: set() if len(fake.leaving_asked) == 1 else {"east"}
+                calls: list = []
+                with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                        mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED):
+                    result = run_pass(mode, fake, serving=FOUR_REGIONS, real_confidential=True, attested=calls)
+                self.assertEqual(result.code, 0, result.log)
+                # Its probes started ahead passed every derived name.
+                self.assertLessEqual(POLICY_HOSTS, {host_of(call) for call in calls if call[0] == EAST})
+                for record in POLICY_RECORDS:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]), record)
+                # East is a balancer target that the plain NYTE name no longer
+                # has, so that name gets instance addresses, not the balancer's.
+                self.assertEqual(result.writes[f"{reconciler.NYTE_API_HOSTS[0]}."], sorted([CENTRAL, WEST]))
+                self.assertIn("reconcile: leaving ['east'] out of the derived names", result.log)
+                # The names written from the pass's own read are what they were.
+                self.assertEqual(result.writes[CANONICAL],
+                                 sorted([CENTRAL, EAST, WEST, ADDRESS]) if mode == "mixed" else [ADDRESS])
+                self.assertEqual(len(fake.leaving_asked), 2)
+
+    def test_with_the_setting_off_no_group_is_read_again(self) -> None:
+        with untouched(), mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED):
+            result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS, real_confidential=True)
+        self.assertEqual(result.code, 0, result.log)
+        for record in POLICY_RECORDS:
+            self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
 
 
 class SentToTests(unittest.TestCase):

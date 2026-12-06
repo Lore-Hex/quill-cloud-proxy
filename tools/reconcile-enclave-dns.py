@@ -75,6 +75,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -190,12 +191,15 @@ ATTESTATION_SAMPLES = int(os.environ.get("QUILL_ATTESTATION_SAMPLES", "1"))
 ATTESTATION_TIMEOUT_SECONDS = float(
     os.environ.get("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30")
 )
-# How fast one pass may start attestation probes against one region's
-# instances (ProbeLimiter). Every probe makes the instance mint a token, which
+# How fast one pass may ask one region's instances for attestations
+# (ProbeLimiter). Every attestation (one a probe, at the default of one
+# sample) makes the instance mint a token, which
 # costs its region one CreateChallenge and one VerifyConfidentialSpace call,
 # against a quota of 300 a minute per region that every client's attestation
 # shares. Two passes can overlap (this job and the five-minute workflow, or a
-# rollout's), and two at 90 leave 120 a minute to everything else. A pass
+# rollout's), and two at 90 leave 120 a minute to everything else, less the
+# checks through the balancer: at most four attestations a pass, in the
+# region the balancer sends the job to, and not paced here. A pass
 # makes 13 probes per instance (canonical, NYTE 2, confidential 4, trusted 5,
 # regional 1), so at 8 instances a region one pass needs 104 starts there,
 # which this spreads over about 70 seconds. A rate, not a count of probes in
@@ -231,23 +235,27 @@ class ProbeLimiter:
       * one probe at a time per address. The instance's launcher mints one
         token at a time behind a short queue that clients share; this is what
         the pools did per tier, now held across tiers and the balancer's checks.
-      * at most `per_minute` starts a minute per region, spaced evenly
-        (PROBE_REGION_PER_MINUTE): the region's attestation quota. A region
+      * at most `per_minute` attestations a minute per region, spaced
+        evenly (PROBE_REGION_PER_MINUTE): the region's attestation quota. A
+        probe that asks for `cost` attestations (the verifier's samples)
+        holds the region's next start back `cost` spacings. A region
         starts its probes in the order they were asked, so that a probe
         asked as another ends cannot go ahead of one already waiting, and
         no instance is left with a run of its probes after the others.
       * at most `in_flight` probes at once in all (PROBE_IN_FLIGHT): CPU and memory.
     An address whose region is not registered (the balancer's own, or any
-    call outside a pass) has the first rule only: the balancer's probe is one
-    a pass, and the steps after it wait on it. What a probe checks, and its
-    timeout, which starts once it does, are the verifier's.
+    call outside a pass) has the first rule only: a pass checks through the
+    balancer at most twice (the canonical name, and the plain NYTE name),
+    each check two attestations (the verifier's same-socket follow-up), and
+    the steps after them wait on them. What a probe checks, and its timeout,
+    which starts once it does, are the verifier's.
     """
 
     def __init__(self, per_minute: float | None = None, in_flight: int | None = None) -> None:
         per_minute = PROBE_REGION_PER_MINUTE if per_minute is None else per_minute
         in_flight = PROBE_IN_FLIGHT if in_flight is None else in_flight
-        if per_minute <= 0 or in_flight < 1:
-            raise ValueError("probe limits must be positive")
+        if not math.isfinite(per_minute) or per_minute <= 0 or in_flight < 1:
+            raise ValueError("probe limits must be positive and finite")
         self.spacing = 60.0 / per_minute
         self.in_flight = in_flight
         self._condition = threading.Condition()
@@ -282,7 +290,9 @@ class ProbeLimiter:
         return False
 
     @contextlib.contextmanager
-    def slot(self, ip: str) -> Iterator[None]:
+    def slot(self, ip: str, cost: int = 1) -> Iterator[None]:
+        if cost < 1:
+            raise ValueError("a probe costs at least one attestation")
         with self._condition:
             region = self._regions.get(ip)
             self._tickets += 1
@@ -307,7 +317,7 @@ class ProbeLimiter:
             self._busy.add(ip)
             self._running += 1
             if region is not None:
-                self._next_start[region] = now + self.spacing
+                self._next_start[region] = now + self.spacing * cost
                 # The region's next probe in line no longer waits behind this one.
                 self._condition.notify_all()
         try:
@@ -819,23 +829,30 @@ def gcloud_json(args: list[str]) -> object:
     )
 
 
-def discover_instances() -> list[dict]:
-    """RUNNING enclave instances, in a serving or pending region, with an external IP."""
-    rows = gcloud_json([
+def _running_enclave_rows() -> object:
+    """Every RUNNING enclave instance, as gcloud lists it."""
+    return gcloud_json([
         "compute", "instances", "list",
         "--filter", f"tags.items={ENCLAVE_TAG} AND status=RUNNING",
     ])
+
+
+def _external_ip(row: dict) -> str | None:
+    """An instance's first external IP: first wins, deterministic on multi-NIC."""
+    for nic in row.get("networkInterfaces", []):
+        for ac in nic.get("accessConfigs", []) or []:
+            if ac.get("natIP"):
+                return ac["natIP"]
+    return None
+
+
+def discover_instances() -> list[dict]:
+    """RUNNING enclave instances, in a serving or pending region, with an external IP."""
+    rows = _running_enclave_rows()
     known_regions = known_enclave_regions()
     fleet = []
     for r in rows:
-        ip = None
-        for nic in r.get("networkInterfaces", []):
-            for ac in nic.get("accessConfigs", []) or []:
-                if ac.get("natIP"):
-                    ip = ac["natIP"]
-                    break  # first external IP wins — deterministic on multi-NIC
-            if ip:
-                break
+        ip = _external_ip(r)
         zone = (r.get("zone") or "").rsplit("/", 1)[-1]
         region = zone.rsplit("-", 1)[0]
         if region not in known_regions:
@@ -935,6 +952,16 @@ def verifier_command(
             *(["--require-confidential-host", confidential_host] if confidential_host else [])]
 
 
+def attestations_per_probe(*, require_exporter: bool) -> int:
+    """How many attestations one verifier run asks its instance for.
+
+    One a sample (ATTESTATION_SAMPLES, each on a fresh connection), and with
+    the exporter binding a second on the same connection, the pin follow-up
+    (verify-attestation.py). ProbeLimiter charges the region for each.
+    """
+    return max(1, ATTESTATION_SAMPLES) * (2 if require_exporter else 1)
+
+
 def attest(
     ip: str,
     digest: str,
@@ -958,7 +985,7 @@ def attest(
         # against not-yet-upgraded instances before the MIG can roll, recreating
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
-        with _PROBES.slot(ip):
+        with _PROBES.slot(ip, attestations_per_probe(require_exporter=require_exporter)):
             p = subprocess.run(
                 verifier_command(ip, digest, api_host, confidential_host=confidential_host,
                                  require_exporter=require_exporter),
@@ -1429,6 +1456,47 @@ def leaving_instances(results: list[tuple[dict, bool]]) -> frozenset[str] | None
             f"({exc}); none is left out this pass"
         )
         return None
+
+
+def instances_staying(instances: list[dict], mode: str, *, deadline: float) -> frozenset[str] | None:
+    """The names of `instances` still running at their address and, with the
+    setting on, that no group is deleting or abandoning; None if unknown.
+
+    Read again just before the derived names' steps, which read probes
+    started ahead (start_derived_probes). An instance that stopped, was
+    deleted or replaced, or, with the setting on, began leaving its group
+    since then is left out of those names: their own probes, run when each
+    step was reached, left out an instance that had stopped answering, and
+    the pass leaves out one its group is deleting or abandoning. The running
+    instances are listed in every setting; with the setting on, the groups
+    of the instances' regions are read too, beside the list. Every read is
+    bounded by `deadline`. None (a read failed or ran out of time) leaves
+    the steps to probe for themselves, as they did before probes started
+    ahead; so does a list that names none of `instances`, which this pass
+    found running moments ago: an empty answer is not taken as all of them
+    gone.
+    """
+    try:
+        groups = gcp_enclave_groups() if mode != "off" else {}
+        read = {inst["region"]: groups[inst["region"]] for inst in instances if inst["region"] in groups}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="staying") as executor:
+            leaving = executor.submit(balancer.instances_leaving, read, deadline=deadline) if read else None
+            with _calls_until(deadline):
+                rows = _running_enclave_rows()
+            gone = leaving.result() if leaving is not None else set()
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("the running instances could not be listed")
+        if instances and not {inst["name"] for inst in instances} & {row.get("name") for row in rows}:
+            raise ValueError("the running instances' list names none of them")
+    except (DeadlineExceeded, balancer.Unreadable, *_READ_ERRORS) as exc:
+        log(
+            "reconcile: could not read again which instances are still running and staying "
+            f"({exc}); the derived names probe for themselves"
+        )
+        return None
+    running = {(row.get("name"), _external_ip(row)) for row in rows}
+    return frozenset(inst["name"] for inst in instances
+                     if (inst["name"], inst["ip"]) in running and inst["name"] not in gone)
 
 
 def evaluate_balancer(
@@ -2631,12 +2699,14 @@ def provision_challenge_delegations(zone_hosts, *, apply: bool) -> None:
 
 class Probed(NamedTuple):
     """One tier's probe results, started before the step that reads them
-    (start_derived_probes), with what they were started for."""
+    (start_derived_probes), with what they were started for. `stop`, set,
+    starts no more of them (stop_derived_probes)."""
 
     ips: tuple[str, ...]
     digest: str
     hosts: tuple[str, ...]
     future: concurrent.futures.Future
+    stop: threading.Event | None = None
 
 
 def _probed_ips(healthy: list[dict]) -> tuple[str, ...]:
@@ -2644,12 +2714,15 @@ def _probed_ips(healthy: list[dict]) -> tuple[str, ...]:
 
 
 def _probe_results(probed: Probed | None, healthy: list[dict], digest: str,
-                   hosts: tuple[str, ...], probe):
-    """`probed`'s results if they were started for exactly these instances,
-    digest and names; otherwise the same probes, run now."""
+                   hosts: tuple[str, ...], probe, ip_of: Callable[[tuple], str]):
+    """`probed`'s results for these instances, if it was started for them
+    (and perhaps others since left out: instances_staying), this digest and
+    these names; otherwise the same probes, run now. `ip_of` is the address
+    a result is for."""
     if probed is not None:
-        if (probed.ips, probed.digest, probed.hosts) == (_probed_ips(healthy), digest, hosts):
-            return probed.future.result()
+        ips = set(_probed_ips(healthy))
+        if (probed.digest, probed.hosts) == (digest, hosts) and ips <= set(probed.ips):
+            return [result for result in probed.future.result() if ip_of(result) in ips]
         log("reconcile: probes started ahead were for other instances, digests or names; probing now")
     return probe(healthy, digest)
 
@@ -2691,7 +2764,8 @@ def reconcile_nyte(
     if not nyte_published():
         return
 
-    results = _probe_results(probed, healthy, digest, NYTE_API_HOSTS, nyte_probes)
+    results = _probe_results(probed, healthy, digest, NYTE_API_HOSTS, nyte_probes,
+                             lambda result: result[1])
     for host in NYTE_API_HOSTS:
         ips = sorted({ip for name, ip, ok in results if name == host and ok})
         record = host + "."
@@ -2777,7 +2851,8 @@ def reconcile_confidential(
     tier = "trusted" if trusted_only else "confidential"
 
     eligible = _probe_results(probed, healthy, digest, hosts,
-                              lambda instances, digests: policy_probes(instances, digests, hosts))
+                              lambda instances, digests: policy_probes(instances, digests, hosts),
+                              lambda result: result[0])
     failed = {ip for ip, ok in eligible if not ok}
     ips = sorted({ip for ip, ok in eligible if ok} - failed)
     log(f"reconcile: {tier} readiness qualified={len(ips)}/{len(healthy)}")
@@ -2834,7 +2909,11 @@ def start_derived_probes(
     names) and writes exactly as it would have. Started once the pass knows
     `healthy` (after the drain snapshot and the leaving read), they run while
     the pass checks the balancer and writes the earlier tiers, instead of
-    after. Only the tiers the pass will reach are started.
+    after. Only the tiers the pass will reach are started. Before the steps
+    read them the pass reads again which instances are still running and
+    staying (instances_staying) and hands the steps only those; if it cannot
+    tell, it stops these probes (stop_derived_probes) and the steps probe
+    for themselves.
 
     Each instance has one chain: its NYTE names, then its confidential
     names, then its trusted names, one probe at a time, as the steps ask
@@ -2856,12 +2935,15 @@ def start_derived_probes(
     batches: dict[str, list[list]] = {name: [[] for _ip in ips] for name in futures}
     left = {name: len(ips) for name in futures}
     lock = threading.Lock()
+    stop = threading.Event()
 
     def finish(name: str) -> None:
         futures[name].set_result([item for batch in batches[name] for item in batch])
 
     def chain(index: int, ip: str) -> None:
         for name, _digest, _hosts, probe in tiers:
+            if stop.is_set():
+                return
             try:
                 batch = probe(ip)
             except BaseException as exc:  # noqa: BLE001 - handed to the step, which raises it
@@ -2884,7 +2966,21 @@ def start_derived_probes(
     else:
         for name in futures:
             finish(name)
-    return {name: Probed(ips, tier_digest, hosts, futures[name]) for name, tier_digest, hosts, _probe in tiers}
+    return {name: Probed(ips, tier_digest, hosts, futures[name], stop)
+            for name, tier_digest, hosts, _probe in tiers}
+
+
+def stop_derived_probes(derived: dict[str, Probed]) -> None:
+    """Start no more of the probes started ahead, and read none of them.
+
+    An instance's chain finishes the tier it has begun and starts no other
+    (ProbeLimiter holds its address meanwhile); every tier's results are
+    cancelled, so nothing waits on them.
+    """
+    for probed in derived.values():
+        if probed.stop is not None:
+            probed.stop.set()
+        probed.future.cancel()
 
 
 def provision_trusted_delegations(*, apply: bool) -> None:
@@ -3441,22 +3537,42 @@ def _main_unlocked() -> int:
         return {"probed": derived[tier]} if tier in derived else {}
 
     confidential_failed = delegated.result()
+    # The probes started ahead answered for each instance as it was then,
+    # before the balancer was checked. Read again, now, which instances are
+    # still running and staying: one that stopped, or began leaving its
+    # group, meanwhile leaves the derived names, as their own probes, run
+    # here, left it out once it stopped answering (instances_staying).
+    derived_healthy = canonical_healthy
+    if derived and canonical_healthy:
+        staying = instances_staying(canonical_healthy, balancer_mode,
+                                    deadline=membership_deadline(run_started))
+        if staying is None:
+            stop_derived_probes(derived)
+            derived = {}
+        else:
+            derived_healthy = [inst for inst in canonical_healthy if inst["name"] in staying]
+            gone = sorted(inst["name"] for inst in canonical_healthy if inst["name"] not in staying)
+            if gone:
+                log(
+                    f"reconcile: leaving {gone} out of the derived names: since their probes "
+                    "started, they stopped running or began leaving their group"
+                )
     try:
         with pinned_drains(persistent, mode=balancer_mode):
             try:
-                reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher, **probed("nyte"))
+                reconcile_nyte(derived_healthy, digest, apply=args.apply, **with_publisher, **probed("nyte"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: NYTE membership update failed: {exc}")
             try:
-                reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher,
+                reconcile_confidential(derived_healthy, digest, apply=args.apply, **with_publisher,
                                        **probed("confidential"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: confidential membership update failed: {exc}")
 
             try:
-                reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher,
+                reconcile_trusted(derived_healthy, trusted, apply=args.apply, **with_publisher,
                                   **probed("trusted"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
@@ -3608,12 +3724,13 @@ def main() -> int:
 
 
 def _end_run(run_probes: ProbeLimiter) -> None:
-    """Leave nothing of a run behind (main()).
+    """Leave nothing of a run behind (_main_once, inside the lease, and main()).
 
-    A probe the run left waiting (one started ahead for a step an early exit
-    never reached) returns unhealthy at once instead of running after the
-    run ended; one already running finishes within its own timeout and is
-    waited for, as is background work that has begun; the rest is cancelled.
+    Ending a run twice is ending it once. A probe the run left waiting (one
+    started ahead for a step an early exit never reached) returns unhealthy
+    at once instead of running after the run ended; one already running
+    finishes within its own timeout and is waited for, as is background
+    work that has begun; the rest is cancelled.
     """
     global _PROBES
     run_probes.close()
@@ -3637,7 +3754,13 @@ def _main_once() -> int:
         with reconcile_singleflight() as acquired:
             if not acquired:
                 return 0
-            return _without_the_address(_main_unlocked)
+            try:
+                return _without_the_address(_main_unlocked)
+            finally:
+                # Before the lease is released, on every way out: no probe
+                # or delegation of this run may still be running, or start,
+                # once another run can take the lease.
+                _end_run(_PROBES)
     except DrainsChangedError:
         # The lease was released with succeeded=False on the way out, so the
         # next execution may retry after the failure cooldown, not the

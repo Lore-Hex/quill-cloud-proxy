@@ -9,8 +9,11 @@ unexpected command or socket fails the run.
 A probe is a verifier process: a quarter CPU-second of start-up shared with
 every other probe running at that moment over --cpus CPUs, then the network
 round trips (the region's measured latency less that CPU time). A region's
-probe starts are counted in every 60-second window, against the 300 a minute
-attestation quota every client of that region shares.
+attestations are counted in every 60-second window, against the 300 a minute
+quota every client of that region shares: one a sample, and a second for a
+check through the balancer (the exporter's same-socket follow-up), which is
+counted against us-east4, the job's own region. Every read and write the
+reconciler bounds by a deadline is cut at it here too.
 
     python3 tools/bench_reconcile_pass.py --cpus 4
     git show origin/main:tools/reconcile-enclave-dns.py > "$TMPDIR/before.py"
@@ -20,8 +23,16 @@ Times are seconds from the start of main(). The job's 180-second timeout also
 counts the container's start-up before main() (measured p50 7.5, p99 27.7).
 For each size an untimed pass first writes every record; then "steady" is the
 same fleet again and "changing" the fleet with one instance of each region
-replaced. A run of the three sizes takes a few minutes; a smaller --scale is
-faster and adds a few seconds of thread wake-up to every pass.
+replaced. With the balancer setting `only` (the default here) the canonical
+names, the mirror and the plain NYTE name hold the balancer's address alone,
+so "changing" writes the policy, membership and regional names but not
+those; `--mode mixed` or `off` writes them too. A run of the three sizes
+takes a few minutes; a smaller --scale is faster and adds a few seconds of
+thread wake-up to every pass.
+
+A pass is ok when main() exits 0 with no [FAIL] line and no unexpected read,
+the membership step has ended by 120 seconds, and the pass ends within the
+job's timeout less the p99 start-up. The bench exits 1 if any pass is not ok.
 """
 from __future__ import annotations
 
@@ -52,7 +63,8 @@ DNS_WRITE = 2.3
 TRUST_READ = 0.65
 # The balancer's reads and handshakes; its probe through the address is a probe.
 BALANCER_CHECK = 15.0
-GROUP_READS = 4
+# The region a check through the balancer's address lands in: the job's.
+BALANCER_REGION = "us-east4"
 STARTUP_P50, STARTUP_P99 = 7.5, 27.7
 JOB_SECONDS, MEMBERSHIP_ENDS_BY = 180.0, 120.0
 
@@ -137,10 +149,18 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     rng_lock = threading.Lock()
     region_of = {row["networkInterfaces"][0]["accessConfigs"][0]["natIP"]: row["zone"].split("/")[-1][:-2]
                  for row in rows}
+    # When each attestation was asked for, by region; and each probe of an instance.
     starts: dict[str, list[float]] = {}
+    probes: list[str] = []
     starts_lock = threading.Lock()
     phases: dict[str, float] = {}
     unexpected: list[str] = []
+
+    def deadline_left(deadline: float | None) -> float:
+        """Bench seconds before `deadline` (balancer._monotonic), or forever."""
+        if deadline is None:
+            return float("inf")
+        return (deadline - reconciler.balancer._monotonic()) / scale
 
     def gcloud(seconds: float) -> None:
         bounded = getattr(reconciler, "_bounded", None)
@@ -175,9 +195,14 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         argv = list(argv)
         if any(str(part).endswith("verify-attestation.py") for part in argv):
             ip = argv[argv.index("--connect-ip") + 1]
-            region = region_of.get(ip, "us-east4")
+            region = region_of.get(ip, BALANCER_REGION)
+            # One attestation a sample, and the pin follow-up with the binding.
+            samples = int(argv[argv.index("--samples") + 1])
+            each = samples * (1 if "--no-require-exporter-binding" in argv else 2)
             with starts_lock:
-                starts.setdefault(region if ip in region_of else "balancer", []).append(clock.now())
+                starts.setdefault(region, []).extend([clock.now()] * each)
+                if ip in region_of:
+                    probes.append(ip)
             with rng_lock:
                 jitter = rng.uniform(0.9, 1.1)
             cpu.probe(PROBE_LATENCY[region] * jitter)
@@ -217,15 +242,27 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
             return value() if callable(value) else value
         return fake
 
+    def instances_leaving(groups: dict, *, deadline: float | None = None) -> set:
+        """One read per group, each cut at `deadline` as balancer.gcloud_json cuts it."""
+        for _group in groups:
+            left = deadline_left(deadline)
+            if left <= 0 or GCLOUD_READ > left:
+                clock.sleep(max(0.0, left))
+                raise reconciler.balancer.DeadlineReached("a group read reached its deadline")
+            clock.sleep(GCLOUD_READ)
+        return set()
+
+    def persistent_drains() -> dict:
+        gcloud(GCLOUD_READ)
+        return {}
+
     patches = {
         "gcloud_json": gcloud_json,
         "submit_dns_change": submit_dns_change,
         "trust_digests": read(TRUST_READ, lambda: ["sha256:release"]),
         "recent_release_digests": lambda: [],
-        "persistent_drains": read(GCLOUD_READ, dict),
+        "persistent_drains": persistent_drains,
         "observed_balancer_mode": lambda: mode,
-        "leaving_instances": read(GROUP_READS * GCLOUD_READ, frozenset),
-        "membership_leaving": read(GROUP_READS * GCLOUD_READ, frozenset),
         "evaluate_balancer": timed("balancer check", evaluate_balancer),
         "attest_fleet_with_release_fallback": timed("canonical probes", reconciler.attest_fleet_with_release_fallback),
         "reconcile_nyte": timed("NYTE", reconciler.reconcile_nyte),
@@ -252,9 +289,13 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
 
     log = io.StringIO()
     real_run, real_connect, real_argv = subprocess.run, socket.socket.connect, sys.argv
+    # The groups' reads, the pass's and the membership's alike (the real
+    # leaving_instances and membership_leaving call it).
+    real_leaving = reconciler.balancer.instances_leaving
     subprocess.run = run
     socket.socket.connect = lambda *args: (_ for _ in ()).throw(AssertionError("the bench opens no socket"))
     sys.argv = [str(SCRIPT), "--apply"]
+    reconciler.balancer.instances_leaving = instances_leaving
     clock.zero = time.monotonic()
     try:
         with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
@@ -264,6 +305,7 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
                 code = exc.code
     finally:
         subprocess.run, socket.socket.connect, sys.argv = real_run, real_connect, real_argv
+        reconciler.balancer.instances_leaving = real_leaving
     end = clock.now()
 
     def busiest_minute(times: list[float]) -> int:
@@ -281,12 +323,20 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         "membership_start": phases.get("membership start"),
         "membership_end": phases.get("membership end"),
         "end": end,
-        "probes": sum(len(v) for k, v in starts.items() if k != "balancer"),
-        "busiest_minute": max((busiest_minute(v) for k, v in starts.items() if k != "balancer"), default=0),
+        "probes": len(probes),
+        "busiest_minute": max((busiest_minute(v) for v in starts.values()), default=0),
         "unexpected": sorted(set(unexpected)),
         "phases": phases,
         "log": log.getvalue(),
     }
+
+
+def passed(result: dict) -> bool:
+    """Whether a pass met everything the job holds it to (module docstring)."""
+    end = result["membership_end"]
+    return (result["code"] in (0, None) and not result["fail_lines"] and not result["unexpected"]
+            and end is not None and end <= MEMBERSHIP_ENDS_BY
+            and result["end"] + STARTUP_P99 <= JOB_SECONDS)
 
 
 def main() -> int:
@@ -304,7 +354,7 @@ def main() -> int:
     print(f"{args.script.name}  cpus={args.cpus}  balancer={args.mode}  "
           f"(membership must end by {MEMBERSHIP_ENDS_BY:.0f}; job timeout {JOB_SECONDS:.0f} incl. start-up)")
     print(f"{'VMs':>4} {'pass':<9} {'memb start':>10} {'memb end':>9} {'end':>6} "
-          f"{'+p50 start':>10} {'+p99 start':>10} {'probes':>6} {'max/min/region':>14}  result")
+          f"{'+p50 start':>10} {'+p99 start':>10} {'probes':>6} {'attest/min':>10}  result")
     failed = False
     for per_region in args.per_region:
         store: dict = {}
@@ -318,15 +368,14 @@ def main() -> int:
             result = one_pass(args.script, rows=rows, cpus=args.cpus, scale=args.scale,
                               store=store, seed=args.seed, mode=args.mode)
             start, end = result["membership_start"], result["membership_end"]
-            ok = result["code"] in (0, None) and not result["fail_lines"]
+            ok = passed(result)
             failed |= not ok
-            late = end is not None and end > MEMBERSHIP_ENDS_BY
             print(f"{4 * per_region:>4} {label:<9} "
                   f"{start if start is not None else float('nan'):>10.1f} "
                   f"{end if end is not None else float('nan'):>9.1f} {result['end']:>6.1f} "
                   f"{result['end'] + STARTUP_P50:>10.1f} {result['end'] + STARTUP_P99:>10.1f} "
-                  f"{result['probes']:>6} {result['busiest_minute']:>14}  "
-                  f"{'ok' if ok and not late else 'FAIL'}"
+                  f"{result['probes']:>6} {result['busiest_minute']:>10}  "
+                  f"{'ok' if ok else 'FAIL'}"
                   + (f"  {result['fail_lines'][0][:90]}" if result["fail_lines"] else ""))
             if result["unexpected"]:
                 print(f"     unexpected reads: {result['unexpected']}")
