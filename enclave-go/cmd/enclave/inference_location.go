@@ -8,7 +8,7 @@ import (
 // Match the winning endpoint, not the initial provider or a failed fallback.
 // Geography can identify a private backing route, so it follows redaction too.
 func selectedInferenceLocation(auth *trustedrouter.Authorization, endpoint, provider, model string) *trustedrouter.InferenceLocationMetadata {
-	if auth == nil || hidesPublicRouteMetadata(auth) || auth.CustomModel != nil {
+	if auth == nil || hidesUpstreamIdentity(auth) {
 		return nil
 	}
 	var location *trustedrouter.InferenceLocationMetadata
@@ -47,7 +47,7 @@ func annotateInferenceLocation(usage map[string]any, auth *trustedrouter.Authori
 // Decorate Emit so existing settlement hooks run unchanged before metadata is
 // appended. The receipt hook then covers the same bytes sent to the caller.
 func withInferenceLocation(control *adapter.StreamControl, auth *trustedrouter.Authorization, selected *selectedRouteTracker) *adapter.StreamControl {
-	if auth == nil || selected == nil || hidesPublicRouteMetadata(auth) || auth.CustomModel != nil {
+	if auth == nil || selected == nil || hidesUpstreamIdentity(auth) {
 		return control
 	}
 	if control == nil {

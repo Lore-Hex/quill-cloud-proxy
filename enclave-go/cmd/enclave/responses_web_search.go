@@ -368,9 +368,12 @@ func executeResponsesWebSearch(
 		nil,
 		emitter != nil,
 	)
+	// The continuation is authorized for the model that served the planner,
+	// which the control plane may not hide; it publishes as the planner.
 	if err != nil {
-		return outcome, err
+		return outcome, markHiddenUpstreamError(err, planner.publicAuthorization())
 	}
+	inheritHiddenVisibility(&final, planner.publicAuthorization())
 	outcome.Final = final
 	outcome.ModelCalls = append(outcome.ModelCalls, final)
 	populateResponsesWebSearchUsage(&outcome)

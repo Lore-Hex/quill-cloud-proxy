@@ -105,6 +105,11 @@ func serveChatWebSearchJSON(
 	text, _ := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, nil)
 	citations, searchResults := chatWebSearchProvenance(outcome)
 	usage := aggregateWebSearchStreamUsage(outcome)
+	if hidesUpstreamIdentity(outcome.Final.publicAuthorization()) {
+		// The provider's word for the ordinary tier tells which provider
+		// served. This copy is display only; each step settled its own.
+		usage.ServiceTier = adapter.NeutralServiceTier(usage.ServiceTier, false)
+	}
 	var body bytes.Buffer
 	if err := adapter.WriteChatCompletionResponseWithProviderMetadata(
 		&body,
@@ -160,6 +165,11 @@ func chatWebSearchProvenance(outcome responsesWebSearchOutcome) ([]string, []typ
 	}
 	citations := append([]string(nil), outcome.Final.Result.Citations...)
 	results := append([]types.ProviderSearchResult(nil), outcome.Final.Result.SearchResults...)
+	if hidesUpstreamIdentity(outcome.Final.publicAuthorization()) {
+		// The final model's provider labels its own results; the engine
+		// label below is the gateway's own search.
+		results = adapter.WithoutProviderSource(results)
+	}
 	for _, source := range uniqueWebSearchSources(outcome.WebCalls) {
 		citations = append(citations, source.URL)
 		results = append(results, types.ProviderSearchResult{
@@ -303,6 +313,8 @@ func (emitter *chatWebSearchEmitter) Fail(err error) error {
 	if asAdapterErr(err, &adapterErr) {
 		status, message = adapterErr.Status, adapterErr.Message
 	}
+	// A planner or final call on a hidden route may name what served it.
+	message = publicOrchestrationErrorMessage(message, err)
 	payload := map[string]any{"error": map[string]any{
 		"message": message, "type": "server_error", "code": "web_search_failed", "status": status,
 	}}
