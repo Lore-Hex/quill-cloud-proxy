@@ -114,9 +114,18 @@ jobs:
           QUILL_PUBLISH_REGIONAL: "1"
           QUILL_REGIONAL_ZONE: quillrouter-com
           QUILL_REGIONAL_SUFFIX: quillrouter.com
+        # A pass whose one failure is the gateway membership records is a
+        # warning, except when entering `only`: the canonical name is then
+        # the balancer's address alone, and those records are the one place
+        # the attested gateways are published together, so the step fails
+        # after the copy and the step below sets `off` again.
         run: |
           source tools/enclave-rollout-drain-lib.sh
-          reconcile_and_copy_backup_dns
+          if [ "${MODE}" = "only" ]; then
+            reconcile_and_copy_backup_dns --fail-on-membership
+          else
+            reconcile_and_copy_backup_dns
+          fi
 
       # The scheduled job is the writer that runs every two minutes from its
       # own image. It must be reading the new setting, or the two writers

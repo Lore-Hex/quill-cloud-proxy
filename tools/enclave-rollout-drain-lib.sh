@@ -47,23 +47,47 @@ follow_backup_dns_withdrawal() {
 # those names, so the copy treats it as a pass that succeeded.
 RECONCILE_MEMBERSHIP_FAILED_STATUS=4
 
-# One reconcile pass, then the backup domains: the full copy after a pass that
-# succeeded, only the withdrawal after one that failed. A pass whose one
-# failure is the membership records (RECONCILE_MEMBERSHIP_FAILED_STATUS) gets
-# the full copy, and the status returned is still the pass's, so the caller
-# fails after the copy rather than instead of it. A full copy that fails
-# is followed by the withdrawal too. The copy withdraws on its own only with
-# the setting on and the address read, and only for a failure inside its loop
-# over the names: with `off` (a backup name can still hold the address from
-# before the way back), with the address unreadable, for a failure before the
-# loop, or when the copy's own process is killed, the names it did not reach
-# would keep the address. (A kill of the whole step or job runs nothing after
-# it, this included.) Returns the status of a copy that failed, and
-# otherwise the pass's own. Variables the caller puts in front of the call
-# reach the pass.
-reconcile_and_copy_backup_dns() {
+# One reconcile pass. A pass whose one failure is the membership records
+# (RECONCILE_MEMBERSHIP_FAILED_STATUS) is a warning and returns 0, so that a
+# rollout, a recovery, the five-minute workflow or an operator's change goes
+# on: those records are secondary, and failing over them would stop a roll
+# with its region drained, a recovery before its template is restored, a
+# drain clearing with the region drained again, or the five-minute
+# workflow's later checks. With --fail-on-membership (the mode workflow
+# entering `only`, alone) it is returned as it is. What pages on it is the
+# scheduled Cloud Run reconciler's own `[FAIL] ` line and exit status
+# (docs/runbooks/gateway-balancer.md, "The membership record"). Every other
+# status is returned as it is. Variables the caller puts in front of the
+# call reach the pass.
+reconcile_dns_pass() {
   local status=0
   uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
+  if [ "${status}" -eq "${RECONCILE_MEMBERSHIP_FAILED_STATUS}" ] && \
+      [ "${1-}" != "--fail-on-membership" ]; then
+    echo "::warning::the gateway membership records were not all reconciled (the reconciler's ERROR lines say why); every name customers resolve was, so this goes on" >&2
+    return 0
+  fi
+  return "${status}"
+}
+
+# One reconcile pass (reconcile_dns_pass, given this function's argument),
+# then the backup domains: the full copy after a pass that succeeded, only
+# the withdrawal after one that failed. A pass whose one failure is the
+# membership records gets the full copy: as a pass that succeeded, or, with
+# --fail-on-membership, followed by that pass's status, so the caller fails
+# after the copy rather than instead of it. A full copy that
+# fails is followed by the withdrawal too. The copy withdraws on its own only
+# with the setting on and the address read, and only for a failure inside
+# its loop over the names: with `off` (a backup name can still hold the
+# address from before the way back), with the address unreadable, for a
+# failure before the loop, or when the copy's own process is killed, the
+# names it did not reach would keep the address. (A kill of the whole step
+# or job runs nothing after it, this included.) Returns the status of a copy
+# that failed, and otherwise the pass's own. Variables the caller puts in
+# front of the call reach the pass.
+reconcile_and_copy_backup_dns() {
+  local status=0
+  reconcile_dns_pass "$@" || status=$?
   if [ "${status}" -eq 0 ] || [ "${status}" -eq "${RECONCILE_MEMBERSHIP_FAILED_STATUS}" ]; then
     local copied=0
     python3 tools/sync-route53-api-aliases.py --apply || copied=$?
