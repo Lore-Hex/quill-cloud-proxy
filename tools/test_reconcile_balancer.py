@@ -597,9 +597,10 @@ class MembershipTests(unittest.TestCase):
                 for record in self.MEMBERSHIP:
                     self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
             with self.subTest(case=name, mode="mixed"):
-                # The pass's own read covers every region with an instance and
-                # fails; the derived names' read again (instances_staying) and
-                # then the membership read their instances' groups alone.
+                # The pass's own read covers every region with an instance,
+                # each region's group beside the others, and fails on
+                # us-east4's; the membership then reads its instances' groups
+                # alone.
                 fake = four_regions()
                 fake.capacities["us-east4"] = 0.0
                 fake.leaving = leaving
@@ -607,9 +608,9 @@ class MembershipTests(unittest.TestCase):
                 self.assertNotEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
                 self.assertNotIn("membership", "".join(
                     line for line in result.log.splitlines() if "ERROR" in line or "WARNING" in line))
-                self.assertEqual([sorted(read) for read in fake.leaving_asked], [
-                    ["us-central1", "us-east4", "us-west1"], ["us-central1", "us-west1"],
-                    ["us-central1", "us-west1"]])
+                reads = [sorted(read) for read in fake.leaving_asked]
+                self.assertEqual(sorted(reads[:3]), [["us-central1"], ["us-east4"], ["us-west1"]])
+                self.assertEqual(reads[3:], [["us-central1", "us-west1"]])
                 for record in self.MEMBERSHIP:
                     self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
 
@@ -1210,11 +1211,10 @@ class LeavingTests(unittest.TestCase):
         # The derived names are handed the same set.
         self.assertEqual(sorted(result.confidential), sorted([CENTRAL, WEST]))
         # Only the groups of regions with an instance found by address are
-        # read; before the derived names, those of the instances they get.
-        self.assertEqual(fake.leaving_asked, [{
-            "us-central1": "quill-enclave-mig-us", "us-east4": "quill-enclave-mig-useast4",
-            "us-west1": "quill-enclave-mig-uswest1"},
-            {"us-central1": "quill-enclave-mig-us", "us-west1": "quill-enclave-mig-uswest1"}])
+        # read, each beside the others.
+        self.assertEqual(sorted(fake.leaving_asked, key=sorted), [
+            {"us-central1": "quill-enclave-mig-us"}, {"us-east4": "quill-enclave-mig-useast4"},
+            {"us-west1": "quill-enclave-mig-uswest1"}])
 
     def test_a_leaving_instance_no_longer_sent_to_need_not_attest(self) -> None:
         # Shutting down, it no longer attests, and the balancer no longer
@@ -1476,36 +1476,97 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
                 self.assertEqual([call for call in calls if call[0] == ADDRESS and host_of(call) in POLICY_HOSTS], [])
 
+    def test_the_balancer_is_checked_while_the_membership_records_are_written(self) -> None:
+        # Each waits until the other has begun: run one after the other, the
+        # first would wait out its five seconds, and the test fail.
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                writing, checking = threading.Event(), threading.Event()
+                seen: dict[str, bool] = {}
+                real_membership, real_check = reconciler.reconcile_membership, reconciler.evaluate_balancer
+
+                def membership(*args, **kwargs):
+                    writing.set()
+                    seen.setdefault("the check began", checking.wait(5))
+                    return real_membership(*args, **kwargs)
+
+                def check(*args, **kwargs):
+                    checking.set()
+                    seen.setdefault("the membership began", writing.wait(5))
+                    return real_check(*args, **kwargs)
+
+                with mock.patch.object(reconciler, "reconcile_membership", side_effect=membership), \
+                        mock.patch.object(reconciler, "evaluate_balancer", side_effect=check):
+                    result = run_pass(mode, four_regions(), serving=FOUR_REGIONS)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual(seen, {"the check began": True, "the membership began": True})
+                self.assertIn(f"reconcile: balancer setting is {mode}", result.log)
+                for record in base.MEMBERSHIP_NAMES:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
+
 
 class StayingTests(unittest.TestCase):
     """An instance that begins leaving its group after the derived names'
-    probes started (start_derived_probes) and before their steps: the pass
-    reads the groups again (instances_staying) and leaves it out of those
-    names, though its probes started ahead passed."""
+    probes started (start_derived_probes): once a step's probes have
+    answered, and just before it writes, the pass reads the groups again
+    (instances_staying) and leaves it out of that step's names and every
+    one after, though its probes passed."""
 
     def test_an_instance_that_begins_leaving_after_its_probes_started_is_in_no_derived_name(self) -> None:
         for mode in ("mixed", "only"):
-            with self.subTest(mode=mode):
-                fake = four_regions()
-                # The pass's own read finds nothing leaving; every read after it, east.
-                fake.leaving = lambda groups: set() if len(fake.leaving_asked) == 1 else {"east"}
-                calls: list = []
-                with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
-                        mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED):
-                    result = run_pass(mode, fake, serving=FOUR_REGIONS, real_confidential=True, attested=calls)
-                self.assertEqual(result.code, 0, result.log)
-                # Its probes started ahead passed every derived name.
-                self.assertLessEqual(POLICY_HOSTS, {host_of(call) for call in calls if call[0] == EAST})
-                for record in POLICY_RECORDS:
-                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]), record)
-                # East is a balancer target that the plain NYTE name no longer
-                # has, so that name gets instance addresses, not the balancer's.
-                self.assertEqual(result.writes[f"{reconciler.NYTE_API_HOSTS[0]}."], sorted([CENTRAL, WEST]))
-                self.assertIn("reconcile: leaving ['east'] out of the derived names", result.log)
-                # The names written from the pass's own read are what they were.
-                self.assertEqual(result.writes[CANONICAL],
-                                 sorted([CENTRAL, EAST, WEST, ADDRESS]) if mode == "mixed" else [ADDRESS])
-                self.assertEqual(len(fake.leaving_asked), 2)
+            for begins in ("before the NYTE step", "after the NYTE step"):
+                with self.subTest(mode=mode, begins=begins):
+                    self.assert_left_out(mode, begins)
+
+    def assert_left_out(self, mode: str, begins: str) -> None:
+        fake = four_regions()
+        # The pass's own reads find nothing leaving; every read from then on,
+        # east: from when the derived probes start, or from the confidential
+        # step on.
+        leaving = threading.Event()
+        real_start, real_confidential = reconciler.start_derived_probes, reconciler.reconcile_confidential
+
+        def start(*args, **kwargs):
+            if begins == "before the NYTE step":
+                leaving.set()
+            return real_start(*args, **kwargs)
+
+        def confidential(*args, **kwargs):
+            leaving.set()
+            return real_confidential(*args, **kwargs)
+
+        fake.leaving = lambda groups: {"east"} if leaving.is_set() else set()
+        calls: list = []
+        with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED), \
+                mock.patch.object(reconciler, "start_derived_probes", side_effect=start), \
+                mock.patch.object(reconciler, "reconcile_confidential", side_effect=confidential):
+            result = run_pass(mode, fake, serving=FOUR_REGIONS, real_confidential=True, attested=calls)
+        self.assertEqual(result.code, 0, result.log)
+        nyte_policy = f"{reconciler.NYTE_API_HOSTS[1]}."
+        for record in POLICY_RECORDS:
+            expected = [CENTRAL, EAST, WEST] if record == nyte_policy and begins == "after the NYTE step" \
+                else [CENTRAL, WEST]
+            self.assertEqual(result.writes[record], sorted(expected), record)
+        step = "NYTE" if begins == "before the NYTE step" else "confidential"
+        self.assertIn(f"reconcile: leaving ['east'] out of the {step} names and every name after them",
+                      result.log)
+        if begins == "before the NYTE step":
+            # East is a balancer target that the plain NYTE name no longer
+            # has, so that name gets instance addresses, not the balancer's.
+            self.assertEqual(result.writes[f"{reconciler.NYTE_API_HOSTS[0]}."], sorted([CENTRAL, WEST]))
+        # The names written from the pass's own read are what they were.
+        self.assertEqual(result.writes[CANONICAL],
+                         sorted([CENTRAL, EAST, WEST, ADDRESS]) if mode == "mixed" else [ADDRESS])
+        # The regional round probes it no more.
+        self.assertNotIn("api-us-east4.quillrouter.com.", result.writes)
+        self.assertEqual([call for call in calls if call[0] == EAST
+                          and host_of(call) == "api-us-east4.quillrouter.com"], [])
+        self.assertIn("reconcile: leaving ['east'] out of the regional names", result.log)
+        # Its group is read by the pass, and then before each step up to the
+        # one that left it out; no step after reads it again.
+        self.assertEqual(len([read for read in fake.leaving_asked if "us-east4" in read]),
+                         2 if begins == "before the NYTE step" else 3)
 
     def test_with_the_setting_off_no_group_is_read_again(self) -> None:
         with untouched(), mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
@@ -1618,7 +1679,8 @@ class SentToTests(unittest.TestCase):
             publisher = reconciler.assess_balancer("mixed")
         self.assertTrue(publisher.eligible, publisher.withdrawn)
         self.assertEqual(publisher.verdict.unsent, ("fresh in us-east4",))
-        self.assertEqual(fake.leaving_asked[0].keys(), {"us-central1", "us-east4", "us-west1"})
+        self.assertEqual(sorted(sorted(read) for read in fake.leaving_asked),
+                         [["us-central1"], ["us-east4"], ["us-west1"]])
 
     def test_with_the_setting_off_nothing_is_judged_at_all(self) -> None:
         with untouched():
