@@ -12,6 +12,7 @@ package adapter
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -437,13 +438,16 @@ type AnthropicRelayOptions struct {
 	// BeforeTerminal annotates the terminal message_delta usage before it is
 	// encoded, and must call Emit.
 	BeforeTerminal func(StreamTerminal) error
-	// HideUpstreamIdentity is for routes that hide what serves them. A native
-	// message_start's message.id and message.model become the relay's
-	// messageID and model, a usage service_tier becomes NeutralServiceTier,
-	// and an upstream error event keeps only its error type. SSE id, retry and
-	// comment lines are kept, with the upstream message ID and model replaced
-	// wherever they repeat them. Synthetic streams already use messageID and
-	// model. Settlement reads every value before it is rewritten.
+	// HideUpstreamIdentity is for routes that hide what serves them. Each
+	// relayed event is written as one event line and one data line: SSE id,
+	// retry and comment lines are dropped, as are events other than the
+	// Messages frames, ping and error. Payloads keep only the standard
+	// Anthropic fields (hiddenEventFields): a native message_start carries the
+	// relay's messageID and model, usage loses provider-only keys such as
+	// inference_geo, its service_tier becomes NeutralServiceTier, and an error
+	// keeps only a standard error type. Content blocks, tool_use IDs included,
+	// are not rewritten. Synthetic streams already use messageID and model.
+	// Settlement reads every value before it is rewritten.
 	HideUpstreamIdentity bool
 }
 
@@ -457,9 +461,6 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 
 	passthrough := false
 	modeChosen := false
-	// identity replaces the upstream message ID and model in the SSE fields
-	// around a hidden route's data lines; nil until a message_start names them.
-	var identity *strings.Replacer
 	started := false       // synthetic message_start written
 	textBlockOpen := false // synthetic text block open
 	nextIndex := 0
@@ -531,7 +532,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			return nil
 		}
 		if passthrough && beforeTerminal == nil {
-			_, err := io.WriteString(w, string(sanitizeSSEFields([]byte(terminalRaw), identity))+"\n\n")
+			_, err := io.WriteString(w, terminalRaw+"\n\n")
 			return err
 		}
 		return writeEvent("message_delta", terminalDelta)
@@ -544,27 +545,14 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		if dataJSON == nil {
 			continue
 		}
-		if !modeChosen {
-			if !anthropicStructuralEvent(eventName) {
-				// A preamble event (a ping, say) precedes the first frame. Relay it
-				// as sent and pick the mode at the first frame, so a native stream
-				// is never mistaken for one that needs synthetic framing.
-				if options.HideUpstreamIdentity && eventName == "error" {
-					var err error
-					if raw, err = replaceSSEData(raw, neutralAnthropicError(dataJSON)); err != nil {
-						return StreamResult{}, err
-					}
-				}
-				if _, err := w.Write(append(append([]byte{}, raw...), '\n', '\n')); err != nil {
-					return StreamResult{}, err
-				}
-				continue
-			}
+		eventName = anthropicEventName(raw, eventName, dataJSON)
+		if !modeChosen && anthropicStructuralEvent(eventName) {
 			modeChosen = true
 			passthrough = eventName == "message_start"
 		}
 
 		// Harvest settlement data regardless of mode.
+		rewritten := false // dataJSON no longer matches the block's data line
 		switch eventName {
 		case "message_start":
 			// Route through mergeMessageStartUsage so native /v1/messages
@@ -572,16 +560,6 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			// the chat and non-streaming paths — otherwise a full cache hit
 			// (input_tokens:0) would settle on the chars/4 estimate here.
 			mergeMessageStartUsage(&usage, getMap(dataJSON, "message"))
-			if message := getMap(dataJSON, "message"); options.HideUpstreamIdentity && message != nil {
-				identity = upstreamIdentityReplacer(identity, getString(message, "id"), messageID, getString(message, "model"), model)
-				message["id"], message["model"] = messageID, model
-				neutralizeServiceTier(getMap(message, "usage"))
-				// Passthrough writes raw bytes, so re-encode the data line.
-				var err error
-				if raw, err = replaceSSEData(raw, dataJSON); err != nil {
-					return StreamResult{}, err
-				}
-			}
 		case "content_block_start":
 			if block := getMap(dataJSON, "content_block"); block != nil && getString(block, "type") == "tool_use" {
 				index := getInt(dataJSON, "index")
@@ -610,25 +588,31 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			}
 			usageBody := getMap(dataJSON, "usage")
 			mergeUsage(&usage, usageBody)
-			_, private := usageBody["price_tier_input_tokens"]
-			delete(usageBody, "price_tier_input_tokens")
-			if options.HideUpstreamIdentity && neutralizeServiceTier(usageBody) {
-				private = true
+			if _, private := usageBody["price_tier_input_tokens"]; private {
+				delete(usageBody, "price_tier_input_tokens")
+				rewritten = true
 			}
-			if private {
-				// Passthrough and deferred terminal events also use raw bytes.
-				var err error
-				if raw, err = replaceSSEData(raw, dataJSON); err != nil {
-					return StreamResult{}, err
-				}
+		}
+		// After the harvest above, so settlement keeps every provider value.
+		if options.HideUpstreamIdentity && hideAnthropicEventIdentity(eventName, dataJSON, messageID, model) {
+			rewritten = true
+		}
+		// out is what a preamble or passthrough write sends; nil drops the block.
+		var out []byte
+		if !modeChosen || passthrough {
+			var err error
+			if out, err = relayedSSEBlock(raw, eventName, dataJSON, rewritten, options.HideUpstreamIdentity); err != nil {
+				return StreamResult{}, err
 			}
-		case "error":
-			if options.HideUpstreamIdentity {
-				var err error
-				if raw, err = replaceSSEData(raw, neutralAnthropicError(dataJSON)); err != nil {
-					return StreamResult{}, err
-				}
+		}
+		if !modeChosen {
+			// A preamble event (a ping, say) precedes the first frame. Relay it
+			// and pick the mode at the first frame, so a native stream is never
+			// mistaken for one that needs synthetic framing.
+			if err := writeSSEBlock(w, out); err != nil {
+				return StreamResult{}, err
 			}
+			continue
 		}
 
 		if eventName == "message_delta" && getString(getMap(dataJSON, "delta"), "stop_reason") != "" {
@@ -645,7 +629,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				delta := getMap(dataJSON, "delta")
 				delta["stop_reason"] = normalizeAnthropicSSEStopReason(getString(delta, "stop_reason"))
 			}
-			terminalDelta, terminalRaw = dataJSON, string(raw)
+			terminalDelta, terminalRaw = dataJSON, string(out)
 			continue
 		}
 		if eventName == "message_stop" {
@@ -661,10 +645,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				}
 				continue
 			}
-			if _, err := w.Write(sanitizeSSEFields(raw, identity)); err != nil {
-				return StreamResult{}, err
-			}
-			if _, err := w.Write([]byte("\n\n")); err != nil {
+			if err := writeSSEBlock(w, out); err != nil {
 				return StreamResult{}, err
 			}
 			if eventName == "message_stop" {
@@ -776,9 +757,29 @@ func anthropicStructuralEvent(name string) bool {
 	return false
 }
 
+// anthropicEventName is the block's event name. ParseSSEBlock reads only
+// "event: " lines; an "event:" line without the space, or no event line at
+// all, falls back to that line's value or the data's type, so neither can
+// slip a frame past the relay's handling.
+func anthropicEventName(block []byte, parsed string, data map[string]any) string {
+	if parsed != "" {
+		return parsed
+	}
+	name := ""
+	for _, line := range strings.Split(string(block), "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "event:"); ok {
+			name = strings.TrimPrefix(value, " ")
+		}
+	}
+	if name != "" {
+		return name
+	}
+	return getString(data, "type")
+}
+
 // replaceSSEData re-encodes payload into the block's JSON data line, the one
-// parseSSEBlock reads, and keeps every other line (event, id, retry, comments)
-// as the upstream sent it.
+// parseSSEBlock reads, drops any other data line, and keeps every other line
+// (event, id, retry, comments) as the upstream sent it.
 func replaceSSEData(block []byte, payload map[string]any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -802,46 +803,140 @@ func replaceSSEData(block []byte, payload map[string]any) ([]byte, error) {
 		suffix = "\r"
 	}
 	lines[target] = "data: " + string(body) + suffix
-	return []byte(strings.Join(lines, "\n")), nil
-}
-
-// upstreamIdentityReplacer adds the upstream message ID and model a hidden
-// route's message_start named to the replacer for the SSE fields around it.
-func upstreamIdentityReplacer(current *strings.Replacer, upstreamID, messageID, upstreamModel, model string) *strings.Replacer {
-	var pairs []string
-	if upstreamID != "" && upstreamID != messageID {
-		pairs = append(pairs, upstreamID, messageID)
-	}
-	if upstreamModel != "" && upstreamModel != model {
-		pairs = append(pairs, upstreamModel, model)
-	}
-	if len(pairs) == 0 {
-		return current
-	}
-	return strings.NewReplacer(pairs...)
-}
-
-// sanitizeSSEFields replaces the upstream message ID and model in a block's
-// non-data lines (an SSE id, a comment). Data lines are left alone: their
-// JSON is rewritten field by field, and text the model wrote is not touched.
-func sanitizeSSEFields(block []byte, identity *strings.Replacer) []byte {
-	if identity == nil {
-		return block
-	}
-	lines := strings.Split(string(block), "\n")
-	changed := false
+	kept := lines[:0]
 	for i, line := range lines {
-		if strings.HasPrefix(line, "data:") || strings.HasPrefix(line, "event:") {
-			continue
-		}
-		if replaced := identity.Replace(line); replaced != line {
-			lines[i], changed = replaced, true
+		if i == target || !strings.HasPrefix(line, "data:") {
+			kept = append(kept, line)
 		}
 	}
-	if !changed {
-		return block
+	return []byte(strings.Join(kept, "\n")), nil
+}
+
+// relayedSSEBlock is what the relay writes for a block it passes through, nil
+// to drop it. A public route keeps the upstream bytes, re-encoding only the
+// data line when the payload was rewritten. A hidden route writes just
+// "event: <name>" and one data line, for the Messages frames, ping and a
+// neutral error; any other event is dropped.
+func relayedSSEBlock(block []byte, eventName string, payload map[string]any, rewritten, hide bool) ([]byte, error) {
+	if !hide {
+		if !rewritten {
+			return block, nil
+		}
+		return replaceSSEData(block, payload)
 	}
-	return []byte(strings.Join(lines, "\n"))
+	switch {
+	case eventName == "error":
+		return canonicalSSEBlock(eventName, neutralAnthropicError(payload))
+	case eventName == "ping" || anthropicStructuralEvent(eventName):
+		if !rewritten && isCanonicalSSEBlock(block, eventName) {
+			return block, nil
+		}
+		return canonicalSSEBlock(eventName, payload)
+	}
+	return nil, nil
+}
+
+// isCanonicalSSEBlock reports, without allocating, whether block is exactly
+// "event: <name>" and one data line.
+func isCanonicalSSEBlock(block []byte, name string) bool {
+	const eventField, dataField = "event: ", "\ndata: "
+	nameEnd := len(eventField) + len(name)
+	if len(block) < nameEnd+len(dataField) || string(block[:len(eventField)]) != eventField ||
+		string(block[len(eventField):nameEnd]) != name || string(block[nameEnd:nameEnd+len(dataField)]) != dataField {
+		return false
+	}
+	return bytes.IndexAny(block[nameEnd+len(dataField):], "\r\n") < 0
+}
+
+func canonicalSSEBlock(name string, payload map[string]any) ([]byte, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return []byte("event: " + name + "\ndata: " + string(body)), nil
+}
+
+func writeSSEBlock(w io.Writer, block []byte) error {
+	if block == nil {
+		return nil
+	}
+	if _, err := w.Write(block); err != nil {
+		return err
+	}
+	_, err := w.Write([]byte("\n\n"))
+	return err
+}
+
+// hiddenEventFields are the standard Anthropic top-level fields a hidden
+// route relays in each event. Providers add their own (Bedrock's
+// amazon-bedrock-invocationMetrics on message_stop, say), and any of them
+// can name or locate what served the request. A content block's own body
+// (content_block, delta) is the model's output and is relayed as sent,
+// tool_use IDs included.
+var (
+	hiddenEventFields = map[string]map[string]bool{
+		"message_start":       {"type": true, "message": true},
+		"content_block_start": {"type": true, "index": true, "content_block": true},
+		"content_block_delta": {"type": true, "index": true, "delta": true},
+		"content_block_stop":  {"type": true, "index": true},
+		"message_delta":       {"type": true, "delta": true, "usage": true},
+		"message_stop":        {"type": true},
+		"ping":                {"type": true},
+	}
+	hiddenMessageFields = map[string]bool{"id": true, "type": true, "role": true, "model": true, "content": true, "stop_reason": true, "stop_sequence": true, "usage": true}
+	hiddenDeltaFields   = map[string]bool{"stop_reason": true, "stop_sequence": true}
+	// usage.inference_geo and other provider-only usage keys locate or name
+	// the provider; token counts, cache detail and the tier stay.
+	hiddenUsageFields = map[string]bool{
+		"input_tokens": true, "output_tokens": true, "cache_creation_input_tokens": true,
+		"cache_read_input_tokens": true, "cache_creation": true, "server_tool_use": true, "service_tier": true,
+	}
+)
+
+// hideAnthropicEventIdentity rewrites a frame's payload for a hidden route,
+// reporting whether it changed anything: only hiddenEventFields survive, a
+// message_start names messageID and model, and usage keeps only
+// hiddenUsageFields with a neutral service tier.
+func hideAnthropicEventIdentity(eventName string, data map[string]any, messageID, model string) bool {
+	changed := false
+	if fields, ok := hiddenEventFields[eventName]; ok {
+		changed = keepFields(data, fields)
+	}
+	switch eventName {
+	case "message_start":
+		if message := getMap(data, "message"); message != nil {
+			message["id"], message["model"] = messageID, model
+			keepFields(message, hiddenMessageFields)
+			hideUsageIdentity(getMap(message, "usage"))
+			changed = true
+		}
+	case "message_delta":
+		if keepFields(getMap(data, "delta"), hiddenDeltaFields) {
+			changed = true
+		}
+		if hideUsageIdentity(getMap(data, "usage")) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func hideUsageIdentity(usageBody map[string]any) bool {
+	filtered := keepFields(usageBody, hiddenUsageFields)
+	return neutralizeServiceTier(usageBody) || filtered
+}
+
+// keepFields deletes every key of m not in allowed, reporting whether it
+// deleted any. A nil map has none.
+func keepFields(m map[string]any, allowed map[string]bool) bool {
+	deleted := false
+	for key := range m {
+		if !allowed[key] {
+			delete(m, key)
+			deleted = true
+		}
+	}
+	return deleted
 }
 
 // NeutralServiceTier is the service tier a route that hides what serves it
@@ -883,11 +978,16 @@ func neutralizeServiceTier(usageBody map[string]any) bool {
 	return true
 }
 
-// neutralAnthropicError is the error event a hidden route relays: the
-// standard error type, without the provider's message or request ID.
+// neutralAnthropicError is the error event a hidden route relays: one of
+// Anthropic's standard error types (else api_error), without the provider's
+// message or request ID.
 func neutralAnthropicError(event map[string]any) map[string]any {
 	errorType := getString(getMap(event, "error"), "type")
-	if !strings.HasSuffix(errorType, "_error") || strings.TrimRight(errorType, "abcdefghijklmnopqrstuvwxyz_") != "" {
+	switch errorType {
+	case "invalid_request_error", "authentication_error", "permission_error", "not_found_error",
+		"request_too_large", "rate_limit_error", "api_error", "overloaded_error":
+	default:
+		// A provider's own type (bedrock_throttling_error, say) names it.
 		errorType = "api_error"
 	}
 	return map[string]any{
