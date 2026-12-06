@@ -62,7 +62,11 @@ not restrict access.
    decrypt. Test both the deny and the approved digest on synthetic data.
    A principal that can change policy remains an administrator; do not market
    this as protection against that principal changing the rules.
-3. Use the normal measured build plus independently approved reference digest.
+3. Use the reference digest from the normal independently reproduced build.
+   An authorized TLS administrator approves the exact digest selected for
+   release. The same person may author or merge the release and approve the
+   digest; a second human sign-off is not required. Approval does not carry
+   over to a different digest.
    Authorize only that measured identity on the separate ciphertext bucket and
    wrapping key. Do not grant the whole pool, the VM account, object-storage
    service agents, or an older image just to get a deployment through startup.
