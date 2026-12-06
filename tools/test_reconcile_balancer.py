@@ -138,8 +138,10 @@ class Balancer:
             "spoof_handshake": lambda address, host: self._value("spoof", self.spoof),
             "control_handshake": lambda address, host: self._value("control", self.control),
             "set_capacity": self._set_capacity,
-            "instances_leaving": lambda groups: (self.leaving_asked.append(dict(groups)),
-                                                 self._value("leaving", self.leaving))[1],
+            # `leaving` may be a function of the groups asked about: a group
+            # that cannot be read fails only the reads that include it.
+            "instances_leaving": lambda groups: (self.leaving_asked.append(dict(groups)), self._value(
+                "leaving", self.leaving(groups) if callable(self.leaving) else self.leaving))[1],
             "health_check_requires_readiness": lambda service: self._value("readiness", self.readiness),
         }
         with contextlib.ExitStack() as stack:
@@ -149,16 +151,24 @@ class Balancer:
             yield self
 
 
-def untouched() -> contextlib.ExitStack:
-    """Every balancer function fails the test if a pass so much as calls it."""
+def untouched(allow: tuple[str, ...] = ()) -> contextlib.ExitStack:
+    """Every balancer function but `allow` fails the test if a pass so much as calls it."""
     stack = contextlib.ExitStack()
     for name in ("address", "backend_service", "backends", "health", "capable_digests",
                  "require_proxies_write_the_line", "spoof_handshake", "control_handshake",
                  "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving",
                  "health_check_requires_readiness"):
+        if name in allow:
+            continue
         stack.enter_context(mock.patch.object(
             balancer, name, side_effect=AssertionError(f"off touched balancer.{name}")))
     return stack
+
+
+def is_subsequence(short: list, long: list) -> bool:
+    """Whether every item of `short` is in `long`, in the same order."""
+    rest = iter(long)
+    return all(any(item == other for other in rest) for item in short)
 
 
 def run_pass(mode: str, fake: Balancer | None = None, *, later_mode: str | None = None, **kwargs):
@@ -320,60 +330,87 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
     def test_every_scenario_is_identical_and_touches_no_balancer(self) -> None:
         # The membership records (reconcile_membership) are the one thing
         # `off` adds, in every setting; they are left out here and compared
-        # on their own below.
+        # on their own below. Their read of the groups is real here, and
+        # untouched() fails on it: without the membership step, nothing reads
+        # a group.
         for name, kwargs in self.SCENARIOS.items():
             with self.subTest(scenario=name):
                 with mock.patch.object(base, "reconciler", self.old):
                     before = self.comparable(base.run_reconcile(**kwargs))
                 with untouched():
-                    after = self.comparable(base.run_reconcile(**kwargs, membership=False))
+                    after = self.comparable(base.run_reconcile(
+                        **kwargs, membership=False, real_membership_leaving=True))
                 self.assertEqual(json.dumps(after["commands"]).encode(), json.dumps(before["commands"]).encode())
                 self.assertEqual(after["log"].encode(), before["log"].encode())
                 self.assertEqual(after, before)
 
     def test_the_membership_records_are_all_that_off_adds(self) -> None:
-        # Every scenario again, the membership step real: with its records,
-        # their reads and their log lines taken out, the pass is the one from
-        # before the balancer. Each record holds what the canonical name got,
-        # and only where the canonical name was written.
-        def is_membership(name: str) -> bool:
-            return name.startswith(reconciler.MEMBERSHIP_PREFIX)
+        # Every scenario again, the membership step real, its read of the
+        # groups included: with its two records, their markers, their reads
+        # and their log lines taken out, the pass is the one from before the
+        # balancer. Each record holds what the canonical name got, and only
+        # where the canonical name was written. The one balancer function it
+        # may call is instances_leaving, for the members' regions alone, and
+        # not at all where nothing is published.
+        names = {reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)}
+        groups = reconciler.gcp_enclave_groups()
+        region_of = {CENTRAL: "us-central1", EAST: "us-east4", WEST: "us-west1"}
+
+        def about_membership(line: str) -> bool:
+            return any(name in line for name in names)
 
         for name, kwargs in self.SCENARIOS.items():
             with self.subTest(scenario=name):
                 with mock.patch.object(base, "reconciler", self.old):
                     before = self.comparable(base.run_reconcile(**kwargs))
-                with untouched():
-                    result = base.run_reconcile(**kwargs)
+                asked: list[dict] = []
+                with untouched(allow=("instances_leaving",)), mock.patch.object(
+                        balancer, "instances_leaving",
+                        side_effect=lambda read: (asked.append(dict(read)), set())[1]):
+                    result = base.run_reconcile(**kwargs, real_membership_leaving=True)
                 after = self.comparable(result)
-                changes = [argv for argv in after["commands"] if is_membership(argv[4])]
-                after["commands"] = [argv for argv in after["commands"] if not is_membership(argv[4])]
-                after["log"] = "".join(line for line in after["log"].splitlines(keepends=True)
-                                       if reconciler.MEMBERSHIP_PREFIX not in line)
+                lines = after["log"].splitlines(keepends=True)
+                # The markers are gcloud commands; the records, atomic changes
+                # (base.run_reconcile keeps those apart from `changes`).
+                changes = [argv for argv in after["commands"] if argv[4] in names]
+                changes += result.membership_changes
+                after["commands"] = [argv for argv in after["commands"] if argv[4] not in names]
+                after["log"] = "".join(line for line in lines if not about_membership(line))
                 for field in ("writes", "dns", "a_reads"):
-                    after[field] = {key: value for key, value in after[field].items()
-                                    if not is_membership(key)}
-                # A membership change re-reads the drains first, as every change does.
+                    after[field] = {key: value for key, value in after[field].items() if key not in names}
+                # A membership change re-reads the drains first, as every
+                # change does: every read the old pass made is still there, in
+                # order, with one more for each membership change.
+                self.assertTrue(is_subsequence(before["drain_reads"], after["drain_reads"]),
+                                (before["drain_reads"], after["drain_reads"]))
                 self.assertEqual(len(after["drain_reads"]), len(before["drain_reads"]) + len(changes))
                 after["drain_reads"] = before["drain_reads"]
                 self.assertEqual(after, before)
-                membership = {key: value for key, value in result.writes.items() if is_membership(key)}
+                membership = {key: value for key, value in result.writes.items() if key in names}
                 # What the canonical name holds after the pass: written by it,
                 # or already right before it.
                 published = before["writes"].get(CANONICAL) or (
                     sorted(base.record_ips(result.dns[CANONICAL])) if kwargs.get("initial_dns") else None)
+                for read in asked:
+                    self.assertEqual(read, {region: groups[region] for region in read})
+                asked_regions = [sorted(read) for read in asked]
                 if published is not None and kwargs.get("apply", True):
-                    self.assertEqual(membership, {
-                        reconciler.membership_record(CANONICAL): published,
-                        reconciler.membership_record(MIRROR): published,
-                    })
+                    self.assertEqual(membership, {record: published for record in names})
                     # Each record verified, then its freshness marker written.
-                    self.assertEqual(result.txt_writes, {
-                        reconciler.membership_record(record): [f'"v1 at={base.NOW}"']
-                        for record in (CANONICAL, MIRROR)})
+                    self.assertEqual(result.txt_writes, {record: [f'"v1 at={base.NOW}"'] for record in names})
+                    self.assertEqual(asked_regions, [sorted({region_of[ip] for ip in published} & set(groups))])
+                elif not kwargs.get("apply", True):
+                    # A dry run reads and says what it would write, and writes nothing.
+                    self.assertEqual(changes, [])
+                    self.assertEqual(result.txt_writes, {})
+                    self.assertTrue([line for line in lines if about_membership(line)])
+                    self.assertEqual(asked_regions, [["us-central1", "us-east4"]])
                 else:
                     self.assertEqual(changes, [], "no canonical write, no membership write")
                     self.assertEqual(result.txt_writes, {})
+                    self.assertEqual([line for line in lines if about_membership(line)], [])
+                    self.assertEqual([key for key in result.a_reads if key in names], [])
+                    self.assertEqual(asked, [], "nothing published, no group read")
 
     def test_the_scenarios_cover_both_outcomes_and_real_writes(self) -> None:
         # A differential that compared nothing would pass too.
@@ -475,11 +512,11 @@ class MembershipTests(unittest.TestCase):
         for record in self.MEMBERSHIP:
             self.assertEqual(unread.writes[record], sorted([CENTRAL, EAST, WEST]))
 
-    def test_with_off_the_membership_reads_the_groups_of_the_attested_regions(self) -> None:
+    def test_the_membership_reads_the_groups_of_its_members_regions_alone(self) -> None:
         groups = dict(GROUPS)
-        results = [({"name": "central", "region": "us-central1"}, True),
-                   ({"name": "east", "region": "us-east4"}, False),
-                   ({"name": "retired", "region": "southamerica-east1"}, True)]
+        members = [{"name": "central", "region": "us-central1"},
+                   {"name": "east", "region": "us-east4"},
+                   {"name": "retired", "region": "southamerica-east1"}]
         asked: list[dict] = []
 
         def instances_leaving(read: dict) -> set[str]:
@@ -488,7 +525,7 @@ class MembershipTests(unittest.TestCase):
 
         with mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups), \
                 mock.patch.object(balancer, "instances_leaving", side_effect=instances_leaving):
-            self.assertEqual(reconciler.membership_leaving(results), frozenset({"east"}))
+            self.assertEqual(reconciler.membership_leaving(members), frozenset({"east"}))
         self.assertEqual(asked, [{"us-central1": GROUPS["us-central1"], "us-east4": GROUPS["us-east4"]}])
         for error in (balancer.Unreadable("an instance names no action"), RuntimeError("gcloud failed"),
                       ValueError("bad inventory"), OSError("no gcloud")):
@@ -496,8 +533,47 @@ class MembershipTests(unittest.TestCase):
                 with mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups), \
                         mock.patch.object(balancer, "instances_leaving", side_effect=error), \
                         contextlib.redirect_stderr(io.StringIO()) as log:
-                    self.assertIsNone(reconciler.membership_leaving(results))
+                    self.assertIsNone(reconciler.membership_leaving(members))
                 self.assertIn("could not read which instances their groups are deleting", log.getvalue())
+
+    def test_a_region_without_canonical_traffic_never_keeps_the_membership_from_being_written(self) -> None:
+        # Its group may be the one that cannot be read: a drained region in a
+        # regional outage, or a pending one whose group does not exist yet.
+        def leaving(read: dict) -> set[str]:
+            if "us-east4" in read:
+                raise balancer.Unreadable("us-east4: gcloud compute instance-groups managed failed")
+            return set()
+
+        cases = {
+            "drained": {"drains": {"us-east4": "operator"}},
+            "not attesting": {"unhealthy": (EAST,)},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(case=name, mode="off"):
+                asked: list[dict] = []
+                with untouched(allow=("instances_leaving",)), mock.patch.object(
+                        balancer, "instances_leaving",
+                        side_effect=lambda read: (asked.append(dict(read)), leaving(read))[1]):
+                    result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS,
+                                                real_membership_leaving=True, **kwargs)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual([sorted(read) for read in asked], [["us-central1", "us-west1"]])
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+            with self.subTest(case=name, mode="mixed"):
+                # The pass's own read covers every region with an instance and
+                # fails; the membership then reads its members' groups alone.
+                fake = four_regions()
+                fake.capacities["us-east4"] = 0.0
+                fake.leaving = leaving
+                result = run_pass("mixed", fake, serving=FOUR_REGIONS, real_membership_leaving=True, **kwargs)
+                self.assertNotEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+                self.assertNotIn("membership", "".join(
+                    line for line in result.log.splitlines() if "ERROR" in line or "WARNING" in line))
+                self.assertEqual([sorted(read) for read in fake.leaving_asked], [
+                    ["us-central1", "us-east4", "us-west1"], ["us-central1", "us-west1"]])
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
 
     def test_below_the_floor_under_only_the_membership_keeps_its_last_good_value(self) -> None:
         last_good = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, EAST]}
@@ -1138,14 +1214,24 @@ class LeavingTests(unittest.TestCase):
     def test_groups_that_cannot_be_read_leave_nothing_out(self) -> None:
         fake = four_regions()
         fake.leaving = balancer.Unreadable("gcloud compute instance-groups managed failed after 3 attempts")
-        result = run_pass("mixed", fake, serving=FOUR_REGIONS)
-        # Every name a customer resolves is published as before; the
-        # membership records alone wait for groups that can be read, and the
-        # pass says so (MembershipTests).
-        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        # The membership then reads its members' own groups (faked here:
+        # MembershipTests runs the real read), which say east is leaving.
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=frozenset({"east"}))
+        # Every name a customer resolves is published as before, east
+        # included; the membership records leave east out.
+        self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
         self.assertIn("could not read which instances their groups are deleting", result.log)
+        for record in (reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)):
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+        # Those cannot be read either: the membership records alone wait for
+        # groups that can be, and with no marker the pass says so.
+        fake = four_regions()
+        fake.leaving = balancer.Unreadable("unreadable")
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=None)
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertFalse([name for name in result.writes if name.startswith(reconciler.MEMBERSHIP_PREFIX)])
         # And every listed instance must attest, as it always had to.
         fake = four_regions()

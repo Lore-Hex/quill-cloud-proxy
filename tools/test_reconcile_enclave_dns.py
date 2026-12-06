@@ -196,6 +196,7 @@ class ConfidentialDNSPolicyTests(unittest.TestCase):
                 mock.patch.object(reconciler, "current_dns_record", return_value=None),
                 mock.patch.object(reconciler, "reconcile_dns_record") as publish,
                 mock.patch.object(reconciler, "membership_leaving", return_value=frozenset()),
+                mock.patch.object(reconciler, "replace_dns_record"),
                 mock.patch.object(reconciler, "refresh_membership_marker"),
                 mock.patch.object(reconciler, "PUBLISH_REGIONAL", False),
             ):
@@ -380,6 +381,7 @@ def run_reconcile(
     refuses_policy: tuple[str, ...] = (),
     membership: bool = True,
     off_leaving: frozenset[str] | None = frozenset(),
+    real_membership_leaving: bool = False,
     initial_txt: dict[str, list[str]] | None = None,
     now: int | None = None,
 ) -> SimpleNamespace:
@@ -418,11 +420,15 @@ def run_reconcile(
     `membership=False` replaces the membership step with one that writes
     nothing: what a pass did before the membership records existed.
     `off_leaving` is what membership_leaving, the groups' read for the
-    membership records with `off`, returns (None: the groups could not be
-    read); with the setting on, the balancer tests' fake answers the pass's
-    own read. `initial_txt` holds the TXT records (the freshness markers) by
+    membership records with `off` (or after the pass's own read failed),
+    returns (None: the groups could not be read); with the setting on, the
+    balancer tests' fake answers the pass's own read.
+    `real_membership_leaving` runs the real membership_leaving instead, so
+    that its balancer.instances_leaving call is what a test sees. `initial_txt` holds the TXT records (the freshness markers) by
     name; TXT writes go to `txt_writes` and `txt`, never to `writes`. `now` is
-    the marker clock (membership_now), NOW by default."""
+    the marker clock (membership_now), NOW by default. The membership records'
+    atomic changes go to `membership_changes`, never to `changes`, and
+    `order` is every record written, as (name, type), in the order written."""
     scripted = list(drain_reads) if drain_reads is not None else [dict(drains or {})]
     reads: list[dict[str, str]] = []
     flipped: list[dict[str, str]] = []
@@ -431,6 +437,8 @@ def run_reconcile(
     txt = {name: list(values) for name, values in (initial_txt or {}).items()}
     txt_writes: dict[str, list[str]] = {}
     changes: list[tuple[str, dict]] = []
+    membership_changes: list[tuple[str, dict]] = []
+    order: list[tuple[str, str]] = []
 
     def gcloud_json(args: list[str]) -> list[dict]:
         if args[:3] == ["compute", "instances", "list"]:
@@ -483,7 +491,10 @@ def run_reconcile(
     pending_transaction: dict[str, list[str]] = {}
 
     def submit_dns_change(zone: str, change: dict) -> None:
-        changes.append((zone, change))
+        names = {record["name"] for record in change["additions"]}
+        membership_only = bool(names) and all(name.startswith("_gateway-vms.") for name in names)
+        (membership_changes if membership_only else changes).append((zone, change))
+        order.extend((record["name"], record["type"]) for record in change["additions"])
         # Model changes.create: validate all deletions before publishing the
         # replacement in ONE step. The record is never observably absent.
         for old in change["deletions"]:
@@ -516,6 +527,8 @@ def run_reconcile(
             return subprocess.CompletedProcess(argv, 1, "", "record already exists")
         # Record the membership each call publishes; a delete publishes the
         # empty set, and a transaction publishes nothing until `execute`.
+        if verb in {"update", "create"}:
+            order.append((argv[4], argv[argv.index("--type") + 1]))
         if verb in {"update", "create"} and argv[argv.index("--type") + 1] == "TXT":
             txt[argv[4]] = txt_writes[argv[4]] = argv[argv.index("--rrdatas") + 1].split(",")
         elif verb in {"update", "create"}:
@@ -571,8 +584,9 @@ def run_reconcile(
             stack.enter_context(mock.patch.object(reconciler, "reconcile_membership", return_value=True))
         # Absent from the reconciler from before the membership records.
         if hasattr(reconciler, "membership_leaving"):
-            stack.enter_context(mock.patch.object(
-                reconciler, "membership_leaving", side_effect=lambda results: off_leaving))
+            if not real_membership_leaving:
+                stack.enter_context(mock.patch.object(
+                    reconciler, "membership_leaving", side_effect=lambda members: off_leaving))
             stack.enter_context(mock.patch.object(
                 reconciler, "membership_now", return_value=NOW if now is None else now))
         confidential = (
@@ -598,6 +612,8 @@ def run_reconcile(
         writes=writes,
         commands=commands,
         changes=changes,
+        membership_changes=membership_changes,
+        order=order,
         dns=dns,
         txt=txt,
         txt_writes=txt_writes,
@@ -978,9 +994,12 @@ class MembershipRecordTests(unittest.TestCase):
     # quill-router infra/dns_reconciler_alerts.tf: textPayload=~"^\[FAIL\] ".
     ALERT = re.compile(r"^\[FAIL\] ", re.MULTILINE)
 
-    def membership_commands(self, result: SimpleNamespace, kind: str | None = None) -> list[list[str]]:
-        return [argv for argv in result.commands if argv[4].startswith("_gateway-vms.")
-                and (kind is None or argv[argv.index("--type") + 1] == kind)]
+    def membership_commands(self, result: SimpleNamespace) -> list[list[str]]:
+        """The gcloud commands that wrote a membership name: its markers."""
+        return [argv for argv in result.commands if argv[4].startswith("_gateway-vms.")]
+
+    def flat(self, name: str, ips: list[str], ttl: int = 60) -> dict:
+        return {"name": name, "type": "A", "ttl": ttl, "rrdatas": ips}
 
     def matching(self, at: int | None = NOW - 60) -> dict:
         """initial_dns and initial_txt of a membership that is already right."""
@@ -1006,18 +1025,25 @@ class MembershipRecordTests(unittest.TestCase):
             self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
             self.assertEqual(result.txt_writes[record], [self.MARKER], record)
         self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
-        written = [(argv[4], argv[argv.index("--type") + 1]) for argv in result.commands]
         for record in self.MEMBERSHIP:
             # The record, then its marker, then the canonical name.
-            self.assertLess(written.index((record, "A")), written.index((record, "TXT")))
-            self.assertLess(written.index((record, "TXT")), written.index(("api.trustedrouter.com.", "A")))
-        # The zone of each canonical record, the TTL of the canonical record.
+            self.assertLess(result.order.index((record, "A")), result.order.index((record, "TXT")))
+            self.assertLess(result.order.index((record, "TXT")),
+                            result.order.index(("api.trustedrouter.com.", "A")))
+        # Each record is one atomic change in the zone of its canonical
+        # record: a flat A record with the canonical record's TTL.
+        self.assertEqual(result.membership_changes, [
+            ("trustedrouter-com", {"additions": [self.flat(self.MEMBERSHIP[0], [CENTRAL, EAST])], "deletions": []}),
+            ("quillrouter-com", {"additions": [self.flat(self.MEMBERSHIP[1], [CENTRAL, EAST])], "deletions": []}),
+        ])
+        self.assertEqual(reconciler.TTL, 60)
+        # And each marker a TXT write in that zone, with that TTL.
         zones = {argv[4]: argv[argv.index("--zone") + 1] for argv in self.membership_commands(result)}
         self.assertEqual(zones, {self.MEMBERSHIP[0]: "trustedrouter-com",
                                  self.MEMBERSHIP[1]: "quillrouter-com"})
-        self.assertEqual(len(self.membership_commands(result, "A")), 2)
-        self.assertEqual(len(self.membership_commands(result, "TXT")), 2)
+        self.assertEqual(len(self.membership_commands(result)), 2)
         for argv in self.membership_commands(result):
+            self.assertEqual(argv[argv.index("--type") + 1], "TXT")
             self.assertEqual(argv[argv.index("--ttl") + 1], str(reconciler.TTL))
         self.assertIn(
             f"reconcile: membership {self.MEMBERSHIP[0]} [] -> ['{CENTRAL}', '{EAST}']", result.log
@@ -1052,23 +1078,70 @@ class MembershipRecordTests(unittest.TestCase):
             self.assertEqual(result.writes[record], [CENTRAL, WEST])
         self.assertIn("reconcile: membership leaves out ['east']", result.log)
 
-    def test_unreadable_groups_or_no_one_left_write_no_membership_and_fail_the_pass(self) -> None:
-        for leaving in (None, frozenset({"central", "east"})):
-            with self.subTest(leaving=leaving):
-                result = run_reconcile(pending=frozenset(), off_leaving=leaving)
+    UNREAD = "which instances their groups are deleting or abandoning could not be read"
+    NO_ONE = "no instance is left to publish"
 
-                self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
-                self.assertEqual(self.membership_commands(result), [])
-                self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
-                self.assertEqual(result.writes["api.quillrouter.com."], [CENTRAL, EAST])
-                self.assertIn("reconcile: ERROR: membership not reconciled", result.log)
-                self.assertIsNotNone(self.ALERT.search(result.log))
+    def test_unreadable_groups_or_no_one_left_write_no_membership_and_fail_the_pass(self) -> None:
+        alert = reconciler.MEMBERSHIP_MARKER_ALERT_SECONDS
+        for leaving, why in ((None, self.UNREAD), (frozenset({"central", "east"}), self.NO_ONE)):
+            # No marker, or one the alert age old: the reader refuses the
+            # record within five minutes, so the pass fails now.
+            for at in (None, NOW - alert, NOW - 3600):
+                with self.subTest(leaving=leaving, at=at):
+                    initial_txt = {} if at is None else {name: [f'"v1 at={at}"'] for name in self.MEMBERSHIP}
+                    result = run_reconcile(pending=frozenset(), off_leaving=leaving, initial_txt=initial_txt)
+
+                    self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+                    self.assertEqual(self.membership_commands(result), [])
+                    self.assertEqual(result.membership_changes, [])
+                    self.assertEqual(result.txt_writes, {})
+                    self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
+                    self.assertEqual(result.writes["api.quillrouter.com."], [CENTRAL, EAST])
+                    for record in self.MEMBERSHIP:
+                        self.assertIn(f"reconcile: ERROR: membership {record} not reconciled: {why}", result.log)
+                    self.assertNotIn("WARNING: membership", result.log)
+                    self.assertEqual(len(self.ALERT.findall(result.log)), 1, result.log)
+
+    def test_unreadable_groups_or_no_one_left_with_a_young_marker_are_a_warning(self) -> None:
+        # The next pass reads the groups again, and the reader still trusts
+        # the last-good record for about five minutes: no failure, no line
+        # for the alert, and still nothing written.
+        alert = reconciler.MEMBERSHIP_MARKER_ALERT_SECONDS
+        for leaving, why in ((None, self.UNREAD), (frozenset({"central", "east"}), self.NO_ONE)):
+            for age in (0, alert - 1):
+                with self.subTest(leaving=leaving, age=age):
+                    result = run_reconcile(pending=frozenset(), off_leaving=leaving,
+                                           **self.matching(at=NOW - age))
+
+                    self.assertEqual(result.code, 0, result.log)
+                    self.assertIsNone(self.ALERT.search(result.log), result.log)
+                    self.assertNotIn("reconcile: ERROR: membership", result.log)
+                    self.assertEqual(self.membership_commands(result), [])
+                    self.assertEqual(result.membership_changes, [])
+                    for record in self.MEMBERSHIP:
+                        self.assertIn(f"reconcile: WARNING: membership {record} not reconciled ({why}); "
+                                      f"its marker is {age} s old, and the next pass tries again", result.log)
+        # One name young, the other old: the old one fails the pass alone.
+        state = self.matching(at=NOW - 60)
+        state["initial_txt"][self.MEMBERSHIP[1]] = [f'"v1 at={NOW - alert}"']
+        result = run_reconcile(pending=frozenset(), off_leaving=None, **state)
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertIn(f"reconcile: WARNING: membership {self.MEMBERSHIP[0]} not reconciled", result.log)
+        self.assertIn(f"reconcile: ERROR: membership {self.MEMBERSHIP[1]} not reconciled", result.log)
+
+    def test_a_dry_run_that_cannot_reconcile_the_membership_fails_whatever_the_marker(self) -> None:
+        result = run_reconcile(pending=frozenset(), apply=False, off_leaving=None, **self.matching())
+
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertIn(f"reconcile: ERROR: membership {self.MEMBERSHIP[0]} not reconciled: {self.UNREAD}",
+                      result.log)
 
     def test_below_the_floor_the_membership_keeps_its_last_good_value(self) -> None:
         result = run_reconcile(pending=frozenset(), unhealthy=(EAST,))
 
         self.assertIn("refusing to shrink DNS", str(result.code))
         self.assertEqual(self.membership_commands(result), [])
+        self.assertEqual(result.membership_changes, [])
         self.assertEqual(result.writes, {})
         self.assertEqual(result.txt_writes, {})
 
@@ -1077,7 +1150,59 @@ class MembershipRecordTests(unittest.TestCase):
 
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(self.membership_commands(result), [])
+        self.assertEqual(result.membership_changes, [])
         self.assertIn(f"reconcile: membership {self.MEMBERSHIP[0]} already correct (2 A)", result.log)
+
+    def test_a_membership_with_the_right_addresses_but_another_ttl_or_shape_is_replaced(self) -> None:
+        # Only the membership is compared whole: the canonical names' flat
+        # writer still compares addresses alone, so the canonical record
+        # with the same TTL is left as it is.
+        geo = {"name": self.MEMBERSHIP[0], "type": "A", "ttl": 60, "routingPolicy": {"geo": {
+            "enableFencing": False,
+            "items": [{"location": "us-central1", "rrdatas": [CENTRAL]},
+                      {"location": "us-east4", "rrdatas": [EAST]}]}}}
+        cases = {
+            "TTL 3600": (self.flat(self.MEMBERSHIP[0], [CENTRAL, EAST], ttl=3600), "(replacing TTL 3600)"),
+            "a routing policy": (geo, "(replacing a routing policy)"),
+        }
+        for name, (current, said) in cases.items():
+            with self.subTest(case=name):
+                state = self.matching(at=NOW - reconciler.MEMBERSHIP_MARKER_REFRESH_SECONDS)
+                state["initial_dns"][self.MEMBERSHIP[0]] = current
+                state["initial_dns"]["api.trustedrouter.com."] = self.flat(
+                    "api.trustedrouter.com.", [CENTRAL, EAST], ttl=3600)
+                result = run_reconcile(pending=frozenset(), **state)
+
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual(result.membership_changes, [("trustedrouter-com", {
+                    "additions": [self.flat(self.MEMBERSHIP[0], [CENTRAL, EAST])], "deletions": [current]})])
+                self.assertEqual(result.dns[self.MEMBERSHIP[0]], self.flat(self.MEMBERSHIP[0], [CENTRAL, EAST]))
+                self.assertIn(f"reconcile: membership {self.MEMBERSHIP[0]} ['{CENTRAL}', '{EAST}'] -> "
+                              f"['{CENTRAL}', '{EAST}'] {said}", result.log)
+                # Repaired before its marker is refreshed.
+                self.assertLess(result.order.index((self.MEMBERSHIP[0], "A")),
+                                result.order.index((self.MEMBERSHIP[0], "TXT")))
+                self.assertNotIn("api.trustedrouter.com.", result.writes)
+                self.assertIn("reconcile: canonical api.trustedrouter.com. already correct (2 A)", result.log)
+
+    def test_a_cname_at_a_membership_name_is_replaced_in_one_change(self) -> None:
+        cname = {"name": self.MEMBERSHIP[0], "type": "CNAME", "ttl": 300, "rrdatas": ["api.trustedrouter.com."]}
+
+        def lookup(zone: str, record: str, record_type: str) -> dict | None:
+            return dict(cname) if (record, record_type) == (self.MEMBERSHIP[0], "CNAME") else None
+
+        changes: list[tuple[str, dict]] = []
+        with (
+            mock.patch.object(reconciler, "current_dns_record", side_effect=lookup),
+            mock.patch.object(reconciler, "submit_dns_change",
+                              side_effect=lambda zone, change: changes.append((zone, change))),
+            mock.patch.object(reconciler, "_check_pinned_drains"),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            reconciler.reconcile_membership_record("trustedrouter-com", self.MEMBERSHIP[0],
+                                                   [CENTRAL, EAST], apply=True)
+        self.assertEqual(changes, [("trustedrouter-com", {
+            "additions": [self.flat(self.MEMBERSHIP[0], [CENTRAL, EAST])], "deletions": [cname]})])
 
     def test_the_marker_is_rewritten_at_most_every_five_minutes(self) -> None:
         refresh = reconciler.MEMBERSHIP_MARKER_REFRESH_SECONDS
@@ -1103,10 +1228,10 @@ class MembershipRecordTests(unittest.TestCase):
 
                 self.assertEqual(result.code, 0, result.log)
                 # The A records were right: only markers may be written.
-                self.assertEqual(self.membership_commands(result, "A"), [])
+                self.assertEqual(result.membership_changes, [])
                 if rewritten:
                     self.assertEqual(result.txt_writes, {record: [self.MARKER] for record in self.MEMBERSHIP})
-                    verbs = [argv[3] for argv in self.membership_commands(result, "TXT")]
+                    verbs = [argv[3] for argv in self.membership_commands(result)]
                     self.assertEqual(verbs, ["create", "create"] if current is None else ["update", "update"])
                 else:
                     self.assertEqual(result.txt_writes, {})
@@ -1121,39 +1246,155 @@ class MembershipRecordTests(unittest.TestCase):
         with mock.patch.object(reconciler.time, "time", return_value=NOW + 0.9):
             self.assertEqual(reconciler.membership_now(), NOW)
 
+    def write_marker(self, outcomes: list[object], exists: list[bool], *, initially: bool = True):
+        """set_membership_marker against gcloud answers in order (an exit
+        status, or an exception to raise) and TXT reads in order (whether the
+        record exists). Returns the verbs issued, the sleeps, and what was raised."""
+        issued: list[str] = []
+        slept: list[float] = []
+        answers = iter(outcomes)
+        reads = iter(exists)
+
+        def gcloud(argv, **kwargs):
+            issued.append(argv[3])
+            self.assertEqual(kwargs.get("timeout"), reconciler.GCLOUD_TIMEOUT_SECONDS)
+            outcome = next(answers)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return subprocess.CompletedProcess(argv, outcome, "", "" if outcome == 0 else "transient")
+
+        raised: BaseException | None = None
+        with (
+            mock.patch.object(reconciler.subprocess, "run", side_effect=gcloud),
+            mock.patch.object(reconciler, "current_dns_txt",
+                              side_effect=lambda zone, record: [self.MARKER] if next(reads) else []),
+            mock.patch.object(reconciler.time, "sleep", side_effect=slept.append),
+            mock.patch.object(reconciler, "_check_pinned_drains"),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            try:
+                reconciler.set_membership_marker("trustedrouter-com", self.MEMBERSHIP[0],
+                                                 self.MARKER, exists=initially)
+            except RuntimeError as exc:
+                raised = exc
+        return issued, slept, raised
+
+    def test_a_marker_write_retries_a_transient_failure_with_the_same_verb(self) -> None:
+        self.assertEqual((reconciler.MEMBERSHIP_MARKER_WRITE_ATTEMPTS, reconciler.MEMBERSHIP_MARKER_RETRY_SECONDS),
+                         (3, 2.0))
+        # Failed once, the record still there: the same verb, after a backoff.
+        self.assertEqual(self.write_marker([1, 0], [True]), (["update", "update"], [2.0], None))
+        self.assertEqual(self.write_marker([1, 0], [False], initially=False), (["create", "create"], [2.0], None))
+        # A write that timed out may have landed: the read says which verb is next.
+        timeout = subprocess.TimeoutExpired("gcloud", 30)
+        self.assertEqual(self.write_marker([timeout, 0], [True], initially=False),
+                         (["create", "update"], [2.0], None))
+        # Three attempts at most, the backoff doubling, then the failure is raised.
+        issued, slept, raised = self.write_marker([1, 1, 1], [True, True])
+        self.assertEqual((issued, slept), (["update", "update", "update"], [2.0, 4.0]))
+        self.assertRegex(str(raised), r"set_membership_marker\(_gateway-vms\.api\.trustedrouter\.com\.\) "
+                                      r"failed after 3 attempts: transient")
+
+    def test_a_marker_write_changes_verb_only_when_the_record_appeared_or_disappeared(self) -> None:
+        # Another writer deleted the record after it was read: create.
+        self.assertEqual(self.write_marker([1, 0], [False]), (["update", "create"], [2.0], None))
+        # Another writer created it: update.
+        self.assertEqual(self.write_marker([1, 0], [True], initially=False), (["create", "update"], [2.0], None))
+        # It flips back and forth: each retry follows the latest read.
+        self.assertEqual(self.write_marker([1, 1, 0], [False, True]), (["update", "create", "update"], [2.0, 4.0], None))
+        # Success on the first attempt reads nothing again and waits for nothing.
+        self.assertEqual(self.write_marker([0], []), (["update"], [], None))
+
     def test_a_marker_write_rechecks_the_drains_every_attempt(self) -> None:
         issued: list[list[str]] = []
 
         def gcloud(argv, **kwargs):
             issued.append(list(argv))
-            return subprocess.CompletedProcess(argv, 1, "", "record already exists")
+            return subprocess.CompletedProcess(argv, 1, "", "transient")
 
         changed = {"us-east4": "rollout:7"}
-        for reads, attempts in (([{}, changed], 1), ([changed], 0)):
+        for reads, attempts in (([{}, changed], 1), ([{}, {}, changed], 2), ([changed], 0)):
             with self.subTest(reads=reads):
                 issued.clear()
                 answers = iter(reads)
                 with (
                     mock.patch.object(reconciler, "persistent_drains", side_effect=lambda: next(answers)),
                     mock.patch.object(reconciler.subprocess, "run", side_effect=gcloud),
+                    mock.patch.object(reconciler, "current_dns_txt", return_value=[self.MARKER]),
+                    mock.patch.object(reconciler.time, "sleep"),
                     reconciler.pinned_drains({}, mode="off"),
+                    contextlib.redirect_stderr(io.StringIO()),
                     self.assertRaises(reconciler.DrainsChangedError),
                 ):
                     reconciler.set_membership_marker("trustedrouter-com", self.MEMBERSHIP[0],
                                                      self.MARKER, exists=True)
-                # The first attempt fails; the drain changed before the retry.
+                # The attempts before the drain changed were issued; none after.
                 self.assertEqual(len(issued), attempts)
-        # With the drains unchanged, both verbs are tried and the failure is raised.
+        self.assertEqual(issued, [])
         issued.clear()
         with (
             mock.patch.object(reconciler, "persistent_drains", return_value={}),
             mock.patch.object(reconciler.subprocess, "run", side_effect=gcloud),
+            mock.patch.object(reconciler, "current_dns_txt", return_value=[]),
+            mock.patch.object(reconciler.time, "sleep"),
             reconciler.pinned_drains({}, mode="off"),
+            contextlib.redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(RuntimeError, "set_membership_marker"),
         ):
             reconciler.set_membership_marker("trustedrouter-com", self.MEMBERSHIP[0], self.MARKER, exists=False)
-        self.assertEqual([argv[3] for argv in issued], ["create", "update"])
+        self.assertEqual([argv[3] for argv in issued], ["create", "create", "create"])
         self.assertEqual(issued[0][issued[0].index("--rrdatas") + 1], self.MARKER)
+
+    def test_a_refresh_that_fails_while_the_marker_is_young_is_a_warning(self) -> None:
+        # The next pass tries again, and the reader still has about five
+        # minutes: no failure, no line for the alert.
+        alert = reconciler.MEMBERSHIP_MARKER_ALERT_SECONDS
+        self.assertEqual(alert, 600)
+        for age in (reconciler.MEMBERSHIP_MARKER_REFRESH_SECONDS, alert - 1):
+            with (
+                self.subTest(age=age),
+                mock.patch.object(reconciler, "set_membership_marker",
+                                  side_effect=RuntimeError("set_membership_marker failed after 3 attempts")),
+            ):
+                result = run_reconcile(pending=frozenset(), **self.matching(at=NOW - age))
+
+                self.assertEqual(result.code, 0, result.log)
+                self.assertIsNone(self.ALERT.search(result.log), result.log)
+                self.assertNotIn("reconcile: ERROR: membership", result.log)
+                for record in self.MEMBERSHIP:
+                    self.assertIn(f"reconcile: WARNING: membership {record} not reconciled "
+                                  f"(set_membership_marker failed after 3 attempts); its marker "
+                                  f"is {age} s old, and the next pass tries again", result.log)
+                self.assertEqual(result.txt, {record: [f'"v1 at={NOW - age}"'] for record in self.MEMBERSHIP})
+
+    def test_a_refresh_that_fails_with_no_usable_marker_fails_the_pass(self) -> None:
+        alert = reconciler.MEMBERSHIP_MARKER_ALERT_SECONDS
+        cases = {
+            "at the alert age": [f'"v1 at={NOW - alert}"'],
+            "missing": None,
+            "ahead of this clock": [f'"v1 at={NOW + 1}"'],
+            "not a marker": ['"v1 at=soon"'],
+        }
+        for name, current in cases.items():
+            with (
+                self.subTest(case=name),
+                mock.patch.object(reconciler, "set_membership_marker",
+                                  side_effect=RuntimeError("set_membership_marker failed after 3 attempts")),
+            ):
+                state = self.matching(at=None)
+                if current is not None:
+                    state["initial_txt"] = {record: list(current) for record in self.MEMBERSHIP}
+                result = run_reconcile(pending=frozenset(), **state)
+
+                self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+                self.assertIsNotNone(self.ALERT.search(result.log))
+                self.assertNotIn("WARNING: membership", result.log)
+        # A marker that cannot be read at all: its age is not known.
+        with mock.patch.object(reconciler, "current_dns_txt", side_effect=RuntimeError("gcloud dns record-sets failed")):
+            result = run_reconcile(pending=frozenset(), **self.matching())
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertIn(f"reconcile: ERROR: membership {self.MEMBERSHIP[0]} not reconciled: "
+                      "gcloud dns record-sets failed", result.log)
 
     def test_a_failed_marker_write_fails_the_membership_and_the_pass(self) -> None:
         # A publication that fails leaves the marker to age: the pass says so
@@ -1191,31 +1432,94 @@ class MembershipRecordTests(unittest.TestCase):
         tried: list[str] = []
         refreshed: list[str] = []
 
-        def reconcile_dns_record(zone, record, ips, *, apply, label):
+        def reconcile_membership_record(zone, record, ips, *, apply):
             tried.append(record)
             if record == self.MEMBERSHIP[0]:
-                raise RuntimeError("set_dns_ips failed")
+                raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
 
+        ages: dict[str, int | None] = {}
         with (
+            mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"),
             mock.patch.object(reconciler, "DNS_ZONE", "trustedrouter-com"),
             mock.patch.object(reconciler, "RECORD", "api.trustedrouter.com."),
             mock.patch.object(reconciler, "CANONICAL_MIRRORS", [("quillrouter-com", "api.quillrouter.com.")]),
-            mock.patch.object(reconciler, "reconcile_dns_record", side_effect=reconcile_dns_record),
+            mock.patch.object(reconciler, "reconcile_membership_record", side_effect=reconcile_membership_record),
             mock.patch.object(reconciler, "refresh_membership_marker",
                               side_effect=lambda zone, record: refreshed.append(record)),
+            mock.patch.object(reconciler, "membership_leaving", return_value=None),
+            mock.patch.object(reconciler, "membership_marker_age",
+                              side_effect=lambda zone, record: ages.get(record)),
             contextlib.redirect_stderr(io.StringIO()) as log,
         ):
             members = self.members("central", "east")
             self.assertFalse(reconciler.reconcile_membership(members, frozenset(), apply=True))
             # The record that failed gets no new marker; the other does.
             self.assertEqual(refreshed, [self.MEMBERSHIP[1]])
+            self.assertIn(f"reconcile: ERROR: membership {self.MEMBERSHIP[0]} not reconciled: "
+                          "Cloud DNS returned no change ID", log.getvalue())
+            # The same failure while that record's marker is young is a warning.
+            ages[self.MEMBERSHIP[0]] = reconciler.MEMBERSHIP_MARKER_ALERT_SECONDS - 1
+            self.assertTrue(reconciler.reconcile_membership(members, frozenset(), apply=True))
+            self.assertIn(f"reconcile: WARNING: membership {self.MEMBERSHIP[0]} not reconciled "
+                          "(Cloud DNS returned no change ID; re-read before retrying); its marker is "
+                          f"{reconciler.MEMBERSHIP_MARKER_ALERT_SECONDS - 1} s old", log.getvalue())
+            ages.clear()
             tried_before = list(tried)
             self.assertFalse(reconciler.reconcile_membership([], frozenset(), apply=True))
             self.assertFalse(reconciler.reconcile_membership(members, None, apply=True))
             self.assertFalse(reconciler.reconcile_membership(members, frozenset({"central", "east"}), apply=True))
             self.assertEqual(tried, tried_before, "nothing to publish, nothing tried")
-        self.assertEqual(tried, list(self.MEMBERSHIP))
-        self.assertIn(f"reconcile: ERROR: membership {self.MEMBERSHIP[0]} not reconciled", log.getvalue())
+        self.assertEqual(tried, list(self.MEMBERSHIP) * 2)
+
+    def test_only_a_production_api_host_has_membership_records(self) -> None:
+        with (
+            mock.patch.object(reconciler, "API_HOST", "api.example.com"),
+            mock.patch.object(reconciler, "RECORD", "api.example.com."),
+            mock.patch.object(reconciler, "CANONICAL_MIRRORS", []),
+            mock.patch.object(reconciler, "membership_leaving",
+                              side_effect=AssertionError("no group read for another host")),
+            mock.patch.object(reconciler, "reconcile_membership_record",
+                              side_effect=AssertionError("no membership for another host")),
+            contextlib.redirect_stderr(io.StringIO()) as log,
+        ):
+            self.assertTrue(reconciler.reconcile_membership(self.members("central"), None, apply=True))
+        self.assertEqual(log.getvalue(), "reconcile: membership not published: api.example.com is not "
+                                         "a production API host\n")
+        for host in ("api.trustedrouter.com", "api.quillrouter.com"):
+            with (
+                self.subTest(host=host),
+                mock.patch.object(reconciler, "API_HOST", host),
+                mock.patch.object(reconciler, "membership_leaving", return_value=frozenset()),
+                mock.patch.object(reconciler, "reconcile_membership_record") as record,
+                mock.patch.object(reconciler, "refresh_membership_marker"),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertTrue(reconciler.reconcile_membership(self.members("central"), None, apply=True))
+                self.assertTrue(record.called)
+
+    def test_a_marker_age_is_none_unless_a_reader_would_trust_it(self) -> None:
+        record = self.MEMBERSHIP[0]
+        cases = {
+            "fresh": ([f'"v1 at={NOW}"'], 0),
+            "old": ([f'"v1 at={NOW - 3600}"'], 3600),
+            "missing": ([], None),
+            "ahead of this clock": ([f'"v1 at={NOW + 1}"'], None),
+            "not a marker": (['"v1 at=soon"'], None),
+            "two values": ([f'"v1 at={NOW}"', f'"v1 at={NOW}"'], None),
+        }
+        for name, (values, age) in cases.items():
+            with (
+                self.subTest(case=name),
+                mock.patch.object(reconciler, "current_dns_txt", return_value=values),
+                mock.patch.object(reconciler, "membership_now", return_value=NOW),
+            ):
+                self.assertEqual(reconciler.membership_marker_age("trustedrouter-com", record), age)
+        with (
+            mock.patch.object(reconciler, "current_dns_txt", side_effect=RuntimeError("gcloud failed")),
+            contextlib.redirect_stderr(io.StringIO()) as log,
+        ):
+            self.assertIsNone(reconciler.membership_marker_age("trustedrouter-com", record))
+        self.assertIn(f"reconcile: membership marker {record} could not be read (gcloud failed)", log.getvalue())
 
     def test_a_failed_membership_fails_the_pass_after_the_canonical_record(self) -> None:
         with mock.patch.object(reconciler, "reconcile_membership", return_value=False):
@@ -2255,7 +2559,10 @@ class GeoCanonicalTests(unittest.TestCase):
                                        unhealthy=(EAST,), initial_dns={name: self.geo_record(name)})
                 self.assertEqual(result.code, 1)
                 self.assertEqual(len(result.changes), 1)
-                self.assertEqual(result.dns, {name: self.flat(name, [CENTRAL])})
+                # The membership records beside them are MembershipRecordTests'.
+                canonical = {key: value for key, value in result.dns.items()
+                             if not key.startswith("_gateway-vms.")}
+                self.assertEqual(canonical, {name: self.flat(name, [CENTRAL])})
                 self.assertIn("REFUSED new canonical", result.log)
 
     def test_off_with_invalid_check_keeps_byte_identical_logs_and_commands(self):
