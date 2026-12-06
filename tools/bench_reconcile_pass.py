@@ -452,7 +452,9 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     def balancer_read(*args: str) -> None:
         run(["gcloud", *args, "--project", "p"], timeout=balancer.READ_TIMEOUT_SECONDS)
 
-    def balancer_address() -> str:
+    def balancer_address(*_args, **_kwargs) -> str:
+        # Every run's first read (read_balancer_address) passes attempts and
+        # a deadline; a publishing pass reuses it.
         balancer_read("compute", "addresses", "describe", balancer.ADDRESS, "--global")
         return BALANCER_ADDRESS
 
@@ -634,6 +636,11 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     # A regional name the pass did not reconcile, its probes out of time,
     # keeps what it held.
     late = re.findall(r"regional (\S+): not reconciled", log.getvalue())
+    # The model answers every read of the balancer's address, the run's
+    # first one included: a pass that could not read it timed less than
+    # the job does.
+    if "address could not be read" in log.getvalue():
+        unexpected.append("the balancer's address could not be read")
     regional_kept = all(list(store.get((name, "A"), {}).get("rrdatas", [])) == before.get((name, "A"), [])
                         for name in late)
     return {

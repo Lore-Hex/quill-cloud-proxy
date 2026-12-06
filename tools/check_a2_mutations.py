@@ -245,6 +245,20 @@ MUTATIONS.extend([
 ])
 
 
+# A drain timeout prints the region's addresses still in the record and a
+# count, never the whole record (it can hold the balancer's address).
+MUTATIONS.extend([
+    ("GeoReaderTests::test_shell_drain_gate_timeout_prints_the_regions_addresses_and_a_count",
+     "tools/wait-canonical-drained.sh",
+     'comm -12 "${tmp_dir}/region" "${tmp_dir}/canonical" >&2 || true',
+     'cat "${tmp_dir}/canonical" >&2 || true'),
+    ("GeoReaderTests::test_shell_drain_gate_timeout_prints_the_regions_addresses_and_a_count",
+     "tools/wait-canonical-drained.sh",
+     'holds $(grep -c . "${tmp_dir}/canonical" || true) address(es)',
+     'holds some address(es)'),
+])
+
+
 def main() -> None:
     tree = ast.parse((ROOT / TESTS).read_text())
     expected = {node.name + "::" + method.name for node in tree.body
