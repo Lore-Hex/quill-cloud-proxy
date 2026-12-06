@@ -58,6 +58,11 @@ done
 echo "${REGION} did not drain from ${RECORD} before timeout" >&2
 echo "region IPs:" >&2
 cat "${tmp_dir}/region" >&2 || true
-echo "canonical IPs:" >&2
-cat "${tmp_dir}/canonical" >&2 || true
+# Not the whole canonical record: it can hold the gateway balancer's address
+# (the reconciler's setting `mixed`, and after the way back until a pass
+# replaces it), and this log may be public. The region's addresses still in
+# it, and how many it holds.
+echo "region IPs still in ${RECORD}:" >&2
+comm -12 "${tmp_dir}/region" "${tmp_dir}/canonical" >&2 || true
+echo "${RECORD} holds $(grep -c . "${tmp_dir}/canonical" || true) address(es)" >&2
 exit 1
