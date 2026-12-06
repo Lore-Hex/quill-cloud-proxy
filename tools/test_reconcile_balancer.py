@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -674,7 +675,13 @@ class PublishedTests(unittest.TestCase):
                 mock.patch.object(reconciler, "reconcile_confidential") as confidential:
             base.run_reconcile(pending=frozenset(), real_confidential=True)
         self.assertEqual(nyte.call_args.kwargs, {"apply": True})
-        self.assertEqual(confidential.call_args.kwargs, {"apply": True})
+        # Beside `apply`, only its own probes, started ahead for exactly the
+        # instances it is handed (start_derived_probes); nothing of a balancer.
+        kwargs = dict(confidential.call_args.kwargs)
+        probed = kwargs.pop("probed")
+        self.assertEqual(kwargs, {"apply": True})
+        self.assertEqual(probed.ips, tuple(inst["ip"] for inst in confidential.call_args.args[0]))
+        self.assertEqual(probed.hosts, reconciler.CONFIDENTIAL_HOSTS)
         with mock.patch.object(reconciler, "reconcile_confidential") as confidential:
             run_pass("only", Balancer(), real_confidential=True)
         self.assertIsInstance(confidential.call_args.kwargs["publisher"], reconciler.BalancerPublisher)
@@ -1425,6 +1432,45 @@ class PolicyNameTests(unittest.TestCase):
                 through = [call for call in calls if call[0] == ADDRESS]
                 self.assertTrue(through)
                 self.assertEqual({call[1] for call in through}, {f"{DIGEST},{widened}"})
+
+
+class PipelineTests(unittest.TestCase):
+    """The derived names' probes start once a pass knows its instances and
+    run while it checks the balancer (start_derived_probes); the records
+    are the ones PolicyNameTests expects of every pass."""
+
+    def test_the_policy_probes_run_while_the_balancer_is_checked(self) -> None:
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                probing = threading.Event()
+                seen: dict[str, bool] = {}
+
+                class Recorder(list):
+                    def append(self, call) -> None:
+                        super().append(call)
+                        if call[3].get("confidential_host"):
+                            probing.set()
+
+                fake = four_regions()
+                value = fake._value
+
+                def health(name: str, result: object) -> object:
+                    # The balancer's health is read only by its check, which
+                    # waits here until a policy probe has begun.
+                    if name == "health" and name not in seen:
+                        seen[name] = probing.wait(5)
+                    return value(name, result)
+
+                fake._value = health
+                calls: list = Recorder()
+                with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                        mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED):
+                    result = run_pass(mode, fake, serving=FOUR_REGIONS, real_confidential=True, attested=calls)
+                self.assertEqual(seen, {"health": True})
+                self.assertEqual(result.code, 0, result.log)
+                for record in POLICY_RECORDS:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
+                self.assertEqual([call for call in calls if call[0] == ADDRESS and host_of(call) in POLICY_HOSTS], [])
 
 
 class SentToTests(unittest.TestCase):

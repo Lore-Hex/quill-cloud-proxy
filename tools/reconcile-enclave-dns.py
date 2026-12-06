@@ -88,7 +88,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Callable, Iterator, NamedTuple
 
 import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
@@ -190,6 +190,156 @@ ATTESTATION_SAMPLES = int(os.environ.get("QUILL_ATTESTATION_SAMPLES", "1"))
 ATTESTATION_TIMEOUT_SECONDS = float(
     os.environ.get("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30")
 )
+# How fast one pass may start attestation probes against one region's
+# instances (ProbeLimiter). Every probe makes the instance mint a token, which
+# costs its region one CreateChallenge and one VerifyConfidentialSpace call,
+# against a quota of 300 a minute per region that every client's attestation
+# shares. Two passes can overlap (this job and the five-minute workflow, or a
+# rollout's), and two at 90 leave 120 a minute to everything else. A pass
+# makes 13 probes per instance (canonical, NYTE 2, confidential 4, trusted 5,
+# regional 1), so at 8 instances a region one pass needs 104 starts there,
+# which this spreads over about 70 seconds. A rate, not a count of probes in
+# flight: a region's probes get faster and slower, and a cap on how many are
+# in flight lets the rate climb with them. Raise it with the quota.
+PROBE_REGION_PER_MINUTE = float(os.environ.get("QUILL_PROBE_REGION_PER_MINUTE", "90"))
+
+
+def _default_probes_in_flight() -> int:
+    """Eight verifier processes per CPU, at most 32: what CPU and memory allow.
+
+    Each probe is a Python process of its own, about a quarter of a CPU-second
+    and some 30 MB, most of its two seconds spent waiting on the network.
+    """
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(4, min(32, 8 * cpus))
+
+
+PROBE_IN_FLIGHT = int(os.environ.get("QUILL_PROBE_IN_FLIGHT", "0")) or _default_probes_in_flight()
+
+
+class ProbesClosed(Exception):
+    """The run that owned these probes is over; a probe not yet started never starts."""
+
+
+class ProbeLimiter:
+    """When an attestation probe may start: every verifier attest() runs passes here.
+
+    Three rules, all of them only delays:
+      * one probe at a time per address. The instance's launcher mints one
+        token at a time behind a short queue that clients share; this is what
+        the pools did per tier, now held across tiers and the balancer's checks.
+      * at most `per_minute` starts a minute per region, spaced evenly
+        (PROBE_REGION_PER_MINUTE): the region's attestation quota. A region
+        starts its probes in the order they were asked, so that a probe
+        asked as another ends cannot go ahead of one already waiting, and
+        no instance is left with a run of its probes after the others.
+      * at most `in_flight` probes at once in all (PROBE_IN_FLIGHT): CPU and memory.
+    An address whose region is not registered (the balancer's own, or any
+    call outside a pass) has the first rule only: the balancer's probe is one
+    a pass, and the steps after it wait on it. What a probe checks, and its
+    timeout, which starts once it does, are the verifier's.
+    """
+
+    def __init__(self, per_minute: float | None = None, in_flight: int | None = None) -> None:
+        per_minute = PROBE_REGION_PER_MINUTE if per_minute is None else per_minute
+        in_flight = PROBE_IN_FLIGHT if in_flight is None else in_flight
+        if per_minute <= 0 or in_flight < 1:
+            raise ValueError("probe limits must be positive")
+        self.spacing = 60.0 / per_minute
+        self.in_flight = in_flight
+        self._condition = threading.Condition()
+        self._regions: dict[str, str] = {}
+        self._busy: set[str] = set()
+        self._running = 0
+        self._next_start: dict[str, float] = {}
+        # Probes still waiting, by ticket, in the order they were asked.
+        self._waiting: dict[int, str] = {}
+        self._tickets = 0
+        self._closed = False
+
+    def register(self, instances: list[dict]) -> None:
+        """Know each instance's region by its address (discover_instances)."""
+        with self._condition:
+            self._regions = {inst["ip"]: inst["region"] for inst in instances
+                             if inst.get("ip") and inst.get("region")}
+
+    def close(self) -> None:
+        """Start nothing more: a probe still waiting raises ProbesClosed."""
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+    def _behind(self, ticket: int, region: str) -> bool:
+        """Whether a probe of `region` asked before `ticket` could start; it goes first."""
+        for earlier, ip in self._waiting.items():
+            if earlier >= ticket:
+                return False
+            if ip not in self._busy and self._regions.get(ip) == region:
+                return True
+        return False
+
+    @contextlib.contextmanager
+    def slot(self, ip: str) -> Iterator[None]:
+        with self._condition:
+            region = self._regions.get(ip)
+            self._tickets += 1
+            ticket = self._tickets
+            self._waiting[ticket] = ip
+            try:
+                while True:
+                    if self._closed:
+                        raise ProbesClosed(ip)
+                    now = time.monotonic()
+                    wait: float | None = None
+                    if ip in self._busy or (region is not None and (
+                            self._running >= self.in_flight or self._behind(ticket, region))):
+                        wait = None
+                    elif region is not None and now < self._next_start.get(region, now):
+                        wait = self._next_start[region] - now
+                    else:
+                        break
+                    self._condition.wait(wait)
+            finally:
+                del self._waiting[ticket]
+            self._busy.add(ip)
+            self._running += 1
+            if region is not None:
+                self._next_start[region] = now + self.spacing
+                # The region's next probe in line no longer waits behind this one.
+                self._condition.notify_all()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._busy.discard(ip)
+                self._running -= 1
+                self._condition.notify_all()
+
+
+# The limiter attest() asks. main() gives each run its own and closes it on
+# the way out, so that no probe a run left queued starts after it.
+_PROBES = ProbeLimiter()
+# What a run started in the background (the certificate delegations and the
+# probes started ahead); main() cancels what has not begun and waits for the
+# rest on the way out, so that nothing a run started outlives it.
+_RUN_EXECUTORS: list[concurrent.futures.ThreadPoolExecutor] = []
+
+
+def _background(name: str, workers: int = 1) -> concurrent.futures.ThreadPoolExecutor:
+    """Workers for what a run starts in the background, until main() ends the run."""
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
+    _RUN_EXECUTORS.append(executor)
+    return executor
+
+
+def _probe_threads(count: int) -> int:
+    """Threads for a pool of `count` probe tasks; ProbeLimiter decides how many run."""
+    return max(1, min(count, 128))
+
+
 RECONCILE_LOCK_BUCKET = os.environ.get("QUILL_RECONCILE_LOCK_BUCKET", "").strip()
 RECONCILE_LOCK_OBJECT = os.environ.get(
     "QUILL_RECONCILE_LOCK_OBJECT",
@@ -697,6 +847,7 @@ def discover_instances() -> list[dict]:
         if ip:
             fleet.append({"name": r["name"], "zone": zone,
                           "region": region, "ip": ip})
+    _PROBES.register(fleet)
     return fleet
 
 
@@ -807,12 +958,16 @@ def attest(
         # against not-yet-upgraded instances before the MIG can roll, recreating
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
-        p = subprocess.run(
-            verifier_command(ip, digest, api_host, confidential_host=confidential_host,
-                             require_exporter=require_exporter),
-            capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
-        )
+        with _PROBES.slot(ip):
+            p = subprocess.run(
+                verifier_command(ip, digest, api_host, confidential_host=confidential_host,
+                                 require_exporter=require_exporter),
+                capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
+            )
         return p.returncode == 0
+    except ProbesClosed:
+        # Its run is over and nothing reads this answer; unhealthy all the same.
+        return False
     except (subprocess.TimeoutExpired, OSError) as e:
         # A probe failure (timeout, or an OSError such as a missing `uv`/verifier
         # or EMFILE under the thread pool) is a LOCALIZED unhealthy, not a crash
@@ -825,7 +980,7 @@ def _attest_instances(
     fleet: list[dict],
     digest: str,
 ) -> list[tuple[dict, bool]]:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(fleet))) as ex:
         return list(ex.map(lambda instance: (instance, attest(instance["ip"], digest)), fleet))
 
 
@@ -2474,12 +2629,56 @@ def provision_challenge_delegations(zone_hosts, *, apply: bool) -> None:
             )
 
 
+class Probed(NamedTuple):
+    """One tier's probe results, started before the step that reads them
+    (start_derived_probes), with what they were started for."""
+
+    ips: tuple[str, ...]
+    digest: str
+    hosts: tuple[str, ...]
+    future: concurrent.futures.Future
+
+
+def _probed_ips(healthy: list[dict]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(instance["ip"] for instance in healthy))
+
+
+def _probe_results(probed: Probed | None, healthy: list[dict], digest: str,
+                   hosts: tuple[str, ...], probe):
+    """`probed`'s results if they were started for exactly these instances,
+    digest and names; otherwise the same probes, run now."""
+    if probed is not None:
+        if (probed.ips, probed.digest, probed.hosts) == (_probed_ips(healthy), digest, hosts):
+            return probed.future.result()
+        log("reconcile: probes started ahead were for other instances, digests or names; probing now")
+    return probe(healthy, digest)
+
+
+def nyte_published() -> bool:
+    return NYTE_API_ALIASES_ENABLED and API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}
+
+
+def _nyte_instance(ip: str, digest: str) -> list[tuple[str, str, bool]]:
+    """(host, ip, passed) for each NYTE name on one instance, one after another."""
+    return [(host, ip, attest(ip, digest, api_host=host, **(
+        {"confidential_host": host} if host == NYTE_API_HOSTS[1] else {}
+    ))) for host in NYTE_API_HOSTS]
+
+
+def nyte_probes(healthy: list[dict], digest: str) -> list[tuple[str, str, bool]]:
+    """(host, ip, passed) for each NYTE name on each instance, instances side by side."""
+    ips = _probed_ips(healthy)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(ips))) as executor:
+        return [item for batch in executor.map(lambda ip: _nyte_instance(ip, digest), ips) for item in batch]
+
+
 def reconcile_nyte(
     healthy: list[dict],
     digest: str,
     *,
     apply: bool,
     publisher: BalancerPublisher | None = None,
+    probed: Probed | None = None,
 ) -> None:
     """Qualify NYTE independently so its rollout cannot remove existing TR hosts.
 
@@ -2487,19 +2686,12 @@ def reconcile_nyte(
     the confidential alias additionally proves fail-closed privacy enforcement.
     The input already excludes drained/pending regions. Every DNS write uses
     the enclosing pinned-drain snapshot just like the canonical records.
+    `probed` is these probes started earlier in the pass (start_derived_probes).
     """
-    if not NYTE_API_ALIASES_ENABLED or API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
+    if not nyte_published():
         return
 
-    def check_instance(ip: str) -> list[tuple[str, str, bool]]:
-        return [(host, ip, attest(ip, digest, api_host=host, **(
-            {"confidential_host": host} if host == NYTE_API_HOSTS[1] else {}
-        ))) for host in NYTE_API_HOSTS]
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
-        results = [item for batch in executor.map(
-            check_instance, dict.fromkeys(instance["ip"] for instance in healthy),
-        ) for item in batch]
+    results = _probe_results(probed, healthy, digest, NYTE_API_HOSTS, nyte_probes)
     for host in NYTE_API_HOSTS:
         ips = sorted({ip for name, ip, ok in results if name == host and ok})
         record = host + "."
@@ -2543,6 +2735,25 @@ def provision_confidential_challenge_delegation(*, apply: bool) -> None:
         )
 
 
+def policy_names_published() -> bool:
+    return API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}
+
+
+def _policy_instance(ip: str, digest: str, hosts: tuple[str, ...]) -> list[tuple[str, bool]]:
+    """(ip, passed) for each policy name of a tier on one instance."""
+    # One launcher serializes issuance for every SNI on this gateway.
+    # Keep fresh, independent proofs without flooding its bounded queue.
+    return [(ip, attest(ip, digest, api_host=name, confidential_host=name)) for name in hosts]
+
+
+def policy_probes(healthy: list[dict], digest: str, hosts: tuple[str, ...]) -> list[tuple[str, bool]]:
+    """(ip, passed) for each policy name of a tier on each instance, instances side by side."""
+    ips = _probed_ips(healthy)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(ips))) as executor:
+        return [result for results in executor.map(lambda ip: _policy_instance(ip, digest, hosts), ips)
+                for result in results]
+
+
 def reconcile_confidential(
     healthy: list[dict],
     digest: str,
@@ -2550,29 +2761,23 @@ def reconcile_confidential(
     apply: bool,
     trusted_only: bool = False,
     publisher: BalancerPublisher | None = None,
+    probed: Probed | None = None,
 ) -> None:
     """Never mirror old attested binaries that lack confidential-host enforcement.
 
     Rollout drains also apply here. Unlike the general liveness records, an
     empty policy-qualified set removes the record rather than retaining an
     unsafe last-good set. A failed probe cannot relax the privacy guarantee.
+    `probed` is these probes started earlier in the pass (start_derived_probes).
     """
-    if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
+    if not policy_names_published():
         return
     hosts = TRUSTED_HOSTS if trusted_only else CONFIDENTIAL_HOSTS
     zones = TRUSTED_GCP_ZONES if trusted_only else (("trustedrouter-com", hosts[0]), ("quillrouter-com", hosts[1]))
     tier = "trusted" if trusted_only else "confidential"
 
-    def check_instance(ip: str) -> list[tuple[str, bool]]:
-        # One launcher serializes issuance for every SNI on this gateway.
-        # Keep fresh, independent proofs without flooding its bounded queue.
-        return [(ip, attest(ip, digest, api_host=name, confidential_host=name))
-                for name in hosts]
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
-        eligible = [result for results in executor.map(
-            check_instance, dict.fromkeys(instance["ip"] for instance in healthy),
-        ) for result in results]
+    eligible = _probe_results(probed, healthy, digest, hosts,
+                              lambda instances, digests: policy_probes(instances, digests, hosts))
     failed = {ip for ip, ok in eligible if not ok}
     ips = sorted({ip for ip, ok in eligible if ok} - failed)
     log(f"reconcile: {tier} readiness qualified={len(ips)}/{len(healthy)}")
@@ -2604,18 +2809,103 @@ def reconcile_trusted(
     *,
     apply: bool,
     publisher: BalancerPublisher | None = None,
+    probed: Probed | None = None,
 ) -> None:
-    if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
+    if not policy_names_published():
         return
     if not signed_digests:
         raise RuntimeError("no approved gateway digest available for Trusted API verification")
     extra = {} if publisher is None else {"publisher": publisher}
+    if probed is not None:
+        extra["probed"] = probed
     reconcile_confidential(healthy, ",".join(signed_digests), apply=apply, trusted_only=True, **extra)
+
+
+def start_derived_probes(
+    healthy: list[dict],
+    digest: str,
+    signed_digests: list[str],
+) -> dict[str, Probed]:
+    """Start the NYTE, confidential and trusted probes now, in the background.
+
+    The same probes, with the same arguments, that reconcile_nyte,
+    reconcile_confidential and reconcile_trusted would run when they are
+    reached: each reads its own (Probed, matched by instances, digest and
+    names) and writes exactly as it would have. Started once the pass knows
+    `healthy` (after the drain snapshot and the leaving read), they run while
+    the pass checks the balancer and writes the earlier tiers, instead of
+    after. Only the tiers the pass will reach are started.
+
+    Each instance has one chain: its NYTE names, then its confidential
+    names, then its trusted names, one probe at a time, as the steps ask
+    them. A tier's results are ready once every instance's chain is past
+    it, so the first tier written is the first ready, and no instance waits
+    for the slowest one between tiers.
+    """
+    ips = _probed_ips(healthy)
+    tiers: list[tuple[str, str, tuple[str, ...], Callable[[str], list]]] = []
+    if nyte_published():
+        tiers.append(("nyte", digest, NYTE_API_HOSTS, lambda ip: _nyte_instance(ip, digest)))
+    if policy_names_published():
+        tiers.append(("confidential", digest, CONFIDENTIAL_HOSTS,
+                      lambda ip: _policy_instance(ip, digest, CONFIDENTIAL_HOSTS)))
+        if signed_digests:
+            signed = ",".join(signed_digests)
+            tiers.append(("trusted", signed, TRUSTED_HOSTS, lambda ip: _policy_instance(ip, signed, TRUSTED_HOSTS)))
+    futures = {name: concurrent.futures.Future() for name, *_rest in tiers}
+    batches: dict[str, list[list]] = {name: [[] for _ip in ips] for name in futures}
+    left = {name: len(ips) for name in futures}
+    lock = threading.Lock()
+
+    def finish(name: str) -> None:
+        futures[name].set_result([item for batch in batches[name] for item in batch])
+
+    def chain(index: int, ip: str) -> None:
+        for name, _digest, _hosts, probe in tiers:
+            try:
+                batch = probe(ip)
+            except BaseException as exc:  # noqa: BLE001 - handed to the step, which raises it
+                # What that step would have raised when it probed, raised
+                # there; the instance's later tiers are probed all the same.
+                with lock:
+                    if not futures[name].done():
+                        futures[name].set_exception(exc)
+                continue
+            with lock:
+                batches[name][index] = batch
+                left[name] -= 1
+                if left[name] == 0 and not futures[name].done():
+                    finish(name)
+
+    if ips:
+        executor = _background("derived-probes", workers=_probe_threads(len(ips)))
+        for index, ip in enumerate(ips):
+            executor.submit(chain, index, ip)
+    else:
+        for name in futures:
+            finish(name)
+    return {name: Probed(ips, tier_digest, hosts, futures[name]) for name, tier_digest, hosts, _probe in tiers}
 
 
 def provision_trusted_delegations(*, apply: bool) -> None:
     if API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}:
         provision_challenge_delegations(TRUSTED_GCP_ZONES[1:], apply=apply)
+
+
+def provision_delegations(*, apply: bool) -> bool:
+    """Every certificate delegation, in order; True if any failed (logged, not raised)."""
+    failed = False
+    for label, provision in (
+        ("NYTE", provision_nyte_challenge_delegation),
+        ("confidential", provision_confidential_challenge_delegation),
+        ("Trusted", provision_trusted_delegations),
+    ):
+        try:
+            provision(apply=apply)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            failed = True
+            log(f"reconcile: {label} certificate delegation failed: {exc}")
+    return failed
 
 
 def regional_host(region: str) -> str:
@@ -2644,7 +2934,7 @@ def attest_regional_instances(
         return {}
 
     by_region: dict[str, list[str]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(regional_candidates))) as ex:
         results = list(
             ex.map(
                 lambda item: (
@@ -3050,23 +3340,12 @@ def _main_unlocked() -> int:
     # Registry is a recovery-only fallback: consult it only when a live instance
     # fails the signed set, rather than scanning release history every two
     # minutes during steady state.
-    confidential_failed = False
     membership_failed = False
-    try:
-        provision_nyte_challenge_delegation(apply=args.apply)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        confidential_failed = True
-        log(f"reconcile: NYTE certificate delegation failed: {exc}")
-    try:
-        provision_confidential_challenge_delegation(apply=args.apply)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        confidential_failed = True
-        log(f"reconcile: confidential certificate delegation failed: {exc}")
-    try:
-        provision_trusted_delegations(apply=args.apply)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        confidential_failed = True
-        log(f"reconcile: Trusted certificate delegation failed: {exc}")
+    # The certificate delegations touch no A record and need nothing below,
+    # so they run beside the attestation round. They are waited for before
+    # the first A record is written (pinned_drains, below): they still end
+    # before any A record changes, as they did when they ran first.
+    delegated = _background("delegations").submit(provision_delegations, apply=args.apply)
     trusted = trust_digests()
     fleet = discover_instances()
     if not fleet:
@@ -3123,6 +3402,10 @@ def _main_unlocked() -> int:
         i for i in healthy if i["region"] not in canonical_excludes
     ]
     healthy_ips = sorted({i["ip"] for i in canonical_healthy})
+    # The derived names' probes start here, on the instances and digests
+    # they would get below, and run while the balancer is checked and the
+    # tiers before them are written (start_derived_probes).
+    derived = start_derived_probes(canonical_healthy, digest, trusted)
     # With the setting `off` nothing below knows a balancer exists: no read,
     # no probe, no extra argument, the records of every pass before it.
     publisher: BalancerPublisher | None = None
@@ -3154,21 +3437,27 @@ def _main_unlocked() -> int:
             )
         )
 
+    def probed(tier: str) -> dict[str, Probed]:
+        return {"probed": derived[tier]} if tier in derived else {}
+
+    confidential_failed = delegated.result()
     try:
         with pinned_drains(persistent, mode=balancer_mode):
             try:
-                reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher)
+                reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher, **probed("nyte"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: NYTE membership update failed: {exc}")
             try:
-                reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher)
+                reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher,
+                                       **probed("confidential"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: confidential membership update failed: {exc}")
 
             try:
-                reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher)
+                reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher,
+                                  **probed("trusted"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: Trusted membership update failed: {exc}")
@@ -3308,12 +3597,29 @@ _RUN_STARTED: float | None = None
 
 
 def main() -> int:
-    global _RUN_STARTED
+    global _RUN_STARTED, _PROBES
     _RUN_STARTED = balancer._monotonic()
+    _PROBES = run_probes = ProbeLimiter()
     try:
         return _main_once()
     finally:
         _RUN_STARTED = None
+        _end_run(run_probes)
+
+
+def _end_run(run_probes: ProbeLimiter) -> None:
+    """Leave nothing of a run behind (main()).
+
+    A probe the run left waiting (one started ahead for a step an early exit
+    never reached) returns unhealthy at once instead of running after the
+    run ended; one already running finishes within its own timeout and is
+    waited for, as is background work that has begun; the rest is cancelled.
+    """
+    global _PROBES
+    run_probes.close()
+    while _RUN_EXECUTORS:
+        _RUN_EXECUTORS.pop().shutdown(wait=True, cancel_futures=True)
+    _PROBES = ProbeLimiter()
 
 
 def _main_once() -> int:
