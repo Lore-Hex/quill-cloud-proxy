@@ -400,7 +400,7 @@ class ProbeLimiter:
 _PROBES = ProbeLimiter()
 # What a run started in the background (the certificate delegations and the
 # probes started ahead); main() cancels what has not begun and waits for the
-# rest on the way out, so that nothing a run started outlives it.
+# rest on the way out (_end_run).
 _RUN_EXECUTORS: list[concurrent.futures.ThreadPoolExecutor] = []
 
 
@@ -1113,118 +1113,92 @@ def attestations_per_probe(*, require_exporter: bool) -> int:
     return max(1, ATTESTATION_SAMPLES) * (2 if require_exporter else 1)
 
 
-# A Ctrl-C during a run, recorded by _ctrl_c_deferred and read at the run's
-# safe points (_stop_if_interrupted). The main thread alone sets and reads it.
-_INTERRUPTED = False
-
-
-@contextlib.contextmanager
-def _ctrl_c_deferred() -> Iterator[None]:
-    """A Ctrl-C during the block (main(): the whole run) is recorded, not raised
-    where it lands; it is raised once, after the block.
-
-    Python runs a signal's handler on the main thread alone, between two of
-    its steps, so a KeyboardInterrupt could land anywhere the main thread
-    is: between a verifier's start and the code that would kill it, in the
-    middle of that kill, or in a pool's join, and the lease could then be
-    released while something of the run still ran. Here no KeyboardInterrupt
-    lands anywhere. The run stops at its next safe point instead
-    (_stop_if_interrupted, between the steps that write), and each step
-    ends as it would have: its verifiers finish or are killed and reaped,
-    its pools are joined. If the run gets to its end, KeyboardInterrupt is
-    raised then, once, after the lease is released; a second Ctrl-C changes
-    nothing. Nothing in production sends SIGINT: a Cloud Run job is stopped
-    with SIGTERM, then SIGKILL, and SIGTERM's default action (no handler is
-    set) ends the process at once; a cancelled GitHub Actions step signals
-    its shell alone. This is for an operator's Ctrl-C. A process that
-    ignores SIGINT (one started in the background) keeps ignoring it, and
-    off the main thread (where no handler can be set) this does nothing.
-    """
-    global _INTERRUPTED
-    if (threading.current_thread() is not threading.main_thread()
-            or signal.getsignal(signal.SIGINT) is signal.SIG_IGN):
-        yield
-        return
-
-    def record(_signum: int, _frame: object) -> None:
-        # Only this: a handler runs in the middle of whatever the main
-        # thread was doing, so it takes no lock and writes nothing.
-        global _INTERRUPTED
-        _INTERRUPTED = True
-
-    _INTERRUPTED = False
-    previous = signal.signal(signal.SIGINT, record)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, previous)
-        interrupted, _INTERRUPTED = _INTERRUPTED, False
-    # Reached only if the block ended without raising: one that raised
-    # (at a safe point, KeyboardInterrupt itself) already ends the run.
-    if interrupted:
-        raise KeyboardInterrupt
-
-
-def _stop_if_interrupted() -> None:
-    """A safe point of the run, before a step that writes: after a Ctrl-C the
-    run writes nothing more and ends here (KeyboardInterrupt), and main()
-    leaves nothing of it behind before it releases the lease."""
-    if _INTERRUPTED:
-        log("reconcile: interrupted (Ctrl-C): nothing more is written; the run ends once "
-            "what it started has ended")
-        raise KeyboardInterrupt
-
-
 # How long a killed verifier's process group has to close its output.
 VERIFIER_DRAIN_SECONDS = 2.0
+# How long after its probe's timeout a verifier ends by itself, whatever has
+# become of the reconciler (_VERIFIER_LIMIT).
+VERIFIER_LIMIT_GRACE_SECONDS = 5.0
+
+# What _run_verifier starts, as the leader of the verifier's process group:
+# it runs the verifier command in that group, and kills the whole group,
+# itself included, its first argument's seconds after it started. The
+# reconciler kills the group at the probe's timeout; this is for when it
+# cannot: a second Ctrl-C that cuts that kill short, one that lands before
+# Popen() has returned, or a reconciler that is gone (SIGKILL). Its exit
+# status is the command's, 128 + n for one a signal n ended; one that cannot
+# be started is reported on its standard error after _CANNOT_START, as the
+# OSError's arguments.
+_CANNOT_START = "verifier: cannot start: "
+_VERIFIER_LIMIT = f"""\
+import json, os, signal, subprocess, sys
+signal.signal(signal.SIGALRM, lambda *_: os.killpg(0, signal.SIGKILL))
+signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]))
+try:
+    code = subprocess.call(sys.argv[2:])
+except OSError as exc:
+    sys.exit({_CANNOT_START!r} + json.dumps([exc.errno, exc.strerror, exc.filename]))
+sys.exit(code if code >= 0 else 128 - code)
+"""
 
 
 def _run_verifier(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
     """subprocess.run(argv, capture_output=True, text=True, timeout=timeout),
     with the command in a process group of its own that is killed whole if
-    the run times out or is interrupted, before this raises.
+    the run times out or is interrupted, before this raises, and that ends
+    by itself VERIFIER_LIMIT_GRACE_SECONDS after the timeout if it is not.
 
     `uv run` starts the verifier as a child of its own and cannot pass on a
     SIGKILL, which is what subprocess.run sends at its timeout. Killing `uv`
     alone left the verifier running: still probing its instance after
     attest() had given that address and its start to the next probe, and
     after the run had ended and released its lease. Every process in the
-    group gets SIGKILL, which none can catch, and `uv` is reaped, so
-    attest() gives back its slot only once nothing of the probe can run
-    (_end_verifier).
+    group gets SIGKILL, which none can catch, and the group's leader is
+    reaped, so attest() gives back its slot only once nothing of the probe
+    can run (_end_verifier).
 
-    During a run no Ctrl-C lands here (_ctrl_c_deferred): the verifier's
-    start, its wait and its kill are never cut in half. Output is decoded
-    with errors="replace": a character the kill cut in half is no reason to
-    lose the timeout.
+    A Ctrl-C is raised where it lands. One that lands before Popen() has
+    returned, or a second one that cuts _end_verifier short, leaves the
+    group to its leader (_VERIFIER_LIMIT), which kills it at
+    `timeout` + VERIFIER_LIMIT_GRACE_SECONDS from its start, as it does if
+    the reconciler is gone. A terminal's Ctrl-C does not reach the group:
+    it has a session of its own. Output is decoded with errors="replace": a
+    character the kill cut in half is no reason to lose the timeout.
     """
     process = None
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, errors="replace",
-                                   start_new_session=True)
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", _VERIFIER_LIMIT,
+             str(timeout + VERIFIER_LIMIT_GRACE_SECONDS), *argv],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace", start_new_session=True)
         stdout, stderr = process.communicate(timeout=timeout)
     except BaseException:
         if process is not None:
             _end_verifier(process)
         raise
+    if process.returncode == 1 and stderr.startswith(_CANNOT_START):
+        # What Popen() would have raised with the command run directly
+        # (OSError picks the subclass its errno names).
+        raise OSError(*json.loads(stderr.removeprefix(_CANNOT_START)))
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 def _end_verifier(process: subprocess.Popen) -> None:
     """Kill `process`'s group, read its output for a moment, close it, reap `process`.
 
-    The group is signalled only while `uv` is unreaped: until it is reaped
-    its pid, the group's id, cannot be another process's, and nothing but
-    this call reaps it. communicate() reaps it itself if it ends while a
-    Ctrl-C is raised outside a run (it waits a moment for it): then nothing
-    is sent, as `uv` has ended, and the verifier it waits for before it ends.
+    `process` is the group's leader (_VERIFIER_LIMIT). The group is signalled
+    only while that leader is unreaped: until it is reaped its pid, the
+    group's id, cannot be another process's, and nothing but this call
+    reaps it. communicate() reaps it itself if it ends while a Ctrl-C is
+    raised (it waits a moment for it): then nothing is sent, as the leader
+    has ended, and `uv` and the verifier before it. A Ctrl-C can cut this
+    short; the group then ends at its leader's limit.
     """
     try:
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, signal.SIGKILL)
-            # Reaps `uv`, and reads what the group wrote until it has all exited.
+            # Reaps the leader, and reads what the group wrote until it has all exited.
             process.communicate(timeout=VERIFIER_DRAIN_SECONDS)
     except (subprocess.TimeoutExpired, OSError):
         # Something that left the group holds the output open, or it could
@@ -1233,7 +1207,7 @@ def _end_verifier(process: subprocess.Popen) -> None:
     finally:
         for pipe in (process.stdout, process.stderr):
             if pipe is not None:
-                # One that cannot be closed keeps neither the other open nor `uv` unreaped.
+                # One that cannot be closed keeps neither the other open nor the leader unreaped.
                 with contextlib.suppress(OSError):
                     pipe.close()
         if process.returncode is None:
@@ -4196,9 +4170,6 @@ def _main_unlocked() -> int:
             healthy.append(inst)
             by_region.setdefault(inst["region"], []).append(inst["ip"])
 
-    # After a Ctrl-C (here and before each step below) nothing more starts
-    # or is written (_stop_if_interrupted).
-    _stop_if_interrupted()
     # One snapshot of the drains feeds every write below. The attestation
     # rounds between here and those writes take tens of seconds, and a deploy
     # can set a drain meanwhile, so every write re-reads and compares first
@@ -4304,7 +4275,6 @@ def _main_unlocked() -> int:
 
     try:
         with pinned_drains(persistent, mode=balancer_mode):
-            _stop_if_interrupted()
             # Above the floor, and with flat records, the membership records
             # come first: they need nothing the derived names find, and the
             # derived names wait on probes that can take most of a minute at
@@ -4319,13 +4289,11 @@ def _main_unlocked() -> int:
                 publisher.require_canonical(API_HOST.rstrip("."))
                 log_balancer_verdict(publisher)
             with_publisher = {} if publisher is None else {"publisher": publisher}
-            _stop_if_interrupted()
             try:
                 reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher, **probed("nyte"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: NYTE membership update failed: {exc}")
-            _stop_if_interrupted()
             try:
                 reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher,
                                        **probed("confidential"))
@@ -4333,7 +4301,6 @@ def _main_unlocked() -> int:
                 confidential_failed = True
                 log(f"reconcile: confidential membership update failed: {exc}")
 
-            _stop_if_interrupted()
             try:
                 reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher,
                                   **probed("trusted"))
@@ -4357,7 +4324,6 @@ def _main_unlocked() -> int:
                 healthy_ips = sorted({inst["ip"] for inst in canonical_healthy})
                 below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)
 
-            _stop_if_interrupted()
             if below_the_floor:
                 if publisher is not None:
                     withdraw_balancer_below_the_floor(publisher, apply=args.apply)
@@ -4434,7 +4400,6 @@ def _main_unlocked() -> int:
                 unanswered = {inst["region"] for inst, _host, ok in regional_results if ok is None}
                 written = known_enclave_regions() - unanswered
                 passing = [inst for inst, _host, ok in regional_results if ok and inst["region"] in written]
-                _stop_if_interrupted()
                 ends = regional_end(run_started)
                 regional_late = not reconcile_regional(
                     regional_attested(regional_results),
@@ -4586,13 +4551,6 @@ _RUN_STARTED: float | None = None
 
 
 def main() -> int:
-    # A Ctrl-C anywhere in the run, its end and the lease's release included,
-    # is raised once they are over (_ctrl_c_deferred).
-    with _ctrl_c_deferred():
-        return _run()
-
-
-def _run() -> int:
     global _RUN_STARTED, _PROBES, _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     _RUN_STARTED = balancer._monotonic()
     _PROBES = run_probes = ProbeLimiter()
@@ -4622,9 +4580,11 @@ def _end_run(run_probes: ProbeLimiter) -> None:
     at once instead of running after the run ended; one already running
     finishes within its own timeout and is waited for, as is background
     work that has begun; the rest is cancelled. An executor stays listed
-    until it has been joined. No Ctrl-C cuts a join short (_ctrl_c_deferred):
-    the lease is released after this, and must not be while anything of the
-    run still runs.
+    until it has been joined. On a run's ordinary end, the lease is released
+    after this. A Ctrl-C can cut a join short: the lease is then released
+    as failed (reconcile_singleflight), or expires, and what is still
+    running ends within its own bound: a probe at its timeout, and a
+    verifier whose kill was cut short at its limit (_VERIFIER_LIMIT).
     """
     global _PROBES
     run_probes.close()
