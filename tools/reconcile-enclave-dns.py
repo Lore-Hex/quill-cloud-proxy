@@ -314,6 +314,11 @@ class ProbeLimiter:
             self._closed = True
             self._condition.notify_all()
 
+    @property
+    def closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
     def wake(self) -> None:
         """Have every waiting probe ask again whether it may start: one whose
         `halted` now says so leaves the queue (slot)."""
@@ -400,7 +405,7 @@ class ProbeLimiter:
 _PROBES = ProbeLimiter()
 # What a run started in the background (the certificate delegations and the
 # probes started ahead); main() cancels what has not begun and waits for the
-# rest on the way out (_end_run).
+# rest on the way out (_end_run), which takes them off this list first.
 _RUN_EXECUTORS: list[concurrent.futures.ThreadPoolExecutor] = []
 
 
@@ -1153,12 +1158,12 @@ def _run_verifier(argv: list[str], *, timeout: float) -> subprocess.CompletedPro
     attest() had given that address and its start to the next probe, and
     after the run had ended and released its lease. Every process in the
     group gets SIGKILL, which none can catch, and the group's leader is
-    reaped, so attest() gives back its slot only once nothing of the probe
-    can run (_end_verifier).
+    reaped (_end_verifier), so attest() gives back its slot once nothing of
+    the probe can run, unless that kill is cut short or refused:
 
     A Ctrl-C is raised where it lands. One that lands before Popen() has
-    returned, or a second one that cuts _end_verifier short, leaves the
-    group to its leader (_VERIFIER_LIMIT), which kills it at
+    returned, a second one that cuts _end_verifier short, or a kill that is
+    refused leaves the group to its leader (_VERIFIER_LIMIT), which kills it at
     `timeout` + VERIFIER_LIMIT_GRACE_SECONDS from its start, as it does if
     the reconciler is gone. A terminal's Ctrl-C does not reach the group:
     it has a session of its own. Output is decoded with errors="replace": a
@@ -1191,15 +1196,29 @@ def _end_verifier(process: subprocess.Popen) -> None:
     group's id, cannot be another process's, and nothing but this call
     reaps it. communicate() reaps it itself if it ends while a Ctrl-C is
     raised (it waits a moment for it): then nothing is sent, as the leader
-    has ended, and `uv` and the verifier before it. A Ctrl-C can cut this
-    short; the group then ends at its leader's limit.
+    has ended, and `uv` and the verifier before it.
+
+    The leader is waited for only once the kill was sent (or the group was
+    found gone): a Ctrl-C that lands before it, or a kill that is refused,
+    leaves the group to its leader's limit and returns, or raises, without
+    waiting for it. A Ctrl-C can cut this short anywhere; the group then
+    ends at its leader's limit.
     """
+    killed = False
     try:
         if process.returncode is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
-            # Reaps the leader, and reads what the group wrote until it has all exited.
-            process.communicate(timeout=VERIFIER_DRAIN_SECONDS)
+                killed = True
+            except ProcessLookupError:
+                killed = True
+            except PermissionError:
+                # Refused (macOS refuses a group whose leader has ended and
+                # is not reaped yet): waited for only if it has ended.
+                killed = process.poll() is not None
+            if killed:
+                # Reaps the leader, and reads what the group wrote until it has all exited.
+                process.communicate(timeout=VERIFIER_DRAIN_SECONDS)
     except (subprocess.TimeoutExpired, OSError):
         # Something that left the group holds the output open, or it could
         # not be read: stop reading.
@@ -1210,7 +1229,7 @@ def _end_verifier(process: subprocess.Popen) -> None:
                 # One that cannot be closed keeps neither the other open nor the leader unreaped.
                 with contextlib.suppress(OSError):
                     pipe.close()
-        if process.returncode is None:
+        if killed and process.returncode is None:
             process.wait()
 
 
@@ -4579,19 +4598,37 @@ def _end_run(run_probes: ProbeLimiter) -> None:
     started ahead for a step an early exit never reached) returns unhealthy
     at once instead of running after the run ended; one already running
     finishes within its own timeout and is waited for, as is background
-    work that has begun; the rest is cancelled. An executor stays listed
-    until it has been joined. On a run's ordinary end, the lease is released
-    after this. A Ctrl-C can cut a join short: the lease is then released
-    as failed (reconcile_singleflight), or expires, and what is still
-    running ends within its own bound: a probe at its timeout, and a
-    verifier whose kill was cut short at its limit (_VERIFIER_LIMIT).
+    work that has begun (the balancer check and the delegations finish
+    their remaining calls); the rest is cancelled, newest executor first.
+    On a run's ordinary end, the lease is released after this.
+
+    A Ctrl-C can cut a join short. Then what has not begun is cancelled
+    in every executor, nothing is waited for again (the executors were
+    taken off the list before the first join, so main()'s end finds none),
+    and the run's limiter stays the one attest() asks, closed, so what is
+    still running starts no probe. The lease is then released as failed
+    (reconcile_singleflight), or expires. What is still running ends within
+    its own bound: a probe at its timeout, a verifier whose kill was cut
+    short at its limit (_VERIFIER_LIMIT); Python joins those threads as the
+    process exits, as it joins every pool's, until a further Ctrl-C.
     """
     global _PROBES
-    run_probes.close()
-    while _RUN_EXECUTORS:
-        _RUN_EXECUTORS[-1].shutdown(wait=True, cancel_futures=True)
-        _RUN_EXECUTORS.pop()
-    _PROBES = ProbeLimiter()
+    ending = not run_probes.closed
+    # Taken in one statement that calls nothing, so that a Ctrl-C leaves
+    # them either all listed (for a later end) or all in hand here.
+    executors, _RUN_EXECUTORS[:] = _RUN_EXECUTORS[::-1], []
+    try:
+        run_probes.close()
+        for executor in executors:
+            executor.shutdown(wait=True, cancel_futures=True)
+    except BaseException:
+        run_probes.close()
+        for executor in executors:
+            executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    if ending:
+        # Nothing of this run runs any more: what attest() asks next is open.
+        _PROBES = ProbeLimiter()
 
 
 def _main_once() -> int:
@@ -4614,7 +4651,8 @@ def _main_once() -> int:
             finally:
                 # Before the lease is released, on every way out: no probe
                 # or delegation of this run may still be running, or start,
-                # once another run can take the lease.
+                # once another run can take the lease (but for what a Ctrl-C
+                # in this very wait leaves running: _end_run).
                 _end_run(_PROBES)
     except DrainsChangedError:
         # The lease was released with succeeded=False on the way out, so the

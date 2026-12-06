@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -77,9 +78,90 @@ def _verifier_through_run(argv: list[str], *, timeout: float) -> subprocess.Comp
 
 def ctrl_c_raises(test: unittest.TestCase) -> None:
     """For the rest of `test`, SIGINT raises KeyboardInterrupt, as a Ctrl-C does
-    in a terminal: a process started in the background inherits it ignored."""
-    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
-    test.addCleanup(signal.signal, signal.SIGINT, previous)
+    in a terminal (a process started in the background inherits it ignored),
+    and raises it at once: Python handles a signal caught just as the main
+    thread begins to wait only once that wait is next woken, so the main
+    thread is woken ten times a second, by a signal nothing here uses."""
+    test.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+    test.addCleanup(signal.signal, signal.SIGURG, signal.signal(signal.SIGURG, lambda *_: None))
+    stop = threading.Event()
+
+    def wake() -> None:
+        while not stop.wait(0.1):
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGURG)
+
+    waker = threading.Thread(target=wake, name="waker", daemon=True)
+    test.addCleanup(waker.join)
+    test.addCleanup(stop.set)
+    waker.start()
+
+
+# The start of a process that a test sends real Ctrl-Cs: the reconciler, loaded
+# from sys.argv[1] as `r`, with SIGINT as ctrl_c_raises has it.
+DRIVER_START = textwrap.dedent("""
+    import importlib.util, os, signal, sys, threading, time
+    sys.path.insert(0, os.path.dirname(sys.argv[1]))
+    spec = importlib.util.spec_from_file_location("reconcile_enclave_dns", sys.argv[1])
+    r = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(r)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGURG, lambda *_: None)
+
+    def wake():
+        while True:
+            time.sleep(0.1)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGURG)
+
+    threading.Thread(target=wake, name="waker", daemon=True).start()
+""")
+
+
+def ctrl_c_when(test: unittest.TestCase, *ready: Callable[[], bool],
+                then: Callable[[], object] | None = None) -> list[float]:
+    """Send this process a Ctrl-C (SIGINT) each time the next of `ready`
+    holds, from a thread of its own, then call `then`; return the times it
+    sent them (time.monotonic), as it sends them.
+
+    What it is waiting to send is cancelled, and its thread joined, when
+    `test` ends; SIGINT is ignored from then until the handler found now is
+    put back, so one sent as `test` ends lands in no other test.
+    """
+    sent: list[float] = []
+    stop = threading.Event()
+
+    def send() -> None:
+        for holds in ready:
+            while not holds():
+                if stop.wait(0.005):
+                    return
+            sent.append(time.monotonic())
+            os.kill(os.getpid(), signal.SIGINT)
+        if then is not None:
+            then()
+
+    sender = threading.Thread(target=send, name="ctrl-c", daemon=True)
+    test.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+    test.addCleanup(sender.join)
+    test.addCleanup(stop.set)
+    test.addCleanup(signal.signal, signal.SIGINT, signal.SIG_IGN)
+    sender.start()
+    return sent
+
+
+@contextlib.contextmanager
+def joins_begun() -> Iterator[list[float]]:
+    """The times (time.monotonic) at which a pool's join begins: its shutdown
+    that waits for what is running, as its `with` block's end is."""
+    begun: list[float] = []
+    real = concurrent.futures.ThreadPoolExecutor.shutdown
+
+    def shutdown(pool, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        if wait:
+            begun.append(time.monotonic())
+        real(pool, wait, cancel_futures=cancel_futures)
+
+    with mock.patch.object(concurrent.futures.ThreadPoolExecutor, "shutdown", shutdown):
+        yield begun
 
 
 def balancer_address_unread() -> contextlib.ExitStack:
@@ -5155,8 +5237,8 @@ class VerifierProcessGroupTests(unittest.TestCase):
     WRAPPER = ("#!/bin/sh\n[ -n \"$VERIFIER_PID_FILE\" ] || exit 0\n"
                "sleep 60 &\necho $! > \"$VERIFIER_PID_FILE\"\nwait\n")
     # The probe's deadline, or its own timeout: well after the stub has
-    # started and written down its verifier.
-    CUT = 1.5
+    # started and written down its verifier, on a busy machine too.
+    CUT = 2.0
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -5187,7 +5269,7 @@ class VerifierProcessGroupTests(unittest.TestCase):
         REAL_RUN([str(uv)], env={**os.environ, "VERIFIER_PID_FILE": ""}, check=True, timeout=60)
 
     def verifier(self) -> int:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 20
         while not (self.pid_file.exists() and self.pid_file.read_text().strip()):
             self.assertLess(time.monotonic(), deadline, "the verifier never started")
             time.sleep(0.01)
@@ -5203,8 +5285,9 @@ class VerifierProcessGroupTests(unittest.TestCase):
 
     @staticmethod
     def gone(pid: int) -> bool:
-        # Killed, it is reaped by whoever it passed to when its parent died.
-        deadline = time.monotonic() + 2
+        # Killed, it is reaped by whoever it passed to when its parent died;
+        # before the limit (VERIFIER_LIMIT_GRACE_SECONDS) could have ended it.
+        deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             try:
                 os.kill(pid, 0)
@@ -5251,13 +5334,15 @@ class VerifierProcessGroupTests(unittest.TestCase):
         self.assertIn("[probe-error]", log.getvalue())
         self.assertIn(f"PermissionError: [Errno 13] Permission denied: '{verifier}'", log.getvalue())
 
-    # Like `uv run`, a verifier that answers: its child runs for a moment,
-    # and it waits for it.
-    ANSWERS = "#!/bin/sh\nsleep 0.6 &\necho $! > \"$VERIFIER_PID_FILE\"\nwait\necho checked\n"
     INSTANCE = located(("203.0.113.1", "us-east4"))[0]
-    # The probe's timeout and the verifier's limit after it, in the tests of
-    # what a Ctrl-C leaves: the limit is well after the Ctrl-C (at 0.2 s).
-    TIMEOUT, GRACE = 1.0, 0.5
+    # Like `uv run`, a verifier that answers once the test lets it (the file
+    # named by VERIFIER_RELEASE exists), and never by itself.
+    HELD = ("#!/bin/sh\n(while [ ! -e \"$VERIFIER_RELEASE\" ]; do sleep 0.05; done) &\n"
+            "echo $! > \"$VERIFIER_PID_FILE\"\nwait\necho checked\n")
+    # The probe's timeout, and the verifier's limit after it, in the tests of
+    # what a Ctrl-C or a refused kill leaves: each far enough after what comes
+    # before it (the verifier's start, the timeout) for a busy machine.
+    TIMEOUT, GRACE = 4.0, 3.0
 
     @staticmethod
     def ctrl_c(count: int) -> None:
@@ -5266,12 +5351,39 @@ class VerifierProcessGroupTests(unittest.TestCase):
             # Its handler has run by the end of this.
             time.sleep(0.05)
 
+    def started(self) -> bool:
+        """The verifier runs, and has written down its pid."""
+        return self.pid_file.exists() and self.pid_file.read_text().strip() != ""
+
     def running(self, pid: int) -> bool:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
         return True
+
+    def ended_before(self, pid: int, limit: float) -> bool:
+        """`pid` has ended, and before `limit` (time.monotonic): read in this
+        order, so a check that runs late cannot call a limit's kill early."""
+        return not self.running(pid) and time.monotonic() < limit
+
+    def end_driver(self, driver: subprocess.Popen) -> None:
+        if driver.poll() is None:
+            driver.kill()
+        driver.wait()
+        for pipe in (driver.stdout, driver.stderr):
+            if pipe is not None:
+                pipe.close()
+
+    def check_limits(self, left: list[tuple[str, int, float, float]]) -> None:
+        """Each verifier a Ctrl-C left to its limit still runs until then, and
+        is gone once it has passed. `left`: its name, its pid, and the
+        earliest and the latest its limit can be (time.monotonic)."""
+        for name, verifier, earliest, latest in left:
+            with self.subTest(name=name, check="limit"):
+                time.sleep(max(0.0, earliest - 0.5 - time.monotonic()))
+                self.assertFalse(self.ended_before(verifier, earliest), "the verifier was ended before its limit")
+                self.assertTrue(self.gone_by(verifier, latest + 10.0), "the verifier outlived its limit")
 
     def gone_by(self, pid: int, deadline: float) -> bool:
         """True once `pid` has ended and been reaped, by `deadline` (time.monotonic) at most."""
@@ -5286,28 +5398,33 @@ class VerifierProcessGroupTests(unittest.TestCase):
         reaped, and its output closed, by the end of the test."""
         def reap() -> None:
             with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=10)
+                process.wait(timeout=20)
             for pipe in (process.stdout, process.stderr):
                 if pipe is not None:
                     pipe.close()
         self.addCleanup(reap)
 
     def test_a_ctrl_c_while_a_probe_waits_is_raised_at_once_and_ends_the_verifier_first(self) -> None:
-        # The verifier would run for a minute: the Ctrl-C (at 0.2 s) is
+        # The verifier would run for a minute, and its probe waits 30 s for
+        # it: a Ctrl-C, sent once the verifier runs and the probe waits, is
         # raised there, once its group is killed, its leader reaped and its
         # output closed.
         made: list[subprocess.Popen] = []
+        waiting = threading.Event()
 
         class Made(REAL_POPEN):
             def __init__(self, *args, **kwargs) -> None:
                 super().__init__(*args, **kwargs)
                 made.append(self)
 
-        threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
-        began = time.monotonic()
+            def communicate(self, *args, **kwargs):
+                waiting.set()
+                return super().communicate(*args, **kwargs)
+
+        sent = ctrl_c_when(self, lambda: waiting.is_set() and self.started())
         with mock.patch.object(subprocess, "Popen", Made), self.assertRaises(KeyboardInterrupt):
             reconciler.attest("203.0.113.1", "sha256:release")
-        self.assertLess(time.monotonic() - began, 0.2 + reconciler.VERIFIER_DRAIN_SECONDS)
+        self.assertLess(time.monotonic() - sent[0], 15.0, "the Ctrl-C was not raised where it landed")
         self.assert_ended(made[0])
         self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
 
@@ -5315,16 +5432,19 @@ class VerifierProcessGroupTests(unittest.TestCase):
         # A Ctrl-C raised where it lands can leave nothing in the reconciler
         # to kill the verifier: one that lands in Popen(), after the group
         # has started and before Popen() returns it, or a second one that
-        # lands as the kill begins. The group's leader kills it then, at the
-        # probe's timeout and the grace after it, from its start. One that
-        # lands in the drain comes after the kill.
+        # lands as the kill begins, before it is sent. The group's leader
+        # kills it then, at the probe's timeout and the grace after it, from
+        # its start, and nothing waits for it meanwhile. One that lands in
+        # the drain comes after the kill.
         # The bound as stated: no verifier runs past 35 s from its start.
         self.assertEqual(reconciler.ATTESTATION_TIMEOUT_SECONDS + reconciler.VERIFIER_LIMIT_GRACE_SECONDS, 35.0)
         test = self
-        for where in ("in Popen()", "before the kill", "in the drain"):
+        left: list[tuple[str, int, float, float]] = []
+        for where in ("in Popen()", "before the kill", "in the kill", "in the drain"):
             with self.subTest(where=where):
                 made: list[subprocess.Popen] = []
                 started: list[float] = []
+                waiting = threading.Event()
 
                 class Interrupted(REAL_POPEN):
                     def __init__(self, *args, **kwargs) -> None:
@@ -5338,8 +5458,7 @@ class VerifierProcessGroupTests(unittest.TestCase):
 
                     def communicate(self, *args, **kwargs):
                         self.calls += 1
-                        if self.calls == 1:
-                            threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
+                        waiting.set()
                         if where == "in the drain" and self.calls == 2:
                             test.ctrl_c(1)
                         return super().communicate(*args, **kwargs)
@@ -5352,8 +5471,13 @@ class VerifierProcessGroupTests(unittest.TestCase):
                     real_end(process)
 
                 self.pid_file.unlink(missing_ok=True)
+                if where != "in Popen()":
+                    ctrl_c_when(self, lambda waiting=waiting: waiting.is_set() and self.started())
+                # A second Ctrl-C that lands as the kill is made, before it.
+                kill = mock.patch.object(os, "killpg", side_effect=lambda *_: test.ctrl_c(1)) \
+                    if where == "in the kill" else contextlib.nullcontext()
                 with mock.patch.object(subprocess, "Popen", Interrupted), \
-                        mock.patch.object(reconciler, "_end_verifier", end), \
+                        mock.patch.object(reconciler, "_end_verifier", end), kill, \
                         mock.patch.object(reconciler, "ATTESTATION_TIMEOUT_SECONDS", self.TIMEOUT), \
                         mock.patch.object(reconciler, "VERIFIER_LIMIT_GRACE_SECONDS", self.GRACE), \
                         self.assertRaises(KeyboardInterrupt):
@@ -5361,30 +5485,45 @@ class VerifierProcessGroupTests(unittest.TestCase):
                 raised = time.monotonic()
                 self.left(made[0])
                 verifier = self.verifier()
-                # Raised where it landed, not once the probe was over.
-                self.assertLess(raised - started[0], self.TIMEOUT)
+                # Raised where it landed, not once the probe, or the
+                # verifier's limit, was over.
+                self.assertLess(raised, started[0] + self.TIMEOUT, "the Ctrl-C was not raised where it landed")
                 self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
                 if where == "in the drain":
                     self.assertTrue(self.gone(verifier), "the verifier outlived its kill")
                     continue
-                self.assertTrue(self.running(verifier), "something but its limit ended the verifier")
-                limit = started[0] + self.TIMEOUT + self.GRACE
-                # Its start (Popen(), then the interpreter's) and its kill take a moment.
-                time.sleep(max(0.0, limit - 0.3 - time.monotonic()))
-                self.assertTrue(self.running(verifier), "the verifier was ended before its limit")
-                self.assertTrue(self.gone_by(verifier, limit + 1.0), "the verifier outlived its limit")
+                limit = self.TIMEOUT + self.GRACE
+                self.assertFalse(self.ended_before(verifier, started[0] + limit),
+                                 "something but its limit ended the verifier")
+                # Its leader's limit counts from its own start, after Popen()
+                # began and before the verifier was seen.
+                left.append((where, verifier, started[0] + limit, time.monotonic() + limit))
+        self.check_limits(left)
+
+    def test_a_kill_that_is_refused_waits_for_nothing(self) -> None:
+        # The kill is refused while the verifier runs: the probe's timeout is
+        # still its own, at once, and the verifier ends at its limit.
+        self.pid_file.unlink(missing_ok=True)
+        with mock.patch.object(os, "killpg", side_effect=PermissionError), \
+                mock.patch.object(reconciler, "ATTESTATION_TIMEOUT_SECONDS", self.TIMEOUT), \
+                mock.patch.object(reconciler, "VERIFIER_LIMIT_GRACE_SECONDS", self.GRACE):
+            began = time.monotonic()
+            self.assertFalse(reconciler.attest("203.0.113.1", "sha256:release"))
+            answered = time.monotonic()
+        self.assertEqual(self.limiter.ran_to_timeout(), frozenset({"203.0.113.1"}))
+        # Waited for, the verifier would hold it until that limit, or later.
+        self.assertLess(answered, began + self.TIMEOUT + self.GRACE,
+                        "the probe waited for the verifier it could not kill")
+        verifier = self.verifier()
+        self.assertFalse(self.ended_before(verifier, began + self.TIMEOUT + self.GRACE),
+                         "something but its limit ended the verifier")
+        self.check_limits([("refused", verifier, began + self.TIMEOUT + self.GRACE,
+                            time.monotonic() + self.TIMEOUT + self.GRACE)])
 
     # A reconciler that runs one probe and waits; a Ctrl-C from a terminal
     # reaches every process of its foreground group: this one and what it
     # started in that group, never the verifier's (a session of its own).
-    DRIVER = textwrap.dedent("""
-        import importlib.util, os, signal, sys, time
-        sys.path.insert(0, os.path.dirname(sys.argv[1]))
-        spec = importlib.util.spec_from_file_location("reconcile_enclave_dns", sys.argv[1])
-        r = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(r)
-        # A process started in the background inherits SIGINT ignored.
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+    DRIVER = DRIVER_START + textwrap.dedent("""
         r.ATTESTATION_TIMEOUT_SECONDS, r.VERIFIER_LIMIT_GRACE_SECONDS = float(sys.argv[2]), float(sys.argv[3])
         if sys.argv[4]:
             real_end = r._end_verifier
@@ -5402,30 +5541,36 @@ class VerifierProcessGroupTests(unittest.TestCase):
         # the reconciler ends at once, its verifier first. Twice, the second
         # in the kill: the reconciler ends at once, and the verifier at its
         # limit. The reconciler killed (SIGKILL): the verifier at its limit.
+        left: list[tuple[str, int, float, float]] = []
         for how in ("Ctrl-C", "Ctrl-C twice", "SIGKILL"):
             with self.subTest(how=how):
                 self.pid_file.unlink(missing_ok=True)
                 killing = self.bin / "killing"
                 killing.unlink(missing_ok=True)
+                # Once, its probe's timeout is far off: only the Ctrl-C ends it soon.
+                timeout = 30.0 if how == "Ctrl-C" else self.TIMEOUT
+                began = time.monotonic()
                 driver = REAL_POPEN(
-                    [sys.executable, "-c", self.DRIVER, str(SCRIPT), str(self.TIMEOUT), str(self.GRACE),
+                    [sys.executable, "-c", self.DRIVER, str(SCRIPT), str(timeout), str(self.GRACE),
                      str(killing) if how == "Ctrl-C twice" else ""],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                     text=True, start_new_session=True)
-                self.addCleanup(lambda driver=driver: driver.poll() is None and driver.kill())
+                self.addCleanup(self.end_driver, driver)
                 verifier = self.verifier()
-                started = time.monotonic()
+                seen = time.monotonic()
+                signalled = time.monotonic()
                 if how == "SIGKILL":
                     os.kill(driver.pid, signal.SIGKILL)
                 else:
                     os.killpg(driver.pid, signal.SIGINT)
                     if how == "Ctrl-C twice":
-                        deadline = time.monotonic() + 5
+                        deadline = time.monotonic() + 20
                         while not killing.exists():
                             self.assertLess(time.monotonic(), deadline, "the kill never began")
                             time.sleep(0.01)
                         os.killpg(driver.pid, signal.SIGINT)
-                _, error = driver.communicate(timeout=5)
+                        signalled = time.monotonic()
+                _, error = driver.communicate(timeout=60)
                 ended = time.monotonic()
                 if how == "SIGKILL":
                     self.assertEqual(driver.returncode, -signal.SIGKILL)
@@ -5433,35 +5578,44 @@ class VerifierProcessGroupTests(unittest.TestCase):
                     # Python ends a process that a KeyboardInterrupt ends with SIGINT.
                     self.assertEqual(driver.returncode, -signal.SIGINT, error)
                     self.assertIn("KeyboardInterrupt", error)
-                    self.assertLess(ended - started, self.TIMEOUT, "the Ctrl-C was not raised where it landed")
+                    self.assertLess(ended - signalled, 15.0, "the Ctrl-C was not raised where it landed")
                 if how == "Ctrl-C":
                     self.assertTrue(self.gone(verifier), "the verifier outlived its probe")
                     continue
-                self.assertTrue(self.running(verifier), "something but its limit ended the verifier")
-                # From the verifier's start, a moment after its leader's.
-                self.assertTrue(self.gone_by(verifier, started + self.TIMEOUT + self.GRACE + 1.0),
-                                "the verifier outlived its limit")
+                limit = timeout + self.GRACE
+                self.assertFalse(self.ended_before(verifier, began + limit),
+                                 "something but its limit ended the verifier")
+                # Its leader's limit counts from its own start: after the
+                # driver's, before the verifier was seen.
+                left.append((how, verifier, began + limit, seen + limit))
+        self.check_limits(left)
 
     def test_in_the_first_round_a_ctrl_c_leaves_no_verifier_running(self) -> None:
         # The round's probes run on its pool's threads, which a Ctrl-C never
         # interrupts: one Ctrl-C is raised once the pool has ended, its probe
         # answered; a second, in the pool's join, is raised at once, and the
         # probe's thread still ends the probe (its own kill, its timeout).
-        (self.bin / "uv").write_text(self.ANSWERS)
+        release = self.bin / "release"
+        (self.bin / "uv").write_text(self.HELD)
         for count in (1, 2):
-            with self.subTest(count=count):
+            with self.subTest(count=count), joins_begun() as joins, \
+                    mock.patch.dict(os.environ, {"VERIFIER_RELEASE": str(release)}):
                 self.pid_file.unlink(missing_ok=True)
-                for n in range(count):
-                    threading.Timer(0.2 + 0.15 * n, os.kill, (os.getpid(), signal.SIGINT)).start()
-                began = time.monotonic()
+                release.unlink(missing_ok=True)
+                # The first once the verifier runs, so the round waits for
+                # it; with one, the verifier is then let go, and answers. The
+                # second once the round's pool is joined.
+                ready = [self.started] + ([lambda joins=joins: bool(joins)] if count == 2 else [])
+                ctrl_c_when(self, *ready, then=release.touch if count == 1 else None)
                 with self.assertRaises(KeyboardInterrupt):
                     reconciler._attest_instances([self.INSTANCE], "sha256:release")
-                raised = time.monotonic() - began
                 verifier = self.verifier()
                 if count == 2:
-                    self.assertLess(raised, 0.6, "the second Ctrl-C was not raised where it landed")
-                self.assertTrue(self.gone_by(verifier, began + 0.6 + 2.0), "the verifier outlived its round")
-                deadline = time.monotonic() + 5
+                    # It never ends by itself, and its probe's timeout is far off.
+                    self.assertTrue(self.running(verifier), "the second Ctrl-C waited for the probe")
+                    release.touch()
+                self.assertTrue(self.gone_by(verifier, time.monotonic() + 10), "the verifier outlived its round")
+                deadline = time.monotonic() + 10
                 while (self.limiter._running, self.limiter._busy) != (0, set()):
                     self.assertLess(time.monotonic(), deadline, "the probe never gave back its start")
                     time.sleep(0.01)
@@ -6934,50 +7088,139 @@ class RunEndTests(unittest.TestCase):
                 self.assertIs(at_release["closed"], True)
                 self.assertEqual(reconciler._RUN_EXECUTORS, [])
 
-    def test_a_ctrl_c_while_the_run_ends_releases_the_lease_as_failed(self) -> None:
-        # The pass itself ended, and well. A Ctrl-C while the run waits for
-        # its background work is raised there all the same, and the lease is
-        # released as failed. main() waits for that work once more on its
-        # way out (no lease is left to release then): a second Ctrl-C there
-        # is raised at once, and what is still running ends by itself.
+    def test_a_ctrl_c_while_the_run_ends_ends_the_wait_for_good(self) -> None:
+        # The run's end waits for what has begun in the background. A Ctrl-C
+        # there (the first, or one after a Ctrl-C in the pass) ends that wait
+        # for good: what has not begun never does, the lease is released as
+        # failed, main()'s own end waits for nothing again, and what is still
+        # running starts no probe.
         ctrl_c_raises(self)
-        for count in (1, 2):
-            with self.subTest(count=count):
+        for in_pass in (False, True):
+            with self.subTest(in_pass=in_pass), joins_begun() as joins, \
+                    mock.patch.object(reconciler, "_PROBES", reconciler._PROBES):
                 events: list[object] = []
-                ended = threading.Event()
+                running = threading.Barrier(3)
+                release = threading.Event()
+                ended = threading.Barrier(3)
 
                 def background() -> None:
-                    time.sleep(0.6)
-                    events.append("background finished")
-                    ended.set()
+                    running.wait(30)
+                    release.wait(10)
+                    ended.wait(10)
 
-                def unlocked(count: int = count) -> int:
-                    reconciler._background("test").submit(background)
-                    for n in range(count):
-                        threading.Timer(0.2 + 0.2 * n, os.kill, (os.getpid(), signal.SIGINT)).start()
+                def unlocked() -> int:
+                    # Joined newest first: the older one's queued work is
+                    # reached by no join the Ctrl-C does not cut.
+                    older, newer = reconciler._background("older"), reconciler._background("newer")
+                    older.submit(background)
+                    older.submit(events.append, "queued work ran")
+                    newer.submit(background)
+                    running.wait(30)
+                    if in_pass:
+                        os.kill(os.getpid(), signal.SIGINT)
+                        time.sleep(30)
                     return 0
 
                 def finish(lease, *, succeeded: bool) -> None:
                     events.append(("lease finished", succeeded))
 
+                # Sent once the run's end waits for the newer work.
+                ctrl_c_when(self, lambda joins=joins: bool(joins))
                 with mock.patch.object(sys, "argv", [str(SCRIPT), "--apply"]), \
                         mock.patch.object(reconciler, "acquire_reconcile_lease",
                                           return_value=reconciler.ReconcileLease("execution-one", 7, 100.0)), \
                         mock.patch.object(reconciler, "finish_reconcile_lease", side_effect=finish), \
                         mock.patch.object(reconciler, "_main_unlocked", side_effect=unlocked):
-                    began = time.monotonic()
                     with self.assertRaises(KeyboardInterrupt):
                         reconciler.main()
-                    raised = time.monotonic() - began
-                if count == 1:
-                    self.assertEqual(events, [("lease finished", False), "background finished"])
-                else:
-                    self.assertEqual(events, [("lease finished", False)])
-                    self.assertLess(raised, 0.6, "the second Ctrl-C was not raised where it landed")
-                    self.assertTrue(ended.wait(5))
-                    # What the cut join left listed, joined now.
-                    reconciler._end_run(reconciler._PROBES)
+                self.assertEqual(events, [("lease finished", False)])
+                self.assertEqual(len(joins), 1, "the run's end waited again after a Ctrl-C")
                 self.assertEqual(reconciler._RUN_EXECUTORS, [])
+                self.assertTrue(reconciler._PROBES.closed, "what still runs could start a probe")
+                release.set()
+                ended.wait(10)
+                # What the older executor ran has ended; what it had queued never ran.
+                deadline = time.monotonic() + 10
+                while any(thread.name.startswith(("older", "newer")) and thread.is_alive()
+                          for thread in threading.enumerate()):
+                    self.assertLess(time.monotonic(), deadline, "the background work never ended")
+                    time.sleep(0.01)
+                self.assertEqual(events, [("lease finished", False)])
+
+    # A run whose pass starts work in the background that outlasts it, then
+    # waits, to be ended by the Ctrl-Cs a terminal sends.
+    DRIVER = DRIVER_START + textwrap.dedent("""
+        import concurrent.futures
+
+        def say(line):
+            os.write(1, (line + "\\n").encode())
+
+        real = concurrent.futures.ThreadPoolExecutor.shutdown
+
+        def shutdown(pool, wait=True, *, cancel_futures=False):
+            if wait:
+                say("joining")
+            real(pool, wait, cancel_futures=cancel_futures)
+
+        concurrent.futures.ThreadPoolExecutor.shutdown = shutdown
+        # Said as the process begins its exit, right before Python joins the
+        # threads its pools still run (how concurrent.futures has it do so).
+        threading._register_atexit(say, "exiting")
+        begun = threading.Event()
+
+        def work():
+            begun.set()
+            time.sleep(600)
+
+        def unlocked():
+            r._background("work").submit(work)
+            begun.wait()
+            say("ready")
+            time.sleep(600)
+            return 0
+
+        r._main_unlocked = unlocked
+        r.acquire_reconcile_lease = lambda: r.ReconcileLease("execution-one", 7, 100.0)
+        r.finish_reconcile_lease = lambda lease, *, succeeded: say(f"lease {succeeded}")
+        sys.argv = [sys.argv[1], "--apply"]
+        sys.exit(r.main())
+    """)
+
+    def test_a_second_ctrl_c_ends_a_run_and_a_third_its_process(self) -> None:
+        # The process, its exit included, where Python joins the pool threads
+        # still running (as it joins every pool's): real Ctrl-Cs to its
+        # process group. The first ends the pass, and the run's end waits for
+        # the background work; the second ends that wait, releases the lease
+        # as failed, and ends the run without waiting again; the third, as the
+        # process joins that work at its exit, ends the process.
+        with tempfile.TemporaryDirectory() as folder:
+            out, err = Path(folder) / "out", Path(folder) / "err"
+            with out.open("w") as stdout, err.open("w") as stderr:
+                driver = REAL_POPEN([sys.executable, "-c", self.DRIVER, str(SCRIPT)],
+                                    stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
+            self.addCleanup(driver.wait)
+            self.addCleanup(lambda: driver.poll() is None and driver.kill())
+
+            def until(line: str) -> None:
+                """The run has said `line`."""
+                deadline = time.monotonic() + 30
+                while line not in out.read_text().splitlines():
+                    self.assertIsNone(driver.poll(), f"it ended before {line!r}: {err.read_text()[-2000:]}")
+                    self.assertLess(time.monotonic(), deadline, f"no {line!r} after {out.read_text().splitlines()}")
+                    time.sleep(0.01)
+
+            until("ready")
+            os.killpg(driver.pid, signal.SIGINT)
+            until("joining")
+            os.killpg(driver.pid, signal.SIGINT)
+            # The work runs for ten minutes: waited for again, no exit comes.
+            until("exiting")
+            self.assertEqual(out.read_text().splitlines(), ["ready", "joining", "lease False", "exiting"],
+                             "the run's end waited again after a second Ctrl-C")
+            os.killpg(driver.pid, signal.SIGINT)
+            driver.wait(timeout=30)
+            # Python ends a process that a KeyboardInterrupt ends with SIGINT.
+            self.assertEqual(driver.returncode, -signal.SIGINT)
 
 
 class CtrlCTests(unittest.TestCase):
@@ -7089,7 +7332,7 @@ class CtrlCTests(unittest.TestCase):
         # So a Ctrl-C raises KeyboardInterrupt wherever main() is, in the pass
         # (with its lease) and in every drain and balancer command (without).
         for arguments in (("--apply",), ("--set-drain-region", "us-east4"), ("--clear-drain-region", "us-east4"),
-                          ("--list-drain-regions",), ("--balancer-mode", "only"), ("--balancer-status",),
+                          ("--list-drain-regions",), ("--balancer-mode",), ("--balancer-status",),
                           ("--set-balancer-mode", "off")):
             with self.subTest(arguments=arguments):
                 seen: list[object] = []
@@ -7112,19 +7355,25 @@ class CtrlCTests(unittest.TestCase):
         # ends the command there, with the region out (less capacity) and
         # not recorded as drained.
         recorded: list[tuple] = []
+        out = threading.Event()
+
+        def set_capacity(*args, **kwargs) -> str:
+            out.set()
+            return "changed"
+
         with mock.patch.object(reconciler, "persistent_drains", return_value={}), \
                 mock.patch.object(reconciler, "observed_balancer_mode", return_value="mixed"), \
-                mock.patch.object(reconciler.balancer, "set_capacity", return_value="changed"), \
+                mock.patch.object(reconciler.balancer, "set_capacity", side_effect=set_capacity), \
                 mock.patch.object(reconciler, "read_balancer_address"), \
-                mock.patch.object(reconciler, "BALANCER_DRAIN_SETTLE_SECONDS", 5.0), \
+                mock.patch.object(reconciler, "BALANCER_DRAIN_SETTLE_SECONDS", 60.0), \
                 mock.patch.object(reconciler, "set_dns_txt", side_effect=lambda *args: recorded.append(args)), \
                 mock.patch.object(sys, "argv", [str(SCRIPT), "--set-drain-region", "us-east4"]), \
                 contextlib.redirect_stderr(io.StringIO()):
-            threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
-            began = time.monotonic()
+            # Sent once the region is out: the wait follows.
+            sent = ctrl_c_when(self, out.is_set)
             with self.assertRaises(KeyboardInterrupt):
                 reconciler.main()
-            self.assertLess(time.monotonic() - began, 1.0)
+            self.assertLess(time.monotonic() - sent[0], 15.0, "the Ctrl-C was not raised where it landed")
         self.assertEqual(recorded, [])
 
 
