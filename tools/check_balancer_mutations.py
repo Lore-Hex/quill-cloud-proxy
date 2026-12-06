@@ -45,6 +45,7 @@ T_SYNC = "tools/test_sync_route53_balancer.py"
 T_ALIASES = "tools/test_sync_route53_api_aliases.py"
 T_AUTOSCALER = "tools/tests/test-gcp-mig-autoscaler.sh"
 T_TRUST = "tools/test_write_trust_artifacts.py"
+T_DNS = "tools/test_reconcile_enclave_dns.py"
 HEALTH = "enclave-go/cmd/enclave/shutdown.go"
 HTTPIO = "enclave-go/cmd/enclave/http_io.go"
 TRUST = "tools/write-trust-artifacts.py"
@@ -1277,6 +1278,41 @@ MUTATIONS = [
      "        <p>An API name may resolve to Google Cloud&rsquo;s TCP proxy load balancer.",
      "        <p>An API name resolves to Google Cloud&rsquo;s TCP proxy load balancer.",
      f"{T_TRUST}:TrustArtifactTests.test_both_static_pages_say_an_api_name_may_resolve_to_the_tcp_proxy"),
+    # The membership records: the phase's deadline, what pages, the retries ------
+    ("the membership change request waits past the deadline for its answer", R,
+     "        ok, value = outcome.get(timeout=left)\n",
+     "        ok, value = outcome.get()\n",
+     f"{T_DNS}:MembershipRecordTests.test_a_change_request_whose_answer_trickles_in_ends_at_the_deadline"),
+    ("the membership change request's worker reads a body past the deadline", R,
+     '            if balancer._monotonic() >= deadline:\n'
+     '                raise DeadlineExceeded("the membership phase reached its deadline")\n'
+     '            chunk = response.read1(',
+     '            chunk = response.read1(',
+     f"{T_DNS}:MembershipRecordTests.test_a_change_request_answer_past_the_deadline_fails_the_membership_by_it"),
+    ("the membership change request takes a body cut short for a whole one", R,
+     "        if response.length:\n            raise http.client.IncompleteRead(bytes(body), response.length)\n",
+     "",
+     f"{T_DNS}:MembershipRecordTests.test_a_change_request_under_the_deadline_reads_its_whole_answer"),
+    ("a groups read the deadline cut short may wait", R,
+     "    except balancer.DeadlineReached as exc:\n",
+     "    except ZeroDivisionError as exc:\n",
+     f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
+    ("a backoff the deadline cuts off is a read that failed", B,
+     'raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")',
+     'raise Unreadable(f"{described} reached its deadline after {attempt} attempts ({last})")',
+     f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
+    ("an attempt the deadline forbids is a read that failed", B,
+     'raise DeadlineReached(f"{described} reached its deadline after {attempt - 1} attempts ({last})")',
+     'raise Unreadable(f"{described} reached its deadline after {attempt - 1} attempts ({last})")',
+     f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
+    ("an unreadable membership record's marker is not checked against the set", R,
+     "may_wait=may_wait,\n                                                         ips=ips)\n                continue\n",
+     "may_wait=may_wait)\n                continue\n",
+     f"{T_DNS}:MembershipRecordTests.test_an_unreadable_record_whose_marker_names_another_set_fails_the_pass"),
+    ("a membership conflict is also retried inside each attempt", R,
+     "replace_dns_record(zone, desired, conflict_rereads=0)",
+     "replace_dns_record(zone, desired)",
+     f"{T_DNS}:MembershipRecordTests.test_a_conflict_on_a_membership_write_is_one_change_request_an_attempt"),
 ]
 
 

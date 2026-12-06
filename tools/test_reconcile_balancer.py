@@ -364,14 +364,14 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         # differential must fail.
         real = reconciler.replace_dns_record
 
-        def replace_and_delete_the_canonical(zone: str, desired: dict) -> None:
+        def replace_and_delete_the_canonical(zone: str, desired: dict, **kwargs: int) -> None:
             if desired["name"] in base.MEMBERSHIP_NAMES:
                 canonical = reconciler.current_dns_record(zone, desired["name"][len("_gateway-vms."):], "A")
                 if canonical is not None:
                     reconciler.submit_dns_change(zone, {
                         "additions": [desired], "deletions": [reconciler._dns_record_data(canonical)]})
                     return
-            real(zone, desired)
+            real(zone, desired, **kwargs)
 
         kwargs = self.SCENARIOS["records that already match"]
         self.assert_the_membership_is_all_that_off_adds(kwargs)

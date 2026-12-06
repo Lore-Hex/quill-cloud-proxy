@@ -108,6 +108,10 @@ class Unreadable(Exception):
     """A fact about the balancer could not be read. Never taken as good news."""
 
 
+class DeadlineReached(Unreadable):
+    """A read given a deadline (gcloud_json) could not finish before it."""
+
+
 class Refused(Exception):
     """A fact about the balancer was read and does not allow what was asked."""
 
@@ -149,7 +153,8 @@ def gcloud_json(
     The error never carries gcloud's output: an answer about the address
     resource would carry the address. With `deadline` (_monotonic), no
     attempt starts after it, and neither an attempt nor a backoff runs past
-    it: the read then fails.
+    it: the read then fails with DeadlineReached, an Unreadable that says
+    the deadline cut it short.
     """
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     described = "gcloud " + " ".join(args[:3])
@@ -159,7 +164,7 @@ def gcloud_json(
         if deadline is not None:
             left = deadline - _monotonic()
             if left <= 0:
-                raise Unreadable(f"{described} reached its deadline after {attempt - 1} attempts ({last})")
+                raise DeadlineReached(f"{described} reached its deadline after {attempt - 1} attempts ({last})")
             timeout = min(timeout, left)
         try:
             result = _run(command, timeout)
@@ -175,7 +180,7 @@ def gcloud_json(
                 last = f"exit status {result.returncode}"
         if attempt < attempts:
             if deadline is not None and _monotonic() + attempt >= deadline:
-                raise Unreadable(f"{described} reached its deadline after {attempt} attempts ({last})")
+                raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")
             _sleep(float(attempt))
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
@@ -363,7 +368,8 @@ def instances_leaving(groups: dict[str, str], *, deadline: float | None = None) 
     and is about to stop answering on its own address. Raises Unreadable if
     a group cannot be read, or names an instance or an action it cannot be
     understood to: no answer is taken as "nothing is leaving". With
-    `deadline`, every read is bounded by it (gcloud_json).
+    `deadline`, every read is bounded by it (gcloud_json), and one it cuts
+    short raises DeadlineReached.
     """
     leaving: set[str] = set()
     for region, group in sorted(groups.items()):

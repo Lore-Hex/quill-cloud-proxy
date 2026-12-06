@@ -76,10 +76,12 @@ import hashlib
 import http.client
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1827,6 +1829,10 @@ def submit_dns_change(zone: str, change: dict) -> None:
     gcloud's transaction YAML reader (including SDK 575) discards routingPolicy.
     Send the native API shape instead. Never issue a standalone delete. On an
     ambiguous transport failure the next pass re-reads the authoritative set.
+    While a deadline is set (_calls_until, the membership phase), the request
+    answers or raises by it, the reading of its answer included
+    (_dns_change_by_the_deadline); otherwise urlopen's timeout bounds each
+    socket operation, as it always did.
     """
     token = subprocess.run(
         ["gcloud", "auth", "print-access-token", "--project", PROJECT],
@@ -1843,17 +1849,99 @@ def submit_dns_change(zone: str, change: dict) -> None:
     )
     # Token acquisition can take time; check immediately before the mutation.
     _check_pinned_drains()
-    with urllib.request.urlopen(request, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS)) as response:
-        result = json.load(response)
+    if _CALL_DEADLINE is None:
+        with urllib.request.urlopen(request, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS)) as response:
+            result = json.load(response)
+    else:
+        result = json.loads(_dns_change_by_the_deadline(request, _CALL_DEADLINE))
     if not result.get("id"):
         raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
 
 
-def replace_dns_record(zone: str, desired: dict) -> None:
-    """Replace either A shape in one atomic change, with one conflict re-read."""
+# The most one receive of a change request's answer asks for
+# (_dns_change_answer). The answer echoes the change, a few kilobytes at
+# most: this sizes a receive; it does not cap the answer.
+_DNS_CHANGE_READ_BYTES = 65536
+
+
+def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline: float) -> bytes:
+    """Send one change request and read its answer: the worker thread of
+    _dns_change_by_the_deadline.
+
+    `timeout` bounds each socket operation, as urlopen's always did. The
+    body is read one receive at a time (read1), and the deadline is checked
+    before each: once it has passed, the worker stops at its next receive.
+    A body cut short of its Content-Length is an IncompleteRead, as read()
+    would have raised.
+    """
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = bytearray()
+        while True:
+            if balancer._monotonic() >= deadline:
+                raise DeadlineExceeded("the membership phase reached its deadline")
+            chunk = response.read1(_DNS_CHANGE_READ_BYTES)
+            if not chunk:
+                break
+            body += chunk
+        # read1, unlike read, ends quietly where a body stops short of its
+        # Content-Length; what is still owed says it did.
+        if response.length:
+            raise http.client.IncompleteRead(bytes(body), response.length)
+    return bytes(body)
+
+
+def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float) -> bytes:
+    """A change request's answer, returned, or raised, by `deadline` (_CALL_DEADLINE).
+
+    urlopen's timeout bounds each socket operation, not the request: an
+    answer sent a little at a time, its status line, its headers or its
+    body, holds it as long as the server likes, past the phase's deadline
+    and the job's own timeout. So the request runs on a worker thread
+    (_dns_change_answer), and this call waits for it only until the
+    deadline, then raises DeadlineExceeded whatever the request is doing:
+    connecting, sending, or reading the status line, the headers or the
+    body. The worker is left behind, not stopped. It is a daemon thread, so
+    it never keeps the process alive, and its answer is dropped. The change
+    it sent may still land, as after any timeout: the next pass reads the
+    record again. (gcp_gateway_balancer._get_json bounds the capability tag
+    listing the same way.)
+    """
+    timeout = _bounded(GCLOUD_TIMEOUT_SECONDS)
+    left = deadline - balancer._monotonic()
+    if left <= 0:
+        raise DeadlineExceeded("the membership phase reached its deadline")
+    outcome: queue.SimpleQueue[tuple[bool, object]] = queue.SimpleQueue()
+
+    def send() -> None:
+        try:
+            outcome.put((True, _dns_change_answer(request, timeout, deadline)))
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller, which raises it
+            outcome.put((False, exc))
+
+    threading.Thread(target=send, name="dns-change-request", daemon=True).start()
+    try:
+        ok, value = outcome.get(timeout=left)
+    except queue.Empty:
+        raise DeadlineExceeded(
+            "the membership phase reached its deadline before the change request answered"
+        ) from None
+    if not ok:
+        assert isinstance(value, BaseException)
+        raise value
+    assert isinstance(value, bytes)
+    return value
+
+
+def replace_dns_record(zone: str, desired: dict, *, conflict_rereads: int = 1) -> None:
+    """Replace either A shape in one atomic change, with `conflict_rereads` conflict re-reads.
+
+    One by default. A caller that retries a conflict itself, after a backoff
+    (reconcile_membership_record), passes 0, so that each of its attempts is
+    one change request.
+    """
     if not record_ips(desired):
         raise ValueError("refusing to publish an empty canonical record")
-    for attempt in range(2):
+    for attempt in range(conflict_rereads + 1):
         current = current_dns_record(zone, desired["name"], "A")
         if _same_dns_record(current, desired):
             return
@@ -1867,8 +1955,8 @@ def replace_dns_record(zone: str, desired: dict) -> None:
             return
         except urllib.error.HTTPError as exc:
             # An exact deletion mismatch/concurrent change is safe: Cloud DNS
-            # rejects the ENTIRE change. Re-read once, never delete separately.
-            if attempt or exc.code not in {409, 412}:
+            # rejects the ENTIRE change. Re-read, never delete separately.
+            if attempt >= conflict_rereads or exc.code not in {409, 412}:
                 raise
 
 
@@ -1929,10 +2017,11 @@ MEMBERSHIP_PREFIX = "_gateway-vms."
 MEMBERSHIP_MARKER_REFRESH_SECONDS = 300
 # A membership record that a pass could not reconcile because a read failed
 # (the groups', or the record's own before any write), or whose marker alone
-# could not be rewritten, is a warning while its marker is younger than this,
-# and, for a marker write, names the set the pass verified: the next pass
-# tries again, and the reader still has at least seven minutes, three passes,
-# before its 15-minute limit. The first pass to see a marker this old is
+# could not be rewritten, is a warning while its marker is younger than this
+# and, unless the groups could not be read, names the set the pass would
+# publish: the next pass tries again, and the reader still has at least
+# seven minutes, three passes, before its 15-minute limit, trusting a set
+# that is still right. The first pass to see a marker this old is
 # under ten minutes from its last refresh, at least five before the limit.
 # From this age on, with no marker that can be read, and for every other
 # failure (_membership_not_reconciled), the pass fails, with the line the
@@ -1947,8 +2036,9 @@ MEMBERSHIP_MARKER_SKEW_SECONDS = 30
 MEMBERSHIP_MARKER_WRITE_ATTEMPTS = 3
 MEMBERSHIP_MARKER_RETRY_SECONDS = 2.0
 # The same for one membership A record's write (reconcile_membership_record):
-# each attempt reads the record again and re-checks the drains
-# (replace_dns_record). One that still fails fails the pass at once.
+# each attempt reads the record again, re-checks the drains and sends one
+# change request (replace_dns_record, with no conflict retry of its own).
+# One that still fails fails the pass at once.
 MEMBERSHIP_RECORD_WRITE_ATTEMPTS = 3
 MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
 # The membership phase's deadline (membership_deadline): at most this long,
@@ -1956,7 +2046,8 @@ MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
 # job's timeout, RECONCILE_JOB_SECONDS after the run began, so that the
 # canonical name, its mirrors and the regional names after it keep the time
 # they had before the membership existed. Every read, write and backoff of
-# the phase is bounded by it (_calls_until); one it cuts short fails the pass.
+# the phase, a change request's answer included, is bounded by it
+# (_calls_until); one it cuts short fails the pass.
 MEMBERSHIP_PHASE_SECONDS = 45.0
 MEMBERSHIP_RESERVED_SECONDS = 60.0
 RECONCILE_JOB_SECONDS = 180.0
@@ -2128,8 +2219,11 @@ def _membership_not_reconciled(
     is not strict (reconcile_membership). Then a record whose freshness
     marker is younger than MEMBERSHIP_MARKER_ALERT_SECONDS is a warning: its
     reader still trusts it for at least seven minutes, and the next pass
-    tries again. Given `ips`, the set the pass verified, the marker must
-    also name that set: one for another set is refused by its reader now.
+    tries again. Given `ips`, the set the pass would publish (verified, for
+    a marker write; for a failed read of the record, the set it would have
+    written), the marker must also name that set: one for another set is
+    refused by its reader now, or names a record that holds a set this pass
+    would not publish.
     Any other record is an error, and fails the pass, with the `[FAIL]` line
     the reconciler's alert reads: a marker that old, missing, unreadable,
     too far ahead of this clock, or for another set, and every failure that
@@ -2157,12 +2251,18 @@ def membership_leaving(members: list[dict], *, deadline: float | None = None) ->
     membership records alone: with `off`, so that every other name is what it
     always was and nothing else reads the groups; with the setting on, when
     the pass's own read of every group (leaving_instances) failed. Every read
-    is bounded by `deadline` (balancer.instances_leaving).
+    is bounded by `deadline` (balancer.instances_leaving). A read that the
+    deadline cuts short is not a read that failed: it raises
+    DeadlineExceeded, which fails the pass whatever the markers say.
     """
     try:
         groups = gcp_enclave_groups()
         read = {inst["region"]: groups[inst["region"]] for inst in members if inst["region"] in groups}
         return frozenset(balancer.instances_leaving(read, deadline=deadline))
+    except DeadlineExceeded:
+        raise
+    except balancer.DeadlineReached as exc:
+        raise DeadlineExceeded(f"the membership phase reached its deadline: {exc}") from exc
     except (balancer.Unreadable, *_READ_ERRORS) as exc:
         log(f"reconcile: could not read which instances their groups are deleting ({exc})")
         return None
@@ -2194,9 +2294,11 @@ def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply
     keeps an instance that left for longer than TTL seconds. A write that
     fails transiently (_transient_write_failure) is tried again, up to
     MEMBERSHIP_RECORD_WRITE_ATTEMPTS in all, after a backoff that doubles from
-    MEMBERSHIP_RECORD_RETRY_SECONDS, each attempt reading the record again
-    and re-checking the drains. A write that still fails, or fails otherwise,
-    raises MembershipRecordNotWritten; the first read raises as it is.
+    MEMBERSHIP_RECORD_RETRY_SECONDS, each attempt reading the record again,
+    re-checking the drains and sending one change request: a conflict is
+    retried here alone, not also inside replace_dns_record. A write that
+    still fails, or fails otherwise, raises MembershipRecordNotWritten; the
+    first read raises as it is.
     """
     desired = {"name": record, "type": "A", "ttl": TTL, "rrdatas": ips}
     current = current_dns_record(zone, record, "A")
@@ -2224,7 +2326,7 @@ def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply
         if attempt > 1:
             _sleep_bounded(MEMBERSHIP_RECORD_RETRY_SECONDS * 2 ** (attempt - 2))
         try:
-            replace_dns_record(zone, desired)
+            replace_dns_record(zone, desired, conflict_rereads=0)
         except _READ_ERRORS as exc:
             if isinstance(exc, DeadlineExceeded):
                 raise
@@ -2296,7 +2398,10 @@ def reconcile_membership(
     may_wait = apply and not strict
     with _calls_until(deadline):
         if leaving is None:
-            leaving = membership_leaving(members, deadline=deadline)
+            try:
+                leaving = membership_leaving(members, deadline=deadline)
+            except DeadlineExceeded as exc:
+                return _membership_not_reconciled(names, str(exc), may_wait=False)
         if leaving is None:
             return _membership_not_reconciled(
                 names, "which instances their groups are deleting or abandoning could not be read",
@@ -2315,7 +2420,13 @@ def reconcile_membership(
                 reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
                 continue
             except _READ_ERRORS as exc:
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait)
+                # The record could not be read, so whether it holds `ips` is
+                # not known; its marker says which set a pass last verified
+                # there. One for another set means the record was verified
+                # holding a set this pass would not publish, which its reader
+                # trusts until the marker is old: that may not wait.
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
+                                                         ips=ips)
                 continue
             try:
                 refresh_membership_marker(zone, name, ips, apply=apply)

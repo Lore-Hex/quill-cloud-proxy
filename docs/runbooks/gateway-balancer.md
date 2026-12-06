@@ -705,19 +705,24 @@ a verifying pass changed, is refused rather than trusted.
 - An A record write is tried three times, two and then four seconds apart,
   on a server error, a conflict, a rate limit, a transport failure (refused,
   reset, timed out or truncated) or a token failure; each attempt reads the
-  record again and re-checks the drains. One that still fails, or fails
-  otherwise (a 403, say), fails the pass at once.
+  record again, re-checks the drains and sends one change request. One that
+  still fails, or fails otherwise (a 403, say), fails the pass at once.
 - The whole phase, the groups' read included, has a deadline
   (`MEMBERSHIP_PHASE_SECONDS`, 45 s, and no later than a minute before the
   job's 180 s timeout, counted from when the run began), so that its retries
   never keep the pass from the canonical names, the mirror and the regional
   names after it. Every read, write and backoff in it is bounded by the
-  deadline; a phase it cuts short fails the pass.
+  deadline, a change request's answer included: one that is still arriving
+  at the deadline, however steadily, is abandoned there (it may still land,
+  and the next pass reads the record again). A phase the deadline cuts
+  short, the groups' read included, fails the pass.
 - Only two failures may wait for the next pass: a read that failed (the
   groups', or the record's own before any write), and a marker that alone
   could not be rewritten. Each is a warning while the record's marker is
   younger than eight minutes (`MEMBERSHIP_MARKER_ALERT_SECONDS`, 480 s) and,
-  for a marker, names the set the pass verified:
+  unless the groups could not be read, names the set the pass would publish
+  (for a record it could not read, a marker for another set says the record
+  holds a set the pass would not publish):
   `reconcile: WARNING: membership <name> not reconciled (<why>); its marker
   is N s old, and the next pass tries again`. The next pass does try again,
   and the collector still trusts the last-good record for at least seven
@@ -790,7 +795,26 @@ rolling the reconciler back:
    every run of the five-minute workflow, a rollout or a recovery that
    started from a commit before the revert to finish or be cancelled. Any of
    them writes the record again on its next pass.
-4. Only then delete the record and its marker at both names:
+4. Then wait for, or cancel, every execution of the scheduled job that is
+   still running the image from before the revert. The deploy changes the
+   image of the executions that start after it, not of one already
+   running, and its own check can finish while one is: the execution it
+   starts finds the lease held and exits at once, as it should. The image
+   the deploy set, and the executions that have not finished, with theirs:
+
+   ```bash
+   gcloud run jobs describe enclave-dns-reconciler --region=us-east4 --project=quill-cloud-proxy --format='value(spec.template.spec.template.spec.containers[0].image)'
+   gcloud run jobs executions list --job=enclave-dns-reconciler --region=us-east4 --project=quill-cloud-proxy --filter='NOT status.completionTime:*' --format='table(metadata.name,status.startTime,spec.template.spec.containers[0].image)'
+   ```
+
+   An execution with any other image may still write the record. Wait
+   until none is listed, or cancel each:
+
+   ```bash
+   gcloud run jobs executions cancel <execution> --region=us-east4 --project=quill-cloud-proxy
+   ```
+
+5. Only then delete the record and its marker at both names:
 
 ```bash
 gcloud dns record-sets delete _gateway-vms.api.trustedrouter.com. --type=A --zone=trustedrouter-com --project=quill-cloud-proxy

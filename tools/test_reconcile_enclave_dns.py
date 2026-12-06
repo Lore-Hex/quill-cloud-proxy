@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -1750,7 +1751,10 @@ class MembershipRecordTests(unittest.TestCase):
         slept: list[float] = []
         answers = iter(outcomes)
 
-        def replace(zone, desired):
+        def replace(zone, desired, **kwargs):
+            # Each attempt is one change request: the conflict retry is
+            # this loop's, not also replace_dns_record's own.
+            assert kwargs == {"conflict_rereads": 0}, kwargs
             attempts.append(1)
             outcome = next(answers)
             if outcome is not None:
@@ -2099,6 +2103,304 @@ class MembershipRecordTests(unittest.TestCase):
         ):
             self.assertEqual(reconciler.membership_leaving(self.members("central"), deadline=1045.0), frozenset())
         self.assertEqual(asked, [1045.0])
+
+    def test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker(self) -> None:
+        # The real groups' read (balancer.gcloud_json) fails each attempt.
+        # Where the deadline cuts it short, before an attempt or before a
+        # backoff that would pass it, that is the deadline, not a read that
+        # failed: an error, however young the markers, even with a second
+        # left in which to read them. A read that fails with time to spare
+        # is still one that may wait.
+        clock = [1000.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        def group(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            advance(0.5)
+            return subprocess.CompletedProcess(command, 1, "", "the group could not be listed")
+
+        def marker_read(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            # The markers: young, and for the set this pass would publish.
+            name = command[command.index("--name") + 1]
+            rows = [{"name": name, "type": "TXT", "ttl": 60, "rrdatas": [marker(NOW - 60)]}]
+            return subprocess.CompletedProcess(command, 0, json.dumps(rows), "")
+
+        def phase(deadline: float) -> tuple[bool, str]:
+            clock[0] = 1000.0
+            with (
+                mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"),
+                mock.patch.object(reconciler, "DNS_ZONE", "trustedrouter-com"),
+                mock.patch.object(reconciler, "RECORD", "api.trustedrouter.com."),
+                mock.patch.object(reconciler, "CANONICAL_MIRRORS", [("quillrouter-com", "api.quillrouter.com.")]),
+                mock.patch.object(reconciler, "gcp_enclave_groups",
+                                  return_value={"us-central1": "group-central", "us-east4": "group-east"}),
+                mock.patch.object(reconciler.balancer, "_run", side_effect=group),
+                mock.patch.object(reconciler.balancer, "_sleep", side_effect=advance),
+                mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]),
+                mock.patch.object(reconciler.subprocess, "run", side_effect=marker_read),
+                mock.patch.object(reconciler.time, "sleep", side_effect=advance),
+                mock.patch.object(reconciler, "membership_now", return_value=NOW),
+                contextlib.redirect_stderr(io.StringIO()) as log,
+            ):
+                reconciled = reconciler.reconcile_membership(self.members("central", "east"), None,
+                                                             apply=True, deadline=deadline)
+            return reconciled, log.getvalue()
+
+        for case, deadline in {
+            # One attempt, then a backoff of a second would reach the
+            # deadline: a second is left, and the markers can be read in it.
+            "before a backoff, a second left": 1001.5,
+            "before the first attempt": 999.0,
+        }.items():
+            with self.subTest(case=case):
+                reconciled, log = phase(deadline)
+                self.assertFalse(reconciled, log)
+                for record in self.MEMBERSHIP:
+                    self.assertIn(f"reconcile: ERROR: membership {record} not reconciled: the membership "
+                                  "phase reached its deadline", log)
+                self.assertNotIn("WARNING: membership", log)
+                self.assertNotIn(self.UNREAD, log)
+                self.assertLessEqual(clock[0], deadline if deadline > 1000.0 else 1000.0)
+        # Three attempts that fail, with time to spare: a read that failed.
+        reconciled, log = phase(1100.0)
+        self.assertTrue(reconciled, log)
+        for record in self.MEMBERSHIP:
+            self.assertIn(f"reconcile: WARNING: membership {record} not reconciled ({self.UNREAD}); "
+                          "its marker is 60 s old", log)
+        self.assertNotIn("reached its deadline", log)
+
+    def test_an_unreadable_record_whose_marker_names_another_set_fails_the_pass(self) -> None:
+        # The record's own read fails after the pass knows the set it would
+        # publish. A young marker for that set: the record holds it, and the
+        # next pass tries again. A young marker for another set (here an
+        # instance joined since it was written): the record holds a set this
+        # pass would not publish, and its reader trusts it. That pages now.
+        real = reconciler.current_dns_record
+
+        def unreadable(zone: str, record: str, record_type: str) -> dict | None:
+            if record.startswith("_gateway-vms.") and record_type == "A":
+                raise RuntimeError("gcloud dns record-sets list failed after 3 attempts")
+            return real(zone, record, record_type)
+
+        why = "gcloud dns record-sets list failed after 3 attempts"
+        with mock.patch.object(reconciler, "current_dns_record", side_effect=unreadable):
+            same = run_reconcile(pending=frozenset(),
+                                 initial_txt={name: [marker(NOW - 60)] for name in self.MEMBERSHIP})
+            other = run_reconcile(pending=frozenset(),
+                                  initial_txt={name: [marker(NOW - 60, (CENTRAL,))] for name in self.MEMBERSHIP})
+
+        self.assertEqual(same.code, 0, same.log)
+        self.assertIsNone(self.ALERT.search(same.log), same.log)
+        for record in self.MEMBERSHIP:
+            self.assertIn(f"reconcile: WARNING: membership {record} not reconciled ({why}); "
+                          "its marker is 60 s old, and the next pass tries again", same.log)
+        self.assertEqual(other.code, reconciler.MEMBERSHIP_FAILED_STATUS, other.log)
+        self.assertNotIn("WARNING: membership", other.log)
+        for record in self.MEMBERSHIP:
+            self.assertIn(f"reconcile: membership marker {record} names another set than "
+                          f"['{CENTRAL}', '{EAST}']", other.log)
+            self.assertIn(f"reconcile: ERROR: membership {record} not reconciled: {why}", other.log)
+        self.assertEqual(len(self.ALERT.findall(other.log)), 1, other.log)
+        for result in (same, other):
+            self.assertEqual((result.membership_changes, result.txt_writes), ([], {}))
+            self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
+            self.assertEqual(result.writes["api.quillrouter.com."], [CENTRAL, EAST])
+
+    def test_a_conflict_on_a_membership_write_is_one_change_request_an_attempt(self) -> None:
+        # Three attempts in all, as the runbook says, each one change
+        # request: replace_dns_record's own immediate re-read on a conflict
+        # would make it six.
+        for code in (409, 412):
+            submitted: list[dict] = []
+            slept: list[float] = []
+
+            def submit(zone: str, change: dict) -> None:
+                submitted.append(change)
+                raise self.http_error(code)
+
+            with (
+                self.subTest(code=code),
+                mock.patch.object(reconciler, "current_dns_record", return_value=None),
+                mock.patch.object(reconciler, "submit_dns_change", side_effect=submit),
+                mock.patch.object(reconciler, "_check_pinned_drains"),
+                mock.patch.object(reconciler.time, "sleep", side_effect=slept.append),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(reconciler.MembershipRecordNotWritten),
+            ):
+                reconciler.reconcile_membership_record("trustedrouter-com", self.MEMBERSHIP[0], [CENTRAL, EAST],
+                                                       apply=True)
+            self.assertEqual(len(submitted), reconciler.MEMBERSHIP_RECORD_WRITE_ATTEMPTS)
+            self.assertEqual(slept, [2.0, 4.0])
+        # The canonical writer keeps its one immediate re-read.
+        with (
+            mock.patch.object(reconciler, "current_dns_record", return_value=None),
+            mock.patch.object(reconciler, "submit_dns_change", side_effect=self.http_error(409)) as canonical,
+            mock.patch.object(reconciler, "_check_pinned_drains"),
+            self.assertRaises(urllib.error.HTTPError),
+        ):
+            reconciler.replace_dns_record("trustedrouter-com", self.flat("api.trustedrouter.com.", [CENTRAL]))
+        self.assertEqual(canonical.call_count, 2)
+
+    # A change request's answer, from a real http.client.HTTPResponse over a
+    # socket whose bytes arrive one piece per receive, each after wait().
+    @staticmethod
+    def answer(pieces: list[bytes], wait) -> http.client.HTTPResponse:
+        class Receives(io.RawIOBase):
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer) -> int:  # type: ignore[override]
+                if not pieces:
+                    return 0
+                piece = pieces.pop(0)
+                wait()
+                buffer[:len(piece)] = piece
+                return len(piece)
+
+        class Socket:
+            def makefile(self, *args: object, **kwargs: object) -> io.BufferedReader:
+                return io.BufferedReader(Receives())
+
+        response = http.client.HTTPResponse(Socket())  # type: ignore[arg-type]
+        response.begin()
+        return response
+
+    def change_request(self, urlopen) -> contextlib.ExitStack:
+        """What submit_dns_change needs besides the request: a token, the drains, and `urlopen`."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(
+            reconciler.subprocess, "run", return_value=subprocess.CompletedProcess(["gcloud"], 0, "token\n", "")))
+        stack.enter_context(mock.patch.object(reconciler, "_check_pinned_drains"))
+        stack.enter_context(mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=urlopen))
+        return stack
+
+    @staticmethod
+    def join_the_change_request_worker() -> None:
+        # The worker left behind ends at its next check of the deadline; wait
+        # for it, so that it never reads a clock another test patches.
+        for thread in threading.enumerate():
+            if thread.name == "dns-change-request":
+                thread.join(10)
+
+    def test_a_change_request_whose_answer_trickles_in_ends_at_the_deadline(self) -> None:
+        # Each receive comes well inside urlopen's per-operation timeout, so
+        # only a deadline over the whole request ends it: the headers that
+        # trickle in, or the body. Real time: the answer takes three seconds,
+        # and the phase has half of one left.
+        body = b'{"id": "1"' + b" " * 18 + b"}"
+        header = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+        trickles = {
+            "the headers": [header[i:i + 2] for i in range(0, len(header), 2)] + [body],
+            "the body": [header] + [body[i:i + 1] for i in range(len(body))],
+        }
+        for case, pieces in trickles.items():
+            sent: list[float] = []
+
+            def urlopen(request, timeout, pieces=pieces):
+                sent.append(timeout)
+                return self.answer(list(pieces), lambda: threading.Event().wait(0.1))
+
+            with self.subTest(trickling=case), self.change_request(urlopen):
+                started = time.monotonic()
+                try:
+                    with (
+                        reconciler._calls_until(reconciler.balancer._monotonic() + 0.5),
+                        self.assertRaisesRegex(reconciler.DeadlineExceeded,
+                                               "the membership phase reached its deadline"),
+                    ):
+                        reconciler.submit_dns_change("trustedrouter-com", {"additions": [], "deletions": []})
+                    elapsed = time.monotonic() - started
+                finally:
+                    self.join_the_change_request_worker()
+                self.assertLess(elapsed, 1.5)
+                self.assertEqual(len(sent), 1)
+                self.assertLessEqual(sent[0], 0.5)
+        self.assertIsNone(reconciler._CALL_DEADLINE)
+
+    def test_a_change_request_answer_past_the_deadline_fails_the_membership_by_it(self) -> None:
+        # The same answer on the phase's clock: each receive takes nine
+        # seconds, the phase starts at 80 s with its deadline at 120 s.
+        # Read to its end, the answer would come back at 251 s, past the
+        # job's 180 s timeout, before the canonical names were written.
+        # Bounded, the worker stops at its first receive past the deadline,
+        # the record is not written, and the pass fails on it.
+        clock = [80.0]
+        body = b'{"id":"123456789"}'
+        header = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+
+        def receive() -> None:
+            clock[0] += 9.0
+
+        sent: list[float] = []
+
+        def urlopen(request, timeout):
+            sent.append(timeout)
+            return self.answer([header] + [body[i:i + 1] for i in range(len(body))], receive)
+
+        def lookup(zone: str, record: str, record_type: str) -> None:
+            reconciler._bounded(10)
+            return None
+
+        with (
+            mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"),
+            mock.patch.object(reconciler, "DNS_ZONE", "trustedrouter-com"),
+            mock.patch.object(reconciler, "RECORD", "api.trustedrouter.com."),
+            mock.patch.object(reconciler, "CANONICAL_MIRRORS", [("quillrouter-com", "api.quillrouter.com.")]),
+            mock.patch.object(reconciler, "current_dns_record", side_effect=lookup),
+            mock.patch.object(reconciler, "current_dns_txt", return_value=[]),
+            mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(reconciler.time, "sleep", side_effect=lambda seconds: receive()),
+            self.change_request(urlopen),
+            contextlib.redirect_stderr(io.StringIO()) as log,
+        ):
+            try:
+                reconciled = reconciler.reconcile_membership(self.members("central", "east"), frozenset(),
+                                                             apply=True, deadline=120.0)
+            finally:
+                self.join_the_change_request_worker()
+
+        self.assertFalse(reconciled)
+        self.assertLessEqual(clock[0], 120.0 + 9.0, "read past the deadline")
+        self.assertNotIn("APPLIED membership", log.getvalue())
+        self.assertNotIn("WARNING: membership", log.getvalue())
+        for record in self.MEMBERSHIP:
+            self.assertIn(f"reconcile: ERROR: membership {record} not reconciled: the membership phase "
+                          "reached its deadline", log.getvalue())
+        # One request, given what was left of the phase: ten seconds a receive.
+        self.assertEqual(sent, [10.0])
+
+    def test_a_change_request_under_the_deadline_reads_its_whole_answer(self) -> None:
+        # The bounded request reads the answer as read() did: whole, by its
+        # Content-Length or its chunks, and one cut short is an IncompleteRead.
+        whole = b'{"id": "7", "status": "pending"}'
+        length = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(whole)).encode() + b"\r\n\r\n"
+        chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        answers = {
+            "by its length": [length, whole[:9], whole[9:]],
+            "in chunks": [chunked, b"9\r\n" + whole[:9] + b"\r\n",
+                          f"{len(whole) - 9:x}\r\n".encode() + whole[9:] + b"\r\n", b"0\r\n\r\n"],
+            "without a change ID": [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", b"{}"],
+            "cut short of its length": [b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n", whole[:9]],
+            "cut short of its chunks": [chunked, b"20\r\n" + whole[:9]],
+        }
+        for case, pieces in answers.items():
+            with (
+                self.subTest(answer=case),
+                self.change_request(lambda request, timeout, pieces=pieces: self.answer(list(pieces), lambda: None)),
+                reconciler._calls_until(reconciler.balancer._monotonic() + 30.0),
+            ):
+                def change() -> None:
+                    reconciler.submit_dns_change("trustedrouter-com", {"additions": [], "deletions": []})
+
+                if case.startswith("cut short"):
+                    with self.assertRaises(http.client.IncompleteRead):
+                        change()
+                elif case == "without a change ID":
+                    with self.assertRaisesRegex(RuntimeError, "no change ID"):
+                        change()
+                else:
+                    change()
 
 
 class StrictMembershipEndToEndTests(unittest.TestCase):
