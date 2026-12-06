@@ -25,7 +25,6 @@ type Spec struct {
 }
 
 var specs = [...]Spec{
-	{Provider: "juice", BaseURL: "https://api.tryjuice.ai/v1", MediaOnly: true, SecretEnv: "QUILL_JUICE_SECRET", SecretName: "trustedrouter-juice-api-key", SecretLabel: "Juice design key"},
 	{Provider: "elevenlabs", BaseURL: "https://api.elevenlabs.io/v1", MediaOnly: true, SecretEnv: "QUILL_ELEVENLABS_SECRET", SecretName: "trustedrouter-elevenlabs-api-key", SecretLabel: "ElevenLabs key"},
 	{Provider: "meta", BaseURL: "https://api.meta.ai/v1", SecretEnv: "QUILL_META_SECRET", SecretName: "trustedrouter-meta-api-key", SecretLabel: "Meta key"},
 	{Provider: "system1models", BaseURL: "https://api.system1models.ai/v1", SecretEnv: "QUILL_SYSTEM1MODELS_GLOBAL_SECRET", SecretName: "trustedrouter-system1models-global-api-key", SecretLabel: "System1 Global key"},
@@ -105,6 +104,12 @@ func All() []Spec {
 	return result
 }
 
+// GCP includes providers enabled only on the GCP billing plane. Their keys
+// are not part of AWS bootstrap or the Azure sealed bundle.
+func GCP() []Spec {
+	return append(All(), Spec{Provider: "juice", BaseURL: "https://api.tryjuice.ai/v1", MediaOnly: true, SecretEnv: "QUILL_JUICE_SECRET", SecretName: "trustedrouter-juice-api-key", SecretLabel: "Juice design key"})
+}
+
 // Lookup resolves only an exact canonical provider slug.
 func Lookup(provider string) (Spec, bool) {
 	spec, ok := byProvider[provider]
@@ -117,7 +122,7 @@ func Validate() error {
 	providers := make(map[string]struct{}, len(specs))
 	envs := make(map[string]struct{}, len(specs))
 	names := make(map[string]struct{}, len(specs))
-	for _, spec := range specs {
+	for _, spec := range GCP() {
 		if spec.Provider == "" || spec.BaseURL == "" || spec.SecretEnv == "" || spec.SecretName == "" || spec.SecretLabel == "" {
 			return fmt.Errorf("direct providers: malformed provider spec")
 		}
