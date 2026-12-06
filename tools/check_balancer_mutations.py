@@ -6,7 +6,13 @@ Usage: python3 tools/check_balancer_mutations.py [name ...]
 Each mutation is (name, file, exact original fragment, replacement, test). The
 test is run on the untouched copy first (it must pass), then on the mutant (it
 must fail), then on the restored copy. A mutant that does not compile or that
-times out is build-broken, not killed. The checkout is never altered.
+times out is build-broken, not killed. So is one whose code cannot run as
+written: a name it uses is not defined, a call does not fit its function, a
+module has no such attribute, an import fails (in Python, seen as raised in
+the copy's code even where that code catches it: run_gate), or a command is
+not found (in a shell script's output), where the test did not do so before.
+Each kill says how its test failed: on an assertion, or on an error, and
+which. The checkout is never altered.
 
 Tests are named `<suite>:<Class.method>` (or `<suite>:<Class>`), or just the
 suite for the shell one, or `go:<package>:<TestName>` for a Go test of
@@ -62,6 +68,9 @@ T_ALIASES = "tools/test_sync_route53_api_aliases.py"
 T_AUTOSCALER = "tools/tests/test-gcp-mig-autoscaler.sh"
 T_TRUST = "tools/test_write_trust_artifacts.py"
 T_RECOVER = "tools/test_recover_gcp_region.py"
+# This harness, and its own tests: what counts as a kill (review, round 11).
+CHECKER = "tools/check_balancer_mutations.py"
+T_CHECKER = "tools/test_check_balancer_mutations.py"
 T_DNS = "tools/test_reconcile_enclave_dns.py"
 HEALTH = "enclave-go/cmd/enclave/shutdown.go"
 HTTPIO = "enclave-go/cmd/enclave/http_io.go"
@@ -200,8 +209,8 @@ MUTATIONS = [
      "        if False:",
      f"{T_RECONCILE}:WithdrawnTests.test_p3_backends_must_be_inventory_groups_with_a_readable_capacity"),
     ("P3 an unknown capacity is taken as serving", R,
-     "        elif backend.capacity is None:\n            reasons.append(",
-     "        elif False:\n            reasons.append(",
+     "        elif backend.capacity is None:\n            reasons.append(f\"{backend.region}'s backend has no readable capacity\")\n",
+     "        elif backend.capacity is None:\n            serving.append(backend)\n",
      f"{T_RECONCILE}:WithdrawnTests.test_p3_backends_must_be_inventory_groups_with_a_readable_capacity"),
     ("P3 a drained region that is still a target is accepted", R,
      "            if backend.capacity != 0:\n                inconsistent = True",
@@ -803,7 +812,7 @@ MUTATIONS = [
      '    except balancer.MembershipAbsent as exc:\n'
      '        raise NoMembership(_text(exc)) from None',
      '    except balancer.MembershipAbsent as exc:\n'
-     '        return balancer.Membership(None, frozenset())',
+     '        return balancer.Membership(None, frozenset(), "only")',
      f"{T_SYNC}:BalancerInTheSourceTests.test_without_a_current_membership_the_balancer_alone_is_refused"),
     ('a handover that cannot be used is taken for a missing one', SYNC,
      '    except ValueError as exc:\n'
@@ -1704,7 +1713,7 @@ MUTATIONS = [
     # The backup domains follow the withdrawal -----------------------------------
     ('the withdrawal copies the source', SYNC,
      '        kept = [ip for ip in current if ip != address]\n',
-     '        kept = [ip for ip in published if ip != address]\n',
+     '        kept = [ip for ip in record_ips(listed_source(alias.source, "A") or {}) if ip != address]\n',
      f"{T_SYNC}:WithdrawalTests.test_it_never_adds_an_address_or_copies_the_source"),
     ('the withdrawal changes nothing', SYNC,
      '        if not apply:\n'
@@ -2581,6 +2590,35 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '    return {**row, "ResourceRecords": sorted(',
      '    return {"ResourceRecords": sorted(',
      f"{T_SYNC}:PolicyCopyTests.test_a_deletion_reads_the_values_of_a_record_set_as_a_set"),
+    # What counts as a kill (review, round 11) --------------------------------
+    ("a mutant runs without the watch", CHECKER,
+     '                 "BALANCER_MUTANT_WATCH": json.dumps(spec),\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_name_that_is_not_defined_is_build_broken_even_where_it_is_caught"),
+    ("the processes a test starts run without the watch", CHECKER,
+     '            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": path,\n',
+     '            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_name_that_is_not_defined_is_build_broken_even_where_it_is_caught"),
+    ("a name that is not defined is not written down", CHECKER,
+     '        if not (isinstance(exc, (NameError, ImportError))\n',
+     '        if not (isinstance(exc, ImportError)\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_name_that_is_not_defined_is_build_broken_even_where_it_is_caught"),
+    ("a call that does not fit its function is not written down", CHECKER,
+     '                or (isinstance(exc, TypeError) and calls.search(text))\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_call_that_does_not_fit_its_function_is_build_broken"),
+    ("what the untouched copy raised too is held against the mutant", CHECKER,
+     '    unrunnable = sorted((set(mutant["watched"]) - set(baseline["watched"]))\n',
+     '    unrunnable = sorted(set(mutant["watched"])\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_kill_on_an_assertion_or_on_an_error_its_change_raises_is_a_kill"),
+    ("a command not found is a kill", CHECKER,
+     '                        | (set(mutant["shell"]) - set(baseline["shell"])))\n',
+     '                        )\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_command_not_found_is_build_broken"),
+    ("a kill does not say how its test failed", CHECKER,
+     '        how = ("an assertion" if failures and not errors else "an error" if errors and not failures\n',
+     '        how = ("an error" if failures and not errors else "an assertion" if errors and not failures\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_kill_on_an_assertion_or_on_an_error_its_change_raises_is_a_kill"),
 ]
 
 
@@ -2802,12 +2840,13 @@ _REFUSED_BY = {
 _TRACE_TOOL = 4
 
 
-def _shape_marks(good: object, answer: object) -> tuple[list, list]:
+def _shape_marks(good: object, answer: object) -> tuple[list, list, list]:
     """What holds a value shape (malformed_answers.value_shapes) of `good`:
     the containers from `answer` down to the value that differs from
     `good` (each holds that value), and, as leaves, that value as it is and,
     if it is text, stripped and unquoted, unless it is a container that
-    holds something."""
+    holds something; and, for each leaf, the value of `good` it stands in
+    for, read the same way (its counterpart)."""
     chain = [answer]
     while (isinstance(good, (dict, list)) and type(good) is type(answer) and len(good) == len(answer)
            and (not isinstance(good, dict) or set(good) == set(answer))):
@@ -2819,20 +2858,40 @@ def _shape_marks(good: object, answer: object) -> tuple[list, list]:
         chain.append(answer)
     containers = [node for node in chain if isinstance(node, (dict, list)) and node]
     leaves = [] if isinstance(chain[-1], (dict, list)) and chain[-1] else [chain[-1]]
-    leaves += [leaf.strip().strip('"') for leaf in leaves if isinstance(leaf, str)]
-    return containers, leaves
+    counterparts = [good] if leaves else []
+    if leaves and isinstance(leaves[0], str):
+        leaves.append(leaves[0].strip().strip('"'))
+        counterparts.append(good.strip().strip('"') if isinstance(good, str) else good)
+    return containers, leaves, counterparts
 
 
-def _payload_marks(text: str) -> tuple[list, list]:
+def _payload_marks(text: str) -> tuple[list, list, list]:
     """What holds a drain payload (malformed_answers.drain_payloads): the
     listing and each of its rows and value lists, and, as leaves, the
     listing's text and each value, as it is and as a drain record is read
-    (stripped, unquoted)."""
+    (stripped, unquoted). A payload is no change of one good answer, so its
+    leaves stand in for no value of one (no counterparts)."""
     listing = json.loads(text)
     rows = [row for row in listing if isinstance(row, dict)] if isinstance(listing, list) else []
     lists = [row["rrdatas"] for row in rows if isinstance(row.get("rrdatas"), list) and row["rrdatas"]]
     values = [value for found in lists for value in found if isinstance(value, str)]
-    return [listing, *rows, *lists], [text, *values, *(value.strip().strip('"') for value in values)]
+    leaves = [text, *values, *(value.strip().strip('"') for value in values)]
+    return [listing, *rows, *lists], leaves, [_NO_COUNTERPART] * len(leaves)
+
+
+# A leaf that stands in for no value of a good answer (_payload_marks).
+_NO_COUNTERPART = object()
+
+
+def _shape_id(answer: object) -> str:
+    """One shape's id: a digest of what it says, so that the same answer
+    made twice (a maker run twice, or two labels for one answer) is one
+    shape (review, round 11)."""
+    try:
+        said = answer if isinstance(answer, str) else json.dumps(answer, sort_keys=True, default=repr)
+    except (TypeError, ValueError, RecursionError):
+        said = repr(answer)
+    return hashlib.sha256(f"{type(answer).__name__}:{said}".encode("utf-8", "backslashreplace")).hexdigest()[:20]
 
 
 def _same(value: object, mark: object) -> bool:
@@ -2885,17 +2944,18 @@ def _held_by(value: object, candidates: list) -> list:
 
 
 def _slot(value: object) -> list | None:
-    """What stands for a value a leaf can be (_shape_marks: anything but a
-    container that holds something), to tell whether two calls held the same
-    one in a parameter: its kind and a digest of its repr. None for any
-    other value."""
-    if isinstance(value, (dict, list, tuple)) and value:
-        return None
+    """What stands for a value a leaf or its counterpart can be (_shape_marks:
+    text, a number, None, or a dict, list or tuple), to tell whether two
+    calls held the same one in a parameter: its kind and a digest of its
+    repr. None for any other value, and for one whose repr is too long to
+    take."""
     if value is not None and not isinstance(value, (str, bytes, int, float, dict, list, tuple)):
         return None
     try:
         shown = repr(value)
     except Exception:  # noqa: BLE001 - a value whose repr fails stands for nothing
+        return None
+    if len(shown) > 100_000:
         return None
     return [type(value).__name__, hashlib.sha256(shown.encode("utf-8", "backslashreplace")).hexdigest()[:20]]
 
@@ -2921,11 +2981,13 @@ def _trace_sweep(spec: dict) -> dict:
 
     The value that makes it a shape, a leaf ("" or [] say), handed as an
     argument of its own, is kept apart with the parameter it was handed in
-    (`leaves`), and every call keeps what each parameter that can hold a
-    leaf held (`slots`): a parameter that holds the same where it was
-    handed no shape, a default or a constant, is no shape handed
-    (_swept_problems). The shape reaches the reader, not only the subtest's
-    label."""
+    and the good value it stands in for (`leaves`), and every call keeps
+    what each parameter that can hold a leaf held (`slots`): a parameter
+    that holds the same where it was handed no shape, a default or a
+    constant, is no shape handed, and nor is one that never holds the good
+    value on a good call: it is not where the reader reads that value
+    (_swept_problems). Each shape is one by what it says (_shape_id). The
+    shape reaches the reader, not only the subtest's label."""
     import contextlib
     import unittest
     import unittest.case
@@ -2950,7 +3012,8 @@ def _trace_sweep(spec: dict) -> dict:
     makers = {(os.path.realpath(root / "tools/malformed_answers.py"), name) for name in _TRACED_MAKERS}
     calls: dict[str, list[dict]] = {reader: [] for reader in spec["readers"]}
     # label -> the marks (_shape_marks, _payload_marks) of each answer made
-    # with that label, each with an id of its own: (id, containers, leaves).
+    # with that label, by what it says (_shape_id): (id, containers, the
+    # leaves, each with its counterpart).
     marks: dict[str, list[tuple[int, list, list]]] = {}
     subtests: list[list[str]] = []
     # (code, reader, record, the candidate shapes of its subtests, its frame)
@@ -2990,10 +3053,15 @@ def _trace_sweep(spec: dict) -> dict:
             if shapes:
                 record["handed"] = sorted({ident for value in arguments.values() for ident in _held_by(value, shapes)})
                 for name, value in arguments.items():
-                    idents = [ident for ident, _containers, leaves in shapes
-                              if any(_same(value, leaf) for leaf in leaves)]
-                    if idents:
-                        record["leaves"][name] = idents
+                    # Each shape whose leaf it is, with what the good call
+                    # holds there instead (None: anything).
+                    matched = sorted({(ident, None if counterpart is _NO_COUNTERPART else tuple(_slot(counterpart) or ()))
+                                      for ident, _containers, leaves in shapes
+                                      for leaf, counterpart in leaves if _same(value, leaf)},
+                                     key=repr)
+                    if matched:
+                        record["leaves"][name] = [[ident, None if held is None else list(held)]
+                                                  for ident, held in matched]
             running.append((code, who, record, shapes, frame))
             if shapes and not record["handed"]:
                 # What it calls returns may hand it the shape: watch every
@@ -3025,9 +3093,9 @@ def _trace_sweep(spec: dict) -> dict:
 
     def take(name: str, frame, made) -> None:
         for label, answer in made:
-            containers, leaves = (_shape_marks(frame.f_locals.get("good"), answer) if name == "value_shapes"
-                                  else _payload_marks(answer))
-            marks.setdefault(label, []).append((sum(map(len, marks.values())), containers, leaves))
+            containers, leaves, counterparts = (_shape_marks(frame.f_locals.get("good"), answer)
+                                                if name == "value_shapes" else _payload_marks(answer))
+            marks.setdefault(label, []).append((_shape_id(answer), containers, list(zip(leaves, counterparts))))
 
     def returned(code, offset, value):
         who = role(code)
@@ -3113,22 +3181,30 @@ def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str
     if not good:
         problems.append(f"{reader}: {test} never has it read a good answer")
     if kind == "shapes":
-        # The shapes it refused, each by its own id: each whose container
-        # reached it, and each whose leaf ("" or [] say) it was handed in a
-        # parameter that never held that value where it was handed no shape:
-        # on a good call, or in a subtest whose shapes it does not make. A
-        # parameter that does (a default, a constant: `prefix=""`, `[]`) was
-        # handed nothing by the sweep (review, round 10). At least two.
-        apart = {(name, tuple(held)) for record in calls for name, held in record["slots"].items()
-                 if not _refused(record, refusal) or (record["traced"] and name not in record["leaves"])}
-        refused: set[int] = set()
+        # The shapes it refused, each by what it says (_shape_id, so a
+        # maker run twice adds none): each whose container reached it, and
+        # each whose leaf ("" or [] say) it was handed in a parameter that
+        # never held that value where it was handed no shape (on a good
+        # call, or in a subtest whose shapes it does not make) and that
+        # held, on a good call, the good value the leaf stands in for. A
+        # parameter that holds the leaf whatever the subtest (a default, a
+        # constant: `prefix=""`, `[]`), or that is not where the reader
+        # reads that value, was handed nothing by the sweep (review, rounds
+        # 10 and 11). At least two.
+        good_held = {(name, tuple(held)) for record in calls if not _refused(record, refusal)
+                     for name, held in record["slots"].items()}
+        apart = good_held | {(name, tuple(held)) for record in calls for name, held in record["slots"].items()
+                             if record["traced"] and name not in record["leaves"]}
+        refused: set[str] = set()
         handed = 0
         for record in calls:
             found = set(record["handed"])
-            for name, idents in record["leaves"].items():
+            for name, matched in record["leaves"].items():
                 held = record["slots"].get(name)
-                if held is not None and (name, tuple(held)) not in apart:
-                    found.update(idents)
+                if held is None or (name, tuple(held)) in apart:
+                    continue
+                found.update(ident for ident, counterpart in matched
+                             if counterpart is None or (name, tuple(counterpart)) in good_held)
             handed += bool(found)
             if _refused(record, refusal):
                 refused |= found
@@ -3233,6 +3309,176 @@ def check_mutations_touch_no_cleanup() -> list[str]:
             if CLEANUP_PATTERN.search(old) or CLEANUP_PATTERN.search(new)]
 
 
+# Every gate of a mutation run runs under this watch (a sitecustomize of the
+# run's own, so the processes a test starts run under it too): each Python
+# exception raised in the copy's code, even one the code catches, that says
+# the code cannot run as written is written down. A mutant whose test fails
+# on one it added never did what it was written to do: it is build-broken,
+# not killed (review, round 11: a mutant that called Membership without its
+# setting, and one that named a list the function does not have, each
+# "killed" only by the error).
+_WATCH_TOOL = 3
+_WATCH = r"""
+import json as _json, os as _os, re as _re, sys as _sys
+
+
+def _watch():
+    spec = _os.environ.get("BALANCER_MUTANT_WATCH")
+    monitoring = getattr(_sys, "monitoring", None)
+    if not spec or monitoring is None:
+        return
+    spec = _json.loads(spec)
+    root, out, tool = spec["root"], spec["out"], spec["tool"]
+    try:
+        monitoring.use_tool_id(tool, "balancer mutation watch")
+    except ValueError:
+        return
+    calls = _re.compile(spec["calls"])
+    attributes = _re.compile(spec["attributes"])
+    ours, seen = {}, set()
+
+    def raised(code, offset, exc):
+        inside = ours.get(code)
+        if inside is None:
+            name = code.co_filename
+            inside = ours[code] = (not name.startswith("<") and _os.path.isabs(name)
+                                   and _os.path.realpath(name).startswith(root))
+        if not inside:
+            return None
+        try:
+            text = str(exc)
+        except Exception:
+            return None
+        if not (isinstance(exc, (NameError, ImportError))
+                or (isinstance(exc, TypeError) and calls.search(text))
+                or (isinstance(exc, AttributeError) and attributes.search(text))):
+            return None
+        line = (type(exc).__name__ + ": " + text).replace("\n", " ")[:300]
+        if line not in seen:
+            seen.add(line)
+            try:
+                with open(out, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+            except OSError:
+                pass
+        return None
+
+    monitoring.register_callback(tool, monitoring.events.RAISE, raised)
+    monitoring.set_events(tool, monitoring.events.RAISE)
+
+
+_watch()
+del _watch
+"""
+# A TypeError of a call that does not fit its function, and an
+# AttributeError of a name a module or class does not have.
+_UNFIT_CALL = (r"missing \d+ required (?:positional|keyword-only) arguments?|takes (?:from \d+ to )?\d+ "
+               r"positional arguments? but \d+ (?:was|were) given|got an unexpected keyword argument|"
+               r"got multiple values for argument|positional-only arguments? passed as keyword")
+_NO_SUCH_ATTRIBUTE = r"^(?:module|type object) '[^']+' has no attribute "
+# What a shell prints for a script that cannot run as written.
+_SHELL_UNRUNNABLE = re.compile(r"command not found|bad substitution|unbound variable")
+
+
+def _unittest_counts(output: str) -> dict[str, int]:
+    """unittest's failures and errors, from its last summary line."""
+    found = re.findall(r"^FAILED \(([^)]*)\)$", output, flags=re.MULTILINE)
+    counts = {"failures": 0, "errors": 0}
+    for part in (found[-1].split(", ") if found else []):
+        key, _, value = part.partition("=")
+        if key in counts and value.isdigit():
+            counts[key] = int(value)
+    return counts
+
+
+def _errors_raised(output: str) -> list[str]:
+    """The kind of exception each of unittest's ERROR reports ends on."""
+    kinds: set[str] = set()
+    lines = output.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith("ERROR: "):
+            continue
+        last = None
+        for later in lines[index + 1:]:
+            if later.startswith(("=" * 70, "-" * 70)) and last is not None:
+                break
+            match = re.match(r"^([A-Za-z_][\w.]*)(?::|$)", later)
+            if match and not later.startswith(("Traceback", "ERROR", "FAIL")):
+                last = match.group(1)
+        if last:
+            kinds.add(last.rsplit(".", 1)[-1])
+    return sorted(kinds)
+
+
+def _shell_unrunnable(output: str) -> set[str]:
+    return {re.sub(r"\bline \d+\b", "line N", line.strip()) for line in output.splitlines()
+            if _SHELL_UNRUNNABLE.search(line)}
+
+
+def run_gate(copy: Path, test: str, scratch: dict[str, Path], watch: Path) -> dict:
+    """Run one test on `copy` under the watch (_WATCH, in `watch`): its result
+    ("survived", "red" or "build-broken"), how a Python suite failed (its
+    unittest failures and errors, and the kinds of the errors), what the
+    watch saw raised, and the shell lines of a script that cannot run."""
+    suite, _, case = test.partition(":")
+    cwd = copy
+    if suite == "go":
+        package, _, name = case.partition(":")
+        command = ["go", "test", "-count=1", "-tags", "cloud_gcp,llm_multi", "-run", f"^{name}$", package]
+        cwd = copy / "enclave-go"
+    elif suite.endswith(".sh"):
+        command = ["/bin/bash", suite]
+    else:
+        command = [sys.executable, suite, *([case] if case else [])]
+    watch.mkdir(exist_ok=True)
+    (watch / "sitecustomize.py").write_text(_WATCH)
+    seen = watch / "raised.txt"
+    seen.unlink(missing_ok=True)
+    spec = {"root": os.path.realpath(copy / "tools") + os.sep, "out": str(seen), "tool": _WATCH_TOOL,
+            "calls": _UNFIT_CALL, "attributes": _NO_SUCH_ATTRIBUTE}
+    path = os.pathsep.join(part for part in (str(watch), os.environ.get("PYTHONPATH", "")) if part)
+    details: dict = {"result": "build-broken", "failures": 0, "errors": 0, "raised": [], "watched": [],
+                     "shell": []}
+    try:
+        completed = subprocess.run(  # noqa: S603 - fixed test command on the copy
+            command, cwd=cwd,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": path,
+                 "BALANCER_MUTANT_WATCH": json.dumps(spec),
+                 **{key: str(value) for key, value in scratch.items()}},
+            capture_output=True, text=True, timeout=600, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return details
+    output = completed.stdout + completed.stderr
+    details.update(_unittest_counts(output))
+    details["raised"] = _errors_raised(output)
+    details["watched"] = sorted(set(seen.read_text(encoding="utf-8").splitlines())) if seen.exists() else []
+    details["shell"] = sorted(_shell_unrunnable(output))
+    if "SyntaxError" in output or "ImportError" in output or "IndentationError" in output:
+        return details
+    if suite == "go" and ("[build failed]" in output or "[setup failed]" in output):
+        return details
+    if suite == "go" and completed.returncode == 0 and "no tests to run" in output:
+        return details
+    details["result"] = "survived" if completed.returncode == 0 else "red"
+    return details
+
+
+def judged(mutant: dict, baseline: dict) -> dict:
+    """A mutant's run against its test's run on the untouched copy: one that
+    raised what says its code cannot run (run_gate), where the test did not,
+    is build-broken whatever its test said; and how a kill failed."""
+    unrunnable = sorted((set(mutant["watched"]) - set(baseline["watched"]))
+                        | (set(mutant["shell"]) - set(baseline["shell"])))
+    result = "build-broken" if unrunnable and mutant["result"] != "build-broken" else mutant["result"]
+    how = None
+    if result == "red":
+        failures, errors = mutant["failures"], mutant["errors"]
+        how = ("an assertion" if failures and not errors else "an error" if errors and not failures
+               else "both" if failures else "its exit status")
+    return {"result": result, "how": how, "raised": mutant["raised"], "unrunnable": unrunnable}
+
+
 def main(names: set[str]) -> int:
     touching = check_mutations_touch_no_cleanup()
     if touching:
@@ -3258,36 +3504,11 @@ def main(names: set[str]) -> int:
         shutil.copytree(ROOT / "trust-page", copy / "trust-page")
         shutil.copytree(ROOT / "enclave-go", copy / "enclave-go",
                         ignore=shutil.ignore_patterns("node_modules", "target"))
-        passing: set[str] = set()
+        watch = Path(directory) / "watch"
+        baselines: dict[str, dict] = {}
 
-        def run(test: str) -> str:
-            suite, _, case = test.partition(":")
-            cwd = copy
-            if suite == "go":
-                package, _, name = case.partition(":")
-                command = ["go", "test", "-count=1", "-tags", "cloud_gcp,llm_multi", "-run", f"^{name}$", package]
-                cwd = copy / "enclave-go"
-            elif suite.endswith(".sh"):
-                command = ["/bin/bash", suite]
-            else:
-                command = [sys.executable, suite, *([case] if case else [])]
-            try:
-                completed = subprocess.run(  # noqa: S603 - fixed test command on the copy
-                    command, cwd=cwd,
-                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
-                         **{key: str(value) for key, value in scratch.items()}},
-                    capture_output=True, text=True, timeout=600, check=False,
-                )
-            except subprocess.TimeoutExpired:
-                return "build-broken"
-            output = completed.stdout + completed.stderr
-            if "SyntaxError" in output or "ImportError" in output or "IndentationError" in output:
-                return "build-broken"
-            if suite == "go" and ("[build failed]" in output or "[setup failed]" in output):
-                return "build-broken"
-            if suite == "go" and completed.returncode == 0 and "no tests to run" in output:
-                return "build-broken"
-            return "survived" if completed.returncode == 0 else "red"
+        def run(test: str) -> dict:
+            return run_gate(copy, test, scratch, watch)
 
         for name, relative, old, new, test in MUTATIONS:
             if names and name not in names:
@@ -3295,29 +3516,34 @@ def main(names: set[str]) -> int:
             path = copy / relative
             original = path.read_text()
             assert original.count(old) == 1, f"{name}: anchor found {original.count(old)} times"
-            if test not in passing:
-                assert run(test) == "survived", f"baseline failed: {name} ({test})"
-                passing.add(test)
+            if test not in baselines:
+                baselines[test] = run(test)
+                assert baselines[test]["result"] == "survived", f"baseline failed: {name} ({test})"
             try:
                 path.write_text(original.replace(old, new))
                 if path.suffix == ".py":
                     compile(path.read_text(), str(path), "exec")
                 elif path.suffix == ".sh":
                     subprocess.run(["/bin/bash", "-n", str(path)], check=True, capture_output=True)
-                result = run(test)
+                verdict = judged(run(test), baselines[test])
             except (SyntaxError, subprocess.CalledProcessError):
-                result = "build-broken"
+                verdict = {"result": "build-broken", "how": None, "raised": [], "unrunnable": ["does not compile"]}
             finally:
                 path.write_text(original)
-            results.append({"mutation": name, "result": result, "gate": test})
+            results.append({"mutation": name, **verdict, "gate": test})
             print(json.dumps(results[-1]), flush=True)
-        for test in sorted(passing):
-            assert run(test) == "survived", f"restore failed: {test}"
+        for test in sorted(baselines):
+            assert run(test)["result"] == "survived", f"restore failed: {test}"
     killed = sum(r["result"] == "red" for r in results)
     print(f"{killed}/{len(results)} mutants killed")
+    hows: dict[str, int] = {}
+    for result in results:
+        if result["result"] == "red":
+            hows[result["how"]] = hows.get(result["how"], 0) + 1
+    print("killed on " + ", ".join(f"{how}: {count}" for how, count in sorted(hows.items())))
     for result in results:
         if result["result"] != "red":
-            print(f"NOT KILLED ({result['result']}): {result['mutation']}")
+            print(f"NOT KILLED ({result['result']}): {result['mutation']} {result['unrunnable']}")
     return 0 if killed == len(results) else 1
 
 

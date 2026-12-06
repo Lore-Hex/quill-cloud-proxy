@@ -1005,6 +1005,7 @@ class MembershipTests(unittest.TestCase):
             ["203.0.113.2", "203.0.113.1"], {"us-east4": "rollout:7"}, now=1000.0, mode="only",
             published={("trustedrouter-com", "api.trustedrouter.com."): ["203.0.113.2", "203.0.113.1"],
                        ("trustedrouter-com", "api.trusted.trustedrouter.com."): []})
+        self.assertTrue(self.path.is_file(), "the membership is written at its own path")
         self.assertEqual(json.loads(self.path.read_text()), {
             "version": 3, "written_at": 1000.0, "mode": "only", "drained": ["us-east4"],
             "published": [

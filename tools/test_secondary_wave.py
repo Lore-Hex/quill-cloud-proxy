@@ -584,9 +584,10 @@ class RecoveryLockTests(unittest.TestCase):
         recovery = (ROOT / "tools/recover-gcp-region.sh").read_text()
         self.assertIn("with_wave_dns_lock update_drain_unlocked", recovery)
         self.assertIn("with_wave_dns_lock reconcile_gcp_dns_unlocked", recovery)
-        # A pass and the copy after it hold the lock together (one handover
-        # file serves the whole wave), and so do the pass and the withdrawal
-        # on the way out of a failed recovery.
+        # A pass and the copy after it hold the lock together (each pass has
+        # a handover file of its own, made for it and removed after its
+        # copy: new_pass_handover), and so do the pass and the withdrawal on
+        # the way out of a failed recovery.
         self.assertIn('with_wave_dns_lock reconcile_gcp_dns_and_sync_backup_dns_unlocked "$@"', recovery)
         self.assertIn("with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true", recovery)
         body = recovery[recovery.index("trap on_exit EXIT"):]

@@ -3721,8 +3721,10 @@ class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
                           ("--set-drain-region", "us-east4", "--regions-only"),
                           ("--clear-drain-region", "us-east4", "--regions-only"),
                           ("--set-balancer-mode", "on")):
+            # A read answers an address, so that one made too early is
+            # seen (below), not a failure of its own.
             with self.subTest(arguments=arguments), base.balancer_address_unread(), \
-                    mock.patch.object(balancer, "address") as read, \
+                    mock.patch.object(balancer, "address", return_value="198.51.100.7") as read, \
                     mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]), \
                     contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as refused:

@@ -20,9 +20,21 @@ And only what reaches the reader itself (round 10): a shape a test's own
 fake makes and drops on the way (json.dumps(shape), and then "{}"), a
 default or a constant argument that happens to equal a shape's value ("",
 []), and a single shape handed are refused too.
+
+And a shape is one by what it says (round 11): the same shapes made twice
+are no more shapes, and a constant that equals every shape's value is no
+shape handed even when every shape is text (a blank one and an empty one
+alike): the parameter that holds the value on a good call is the one the
+reader reads it in.
+
+A mutant is killed only by a test that fails on what it changed (round 11):
+one whose code cannot run as written (a name it uses is not defined, a call
+that does not fit its function, even where the code catches what that
+raises, or a command not found) is build-broken (MutantsThatCannotRun).
 """
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import tempfile
@@ -72,6 +84,11 @@ def labelled(raw, prefix=""):
 def first_name(answer, extra):
     """A reader of the first of an answer's names, by the value rule, and extras."""
     return [identity(answer["names"][0]), *extra]
+
+
+def bare(raw):
+    """A reader of a name alone, by the value rule."""
+    return identity(raw)
 '''
 
 TESTS = '''
@@ -215,6 +232,36 @@ class StrictReaderTests(unittest.TestCase):
                 reader.first_name(answer if label == "names empty" else {"names": [" "]}, [])
         self.assertEqual(reader.first_name(LISTED, []), ["a"])
 
+    def test_constant_blank_every_shape_text(self):
+        # Round 11: test_constant_blank over GOOD, whose shapes are all text:
+        # the blank prefix equals the empty shape's value and the blank one's
+        # stripped, in every subtest.
+        for label, _answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.labelled("handcrafted", "")
+        self.assertEqual(reader.labelled("a", "x"), "xa")
+
+    def test_one_shape_made_twice(self):
+        # Round 11: test_one_shape over every shape made twice.
+        for label, answer in value_shapes(LISTED) + value_shapes(LISTED):
+            with self.subTest(answer=label), self.assertRaises((ValueError, IndexError)):
+                reader.first_name(answer if label == "names empty" else {"names": [" "]}, [])
+        self.assertEqual(reader.first_name(LISTED, []), ["a"])
+
+    def test_bare_swept(self):
+        # The value itself, handed as the reader's one argument: each shape
+        # hands it its value, and the good call the good one.
+        for label, answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.bare(answer["name"])
+        self.assertEqual(reader.bare("a"), "a")
+
+    def test_bare_swept_twice(self):
+        for label, answer in value_shapes(GOOD) + value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.bare(answer["name"])
+        self.assertEqual(reader.bare("a"), "a")
+
 
 class OtherTests(unittest.TestCase):
     def test_text(self):
@@ -228,6 +275,7 @@ GATE = "tools/test_fake.py:StrictReaderTests"
 NAME_OF, MARKER, TEXT_OF = "tools/fake_reader.py:name_of", "tools/fake_reader.py:marker", "tools/fake_reader.py:text_of"
 NAME_BY, LABELLED, FIRST_NAME = ("tools/fake_reader.py:name_by", "tools/fake_reader.py:labelled",
                                  "tools/fake_reader.py:first_name")
+BARE = "tools/fake_reader.py:bare"
 
 
 class SweptMeansRun(unittest.TestCase):
@@ -304,6 +352,22 @@ class SweptMeansRun(unittest.TestCase):
     def test_one_shape_handed_is_not_a_sweep(self) -> None:
         self.assert_refused(self.problems(FIRST_NAME, "shapes", "StrictReaderTests.test_one_shape"),
                             "two at least (")
+        # Round 11: nor is it with every shape made twice. Each copy was a
+        # shape of its own before.
+        self.assert_refused(self.problems(FIRST_NAME, "shapes", "StrictReaderTests.test_one_shape_made_twice"),
+                            "two at least (")
+
+    def test_a_constant_that_equals_every_text_shapes_value_is_no_shape_handed(self) -> None:
+        # Round 11: every shape of GOOD is text, so the blank prefix equals a
+        # value of each, in every subtest, and no subtest held anything
+        # else there. On the good call it holds "x", not the good value "a":
+        # the reader does not read the name there.
+        self.assert_refused(self.problems(LABELLED, "shapes", "StrictReaderTests.test_constant_blank_every_shape_text"),
+                            "never has it refuse an answer a value shape maker made")
+        # The value handed where the reader reads it still is a shape handed,
+        # once a shape however often it is made.
+        self.assertEqual(self.problems(BARE, "shapes", "StrictReaderTests.test_bare_swept"), [])
+        self.assertEqual(self.problems(BARE, "shapes", "StrictReaderTests.test_bare_swept_twice"), [])
 
     def test_a_test_that_never_calls_the_reader_does_not_sweep_it(self) -> None:
         self.assert_refused(self.problems(MARKER, "shapes", "StrictReaderTests.test_swept",
@@ -424,6 +488,147 @@ class OneTestCutOffFromItsReader(unittest.TestCase):
         # It refuses by answering False (malformed_answers.REFUSALS): without
         # that, each False would be a good answer read.
         self.assertEqual(self.problems(root, (reader,), refusals={}), [])
+
+
+MODULE = """
+import helper
+
+
+def total(values):
+    try:
+        return sum(values)
+    except Exception:  # what a total of anything else is
+        return None
+
+
+def parse(text):
+    return int(text)
+
+
+def scaled(values):
+    return helper.times(total(values), 2)
+
+
+def probed():
+    try:
+        undefined_on_purpose  # noqa: F821 - a NameError its own code catches
+    except NameError:
+        return True
+"""
+
+HELPER = """
+def times(value, factor):
+    return value * factor
+"""
+
+MODULE_TESTS = """
+import unittest
+
+import mod
+
+
+class ModTests(unittest.TestCase):
+    def test_total(self):
+        self.assertTrue(mod.probed())
+        self.assertEqual(mod.total([1, 2]), 3)
+
+    def test_parse(self):
+        self.assertEqual(mod.parse("7"), 7)
+
+    def test_scaled(self):
+        self.assertEqual(mod.scaled([1, 2]), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""
+
+SCRIPT = """#!/bin/bash
+set -euo pipefail
+double() { echo $(( $1 * 2 )); }
+[ "$(double 3)" = 6 ] || { echo "wrong"; exit 1; }
+echo ok
+"""
+
+
+class MutantsThatCannotRun(unittest.TestCase):
+    """run_gate and judged on a small tree of their own, with one mutant at a
+    time: a kill is a test that fails on what the mutant changed; a mutant
+    whose code cannot run as written is build-broken, whatever its test
+    says (review, round 11)."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="mutants-that-cannot-run-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.copy = self.root / "repo"
+        tools = self.copy / "tools"
+        tools.mkdir(parents=True)
+        (tools / "mod.py").write_text(MODULE)
+        (tools / "helper.py").write_text(HELPER)
+        (tools / "test_mod.py").write_text(MODULE_TESTS)
+        (tools / "double.sh").write_text(SCRIPT)
+        self.scratch = {"TMPDIR": self.root / "tmp", "RUNNER_TEMP": self.root / "runner-temp"}
+        for folder in self.scratch.values():
+            folder.mkdir()
+        # Run as a mutation run's gate, this process has a watch of its own
+        # on its path: run_gate must put its own there.
+        saved = {key: os.environ.pop(key) for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH") if key in os.environ}
+        self.addCleanup(os.environ.update, saved)
+
+    def verdict(self, test: str, relative: str, old: str, new: str) -> dict:
+        path = self.copy / relative
+        original = path.read_text()
+        baseline = checker.run_gate(self.copy, test, self.scratch, self.root / "watch")
+        self.assertEqual(baseline["result"], "survived", baseline)
+        self.assertEqual(original.count(old), 1)
+        path.write_text(original.replace(old, new))
+        try:
+            return checker.judged(checker.run_gate(self.copy, test, self.scratch, self.root / "watch"), baseline)
+        finally:
+            path.write_text(original)
+
+    def test_a_name_that_is_not_defined_is_build_broken_even_where_it_is_caught(self) -> None:
+        # The code catches the NameError and answers None, so the test fails
+        # on its assertion: before, a kill.
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_total", "tools/mod.py",
+                               "        return sum(values)\n", "        return sum(valuez)\n")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        self.assertEqual(verdict["unrunnable"], ["NameError: name 'valuez' is not defined"])
+
+    def test_a_call_that_does_not_fit_its_function_is_build_broken(self) -> None:
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_scaled", "tools/mod.py",
+                               "helper.times(total(values), 2)", "helper.times(total(values))")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        self.assertEqual(len(verdict["unrunnable"]), 1, verdict)
+        self.assertIn("TypeError: ", verdict["unrunnable"][0])
+        self.assertIn("missing 1 required positional argument", verdict["unrunnable"][0])
+
+    def test_a_kill_on_an_assertion_or_on_an_error_its_change_raises_is_a_kill(self) -> None:
+        # And the NameError the code itself catches on every run (probed)
+        # is not held against the mutant.
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_total", "tools/mod.py",
+                               "        return sum(values)\n", "        return sum(values) + 1\n")
+        self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "an assertion", []))
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_parse", "tools/mod.py",
+                               "    return int(text)\n", '    return int(text + "x")\n')
+        self.assertEqual((verdict["result"], verdict["how"], verdict["raised"], verdict["unrunnable"]),
+                         ("red", "an error", ["ValueError"], []))
+
+    def test_a_command_not_found_is_build_broken(self) -> None:
+        verdict = self.verdict("tools/double.sh", "tools/double.sh", '"$(double 3)"', '"$(dbl 3)"')
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        self.assertEqual(len(verdict["unrunnable"]), 1, verdict)
+        self.assertIn("command not found", verdict["unrunnable"][0])
+        verdict = self.verdict("tools/double.sh", "tools/double.sh", "$(( $1 * 2 ))", "$(( $1 * 3 ))")
+        self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "its exit status", []))
+
+    def test_every_gate_runs_under_the_watch_in_a_mutation_run(self) -> None:
+        # main() judges every mutant through run_gate and judged.
+        source = Path(checker.__file__).read_text()
+        main = source[source.index("def main(names"):]
+        self.assertIn("run_gate(copy, test, scratch, watch)", main)
+        self.assertIn("judged(run(test), baselines[test])", main)
+        self.assertNotIn("subprocess.run(  # noqa: S603", main)
 
 
 if __name__ == "__main__":
