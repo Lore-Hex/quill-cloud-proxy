@@ -882,11 +882,15 @@ class BeforeTheAddressIsKnownTests(unittest.TestCase):
         self.assertIn(VM_B, "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__)))
 
     def test_a_second_run_in_the_process_starts_knowing_nothing(self) -> None:
-        # An earlier run's view, one that redacts nothing, does not stand in
-        # for this run's: main() starts unknown.
+        # An earlier run's view, one that redacts nothing, and the address an
+        # earlier --withdrawal-only read, another one, do not stand in for
+        # this run's: main() starts unknown.
         SYNC._VIEW.clear()
         SYNC._VIEW.append(SYNC.BalancerView(None, True))
         self.addCleanup(SYNC._VIEW.clear)
+        SYNC._WITHDRAWAL_ADDRESS.clear()
+        SYNC._WITHDRAWAL_ADDRESS.append(VM_A)
+        self.addCleanup(SYNC._WITHDRAWAL_ADDRESS.clear)
         fleet = Fleet(MIXED, once={ADDRESS_READ: RuntimeError(self.QUOTED)})
         outcome, out, err = copy(fleet, "--apply", sleep=KeyboardInterrupt(), fresh=False)
         self.assertEqual(fleet.reads(ADDRESS_READ), 1)  # this run's own read
@@ -907,6 +911,120 @@ class BeforeTheAddressIsKnownTests(unittest.TestCase):
                 self.assertIn("<address>", err)
                 self.assertNotIn(LB, out + err)
                 self.assertEqual(fleet.commands, [])  # refused before anything is read
+
+
+def interrupted_in_a_handler(address: str) -> KeyboardInterrupt:
+    """A cancellation raised inside one of the check's own handlers, as
+    traceback's are while a __str__ that failed is handled: chained to what
+    it handled, here an error that quotes the address."""
+    interrupt = KeyboardInterrupt()
+    interrupt.__context__ = RuntimeError(f"str() failed for {address}")
+    return interrupt
+
+
+# What the check of a stopped run can fail with.
+FAILURES_OF_THE_CHECK = {
+    "an interrupt": lambda address: KeyboardInterrupt(),
+    "an interrupt in a handler": interrupted_in_a_handler,
+    "an error": lambda address: RuntimeError("the check failed"),
+}
+
+
+@contextlib.contextmanager
+def check_fails(at: str, failure: BaseException, module=SYNC):
+    """The check of what stops a run fails with `failure`: its formatting of
+    the stopped failure ("the failure"), of the replacement made for it ("its
+    replacement"), or its redaction of a traceback ("the redaction"). Yields
+    a list that holds True once it has failed."""
+    failed: list[bool] = []
+    printed, redact = module._printed, module._redact
+    calls = {"count": 0}
+
+    def formats(exc: BaseException) -> str:
+        calls["count"] += 1
+        if (at, calls["count"]) in (("the failure", 1), ("its replacement", 2)):
+            failed.append(True)
+            raise failure
+        return printed(exc)
+
+    def redacts(text: str, address: str | None) -> str:
+        if at == "the redaction" and "Traceback (most recent call last)" in text:
+            failed.append(True)
+            raise failure
+        return redact(text, address)
+
+    with mock.patch.object(module, "_printed", side_effect=formats), \
+            mock.patch.object(module, "_redact", side_effect=redacts):
+        yield failed
+
+
+class AFailedCheckPrintsNoAddressTests(unittest.TestCase):
+    """main() checks what stops a run for the address by formatting its
+    traceback (_printed) and redacting that (_redact). The check runs with
+    nothing being handled, and a cancellation or an error that it raises is
+    not what main() raises: one of the stopped failure's broad kind, that
+    carries nothing, is (value_free)."""
+
+    QUOTED = BeforeTheAddressIsKnownTests.QUOTED
+    REFUSED = f"aws route53 change-resource-record-sets failed with exit 254: {LB} was refused"
+
+    def stopped_runs(self) -> dict[str, object]:
+        """How each run is stopped, by a failure that names the address:
+        the fleet, the arguments, standard error, and what stops it."""
+        return {
+            # The copy, with the address read: a write is refused, quoting it.
+            "a refused copy": lambda then: (
+                Fleet(MIXED, sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups={"api.allyrouter.com.": [VM_A]},
+                      always={ALLY_WRITE: RuntimeError(self.REFUSED)}),
+                ("--apply",), None),
+            # The copy, with the address unreadable, cancelled while it says so.
+            "a copy cancelled while it reports": lambda then: (
+                Fleet(MIXED, address=RuntimeError("gcloud compute addresses failed with exit 1"),
+                      sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups={"api.allyrouter.com.": [VM_A]},
+                      always={ALLY_WRITE: RuntimeError(self.REFUSED)}),
+                ("--apply",), CancelledWhileReporting(then, SYNC.ADDRESS_UNREAD)),
+            # --withdrawal-only, cancelled while it says it could not read it.
+            "--withdrawal-only cancelled while it reports": lambda then: (
+                Fleet(MIXED, always={ADDRESS_READ: RuntimeError(self.QUOTED)}),
+                ("--apply", "--withdrawal-only"), CancelledWhileReporting(then, SYNC.ADDRESS_UNREAD)),
+        }
+
+    def test_a_cancellation_or_an_error_in_the_check_prints_no_address(self) -> None:
+        for run, world_of in self.stopped_runs().items():
+            stops = (RuntimeError,) if run == "a refused copy" else (KeyboardInterrupt, SystemExit)
+            for stop in stops:
+                for at in ("the failure", "its replacement", "the redaction"):
+                    for kind, failure_of in FAILURES_OF_THE_CHECK.items():
+                        with self.subTest(run=run, stop=stop.__name__, at=at, failure=kind):
+                            failure = failure_of(LB)
+                            then = SystemExit(2) if stop is SystemExit else stop()
+                            fleet, arguments, stderr = world_of(then)
+                            with check_fails(at, failure) as failed:
+                                outcome, out, err = copy(fleet, *arguments, stderr=stderr)
+                            self.assertTrue(failed)
+                            printed = "".join(traceback.format_exception(type(outcome), outcome,
+                                                                         outcome.__traceback__))
+                            self.assertNotIn(LB, printed + out + err)
+                            self.assertNotIn("the check failed", printed)
+                            expected = KeyboardInterrupt if isinstance(failure, KeyboardInterrupt) else stop
+                            self.assertIs(type(outcome), expected)
+                            if expected is SystemExit:
+                                self.assertEqual(outcome.code, 2)  # its status is kept
+                            if expected is RuntimeError:
+                                self.assertEqual(str(outcome), SYNC.UNCHECKED_FAILURE)
+
+    def test_an_exit_whose_message_could_not_be_checked_fails_the_run_saying_so(self) -> None:
+        for code, kept in ((None, None), (3, 3), (f"[FAIL] {LB} refused", SYNC.UNCHECKED_FAILURE)):
+            with self.subTest(code=type(code).__name__):
+                exit_ = SystemExit(code)
+                replaced = SYNC.value_free(exit_, RuntimeError("the check failed"))
+                self.assertIs(type(replaced), SystemExit)
+                self.assertEqual(replaced.code, kept)
+                self.assertIsNot(replaced, exit_)
+        self.assertIs(type(SYNC.value_free(ValueError(LB), KeyboardInterrupt())), KeyboardInterrupt)
+        self.assertIs(type(SYNC.value_free(KeyboardInterrupt(LB), RuntimeError(LB))), KeyboardInterrupt)
+        self.assertEqual(str(SYNC.value_free(KeyboardInterrupt(LB), RuntimeError(LB))), "")
+        self.assertEqual(str(SYNC.value_free(ValueError(LB), RuntimeError(LB))), SYNC.UNCHECKED_FAILURE)
 
 
 class OffNeverPrintsTheBalancerTests(unittest.TestCase):

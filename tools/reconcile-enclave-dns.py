@@ -91,7 +91,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Iterator, NamedTuple, NoReturn
+from typing import Iterator, NamedTuple, NoReturn, TypeVar
 
 import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
@@ -178,35 +178,46 @@ def canonical_excluded_regions() -> set[str]:
     return EXCLUDE_CANONICAL_REGIONS | GCP_ENCLAVE_PENDING_REGIONS
 
 
+_Number = TypeVar("_Number", int, float)
+
+
+def _setting(name: str, default: str, kind: type[_Number]) -> _Number:
+    """The environment's `name` as `kind`, int or float, or `default`.
+
+    Refused naming the setting alone: the value could be anything, an
+    address included, and this runs at import, before main() redacts what is
+    raised. The refusal is raised out of the handler, so nothing is chained
+    to it either.
+    """
+    text = os.environ.get(name, default)
+    try:
+        return kind(text)
+    except ValueError:
+        pass
+    raise ValueError(f"{name} must be {'an integer' if kind is int else 'a number'}")
+
+
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
 DNS_ZONE = os.environ.get("QUILL_DNS_ZONE", "quillrouter-com")
 API_HOST = os.environ.get("QUILL_API_HOST", "api.quillrouter.com")
 RECORD = API_HOST.rstrip(".") + "."
-TTL = int(os.environ.get("QUILL_DNS_TTL", "60"))
+TTL = _setting("QUILL_DNS_TTL", "60", int)
 # Independent of the enclave/billing rollout. All writers must use the same
 # value; unset/0 preserves the existing flat canonical answer.
 CANONICAL_GEO = os.environ.get("QUILL_CANONICAL_GEO", "0") == "1"
 GEO_HEALTH_CHECK = os.environ.get("QUILL_GEO_HEALTH_CHECK", "").strip()
-GCLOUD_ATTEMPTS = int(os.environ.get("QUILL_GCLOUD_ATTEMPTS", "3"))
-GCLOUD_TIMEOUT_SECONDS = float(os.environ.get("QUILL_GCLOUD_TIMEOUT_SECONDS", "10"))
-ATTESTATION_SAMPLES = int(os.environ.get("QUILL_ATTESTATION_SAMPLES", "1"))
-ATTESTATION_TIMEOUT_SECONDS = float(
-    os.environ.get("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30")
-)
+GCLOUD_ATTEMPTS = _setting("QUILL_GCLOUD_ATTEMPTS", "3", int)
+GCLOUD_TIMEOUT_SECONDS = _setting("QUILL_GCLOUD_TIMEOUT_SECONDS", "10", float)
+ATTESTATION_SAMPLES = _setting("QUILL_ATTESTATION_SAMPLES", "1", int)
+ATTESTATION_TIMEOUT_SECONDS = _setting("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30", float)
 RECONCILE_LOCK_BUCKET = os.environ.get("QUILL_RECONCILE_LOCK_BUCKET", "").strip()
 RECONCILE_LOCK_OBJECT = os.environ.get(
     "QUILL_RECONCILE_LOCK_OBJECT",
     "enclave-dns-reconciler/singleflight.json",
 ).strip()
-RECONCILE_LOCK_LEASE_SECONDS = float(
-    os.environ.get("QUILL_RECONCILE_LOCK_LEASE_SECONDS", "240")
-)
-RECONCILE_MIN_INTERVAL_SECONDS = float(
-    os.environ.get("QUILL_RECONCILE_MIN_INTERVAL_SECONDS", "90")
-)
-RECONCILE_FAILURE_COOLDOWN_SECONDS = float(
-    os.environ.get("QUILL_RECONCILE_FAILURE_COOLDOWN_SECONDS", "30")
-)
+RECONCILE_LOCK_LEASE_SECONDS = _setting("QUILL_RECONCILE_LOCK_LEASE_SECONDS", "240", float)
+RECONCILE_MIN_INTERVAL_SECONDS = _setting("QUILL_RECONCILE_MIN_INTERVAL_SECONDS", "90", float)
+RECONCILE_FAILURE_COOLDOWN_SECONDS = _setting("QUILL_RECONCILE_FAILURE_COOLDOWN_SECONDS", "30", float)
 _METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/"
     "service-accounts/default/token"
@@ -269,13 +280,13 @@ ENCLAVE_TAG = os.environ.get("QUILL_ENCLAVE_TAG", "quill-enclave")
 # Never let DNS drop below this many healthy backends. If a reconcile finds
 # fewer (e.g. a probe-side network blip), it refuses to shrink the record —
 # stale-but-serving beats blanking the API.
-MIN_HEALTHY = int(os.environ.get("QUILL_MIN_HEALTHY", "2"))
+MIN_HEALTHY = _setting("QUILL_MIN_HEALTHY", "2", int)
 # Per-REGION floor for the region-pinned retry hostnames. Each region has only 2
 # VMs, so the canonical floor of 2 is wrong here (a region at 1 healthy should
 # publish that 1, not freeze on a dead pair). Default 1 = publish whatever is
 # healthy, never blank (0 healthy is skipped). Raise it to refuse shrinking a
 # regional record below N.
-MIN_HEALTHY_REGIONAL = int(os.environ.get("QUILL_MIN_HEALTHY_REGIONAL", "1"))
+MIN_HEALTHY_REGIONAL = _setting("QUILL_MIN_HEALTHY_REGIONAL", "1", int)
 VERIFIER = Path(__file__).parent / "verify-attestation.py"
 # Artifact Registry repo holding the enclave image. The reconciler also accepts
 # a short window of recent gcp-release-* digests from here. That covers both
@@ -286,7 +297,7 @@ AR_IMAGE = os.environ.get(
     "QUILL_AR_IMAGE",
     "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi",
 )
-ACCEPT_RECENT_RELEASE_DIGESTS = int(os.environ.get("QUILL_ACCEPT_RECENT_RELEASE_DIGESTS", "4"))
+ACCEPT_RECENT_RELEASE_DIGESTS = _setting("QUILL_ACCEPT_RECENT_RELEASE_DIGESTS", "4", int)
 # Per-region retry hostnames. Each enclave only whitelists its OWN region's
 # regional SNI (a us VM rejects api-us-east4.* with a TLS alert), so these MUST
 # resolve to ONLY that region's VMs — not the canonical all-region set. When
@@ -324,7 +335,7 @@ DRAIN_RECORD = os.environ.get(
     "QUILL_DRAIN_RECORD",
     f"_rollout-drain.{API_HOST.rstrip('.')}.",
 )
-DRAIN_TTL = int(os.environ.get("QUILL_DRAIN_TTL", "30"))
+DRAIN_TTL = _setting("QUILL_DRAIN_TTL", "30", int)
 _REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
 _DRAIN_VERSION = "v2"
 _LEGACY_DRAIN_VERSION = "v1"
@@ -341,9 +352,7 @@ BALANCER_MODES = balancer.MODES
 # handing that region new connections. Measured on 2026-12-04: new
 # connections stopped within 69 s of the write beginning, the write itself
 # taking 38 s (docs/runbooks/gateway-balancer.md).
-BALANCER_DRAIN_SETTLE_SECONDS = float(
-    os.environ.get("QUILL_BALANCER_DRAIN_SETTLE_SECONDS", "90")
-)
+BALANCER_DRAIN_SETTLE_SECONDS = _setting("QUILL_BALANCER_DRAIN_SETTLE_SECONDS", "90", float)
 # Exit status of a pass that found the balancer taking a caller's own PROXY
 # line for its own. Distinct so a job log and a rollout step show it apart.
 BALANCER_EMERGENCY_STATUS = 3
@@ -3385,22 +3394,69 @@ def _without_the_address(run):
     without_address does the same for the copy. main() runs the whole run
     through it, the lease included, with the address unknown until it is
     read: any address in what is printed before then is redacted.
+
+    The check (_printable) runs after the handler is left, with nothing
+    being handled: what it raises, a cancellation while it formats the
+    traceback say, has nothing chained to it. Even so, that is not raised:
+    a failure of the stopped run's kind that carries nothing of either is
+    (_value_free).
     """
     try:
         return run()
     except BaseException as exc:
-        printed = _printed(exc)
-        if _redacted(printed) == printed:
-            raise
-        text = _text(exc)
-        message = _redacted(text)
-        try:
-            replacement = type(exc)(message) if message != text else type(exc)(*exc.args)
-        except Exception:  # noqa: BLE001 - a kind made from other arguments
-            replacement = RuntimeError(message)
-        if _redacted(_printed(replacement)) != _printed(replacement):
-            replacement = RuntimeError(message)
-        raise replacement.with_traceback(exc.__traceback__) from None
+        stopped = exc
+    failed: BaseException | None = None
+    try:
+        raised = _printable(stopped)
+    except BaseException as exc:  # noqa: BLE001 - a cancellation of the check too
+        failed = exc
+    if failed is not None:
+        raise _value_free(stopped, failed) from None
+    if raised is stopped:
+        raise stopped
+    raise raised from None
+
+
+def _printable(exc: BaseException) -> BaseException:
+    """`exc` if nothing Python prints for it names the address; otherwise one
+    of its kind with the message redacted and the same frames, to be raised
+    from None: made from its own arguments when only what is chained to it
+    names the address, a RuntimeError of the redacted message when its kind
+    cannot be made from one or still names it."""
+    printed = _printed(exc)
+    if _redacted(printed) == printed:
+        return exc
+    text = _text(exc)
+    message = _redacted(text)
+    try:
+        replacement = type(exc)(message) if message != text else type(exc)(*exc.args)
+    except Exception:  # noqa: BLE001 - a kind made from other arguments
+        replacement = RuntimeError(message)
+    if _redacted(_printed(replacement)) != _printed(replacement):
+        replacement = RuntimeError(message)
+    return replacement.with_traceback(exc.__traceback__)
+
+
+# What _without_the_address raises in place of a failure it could not check
+# for the balancer's address: this, and nothing of the failure.
+UNCHECKED_FAILURE = ("the run failed, and its failure could not be checked for the balancer's address, "
+                     "so nothing more of it is printed")
+
+
+def _value_free(exc: BaseException, failed: BaseException) -> BaseException:
+    """What _without_the_address raises when checking `exc` raised `failed`:
+    a failure of `exc`'s broad kind that carries nothing of either. A
+    cancellation, of the run or of the check, stays a KeyboardInterrupt; an
+    exit keeps its status (1, with this said, for an exit with a message); a
+    DrainsChangedError stays one, so that main() still tells it; anything
+    else is a RuntimeError that says only this."""
+    if isinstance(failed, KeyboardInterrupt) or isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt()
+    if isinstance(exc, SystemExit):
+        return SystemExit(exc.code if exc.code is None or isinstance(exc.code, int) else UNCHECKED_FAILURE)
+    if isinstance(exc, DrainsChangedError):
+        return DrainsChangedError(UNCHECKED_FAILURE)
+    return RuntimeError(UNCHECKED_FAILURE)
 
 
 # When main() began this run (balancer._monotonic), the lease's acquisition

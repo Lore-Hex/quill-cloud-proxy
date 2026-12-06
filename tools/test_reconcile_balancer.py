@@ -2419,11 +2419,14 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                 except ValueError:
                     raise failure
 
-            with self.subTest(readable=readable), address_as_read(readable), \
-                    self.assertRaises(RuntimeError) as error:
-                reconciler._without_the_address(run)
-            self.assertIs(error.exception, failure)
-            self.assertIs(error.exception.__context__, cause)
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(run)
+                self.assertIs(error.exception, failure)
+                self.assertIs(error.exception.__context__, cause)
+                # Its chain is printed with it, as Python would print it.
+                self.assertFalse(error.exception.__suppress_context__)
+                self.assertIn("the zone answered 503", printed(error.exception))
 
     def test_a_kind_that_cannot_be_made_from_a_message_is_raised_as_a_runtime_error(self) -> None:
         for readable in (True, False):
@@ -2434,12 +2437,12 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
             def run() -> None:
                 raise failure
 
-            with self.subTest(readable=readable), address_as_read(readable), \
-                    self.assertRaises(RuntimeError) as error:
-                reconciler._without_the_address(run)
-            self.assertIs(type(error.exception), RuntimeError)
-            self.assertIn(redacted, str(error.exception))
-            self.assertNotIn(ADDRESS, printed(error.exception))
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(run)
+                self.assertIs(type(error.exception), RuntimeError)
+                self.assertIn(redacted, str(error.exception))
+                self.assertNotIn(ADDRESS, printed(error.exception))
 
     def test_a_replacement_that_still_names_it_is_a_runtime_error(self) -> None:
         class Computed(Exception):
@@ -2450,11 +2453,11 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
             raise Computed("x")
 
         for readable in (True, False):
-            with self.subTest(readable=readable), address_as_read(readable), \
-                    self.assertRaises(RuntimeError) as error:
-                reconciler._without_the_address(run)
-            self.assertIs(type(error.exception), RuntimeError)
-            self.assertNotIn(ADDRESS, printed(error.exception))
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(run)
+                self.assertIs(type(error.exception), RuntimeError)
+                self.assertNotIn(ADDRESS, printed(error.exception))
 
     def test_a_failure_whose_own_text_fails_keeps_its_kind(self) -> None:
         class Unprintable(Exception):
@@ -2468,10 +2471,10 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                 raise Unprintable()
 
         for readable in (True, False):
-            with self.subTest(readable=readable), address_as_read(readable), \
-                    self.assertRaises(Unprintable) as error:
-                reconciler._without_the_address(run)
-            self.assertNotIn(ADDRESS, printed(error.exception))
+            with self.subTest(readable=readable):
+                with address_as_read(readable), self.assertRaises(Unprintable) as error:
+                    reconciler._without_the_address(run)
+                self.assertNotIn(ADDRESS, printed(error.exception))
 
     def test_an_error_cut_short_is_redacted_before_it_is_cut(self) -> None:
         # Cut at 500 characters, an address across the cut would leave its
@@ -2505,6 +2508,28 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                 self.assertNotIn(partial, log.getvalue())
 
 
+def run_as_the_process(*arguments: str, **patches: object) -> tuple[object, str]:
+    """main() as the process runs it: its status, and what it printed.
+    `patches` replace the reconciler's functions (balancer.address for
+    `address`) with side effects."""
+    with contextlib.ExitStack() as stack:
+        # A state in which nothing is redacted, as an earlier run in this
+        # process could leave it: main() must not start in it.
+        stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS", None))
+        stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", False))
+        stack.enter_context(mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]))
+        for name, value in patches.items():
+            target = balancer if name == "address" else reconciler
+            stack.enter_context(mock.patch.object(target, name, side_effect=value))
+        out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        try:
+            code: object = as_the_process(reconciler.main)()
+        except SystemExit as exc:
+            code = exc.code
+    return code, out.getvalue() + err.getvalue()
+
+
 class BeforeTheReadNothingIsKnownTests(unittest.TestCase):
     """Until a run has read the balancer's address, any address could be it:
     what is printed or raised before the read (the lease) and during it is
@@ -2513,23 +2538,7 @@ class BeforeTheReadNothingIsKnownTests(unittest.TestCase):
     QUOTED = f"gcloud compute addresses describe failed after 1 attempts: ERROR: {ADDRESS} timed out"
 
     def as_run(self, *arguments: str, **patches: object) -> tuple[object, str]:
-        """main() as the process runs it: its status, and what it printed."""
-        with contextlib.ExitStack() as stack:
-            # A state in which nothing is redacted, as an earlier run in this
-            # process could leave it: main() must not start in it.
-            stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS", None))
-            stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", False))
-            stack.enter_context(mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]))
-            for name, value in patches.items():
-                target = balancer if name == "address" else reconciler
-                stack.enter_context(mock.patch.object(target, name, side_effect=value))
-            out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            try:
-                code: object = as_the_process(reconciler.main)()
-            except SystemExit as exc:
-                code = exc.code
-        return code, out.getvalue() + err.getvalue()
+        return run_as_the_process(*arguments, **patches)
 
     def test_a_cancellation_during_the_start_read_prints_no_address(self) -> None:
         # GitHub cancels a step with SIGINT, wherever the run is: here while a
@@ -2588,6 +2597,166 @@ class BeforeTheReadNothingIsKnownTests(unittest.TestCase):
         spec.loader.exec_module(fresh)
         self.assertEqual(fresh._shown([ADDRESS, CENTRAL]), "<2 address(es)>")
         self.assertEqual(fresh._redacted(f"rejected {ADDRESS}"), "rejected <address>")
+
+    # Every number read from the environment at import, before main().
+    NUMBER_SETTINGS = {
+        "QUILL_DNS_TTL": int, "QUILL_GCLOUD_ATTEMPTS": int, "QUILL_GCLOUD_TIMEOUT_SECONDS": float,
+        "QUILL_ATTESTATION_SAMPLES": int, "QUILL_ATTESTATION_TIMEOUT_SECONDS": float,
+        "QUILL_RECONCILE_LOCK_LEASE_SECONDS": float, "QUILL_RECONCILE_MIN_INTERVAL_SECONDS": float,
+        "QUILL_RECONCILE_FAILURE_COOLDOWN_SECONDS": float, "QUILL_MIN_HEALTHY": int,
+        "QUILL_MIN_HEALTHY_REGIONAL": int, "QUILL_ACCEPT_RECENT_RELEASE_DIGESTS": int, "QUILL_DRAIN_TTL": int,
+        "QUILL_BALANCER_DRAIN_SETTLE_SECONDS": float,
+    }
+
+    def test_a_setting_that_is_no_number_is_refused_without_its_value(self) -> None:
+        # Read at import, before main() redacts anything: the refusal names
+        # the setting, never its value, which could be an address.
+        for name, kind in self.NUMBER_SETTINGS.items():
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: ADDRESS}):
+                spec = importlib.util.spec_from_file_location("reconcile_enclave_dns_refused", base.SCRIPT)
+                assert spec is not None and spec.loader is not None
+                fresh = importlib.util.module_from_spec(spec)
+                with self.assertRaises(ValueError) as refused:
+                    spec.loader.exec_module(fresh)
+                self.assertNotIn(ADDRESS, printed(refused.exception))
+                self.assertEqual(str(refused.exception),
+                                 f"{name} must be {'an integer' if kind is int else 'a number'}")
+        # As the process prints it. --help reads and changes nothing, should
+        # the setting ever be taken.
+        completed = subprocess.run(  # noqa: S603 - this interpreter, the script under test
+            [sys.executable, str(base.SCRIPT), "--help"], capture_output=True, text=True, timeout=120,
+            check=False, env={**os.environ, "QUILL_DNS_TTL": ADDRESS, "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        self.assertIn("ValueError: QUILL_DNS_TTL must be an integer", completed.stderr)
+        self.assertNotIn(ADDRESS, completed.stdout + completed.stderr)
+
+    def test_every_number_setting_is_read_without_its_value_in_a_refusal(self) -> None:
+        source = base.SCRIPT.read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"\b(?:int|float)\(\s*os\.environ", source))
+        read = dict(re.findall(r'_setting\(\s*"([A-Z_]+)",\s*"[^"]*",\s*(int|float)\)', source))
+        self.assertEqual(read, {name: kind.__name__ for name, kind in self.NUMBER_SETTINGS.items()})
+
+
+def interrupted_in_a_handler(address: str) -> KeyboardInterrupt:
+    """A cancellation raised inside one of the check's own handlers, as
+    traceback's are while a __str__ that failed is handled: chained to what
+    it handled, here an error that quotes the address."""
+    interrupt = KeyboardInterrupt()
+    interrupt.__context__ = RuntimeError(f"str() failed for {address}")
+    return interrupt
+
+
+# What the check of a stopped run can fail with.
+FAILURES_OF_THE_CHECK = {
+    "an interrupt": lambda address: KeyboardInterrupt(),
+    "an interrupt in a handler": interrupted_in_a_handler,
+    "an error": lambda address: RuntimeError("the check failed"),
+}
+
+
+@contextlib.contextmanager
+def check_fails(at: str, failure: BaseException):
+    """The check of what stops a run fails with `failure`: its formatting of
+    the stopped failure ("the failure"), of the replacement made for it ("its
+    replacement"), or its redaction of a traceback ("the redaction"). Yields
+    a list that holds True once it has failed."""
+    failed: list[bool] = []
+    formatted, redacted = reconciler._printed, reconciler._redacted
+    calls = {"count": 0}
+
+    def formats(exc: BaseException) -> str:
+        calls["count"] += 1
+        if (at, calls["count"]) in (("the failure", 1), ("its replacement", 2)):
+            failed.append(True)
+            raise failure
+        return formatted(exc)
+
+    def redacts(text: str) -> str:
+        if at == "the redaction" and "Traceback (most recent call last)" in text:
+            failed.append(True)
+            raise failure
+        return redacted(text)
+
+    with mock.patch.object(reconciler, "_printed", side_effect=formats), \
+            mock.patch.object(reconciler, "_redacted", side_effect=redacts):
+        yield failed
+
+
+class AFailedCheckPrintsNoAddressTests(unittest.TestCase):
+    """_without_the_address checks what stops a run for the address by
+    formatting its traceback (_printed) and redacting that (_redacted). The
+    check runs with nothing being handled, and a cancellation or an error
+    that it raises is not what is raised: one of the stopped failure's broad
+    kind, that carries nothing, is (_value_free)."""
+
+    QUOTED = BeforeTheReadNothingIsKnownTests.QUOTED
+
+    def stopped_by(self, then: BaseException):
+        """The start read, failing with an error that quotes the address and
+        stopped by `then` while that error is handled."""
+        def address(**bounds: object) -> str:
+            try:
+                raise balancer.Unreadable(self.QUOTED)
+            except balancer.Unreadable:
+                raise then
+        return address
+
+    def test_a_cancellation_or_an_error_in_the_check_prints_no_address(self) -> None:
+        lease = lambda: contextlib.nullcontext(True)  # noqa: E731 - the lease, taken
+        runs = {
+            # Raised to main()'s own check: the lease, refused quoting it.
+            "a refused lease": (lambda: (("--apply",), {
+                "acquire_reconcile_lease": RuntimeError(f"lease write refused by {ADDRESS}"),
+                "address": AssertionError("read without the lease")}), 1),
+            # Raised to the pass's check, inside the lease: a cancelled read.
+            "a cancelled read": (lambda: (("--apply",), {
+                "address": self.stopped_by(KeyboardInterrupt()), "reconcile_singleflight": lease}), 130),
+            # The way back, stopped by an exit with a status.
+            "an exit during the read": (lambda: (("--set-balancer-mode", "off"), {
+                "address": self.stopped_by(SystemExit(4))}), 4),
+        }
+        for run, (setup, status) in runs.items():
+            for at in ("the failure", "its replacement", "the redaction"):
+                for kind, failure_of in FAILURES_OF_THE_CHECK.items():
+                    with self.subTest(run=run, at=at, failure=kind):
+                        failure = failure_of(ADDRESS)
+                        arguments, patches = setup()
+                        with check_fails(at, failure) as failed:
+                            code, out = run_as_the_process(*arguments, **patches)
+                        self.assertTrue(failed)
+                        self.assertNotIn(ADDRESS, out)
+                        self.assertNotIn("the check failed", out)
+                        self.assertEqual(code, 130 if isinstance(failure, KeyboardInterrupt) else status, out)
+                        if status == 1 and not isinstance(failure, KeyboardInterrupt):
+                            self.assertIn(f"RuntimeError: {reconciler.UNCHECKED_FAILURE}", out)
+
+    def test_a_changed_drain_whose_check_failed_is_still_one(self) -> None:
+        # main() still tells it, and ends the run as a failure.
+        def run() -> None:
+            raise reconciler.DrainsChangedError(f"the drains changed while {ADDRESS} was written")
+
+        for at in ("the failure", "its replacement", "the redaction"):
+            with self.subTest(at=at):
+                with address_as_read(False), check_fails(at, RuntimeError("the check failed")) as failed, \
+                        self.assertRaises(reconciler.DrainsChangedError) as changed:
+                    reconciler._without_the_address(run)
+                self.assertTrue(failed)
+                self.assertEqual(str(changed.exception), reconciler.UNCHECKED_FAILURE)
+                self.assertNotIn(ADDRESS, printed(changed.exception))
+                self.assertNotIn("the check failed", printed(changed.exception))
+
+    def test_what_is_raised_in_place_keeps_only_the_kind(self) -> None:
+        free = reconciler._value_free
+        for code, kept in ((None, None), (3, 3), (f"[FAIL] {ADDRESS} refused", reconciler.UNCHECKED_FAILURE)):
+            with self.subTest(code=type(code).__name__):
+                replaced = free(SystemExit(code), RuntimeError("the check failed"))
+                self.assertIs(type(replaced), SystemExit)
+                self.assertEqual(replaced.code, kept)
+        self.assertIs(type(free(ValueError(ADDRESS), KeyboardInterrupt())), KeyboardInterrupt)
+        self.assertEqual(str(free(KeyboardInterrupt(ADDRESS), RuntimeError(ADDRESS))), "")
+        self.assertIs(type(free(KeyboardInterrupt(ADDRESS), RuntimeError(ADDRESS))), KeyboardInterrupt)
+        self.assertIs(type(free(ValueError(ADDRESS), RuntimeError(ADDRESS))), RuntimeError)
+        self.assertEqual(str(free(ValueError(ADDRESS), RuntimeError(ADDRESS))), reconciler.UNCHECKED_FAILURE)
 
 
 class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):

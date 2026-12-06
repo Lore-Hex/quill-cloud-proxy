@@ -608,12 +608,23 @@ def without_address(exc: BaseException, address: str | None) -> BaseException:
     return replacement.with_traceback(exc.__traceback__)
 
 
-def raise_without_address(exc: BaseException, address: str | None) -> None:
-    """Raise `exc` again as without_address makes it, if that is not `exc`:
-    from None, since chained to it the original would be printed too."""
-    redacted = without_address(exc, address)
-    if redacted is not exc:
-        raise redacted from None
+# What main() raises in place of a failure it could not check for the
+# balancer's address: this, and nothing of the failure.
+UNCHECKED_FAILURE = ("the run failed, and its failure could not be checked for the balancer's address, "
+                     "so nothing more of it is printed")
+
+
+def value_free(exc: BaseException, failed: BaseException) -> BaseException:
+    """What main() raises when checking `exc` (without_address) raised
+    `failed`: a failure of `exc`'s broad kind that carries nothing of either.
+    A cancellation, of the run or of the check, stays a KeyboardInterrupt; an
+    exit keeps its status (1, with this said, for an exit with a message);
+    anything else is a RuntimeError that says only this."""
+    if isinstance(failed, KeyboardInterrupt) or isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt()
+    if isinstance(exc, SystemExit):
+        return SystemExit(exc.code if exc.code is None or isinstance(exc.code, int) else UNCHECKED_FAILURE)
+    return RuntimeError(UNCHECKED_FAILURE)
 
 
 def _redaction() -> str | None:
@@ -640,14 +651,28 @@ def main() -> int:
     included, since a cancellation while a failure is reported, or while an
     address is read, is raised with that failure chained to it, and the
     failure can quote the address. Its kind, and an exit's status, are kept.
+
+    The check runs after the handler is left, with nothing being handled:
+    what it raises, a cancellation while it formats the traceback say, has
+    nothing chained to it. Even so, that is not raised: a failure of the
+    stopped run's kind that carries nothing of either is (value_free).
     """
     _VIEW.clear()
     _WITHDRAWAL_ADDRESS.clear()
     try:
         return _run()
     except BaseException as exc:
-        raise_without_address(exc, _redaction())
-        raise
+        stopped = exc
+    failed: BaseException | None = None
+    try:
+        raised = without_address(stopped, _redaction())
+    except BaseException as exc:  # noqa: BLE001 - a cancellation of the check too
+        failed = exc
+    if failed is not None:
+        raise value_free(stopped, failed) from None
+    if raised is stopped:
+        raise stopped
+    raise raised from None
 
 
 def _run() -> int:
