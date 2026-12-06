@@ -26,14 +26,29 @@ from cloud_dns_records import listed_record_ips, record_ips
 import dns_geo_health
 
 
+# The real ones, for the tests that run a real (stub) process on purpose.
+REAL_RUN = subprocess.run
+REAL_POPEN = subprocess.Popen
+
+
+def _offline(command) -> None:
+    if isinstance(command, str) or Path(command[0]).name not in {"bash", "python3", "python", Path(sys.executable).name}:
+        raise AssertionError(f"unmocked external command: {command}")
+
+
+class OfflinePopen(REAL_POPEN):
+    """What subprocess.run starts too: the verifier is started this way."""
+
+    def __init__(self, args, *rest, **kwargs) -> None:
+        _offline(args)
+        super().__init__(args, *rest, **kwargs)
+
+
 def setUpModule() -> None:
     # Any missed mock must fail here, never reach credentials or the network.
-    real_run = subprocess.run
-
     def offline_run(command, *args, **kwargs):
-        if isinstance(command, str) or Path(command[0]).name not in {"bash", "python3", "python", Path(sys.executable).name}:
-            raise AssertionError(f"unmocked external command: {command}")
-        return real_run(command, *args, **kwargs)
+        _offline(command)
+        return REAL_RUN(command, *args, **kwargs)
 
     for patch in (mock.patch.object(reconciler, "CANONICAL_GEO", False),
                   # The new independent DNS phase is exercised in test_trusted_api_dns.
@@ -41,9 +56,18 @@ def setUpModule() -> None:
                   mock.patch.object(reconciler, "reconcile_trusted"),
                   mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", False),
                   mock.patch.object(subprocess, "run", side_effect=offline_run),
+                  mock.patch.object(subprocess, "Popen", OfflinePopen),
+                  mock.patch.object(reconciler, "_run_verifier", _verifier_through_run),
                   mock.patch.object(socket.socket, "connect", side_effect=AssertionError("unmocked network"))):
         patch.start()
         unittest.addModuleCleanup(patch.stop)
+
+
+def _verifier_through_run(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+    # What _run_verifier promises, through subprocess.run, so a test fakes the
+    # verifier as it fakes any command. Its process group, the one thing this
+    # leaves out, is checked on the real one in VerifierProcessGroupTests.
+    return reconciler.subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
 
 
 def tearDownModule() -> None:
@@ -56,6 +80,7 @@ SPEC = importlib.util.spec_from_file_location("reconcile_enclave_dns", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 reconciler = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(reconciler)
+REAL_RUN_VERIFIER = reconciler._run_verifier
 
 
 HEALTH_URL = dns_geo_health.health_check_url(reconciler.PROJECT, "canonical-dns-tcp")
@@ -100,6 +125,125 @@ class GcloudReadTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "backend unavailable"),
         ):
             reconciler.gcloud_json(["dns", "record-sets", "list"])
+
+    def timed_reads(self, attempts: int, answer, *, deadline: float | None):
+        """gcloud_json with `attempts` attempts, each answered by
+        answer(attempt, timeout) on a clock that each attempt and backoff
+        moves on, inside a phase whose deadline is `deadline` (from 1000)."""
+        now = [1000.0]
+        timeouts: list[float] = []
+
+        def run(argv, timeout=None, **kwargs):
+            timeouts.append(timeout)
+            return answer(len(timeouts), timeout, now, argv)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(reconciler, "GCLOUD_ATTEMPTS", attempts))
+        stack.enter_context(mock.patch.object(reconciler, "GCLOUD_TIMEOUT_SECONDS", 10.0))
+        stack.enter_context(mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: now[0]))
+        stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
+        stack.enter_context(mock.patch.object(reconciler.time, "sleep",
+                                              side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        stack.enter_context(reconciler._calls_until(deadline, phase="the regional names"))
+        return stack, timeouts
+
+    def test_an_attempt_cut_at_the_phase_deadline_is_out_of_time_whichever_attempt_it_was(self) -> None:
+        # Those before it failed at once; it runs to the deadline, which
+        # cuts its 10 s timeout short. The last attempt too: out of time,
+        # which the phase catches, not a failed read.
+        def answer(attempt, timeout, now, argv):
+            if attempt < attempts:
+                return subprocess.CompletedProcess(argv, 1, "", "UNAVAILABLE")
+            now[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        # attempts: (the deadline, the last attempt's timeout after the
+        # backoffs of 0.5 and 1 s)
+        for attempts, (deadline, cut) in {1: (1003.0, 3.0), 2: (1003.0, 2.5), 3: (1004.5, 3.0)}.items():
+            with self.subTest(attempts=attempts):
+                stack, timeouts = self.timed_reads(attempts, answer, deadline=deadline)
+                with stack, self.assertRaisesRegex(reconciler.DeadlineExceeded,
+                                                   "^the regional names reached its deadline$"):
+                    reconciler.gcloud_json(["dns", "record-sets", "list"])
+                self.assertEqual(len(timeouts), attempts)
+                self.assertEqual(timeouts[-1], cut)
+
+    def test_an_attempt_that_runs_to_its_own_timeout_before_the_deadline_is_tried_again(self) -> None:
+        # With time left, or no phase deadline at all, an attempt that runs
+        # to its own timeout is tried again, and the last such one is a
+        # failed read, not out of time.
+        def answer(attempt, timeout, now, argv):
+            now[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        for deadline in (1100.0, None):
+            with self.subTest(deadline=deadline):
+                stack, timeouts = self.timed_reads(3, answer, deadline=deadline)
+                with stack, self.assertRaisesRegex(RuntimeError, "failed after 3 attempts: TimeoutExpired") as caught:
+                    reconciler.gcloud_json(["dns", "record-sets", "list"])
+                self.assertNotIsInstance(caught.exception, reconciler.DeadlineExceeded)
+                self.assertEqual(timeouts, [10.0, 10.0, 10.0])
+
+    def test_a_backoff_that_would_end_at_the_deadline_is_not_slept(self) -> None:
+        # The first attempt fails at once; its 0.5 s backoff would end just
+        # at the deadline, so the read is out of time now, with no sleep.
+        def answer(attempt, timeout, now, argv):
+            return subprocess.CompletedProcess(argv, 1, "", "UNAVAILABLE")
+
+        stack, timeouts = self.timed_reads(3, answer, deadline=1000.5)
+        with stack:
+            with mock.patch.object(reconciler.time, "sleep") as sleep, \
+                    self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the regional names reached its deadline$"):
+                reconciler.gcloud_json(["dns", "record-sets", "list"])
+        sleep.assert_not_called()
+        self.assertEqual(len(timeouts), 1)
+
+    def test_a_cold_name_whose_change_ran_out_of_time_is_not_read_again(self) -> None:
+        # The CNAME's replacement ran out of the phase's time: raised as it
+        # is, with no second read of the CNAME, and so no plain write after
+        # it if the CNAME has gone meanwhile.
+        cnames = iter([{"name": "api-us-east4.quillrouter.com.", "type": "CNAME", "rrdatas": ["cold.example."]},
+                       None])
+        with mock.patch.object(reconciler, "current_dns_record", side_effect=lambda *args: next(cnames)) as read, \
+                mock.patch.object(reconciler, "replace_cname_with_ips",
+                                  side_effect=reconciler.DeadlineExceeded("the regional names reached its deadline")), \
+                mock.patch.object(reconciler, "current_dns_ips") as ips, \
+                mock.patch.object(reconciler.subprocess, "run") as run, \
+                mock.patch.object(reconciler, "_check_pinned_drains"), \
+                self.assertRaisesRegex(reconciler.DeadlineExceeded, "the regional names reached its deadline"):
+            reconciler.set_dns_ips("quillrouter-com", "api-us-east4.quillrouter.com.", ["203.0.113.2"])
+        self.assertEqual(read.call_count, 1)
+        ips.assert_not_called()
+        run.assert_not_called()
+
+    def test_a_phase_deadline_bounds_its_own_thread_alone(self) -> None:
+        # What runs beside a phase on another thread (the delegations, the
+        # balancer check, a region's read under bounds of its own) is not
+        # bounded by it, nor is the phase by what that thread sets.
+        seen: dict[str, object] = {}
+
+        def beside() -> None:
+            seen["unbounded"] = reconciler._bounded(30.0)
+            with reconciler._calls_until(1010.0, phase="the regional names"):
+                seen["own"] = reconciler._bounded(30.0)
+                seen["phase"] = reconciler._CALL.phase
+                ready.set()
+                done.wait(5)
+
+        ready, done = threading.Event(), threading.Event()
+        with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
+                reconciler._calls_until(999.0):
+            worker = threading.Thread(target=beside)
+            worker.start()
+            self.assertTrue(ready.wait(5))
+            # The other thread is inside its own bounds now.
+            with self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the membership phase reached its deadline$"):
+                reconciler._bounded(30.0)
+            done.set()
+            worker.join(5)
+        self.assertEqual(seen, {"unbounded": 30.0, "own": 10.0, "phase": "the regional names"})
+        self.assertIsNone(reconciler._CALL.deadline)
 
 
 class ConfidentialDNSPolicyTests(unittest.TestCase):
@@ -2049,7 +2193,7 @@ class MembershipRecordTests(unittest.TestCase):
         for record in self.MEMBERSHIP:
             self.assertIn(f"reconcile: ERROR: membership {record} not reconciled", log)
         self.assertIn("the membership phase reached its deadline", log)
-        self.assertIsNone(reconciler._CALL_DEADLINE, "the deadline ends with the phase")
+        self.assertIsNone(reconciler._CALL.deadline, "the deadline ends with the phase")
 
     def test_every_write_of_the_phase_is_bounded_by_its_deadline(self) -> None:
         # The reads answer at once; one kind of write hangs to its timeout:
@@ -2299,6 +2443,22 @@ class MembershipRecordTests(unittest.TestCase):
             if thread.name == "dns-change-request":
                 thread.join(10)
 
+    def test_a_change_request_whose_deadline_passes_as_it_is_made_sends_nothing(self) -> None:
+        # The deadline passes between the read of the clock that gives the
+        # request its timeout and the one that gives the wait for it: out of
+        # time, and no request is sent.
+        sent: list[float] = []
+        request = reconciler.urllib.request.Request("https://dns.googleapis.com/change", data=b"{}", method="POST")
+        try:
+            with self.change_request(lambda request, timeout: sent.append(timeout)), \
+                    mock.patch.object(reconciler.balancer, "_monotonic", side_effect=[999.9, 1000.1]), \
+                    reconciler._calls_until(1000.0, phase="the regional names"), \
+                    self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the regional names reached its deadline$"):
+                reconciler._dns_change_by_the_deadline(request, 1000.0)
+        finally:
+            self.join_the_change_request_worker()
+        self.assertEqual(sent, [])
+
     def test_a_change_request_whose_answer_trickles_in_ends_at_the_deadline(self) -> None:
         # Each receive comes well inside urlopen's per-operation timeout, so
         # only a deadline over the whole request ends it: the headers that
@@ -2332,7 +2492,7 @@ class MembershipRecordTests(unittest.TestCase):
                 self.assertLess(elapsed, 1.5)
                 self.assertEqual(len(sent), 1)
                 self.assertLessEqual(sent[0], 0.5)
-        self.assertIsNone(reconciler._CALL_DEADLINE)
+        self.assertIsNone(reconciler._CALL.deadline)
 
     def test_a_change_request_answer_past_the_deadline_fails_the_membership_by_it(self) -> None:
         # The same answer on the phase's clock: each receive takes nine
@@ -4888,6 +5048,94 @@ class DerivedProbeTests(unittest.TestCase):
         self.assertTrue(all(read == ["central", "east", "west"] for read in seen.reads))
 
 
+class VerifierProcessGroupTests(unittest.TestCase):
+    """attest() runs the verifier through `uv run`, which starts it as a
+    child of its own and cannot pass on a SIGKILL. A probe that its
+    deadline or its own timeout cuts short leaves nothing of the verifier
+    running once attest() has given back its start and its address."""
+
+    # Like `uv run`: the verifier is this one's child, which it waits for.
+    # Run once without a file to write to, it only starts and exits.
+    WRAPPER = ("#!/bin/sh\n[ -n \"$VERIFIER_PID_FILE\" ] || exit 0\n"
+               "sleep 60 &\necho $! > \"$VERIFIER_PID_FILE\"\nwait\n")
+    # The probe's deadline, or its own timeout: well after the stub has
+    # started and written down its verifier.
+    CUT = 1.5
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.bin = Path(folder.name)
+        uv = self.bin / "uv"
+        uv.write_text(self.WRAPPER)
+        uv.chmod(0o755)
+        self.pid_file = self.bin / "verifier.pid"
+        self.limiter = reconciler.ProbeLimiter(per_minute=60_000, in_flight=4)
+        self.limiter.register(located(("203.0.113.1", "us-east4")))
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {
+            "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "VERIFIER_PID_FILE": str(self.pid_file)}))
+        stack.enter_context(mock.patch.object(reconciler, "_PROBES", self.limiter))
+        # A real process, the stub `uv` above, on purpose, through the real
+        # _run_verifier.
+        stack.enter_context(mock.patch.object(subprocess, "run", REAL_RUN))
+        stack.enter_context(mock.patch.object(subprocess, "Popen", REAL_POPEN))
+        stack.enter_context(mock.patch.object(reconciler, "_run_verifier", REAL_RUN_VERIFIER))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.addCleanup(stack.close)
+        self.addCleanup(self.limiter.close)
+        # The first start of a new executable can be slow (the system checks
+        # it); pay for it here, not inside the probe's time.
+        REAL_RUN([str(uv)], env={**os.environ, "VERIFIER_PID_FILE": ""}, check=True, timeout=60)
+
+    def verifier(self) -> int:
+        deadline = time.monotonic() + 5
+        while not (self.pid_file.exists() and self.pid_file.read_text().strip()):
+            self.assertLess(time.monotonic(), deadline, "the verifier never started")
+            time.sleep(0.01)
+        pid = int(self.pid_file.read_text())
+        # A failed assertion must not leave it running.
+        self.addCleanup(self.stop, pid)
+        return pid
+
+    @staticmethod
+    def stop(pid: int) -> None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, 9)
+
+    @staticmethod
+    def gone(pid: int) -> bool:
+        # Killed, it is reaped by whoever it passed to when its parent died.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_a_probe_its_deadline_cuts_short_leaves_no_verifier_running(self) -> None:
+        with self.assertRaises(reconciler.ProbeOutOfTime):
+            reconciler.attest("203.0.113.1", "sha256:release",
+                              deadline=reconciler.balancer._monotonic() + self.CUT)
+        self.assertEqual(self.limiter._running, 0)
+        self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
+
+    def test_a_probe_that_runs_to_its_own_timeout_leaves_no_verifier_running(self) -> None:
+        with mock.patch.object(reconciler, "ATTESTATION_TIMEOUT_SECONDS", self.CUT):
+            self.assertFalse(reconciler.attest("203.0.113.1", "sha256:release"))
+        self.assertEqual(self.limiter.ran_to_timeout(), frozenset({"203.0.113.1"}))
+        self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
+
+    def test_a_verifier_that_answers_is_read_as_before(self) -> None:
+        for code, healthy in ((0, True), (1, False)):
+            with self.subTest(code=code):
+                (self.bin / "uv").write_text(f"#!/bin/sh\necho checked\nexit {code}\n")
+                self.assertIs(reconciler.attest("203.0.113.1", "sha256:release"), healthy)
+
+
 class ProbesAheadThroughTheLimiterTests(unittest.TestCase):
     """The probes started ahead, through the real limiter and the real
     attest(), with only the verifier faked: a probe that is waiting for its
@@ -5607,19 +5855,18 @@ class RegionalDeadlineTests(unittest.TestCase):
         completed = mock.Mock(returncode=0, stdout="", stderr="")
         full = reconciler.ATTESTATION_TIMEOUT_SECONDS
         with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
-                mock.patch.object(reconciler.subprocess, "run", return_value=completed) as run:
+                mock.patch.object(reconciler, "_run_verifier", return_value=completed) as run:
             for deadline, timeout in ((1000.5, 0.5), (1010.0, 10.0), (1000.0 + full, full), (5000.0, full),
                                       (None, full)):
                 with self.subTest(deadline=deadline):
                     self.assertTrue(reconciler.attest("203.0.113.1", "sha256:release", deadline=deadline))
-                    self.assertEqual(run.call_args.kwargs,
-                                     {"capture_output": True, "text": True, "timeout": timeout})
+                    self.assertEqual(run.call_args.kwargs, {"timeout": timeout})
 
     def test_attest_cut_short_by_its_deadline_is_no_answer_and_its_own_timeout_a_failure(self) -> None:
         self.limiter()
         full = reconciler.ATTESTATION_TIMEOUT_SECONDS
         with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
-                mock.patch.object(reconciler.subprocess, "run",
+                mock.patch.object(reconciler, "_run_verifier",
                                   side_effect=subprocess.TimeoutExpired(["verify"], 1.0)), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             with self.assertRaises(reconciler.ProbeOutOfTime):
@@ -5641,7 +5888,7 @@ class RegionalDeadlineTests(unittest.TestCase):
 
         with mock.patch.object(reconciler, "_PROBES", Free()), \
                 mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
-                mock.patch.object(reconciler.subprocess, "run") as run:
+                mock.patch.object(reconciler, "_run_verifier") as run:
             for deadline in (1000.0, 999.0):
                 with self.subTest(deadline=deadline), self.assertRaises(reconciler.ProbeOutOfTime):
                     reconciler.attest("203.0.113.1", "sha256:release", deadline=deadline)
@@ -5807,6 +6054,82 @@ class RegionalDeadlineTests(unittest.TestCase):
                                   "written; the next pass reads it again", err.getvalue())
                 self.assertNotIn("APPLIED", err.getvalue())
 
+    def test_a_read_cut_at_the_regional_end_on_its_last_attempt_leaves_the_region_as_it_was(self) -> None:
+        # Its only attempt runs to `end` (1150): the region is left as it
+        # was, whether the read was of the record as it is (the first) or
+        # the write's own read of it (the second), and no change starts.
+        self.regional()
+        for cut, outcome in ((1, "no time was left to read it"), (2, "it ran out of time being written")):
+            with self.subTest(cut=cut):
+                now = [1143.0]
+                calls: list[tuple[str, float | None]] = []
+
+                def run(argv, timeout=None, **kwargs):
+                    calls.append((argv[3], timeout))
+                    if len(calls) == cut:
+                        now[0] += timeout
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+                with mock.patch.object(reconciler, "GCLOUD_ATTEMPTS", 1), \
+                        mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: now[0]), \
+                        mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                        mock.patch.object(reconciler, "_check_pinned_drains"), \
+                        mock.patch.object(reconciler.time, "sleep"), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertIs(reconciler.reconcile_regional({"us-east4": [EAST]}, True,
+                                                                deadline=1144.0, end=1150.0), False)
+                self.assertEqual(calls, [("list", 7.0)] * cut)
+                self.assertEqual(now, [1150.0])
+                self.assertIn(f"  regional {EAST_REGIONAL}: not reconciled, {outcome}", err.getvalue())
+                self.assertNotIn("APPLIED", err.getvalue())
+
+    def test_with_no_region_to_write_who_is_staying_is_not_read(self) -> None:
+        self.regional()
+        for by_region, unanswered, in_time in (({"us-east4": [EAST]}, {"us-east4"}, False),
+                                               ({"us-east4": []}, set(), True), ({}, set(), True)):
+            staying = mock.Mock(return_value=frozenset({EAST}))
+            with self.subTest(by_region=by_region, unanswered=unanswered), \
+                    mock.patch.object(reconciler, "current_dns_record") as record, \
+                    mock.patch.object(reconciler, "current_dns_ips") as ips, \
+                    mock.patch.object(reconciler, "set_dns_ips") as write, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertIs(reconciler.reconcile_regional(by_region, True, unanswered=unanswered,
+                                                            staying=staying), in_time)
+            staying.assert_not_called()
+            record.assert_not_called()
+            ips.assert_not_called()
+            write.assert_not_called()
+
+    def test_a_region_left_as_it_is_is_not_read_again_and_holds_up_no_other(self) -> None:
+        # A second instance of us-east4 is late, so us-east4's name is left
+        # as it is although EAST passed: who is staying is read for the
+        # other regions' instances alone, and a failed read of us-east4's
+        # group cannot keep us-central1's name from being written.
+        real_probe = reconciler.probe_regional_instances
+        late = {"name": "gateway-east-late", "ip": "203.0.113.99", "region": "us-east4"}
+        asked: list[list[str]] = []
+
+        def probe(healthy, digest, **kwargs):
+            return [*real_probe(healthy, digest, **kwargs), (late, EAST_REGIONAL.rstrip("."), None)]
+
+        def staying(instances, mode, *, deadline):
+            asked.append(sorted(inst["ip"] for inst in instances))
+            if any(inst["region"] == "us-east4" for inst in instances):
+                raise reconciler.StayingUnknown("us-east4's group could not be read")
+            return frozenset(inst["ip"] for inst in instances)
+
+        with mock.patch.object(reconciler, "probe_regional_instances", side_effect=probe), \
+                mock.patch.object(reconciler, "staying_addresses", side_effect=staying):
+            result = run_reconcile(pending=frozenset())
+        self.assertEqual(asked, [[CENTRAL]])
+        self.assertEqual(result.writes[CENTRAL_REGIONAL], [CENTRAL])
+        self.assertNotIn(EAST_REGIONAL, result.writes)
+        self.assertIn(f"  regional {EAST_REGIONAL}: not reconciled, its probes were not all answered in time",
+                      result.log)
+        # The late region fails the pass, as any does.
+        self.assertEqual(result.code, 1, result.log)
+
     def test_main_hands_both_deadlines_on_and_a_late_region_keeps_its_name_and_fails_the_pass(self) -> None:
         real = {name: getattr(reconciler, name) for name in
                 ("derived_deadline", "regional_deadline", "regional_write_deadline", "regional_end",
@@ -5965,6 +6288,13 @@ class HungInstanceTests(unittest.TestCase):
                     self.assertNotIn(hung, ips, name)
                 for name, ips in regional.items():
                     self.assertEqual(last["records_after"][name], sorted(ips - {hung}), name)
+                # The balancer still sends to the hung instance (its readiness
+                # answer stays healthy) and it does not attest, so from the
+                # first pass that finds it failing the balancer's check
+                # refuses, in every setting: the canonical name and its
+                # mirror hold the fleet less it.
+                for name in ("api.trustedrouter.com.", "api.quillrouter.com."):
+                    self.assertEqual(last["records_after"][name], sorted(set(address.values()) - {hung}), name)
 
     def assert_hung_pass(self, result: dict, mode: str, per_region: int) -> None:
         fleet = bench.instances(per_region, replaced=True)

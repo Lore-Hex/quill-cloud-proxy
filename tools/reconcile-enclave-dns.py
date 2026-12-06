@@ -79,6 +79,7 @@ import math
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -784,55 +785,62 @@ def reconcile_singleflight() -> Iterator[bool]:
         finish_reconcile_lease(lease, succeeded=True)
 
 
-# The deadline that every bounded call below honours while it is set. The
-# membership records' phase sets one (reconcile_membership), so that no retry
-# of theirs can keep a pass from reaching the canonical names. It is None
-# otherwise, and then every call is bounded by its own timeout alone, as it
-# always was.
-_CALL_DEADLINE: float | None = None
-# The phase that set it, as its errors name it. The regional names set one
-# too (reconcile_regional). Only the main thread sets either.
-_CALL_PHASE = "the membership phase"
+class _CallBounds(threading.local):
+    """The deadline that every bounded call below honours while it is set,
+    and the phase that set it, as its errors name it: each thread's own.
+
+    The membership records' phase sets one (reconcile_membership), so that
+    no retry of theirs can keep a pass from reaching the canonical names,
+    and the regional names set one (reconcile_regional). It is None
+    otherwise, and then every call is bounded by its own timeout alone, as
+    it always was. A thread that is to be bounded sets its own: what runs
+    beside a phase, on another thread, is not bounded by it."""
+
+    deadline: float | None = None
+    phase = "the membership phase"
+
+
+_CALL = _CallBounds()
 
 
 class DeadlineExceeded(RuntimeError):
-    """The phase that set _CALL_DEADLINE ran out of time."""
+    """The phase that set the calling thread's deadline (_CALL) ran out of time."""
 
 
 @contextlib.contextmanager
 def _calls_until(deadline: float | None, phase: str = "the membership phase") -> Iterator[None]:
-    """Bound every call made inside by `deadline` (balancer._monotonic), if one is given."""
-    global _CALL_DEADLINE, _CALL_PHASE
-    previous = _CALL_DEADLINE, _CALL_PHASE
-    _CALL_DEADLINE, _CALL_PHASE = deadline, phase
+    """Bound every call this thread makes inside by `deadline`
+    (balancer._monotonic), if one is given."""
+    previous = _CALL.deadline, _CALL.phase
+    _CALL.deadline, _CALL.phase = deadline, phase
     try:
         yield
     finally:
-        _CALL_DEADLINE, _CALL_PHASE = previous
+        _CALL.deadline, _CALL.phase = previous
 
 
 def _bounded(timeout: float) -> float:
-    """`timeout`, cut to what is left before _CALL_DEADLINE; raises once it has passed."""
-    if _CALL_DEADLINE is None:
+    """`timeout`, cut to what is left before _CALL.deadline; raises once it has passed."""
+    if _CALL.deadline is None:
         return timeout
-    left = _CALL_DEADLINE - balancer._monotonic()
+    left = _CALL.deadline - balancer._monotonic()
     if left <= 0:
-        raise DeadlineExceeded(f"{_CALL_PHASE} reached its deadline")
+        raise DeadlineExceeded(f"{_CALL.phase} reached its deadline")
     return min(timeout, left)
 
 
 def _sleep_bounded(seconds: float) -> None:
-    """Sleep `seconds` before a retry; raises instead if that would pass _CALL_DEADLINE."""
-    if _CALL_DEADLINE is not None and balancer._monotonic() + seconds >= _CALL_DEADLINE:
-        raise DeadlineExceeded(f"{_CALL_PHASE} reached its deadline")
+    """Sleep `seconds` before a retry; raises instead if that would pass _CALL.deadline."""
+    if _CALL.deadline is not None and balancer._monotonic() + seconds >= _CALL.deadline:
+        raise DeadlineExceeded(f"{_CALL.phase} reached its deadline")
     time.sleep(seconds)
 
 
 def _until_deadline() -> float | None:
-    """A change command's timeout: what is left before _CALL_DEADLINE, and
+    """A change command's timeout: what is left before _CALL.deadline, and
     none while none is set, as before deadlines; raises once it has passed,
     so that the check is the last thing before the change."""
-    return None if _CALL_DEADLINE is None else _bounded(GCLOUD_TIMEOUT_SECONDS)
+    return None if _CALL.deadline is None else _bounded(GCLOUD_TIMEOUT_SECONDS)
 
 
 def gcloud_json(args: list[str]) -> object:
@@ -841,7 +849,8 @@ def gcloud_json(args: list[str]) -> object:
     The reconciler is a fail-closed control loop, but one transient metadata,
     token, or Google API timeout must not discard a complete attestation pass.
     Every attempt is bounded so retries cannot outlive the Cloud Run job, and
-    by _CALL_DEADLINE while one is set.
+    by _CALL.deadline while one is set. An attempt that runs to that
+    deadline raises DeadlineExceeded, whichever attempt it was.
     """
     if GCLOUD_ATTEMPTS < 1:
         raise ValueError("QUILL_GCLOUD_ATTEMPTS must be positive")
@@ -851,6 +860,7 @@ def gcloud_json(args: list[str]) -> object:
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     last_error = "unknown gcloud failure"
     for attempt in range(1, GCLOUD_ATTEMPTS + 1):
+        out_of_time = False
         try:
             result = subprocess.run(
                 command,
@@ -859,7 +869,12 @@ def gcloud_json(args: list[str]) -> object:
                 timeout=_bounded(GCLOUD_TIMEOUT_SECONDS),
                 check=False,
             )
-        except (subprocess.TimeoutExpired, OSError) as exc:
+        except subprocess.TimeoutExpired as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            # Its timeout was what was left before the deadline, or the
+            # deadline has passed meanwhile: no attempt is left either way.
+            out_of_time = _CALL.deadline is not None and balancer._monotonic() >= _CALL.deadline
+        except OSError as exc:
             last_error = f"{type(exc).__name__}: {exc}"
         else:
             if result.returncode == 0:
@@ -875,6 +890,8 @@ def gcloud_json(args: list[str]) -> object:
             "reconcile: gcloud read failed "
             f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={last_error[:500]}"
         )
+        if out_of_time:
+            raise DeadlineExceeded(f"{_CALL.phase} reached its deadline")
         if attempt < GCLOUD_ATTEMPTS:
             _sleep_bounded(0.5 * (2 ** (attempt - 1)))
     raise RuntimeError(
@@ -1016,6 +1033,44 @@ def attestations_per_probe(*, require_exporter: bool) -> int:
     return max(1, ATTESTATION_SAMPLES) * (2 if require_exporter else 1)
 
 
+# How long a killed verifier's process group has to close its output.
+VERIFIER_DRAIN_SECONDS = 2.0
+
+
+def _run_verifier(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run(argv, capture_output=True, text=True, timeout=timeout),
+    with the command in a process group of its own that is killed whole if
+    the run times out or is interrupted, before this raises.
+
+    `uv run` starts the verifier as a child of its own and cannot pass on a
+    SIGKILL, which is what subprocess.run sends at its timeout. Killing `uv`
+    alone left the verifier running: still probing its instance after
+    attest() had given that address and its start to the next probe, and
+    after the run had ended and released its lease. Every process in the
+    group gets SIGKILL, which none can catch, and `uv` is reaped, so
+    attest() gives back its slot only once nothing of the probe can run.
+    The group is signalled while `uv` is unreaped, so its id is still ours.
+    """
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        try:
+            # Reaps `uv`, and reads what the group wrote until it has all exited.
+            process.communicate(timeout=VERIFIER_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            # Something that left the group holds the output open: stop reading.
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+            process.wait()
+        raise
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 def attest(
     ip: str,
     digest: str,
@@ -1056,10 +1111,10 @@ def attest(
                 if timeout <= 0:
                     raise ProbeOutOfTime(ip)
             try:
-                p = subprocess.run(
+                p = _run_verifier(
                     verifier_command(ip, digest, api_host, confidential_host=confidential_host,
                                      require_exporter=require_exporter),
-                    capture_output=True, text=True, timeout=timeout,
+                    timeout=timeout,
                 )
             except subprocess.TimeoutExpired:
                 if timeout < ATTESTATION_TIMEOUT_SECONDS:
@@ -2043,6 +2098,9 @@ def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
         try:
             replace_cname_with_ips(zone, record, cname, ips)
             return
+        except DeadlineExceeded:
+            # No time is left to read it again either.
+            raise
         except RuntimeError:
             # A concurrent reconciler may have completed the promotion. Re-read
             # once; if the CNAME still exists, surface the original failure.
@@ -2190,11 +2248,11 @@ def submit_dns_change(zone: str, change: dict) -> None:
     )
     # Token acquisition can take time; check immediately before the mutation.
     _check_pinned_drains()
-    if _CALL_DEADLINE is None:
+    if _CALL.deadline is None:
         with urllib.request.urlopen(request, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS)) as response:
             result = json.load(response)
     else:
-        result = json.loads(_dns_change_by_the_deadline(request, _CALL_DEADLINE))
+        result = json.loads(_dns_change_by_the_deadline(request, _CALL.deadline))
     if not result.get("id"):
         raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
 
@@ -2205,9 +2263,11 @@ def submit_dns_change(zone: str, change: dict) -> None:
 _DNS_CHANGE_READ_BYTES = 65536
 
 
-def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline: float) -> bytes:
+def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline: float,
+                       phase: str) -> bytes:
     """Send one change request and read its answer: the worker thread of
-    _dns_change_by_the_deadline.
+    _dns_change_by_the_deadline, for the caller's `phase` (this thread has
+    no _CALL of its own).
 
     `timeout` bounds each socket operation, as urlopen's always did. The
     body is read one receive at a time (read1), and the deadline is checked
@@ -2219,7 +2279,7 @@ def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline
         body = bytearray()
         while True:
             if balancer._monotonic() >= deadline:
-                raise DeadlineExceeded(f"{_CALL_PHASE} reached its deadline")
+                raise DeadlineExceeded(f"{phase} reached its deadline")
             chunk = response.read1(_DNS_CHANGE_READ_BYTES)
             if not chunk:
                 break
@@ -2232,7 +2292,7 @@ def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline
 
 
 def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float) -> bytes:
-    """A change request's answer, returned, or raised, by `deadline` (_CALL_DEADLINE).
+    """A change request's answer, returned, or raised, by `deadline` (_CALL.deadline).
 
     urlopen's timeout bounds each socket operation, not the request: an
     answer sent a little at a time, its status line, its headers or its
@@ -2248,14 +2308,15 @@ def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float
     listing the same way.)
     """
     timeout = _bounded(GCLOUD_TIMEOUT_SECONDS)
+    phase = _CALL.phase
     left = deadline - balancer._monotonic()
     if left <= 0:
-        raise DeadlineExceeded(f"{_CALL_PHASE} reached its deadline")
+        raise DeadlineExceeded(f"{phase} reached its deadline")
     outcome: queue.SimpleQueue[tuple[bool, object]] = queue.SimpleQueue()
 
     def send() -> None:
         try:
-            outcome.put((True, _dns_change_answer(request, timeout, deadline)))
+            outcome.put((True, _dns_change_answer(request, timeout, deadline, phase)))
         except BaseException as exc:  # noqa: BLE001 - handed to the caller, which raises it
             outcome.put((False, exc))
 
@@ -2264,7 +2325,7 @@ def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float
         ok, value = outcome.get(timeout=left)
     except queue.Empty:
         raise DeadlineExceeded(
-            f"{_CALL_PHASE} reached its deadline before the change request answered"
+            f"{phase} reached its deadline before the change request answered"
         ) from None
     if not ok:
         assert isinstance(value, BaseException)
@@ -2710,6 +2771,15 @@ def derived_deadline(run_started: float) -> float:
     membership records still come after the derived names, a membership
     phase earlier. A step whose answers are not in by then writes nothing
     (DerivedProbes.read), and its names keep what they hold.
+
+    With GEO routing that is 75 seconds after the pass starts. That fits
+    the fleets of today, not one of 8 instances a region, whose derived
+    probes alone, at the pace PROBE_REGION_PER_MINUTE allows each region,
+    take nearly all of it: at that size the derived names would keep what
+    they hold pass after pass. GEO routing is off in production and never
+    combined with the balancer (P1 in evaluate_balancer); a fleet that size
+    keeps it off, or first moves the membership records ahead of the
+    derived names under GEO routing too.
     """
     ends = run_started + RECONCILE_JOB_SECONDS - MEMBERSHIP_RESERVED_SECONDS
     return ends - MEMBERSHIP_PHASE_SECONDS if CANONICAL_GEO else ends
@@ -3507,6 +3577,10 @@ def reconcile_regional(
     # Never publish, or blank to, an empty record.
     regions = [region for region in sorted(set(by_region) & known_regions - set(unanswered))
                if by_region[region]]
+    if not regions:
+        # Nothing to write: who is staying is not read either.
+        return in_time
+    phase = "the regional names"
 
     def held(region: str) -> list[str] | None:
         """The region's record as it is: None while a rollout drain holds its
@@ -3515,18 +3589,19 @@ def reconcile_regional(
         invoked every new instance. Existing A records continue normal
         reconciliation during later rollouts."""
         record = regional_host(region) + "."
-        if (
-            region in drained
-            and region not in ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS
-            and current_dns_record(REGIONAL_ZONE, record, "CNAME") is not None
-        ):
-            return None
-        return sorted(current_dns_ips(REGIONAL_ZONE, record))
+        with _calls_until(end, phase):
+            if (
+                region in drained
+                and region not in ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS
+                and current_dns_record(REGIONAL_ZONE, record, "CNAME") is not None
+            ):
+                return None
+            return sorted(current_dns_ips(REGIONAL_ZONE, record))
 
-    with _calls_until(end, phase="the regional names"):
-        # The records are read on their own threads while this one reads who
-        # is staying: _calls_until is the main thread's.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(regions)),
+    with _calls_until(end, phase):
+        # The records are read on their own threads, each bounded by `end`
+        # as this one is, while this one reads who is staying.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(regions),
                                                    thread_name_prefix="regional") as executor:
             current = {region: executor.submit(held, region) for region in regions}
             try:
@@ -4162,14 +4237,19 @@ def _main_unlocked() -> int:
                 # Who is still running and staying is read again once the
                 # probes have answered and the canonical and mirror names are
                 # written, right before the regional writes, and bounded by
-                # their end, like every regional read and write.
-                passing = [inst for inst, _host, ok in regional_results if ok]
+                # their end, like every regional read and write. Only for the
+                # regions to be written: one left as it is (its probes not all
+                # answered, or not of the inventory) is not read again, so a
+                # failed read of its group holds up no other region.
+                unanswered = {inst["region"] for inst, _host, ok in regional_results if ok is None}
+                written = known_enclave_regions() - unanswered
+                passing = [inst for inst, _host, ok in regional_results if ok and inst["region"] in written]
                 ends = regional_end(run_started)
                 regional_late = not reconcile_regional(
                     regional_attested(regional_results),
                     args.apply,
                     drained_regions=persistent_excludes,
-                    unanswered={inst["region"] for inst, _host, ok in regional_results if ok is None},
+                    unanswered=unanswered,
                     deadline=regional_write_deadline(run_started),
                     end=ends,
                     staying=lambda: staying_addresses(passing, balancer_mode, deadline=ends),

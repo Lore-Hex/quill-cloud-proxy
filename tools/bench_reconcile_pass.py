@@ -19,7 +19,11 @@ The model, per call, times a jitter of 0.9 to 1.1:
     counted in every 60-second window, against the 300 a minute quota every
     client of that region shares;
   * a gcloud command's network time depends on what it reads or writes; the
-    balancer's health listing grows with the fleet. A DNS change made
+    balancer's health listing grows with the fleet. The balancer's reads and
+    handshakes are calls of this model, and the reconciler's own check
+    (evaluate_balancer) judges what they answer: every instance HEALTHY, as
+    the gateway's readiness answer stays once it has served an attestation,
+    but one that has stopped. A DNS change made
     through the API (the membership records, the canonical names) gets its
     token from gcloud, re-reads the drains, then sends the change;
   * the single-flight lease is taken and released through GCS;
@@ -28,8 +32,8 @@ The model, per call, times a jitter of 0.9 to 1.1:
     the bench's clock.
 
 --spread p90 multiplies every cost by the production job's ratio of its
-90th percentile to its median, phase by phase (209 passes at 8 instances):
-1.5 for a probe, 1.6 for a gcloud read, 1.35 for a write. Slow passes in
+90th percentile to its median, phase by phase, at 8 instances: 1.5 for a
+probe, 1.6 for a gcloud read, 1.35 for a write. Slow passes in
 production are slow everywhere at once, so this is a pass at about the
 90th percentile, not one slow call.
 
@@ -65,10 +69,13 @@ A pass is ok when it meets everything the job holds it to: the membership
 step has ended by 120 seconds, the pass ends within the job's timeout less
 the p99 start-up, nothing unexpected was asked, the lease was released, and no
 name the pass wrote holds the address of an instance that could not be verified
-(with a fault: the faulty instance, in a derived or regional name, and, once it
-has stopped, in the canonical names too). Without a fault it must also exit 0 with no [FAIL] line; with one
-it may fail the pass (exit 1), as a name that keeps what it holds does. The
-bench exits 1 if any pass is not ok.
+(with a fault: the faulty instance, in a derived or regional name, and in the
+canonical names too once it has stopped or when it failed the first round).
+With list-timeouts every name written from a read of who is running (the
+derived, plain NYTE and regional names) keeps what it held. Without a fault
+it must also exit 0 with no [FAIL] line; with one it may fail the pass (exit
+1), as a name that keeps what it holds does. The bench exits 1 if any pass is
+not ok.
 """
 from __future__ import annotations
 
@@ -101,7 +108,7 @@ BALANCER_REGION = "us-east4"
 # HANDSHAKE (a follow-up on the same connection skips it). Fitted to the
 # job's own tiers: at one CPU a probe of each of h instances side by side
 # took 1.46 s at h=4, 2.12 at h=6 and 2.45 at h=8 (confidential and trusted
-# tiers, medians of 258 passes), about 0.25 s of CPU each and 0.45 s of
+# tiers, medians), about 0.25 s of CPU each and 0.45 s of
 # network.
 PROBE_CPU = 0.25
 PROBE_SAMPLE = {"us-central1": 0.65, "us-east4": 0.65, "us-west1": 0.65, "europe-west4": 0.85}
@@ -430,25 +437,61 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         lease["payload"] = json.loads(body or b"{}")
         return 200, json.dumps({"generation": str(lease["generation"])}).encode()
 
-    def evaluate_balancer(results, allowed, excludes, leaving):
-        """The balancer's reads and checks, each a call of the model above;
-        its health listing grows with the fleet."""
-        for args in (["compute", "addresses", "describe", "tr-gateway-lb", "--global"],
-                     # The proxy header gate's listing, then our proxy.
-                     ["compute", "target-tcp-proxies", "list"],
-                     ["compute", "target-tcp-proxies", "describe", "tr-gateway-tcp-proxy", "--global"],
-                     ["compute", "backend-services", "describe", "tr-gateway-backend", "--global"],
-                     ["compute", "backend-services", "get-health", "tr-gateway-backend", "--global"],
-                     ["compute", "health-checks", "describe", "tr-gateway-ready", "--global"],
-                     ["auth", "print-access-token"]):
-            run(["gcloud", *args, "--project", "p"], timeout=balancer.READ_TIMEOUT_SECONDS)
-        for _check in range(2):
+    # The balancer's reads and its two handshakes, each a call of the model
+    # above (the health listing grows with the fleet); the reconciler's own
+    # check (evaluate_balancer) judges what they answer.
+    groups = reconciler.gcp_enclave_groups()
+    service = {
+        "name": balancer.BACKEND_SERVICE,
+        "description": balancer.CAPACITY_OWNER_MARKER,
+        "backends": [{"group": f"https://compute/projects/p/regions/{region}/instanceGroups/{groups[region]}",
+                      "capacityScaler": 1.0} for region in REGIONS],
+        "healthChecks": ["https://compute/projects/p/global/healthChecks/tr-gateway-ready"],
+    }
+
+    def balancer_read(*args: str) -> None:
+        run(["gcloud", *args, "--project", "p"], timeout=balancer.READ_TIMEOUT_SECONDS)
+
+    def balancer_address() -> str:
+        balancer_read("compute", "addresses", "describe", balancer.ADDRESS, "--global")
+        return BALANCER_ADDRESS
+
+    def handshake(completes: bool):
+        def through(*_args, **_kwargs) -> bool:
             clock.sleep(BALANCER_HANDSHAKE * factor["probe"] * jitter())
+            return completes
+        return through
+
+    def proxies_write_the_line() -> None:
+        # The proxy header gate's listing, then our proxy.
+        balancer_read("compute", "target-tcp-proxies", "list")
+        balancer_read("compute", "target-tcp-proxies", "describe", balancer.TARGET_PROXY, "--global")
+
+    def backend_service() -> dict:
+        balancer_read("compute", "backend-services", "describe", balancer.BACKEND_SERVICE, "--global")
+        return service
+
+    def health() -> dict[str, list[tuple[str, str]]]:
+        """What get-health answers: every instance of the fleet HEALTHY but
+        one that has stopped. The gateway's readiness answer stays healthy
+        once it has served an attestation, so an instance whose later
+        attestations hang is still HEALTHY, and still sent connections."""
+        balancer_read("compute", "backend-services", "get-health", balancer.BACKEND_SERVICE, "--global")
+        members: dict[str, list[tuple[str, str]]] = {}
+        for row in rows:
+            ip = row["networkInterfaces"][0]["accessConfigs"][0]["natIP"]
+            stopped = fault == "stopped-vm" and ip == faulty and discovered.is_set()
+            members.setdefault(region_of[ip], []).append((row["name"], "UNHEALTHY" if stopped else "HEALTHY"))
+        return members
+
+    def readiness_check(_service: dict) -> bool:
+        balancer_read("compute", "health-checks", "describe", "tr-gateway-ready", "--global")
+        return True
+
+    def capable_digests() -> set[str]:
+        balancer_read("auth", "print-access-token")
         clock.sleep(CAPABILITY_LISTING * factor["read"] * jitter())
-        targets = tuple(inst for inst, ok in results if ok and inst["region"] not in excludes
-                        and inst["name"] not in leaving)
-        return reconciler.BalancerVerdict(True, (), False, False, BALANCER_ADDRESS, targets,
-                                          ",".join(allowed))
+        return {"sha256:" + "a" * 64, EARLIER_RELEASE}
 
     def first_round(*args, **kwargs):
         try:
@@ -476,7 +519,7 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         "trust_digests": trust_read,
         "_storage_access_token": storage_token,
         "_storage_request": storage_request,
-        "evaluate_balancer": timed("balancer check", evaluate_balancer),
+        "evaluate_balancer": timed("balancer check", reconciler.evaluate_balancer),
         "attest_fleet_with_release_fallback": timed("canonical probes", first_round),
         "reconcile_nyte": timed("NYTE", reconciler.reconcile_nyte),
         "reconcile_confidential": timed("confidential", reconciler.reconcile_confidential),
@@ -508,6 +551,10 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     if hasattr(reconciler, "STARTUP_RESERVED_SECONDS"):
         # The bench is the Cloud Run job, whose timeout counts its start-up.
         patches["STARTUP_RESERVED_SECONDS"] = 28.0 * scale
+    if hasattr(reconciler, "_run_verifier"):
+        # Newer reconcilers start the verifier in a process group of its own;
+        # the model above is the verifier.
+        patches["_run_verifier"] = lambda argv, *, timeout: run(argv, timeout=timeout)
     if hasattr(reconciler, "ProbeLimiter"):
         patches["PROBE_REGION_PER_MINUTE"] = reconciler.PROBE_REGION_PER_MINUTE / scale
         patches["PROBE_IN_FLIGHT"] = max(4, min(32, 8 * cpus))
@@ -515,7 +562,17 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         if not hasattr(reconciler, name):
             raise SystemExit(f"{source} has no {name}; the bench needs a newer reconciler")
         setattr(reconciler, name, value)
-    balancer_patches = {"READ_TIMEOUT_SECONDS": balancer.READ_TIMEOUT_SECONDS * scale}
+    balancer_patches = {
+        "READ_TIMEOUT_SECONDS": balancer.READ_TIMEOUT_SECONDS * scale,
+        "address": balancer_address,
+        "spoof_handshake": handshake(False),
+        "control_handshake": handshake(True),
+        "require_proxies_write_the_line": proxies_write_the_line,
+        "backend_service": backend_service,
+        "health": health,
+        "health_check_requires_readiness": readiness_check,
+        "capable_digests": capable_digests,
+    }
     real_balancer = {name: getattr(balancer, name) for name in balancer_patches}
 
     log = io.StringIO()
@@ -552,12 +609,13 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
 
     # No name the pass wrote holds the faulty instance where nothing verified
     # it: a derived or regional name, whose probes of it all fail or hang
-    # after the first round, nor, once it has stopped, a canonical name. The
+    # after the first round, nor a canonical name once it has stopped, or
+    # when it failed the first round too (a pass named "again"). The
     # membership records come before any read could find it gone.
     unverified = []
     if faulty is not None:
         checked = (".confidential.", ".trusted.", "nytokenexchange", "api-")
-        if fault == "stopped-vm":
+        if fault == "stopped-vm" or fault_from_start:
             checked += (reconciler.RECORD, *(record for _zone, record in reconciler.CANONICAL_MIRRORS))
         for key, record in store.items():
             if (key[1] == "A" and any(part in key[0] for part in checked)
@@ -567,9 +625,12 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
                 unverified.append(key[0])
     derived_kept = None
     if fault == "list-timeouts":
+        # Every name written from a read of who is still running: the
+        # derived names, the plain NYTE name and the regional names.
+        kept = (".confidential.", ".trusted.", "nytokenexchange", "api-")
         derived_kept = all(list(store.get(key, {}).get("rrdatas", [])) == before.get(key, [])
-                           for key in before if key[1] == "A" and (".confidential." in key[0]
-                                                                   or ".trusted." in key[0]))
+                           for key in before if key[1] == "A" and any(part in key[0] for part in kept)
+                           and not key[0].startswith(reconciler.MEMBERSHIP_PREFIX))
     # A regional name the pass did not reconcile, its probes out of time,
     # keeps what it held.
     late = re.findall(r"regional (\S+): not reconciled", log.getvalue())

@@ -289,7 +289,7 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         # each run; the read is in the same place in both sources.
         "a drain set during the pass": {
             "pending": frozenset(), "lease": True,
-            "drain_during_dns_read": ("api-us-central1.quillrouter.com.", {"us-east4": "rollout:33807667585"}, 1)},
+            "drain_during_dns_read": ("api-us-central1.quillrouter.com.", {"us-east4": "rollout:7"}, 1)},
         "a write that needs its retry": {"pending": frozenset(), "fail_command": ("update",)},
         "records that already match": {
             "pending": frozenset(),
