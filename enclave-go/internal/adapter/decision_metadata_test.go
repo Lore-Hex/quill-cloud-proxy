@@ -39,3 +39,28 @@ func TestDecisionChunkWaitsForTerminalGate(t *testing.T) {
 		t.Fatalf("metadata bypassed terminal gate: %v %s", err, out.String())
 	}
 }
+
+// A chat stream for a route that hides what serves it publishes no search
+// result's source, the provider's own label for it, and no routing decision,
+// which only one provider sends; the result keeps both for the caller, and a
+// public route publishes both.
+func TestChatStreamHiddenRouteDropsProviderExtensions(t *testing.T) {
+	native := "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"answer [1]\"}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"trustedrouter_citations\":[\"https://example.com/a\"],\"trustedrouter_search_results\":[{\"title\":\"A\",\"url\":\"https://example.com/a\",\"source\":\"provider-index-x\"}],\"trustedrouter_decision\":{\"confidence\":0.9}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	for _, hide := range []bool{false, true} {
+		var out bytes.Buffer
+		result, err := TransformStreamCaptureControlled(strings.NewReader(native), &out, "id", "model", false, nil, nil, &StreamControl{HideUpstreamIdentity: hide})
+		if err != nil {
+			t.Fatal(err)
+		}
+		published := out.String()
+		if strings.Contains(published, "provider-index-x") == hide || strings.Contains(published, `"decision"`) == hide ||
+			!strings.Contains(published, `"url":"https://example.com/a"`) || !strings.Contains(published, `"title":"A"`) {
+			t.Fatalf("hide=%t published:\n%s", hide, published)
+		}
+		if len(result.SearchResults) != 1 || result.SearchResults[0].Source != "provider-index-x" || result.Decision["confidence"] != 0.9 {
+			t.Fatalf("hide=%t result lost provider values: %+v %v", hide, result.SearchResults, result.Decision)
+		}
+	}
+}

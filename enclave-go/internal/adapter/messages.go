@@ -17,7 +17,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"os"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -488,6 +492,15 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	sawUpstreamBytes := false
 
 	writeEvent := func(name string, payload map[string]any) error {
+		if options.HideUpstreamIdentity {
+			// As canonicalSSEBlock writes every other event a hidden route
+			// re-encodes: <, > and & as themselves.
+			block, err := canonicalSSEBlock(name, payload)
+			if err != nil {
+				return err
+			}
+			return writeSSEBlock(w, block)
+		}
 		body, err := json.Marshal(payload)
 		if err != nil {
 			return err
@@ -562,11 +575,17 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	for scanner.Scan() {
 		sawUpstreamBytes = true
 		raw := scanner.Bytes()
-		eventName, dataJSON := parseSSEBlock(raw)
+		// name is the event as the relay has always read it, by its
+		// "event: " line alone. Settlement, the terminal hold, the end of the
+		// stream and synthetic framing follow it on every route, so how a
+		// route publishes an event never changes what is billed.
+		name, dataJSON := parseSSEBlock(raw)
 		if dataJSON == nil {
 			continue
 		}
-		eventName = anthropicEventName(raw, eventName, dataJSON)
+		// eventName is the event as SSE names it, as a client reads it: the
+		// mode, and what a hidden route publishes, follow it.
+		eventName := anthropicEventName(raw, name, dataJSON)
 		if !modeChosen && anthropicStructuralEvent(eventName) {
 			modeChosen = true
 			passthrough = eventName == "message_start"
@@ -574,7 +593,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 
 		// Harvest settlement data regardless of mode.
 		rewritten := false // dataJSON no longer matches the block's data line
-		switch eventName {
+		switch name {
 		case "message_start":
 			// Route through mergeMessageStartUsage so native /v1/messages
 			// streaming records the Anthropic cache convention identically to
@@ -614,6 +633,9 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				rewritten = true
 			}
 		}
+		// A stop_reason makes the event terminal, read before any route
+		// rewrites the event.
+		terminal := name == "message_delta" && getString(getMap(dataJSON, "delta"), "stop_reason") != ""
 		// pub is the event a write that re-encodes it publishes, out what a
 		// preamble or passthrough write sends (nil drops either). On a
 		// public route they are the block as read and its bytes. Both come
@@ -642,7 +664,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			continue
 		}
 
-		if eventName == "message_delta" && getString(getMap(dataJSON, "delta"), "stop_reason") != "" {
+		if terminal {
 			// A stop_reason is not upstream success: an error may still follow.
 			// Hold terminal usage (and its settlement hook) until message_stop
 			// or clean EOF, just as the Chat and Responses adapters do.
@@ -660,23 +682,25 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			terminalDelta, terminalRaw = pub, string(out)
 			continue
 		}
-		if eventName == "message_stop" {
+		if name == "message_stop" {
 			if err := flushTerminal(); err != nil {
 				return StreamResult{}, err
 			}
 		}
 
 		if passthrough {
-			if eventName == "message_delta" && beforeTerminal != nil {
-				if err := writeEvent(eventName, pub); err != nil {
+			if name == "message_delta" && beforeTerminal != nil && !options.HideUpstreamIdentity {
+				if err := writeEvent(name, pub); err != nil {
 					return StreamResult{}, err
 				}
 				continue
 			}
+			// A hidden route publishes what it read from the block, or
+			// nothing (out is nil), with or without a settlement hook.
 			if err := writeSSEBlock(w, out); err != nil {
 				return StreamResult{}, err
 			}
-			if eventName == "message_stop" {
+			if name == "message_stop" {
 				return relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder), nil
 			}
 			continue
@@ -686,7 +710,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		if pub == nil {
 			continue // a hidden route publishes nothing of this block
 		}
-		switch eventName {
+		switch name {
 		case "content_block_start":
 			if err := ensureStarted(); err != nil {
 				return StreamResult{}, err
@@ -854,12 +878,19 @@ func publicSSEBlock(block []byte, payload map[string]any, rewritten bool) ([]byt
 }
 
 // hiddenRelay is a hidden route's state across one stream: the message ID
-// and model it publishes, and the upstream indexes of the content blocks it
-// dropped, so that it drops their later events too and, in a relayed
-// stream, closes the gap in later blocks' indexes.
+// and model it publishes, and the content blocks it has seen, by upstream
+// index. A block it dropped has its later events dropped too. A relayed
+// stream numbers the blocks it publishes from 0, in the order they first
+// appear, so every event of a block carries the one index; while each
+// number is the block's upstream index, as in any well-formed stream that
+// drops nothing, no map is allocated.
 type hiddenRelay struct {
 	messageID, model string
-	dropped          []int
+	dropped          map[int]struct{} // upstream indexes of blocks not published
+	numbered         int              // blocks numbered so far
+	remap            map[int]int      // upstream index to number, once one differs
+	identity         int              // blocks 0 to identity-1 are numbered by upstream index
+	unknown          int              // objects of a type no schema here knows, dropped
 }
 
 // block is what a hidden route publishes for a block the relay read as
@@ -868,7 +899,8 @@ type hiddenRelay struct {
 // plain block (plainSSEBlock), as providers send, is the event the relay
 // read; a canonical one with nothing to remove is relayed as received,
 // without allocating. Any other block is read again by the SSE rules
-// (events), so no event it holds is lost or misnamed.
+// (events), so no event it holds is lost or misnamed. Whatever is
+// re-encoded keeps the digits of every number its data holds.
 func (h *hiddenRelay) block(raw []byte, eventName string, dataJSON map[string]any, rewritten, wantOut bool) (map[string]any, []byte, error) {
 	if !plainSSEBlock(raw, eventName, dataJSON) {
 		return h.events(raw, eventName, dataJSON, rewritten, wantOut)
@@ -880,60 +912,156 @@ func (h *hiddenRelay) block(raw []byte, eventName string, dataJSON map[string]an
 	case !wantOut:
 		return dataJSON, nil, nil
 	}
-	out, err := hiddenSSEBlock(raw, eventName, dataJSON, rewritten || changed)
-	return dataJSON, out, err
+	if !hiddenEventPublished(eventName) {
+		return dataJSON, nil, nil
+	}
+	data, canonical := canonicalSSEData(raw, eventName)
+	if canonical && eventName != "error" && !rewritten && !changed && uniqueJSONKeys(data, dataJSON) {
+		return dataJSON, raw, nil
+	}
+	if !canonical {
+		data = plainSSEData(raw)
+	}
+	pub := dataJSON
+	if lossless := losslessObject(data); lossless != nil {
+		// The same redaction, on a reading that keeps each number's digits,
+		// with the index hide gave the event.
+		h.hide(eventName, lossless, false, false)
+		if index, ok := dataJSON["index"]; ok {
+			lossless["index"] = index
+		}
+		pub = lossless
+	}
+	published, _ := hiddenEventPayload(eventName, pub)
+	out, err := canonicalSSEBlock(eventName, published)
+	return pub, out, err
+}
+
+// plainSSEData is the value of a plain block's one data line.
+func plainSSEData(block []byte) []byte {
+	for rest, more := block, true; more; {
+		var line []byte
+		line, rest, more = cutSSELine(rest)
+		if field, value := sseField(line); bytes.Equal(field, sseDataField) {
+			return value
+		}
+	}
+	return nil
 }
 
 // hide redacts an event's payload in place (hideAnthropicEventIdentity),
 // reporting whether it changed the payload and whether the event is
-// published. With track set, for the reading a route publishes, it records a
-// content block it drops by its upstream index and drops that block's later
-// events; with renumber set too, as a relayed stream keeps upstream indexes,
-// a later block's index closes the gap.
+// published. A content block event without a block index, a non-negative
+// integer, is not. With track set, for the reading a route publishes, a
+// content block it drops is recorded by upstream index and its later events
+// dropped; with renumber set too, as a relayed stream keeps upstream
+// indexes, each event carries its block's number.
 func (h *hiddenRelay) hide(name string, payload map[string]any, track, renumber bool) (changed, keep bool) {
-	changed, keep = hideAnthropicEventIdentity(name, payload, h.messageID, h.model)
+	var unknown int
+	changed, keep = hideAnthropicEventIdentity(name, payload, h.messageID, h.model, &unknown)
+	if track && unknown > 0 {
+		h.unknown += unknown
+		noteHiddenUnknownTypes(unknown)
+	}
 	switch name {
 	case "content_block_start", "content_block_delta", "content_block_stop":
 	default:
 		return changed, keep
 	}
-	upstream, ok := payload["index"].(float64)
-	if !track || !ok {
+	upstream, valid := blockIndex(payload["index"])
+	if !valid {
+		return changed, false // a client cannot place it
+	}
+	if !track {
 		return changed, keep
 	}
-	index, below := int(upstream), 0
-	for _, dropped := range h.dropped {
-		if dropped == index {
-			return changed, false
+	if _, gone := h.dropped[upstream]; gone {
+		return changed, false
+	}
+	if !keep {
+		// A block whose start is not published is dropped, unless a
+		// relayed stream already published an event of it.
+		if _, seen := h.number(upstream); name == "content_block_start" && (!renumber || !seen) {
+			if h.dropped == nil {
+				h.dropped = make(map[int]struct{})
+			}
+			h.dropped[upstream] = struct{}{}
 		}
-		if dropped < index {
-			below++
+		return changed, false
+	}
+	if !renumber {
+		return changed, true
+	}
+	number, seen := h.number(upstream)
+	if !seen {
+		number = h.numbered
+		h.numbered++
+		if h.remap != nil || number != upstream {
+			if h.remap == nil {
+				h.remap, h.identity = make(map[int]int), number
+			}
+			h.remap[upstream] = number
 		}
 	}
-	switch {
-	case !keep && name == "content_block_start":
-		h.dropped = append(h.dropped, index)
-	case keep && renumber && below > 0:
-		payload["index"] = float64(index - below)
+	if number != upstream {
+		payload["index"] = float64(number)
 		changed = true
 	}
-	return changed, keep
+	return changed, true
 }
 
-// hiddenSSEBlock is a plain block as a hidden route writes it: just
-// "event: <name>" and one data line, for the Messages frames, ping and a
-// neutral error; any other event is dropped (nil). The block itself is
-// relayed only when it already is that, with nothing rewritten and no key
-// repeated in its JSON.
-func hiddenSSEBlock(block []byte, eventName string, payload map[string]any, rewritten bool) ([]byte, error) {
-	published, ok := hiddenEventPayload(eventName, payload)
-	if !ok {
-		return nil, nil
+// number is the index a relayed stream publishes for the block with this
+// upstream index, and whether the block has one yet.
+func (h *hiddenRelay) number(upstream int) (int, bool) {
+	if h.remap == nil {
+		return upstream, upstream < h.numbered
 	}
-	if data, canonical := canonicalSSEData(block, eventName); canonical && eventName != "error" && !rewritten && uniqueJSONKeys(data, payload) {
-		return block, nil
+	if number, ok := h.remap[upstream]; ok {
+		return number, true
 	}
-	return canonicalSSEBlock(eventName, published)
+	return upstream, upstream < h.identity
+}
+
+// maxBlockIndex bounds the block indexes a hidden route publishes.
+const maxBlockIndex = math.MaxInt32
+
+// blockIndex is a content block event's index when it is a non-negative
+// integer no larger than maxBlockIndex, as the relay's reading (float64)
+// or a lossless one (json.Number) holds it.
+func blockIndex(value any) (int, bool) {
+	var index float64
+	switch value := value.(type) {
+	case float64:
+		index = value
+	case json.Number:
+		var err error
+		if index, err = value.Float64(); err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if index < 0 || index > maxBlockIndex || index != math.Trunc(index) {
+		return 0, false
+	}
+	return int(index), true
+}
+
+// losslessObject reads data as one JSON object, keeping each number's
+// digits (json.Number), so a payload re-encoded for publication keeps
+// integers a float64 would round; nil when data is anything else.
+// Settlement keeps the relay's own reading.
+func losslessObject(data []byte) map[string]any {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var parsed map[string]any
+	if decoder.Decode(&parsed) != nil {
+		return nil
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil // more than one value
+	}
+	return parsed
 }
 
 // uniqueJSONKeys reports, without allocating, whether data, the JSON text
@@ -991,12 +1119,18 @@ func decodedKeyCount(value any) int {
 // are not published (false).
 func hiddenEventPayload(eventName string, payload map[string]any) (map[string]any, bool) {
 	switch {
+	case !hiddenEventPublished(eventName):
+		return nil, false
 	case eventName == "error":
 		return neutralAnthropicError(payload), true
-	case eventName == "ping" || anthropicStructuralEvent(eventName):
-		return payload, true
 	}
-	return nil, false
+	return payload, true
+}
+
+// hiddenEventPublished reports whether a hidden route publishes events of
+// this name: the Messages frames, ping and error.
+func hiddenEventPublished(eventName string) bool {
+	return eventName == "error" || eventName == "ping" || anthropicStructuralEvent(eventName)
 }
 
 // events is block for a block that is not plain: one framed with CR line
@@ -1110,13 +1244,10 @@ func sseEvents(block []byte) []sseEvent {
 
 // payload is the event's data as SSE defines it, its data fields joined
 // with "\n", when that is one JSON object, else nil: a client reads the
-// joined data, so no single line of it is the event.
+// joined data, so no single line of it is the event. Its numbers keep their
+// digits (losslessObject).
 func (e sseEvent) payload() map[string]any {
-	var parsed map[string]any
-	if json.Unmarshal([]byte(strings.Join(e.data, "\n")), &parsed) != nil {
-		return nil
-	}
-	return parsed
+	return losslessObject([]byte(strings.Join(e.data, "\n")))
 }
 
 var sseEventField, sseDataField = []byte("event"), []byte("data")
@@ -1223,67 +1354,91 @@ func writeSSEBlock(w io.Writer, block []byte) error {
 // message_stop, say), and any of them, or a standard field holding a value
 // of another type, can name or locate what served the request. A content
 // block or delta keeps the standard fields of its type (hiddenBlockTypes,
-// hiddenDeltaTypes), and one of any other type is not published: what its
-// fields name is unknown. The model's own values (text, thinking,
-// signatures, tool input, partial JSON) stay as sent, tool_use IDs
-// included.
+// hiddenDeltaTypes, as the Messages API reference defines them), and one of
+// any other type is not published: what its fields name is unknown. Nor is
+// a block or delta whose required object (a citation, a tool result's
+// content) is of no standard type, so no event is published hollow. The
+// model's own values (text, thinking, signatures, tool input, partial JSON)
+// stay as sent, tool_use IDs included. A tool's free-text diagnostic is
+// published as null, and an enumerated value outside the standard ones (a
+// stop reason, a tool error code) as the standard value for it.
 var (
 	hiddenEventFields = map[string]hiddenObject{
 		"message_start":       {"type": hiddenAny, "message": hiddenObjectOrNull},
-		"content_block_start": {"type": hiddenAny, "index": hiddenNumber, "content_block": {kind: kindObject, of: hiddenBlockTypes}},
-		"content_block_delta": {"type": hiddenAny, "index": hiddenNumber, "delta": {kind: kindObject, of: hiddenDeltaTypes}},
+		"content_block_start": {"type": hiddenAny, "index": hiddenNumber, "content_block": {kind: kindObject, of: hiddenBlockTypes, required: true}},
+		"content_block_delta": {"type": hiddenAny, "index": hiddenNumber, "delta": {kind: kindObject, of: hiddenDeltaTypes, required: true}},
 		"content_block_stop":  {"type": hiddenAny, "index": hiddenNumber},
-		"message_delta":       {"type": hiddenAny, "delta": hiddenFreeObject, "usage": hiddenFreeObject},
+		"message_delta":       {"type": hiddenAny, "delta": {kind: kindObject, fields: hiddenMessageDeltaFields}, "usage": hiddenUsage},
 		"message_stop":        {"type": hiddenAny},
 		"ping":                {"type": hiddenAny},
 	}
 	// The relay sets id and model, and normalizes type and role.
 	hiddenMessageFields = hiddenObject{
 		"id": hiddenAny, "type": hiddenAny, "role": hiddenAny, "model": hiddenAny, "content": {kind: kindArray, of: hiddenBlockTypes},
-		"stop_reason": hiddenStringOrNull, "stop_sequence": hiddenStringOrNull, "usage": hiddenFreeObject,
+		"stop_reason": hiddenStopReason, "stop_sequence": hiddenStringOrNull, "usage": hiddenUsage,
 	}
-	hiddenMessageDeltaFields = hiddenObject{"stop_reason": hiddenStringOrNull, "stop_sequence": hiddenStringOrNull}
+	hiddenMessageDeltaFields = hiddenObject{"stop_reason": hiddenStopReason, "stop_sequence": hiddenStringOrNull}
+	// hiddenStopReason is a stop reason: one the Messages API defines, as
+	// sent; another provider's word for one of them, as that one; and any
+	// other, as end_turn, which is how settlement reads it (mapStopReason).
+	hiddenStopReason = hiddenField{kind: kindString | kindNull, fallback: "end_turn", values: map[string]string{
+		"end_turn": "end_turn", "max_tokens": "max_tokens", "stop_sequence": "stop_sequence", "tool_use": "tool_use",
+		"pause_turn": "pause_turn", "refusal": "refusal", "model_context_window_exceeded": "model_context_window_exceeded",
+		"compaction": "compaction",
+		// Other providers' words for those.
+		"length": "max_tokens", "content_filter": "refusal", "guardrail_intervened": "refusal",
+	}}
 	// usage.inference_geo and other provider-only usage keys locate or name
 	// the provider; token counts, cache detail and the tier stay.
 	// neutralizeServiceTier handles service_tier.
+	hiddenUsage       = hiddenField{kind: kindObject, fields: hiddenUsageFields}
 	hiddenUsageFields = hiddenObject{
 		"input_tokens": hiddenNumberOrNull, "output_tokens": hiddenNumberOrNull,
 		"cache_creation_input_tokens": hiddenNumberOrNull, "cache_read_input_tokens": hiddenNumberOrNull,
-		"cache_creation": hiddenObjectOrNull, "server_tool_use": hiddenObjectOrNull, "service_tier": hiddenAny,
+		"cache_creation": {kind: kindObject | kindNull, fields: hiddenObject{
+			"ephemeral_5m_input_tokens": hiddenNumberOrNull, "ephemeral_1h_input_tokens": hiddenNumberOrNull}},
+		"server_tool_use": {kind: kindObject | kindNull, fields: hiddenObject{
+			"web_search_requests": hiddenNumberOrNull, "web_fetch_requests": hiddenNumberOrNull}},
+		"service_tier": hiddenAny,
 	}
-	hiddenCacheCreationFields = hiddenObject{"ephemeral_5m_input_tokens": hiddenNumberOrNull, "ephemeral_1h_input_tokens": hiddenNumberOrNull}
-	hiddenServerToolUseFields = hiddenObject{"web_search_requests": hiddenNumberOrNull, "web_fetch_requests": hiddenNumberOrNull}
 
 	// hiddenBlockTypes are the Messages API's content block types, as a
-	// content_block_start or a message's content holds them.
+	// content_block_start or a message's content holds them, with the
+	// beta compaction and MCP connector blocks.
 	hiddenBlockTypes = hiddenUnion{
 		"text":              hiddenTextFields,
 		"thinking":          {"thinking": hiddenString, "signature": hiddenString},
 		"redacted_thinking": {"data": hiddenString},
-		"tool_use":          hiddenToolUseFields,
-		"server_tool_use":   hiddenToolUseFields,
-		"mcp_tool_use":      {"id": hiddenString, "name": hiddenString, "server_name": hiddenString, "input": hiddenFreeObject},
+		"tool_use": {"id": hiddenString, "name": hiddenString, "input": hiddenFreeObject, "caller": hiddenCaller,
+			"toolset_name": hiddenStringOrNull},
+		"server_tool_use": {"id": hiddenString, "name": hiddenString, "input": hiddenFreeObject, "caller": hiddenCaller},
+		"mcp_tool_use":    {"id": hiddenString, "name": hiddenString, "server_name": hiddenString, "input": hiddenFreeObject},
 		"mcp_tool_result": {"tool_use_id": hiddenString, "is_error": hiddenBool,
-			"content": {kind: kindString | kindArray, of: hiddenUnion{"text": hiddenTextFields}}},
+			"content": {kind: kindString | kindArray, of: hiddenUnion{"text": hiddenTextFields, "image": hiddenImageFields}}},
 		"container_upload":                       {"file_id": hiddenString},
-		"web_search_tool_result":                 hiddenToolResult(kindObject|kindArray, hiddenWebSearchContent),
-		"web_fetch_tool_result":                  hiddenToolResult(kindObject, hiddenWebFetchContent),
-		"code_execution_tool_result":             hiddenToolResult(kindObject, hiddenCodeExecutionContent),
-		"bash_code_execution_tool_result":        hiddenToolResult(kindObject, hiddenBashContent),
-		"text_editor_code_execution_tool_result": hiddenToolResult(kindObject, hiddenTextEditorContent),
-		"tool_search_tool_result":                hiddenToolResult(kindObject, hiddenToolSearchContent),
+		"compaction":                             {"content": hiddenStringOrNull, "encrypted_content": hiddenStringOrNull, "signature": hiddenStringOrNull},
+		"web_search_tool_result":                 hiddenToolResult(kindObject|kindArray, hiddenWebSearchContent, true),
+		"web_fetch_tool_result":                  hiddenToolResult(kindObject, hiddenWebFetchContent, true),
+		"code_execution_tool_result":             hiddenToolResult(kindObject, hiddenCodeExecutionContent, false),
+		"bash_code_execution_tool_result":        hiddenToolResult(kindObject, hiddenBashContent, false),
+		"text_editor_code_execution_tool_result": hiddenToolResult(kindObject, hiddenTextEditorContent, false),
+		"tool_search_tool_result":                hiddenToolResult(kindObject, hiddenToolSearchContent, false),
 	}
-	// hiddenDeltaTypes are the Messages API's content block delta types.
+	// hiddenDeltaTypes are the Messages API's content block delta types,
+	// with the beta compaction delta.
 	hiddenDeltaTypes = hiddenUnion{
-		"text_delta":       {"text": hiddenString},
-		"thinking_delta":   {"thinking": hiddenString},
-		"signature_delta":  {"signature": hiddenString},
-		"input_json_delta": {"partial_json": hiddenString},
-		"citations_delta":  {"citation": {kind: kindObject, of: hiddenCitationTypes}},
+		"text_delta":       {"text": hiddenRequiredString},
+		"thinking_delta":   {"thinking": hiddenRequiredString},
+		"signature_delta":  {"signature": hiddenRequiredString},
+		"input_json_delta": {"partial_json": hiddenRequiredString},
+		"citations_delta":  {"citation": {kind: kindObject, of: hiddenCitationTypes, required: true}},
+		"compaction_delta": {"content": hiddenStringOrNull, "encrypted_content": hiddenStringOrNull},
 	}
-	hiddenTextFields    = hiddenObject{"text": hiddenString, "citations": {kind: kindArray | kindNull, of: hiddenCitationTypes}}
-	hiddenToolUseFields = hiddenObject{"id": hiddenString, "name": hiddenString, "input": hiddenFreeObject,
-		"caller": {kind: kindObject, of: hiddenUnion{"direct": {}, "code_execution_20250825": {"tool_id": hiddenString}}}}
+	hiddenTextFields  = hiddenObject{"text": hiddenString, "citations": {kind: kindArray | kindNull, of: hiddenCitationTypes}}
+	hiddenImageFields = hiddenObject{"source": {kind: kindObject, required: true, of: hiddenUnion{
+		"base64": {"media_type": hiddenString, "data": hiddenString}, "url": {"url": hiddenString}}}}
+	hiddenCaller = hiddenField{kind: kindObject, of: hiddenUnion{
+		"direct": {}, "code_execution_20250825": {"tool_id": hiddenString}, "code_execution_20260120": {"tool_id": hiddenString}}}
 	hiddenCitationTypes = hiddenUnion{
 		"char_location":          hiddenDocumentCitation("start_char_index", "end_char_index"),
 		"page_location":          hiddenDocumentCitation("start_page_number", "end_page_number"),
@@ -1293,26 +1448,32 @@ var (
 		"search_result_location": {"cited_text": hiddenString, "search_result_index": hiddenNumber, "source": hiddenString,
 			"title": hiddenStringOrNull, "start_block_index": hiddenNumber, "end_block_index": hiddenNumber},
 	}
-	hiddenToolError        = hiddenObject{"error_code": hiddenString}
 	hiddenWebSearchContent = hiddenUnion{
-		"web_search_result": {"url": hiddenString, "title": hiddenString, "encrypted_content": hiddenString,
+		"web_search_result": {"url": hiddenString, "title": hiddenStringOrNull, "encrypted_content": hiddenString,
 			"page_age": hiddenStringOrNull},
-		"web_search_tool_result_error": hiddenToolError,
+		"web_search_tool_result_error": hiddenToolError(false, "invalid_tool_input", "unavailable", "max_uses_exceeded",
+			"too_many_requests", "query_too_long", "request_too_large"),
 	}
 	hiddenDocumentSource  = hiddenObject{"media_type": hiddenString, "data": hiddenString}
 	hiddenWebFetchContent = hiddenUnion{
-		"web_fetch_result": {"url": hiddenString, "retrieved_at": hiddenStringOrNull, "content": {kind: kindObject, of: hiddenUnion{
-			"document": {"title": hiddenStringOrNull, "source": {kind: kindObject, of: hiddenUnion{"text": hiddenDocumentSource, "base64": hiddenDocumentSource}}},
+		"web_fetch_result": {"url": hiddenString, "retrieved_at": hiddenStringOrNull, "content": {kind: kindObject, required: true, of: hiddenUnion{
+			"document": {"title": hiddenStringOrNull, "citations": {kind: kindObject | kindNull, fields: hiddenObject{"enabled": hiddenBool}},
+				"source": {kind: kindObject, required: true, of: hiddenUnion{"text": hiddenDocumentSource, "base64": hiddenDocumentSource}}},
 		}}},
-		"web_fetch_tool_result_error": hiddenToolError,
+		"web_fetch_tool_result_error": hiddenToolError(false, "invalid_tool_input", "url_too_long", "url_not_allowed",
+			"url_not_in_prior_context", "url_not_accessible", "unsupported_content_type", "too_many_requests",
+			"max_uses_exceeded", "unavailable", "content_too_large"),
 	}
 	hiddenCodeExecutionContent = hiddenUnion{
-		"code_execution_result":            hiddenExecutionResult("code_execution_output"),
-		"code_execution_tool_result_error": hiddenToolError,
+		"code_execution_result":           hiddenExecutionResult("stdout", "code_execution_output"),
+		"encrypted_code_execution_result": hiddenExecutionResult("encrypted_stdout", "code_execution_output"),
+		"code_execution_tool_result_error": hiddenToolError(false, "invalid_tool_input", "unavailable", "too_many_requests",
+			"execution_time_exceeded"),
 	}
 	hiddenBashContent = hiddenUnion{
-		"bash_code_execution_result":            hiddenExecutionResult("bash_code_execution_output"),
-		"bash_code_execution_tool_result_error": hiddenToolError,
+		"bash_code_execution_result": hiddenExecutionResult("stdout", "bash_code_execution_output"),
+		"bash_code_execution_tool_result_error": hiddenToolError(false, "invalid_tool_input", "unavailable", "too_many_requests",
+			"execution_time_exceeded", "output_file_too_large"),
 	}
 	hiddenTextEditorContent = hiddenUnion{
 		"text_editor_code_execution_view_result": {"file_type": hiddenString, "content": hiddenString,
@@ -1320,33 +1481,57 @@ var (
 		"text_editor_code_execution_create_result": {"is_file_update": hiddenBool},
 		"text_editor_code_execution_str_replace_result": {"old_start": hiddenNumberOrNull, "old_lines": hiddenNumberOrNull,
 			"new_start": hiddenNumberOrNull, "new_lines": hiddenNumberOrNull, "lines": {kind: kindArray | kindNull, items: kindString}},
-		"text_editor_code_execution_tool_result_error": {"error_code": hiddenString, "error_message": hiddenStringOrNull},
+		"text_editor_code_execution_tool_result_error": hiddenToolError(true, "invalid_tool_input", "unavailable",
+			"too_many_requests", "execution_time_exceeded", "file_not_found"),
 	}
 	hiddenToolSearchContent = hiddenUnion{
 		"tool_search_tool_search_result": {"tool_references": {kind: kindArray, of: hiddenUnion{"tool_reference": {"tool_name": hiddenString}}}},
-		"tool_search_tool_result_error":  hiddenToolError,
+		"tool_search_tool_result_error": hiddenToolError(true, "invalid_tool_input", "unavailable", "too_many_requests",
+			"execution_time_exceeded"),
 	}
 
-	hiddenAny          = hiddenField{kind: kindAny} // the relay sets or checks the value itself
-	hiddenBool         = hiddenField{kind: kindBool}
-	hiddenNumber       = hiddenField{kind: kindNumber}
-	hiddenNumberOrNull = hiddenField{kind: kindNumber | kindNull}
-	hiddenString       = hiddenField{kind: kindString}
-	hiddenStringOrNull = hiddenField{kind: kindString | kindNull}
-	hiddenFreeObject   = hiddenField{kind: kindObject} // a tool's input, or filtered by its own code
-	hiddenObjectOrNull = hiddenField{kind: kindObject | kindNull}
+	hiddenAny            = hiddenField{kind: kindAny} // the relay sets or checks the value itself
+	hiddenBool           = hiddenField{kind: kindBool}
+	hiddenNumber         = hiddenField{kind: kindNumber}
+	hiddenNumberOrNull   = hiddenField{kind: kindNumber | kindNull}
+	hiddenString         = hiddenField{kind: kindString}
+	hiddenRequiredString = hiddenField{kind: kindString, required: true} // a delta's one value
+	hiddenStringOrNull   = hiddenField{kind: kindString | kindNull}
+	hiddenFreeObject     = hiddenField{kind: kindObject} // a tool's input, kept as sent
+	hiddenObjectOrNull   = hiddenField{kind: kindObject | kindNull}
 )
 
 // hiddenToolResult is a server tool result block: the tool_use_id it
-// answers and its content, of the given kinds and types.
-func hiddenToolResult(kind hiddenKind, content hiddenUnion) hiddenObject {
-	return hiddenObject{"tool_use_id": hiddenString, "content": {kind: kind, of: content}}
+// answers, its content, of the given kinds and types, and, for the tools
+// whose results name it, the caller.
+func hiddenToolResult(kind hiddenKind, content hiddenUnion, caller bool) hiddenObject {
+	fields := hiddenObject{"tool_use_id": hiddenString, "content": {kind: kind, of: content, required: true}}
+	if caller {
+		fields["caller"] = hiddenCaller
+	}
+	return fields
 }
 
-// hiddenExecutionResult is a code execution result whose content lists
-// output files of type output.
-func hiddenExecutionResult(output string) hiddenObject {
-	return hiddenObject{"stdout": hiddenString, "stderr": hiddenString, "return_code": hiddenNumber,
+// hiddenToolError is a server tool's error: one of its documented codes,
+// any other code published as unavailable, and, for the tools that send
+// one, a free-text message, published as null, since a provider's
+// diagnostic can name it, its region or its request.
+func hiddenToolError(message bool, codes ...string) hiddenObject {
+	values := make(map[string]string, len(codes))
+	for _, code := range codes {
+		values[code] = code
+	}
+	fields := hiddenObject{"error_code": {kind: kindString, required: true, values: values, fallback: "unavailable"}}
+	if message {
+		fields["error_message"] = hiddenField{kind: kindString | kindNull, neutral: true}
+	}
+	return fields
+}
+
+// hiddenExecutionResult is a code execution result, its output in the given
+// field, whose content lists output files of type output.
+func hiddenExecutionResult(stdout, output string) hiddenObject {
+	return hiddenObject{stdout: hiddenString, "stderr": hiddenString, "return_code": hiddenNumber,
 		"content": {kind: kindArray, of: hiddenUnion{output: {"file_id": hiddenString}}}}
 }
 
@@ -1370,7 +1555,8 @@ const (
 	kindAny = kindNull | kindBool | kindNumber | kindString | kindObject | kindArray
 )
 
-// holds reports whether v, as encoding/json decodes it, is of kind k.
+// holds reports whether v, as encoding/json decodes it (a number as a
+// float64, or as a json.Number), is of kind k.
 func (k hiddenKind) holds(v any) bool {
 	var t hiddenKind
 	switch v.(type) {
@@ -1378,7 +1564,7 @@ func (k hiddenKind) holds(v any) bool {
 		t = kindNull
 	case bool:
 		t = kindBool
-	case float64:
+	case float64, json.Number:
 		t = kindNumber
 	case string:
 		t = kindString
@@ -1391,13 +1577,22 @@ func (k hiddenKind) holds(v any) bool {
 }
 
 // hiddenField is what a field a hidden route keeps may hold: a value of
-// kind, where an object must be of a type in of, filtered to that type's
-// fields, and a list keeps only such objects, or values of kind items. An
-// object or list with neither (a tool's input) is kept as sent.
+// kind. An object must be of a type in of, filtered to that type's fields,
+// or, with fields, is filtered to those; a list keeps only such objects, or
+// values of kind items; an object or list with none of these (a tool's
+// input) is kept as sent. A string with values is published as values has
+// it, any other non-empty one as fallback; a neutral one, a free-text
+// diagnostic, as null. An object without a required field it allows, or
+// with one of no type the field's union has, is not published.
 type hiddenField struct {
-	kind  hiddenKind
-	of    hiddenUnion
-	items hiddenKind
+	kind     hiddenKind
+	of       hiddenUnion
+	fields   hiddenObject
+	items    hiddenKind
+	required bool
+	values   map[string]string
+	fallback string
+	neutral  bool
 }
 
 // hiddenObject is the fields an object a hidden route publishes keeps.
@@ -1406,49 +1601,57 @@ type hiddenObject map[string]hiddenField
 // hiddenUnion is the fields each type (its "type" value) of an object keeps.
 type hiddenUnion map[string]hiddenObject
 
+// hiddenUnknownTypes counts the objects of a type no schema here knows that
+// hidden routes have dropped (a block type newer than hiddenBlockTypes,
+// say), a signal to add the type once it is standard. Nothing of what they
+// held is recorded, not even the type.
+var (
+	hiddenUnknownTypes  atomic.Uint64
+	hiddenUnknownLogged atomic.Int64 // when the count was last logged, in Unix seconds
+)
+
+// noteHiddenUnknownTypes adds n to hiddenUnknownTypes, logging the total at
+// most once a minute.
+func noteHiddenUnknownTypes(n int) { noteHiddenUnknownTypesAt(n, time.Now().Unix()) }
+
+// noteHiddenUnknownTypesAt is noteHiddenUnknownTypes at now, in Unix seconds.
+func noteHiddenUnknownTypesAt(n int, now int64) {
+	total := hiddenUnknownTypes.Add(uint64(n))
+	if last := hiddenUnknownLogged.Load(); now-last >= 60 && hiddenUnknownLogged.CompareAndSwap(last, now) {
+		fmt.Fprintf(os.Stderr, "enclave.hidden_unknown_type_dropped total=%d\n", total)
+	}
+}
+
 // hideAnthropicEventIdentity rewrites a frame's payload for a hidden route,
 // reporting whether it changed anything and whether the event is published:
 // only hiddenEventFields of the right type survive, the type is the event's
 // name, a message_start names messageID and model, usage keeps only
 // hiddenUsageFields with a neutral service tier, and a content block or
 // delta keeps its type's fields, the event not published when it has no
-// block or delta of a standard type. Other events are left alone.
-func hideAnthropicEventIdentity(eventName string, data map[string]any, messageID, model string) (changed, keep bool) {
+// block or delta of a standard type. Other events are left alone. Each
+// object it drops for being of no type its schema knows adds one to
+// *unknown.
+func hideAnthropicEventIdentity(eventName string, data map[string]any, messageID, model string, unknown *int) (changed, keep bool) {
 	fields, ok := hiddenEventFields[eventName]
 	if !ok {
 		return false, true
 	}
-	changed = keepFields(data, fields)
+	changed, keep = keepFields(data, fields, unknown)
 	if setString(data, "type", eventName, true) {
 		changed = true
 	}
-	switch eventName {
-	case "message_start":
-		if message := getMap(data, "message"); message != nil {
-			message["id"], message["model"] = messageID, model
-			keepFields(message, hiddenMessageFields)
-			setString(message, "type", "message", false)
-			setString(message, "role", "assistant", false)
-			hideUsageIdentity(getMap(message, "usage"))
-			changed = true
-		}
-	case "content_block_start":
-		if _, ok := data["content_block"]; !ok {
-			return changed, false
-		}
-	case "content_block_delta":
-		if _, ok := data["delta"]; !ok {
-			return changed, false
-		}
-	case "message_delta":
-		if keepFields(getMap(data, "delta"), hiddenMessageDeltaFields) {
-			changed = true
-		}
-		if hideUsageIdentity(getMap(data, "usage")) {
-			changed = true
-		}
+	if neutralizeServiceTier(getMap(data, "usage")) {
+		changed = true
 	}
-	return changed, true
+	if message := getMap(data, "message"); eventName == "message_start" && message != nil {
+		message["id"], message["model"] = messageID, model
+		keepFields(message, hiddenMessageFields, unknown)
+		setString(message, "type", "message", false)
+		setString(message, "role", "assistant", false)
+		neutralizeServiceTier(getMap(message, "usage"))
+		changed = true
+	}
+	return changed, keep
 }
 
 // setString sets m[key] to want unless it already is, reporting whether it
@@ -1462,62 +1665,69 @@ func setString(m map[string]any, key, want string, always bool) bool {
 	return true
 }
 
-func hideUsageIdentity(usageBody map[string]any) bool {
-	filtered := keepFields(usageBody, hiddenUsageFields)
-	if keepFields(getMap(usageBody, "cache_creation"), hiddenCacheCreationFields) {
-		filtered = true
-	}
-	if keepFields(getMap(usageBody, "server_tool_use"), hiddenServerToolUseFields) {
-		filtered = true
-	}
-	return neutralizeServiceTier(usageBody) || filtered
-}
-
 // keepFields keeps only the keys of m that allowed has, each holding a value
-// its field allows, filtered, reporting whether it changed m. A nil map has
-// none.
-func keepFields(m map[string]any, allowed hiddenObject) bool {
-	changed := false
+// its field allows, filtered, reporting whether it changed m and whether m
+// still holds every field allowed requires. A nil map has none.
+func keepFields(m map[string]any, allowed hiddenObject, unknown *int) (changed, ok bool) {
 	for key, value := range m {
-		if keepField(m, key, value, allowed) {
+		if keepField(m, key, value, allowed, unknown) {
 			changed = true
 		}
 	}
-	return changed
+	return changed, hasRequired(m, allowed)
+}
+
+// hasRequired reports whether m holds every field allowed requires.
+func hasRequired(m map[string]any, allowed hiddenObject) bool {
+	for key, field := range allowed {
+		if _, ok := m[key]; field.required && !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // keepTyped filters m to the fields of its type in types, reporting whether
-// types has its type (else m is not published) and whether it changed m.
-func keepTyped(m map[string]any, types hiddenUnion) (known, changed bool) {
+// m may be published, being of a type types has and holding the fields that
+// type requires, and whether it changed m. One of no type types has adds
+// one to *unknown.
+func keepTyped(m map[string]any, types hiddenUnion, unknown *int) (ok, changed bool) {
 	typ, _ := m["type"].(string)
 	fields, known := types[typ]
 	if !known {
+		*unknown++
 		return false, false
 	}
 	for key, value := range m {
-		if key != "type" && keepField(m, key, value, fields) {
+		if key != "type" && keepField(m, key, value, fields, unknown) {
 			changed = true
 		}
 	}
-	return true, changed
+	return hasRequired(m, fields), changed
 }
 
 // keepField deletes m[key], whose value is value, unless allowed has key and
 // its field allows the value, which it filters; it reports whether it
 // changed m.
-func keepField(m map[string]any, key string, value any, allowed hiddenObject) bool {
+func keepField(m map[string]any, key string, value any, allowed hiddenObject, unknown *int) bool {
 	field, ok := allowed[key]
 	if !ok || !field.kind.holds(value) {
 		delete(m, key)
 		return true
 	}
 	switch value := value.(type) {
+	case string:
+		return field.keepString(m, key, value)
 	case map[string]any:
+		if field.fields != nil {
+			changed, _ := keepFields(value, field.fields, unknown)
+			return changed
+		}
 		if field.of == nil {
 			return false
 		}
-		known, changed := keepTyped(value, field.of)
-		if !known {
+		ok, changed := keepTyped(value, field.of, unknown)
+		if !ok {
 			delete(m, key)
 			return true
 		}
@@ -1529,7 +1739,7 @@ func keepField(m map[string]any, key string, value any, allowed hiddenObject) bo
 		changed := false
 		kept := value[:0]
 		for _, item := range value {
-			keep, filtered := field.keepItem(item)
+			keep, filtered := field.keepItem(item, unknown)
 			if keep {
 				kept = append(kept, item)
 			}
@@ -1543,9 +1753,30 @@ func keepField(m map[string]any, key string, value any, allowed hiddenObject) bo
 	return false
 }
 
+// keepString sets m[key], a string field f allows holding value, to what a
+// hidden route publishes for it, reporting whether that changed m.
+func (f hiddenField) keepString(m map[string]any, key, value string) bool {
+	switch {
+	case f.neutral:
+		m[key] = nil
+		return true
+	case f.values == nil || value == "":
+		return false
+	}
+	published, standard := f.values[value]
+	if !standard {
+		published = f.fallback
+	}
+	if published == value {
+		return false
+	}
+	m[key] = published
+	return true
+}
+
 // keepItem reports whether a list field f may hold item, which it filters,
 // and whether it changed item.
-func (f hiddenField) keepItem(item any) (keep, changed bool) {
+func (f hiddenField) keepItem(item any, unknown *int) (keep, changed bool) {
 	if f.of == nil {
 		return f.items.holds(item), false
 	}
@@ -1553,7 +1784,7 @@ func (f hiddenField) keepItem(item any) (keep, changed bool) {
 	if !ok {
 		return false, false
 	}
-	return keepTyped(object, f.of)
+	return keepTyped(object, f.of, unknown)
 }
 
 // NeutralServiceTier is the service tier a route that hides what serves it

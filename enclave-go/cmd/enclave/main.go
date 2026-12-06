@@ -2137,11 +2137,17 @@ func serveChatNonStreaming(
 		req.Model = selectedModel
 	}
 	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
+	searchResults, decision := result.SearchResults, result.Decision
+	if hidesUpstreamIdentity(authorization) {
+		// A search result's source is the provider's label, and only one
+		// provider sends a routing decision.
+		searchResults, decision = adapter.WithoutProviderSource(searchResults), nil
+	}
 	var body bytes.Buffer
 	if err := adapter.WriteChatCompletionResponseWithProviderMetadata(
 		&body, requestID, responseModel, result.Text, adapter.VisibleThinking(req, result.Thinking),
 		result.ToolCalls, inputTokens, outputTokens, result.Usage, time.Now().Unix(),
-		result.FinishReason, result.Citations, result.SearchResults, result.Decision,
+		result.FinishReason, result.Citations, searchResults, decision,
 	); err != nil {
 		// Nothing is delivered and nothing has been settled: close the hold.
 		refundHold(ctx, trGateway, authorization, 500, "response_encoding_error", time.Since(requestStarted).Seconds(), req.Metadata)
@@ -2645,7 +2651,7 @@ func serveStreaming(
 		stageDControl = &adapter.StreamControl{}
 	}
 	// The provider's word for the ordinary tier tells which provider served.
-	stageDControl.HideProviderServiceTier = hidesUpstreamIdentity(authorization)
+	stageDControl.HideUpstreamIdentity = hidesUpstreamIdentity(authorization)
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()

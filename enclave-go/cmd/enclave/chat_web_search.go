@@ -165,6 +165,11 @@ func chatWebSearchProvenance(outcome responsesWebSearchOutcome) ([]string, []typ
 	}
 	citations := append([]string(nil), outcome.Final.Result.Citations...)
 	results := append([]types.ProviderSearchResult(nil), outcome.Final.Result.SearchResults...)
+	if hidesUpstreamIdentity(outcome.Final.publicAuthorization()) {
+		// The final model's provider labels its own results; the engine
+		// label below is the gateway's own search.
+		results = adapter.WithoutProviderSource(results)
+	}
 	for _, source := range uniqueWebSearchSources(outcome.WebCalls) {
 		citations = append(citations, source.URL)
 		results = append(results, types.ProviderSearchResult{

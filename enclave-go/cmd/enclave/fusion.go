@@ -2682,7 +2682,7 @@ func serveFusionFinalStreamingAttempt(
 	var streamControl *adapter.StreamControl
 	if hidden {
 		publicModel = publicResponseModel(requestedModel, req.Model, authorization)
-		streamControl = &adapter.StreamControl{HideProviderServiceTier: true}
+		streamControl = &adapter.StreamControl{HideUpstreamIdentity: true}
 	}
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		// The client went away before the head was written: nothing was

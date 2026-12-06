@@ -329,37 +329,49 @@ func TestRelayAnthropicStreamHiddenPreambleEnvelope(t *testing.T) {
 }
 
 // An "event:" line without the space, or no event line at all, names the
-// event as a spaced one would, before and after the mode is chosen: the
-// native framing is kept, settlement reads the frame, and a hidden route
-// rewrites it. A public route's bytes are unchanged.
+// event for publication as a spaced one would, before and after the mode is
+// chosen: the native framing is kept and a hidden route rewrites the frame.
+// Settlement, the terminal hold and the settlement hook read such a block
+// as they always have, as no frame, the same on both routes
+// (TestMessagesStreamSettlementMatchesMain pins this to main). A public
+// route's bytes are unchanged.
 func TestRelayAnthropicStreamEventLineVariants(t *testing.T) {
 	blocks := strings.SplitAfter(upstreamIdentityStream, "\n\n")
-	geoDelta := strings.Replace(blocks[2], `"usage":{"output_tokens":10}`, `"usage":{"output_tokens":10,"inference_geo":"us-east-1"}`, 1)
-	for name, stream := range map[string]string{
-		"spaceless start": strings.Replace(blocks[0], "event: ", "event:", 1) + strings.Join(blocks[1:], ""),
-		"unnamed start":   strings.TrimPrefix(blocks[0], "event: message_start\n") + strings.Join(blocks[1:], ""),
-		"spaceless delta": blocks[0] + blocks[1] + strings.Replace(geoDelta, "event: ", "event:", 1) + strings.TrimPrefix(blocks[3], "event: message_stop\n"),
-		"spaced delta":    blocks[0] + blocks[1] + geoDelta + blocks[3],
+	delta := strings.NewReplacer(`"usage":{"output_tokens":10}`, `"usage":{"output_tokens":10,"inference_geo":"us-east-1"}`,
+		`"stop_reason":"end_turn"`, `"stop_reason":"max_tokens"`).Replace(blocks[2])
+	for name, tc := range map[string]struct {
+		stream                       string
+		cacheRead, output, terminals int
+		finish                       string
+	}{
+		"spaceless start": {strings.Replace(blocks[0], "event: ", "event:", 1) + blocks[1] + delta + blocks[3], 0, 10, 1, "length"},
+		"unnamed start":   {strings.TrimPrefix(blocks[0], "event: message_start\n") + blocks[1] + delta + blocks[3], 0, 10, 1, "length"},
+		"spaceless delta": {blocks[0] + blocks[1] + strings.Replace(delta, "event: ", "event:", 1) + strings.TrimPrefix(blocks[3], "event: message_stop\n"), 6034, 0, 0, "stop"},
+		"spaced delta":    {blocks[0] + blocks[1] + delta + blocks[3], 6034, 10, 1, "length"},
 	} {
-		public, publicResult := relayHidden(t, strings.NewReader(stream), false)
-		if public != stream {
+		public, publicResult := relayHidden(t, strings.NewReader(tc.stream), false)
+		if public != tc.stream {
 			t.Fatalf("%s: public stream changed:\n%s", name, public)
 		}
-		if publicResult.Usage == nil || publicResult.Usage.CacheReadInputTokens != 6034 || publicResult.Usage.OutputTokens != 10 || publicResult.Text != "hi" || publicResult.FinishReason != "stop" {
+		if publicResult.Usage == nil || publicResult.Usage.CacheReadInputTokens != tc.cacheRead || publicResult.Usage.OutputTokens != tc.output ||
+			publicResult.Text != "hi" || publicResult.FinishReason != tc.finish {
 			t.Fatalf("%s: settlement = %+v usage %+v", name, publicResult, publicResult.Usage)
 		}
-		hidden, hiddenResult := relayHidden(t, strings.NewReader(stream), true)
+		hidden, hiddenResult := relayHidden(t, strings.NewReader(tc.stream), true)
 		assertCanonicalSSE(t, hidden)
 		if strings.Count(hidden, "event: message_start\n") != 1 || strings.Count(hidden, "event: message_stop\n") != 1 ||
-			strings.Contains(hidden, "msg_bdrk") || strings.Contains(hidden, "upstream-identity") || strings.Contains(hidden, "inference_geo") {
+			!strings.Contains(hidden, `"stop_reason":"max_tokens"`) || strings.Contains(hidden, "msg_bdrk") ||
+			strings.Contains(hidden, "upstream-identity") || strings.Contains(hidden, "inference_geo") {
 			t.Fatalf("%s: hidden stream:\n%s", name, hidden)
 		}
 		assertSameSettlement(t, hiddenResult, publicResult)
-		_, hookedResult, terminals := relayWithHook(t, stream, true)
-		if len(terminals) != 1 || terminals[0].Result.Usage == nil || terminals[0].Result.Usage.OutputTokens != 10 {
-			t.Fatalf("%s: settlement hook saw %+v", name, terminals)
+		for _, hide := range []bool{false, true} {
+			_, hookedResult, terminals := relayWithHook(t, tc.stream, hide)
+			if len(terminals) != tc.terminals || tc.terminals > 0 && *terminals[0].Result.Usage != *publicResult.Usage {
+				t.Fatalf("%s hide=%t: settlement hook saw %+v", name, hide, terminals)
+			}
+			assertSameSettlement(t, hookedResult, publicResult)
 		}
-		assertSameSettlement(t, hookedResult, publicResult)
 	}
 }
 
@@ -562,7 +574,7 @@ func TestChatStreamNeutralTierKeepsProviderTier(t *testing.T) {
 	stream := strings.Replace(upstreamIdentityStream, `"usage":{"output_tokens":10}`, `"usage":{"output_tokens":10,"service_tier":"standard"}`, 1)
 	for _, hide := range []bool{false, true} {
 		var out bytes.Buffer
-		result, err := TransformStreamCaptureControlled(strings.NewReader(stream), &out, "chatcmpl-identity", "private/proxy-model", true, nil, nil, &StreamControl{HideProviderServiceTier: hide})
+		result, err := TransformStreamCaptureControlled(strings.NewReader(stream), &out, "chatcmpl-identity", "private/proxy-model", true, nil, nil, &StreamControl{HideUpstreamIdentity: hide})
 		if err != nil {
 			t.Fatal(err)
 		}

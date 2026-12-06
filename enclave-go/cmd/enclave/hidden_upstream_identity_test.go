@@ -140,7 +140,7 @@ func identityPublicModel(access string) string {
 	return hiddenIdentityModel
 }
 
-func runIdentityRequest(t *testing.T, access, route string, stream bool, provider upstreamIdentityLLM) identityRun {
+func runIdentityRequest(t *testing.T, access, route string, stream bool, provider llm.Client) identityRun {
 	t.Helper()
 	settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 100)}
 	auth, requested := identityAuthorization(access)

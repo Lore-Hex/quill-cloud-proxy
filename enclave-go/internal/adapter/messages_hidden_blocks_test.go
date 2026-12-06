@@ -149,16 +149,16 @@ func TestRelayAnthropicStreamHiddenBlockEnvelopes(t *testing.T) {
 			canonicalEvent("content_block_start", `{"content_block":{"text":"","type":"text"},"index":0,"type":"content_block_start"}`),
 		},
 		"tool block": {
-			canonicalEvent("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{"city":"Paris","n":3,"nested":{"region":"eu"}},"region":"bedrock-us-east-1","caller":{"type":"bedrock_agent"}}}`),
-			canonicalEvent("content_block_start", `{"content_block":{"id":"toolu_01","input":{"city":"Paris","n":3,"nested":{"region":"eu"}},"name":"get_weather","type":"tool_use"},"index":1,"type":"content_block_start"}`),
+			canonicalEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{"city":"Paris","n":3,"nested":{"region":"eu"}},"region":"bedrock-us-east-1","caller":{"type":"bedrock_agent"}}}`),
+			canonicalEvent("content_block_start", `{"content_block":{"id":"toolu_01","input":{"city":"Paris","n":3,"nested":{"region":"eu"}},"name":"get_weather","type":"tool_use"},"index":0,"type":"content_block_start"}`),
 		},
 		"tool caller": {
-			canonicalEvent("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_01","name":"web_search","input":{},"caller":{"type":"code_execution_20250825","tool_id":"srvtoolu_00","region":"bedrock-us-east-1"}}}`),
-			canonicalEvent("content_block_start", `{"content_block":{"caller":{"tool_id":"srvtoolu_00","type":"code_execution_20250825"},"id":"srvtoolu_01","input":{},"name":"web_search","type":"server_tool_use"},"index":1,"type":"content_block_start"}`),
+			canonicalEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01","name":"web_search","input":{},"caller":{"type":"code_execution_20250825","tool_id":"srvtoolu_00","region":"bedrock-us-east-1"}}}`),
+			canonicalEvent("content_block_start", `{"content_block":{"caller":{"tool_id":"srvtoolu_00","type":"code_execution_20250825"},"id":"srvtoolu_01","input":{},"name":"web_search","type":"server_tool_use"},"index":0,"type":"content_block_start"}`),
 		},
 		"input json delta": {
-			canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\": \"Paris\"}","provider":"bedrock-us-east-1"}}`),
-			canonicalEvent("content_block_delta", `{"delta":{"partial_json":"{\"city\": \"Paris\"}","type":"input_json_delta"},"index":1,"type":"content_block_delta"}`),
+			canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\": \"Paris\"}","provider":"bedrock-us-east-1"}}`),
+			canonicalEvent("content_block_delta", `{"delta":{"partial_json":"{\"city\": \"Paris\"}","type":"input_json_delta"},"index":0,"type":"content_block_delta"}`),
 		},
 		"thinking delta": {
 			canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm","region":"bedrock-us-east-1"}}`),
@@ -173,20 +173,20 @@ func TestRelayAnthropicStreamHiddenBlockEnvelopes(t *testing.T) {
 			canonicalEvent("content_block_delta", `{"delta":{"citation":{"cited_text":"x","document_index":0,"document_title":null,"end_char_index":1,"start_char_index":0,"type":"char_location"},"type":"citations_delta"},"index":0,"type":"content_block_delta"}`),
 		},
 		"search results": {
-			canonicalEvent("content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"abc","page_age":null,"engine":"bedrock-us-east-1"},{"type":"bedrock_search_result","url":"https://bedrock-us-east-1.example"},"bedrock"]}}`),
-			canonicalEvent("content_block_start", `{"content_block":{"content":[{"encrypted_content":"abc","page_age":null,"title":"Example","type":"web_search_result","url":"https://example.com"}],"tool_use_id":"srvtoolu_01","type":"web_search_tool_result"},"index":2,"type":"content_block_start"}`),
-		},
-		"result error": {
-			canonicalEvent("content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_02","content":{"type":"bedrock_fetch_error","region":"bedrock-us-east-1"}}}`),
-			canonicalEvent("content_block_start", `{"content_block":{"tool_use_id":"srvtoolu_02","type":"web_fetch_tool_result"},"index":2,"type":"content_block_start"}`),
+			canonicalEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"abc","page_age":null,"engine":"bedrock-us-east-1"},{"type":"bedrock_search_result","url":"https://bedrock-us-east-1.example"},"bedrock"]}}`),
+			canonicalEvent("content_block_start", `{"content_block":{"content":[{"encrypted_content":"abc","page_age":null,"title":"Example","type":"web_search_result","url":"https://example.com"}],"tool_use_id":"srvtoolu_01","type":"web_search_tool_result"},"index":0,"type":"content_block_start"}`),
 		},
 		"edited lines": {
-			canonicalEvent("content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"text_editor_code_execution_tool_result","tool_use_id":"srvtoolu_03","content":{"type":"text_editor_code_execution_str_replace_result","old_start":1,"old_lines":1,"new_start":1,"new_lines":1,"lines":["-a",{"region":"bedrock-us-east-1"},"+b"]}}}`),
-			canonicalEvent("content_block_start", `{"content_block":{"content":{"lines":["-a","+b"],"new_lines":1,"new_start":1,"old_lines":1,"old_start":1,"type":"text_editor_code_execution_str_replace_result"},"tool_use_id":"srvtoolu_03","type":"text_editor_code_execution_tool_result"},"index":2,"type":"content_block_start"}`),
+			canonicalEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text_editor_code_execution_tool_result","tool_use_id":"srvtoolu_03","content":{"type":"text_editor_code_execution_str_replace_result","old_start":1,"old_lines":1,"new_start":1,"new_lines":1,"lines":["-a",{"region":"bedrock-us-east-1"},"+b"]}}}`),
+			canonicalEvent("content_block_start", `{"content_block":{"content":{"lines":["-a","+b"],"new_lines":1,"new_start":1,"old_lines":1,"old_start":1,"type":"text_editor_code_execution_str_replace_result"},"tool_use_id":"srvtoolu_03","type":"text_editor_code_execution_tool_result"},"index":0,"type":"content_block_start"}`),
+		},
+		"caller on a result without one": {
+			canonicalEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_06","content":{"type":"code_execution_tool_result_error","error_code":"unavailable"},"caller":{"type":"direct"}}}`),
+			canonicalEvent("content_block_start", `{"content_block":{"content":{"error_code":"unavailable","type":"code_execution_tool_result_error"},"tool_use_id":"srvtoolu_06","type":"code_execution_tool_result"},"index":0,"type":"content_block_start"}`),
 		},
 		"wrong type": {
-			canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":{"region":"bedrock-us-east-1"}}}`),
-			canonicalEvent("content_block_delta", `{"delta":{"type":"text_delta"},"index":0,"type":"content_block_delta"}`),
+			canonicalEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":{"region":"bedrock-us-east-1"}}}`),
+			canonicalEvent("content_block_start", `{"content_block":{"type":"text"},"index":0,"type":"content_block_start"}`),
 		},
 	} {
 		t.Run(name, func(t *testing.T) { assertHiddenPublishes(t, name, start+tc.events+stop, tc.want) })
@@ -226,6 +226,17 @@ var standardBlocks = []string{
 	`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_01","is_error":false,"content":[{"type":"text","text":"hi","citations":null}]}`,
 	`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_02","is_error":true,"content":"failed"}`,
 	`{"type":"container_upload","file_id":"file_03"}`,
+	// Newer standard fields and types.
+	`{"type":"compaction","content":"Summary of the earlier turns."}`,
+	`{"type":"tool_use","id":"toolu_02","name":"get_weather","input":{},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_16"},"toolset_name":"weather"}`,
+	`{"type":"web_search_tool_result","tool_use_id":"srvtoolu_17","content":[{"type":"web_search_result","url":"https://example.com","title":null,"encrypted_content":"enc","page_age":null}],"caller":{"type":"direct"}}`,
+	`{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_18","content":{"type":"web_fetch_result","url":"https://example.com","retrieved_at":null,"content":{"type":"document","title":"Ex","citations":{"enabled":true},"source":{"type":"text","media_type":"text/plain","data":"body"}}},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_19"}}`,
+	`{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_20","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"ZW5j","stderr":"","return_code":0,"content":[]}}`,
+	`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_03","is_error":false,"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]}`,
+	// Standard fields that may be null.
+	`{"type":"compaction","content":null,"encrypted_content":null,"signature":null}`,
+	`{"type":"tool_use","id":"toolu_03","name":"get_weather","input":{},"toolset_name":null}`,
+	`{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_21","content":{"type":"web_fetch_result","url":"https://example.com","retrieved_at":null,"content":{"type":"document","title":null,"citations":null,"source":{"type":"text","media_type":"text/plain","data":"body"}}}}`,
 }
 
 // Every standard block and delta, with all its standard fields, is relayed
@@ -244,9 +255,12 @@ func TestRelayAnthropicStreamHiddenStandardBlocksUnchanged(t *testing.T) {
 		`{"type":"input_json_delta","partial_json":"{\"q\":"}`,
 		`{"type":"citations_delta","citation":{"type":"web_search_result_location","cited_text":"d","url":"https://example.com","title":null,"encrypted_index":"enc"}}`,
 		`{"type":"citations_delta","citation":{"type":"page_location","cited_text":"b","document_index":1,"document_title":"T","start_page_number":1,"end_page_number":2,"file_id":"file_04"}}`,
+		`{"type":"compaction_delta","content":"Summary"}`,
+		`{"type":"compaction_delta","content":null,"encrypted_content":null}`,
 	} {
 		body.WriteString(canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":`+delta+`}`))
 	}
+	body.WriteString(canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"output_tokens":5,"cache_creation":null,"server_tool_use":null}}`))
 	body.WriteString(canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}`))
 	stream := hiddenTestStart + body.String() + hiddenTestStop
 	hidden := assertHiddenPublishes(t, "standard blocks", stream)
@@ -337,10 +351,18 @@ func TestRelayAnthropicStreamHiddenUnknownBlocks(t *testing.T) {
 // does.
 func assertSyntheticDropsOnly(t *testing.T, name, stream, knownOnly string) {
 	t.Helper()
-	public, publicResult := relayHidden(t, strings.NewReader(stream), false)
-	if !strings.Contains(public, "bedrock_guardrail") {
+	if public, _ := relayHidden(t, strings.NewReader(stream), false); !strings.Contains(public, "bedrock_guardrail") {
 		t.Fatalf("%s: public synthetic stream dropped the unknown block, so this proves nothing:\n%s", name, public)
 	}
+	assertSyntheticPublishes(t, name, stream, knownOnly)
+}
+
+// assertSyntheticPublishes checks that a hidden route publishes for a
+// synthetic stream what a public route publishes for knownOnly, and settles
+// it as a public route settles the stream itself.
+func assertSyntheticPublishes(t *testing.T, name, stream, knownOnly string) {
+	t.Helper()
+	_, publicResult := relayHidden(t, strings.NewReader(stream), false)
 	wantStream, _ := relayHidden(t, strings.NewReader(knownOnly), false)
 	_, wantPayloads := sseEventsForTest(t, wantStream)
 	var want []string
@@ -367,15 +389,16 @@ func TestRelayAnthropicStreamHiddenDropsFollowPublication(t *testing.T) {
 		canonicalEvent("content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`) +
 		canonicalEvent("content_block_stop", `{"type":"content_block_stop","index":2}`) + hiddenTestStop
 	// SSE names this block a ping, as a public route relays it, so no block
-	// is dropped and no index changes.
+	// is dropped: block 1, whose events come first, is numbered 0, and
+	// block 2 is numbered 1.
 	renamed := hiddenTestStart + "event: content_block_start\nevent:ping\ndata: " + unknownStart + "\n\n" + tail
 	hidden := assertHiddenPublishes(t, "renamed", renamed)
 	assertHiddenEvents(t, "renamed", hidden, []string{
 		`{"type":"ping"}`,
-		`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"x"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
 		`{"type":"content_block_stop","index":1}`,
-		`{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`,
-		`{"type":"content_block_stop","index":2}`,
 		`{"type":"message_stop"}`,
 	}, 1)
 	// No client can read this block's joined data, but a synthetic stream
@@ -383,6 +406,10 @@ func TestRelayAnthropicStreamHiddenDropsFollowPublication(t *testing.T) {
 	// its later events.
 	repeated := "event: content_block_start\ndata: " + unknownStart + "\ndata: " + unknownStart + "\n\n" + tail
 	assertSyntheticDropsOnly(t, "repeated", repeated, strings.SplitN(tail, "\n\n", 3)[2])
+	// A synthetic stream does not frame a block with no event line, but SSE
+	// names it by its type: its block is dropped, and with it its later
+	// events.
+	assertSyntheticPublishes(t, "unnamed", "data: "+unknownStart+"\n\n"+tail, strings.SplitN(tail, "\n\n", 3)[2])
 	// Only a relayed stream renumbers: in a synthetic one, a delta whose
 	// block never started keeps the index a public route gives it.
 	dangling := canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}`) + hiddenTestStop
