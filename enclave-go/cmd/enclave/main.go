@@ -51,6 +51,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/settleoutbox"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/speech"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/toolcallid"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/transcription"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -276,6 +277,7 @@ func main() {
 	configureResponsesWebSearch(boot.ExaAPIKey)
 	configureContextSearch(boot.ContextDevAPIKey)
 	configureModelSelector(boot.ProviderAPIKeys["telluvian"])
+	configureToolCallIDs(boot.ToolCallIDKeys, os.Getenv("QUILL_TOOL_CALL_ID_WRAP"))
 
 	// 2. Build registries. Capture a canonical hash of the device list
 	// so /attestation can include it in the document's UserData — clients
@@ -1396,6 +1398,8 @@ func serveOneRequest(
 		req.NormalizeMaxTokens()
 		req.NormalizeRouterModelAliases()
 	}
+	// Every later reader, and the upstream, sees the provider's own IDs.
+	unwrapChatToolCallIDs(&req)
 	requestedModel := req.Model
 	if err := req.NormalizeFallbackRouting(); err != nil {
 		writeOpenAIError(conn, 400, err.Error(), "invalid_request_error", "bad_request", "allow_fallbacks")
@@ -2032,7 +2036,8 @@ func serveResponsesNonStreaming(
 		}
 	}
 	var body bytes.Buffer
-	if err := adapter.WriteResponsesResponse(&body, requestID, responseModel, result.Text, result.ToolCalls, result.FinishReason, inputTokens, outputTokens, result.Usage, time.Now().Unix(), responseTextConfig(req), req.Response); err != nil {
+	toolCalls := wrapToolCalls(result.ToolCalls, toolCallIDWrapper(authorization), toolcallid.ItemPrefix)
+	if err := adapter.WriteResponsesResponse(&body, requestID, responseModel, result.Text, toolCalls, result.FinishReason, inputTokens, outputTokens, result.Usage, time.Now().Unix(), responseTextConfig(req), req.Response); err != nil {
 		// Nothing is delivered and nothing has been settled: close the hold.
 		refundHold(ctx, trGateway, authorization, 500, "response_encoding_error", time.Since(requestStarted).Seconds(), req.Metadata)
 		writeSpentError(conn, 500, "responses encoding error")
@@ -2140,7 +2145,7 @@ func serveChatNonStreaming(
 	var body bytes.Buffer
 	if err := adapter.WriteChatCompletionResponseWithProviderMetadata(
 		&body, requestID, responseModel, result.Text, adapter.VisibleThinking(req, result.Thinking),
-		result.ToolCalls, inputTokens, outputTokens, result.Usage, time.Now().Unix(),
+		wrapToolCalls(result.ToolCalls, toolCallIDWrapper(authorization), toolcallid.CallPrefix), inputTokens, outputTokens, result.Usage, time.Now().Unix(),
 		result.FinishReason, result.Citations, result.SearchResults, result.Decision,
 	); err != nil {
 		// Nothing is delivered and nothing has been settled: close the hold.
@@ -2644,6 +2649,7 @@ func serveStreaming(
 	if stageDControl == nil {
 		stageDControl = &adapter.StreamControl{}
 	}
+	stageDControl.WrapToolCallID = toolCallIDWrapper(authorization)
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
@@ -2764,7 +2770,10 @@ func serveMessages(
 		writeAnthropicError(conn, 400, "invalid messages request")
 		return
 	}
-	native.Messages = messages
+	// Content broadcast reports the history the client sent; everything else,
+	// and the upstream, sees the provider's own tool-call IDs.
+	clientMessages := messages
+	native.Messages = unwrapMessagesToolCallIDs(messages)
 	native.Model = types.CanonicalRouterModelID(native.Model)
 	req := adapter.MessagesToChatShim(&native)
 	if req == nil {
@@ -2889,7 +2898,9 @@ func serveMessages(
 		}
 		responseModel := authorizationResponseModel(req.Model, authorization)
 		var envelope bytes.Buffer
-		if err := adapter.WriteMessagesResponse(&envelope, messageID, responseModel, result, inputTokens, outputTokens); err != nil {
+		reply := result
+		reply.ToolCalls = wrapToolCalls(result.ToolCalls, toolCallIDWrapper(authorization), toolcallid.MessagesPrefix)
+		if err := adapter.WriteMessagesResponse(&envelope, messageID, responseModel, reply, inputTokens, outputTokens); err != nil {
 			// Nothing is delivered and nothing has been settled: close the hold.
 			refundHold(ctx, trGateway, authorization, 500, "response_encoding_error", time.Since(requestStarted).Seconds(), req.Metadata)
 			writeAnthropicError(conn, 500, "messages encoding error")
@@ -2913,7 +2924,7 @@ func serveMessages(
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
-		settlement, err := settleForUsageResponse(ctx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text, requestLogID)
+		settlement, err := settleForUsageResponse(ctx, trGateway, authorization, byokSecrets, usage, req, clientMessages, result.Text, requestLogID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_settle_failed model=%q err=%v\n", req.Model, err)
 			writeAnthropicError(conn, 502, "settlement failed")
@@ -2994,7 +3005,7 @@ func serveMessages(
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
-		settlement, err := settleAndBroadcast(settleCtx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text)
+		settlement, err := settleAndBroadcast(settleCtx, trGateway, authorization, byokSecrets, usage, req, clientMessages, result.Text)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_stream_settle_failed request_log_id=%q request_id=%q model=%q err=%v\n", requestLogID, messageID, req.Model, err)
 			settlementRetries.Enqueue(settlementRetryJob{
@@ -3019,7 +3030,10 @@ func serveMessages(
 			return terminal.Emit()
 		}
 	}
-	result, err := adapter.RelayAnthropicStreamWithTerminalHook(pr, statsW, messageID, responseModel, beforeTerminal)
+	result, err := adapter.RelayAnthropicStreamWithOptions(pr, statsW, messageID, responseModel, adapter.AnthropicRelayOptions{
+		BeforeTerminal: beforeTerminal,
+		WrapToolCallID: toolCallIDWrapper(authorization),
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		status, _ := upstreamErrorResponse(err)

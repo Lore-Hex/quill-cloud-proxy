@@ -1507,6 +1507,12 @@ func TransformResponsesStreamControlled(
 			if control != nil && control.ToolCallID != nil {
 				callID = control.ToolCallID(id)
 			}
+			if control != nil && control.WrapToolCallID != nil {
+				// The item id names the call in every later event and in
+				// response.completed, so both IDs are replaced at the source.
+				callID = control.WrapToolCallID("call_", callID)
+				id = control.WrapToolCallID("fc_", id)
+			}
 			call := &types.ToolCall{
 				ID:     id,
 				CallID: callID,
