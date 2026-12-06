@@ -693,13 +693,13 @@ a verifying pass changed, is refused rather than trusted.
 - It is written before the canonical record, so an instance joins it no
   later than the name, and leaves it no later either. With flat records it
   is written before the NYTE, confidential and Trusted names too, whose
-  probes can take most of a pass and would otherwise use up its deadline
-  (below); with GEO routing, after its checks, just before the canonical
-  record.
+  probes and writes can take most of a pass and would otherwise use up its
+  deadline (below); with GEO routing, after them and after its checks, just
+  before the canonical record.
 - The groups read for it are those of its members' regions alone, so a
   drained, pending or excluded region's group, which may be the one that
   cannot be read, never keeps it from being written. With `off` they are
-  read for this record alone, after the floor, so every other name is what
+  read for this record alone, only above the floor, so every other name is what
   it always was: after `only` and then `off`, an instance being deleted or
   abandoned is back in the canonical name, as it always was with `off`, and
   not in this record. With the setting on, the pass has read every group
@@ -713,15 +713,29 @@ a verifying pass changed, is refused rather than trusted.
   still fails, or fails otherwise (a 403, say), fails the pass at once.
 - The whole phase, the groups' read included, has a deadline
   (`MEMBERSHIP_PHASE_SECONDS`, 45 s, and no later than a minute before the
-  job's 180 s timeout, counted from when the run began), so that its retries
-  never keep the pass from the names after it: the derived names (with flat
-  records), the canonical names, the mirror and the regional names. Those
-  have no deadline of their own; the job's timeout is theirs. Every read,
-  write and backoff in it is bounded by the
-  deadline, a change request's answer included: one that is still arriving
-  at the deadline, however steadily, is abandoned there (it may still land,
-  and the next pass reads the record again). A phase the deadline cuts
-  short, the groups' read included, fails the pass.
+  job's 180 s timeout, counted from when the run began). Every read, write
+  and backoff in it is bounded by the deadline, a change request's answer
+  included: one that is still arriving at the deadline, however steadily,
+  is abandoned there (it may still land, and the next pass reads the record
+  again). A phase the deadline cuts short, the groups' read included, fails
+  the pass.
+- The names after it start later by what the phase took, and have
+  deadlines of their own, also counted from when the run began: the derived
+  names (NYTE, confidential and Trusted) 140 s in
+  (`DERIVED_RESERVED_SECONDS`, 40 s before the job's timeout), and the
+  canonical phase (the canonical name, its mirrors and the regional names)
+  155 s in (`CANONICAL_RESERVED_SECONDS`, 25 s before it). What is left is
+  for the `[FAIL]` line and the lease's release, with the task's start-up
+  (about 9 s) taken out of it too. Every probe, read, write and delete in
+  them is bounded the same way, and one that a deadline cuts short raises
+  rather than answering: a derived name whose probes were cut short is not
+  a name with no qualified instance, so it keeps its last-good record, as
+  does every name its phase did not reach. The pass then ends with
+  `[FAIL] the derived names (NYTE, confidential, Trusted) were not all
+  reconciled: ...` or `[FAIL] the canonical phase reached its deadline ...`,
+  and exits 1, its lease released. The passes the workflows run
+  (`tools/enclave-rollout-drain-lib.sh`) have the same deadlines, and a
+  pass one cuts short is a failed pass there too.
 - Only two failures may wait for the next pass: a read that failed (the
   groups', or the record's own before any write), and a marker that alone
   could not be rewritten. Each is a warning while the record's marker is
@@ -739,8 +753,9 @@ a verifying pass changed, is refused rather than trusted.
   (missing, malformed, too far ahead of the clock, unreadable, or for
   another set), an A record not written after its retries, no instance left
   to publish, the phase's deadline, any failure on a strict pass (below),
-  and any on a dry run. The canonical record is still reconciled, and the
-  pass ends with the line
+  and any on a dry run. The canonical record is still reconciled (unless
+  the canonical phase's own deadline cuts it short, above), and the pass
+  ends with the line
   `[FAIL] the gateway membership records were not all reconciled ...`, at
   the start of a stderr line as every fatal guard's is, and exits 4
   (`MEMBERSHIP_FAILED_STATUS`) when nothing else failed. With passes two

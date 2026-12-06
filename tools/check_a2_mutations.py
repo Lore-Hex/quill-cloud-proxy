@@ -43,7 +43,7 @@ MUTATIONS = [
     ("GeoCanonicalTests::test_dead_region_is_omitted_and_regional_records_stay_flat", RECONCILER,
      '        if ok:\n            healthy.append(inst)', '        if True:\n            healthy.append(inst)'),
     ("GeoCanonicalTests::test_dead_region_is_omitted_and_regional_records_stay_flat", RECONCILER,
-     '            if PUBLISH_REGIONAL:', '            if PUBLISH_REGIONAL and not CANONICAL_GEO:'),
+     '                    if PUBLISH_REGIONAL:', '                    if PUBLISH_REGIONAL and not CANONICAL_GEO:'),
     ("GeoCanonicalTests::test_empty_policy_refused_even_with_zero_minimum", RECONCILER,
      FLOOR, floor('len(healthy_ips) < MIN_HEALTHY')),
     ("GeoCanonicalTests::test_empty_policy_refused_even_with_zero_minimum", RECONCILER,
@@ -170,12 +170,13 @@ MUTATIONS.extend([
 
 # Round 3: check failure must change publication shape, not freeze membership.
 for before, after in (
-    ('                    geo_degraded = True', '                    raise'),
+    ('                            geo_degraded = True', '                            raise'),
     ('if CANONICAL_GEO and not force_flat else', 'if CANONICAL_GEO else'),
     ('if force_flat and current is None:', 'if force_flat and (current is None or "routingPolicy" not in current):'),
-    ('                force_flat=geo_degraded,\n            )', '                force_flat=False,\n            )'),
-    ('                    force_flat=geo_degraded,', '                    force_flat=False,'),
-    ('return 1 if confidential_failed or geo_degraded else 0', 'return 1 if confidential_failed else 0'),
+    ('                        force_flat=geo_degraded,\n                    )', '                        force_flat=False,\n                    )'),
+    ('                            force_flat=geo_degraded,', '                            force_flat=False,'),
+    ('return 1 if confidential_failed or geo_degraded or canonical_cut else 0',
+     'return 1 if confidential_failed or canonical_cut else 0'),
     ('log(f"reconcile: ERROR: GEO health check invalid: {exc}; "',
      'log(f"reconcile: GEO fallback; "'),
     ('"deletions": [_dns_record_data(current)] if current is not None else []', '"deletions": []'),
@@ -187,7 +188,7 @@ MUTATIONS.extend([
     ("GeoCanonicalTests::test_fixed_health_check_resumes_geo_from_degraded_flat", RECONCILER,
      'if CANONICAL_GEO and not force_flat else', 'if CANONICAL_GEO and not force_flat and current is None else'),
     ("GeoCanonicalTests::test_deleted_or_misconfigured_attached_check_degrades_both_names", RECONCILER,
-     '                    geo_degraded = True', '                    raise'),
+     '                            geo_degraded = True', '                            raise'),
     ("GeoCanonicalTests::test_deleted_or_misconfigured_attached_check_degrades_both_names", RECONCILER,
      '"deletions": [_dns_record_data(current)] if current is not None else []',
      '"deletions": [dict(_dns_record_data(current), ttl=TTL)] if current is not None else []'),
@@ -210,7 +211,7 @@ MUTATIONS.extend([
     ("GeoCanonicalTests::test_invalid_check_does_not_block_existing_when_other_name_is_absent", RECONCILER,
      'if force_flat and current is None:', 'if False:'),
     ("GeoCanonicalTests::test_off_with_invalid_check_keeps_byte_identical_logs_and_commands", RECONCILER,
-     '            if CANONICAL_GEO:\n                try:', '            if True:\n                try:'),
+     '                    if CANONICAL_GEO:\n                        try:', '                    if True:\n                        try:'),
     ("GeoCanonicalTests::test_off_with_invalid_check_keeps_byte_identical_logs_and_commands", RECONCILER,
      'if not CANONICAL_GEO and not (current and "routingPolicy" in current):', 'if False:'),
 ])
@@ -225,10 +226,10 @@ for test in (
     "test_invalid_attached_check_removes_pending_east_below_minimum",
 ):
     MUTATIONS.append(("GeoCanonicalTests::" + test, RECONCILER,
-                      '            if CANONICAL_GEO and not geo_degraded:',
-                      '            if geo_degraded and len(healthy_ips) < MIN_HEALTHY:\n'
-                      '                sys.exit("regressed degraded floor")\n'
-                      '            if CANONICAL_GEO and not geo_degraded:'))
+                      '                    if CANONICAL_GEO and not geo_degraded:',
+                      '                    if geo_degraded and len(healthy_ips) < MIN_HEALTHY:\n'
+                      '                        sys.exit("regressed degraded floor")\n'
+                      '                    if CANONICAL_GEO and not geo_degraded:'))
 MUTATIONS.extend([
     ("GeoCanonicalTests::test_invalid_attached_check_removes_drained_east_below_minimum", RECONCILER,
      'canonical_excludes = canonical_excluded_regions() | persistent_excludes',
