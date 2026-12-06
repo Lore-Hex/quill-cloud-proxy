@@ -40,7 +40,9 @@ def setUpModule() -> None:
                   mock.patch.object(reconciler, "reconcile_trusted"),
                   mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", False),
                   mock.patch.object(subprocess, "run", side_effect=offline_run),
-                  mock.patch.object(socket.socket, "connect", side_effect=AssertionError("unmocked network"))):
+                  mock.patch.object(socket.socket, "connect", side_effect=AssertionError("unmocked network")),
+                  # Every run reads it first, in every setting (read_balancer_address).
+                  mock.patch.object(reconciler.balancer, "address", return_value=BALANCER_ADDRESS)):
         patch.start()
         unittest.addModuleCleanup(patch.stop)
 
@@ -345,6 +347,10 @@ reconcile: APPLIED compatibility mirror api.quillrouter.com.
 CENTRAL, EAST, WEST, RETIRED = (
     "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4",
 )
+# What a run reads as the balancer's address unless a test says otherwise
+# (setUpModule). A documentation address (RFC 5737) in no record unless a
+# test puts it there.
+BALANCER_ADDRESS = "198.51.100.7"
 # The freshness markers' clock in a pass (membership_now): any fixed time.
 NOW = 1_800_000_000
 FLEET_ROWS = [
@@ -399,6 +405,7 @@ def run_reconcile(
     now: int | None = None,
     extra_args: tuple[str, ...] = (),
     membership_change_errors: list[BaseException] | None = None,
+    failing: dict[tuple[str, ...], str] | None = None,
 ) -> SimpleNamespace:
     """Drive the real main() over FLEET_ROWS with --apply. Only gcloud reads,
     attestation and the gcloud subprocesses that change DNS are faked: the
@@ -424,7 +431,8 @@ def run_reconcile(
     before it is executed. All three are the race: a deploy setting a drain
     while this pass is busy elsewhere. `fail_command` is the same kind of
     prefix and makes that gcloud call exit non-zero, which is what sends
-    set_dns_ips into its opposite-verb retry.
+    set_dns_ips into its opposite-verb retry. Each prefix in `failing` makes
+    every such call exit non-zero too, printing that prefix's value.
     `real_confidential` runs the real confidential phase instead of recording
     what it was given. `lease` enables the single-flight lease with the GCS
     calls faked; `finished` then records how the lease was released.
@@ -562,6 +570,9 @@ def run_reconcile(
             # What sends set_dns_ips into its retry: the record's existence
             # flipped under it, so the verb it chose was the wrong one.
             return subprocess.CompletedProcess(argv, 1, "", "record already exists")
+        for prefix, output in (failing or {}).items():
+            if tuple(argv[3:3 + len(prefix)]) == prefix:
+                return subprocess.CompletedProcess(argv, 1, "", output)
         # Record the membership each call publishes; a delete publishes the
         # empty set, and a transaction publishes nothing until `execute`.
         if verb in {"update", "create"}:
@@ -618,6 +629,10 @@ def run_reconcile(
             stack.enter_context(mock.patch.object(reconciler, name, value))
         for name, fake in fakes.items():
             stack.enter_context(mock.patch.object(reconciler, name, side_effect=fake))
+        # What the run reads first (read_balancer_address) is put back after it.
+        for name in ("_BALANCER_ADDRESS", "_BALANCER_ADDRESS_UNREAD"):
+            if hasattr(reconciler, name):
+                stack.enter_context(mock.patch.object(reconciler, name, getattr(reconciler, name)))
         if not membership:
             stack.enter_context(mock.patch.object(reconciler, "reconcile_membership", return_value=True))
         # Absent from the reconciler from before the membership records.

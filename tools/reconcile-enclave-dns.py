@@ -353,13 +353,55 @@ BALANCER_EMERGENCY_STATUS = 3
 # RECONCILE_MEMBERSHIP_FAILED_STATUS, and its --fail-on-membership); the
 # scheduled job's run fails with it, beside its `[FAIL]` line.
 MEMBERSHIP_FAILED_STATUS = 4
-# Set once a pass has read the balancer's address; log() and the top-level
-# error path replace it in everything they print. Empty with the setting `off`.
+# The balancer's address, read at the start of every run in every setting
+# (read_balancer_address); log() and the top-level error path replace it in
+# everything they print. With `off` too: the first pass after the way back
+# replaces, and prints, records that a pass under `mixed` or `only` left
+# holding it.
 _BALANCER_ADDRESS: str | None = None
+# Set when this run could not read it. Any address could then be the
+# balancer's, so none is printed (_redacted), and a record's addresses are
+# printed as a count (_shown).
+_BALANCER_ADDRESS_UNREAD = False
+# Every dotted IPv4 address, whatever digits or dots it is glued to.
+_IPV4_RUN = re.compile(r"[0-9]+(?:\.[0-9]+){3,}")
+
+
+def _redacted(text: str) -> str:
+    if _BALANCER_ADDRESS:
+        return balancer.redact(text, _BALANCER_ADDRESS)
+    if _BALANCER_ADDRESS_UNREAD:
+        return _IPV4_RUN.sub("<address>", text)
+    return text
+
+
+def _shown(ips: list[str]) -> str:
+    """A record's addresses as they may be printed: their count while the
+    balancer's address is unknown, since any of them could be it."""
+    if _BALANCER_ADDRESS is None and _BALANCER_ADDRESS_UNREAD:
+        return f"<{len(ips)} address(es)>"
+    return str(ips)
+
+
+def read_balancer_address() -> None:
+    """Read the balancer's address, for redaction only, before a run prints anything.
+
+    Never refuses: an address that cannot be read keeps no run from going
+    on, the way back (`off`) least of all; it only makes what the run
+    prints say less (_redacted, _shown).
+    """
+    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, False
+    try:
+        _BALANCER_ADDRESS = balancer.address()
+    except (balancer.Unreadable, OSError, ValueError, subprocess.SubprocessError) as exc:
+        _BALANCER_ADDRESS_UNREAD = True
+        log(f"reconcile: the balancer's address could not be read ({exc}); "
+            "no address is printed while it is unknown")
 
 
 def log(msg: str) -> None:
-    print(balancer.redact(msg, _BALANCER_ADDRESS), file=sys.stderr, flush=True)
+    print(_redacted(msg), file=sys.stderr, flush=True)
 
 
 def _storage_access_token() -> str:
@@ -1749,7 +1791,7 @@ def reconcile_dns_record(
         log(f"reconcile: {label} {record} already correct ({len(healthy_ips)} A)")
         return
 
-    log(f"reconcile: {label} {record} {current} -> {healthy_ips}")
+    log(f"reconcile: {label} {record} {_shown(current)} -> {_shown(healthy_ips)}")
     if apply:
         set_dns_ips(zone, record, healthy_ips)
         log(f"reconcile: APPLIED {label} {record}")
@@ -2975,6 +3017,10 @@ def _main_unlocked() -> int:
     )
     args = ap.parse_args()
     run_started = _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
+    # Before anything that can print a record, whatever the setting and the
+    # flag: a record can hold the balancer's address in any setting (the
+    # first pass after the way back, `off`, replaces what `only` left).
+    read_balancer_address()
 
     if args.set_drain_region:
         if args.drain_origin == "rollout":
@@ -3123,8 +3169,9 @@ def _main_unlocked() -> int:
         i for i in healthy if i["region"] not in canonical_excludes
     ]
     healthy_ips = sorted({i["ip"] for i in canonical_healthy})
-    # With the setting `off` nothing below knows a balancer exists: no read,
-    # no probe, no extra argument, the records of every pass before it.
+    # With the setting `off` nothing below knows a balancer exists: no read
+    # (but of its address, for redaction, at the start of the run), no probe,
+    # no extra argument, the records of every pass before it.
     publisher: BalancerPublisher | None = None
     if balancer_mode != "off":
         publisher = BalancerPublisher(
@@ -3285,7 +3332,8 @@ def _main_unlocked() -> int:
 
 
 def _without_the_address(run):
-    """Run `run`; an error that would print the balancer's address is reworded.
+    """Run `run`; an error that would print the balancer's address (any
+    address, while it is unknown) is reworded.
 
     log() already redacts. This covers what is not logged: an uncaught error
     whose message quotes a record, in a job log that may be public.
@@ -3295,8 +3343,8 @@ def _without_the_address(run):
     except DrainsChangedError:
         raise
     except Exception as exc:
-        if _BALANCER_ADDRESS and _BALANCER_ADDRESS in str(exc):
-            raise RuntimeError(balancer.redact(str(exc), _BALANCER_ADDRESS)) from None
+        if _redacted(str(exc)) != str(exc):
+            raise RuntimeError(_redacted(str(exc))) from None
         raise
 
 

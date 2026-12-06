@@ -7,8 +7,9 @@ quill-router docs/design/gateway-load-balancer.md). It relays TCP: TLS still
 ends inside the measured workload and the balancer holds no key. Whether any
 API name resolves to it is the DNS reconciler's setting
 (tools/reconcile-enclave-dns.py), which is `off` unless an operator changes
-it. With `off` no name points at the balancer, and a reconcile pass calls
-nothing here but instances_leaving, for its membership records alone.
+it. With `off` no name points at the balancer, and a reconcile run calls
+nothing here but address, so that it can redact it, and instances_leaving,
+for its membership records alone.
 
 This module holds every read of the balancer (its health check included), the
 one read of the gateway groups a pass needs beside it (which instances a group is removing), the two

@@ -7,7 +7,8 @@ Three kinds of test:
     commit before this change is kept under tools/testdata/before-balancer/
     (its git blob hash is checked), and every scenario is run through both
     with the same harness: log, DNS commands, writes and exit status must be
-    identical, and no balancer function may be touched.
+    identical, and no balancer function may be touched but the one read of
+    its address, for redaction, that every run makes first.
   * `mixed` and `only`: what is published, and that every failed
     precondition publishes instance addresses instead.
   * Code from before the balancer, given a record that says the balancer is
@@ -152,8 +153,18 @@ class Balancer:
 
 
 def untouched(allow: tuple[str, ...] = ()) -> contextlib.ExitStack:
-    """Every balancer function but `allow` fails the test if a pass so much as calls it."""
+    """Every balancer function but `allow` fails the test if a pass so much as calls it,
+    but its address: a run reads that once, first, in every setting
+    (read_balancer_address), and a second read fails the test too."""
     stack = contextlib.ExitStack()
+    reads: list[str] = []
+
+    def address() -> str:
+        reads.append(ADDRESS)
+        if len(reads) > 1:
+            raise AssertionError("off read balancer.address more than once")
+        return ADDRESS
+
     for name in ("address", "backend_service", "backends", "health", "capable_digests",
                  "require_proxies_write_the_line", "spoof_handshake", "control_handshake",
                  "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving",
@@ -161,7 +172,8 @@ def untouched(allow: tuple[str, ...] = ()) -> contextlib.ExitStack:
         if name in allow:
             continue
         stack.enter_context(mock.patch.object(
-            balancer, name, side_effect=AssertionError(f"off touched balancer.{name}")))
+            balancer, name,
+            side_effect=address if name == "address" else AssertionError(f"off touched balancer.{name}")))
     return stack
 
 
@@ -639,7 +651,8 @@ class PublishedTests(unittest.TestCase):
     def test_the_way_back_from_only_republishes_the_attested_instances(self) -> None:
         # After `--set-balancer-mode off`, the next pass above the floor
         # replaces the record `only` left (the balancer's address alone) with
-        # the attested instances' addresses, reading no balancer at all.
+        # the attested instances' addresses, reading nothing of the balancer
+        # but its address, which it never prints.
         only = run_pass("only", Balancer())
         self.assertEqual(only.writes[CANONICAL], [ADDRESS])
         left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]} for name in (CANONICAL, MIRROR)}
@@ -648,7 +661,8 @@ class PublishedTests(unittest.TestCase):
         self.assertEqual(back.code, 0, back.log)
         self.assertEqual(back.writes[CANONICAL], [CENTRAL, EAST])
         self.assertEqual(back.writes[MIRROR], [CENTRAL, EAST])
-        self.assertIn(f"canonical {CANONICAL} ['{ADDRESS}'] -> ['{CENTRAL}', '{EAST}']", back.log)
+        self.assertIn(f"canonical {CANONICAL} ['<balancer>'] -> ['{CENTRAL}', '{EAST}']", back.log)
+        self.assertNotIn(ADDRESS, back.log)
 
     def test_the_address_is_never_printed(self) -> None:
         for mode in ("mixed", "only"):
@@ -2134,6 +2148,144 @@ class CommandLineTests(unittest.TestCase):
                 io.StringIO()) as log:
             reconciler.log(f"canonical -> ['{ADDRESS}', '{CENTRAL}']")
         self.assertEqual(log.getvalue(), f"canonical -> ['<balancer>', '{CENTRAL}']\n")
+
+
+def as_the_process(main):
+    """`main` as `sys.exit(main())` runs it: an error it raises is printed to
+    stderr as Python prints it, and the status is 1."""
+    def run() -> object:
+        try:
+            return main()
+        except Exception as exc:  # noqa: BLE001 - printed, as the interpreter would
+            sys.excepthook(type(exc), exc, exc.__traceback__)
+            raise SystemExit(1) from None
+    return run
+
+
+# Any dotted IPv4 address, printed in any form.
+ANY_ADDRESS = re.compile(r"[0-9]+(?:\.[0-9]+){3}")
+
+
+class TheWayBackPrintsNoAddressTests(unittest.TestCase):
+    """The way back (`off`) prints the balancer's address nowhere.
+
+    A pass under `mixed` or `only` leaves the canonical name, its mirror and
+    the NYTE name derived from it holding the balancer's address. The first
+    pass under `off` takes it out of them, in the mode workflow's public log
+    among others, and every run of the reconciler, whatever its setting and
+    its flag, reads the address first so that it can redact it. If it cannot
+    be read, no address is printed at all, and the run goes on as before.
+    """
+
+    NYTE = f"{reconciler.NYTE_API_HOSTS[0]}."
+    LEFT = {"only": [ADDRESS], "mixed": sorted([CENTRAL, EAST, ADDRESS])}
+    CASES = tuple((mode, readable) for mode in ("only", "mixed") for readable in (True, False))
+
+    def fake(self, readable: bool) -> Balancer:
+        fake = Balancer()
+        if not readable:
+            fake.address = balancer.Unreadable(f"address resource {balancer.ADDRESS} has no address")
+        return fake
+
+    def back(self, mode: str, readable: bool, **kwargs):
+        """The first pass under `off` after one under `mode`: it, its balancer
+        and what it printed on stdout."""
+        left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": list(self.LEFT[mode])}
+                for name in (CANONICAL, MIRROR, self.NYTE)}
+        fake = self.fake(readable)
+        with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "main", side_effect=as_the_process(reconciler.main)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            result = run_pass("off", fake, initial_dns=left, **kwargs)
+        return result, fake, out.getvalue()
+
+    def test_only_and_mixed_to_off_above_the_floor_print_no_address(self) -> None:
+        for mode, readable in self.CASES:
+            with self.subTest(mode=mode, readable=readable):
+                result, fake, out = self.back(mode, readable)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertNotIn(ADDRESS, result.log + out)
+                # Read once, first, and nothing else of the balancer.
+                self.assertEqual(fake.calls, [("address",)])
+                # An address that cannot be read holds nothing up.
+                for name in (CANONICAL, MIRROR, self.NYTE):
+                    self.assertEqual(result.writes[name], [CENTRAL, EAST])
+                if readable:
+                    left = str(self.LEFT[mode]).replace(ADDRESS, "<balancer>")
+                    self.assertIn(f"canonical {CANONICAL} {left} -> ['{CENTRAL}', '{EAST}']", result.log)
+                else:
+                    self.assertIn(f"canonical {CANONICAL} <{len(self.LEFT[mode])} address(es)> -> "
+                                  "<2 address(es)>", result.log)
+                    self.assertIn("the balancer's address could not be read", result.log)
+                    self.assertIsNone(ANY_ADDRESS.search(result.log + out), result.log)
+
+    def test_a_failed_write_on_the_way_back_prints_no_address(self) -> None:
+        # A refused change's message carries what gcloud printed, and that can
+        # quote the record as it stands. The NYTE name's failure is logged and
+        # the pass goes on; the canonical name's ends the pass, uncaught.
+        said = f"ERROR: (gcloud.dns.record-sets) the record holds {ADDRESS}"
+        failing = {(verb, name): said for verb in ("update", "create") for name in (CANONICAL, self.NYTE)}
+        for mode, readable in self.CASES:
+            with self.subTest(mode=mode, readable=readable):
+                result, fake, out = self.back(mode, readable, failing=failing)
+                self.assertEqual(result.code, 1, result.log)
+                self.assertNotIn(CANONICAL, result.writes)
+                self.assertIn(f"reconcile: NYTE membership update failed: set_dns_ips({self.NYTE}) failed",
+                              result.log)
+                self.assertIn(f"RuntimeError: set_dns_ips({CANONICAL}) failed", result.log)
+                self.assertNotIn(ADDRESS, result.log + out)
+                self.assertIn(f"the record holds {'<balancer>' if readable else '<address>'}", result.log)
+                if not readable:
+                    self.assertIsNone(ANY_ADDRESS.search(result.log + out), result.log)
+
+    def test_set_balancer_mode_off_prints_no_address_and_is_never_refused(self) -> None:
+        # The mode workflow's first step with `off`, and its rollback's: the
+        # pass that follows is the one above. Its write's error carries what
+        # gcloud printed too.
+        said = f"ERROR: (gcloud.dns.record-sets) refused while the zone held {ADDRESS}"
+        for mode, readable in self.CASES:
+            for fails in (False, True):
+                with self.subTest(mode=mode, readable=readable, fails=fails):
+                    commands: list[list[str]] = []
+
+                    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                        commands.append(list(argv))
+                        return subprocess.CompletedProcess(argv, 1 if fails else 0, "", said if fails else "")
+
+                    fake = self.fake(readable)
+                    record = [{"name": reconciler.DRAIN_RECORD, "type": "TXT",
+                               "rrdatas": [f'"v3;balancer={mode}"']}]
+                    with contextlib.ExitStack() as stack:
+                        # What the run sets is put back after it, as run_reconcile does.
+                        for name in ("_OBSERVED_BALANCER_MODE", "_BALANCER_ADDRESS_UNREAD"):
+                            if hasattr(reconciler, name):
+                                stack.enter_context(mock.patch.object(reconciler, name, getattr(reconciler, name)))
+                        stack.enter_context(fake.installed())
+                        stack.enter_context(mock.patch.object(
+                            sys, "argv", [str(base.SCRIPT), "--set-balancer-mode", "off"]))
+                        stack.enter_context(mock.patch.object(reconciler, "gcloud_json", return_value=record))
+                        stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
+                        out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                        err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                        try:
+                            code = as_the_process(reconciler.main)()
+                        except SystemExit as exc:
+                            code = exc.code
+                    printed = out.getvalue() + err.getvalue()
+                    self.assertNotIn(ADDRESS, printed)
+                    self.assertEqual(fake.calls, [("address",)])
+                    # Written whatever the address: the way back is never refused.
+                    self.assertEqual([argv[3:5] for argv in commands[:1]], [["update", reconciler.DRAIN_RECORD]])
+                    self.assertEqual(commands[0][commands[0].index("--rrdatas") + 1], '"v2"')
+                    if fails:
+                        self.assertEqual(code, 1, printed)
+                        self.assertIn(f"RuntimeError: set_dns_txt({reconciler.DRAIN_RECORD}) failed", printed)
+                        self.assertIn(f"the zone held {'<balancer>' if readable else '<address>'}", printed)
+                    else:
+                        self.assertEqual(code, 0, printed)
+                        self.assertIn(f"balancer setting: {mode} -> off", printed)
+                    if not readable:
+                        self.assertIsNone(ANY_ADDRESS.search(printed), printed)
 
 
 # Code from before the balancer, as the real script ----------------------------
