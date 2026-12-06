@@ -1342,7 +1342,8 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 	if isClientInputError(err) {
 		source, d.Type = "router", "invalid_request_error"
 	}
-	hidden := hidesPublicRouteMetadata(authorization) && !isClientInputError(err)
+	// A hidden orchestration step's failure is redacted under any route.
+	hidden := (hidesUpstreamIdentity(authorization) || errorHidesUpstream(err)) && !isClientInputError(err)
 	funding := prepaidFundingFailure(err)
 	if hidden {
 		d.Message, d.Type, d.Code, d.Param = "upstream provider error", "provider_error", nil, nil
@@ -1397,8 +1398,8 @@ func publicProviderErrorMessage(
 	err error,
 	authorization *trustedrouter.Authorization,
 ) string {
-	if hidesPublicRouteMetadata(authorization) && !isClientInputError(err) {
-		return "upstream provider error"
+	if (hidesUpstreamIdentity(authorization) || errorHidesUpstream(err)) && !isClientInputError(err) {
+		return hiddenUpstreamErrorMessage
 	}
 	return message
 }

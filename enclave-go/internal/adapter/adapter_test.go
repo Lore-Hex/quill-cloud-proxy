@@ -2195,3 +2195,16 @@ func TestConstrainReasoningBudget(t *testing.T) {
 		}
 	}
 }
+
+// WithoutProviderSource copies results with no source, leaving the
+// caller's results as they were, and keeps no results as none.
+func TestWithoutProviderSource(t *testing.T) {
+	if WithoutProviderSource(nil) != nil {
+		t.Fatal("no results became an empty list")
+	}
+	results := []types.ProviderSearchResult{{Title: "A", URL: "https://example.com/a", Snippet: "s", Source: "provider-index-x"}}
+	got := WithoutProviderSource(results)
+	if len(got) != 1 || got[0] != (types.ProviderSearchResult{Title: "A", URL: "https://example.com/a", Snippet: "s"}) || results[0].Source != "provider-index-x" {
+		t.Fatalf("got %+v from %+v", got, results)
+	}
+}

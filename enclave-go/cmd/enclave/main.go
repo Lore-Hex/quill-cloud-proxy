@@ -2023,7 +2023,7 @@ func serveResponsesNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2144,12 +2144,18 @@ func serveChatNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
+	searchResults, decision := result.SearchResults, result.Decision
+	if hidesUpstreamIdentity(authorization) {
+		// A search result's source is the provider's label, and only one
+		// provider sends a routing decision.
+		searchResults, decision = adapter.WithoutProviderSource(searchResults), nil
+	}
 	var body bytes.Buffer
 	if err := adapter.WriteChatCompletionResponseWithProviderMetadata(
 		&body, requestID, responseModel, result.Text, adapter.VisibleThinking(req, result.Thinking),
 		result.ToolCalls, inputTokens, outputTokens, result.Usage, time.Now().Unix(),
-		result.FinishReason, result.Citations, result.SearchResults, result.Decision,
+		result.FinishReason, result.Citations, searchResults, decision,
 	); err != nil {
 		// Nothing is delivered and nothing has been settled: close the hold.
 		refundHold(ctx, trGateway, authorization, 500, "response_encoding_error", time.Since(requestStarted).Seconds(), req.Metadata)
@@ -2310,7 +2316,7 @@ func serveStreaming(
 		}
 		defer stageDController.stopCadence()
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2652,6 +2658,8 @@ func serveStreaming(
 	if stageDControl == nil {
 		stageDControl = &adapter.StreamControl{}
 	}
+	// The provider's word for the ordinary tier tells which provider served.
+	stageDControl.HideUpstreamIdentity = hidesUpstreamIdentity(authorization)
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
@@ -2709,7 +2717,7 @@ func serveStreaming(
 		if !trGateway.AsyncSettlementNegotiated(authorization) {
 			terminalSettlement = nil
 		}
-		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesPublicRouteMetadata(authorization), terminalSettlement); writeErr == nil {
+		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesUpstreamIdentity(authorization), terminalSettlement); writeErr == nil {
 			// An explicit terminal SSE failure is a complete HTTP message,
 			// not a truncated successful stream. Preserve chunk framing only
 			// when the error and terminal event were both delivered.
@@ -2895,7 +2903,7 @@ func serveMessages(
 		if selectedModel != "" {
 			req.Model = selectedModel
 		}
-		responseModel := authorizationResponseModel(req.Model, authorization)
+		responseModel := publicResponseModel(native.Model, req.Model, authorization)
 		var envelope bytes.Buffer
 		if err := adapter.WriteMessagesResponse(&envelope, messageID, responseModel, result, inputTokens, outputTokens); err != nil {
 			// Nothing is delivered and nothing has been settled: close the hold.
@@ -2952,7 +2960,7 @@ func serveMessages(
 	if streamModel := selectedRoute.Model(req.Model, authorization); streamModel != "" {
 		req.Model = streamModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(native.Model, req.Model, authorization)
 	providerErr, headErr := selectedRoute.WriteStreamHead(conn)
 	if providerErr != nil {
 		_ = pr.Close()
@@ -3027,14 +3035,20 @@ func serveMessages(
 			return terminal.Emit()
 		}
 	}
-	result, err := adapter.RelayAnthropicStreamWithTerminalHook(pr, statsW, messageID, responseModel, beforeTerminal)
+	// Private-proxy and custom-model routes hide what serves them, as their
+	// chat, Responses and JSON Messages replies already do: a native
+	// message_start carries the gateway's message ID and public model name.
+	result, err := adapter.RelayAnthropicStreamWithOptions(pr, statsW, messageID, responseModel, adapter.AnthropicRelayOptions{
+		BeforeTerminal:       beforeTerminal,
+		HideUpstreamIdentity: hidesUpstreamIdentity(authorization),
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		status, _ := upstreamErrorResponse(err)
 		if trEnabled && !settledBeforeTerminal {
 			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesPublicRouteMetadata(authorization)); writeErr == nil {
+		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesUpstreamIdentity(authorization)); writeErr == nil {
 			_ = chunkW.Complete()
 		}
 		return

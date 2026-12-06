@@ -11,16 +11,18 @@ Route53 and freezes the last-good records if the source is missing or too small.
 
 The reconciler has a setting that can publish the gateway load balancer's
 address under the canonical names (tools/reconcile-enclave-dns.py; `off` by
-default, in which case nothing here differs from before the balancer existed).
+default, in which case nothing here differs from before the balancer existed
+but one read: its address, only so that nothing printed names it, since a
+source or a backup name can still hold it after the way back).
 A copy follows its source, so three things are handled here. One address is
 enough only when it is the balancer's, read by resource name at that moment:
 any other single address is still "too small". The balancer's address is
-never printed: with the setting on, or unreadable, addresses are redacted or
-replaced by a count, and with it off a name that loses an address and keeps
-others is printed as counts (printed_view). And the balancer's address
-follows its source OUT of a backup name even when nothing else is copied
-(follow_withdrawal): below the reconciler's floor the pass takes it out of
-the canonical record and fails, and a copy refuses a source that small, or
+never printed, in any setting: it is redacted, or, unreadable, every address
+is replaced by a count, and with the setting off a name that loses an
+address and keeps others is printed as counts as well (printed_view). And
+the balancer's address follows its source OUT of a backup name even when
+nothing else is copied (follow_withdrawal): below the reconciler's floor
+the pass takes it out of the canonical record and fails, and a copy refuses a source that small, or
 does not run at all; a copy that stops part way for any other reason must not
 leave it behind either. Every caller that runs this after a reconcile pass
 runs `--withdrawal-only` after one that failed, and after a full copy that
@@ -37,7 +39,7 @@ import subprocess
 import sys
 import time
 import traceback
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 
 import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
@@ -50,6 +52,10 @@ TRUSTED_SOURCE_RECORD = "api.trusted.trustedrouter.com."
 POLICY_SOURCES = {CONFIDENTIAL_SOURCE_RECORD, TRUSTED_SOURCE_RECORD}
 TTL = 60
 MIN_HEALTHY = 2
+# The `off` read of the balancer's address, which only redaction needs: one
+# attempt, killed after this long (the reconciler's start-of-run read has the
+# same bound). Past it, no address is printed instead.
+REDACTION_READ_SECONDS = 10.0
 
 
 class AliasRecord(NamedTuple):
@@ -68,13 +74,14 @@ ALIASES = (
 )
 
 
-def run_json(command: list[str]) -> Any:
+def run_json(command: list[str], *, timeout: float | None = None) -> Any:
     try:
         result = subprocess.run(
             command,
             check=True,
             capture_output=True,
             text=True,
+            timeout=timeout,
         )
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "no command output").strip()
@@ -117,20 +124,29 @@ def normalized_ipv4(
 class BalancerView(NamedTuple):
     # The balancer's address, when the reconciler's setting may publish it.
     address: str | None
-    # False when it may be published and could not be read: no address is
-    # printed then, because any one of them could be the balancer's.
+    # False when it could not be read: no address is printed then, because
+    # any one of them could be the balancer's.
     printable: bool
+    # With the setting off: the balancer's address all the same, read only
+    # so that it is redacted wherever it is printed. A source or a backup
+    # name can still hold it after the way back. Never trusted: with `off`
+    # one address is still too few, and nothing follows it out.
+    redact_only: str | None = None
 
 
-_NO_BALANCER = BalancerView(None, True)
 _UNPRINTABLE = BalancerView(None, False)
+# Read once per run (balancer_view). Until it is, nothing is known of the
+# balancer's address, and what is printed is printed as with it unreadable.
 _VIEW: list[BalancerView] = []
+# The balancer's address as --withdrawal-only read it (withdrawal_only); empty
+# until then. main() redacts what that run raises with it.
+_WITHDRAWAL_ADDRESS: list[str] = []
 
 
-def _read_json_with_retries(command: list[str], attempts: int = 3) -> Any:
+def _read_json_with_retries(command: list[str], attempts: int = 3, timeout: float | None = None) -> Any:
     for attempt in range(1, attempts + 1):
         try:
-            return run_json(command)
+            return run_json(command, timeout=timeout)
         except RuntimeError:
             if attempt == attempts:
                 raise
@@ -157,18 +173,26 @@ def _read_balancer_view() -> BalancerView:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         mode = None
     if mode == "off":
-        return _NO_BALANCER
+        # One attempt, within REDACTION_READ_SECONDS: the copy does not wait on
+        # what only its output needs. A read that runs out of time
+        # (subprocess.TimeoutExpired) is one that failed.
+        try:
+            return BalancerView(None, True, _balancer_address(attempts=1, timeout=REDACTION_READ_SECONDS))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return _UNPRINTABLE
     try:
         return BalancerView(_balancer_address(), True)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return BalancerView(None, False)
 
 
-def _balancer_address() -> str:
+def _balancer_address(attempts: int = 3, timeout: float | None = None) -> str:
     """The balancer's address, by resource name. Never print it."""
     described = _read_json_with_retries(
         ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
-         "--global", "--project", PROJECT, "--format=json"]
+         "--global", "--project", PROJECT, "--format=json"],
+        attempts,
+        timeout,
     )
     value = described.get("address") if isinstance(described, dict) else None
     address = ipaddress.ip_address(str(value))
@@ -185,38 +209,36 @@ def balancer_view() -> BalancerView:
 
 
 def shown(ips: list[str], view: BalancerView | None = None) -> str:
-    """An address list as it may be printed."""
+    """An address list as it may be printed: a count before the view is read,
+    as when the address cannot be read."""
     if view is None:
-        view = _VIEW[0] if _VIEW else _NO_BALANCER
+        view = _VIEW[0] if _VIEW else _UNPRINTABLE
     if not view.printable:
         return f"<{len(ips)} address(es)>"
-    return balancer.redact(str(ips), view.address)
+    return balancer.redact(str(ips), view.address or view.redact_only)
 
 
 def printed_view(current: list[str], ips: list[str]) -> BalancerView:
     """The view a copy prints `current -> ips` with.
 
-    With the setting off the balancer is never read. A backup name can still
-    hold its address from a copy made while the setting was on, and the
-    first copy after the way back (`off`) takes it out of every such name,
-    keeping the instances, in a log that may be public. Any one address of
-    that line could be the balancer's, so with `off` a name that loses an
-    address and keeps others is printed as counts, as when the address cannot
-    be read; a routine scale-down is printed so too.
+    With the setting off the balancer's address is read only to be redacted
+    (BalancerView.redact_only). A backup name can still hold it from a copy
+    made while the setting was on, and the first copy after the way back
+    (`off`) takes it out of every such name, keeping the instances, in a log
+    that may be public. With `off` a name that loses an address and keeps
+    others is printed as counts, as when the address cannot be read; a
+    routine scale-down is printed so too.
 
-    Every other `off` line is printed as before, and two of them can still
-    hold the address: a name its (policy) source empties, and a name that
-    only gains addresses from a last-good canonical record an `off` pass
-    below the floor left. tools/test_sync_route53_balancer.py
-    (TodaysCopyTests) holds both lines, and their reads, to the script from
-    before step 4.
-
-    A third way: the view is read once per run, before the first source
-    (balancer_view). If the setting goes from `off` to `mixed` during the
-    run, a source read after a pass under `mixed` can hold the balancer's
-    address. It is copied under the `off` view: a name that only gains
-    addresses, the balancer's among them, is printed in clear, and an
-    error that names it is raised again unredacted.
+    Every other `off` line is printed as before, with the address redacted
+    where it appears: a name its (policy) source empties, a name that only
+    gains addresses from a last-good canonical record an `off` pass below
+    the floor left, and one copied after the setting went from `off` to
+    `mixed` during the run (the view is read once per run, before the first
+    source: balancer_view). An error that names it is raised again redacted
+    (main). With the address unreadable under `off`, every line is printed
+    as counts. tools/test_sync_route53_balancer.py (TodaysCopyTests) holds
+    the `off` lines, and their reads but that one, to the script from before
+    step 4.
     """
     view = balancer_view()
     if view.address is None and view.printable and ips and not set(current) <= set(ips):
@@ -347,22 +369,17 @@ def withdrawal_only(*, apply: bool) -> int:
     In every setting: a backup name may hold the balancer's address from a
     copy made while the setting was on, and the way back (`off`) does not
     change that by itself. Reads the balancer's address by resource name,
-    each source and each backup name; writes only a withdrawal. A
-    cancellation is raised as main() raises one during its withdrawal:
-    redacted, if what Python prints for it names the address (a failure it
-    interrupted the report of, say).
+    each source and each backup name; writes only a withdrawal. What it
+    raises, a cancellation say, main() raises redacted: with every IPv4
+    address until the address is read, with the address after.
     """
     try:
         address = _balancer_address()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         print(ADDRESS_UNREAD, file=sys.stderr)
         return 1
-    try:
-        withdrawn = follow_withdrawal_everywhere(address, apply=apply)
-    except BaseException as during:
-        raise_without_address(during, address)
-        raise
-    return 0 if withdrawn else 1
+    _WITHDRAWAL_ADDRESS.append(address)
+    return 0 if follow_withdrawal_everywhere(address, apply=apply) else 1
 
 
 ADDRESS_UNREAD = "the balancer's address could not be read; the backup names were not checked for it"
@@ -472,8 +489,17 @@ def apply_alias(alias: AliasRecord, ips: list[str]) -> str:
     return change_id
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse's parser, whose diagnostics have every IPv4 address redacted:
+    a refused argument is quoted in them, and nothing is known of the
+    balancer's address while the arguments are read."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(_redact(message, None))
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
+    parser = _Parser()
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -582,26 +608,88 @@ def without_address(exc: BaseException, address: str | None) -> BaseException:
     return replacement.with_traceback(exc.__traceback__)
 
 
-def raise_without_address(exc: BaseException, address: str | None) -> None:
-    """Raise `exc` again as without_address makes it, if that is not `exc`:
-    from None, since chained to it the original would be printed too."""
-    redacted = without_address(exc, address)
-    if redacted is not exc:
-        raise redacted from None
+# What main() raises in place of a failure it could not check for the
+# balancer's address: this, and nothing of the failure.
+UNCHECKED_FAILURE = ("the run failed, and its failure could not be checked for the balancer's address, "
+                     "so nothing more of it is printed")
+
+
+def value_free(exc: BaseException, failed: BaseException) -> BaseException:
+    """What main() raises when checking `exc` (without_address) raised
+    `failed`: a failure of `exc`'s broad kind that carries nothing of either.
+    A cancellation, of the run or of the check, stays a KeyboardInterrupt; an
+    exit keeps its status (1, with this said, for an exit with a message);
+    anything else is a RuntimeError that says only this."""
+    if isinstance(failed, KeyboardInterrupt) or isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt()
+    if isinstance(exc, SystemExit):
+        return SystemExit(exc.code if exc.code is None or isinstance(exc.code, int) else UNCHECKED_FAILURE)
+    return RuntimeError(UNCHECKED_FAILURE)
+
+
+def _redaction() -> str | None:
+    """The address what main() raises is redacted with: the one this run read,
+    by --withdrawal-only or for the view (BalancerView.address, or
+    BalancerView.redact_only with the setting off). None, so that every IPv4
+    address is redacted, while none is known: before it is read, while it is
+    read, and when it could not be."""
+    if _WITHDRAWAL_ADDRESS:
+        return _WITHDRAWAL_ADDRESS[0]
+    if _VIEW:
+        return _VIEW[0].address or _VIEW[0].redact_only
+    return None
 
 
 def main() -> int:
+    """Copy, or with --withdrawal-only withdraw, and raise whatever stops it
+    redacted.
+
+    Every run starts knowing nothing of the balancer's address: what an
+    earlier call in this process read stands in for nothing. Whatever the run
+    raises, from wherever it is raised, is raised again by without_address
+    with what the run knows of the address (_redaction): a handler's own body
+    included, since a cancellation while a failure is reported, or while an
+    address is read, is raised with that failure chained to it, and the
+    failure can quote the address. Its kind, and an exit's status, are kept.
+
+    The check runs after the handler is left, with nothing being handled:
+    what it raises, a cancellation while it formats the traceback say, has
+    nothing chained to it. Even so, that is not raised: a failure of the
+    stopped run's kind that carries nothing of either is (value_free).
+    """
+    _VIEW.clear()
+    _WITHDRAWAL_ADDRESS.clear()
+    try:
+        return _run()
+    except BaseException as exc:
+        stopped = exc
+    failed: BaseException | None = None
+    try:
+        raised = without_address(stopped, _redaction())
+    except BaseException as exc:  # noqa: BLE001 - a cancellation of the check too
+        failed = exc
+    if failed is not None:
+        raise value_free(stopped, failed) from None
+    if raised is stopped:
+        raise stopped
+    raise raised from None
+
+
+def _run() -> int:
     args = parse_args()
     # Exactly True, as argparse sets it: a caller that builds its own
     # arguments without the flag gets the copy it always got.
     if getattr(args, "withdrawal_only", False) is True:
         return withdrawal_only(apply=args.apply)
     delegation_failed = False
+    # Before the balancer's view is read (by the first source read): a failure
+    # printed here has every IPv4 address redacted, as with the address
+    # unreadable.
     try:
         provision_confidential_challenge_delegations(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         delegation_failed = True
-        print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
+        print(f"confidential certificate delegation failed: {_redact(_text(exc), None)}", file=sys.stderr)
     sources: dict[str, list[str]] = {}
     changed = False
     try:
@@ -619,31 +707,22 @@ def main() -> int:
             if args.apply:
                 change_id = apply_alias(alias, ips)
                 print(f"{alias.name} update submitted: {change_id}")
-    except BaseException as exc:
+    except BaseException:
         # Stopped part way, by a refused source or by anything else (a read
         # or a write that failed, a cancelled run), and nothing more is
         # copied: the names not yet reached would keep whatever they hold,
         # the balancer's address included. With the setting on, the address
         # still follows every source out of every name before the failure
-        # stands, and the failure is raised again with the address redacted
-        # if what Python prints for it names it. A cancellation during the
-        # withdrawal is raised so too: it is raised while this failure is
-        # handled, so it would print it. If the address could not be read,
-        # nothing can be checked, that is said, and every IPv4 address in
-        # the failure is redacted. The run fails either way. With `off` the
-        # balancer was never read, as before. A view that was never read
-        # means no source was, and nothing was copied.
-        view = _VIEW[0] if _VIEW else _NO_BALANCER
-        if view.address is not None:
-            try:
-                follow_withdrawal_everywhere(view.address, apply=args.apply)
-            except BaseException as during:
-                raise_without_address(during, view.address)
-                raise
-            raise_without_address(exc, view.address)
-        elif not view.printable:
+        # stands. If the address could not be read, nothing can be checked,
+        # and that is said. With `off` nothing follows the address out, as
+        # before. A view that was never read means no source was, and
+        # nothing was copied. The run fails either way, and main() raises
+        # the failure, or a cancellation during the withdrawal, redacted.
+        view = _VIEW[0] if _VIEW else None
+        if view is not None and view.address is not None:
+            follow_withdrawal_everywhere(view.address, apply=args.apply)
+        elif view is not None and not view.printable:
             print(ADDRESS_UNREAD, file=sys.stderr)
-            raise_without_address(exc, None)
         raise
     if changed and not args.apply:
         print("dry run only; pass --apply to update Route53")

@@ -197,7 +197,11 @@ func openAICompatibleEmbeddingWirePayload(
 		payload["encoding_format"] = req.EncodingFormat
 	}
 	if req.Dimensions != nil {
-		payload["dimensions"] = *req.Dimensions
+		field := "dimensions"
+		if provider == "mistral" {
+			field = "output_dimension"
+		}
+		payload[field] = *req.Dimensions
 	}
 	return payload, nil
 }

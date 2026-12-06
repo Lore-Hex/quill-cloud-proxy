@@ -1,0 +1,4 @@
+access=public status=200 calls=1
+/internal/gateway/settle {"actual_input_tokens":5,"actual_output_tokens":42,"app":"attested-gateway","authorization_id":"cost-auth","cache_affinity_explicit":false,"cache_affinity_key":"","elapsed_seconds":"","finish_reason":"tool_calls","first_token_seconds":"","request_id":"","route_type":"messages","selected_endpoint":"served","selected_model":"test-model","status":"success","streamed":true,"usage_estimated":true}
+access=private-proxy status=200 calls=1
+/internal/gateway/settle {"actual_input_tokens":5,"actual_output_tokens":42,"app":"attested-gateway","authorization_id":"cost-auth","cache_affinity_explicit":false,"cache_affinity_key":"","elapsed_seconds":"","finish_reason":"tool_calls","first_token_seconds":"","request_id":"","route_type":"messages","selected_endpoint":"served","selected_model":"test-model","status":"success","streamed":true,"usage_estimated":true}
