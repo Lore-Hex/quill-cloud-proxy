@@ -844,6 +844,12 @@ type StreamControl struct {
 	BeforeTerminal       func(StreamTerminal) error
 	// ToolCallID rewrites the call_id the client sees for each function call.
 	ToolCallID func(string) string
+	// WrapToolCallID, when set, replaces each provider tool-call ID with the
+	// gateway ID the client sees, on routes that hide what serves them. prefix
+	// is the client-facing shape: "call_" for chat tool_calls ids and Responses
+	// call_ids, "fc_" for Responses item ids. The result's ToolCalls carry the
+	// IDs the client saw; settlement reads only their names and arguments.
+	WrapToolCallID func(prefix, id string) string
 }
 
 type StreamTerminal struct {
@@ -1127,6 +1133,9 @@ func TransformStreamCaptureControlled(
 				openAIIndex: len(toolBlockOrder),
 				id:          getString(blockJSON, "id"),
 				name:        getString(blockJSON, "name"),
+			}
+			if control != nil && control.WrapToolCallID != nil {
+				call.id = control.WrapToolCallID("call_", call.id)
 			}
 			toolByBlock[blockIndex] = call
 			toolBlockOrder = append(toolBlockOrder, blockIndex)
@@ -1695,6 +1704,30 @@ func ParseSSEBlock(block []byte) (eventName string, dataLines []string) {
 		}
 	}
 	return
+}
+
+// ReplaceSSEData returns block with the data line parseSSEBlock reads (the
+// last one holding a JSON object) replaced by data. Every other line, such as
+// event, id, retry and comments, is kept byte for byte.
+func ReplaceSSEData(block, data []byte) []byte {
+	lines := strings.Split(string(block), "\n")
+	target := -1
+	for i, raw := range lines {
+		line := strings.TrimRight(raw, "\r")
+		var parsed map[string]any
+		if strings.HasPrefix(line, "data: ") && json.Unmarshal([]byte(line[len("data: "):]), &parsed) == nil {
+			target = i
+		}
+	}
+	if target < 0 {
+		return block
+	}
+	ending := ""
+	if strings.HasSuffix(lines[target], "\r") {
+		ending = "\r"
+	}
+	lines[target] = "data: " + string(data) + ending
+	return []byte(strings.Join(lines, "\n"))
 }
 
 func parseSSEBlock(block []byte) (eventName string, dataJSON map[string]any) {

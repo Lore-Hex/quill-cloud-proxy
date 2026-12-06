@@ -429,6 +429,25 @@ func RelayAnthropicStream(r io.Reader, w io.Writer, messageID, model string) (St
 // terminal message_delta usage before encoding it. All event ordering and
 // native message fields are preserved.
 func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, model string, beforeTerminal func(StreamTerminal) error) (StreamResult, error) {
+	return RelayAnthropicStreamWithOptions(r, w, messageID, model, AnthropicRelayOptions{BeforeTerminal: beforeTerminal})
+}
+
+// AnthropicRelayOptions configures RelayAnthropicStreamWithOptions.
+type AnthropicRelayOptions struct {
+	// BeforeTerminal annotates the terminal message_delta usage before it is
+	// encoded, and must call Emit.
+	BeforeTerminal func(StreamTerminal) error
+	// WrapToolCallID, when set, replaces each tool_use block's provider ID
+	// with the gateway ID the client sees (prefix "toolu_"), on routes that
+	// hide what serves them. A native event keeps the rest of its SSE
+	// envelope. The result's ToolCalls keep the provider IDs.
+	WrapToolCallID func(prefix, id string) string
+}
+
+// RelayAnthropicStreamWithOptions is RelayAnthropicStream with a terminal
+// hook and tool-call ID wrapping.
+func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model string, options AnthropicRelayOptions) (StreamResult, error) {
+	beforeTerminal := options.BeforeTerminal
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), MaxSSEBlockBytes)
 	scanner.Split(SplitDoubleNewline)
@@ -540,6 +559,15 @@ func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, m
 				}
 				id := getString(block, "id")
 				toolCallsByIndex[index] = &types.ToolCall{ID: id, CallID: id, Name: getString(block, "name")}
+				if options.WrapToolCallID != nil && id != "" {
+					block["id"] = options.WrapToolCallID("toolu_", id)
+					// Synthetic mode re-encodes dataJSON; passthrough writes raw.
+					body, err := json.Marshal(dataJSON)
+					if err != nil {
+						return StreamResult{}, err
+					}
+					raw = ReplaceSSEData(raw, body)
+				}
 			}
 		case "content_block_delta":
 			if delta := getMap(dataJSON, "delta"); delta != nil {

@@ -223,6 +223,13 @@ type BootstrapData struct {
 	// directory (if configured) registers without EAB, which only
 	// Buypass-class CAs accept.
 	ACMEFallbackEAB string `json:"acme_fallback_eab,omitempty"`
+
+	// ToolCallIDKeys is the keyring that wraps provider tool-call IDs on routes
+	// that hide what serves them: "<kid>:<base64url 32-byte key>", comma
+	// separated, the first entry current (see internal/toolcallid). Every
+	// replica on every cloud needs the same value. Empty leaves the feature
+	// off. No loader sets it yet; provisioning is a separate change.
+	ToolCallIDKeys string `json:"tool_call_id_keys,omitempty"`
 }
 
 // OpenAIChatMessage is one message in an inbound /v1/chat/completions request.
