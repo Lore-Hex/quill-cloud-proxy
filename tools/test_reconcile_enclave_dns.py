@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -418,6 +419,8 @@ def run_reconcile(
     extra_args: tuple[str, ...] = (),
     membership_change_errors: list[BaseException] | None = None,
     failing: dict[tuple[str, ...], str] | None = None,
+    job: bool = False,
+    real_release: bool = False,
 ) -> SimpleNamespace:
     """Drive the real main() over FLEET_ROWS with --apply. Only gcloud reads,
     attestation and the gcloud subprocesses that change DNS are faked: the
@@ -470,7 +473,11 @@ def run_reconcile(
     or --dry-run on the command line. `membership_change_errors` are raised,
     one per attempt and in order, by the membership changes, which then do
     not land. Every read and change is bounded by the reconciler's deadline
-    while one is set, as the real ones are (_bounded)."""
+    while one is set, as the real ones are (_bounded). `job` makes the run an
+    execution of the scheduled Cloud Run job, the only one with deadlines for
+    the whole pass; without it the run is a workflow's or an operator's.
+    `real_release` runs the real release of the lease, and `code` is then what
+    it raised if its deadline cut it short."""
     scripted = list(drain_reads) if drain_reads is not None else [dict(drains or {})]
     reads: list[dict[str, str]] = []
     flipped: list[dict[str, str]] = []
@@ -637,6 +644,10 @@ def run_reconcile(
         stack.enter_context(mock.patch.object(
             sys, "argv", [str(SCRIPT), "--apply" if apply else "--dry-run", *extra_args]))
         stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
+        stack.enter_context(mock.patch.dict(os.environ))
+        os.environ.pop("CLOUD_RUN_EXECUTION", None)
+        if job:
+            os.environ["CLOUD_RUN_EXECUTION"] = "execution-one"
         for name, value in constants.items():
             stack.enter_context(mock.patch.object(reconciler, name, value))
         for name, fake in fakes.items():
@@ -661,15 +672,18 @@ def run_reconcile(
                 reconciler, "acquire_reconcile_lease",
                 return_value=reconciler.ReconcileLease("execution-one", 7, 100.0),
             ))
-            stack.enter_context(mock.patch.object(
-                reconciler, "finish_reconcile_lease",
-                side_effect=lambda lease, *, succeeded: finished.append((lease.owner, succeeded)),
-            ))
+            if not real_release:
+                stack.enter_context(mock.patch.object(
+                    reconciler, "finish_reconcile_lease",
+                    side_effect=lambda lease, *, succeeded: finished.append((lease.owner, succeeded)),
+                ))
         log = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         try:
             code: object = reconciler.main()
         except SystemExit as exc:
             code = exc.code
+        except (reconciler.DeadlineExceeded if real_release else ()) as exc:
+            code = exc
     return SimpleNamespace(
         code=code,
         writes=writes,
@@ -2008,26 +2022,31 @@ class MembershipRecordTests(unittest.TestCase):
                                        (1200.0, 1000.0, 1120.0)):
             with self.subTest(now=now), mock.patch.object(reconciler.balancer, "_monotonic", return_value=now):
                 self.assertEqual(reconciler.membership_deadline(started), deadline)
+                # Outside the job there is no timeout to leave a minute of.
+                self.assertEqual(reconciler.membership_deadline(None), now + 45.0)
         # main() counts from when it began, the lease included, and passes
         # the deadline and the strictness on.
-        seen: list[dict] = []
         real = reconciler.reconcile_membership
-        times = [1000.0]
+        for job, deadline in ((True, 1120.0), (False, 1145.0)):
+            seen: list[dict] = []
+            times = [1000.0]
 
-        def clock() -> float:
-            # When main() began, then every later reading.
-            value, times[0] = times[0], 1100.0
-            return value
+            def clock() -> float:
+                # When main() began, then every later reading.
+                value, times[0] = times[0], 1100.0
+                return value
 
-        with (
-            mock.patch.object(reconciler.balancer, "_monotonic", side_effect=clock),
-            mock.patch.object(reconciler, "reconcile_membership",
-                              side_effect=lambda *args, **kwargs: (seen.append(kwargs), real(*args, **kwargs))[1]),
-        ):
-            result = run_reconcile(pending=frozenset(), extra_args=("--strict-membership",), **self.matching())
-        self.assertEqual(result.code, 0, result.log)
-        self.assertEqual(seen, [{"apply": True, "strict": True, "deadline": 1120.0}])
-        self.assertIsNone(reconciler._RUN_STARTED)
+            with (
+                self.subTest(job=job),
+                mock.patch.object(reconciler.balancer, "_monotonic", side_effect=clock),
+                mock.patch.object(reconciler, "reconcile_membership",
+                                  side_effect=lambda *args, **kwargs: (seen.append(kwargs), real(*args, **kwargs))[1]),
+            ):
+                result = run_reconcile(pending=frozenset(), extra_args=("--strict-membership",), job=job,
+                                       **self.matching())
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual(seen, [{"apply": True, "strict": True, "deadline": deadline}])
+                self.assertIsNone(reconciler._RUN_STARTED)
 
     def test_a_phase_past_its_deadline_fails_and_the_canonical_names_are_written(self) -> None:
         # A pass that reached the membership late: every read it would make
@@ -2545,11 +2564,13 @@ class PassOrderTests(unittest.TestCase):
     """Where the membership records fall in a pass, and the deadlines of the
     phases after them. With flat records the membership comes before the
     NYTE, confidential and Trusted names, with GEO routing after them and
-    after its checks, and below the floor not at all. The derived names have
-    until derived_deadline, and the canonical, mirror and regional names
-    until canonical_deadline: a name either deadline cuts short keeps its
-    last-good record, and the pass still ends, with its [FAIL] line and its
-    lease released, before the job's timeout."""
+    after its checks, and below the floor not at all. In the scheduled job the
+    derived names have until derived_deadline, and the canonical, mirror and
+    regional names until canonical_deadline: a name either deadline cuts short
+    keeps its last-good record, and the pass still ends, with its [FAIL] line
+    and its lease released, before the job's timeout. A pass that a workflow
+    or a recovery runs has no such timeout, and neither deadline: a failed
+    pass there can stop a rollout halfway."""
 
     DERIVED = (*(f"{host}." for host in reconciler.NYTE_API_HOSTS),
                *(f"{host}." for host in reconciler.CONFIDENTIAL_HOSTS[:2]),
@@ -2634,7 +2655,7 @@ class PassOrderTests(unittest.TestCase):
             with self.subTest(flat=flat), \
                     mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
                     mock.patch.object(reconciler, "verify_health_check", side_effect=check):
-                result = run_reconcile(pending=frozenset(), geo=True, lease=True, initial_dns={
+                result = run_reconcile(pending=frozenset(), geo=True, lease=True, job=True, initial_dns={
                     record: {"name": record, "type": "A", "ttl": reconciler.TTL, "rrdatas": [CENTRAL]}
                     for record in self.CANONICAL})
                 self.assertEqual(result.code, 1, result.log)
@@ -2659,9 +2680,10 @@ class PassOrderTests(unittest.TestCase):
             self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
 
     def test_each_phase_has_its_own_deadline_and_none_outlives_it(self) -> None:
-        # From the run's start: the membership 45 s from its own start (the
-        # 120 s cap is later), the derived names 140 s, the canonical phase
-        # 155 s; nothing after the pass.
+        # In the job, from the run's start: the membership 45 s from its own
+        # start (the 120 s cap is later), the derived names 140 s, the
+        # canonical phase 155 s; nothing after the pass. In any other pass,
+        # the membership's 45 s alone.
         clock = [self.START]
         seen: list[tuple[str, float | None, str]] = []
 
@@ -2675,11 +2697,11 @@ class PassOrderTests(unittest.TestCase):
 
         steps = ("reconcile_membership_record", "reconcile_nyte", "reconcile_confidential",
                  "reconcile_canonical_record", "attest_regional_instances", "reconcile_regional")
-        membership = ("the membership phase", self.START + 45.0)
-        derived = ("the derived phase", self.START + 140.0)
-        canonical = ("the canonical phase", self.START + 155.0)
-        for geo in (False, True):
-            with self.subTest(geo=geo), contextlib.ExitStack() as stack:
+        for geo, job in itertools.product((False, True), (True, False)):
+            membership = ("the membership phase", self.START + 45.0)
+            derived = ("the derived phase", self.START + 140.0 if job else None)
+            canonical = ("the canonical phase", self.START + 155.0 if job else None)
+            with self.subTest(geo=geo, job=job), contextlib.ExitStack() as stack:
                 seen.clear()
                 stack.enter_context(mock.patch.object(reconciler.balancer, "_monotonic",
                                                       side_effect=lambda: clock[0]))
@@ -2687,7 +2709,7 @@ class PassOrderTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED))
                 for name in steps:
                     stack.enter_context(mock.patch.object(reconciler, name, side_effect=recorded(name)))
-                result = run_reconcile(pending=frozenset(), geo=geo, real_confidential=True)
+                result = run_reconcile(pending=frozenset(), geo=geo, real_confidential=True, job=job)
                 self.assertEqual(result.code, 0, result.log)
                 self.assertIsNone(reconciler._CALL_DEADLINE)
                 expected = [
@@ -2726,7 +2748,7 @@ class PassOrderTests(unittest.TestCase):
         with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
                 mock.patch.object(reconciler, "reconcile_membership", side_effect=membership), \
                 mock.patch.object(reconciler, "reconcile_confidential", side_effect=slow):
-            result = run_reconcile(pending=frozenset(), real_confidential=True)
+            result = run_reconcile(pending=frozenset(), real_confidential=True, job=True)
 
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(seen, [(self.START, self.START + 45.0)])
@@ -2757,7 +2779,7 @@ class PassOrderTests(unittest.TestCase):
 
         with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
                 mock.patch.object(reconciler, "current_dns_record", side_effect=current):
-            result = run_reconcile(pending=frozenset(), real_confidential=True)
+            result = run_reconcile(pending=frozenset(), real_confidential=True, job=True)
 
         self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
         self.assertFalse(set(result.writes) & MEMBERSHIP_NAMES)
@@ -2778,7 +2800,7 @@ class PassOrderTests(unittest.TestCase):
         # and Trusted names keep their last-good records (nothing deleted),
         # the canonical names and the mirror are written, the pass fails with
         # its [FAIL] lines, the lease is released, and all of it ends well
-        # before 171 s in (the job's 180 s, less a task's start-up of 9 s).
+        # before 165 s in, when the release must be over (cleanup_deadline).
         clock = [self.START]
         real_current = reconciler.current_dns_record
         real_nyte, real_confidential = reconciler.reconcile_nyte, reconciler.reconcile_confidential
@@ -2803,12 +2825,12 @@ class PassOrderTests(unittest.TestCase):
                 mock.patch.object(reconciler, "current_dns_record", side_effect=current), \
                 mock.patch.object(reconciler, "reconcile_nyte", side_effect=nyte), \
                 mock.patch.object(reconciler, "reconcile_confidential", side_effect=confidential):
-            result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True,
+            result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True, job=True,
                                    initial_dns=self.last_good([CENTRAL]))
 
         self.assertEqual(result.code, 1, result.log)
         self.assertEqual(clock, [self.START + 145.0])
-        self.assertLess(clock[0], self.START + 171.0)
+        self.assertLess(clock[0], self.START + 165.0)
         self.assertEqual(result.finished, [("execution-one", True)])
         # The membership was cut; NYTE was written before the deadline.
         self.assertFalse(set(result.writes) & MEMBERSHIP_NAMES)
@@ -2835,12 +2857,123 @@ class PassOrderTests(unittest.TestCase):
             "keeps its last-good record",
         ])
 
+    def test_outside_the_job_a_stalled_membership_and_a_slow_pass_fail_the_membership_alone(self) -> None:
+        # A workflow's or a recovery's pass: no timeout, so nothing after the
+        # membership is cut, however slow. Its exit status is the one the
+        # rollout library forgives (tools/enclave-rollout-drain-lib.sh): a
+        # membership failure never stops a rollout or a recovery. Every other
+        # failed pass can, with a region drained.
+        real_current, real_nyte = reconciler.current_dns_record, reconciler.reconcile_nyte
+        real_confidential, real_canonical = reconciler.reconcile_confidential, reconciler.reconcile_canonical_record
+        for stalled, job, code in ((True, False, reconciler.MEMBERSHIP_FAILED_STATUS), (False, False, 0),
+                                   # Positive control: the job cuts this very pass.
+                                   (True, True, 1), (False, True, 1)):
+            clock = [self.START]
+
+            def current(zone: str, record: str, record_type: str) -> dict | None:
+                if stalled and record in MEMBERSHIP_NAMES:
+                    clock[0] = max(clock[0], self.START + 45.0)
+                return real_current(zone, record, record_type)
+
+            def slow(real):
+                def call(*args, **kwargs):
+                    clock[0] += 200.0
+                    return real(*args, **kwargs)
+                return call
+
+            with self.subTest(stalled=stalled, job=job), \
+                    mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                    mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED), \
+                    mock.patch.object(reconciler, "current_dns_record", side_effect=current), \
+                    mock.patch.object(reconciler, "reconcile_nyte", side_effect=slow(real_nyte)), \
+                    mock.patch.object(reconciler, "reconcile_confidential", side_effect=slow(real_confidential)), \
+                    mock.patch.object(reconciler, "reconcile_canonical_record", side_effect=slow(real_canonical)):
+                result = run_reconcile(pending=frozenset(), real_confidential=True, job=job)
+                self.assertEqual(result.code, code, result.log)
+                if job:
+                    continue
+                for record in (*self.DERIVED, *self.CANONICAL):
+                    self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+                self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+                self.assertEqual(MEMBERSHIP_NAMES <= set(result.writes), not stalled)
+                self.assertEqual(self.ALERT.findall(result.log), [
+                    "[FAIL] the gateway membership records were not all reconciled (the ERROR lines above "
+                    "say why); the canonical names do not depend on them and were reconciled as usual",
+                ] if stalled else [])
+
+    def test_only_an_execution_of_the_job_counts_from_its_start(self) -> None:
+        for value, started in ((None, None), ("", None), ("enclave-dns-reconciler-abcde", 900.0)):
+            with self.subTest(value=value), mock.patch.dict(os.environ), \
+                    mock.patch.object(reconciler, "_RUN_STARTED", 900.0):
+                os.environ.pop("CLOUD_RUN_EXECUTION", None)
+                # The lease's bucket, which an operator may set too, is not it.
+                os.environ["QUILL_RECONCILE_LOCK_BUCKET"] = "lock-bucket"
+                if value is not None:
+                    os.environ["CLOUD_RUN_EXECUTION"] = value
+                self.assertEqual(reconciler.job_started(), started)
+        # Cloud Run sets it. Nothing of ours does: a workflow's pass with it
+        # would have the job's deadlines, and fail where it used to be slow.
+        root = SCRIPT.parent.parent
+        for path in (*(root / ".github").rglob("*.yml"), *(root / "tools").rglob("*.sh"),
+                     *(root / "tools").glob("Dockerfile*")):
+            self.assertNotIn("CLOUD_RUN_EXECUTION", path.read_text(), path)
+
+    def test_a_pass_that_stops_after_a_cut_still_prints_its_fail_lines(self) -> None:
+        # The derived names are cut, and then the pass stops on something
+        # else: a drain that changed before the canonical write, the floor, or
+        # another exit. What had failed is still said, at the start of a line,
+        # and the lease is released as failed.
+        derived = ("[FAIL] the derived names (NYTE, confidential, Trusted) were not all reconciled: the "
+                   "derived phase reached its deadline (the lines above say where); a name it cut short "
+                   "keeps its last-good record")
+        membership = ("[FAIL] the gateway membership records were not all reconciled (the ERROR lines above "
+                      "say why); the canonical names do not depend on them")
+        real_current, real_confidential = reconciler.current_dns_record, reconciler.reconcile_confidential
+        changed = {"drain_during_dns_read": ("api.trustedrouter.com.", {"us-east4": "rollout:12345678901"}, 2)}
+        for stop, kwargs, stalled, lines in (
+            ("drain", changed, False, [derived]),
+            ("drain", changed, True, [membership, derived]),
+            ("floor", {"minimum": 3}, False, [derived]),
+            ("exit", {}, False, [derived]),
+        ):
+            clock = [self.START]
+
+            def current(zone: str, record: str, record_type: str) -> dict | None:
+                if stalled and record in MEMBERSHIP_NAMES:
+                    clock[0] = max(clock[0], self.START + 45.0)
+                return real_current(zone, record, record_type)
+
+            def confidential(*args, **kwargs):
+                clock[0] = self.START + 141.0
+                return real_confidential(*args, **kwargs)
+
+            def canonical(*_args, **_kwargs):
+                raise SystemExit("another exit")
+
+            with self.subTest(stop=stop, stalled=stalled), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]))
+                stack.enter_context(mock.patch.object(reconciler, "current_dns_record", side_effect=current))
+                stack.enter_context(mock.patch.object(reconciler, "reconcile_confidential", side_effect=confidential))
+                if stop == "exit":
+                    stack.enter_context(mock.patch.object(reconciler, "reconcile_canonical_record",
+                                                          side_effect=canonical))
+                result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True, job=True, **kwargs)
+                self.assertEqual(self.ALERT.findall(result.log), lines, result.log)
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertNotIn("api.trustedrouter.com.", result.writes)
+                if stop == "drain":
+                    self.assertEqual(result.code, 1, result.log)
+                    self.assertIn("reconcile: REFUSED", result.log)
+                elif stop == "floor":
+                    self.assertIn("[FAIL] only 2 healthy", str(result.code))
+
     def test_a_canonical_phase_cut_at_its_deadline_keeps_the_last_good_records(self) -> None:
         # The canonical name is written; Cloud DNS then holds the pass until
         # the canonical phase's deadline, 155 s in. The mirror and the
         # regional names keep their last-good records, and the pass fails
-        # with a [FAIL] line and releases its lease, 16 s before the job's
-        # timeout less its start-up. With the membership cut too, its line
+        # with a [FAIL] line and releases its lease. With the membership cut
+        # too, its line
         # no longer says the canonical names were reconciled as usual.
         canonical_line = ("[FAIL] the canonical phase reached its deadline (the ERROR line above): the "
                           "canonical, mirror and regional names it had not reconciled keep their "
@@ -2865,7 +2998,7 @@ class PassOrderTests(unittest.TestCase):
                     mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
                     mock.patch.object(reconciler, "reconcile_canonical_record", side_effect=canonical), \
                     mock.patch.object(reconciler, "current_dns_record", side_effect=current):
-                result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True,
+                result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True, job=True,
                                        initial_dns=self.last_good([CENTRAL]))
                 self.assertEqual(result.code, 1, result.log)
                 self.assertEqual(clock, [self.START + 155.0])
@@ -3049,6 +3182,65 @@ class PhaseDeadlineCallTests(unittest.TestCase):
                 reconciler.set_dns_ips("quillrouter-com", cname["name"], ["203.0.113.1"])
         self.assertEqual(read.call_count, 1)
         self.assertEqual(seen, [("start", self.DEADLINE - self.START)])
+
+    def test_a_change_request_whose_socket_timeout_is_the_deadline_raises_deadline_exceeded(self) -> None:
+        # With less of the phase left than the request's own timeout, the
+        # worker's socket times out as the wait for it does, and may be first:
+        # wrapped by urlopen before the answer's headers, bare after them.
+        # Either is the deadline. With more left it is the request's own
+        # timeout, and another transport failure is always itself.
+        def refused():
+            return urllib.error.URLError(ConnectionRefusedError("refused"))
+
+        shapes = {
+            "before the headers": lambda: urllib.error.URLError(TimeoutError("timed out")),
+            "after them": lambda: TimeoutError("timed out"),
+        }
+        for (shape, make), (left, cut) in itertools.product(
+                [*shapes.items(), ("refused", refused)], ((4.0, True), (30.0, False))):
+            with self.subTest(shape=shape, left=left), self.phase(self.START + left, "the canonical phase"), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    mock.patch.object(reconciler.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        ["gcloud"], 0, "token\n", "")), \
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=make()) as urlopen:
+                with self.assertRaises(Exception) as raised:
+                    reconciler.submit_dns_change("trustedrouter-com", {"additions": [], "deletions": []})
+                self.assertEqual(urlopen.call_args.kwargs["timeout"],
+                                 min(left, reconciler.GCLOUD_TIMEOUT_SECONDS))
+                if cut and shape != "refused":
+                    self.assertIs(type(raised.exception), reconciler.DeadlineExceeded)
+                    self.assertEqual(str(raised.exception), "the canonical phase reached its deadline "
+                                                            "before the change request answered")
+                else:
+                    self.assertIs(type(raised.exception), type(make()))
+
+    def test_a_marker_write_whose_last_attempt_the_deadline_cuts_short_raises_deadline_exceeded(self) -> None:
+        # Two attempts fail, six seconds of backoff; the third gets the nine
+        # seconds left of the phase, less than its own timeout, and hangs.
+        for deadline, expected in ((self.START + 15.0, reconciler.DeadlineExceeded),
+                                   (None, reconciler.MembershipMarkerNotWritten)):
+            timeouts: list[float] = []
+
+            def run(command, **kwargs):
+                timeouts.append(kwargs["timeout"])
+                if len(timeouts) < 3:
+                    return subprocess.CompletedProcess(command, 1, "", "transient")
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+            def sleep(seconds: float) -> None:
+                self.clock[0] += seconds
+
+            with self.subTest(deadline=deadline), self.phase(deadline, "the membership phase"), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    mock.patch.object(reconciler, "current_dns_txt", return_value=["marker"]), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                    mock.patch.object(reconciler.time, "sleep", side_effect=sleep), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(RuntimeError) as raised:
+                    reconciler.set_membership_marker("trustedrouter-com", "_gateway-vms.api.trustedrouter.com.",
+                                                     "marker", exists=True)
+                self.assertIs(type(raised.exception), expected)
+                self.assertEqual(timeouts, [10.0, 10.0, 10.0 if deadline is None else 9.0])
 
     def test_the_change_token_in_a_phase_gets_what_is_left_of_it(self) -> None:
         def run(command, **kwargs):
@@ -3249,6 +3441,113 @@ class ReconcileLeaseTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "ownership changed"),
         ):
             reconciler.finish_reconcile_lease(lease, succeeded=True)
+
+
+class LeaseReleaseTests(unittest.TestCase):
+    """The scheduled job's release of its lease, run for real from main():
+    finish_reconcile_lease, its token and its write, with only the sockets
+    faked. Their timeouts bound each socket operation, so an answer that
+    trickles in would hold the release past the job's timeout; the deadline
+    over both (cleanup_deadline) ends it. The [FAIL] lines come first."""
+
+    START = 1000.0
+    ALERT = re.compile(r"^\[FAIL\] .*$", re.MULTILINE)
+
+    def pass_released(self, *, at: float, slow: str | None = None, refused: bool = False, job: bool = True):
+        """A pass whose derived names are cut, and whose lease release begins
+        `at` seconds in. The answer to the `slow` request ("token" or "write")
+        trickles in, a byte every tenth of a second, for over twenty seconds.
+        `refused` stops the pass on a changed drain, so that the lease is
+        released as failed. Returns the pass, the requests made as (which, the
+        thread's name), and how long the whole pass took."""
+        clock = [self.START]
+        stop = threading.Event()
+        requests: list[tuple[str, str]] = []
+        real_confidential, real_regional = reconciler.reconcile_confidential, reconciler.reconcile_regional
+
+        def confidential(*args, **kwargs):
+            clock[0] = self.START + 141.0
+            return real_confidential(*args, **kwargs)
+
+        def regional(*args, **kwargs):
+            real_regional(*args, **kwargs)
+            clock[0] = self.START + at
+            if refused:
+                raise reconciler.DrainsChangedError("the drains changed")
+
+        def urlopen(request, timeout):
+            which = "token" if request.full_url == reconciler._METADATA_TOKEN_URL else "write"
+            requests.append((which, threading.current_thread().name))
+            body = json.dumps({"access_token": "synthetic"} if which == "token" else
+                              {"generation": "8", "name": "lock"}).encode() + b" " * 200
+            header = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+            return MembershipRecordTests.answer(
+                [header, *(body[i:i + 1] for i in range(len(body)))],
+                (lambda: stop.wait(0.1)) if which == slow else (lambda: None))
+
+        started = time.monotonic()
+        try:
+            with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(reconciler, "reconcile_confidential", side_effect=confidential), \
+                    mock.patch.object(reconciler, "reconcile_regional", side_effect=regional), \
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=urlopen):
+                result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True,
+                                       real_release=True, job=job)
+                took = time.monotonic() - started
+        finally:
+            # The worker left behind ends with its answer.
+            stop.set()
+            for thread in threading.enumerate():
+                if thread.name == "lease-release":
+                    thread.join(10)
+        return result, requests, took
+
+    def test_the_release_ends_fifteen_seconds_before_the_jobs_timeout(self) -> None:
+        for now, deadline in ((1100.0, 1165.0), (1163.0, 1165.0), (1164.0, 1166.0), (1170.0, 1172.0)):
+            with self.subTest(now=now), mock.patch.object(reconciler.balancer, "_monotonic", return_value=now):
+                # Too late for that, it still gets two seconds.
+                self.assertEqual(reconciler.cleanup_deadline(self.START), deadline)
+
+    def test_a_release_that_trickles_in_is_cut_at_its_deadline_after_the_fail_lines(self) -> None:
+        # 0.4 s of real time is left when the release begins.
+        for slow, asked in (("token", ["token"]), ("write", ["token", "write"])):
+            with self.subTest(slow=slow), mock.patch.object(reconciler, "CLEANUP_MINIMUM_SECONDS", 0.1):
+                result, requests, took = self.pass_released(at=164.6, slow=slow)
+                self.assertIsInstance(result.code, reconciler.DeadlineExceeded, result.log)
+                self.assertEqual(str(result.code), "the lease's release reached its deadline")
+                self.assertEqual([which for which, _thread in requests], asked)
+                self.assertLess(took, 10.0)
+                # What had failed was said before the release was tried.
+                self.assertEqual(len(self.ALERT.findall(result.log)), 1, result.log)
+                self.assertIn("[FAIL] the derived names", result.log)
+                self.assertNotIn("single-flight released", result.log)
+
+    def test_a_prompt_release_is_made_and_follows_the_fail_lines(self) -> None:
+        # Positive control, and a release that begins past its deadline (170 s
+        # in) is still tried: a lease left held makes the next runs skip.
+        for at in (150.0, 170.0):
+            with self.subTest(at=at):
+                result, requests, _took = self.pass_released(at=at)
+                self.assertEqual(result.code, 1, result.log)
+                self.assertEqual(requests, [("token", "lease-release"), ("write", "lease-release")])
+                self.assertLess(result.log.index("[FAIL] the derived names"),
+                                result.log.index("reconcile: single-flight released into cooldown"))
+
+    def test_the_release_of_a_failed_pass_is_cut_at_the_same_deadline(self) -> None:
+        with mock.patch.object(reconciler, "CLEANUP_MINIMUM_SECONDS", 0.1):
+            result, _requests, took = self.pass_released(at=164.6, slow="write", refused=True)
+        self.assertEqual(result.code, 1, result.log)
+        self.assertLess(took, 10.0)
+        self.assertIn("reconcile: failed to close failed lease: the lease's release reached its deadline",
+                      result.log)
+        self.assertLess(result.log.index("[FAIL] the derived names"), result.log.index("failed to close"))
+
+    def test_outside_the_job_the_release_is_what_it_always_was(self) -> None:
+        # A run with a lease and no job timeout: on the run's own thread.
+        result, requests, _took = self.pass_released(at=164.6, job=False)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(requests, [("token", "MainThread"), ("write", "MainThread")])
+        self.assertIn("reconcile: single-flight released into cooldown", result.log)
 
 
 class AttestationProbeTests(unittest.TestCase):
