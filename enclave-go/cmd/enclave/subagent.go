@@ -539,7 +539,7 @@ func runSubagent(
 				Role:       "tool",
 				Name:       subagentPrivateToolName,
 				ToolCallID: subagentToolCallID(call, turn),
-				Content:    subagentToolResultJSON("error", task.Name, "Subagent call failed: "+publicOrchestrationErrorText(err)),
+				Content:    subagentToolResultJSON("error", task.Name, "Subagent call failed: "+err.Error()),
 			})
 			continue
 		}
@@ -884,6 +884,7 @@ func writeSubagentStreamError(w io.Writer, requestID string, model string, creat
 	}
 	var callErr *orchestrationCallError
 	if errors.As(err, &callErr) && callErr != nil {
+		callErr := publicOrchestrationCallError(err, callErr)
 		event["stage"] = callErr.Stage
 		event["model"] = callErr.AttemptedModel
 		event["attempted_model"] = callErr.AttemptedModel

@@ -758,6 +758,14 @@ type fusionCallResult struct {
 	SettlementResult *trustedrouter.SettleResult
 	Rescue           *fusionOverthinkingRescue
 	Orchestration    map[string]any
+	// PublicText, when set, is published in place of Result.Text, which the
+	// judge and final models see unchanged: a failed step's text carries its
+	// error, and a hidden route's error names what serves it.
+	PublicText string
+	// InheritedVisibility is the hidden authorization of the step this call
+	// continues, when that differs from Authorization: see
+	// inheritHiddenVisibility. Billing reads only Authorization.
+	InheritedVisibility *trustedrouter.Authorization
 }
 
 type fusionOverthinkingRescue struct {
@@ -905,16 +913,11 @@ func newOrchestrationCallError(
 	if req != nil {
 		inputTokens = trustedrouter.EstimateInputTokens(req)
 	}
-	class, detail := errorClass(err), err.Error()
-	// These fields are published in orchestration error events; a hidden
-	// route's step names only its public model.
-	if hidesUpstreamIdentity(authz) {
-		model, endpoint, provider = hiddenRouteModel(authz), "", "trustedrouter"
-		detail = hiddenUpstreamErrorMessage
-		err = markHiddenUpstreamError(err, authz)
-	}
+	// These fields keep what served the step; orchestration error events
+	// publish them through publicOrchestrationCallError, which names only
+	// the public model of a route that hides what serves it.
 	return &orchestrationCallError{
-		err:                 err,
+		err:                 markHiddenUpstreamError(err, authz),
 		Stage:               routeType,
 		AttemptedModel:      model,
 		Endpoint:            endpoint,
@@ -922,8 +925,8 @@ func newOrchestrationCallError(
 		InputTokens:         inputTokens,
 		OutputTokens:        0,
 		UsageEstimated:      true,
-		ProviderErrorClass:  class,
-		ProviderErrorDetail: detail,
+		ProviderErrorClass:  errorClass(err),
+		ProviderErrorDetail: err.Error(),
 	}
 }
 
@@ -1823,10 +1826,11 @@ func runFusionPanelObserved(
 				)
 				panel[i] = fusionCallResult{
 					Result: adapter.StreamResult{
-						Text:         fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, publicOrchestrationErrorText(err)),
+						Text:         fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, err.Error()),
 						FinishReason: "error",
 					},
-					Model: model,
+					PublicText: fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, publicOrchestrationErrorText(err)),
+					Model:      model,
 				}
 				emit(map[string]any{
 					"event": "panel.failed",
@@ -2272,9 +2276,12 @@ func runAuthorizedFusionCallAttempt(
 		if overthinking.allowRescue {
 			rescueReq := fusionOverthinkingRescueRequest(req, routeType, guard.Reasoning())
 			rescue, rescueErr := runFusionCallValidatedObservedAttempt(ctx, br, rescueReq, trGateway, secretCache, bearer, routeType, idempotencyKey+":rescue", requestLogID, originalInput, broadcastContent, validateBeforeSettle, useLongLastCandidateBudget, observer, streamed, false, 0)
+			// The rescue is authorized for the model that served this step,
+			// which the control plane may not hide; it publishes as this step.
 			if rescueErr != nil {
-				return rescue, rescueErr
+				return rescue, markHiddenUpstreamError(rescueErr, authz)
 			}
+			inheritHiddenVisibility(&rescue, authz)
 			rescue.Rescue = &fusionOverthinkingRescue{
 				RouteType:      routeType,
 				Model:          req.Model,
@@ -2660,11 +2667,20 @@ func serveFusionFinalStreamingAttempt(
 	if err != nil {
 		refundFusionCallAfter(ctx, trGateway, authorization, 502, "provider_error", time.Since(requestStarted).Seconds(), req.Metadata)
 		_ = pr.Close()
-		return false, &fusionRefundedProviderError{err: err}
+		return false, &fusionRefundedProviderError{err: markHiddenUpstreamError(err, authorization)}
 	}
 	streamModel := selectedRoute.Model(req.Model, authorization)
 	if streamModel != "" {
 		req.Model = streamModel
+	}
+	// req.Model now names what served the step, for settlement. A route that
+	// hides that publishes only its public name and a neutral service tier.
+	hidden := hidesUpstreamIdentity(authorization)
+	publicModel := req.Model
+	var streamControl *adapter.StreamControl
+	if hidden {
+		publicModel = hiddenRouteModel(authorization)
+		streamControl = &adapter.StreamControl{HideProviderServiceTier: true}
 	}
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		// The client went away before the head was written: nothing was
@@ -2678,12 +2694,12 @@ func serveFusionFinalStreamingAttempt(
 	defer chunkW.Close()
 	statsW := newStreamStatsWriter(chunkW)
 	reader := io.MultiReader(bytes.NewReader(first[:n]), pr)
-	result, err := adapter.TransformStreamCaptureControlled(reader, statsW, responseID, req.Model, chatIncludeUsage(req), nil, nil, adapter.WithReasoningVisibility(nil, req.ExcludeReasoning))
+	result, err := adapter.TransformStreamCaptureControlled(reader, statsW, responseID, publicModel, chatIncludeUsage(req), nil, nil, adapter.WithReasoningVisibility(streamControl, req.ExcludeReasoning))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.transform_stream_failed model=%q err=%v\n", req.Model, errorClass(err))
 		refundFusionCallAfter(ctx, trGateway, authorization, 502, "provider_error", time.Since(requestStarted).Seconds(), req.Metadata)
 		if statsW.BytesWritten() == 0 {
-			_ = writeStreamingProviderError(statsW, "chat.completions", responseID, req.Model, err, false)
+			_ = writeStreamingProviderError(statsW, "chat.completions", responseID, publicModel, err, hidden)
 		}
 		return true, err
 	}
@@ -2997,7 +3013,9 @@ func authorizeFusionCall(
 	options, err := invokeOptionsForAuthorization(ctx, secretCache, authz)
 	if err != nil {
 		refundFusionCallAfter(ctx, trGateway, authz, 502, "byok_secret_error", 0.001, req.Metadata)
-		return authz, nil, err
+		// Key resolution errors name the route's endpoints, so a hidden
+		// route's are marked while its authorization is at hand.
+		return authz, nil, markHiddenUpstreamError(err, authz)
 	}
 	if err := validateLongContextComboOptions(&subReq, options); err != nil {
 		refundFusionCallAfter(ctx, trGateway, authz, 502, "combo_route_integrity_error", 0.001, req.Metadata)
@@ -3107,7 +3125,10 @@ func fusionPanelEvidence(panel []fusionCallResult) string {
 	var b strings.Builder
 	b.WriteString("Panel answers:\n")
 	for i, item := range panel {
-		model := publicCallModel(item, selectedRouteModel(item, ""))
+		model := item.Model
+		if model == "" && item.Authorization != nil {
+			model = item.Authorization.Model
+		}
 		text := strings.TrimSpace(item.Result.Text)
 		// Surface each panel member's ACTUAL tool calls (name + arguments) so the
 		// judge can compare them and the final synthesizer can fuse/emit the best
@@ -3228,12 +3249,16 @@ func fusionCallDetails(item fusionCallResult) map[string]any {
 	if endpoint == "" && item.Authorization != nil {
 		endpoint = item.Authorization.EndpointID
 	}
+	visibleAnswer := item.Result.Text
+	if item.PublicText != "" {
+		visibleAnswer = item.PublicText
+	}
 	detail := map[string]any{
 		"model":          model,
 		"endpoint":       endpoint,
 		"route_type":     item.RouteType,
 		"finish_reason":  item.Result.FinishReason,
-		"visible_answer": strings.TrimSpace(item.Result.Text),
+		"visible_answer": strings.TrimSpace(visibleAnswer),
 		"input_tokens":   item.InputTokens,
 		"output_tokens":  item.OutputTokens,
 	}
@@ -3290,7 +3315,7 @@ func fusionCallDetails(item fusionCallResult) map[string]any {
 	if len(item.Orchestration) > 0 {
 		detail["orchestration"] = item.Orchestration
 	}
-	redactHiddenCallDetail(detail, item.Authorization)
+	redactHiddenCallDetail(detail, item.publicAuthorization())
 	return detail
 }
 

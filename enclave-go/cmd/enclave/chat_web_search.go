@@ -105,7 +105,7 @@ func serveChatWebSearchJSON(
 	text, _ := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, nil)
 	citations, searchResults := chatWebSearchProvenance(outcome)
 	usage := aggregateWebSearchStreamUsage(outcome)
-	if hidesUpstreamIdentity(outcome.Final.Authorization) {
+	if hidesUpstreamIdentity(outcome.Final.publicAuthorization()) {
 		// The provider's word for the ordinary tier tells which provider
 		// served. This copy is display only; each step settled its own.
 		usage.ServiceTier = adapter.NeutralServiceTier(usage.ServiceTier, false)

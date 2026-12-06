@@ -865,7 +865,10 @@ func mapReduceEvidence(plan mapReducePlan, parts []fusionCallResult) string {
 			title = plan.Parts[i].Title
 			prompt = plan.Parts[i].Prompt
 		}
-		model := publicCallModel(item, selectedRouteModel(item, ""))
+		model := item.Model
+		if model == "" && item.Authorization != nil {
+			model = item.Authorization.Model
+		}
 		fmt.Fprintf(&b, "\n[%d] title=%s model=%s\nAssigned prompt:\n%s\nAnswer:\n%s\n", i+1, title, model, prompt, strings.TrimSpace(item.Result.Text))
 	}
 	return b.String()
