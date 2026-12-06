@@ -120,7 +120,10 @@ func (a *batchNativeAuthorizer) Authorize(
 		return batchapi.NativeAuthorization{}, err
 	}
 	routes := nativeRoutes(authorization)
-	managedOnly := authorization.CustomModel != nil || len(authorization.BroadcastDestinations) > 0
+	// A provider's native Batch results carry its model, endpoint, region and
+	// raw response IDs (nativeVisibleBody), so a route that hides what serves
+	// it stays on the managed path, which redacts them as serveOne does.
+	managedOnly := hidesUpstreamIdentity(authorization) || len(authorization.BroadcastDestinations) > 0
 	return batchapi.NativeAuthorization{
 		OpenAISafetyIdentifier: openAISafetyIdentifier("openai", authorization),
 		Handle:                 handle,

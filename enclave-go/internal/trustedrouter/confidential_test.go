@@ -94,3 +94,34 @@ func TestMapleInklingOnlyAdmitsDedicatedManagedWorker(t *testing.T) {
 		})
 	}
 }
+
+func TestTinfoilInklingSmallManagedIdentity(t *testing.T) {
+	const model, native = "thinkingmachines/inkling-2-small", "inkling-2-small"
+	noFallback := false
+	for _, floor := range []string{"trusted", "confidential"} {
+		ctx := WithRequestPrivacy(t.Context(), model, nil, &qtypes.ProviderRouting{
+			Only: qtypes.StringList{"tinfoil"}, MinPrivacy: floor, AllowFallbacks: &noFallback,
+		})
+		for _, tc := range []struct {
+			provider, model, native, usage string
+			want                           bool
+		}{
+			{"tinfoil", model, native, "Credits", true},
+			{"tinfoil", model, native, "BYOK", false},
+			{"tinfoil", model, "inkling-2-mini", "Credits", false},
+			{"tinfoil", "thinkingmachines/inkling-2-mini", native, "Credits", false},
+			{"maple", model, native, "Credits", false},
+		} {
+			a := &Authorization{Provider: tc.provider, Model: tc.model, UpstreamModel: tc.native, UsageType: tc.usage}
+			if tc.usage == "BYOK" {
+				a.BYOKProvider, a.BYOKSecretRef = tc.provider, "test-ref"
+			}
+			if got := validateConfidentialAuthorization(ctx, a) == nil; got != tc.want {
+				t.Errorf("%s authorization %+v: got %v", floor, tc, got)
+			}
+			if got := PrivateDispatchAllowed(ctx, tc.provider, tc.model, tc.native, tc.usage, tc.usage == "BYOK"); got != tc.want {
+				t.Errorf("%s dispatch %+v: got %v", floor, tc, got)
+			}
+		}
+	}
+}

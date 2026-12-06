@@ -23,12 +23,14 @@ const MaxOutputTokens = 4096
 type Spec struct{ Provider, Upstream, URL string }
 
 var Models = map[string]Spec{
-	"mistralai/voxtral-small-24b":    {"tinfoil", "voxtral-small-24b", "https://inference.tinfoil.sh/v1/chat/completions"},
-	"openai/whisper-large-v3-turbo":  {"tinfoil", "whisper-large-v3-turbo", "https://inference.tinfoil.sh/v1/audio/transcriptions"},
-	"openai/whisper-1":               {"openai", "whisper-1", "https://api.openai.com/v1/audio/transcriptions"},
-	"mistralai/voxtral-mini-2602":    {"mistral", "voxtral-mini-2602", "https://api.mistral.ai/v1/audio/transcriptions"},
-	"mistralai/voxtral-mini-3b-2507": {"privatemode", "voxtral-mini-3b", "https://privatemode.internal:18489/v1/audio/transcriptions"},
-	"openai/whisper-large-v3":        {"privatemode", "whisper-large-v3", "https://privatemode.internal:18489/v1/audio/transcriptions"},
+	"mistralai/voxtral-small-24b":          {"tinfoil", "voxtral-small-24b", "https://inference.tinfoil.sh/v1/chat/completions"},
+	"openai/whisper-large-v3-turbo":        {"tinfoil", "whisper-large-v3-turbo", "https://inference.tinfoil.sh/v1/audio/transcriptions"},
+	"openai/whisper-1":                     {"openai", "whisper-1", "https://api.openai.com/v1/audio/transcriptions"},
+	"mistralai/voxtral-mini-2602":          {"mistral", "voxtral-mini-2602", "https://api.mistral.ai/v1/audio/transcriptions"},
+	"mistralai/voxtral-mini-transcribe-3":  {"mistral", "voxtral-mini-transcribe-3", "https://api.mistral.ai/v1/audio/transcriptions"},
+	"mistralai/voxtral-small-transcribe-3": {"mistral", "voxtral-small-transcribe-3", "https://api.mistral.ai/v1/audio/transcriptions"},
+	"mistralai/voxtral-mini-3b-2507":       {"privatemode", "voxtral-mini-3b", "https://privatemode.internal:18489/v1/audio/transcriptions"},
+	"openai/whisper-large-v3":              {"privatemode", "whisper-large-v3", "https://privatemode.internal:18489/v1/audio/transcriptions"},
 }
 
 func (s Spec) Confidential() bool { return s.Provider == "tinfoil" || s.Provider == "privatemode" }

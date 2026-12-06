@@ -176,7 +176,14 @@ func serveRerank(ctx context.Context, conn io.Writer, br llm.Client, rawBody []b
 		responseUsage["search_units"] = *resp.SearchUnits
 	}
 	annotateUsageCost(responseUsage, settlement)
-	out, err := json.Marshal(map[string]any{"id": requestID, "model": req.Model, "provider": option.Provider, "results": results, "usage": responseUsage})
+	// req.Model is the model the client named. A route that hides what
+	// serves it names provider "trustedrouter"; settlement above keeps the
+	// routed provider.
+	provider := option.Provider
+	if hidesUpstreamIdentity(authorization) {
+		provider = "trustedrouter"
+	}
+	out, err := json.Marshal(map[string]any{"id": requestID, "model": req.Model, "provider": provider, "results": results, "usage": responseUsage})
 	if err != nil {
 		writeSpentError(conn, 500, "rerank encoding error")
 		return

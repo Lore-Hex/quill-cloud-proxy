@@ -550,8 +550,8 @@ func errorTypeChain(err error) string {
 	var names []string
 	for depth := 0; err != nil && depth < 4; depth++ {
 		switch err.(type) {
-		case *settlementAttemptedError, *fusionRefundedProviderError:
-			// Billing markers, not part of what failed.
+		case *settlementAttemptedError, *fusionRefundedProviderError, *hiddenUpstreamError:
+			// Billing and visibility markers, not part of what failed.
 		default:
 			names = append(names, fmt.Sprintf("%T", err))
 		}
