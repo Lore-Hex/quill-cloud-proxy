@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -505,6 +506,568 @@ func TestReceiptAttestationMintFailureKeepsLastGood(t *testing.T) {
 	if got := receiptAttestationCache.Load(); got != lastGood {
 		t.Fatalf("failed remint replaced last-good pointer: got %#v want %#v", got, lastGood)
 	}
+}
+
+// A boot mint the issuer refuses does not stop the gateway from starting. The
+// refusal is logged and retried later: the signer is kept, no document is
+// cached, and the two receipt routes answer 503 until a mint succeeds.
+func TestReceiptSignerInitializationSurvivesARefusedBootMint(t *testing.T) {
+	resetReceiptTestState(t)
+	oldGetAttestation := getAttestation
+	defer func() { getAttestation = oldGetAttestation }()
+
+	var fingerprints [][]byte
+	getAttestation = func(_ context.Context, _, _, _, _, receiptKeyFP []byte) ([]byte, error) {
+		fingerprints = append(fingerprints, bytes.Clone(receiptKeyFP))
+		return nil, errors.New("issuer refused the token request")
+	}
+
+	// Cancelled before the call, so no background renewal runs in this test.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := initializeReceiptSigner(ctx, nil, []byte("devices"), "api.example"); err != nil {
+		t.Fatalf("initializeReceiptSigner = %v after a refused boot mint; the gateway must still start", err)
+	}
+	if receiptSigner == nil {
+		t.Fatal("receiptSigner was dropped after a refused boot mint")
+	}
+	if !inferenceReceiptsEnabled() {
+		t.Fatal("receipts were switched off after a refused boot mint")
+	}
+	commitment := receiptSigner.KeyCommitment()
+	if len(fingerprints) != 1 || !bytes.Equal(fingerprints[0], commitment[:]) {
+		t.Fatalf("boot mint fingerprints = %x, want one call with %x", fingerprints, commitment)
+	}
+	if cached := receiptAttestationCache.Load(); cached != nil {
+		t.Fatalf("cache = %#v after a refused boot mint, want none", cached)
+	}
+	for _, path := range []string{"/receipt-attestation", "/receipt-key"} {
+		conn := newScriptedConn("GET "+path+" HTTP/1.1\r\nHost: test\r\n\r\n", nil)
+		serveOne(context.Background(), conn, nil, nil, nil, []byte("devices"), nil, nil)
+		resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+		if resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(body, []byte(`"message":"receipt attestation unavailable"`)) {
+			t.Fatalf("GET %s without a document: status=%d body=%s, want 503", path, resp.StatusCode, body)
+		}
+	}
+	if len(fingerprints) != 1 {
+		t.Fatalf("mint calls = %d after the two routes, want 1: a route must not mint", len(fingerprints))
+	}
+	// Requests are still served, and one that asks for a receipt is answered
+	// without one: no header on the buffered answer, no receipt event on the
+	// stream. A receipt with no document to point at could not be verified.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "buffered", body: `{"model":"requested-model","messages":[{"role":"user","content":"no document yet"}]}`},
+		{name: "streamed", body: `{"model":"requested-model","messages":[{"role":"user","content":"no document yet"}],"stream":true}`},
+	} {
+		raw := fmt.Sprintf(
+			"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer receipt-key\r\nx-inference-receipt: true\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+			len(tc.body), tc.body,
+		)
+		conn := newScriptedConn(raw, nil)
+		serveOne(context.Background(), conn, registryForBearer("receipt-key"), &fakeStreamingLLM{}, nil, nil, nil, nil)
+		resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s request that asks for a receipt, with no document: status=%d body=%s, want 200", tc.name, resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("x-inference-receipt"); got != "" {
+			t.Fatalf("%s answer carried a receipt with no document to point at: %q", tc.name, got)
+		}
+		if bytes.Contains(body, []byte("inference_receipt")) {
+			t.Fatalf("%s answer carried a receipt event with no document to point at: %s", tc.name, body)
+		}
+		if tc.name == "streamed" && !bytes.Contains(body, []byte("data: [DONE]")) {
+			t.Fatalf("stream did not end normally: %s", body)
+		}
+	}
+	if len(fingerprints) != 1 {
+		t.Fatalf("mint calls = %d after two served requests, want 1: a request must not mint", len(fingerprints))
+	}
+}
+
+// After a refused boot mint the gateway keeps asking: with a context that is
+// still live, initialization starts the renewal loop, and the first mint the
+// issuer grants is cached and served. The first retry comes about five seconds
+// after boot (receiptAttestationRetryInitial), so this test takes that long.
+//
+// The loop runs in a goroutine the test cannot join, and after a granted mint
+// it reads receiptAttestationRemintInterval once more. So the stand-in holds
+// the loop inside its next scheduled mint until the test is over: everything
+// the loop read before that call is then ordered before the test's cleanup.
+func TestReceiptAttestationIsMintedAfterARefusedBootMintOnceTheIssuerAnswers(t *testing.T) {
+	resetReceiptTestState(t)
+	oldGetAttestation := getAttestation
+	oldInterval := receiptAttestationRemintInterval
+	defer func() {
+		getAttestation = oldGetAttestation
+		receiptAttestationRemintInterval = oldInterval
+	}()
+	// After the granted mint the loop asks again at once, and is held there.
+	receiptAttestationRemintInterval = 5 * time.Millisecond
+
+	type mintCall struct {
+		leaf, device, nonce, channelBinding, receiptKeyFP []byte
+	}
+	deviceBlob := []byte("devices")
+	recovered := []byte("document-minted-after-the-refusal")
+	if attestation.Kind == "aws-nitro-cose" {
+		recovered = []byte{0xd2, 0x84, 0x43, 0xa1, 0x01, 0x26, 0x40}
+	}
+	calls := make(chan mintCall, 8)
+	release := make(chan struct{})
+	var ordinal atomic.Int32
+	getAttestation = func(_ context.Context, leaf, device, nonce, channelBinding, receiptKeyFP []byte) ([]byte, error) {
+		number := ordinal.Add(1)
+		calls <- mintCall{bytes.Clone(leaf), bytes.Clone(device), bytes.Clone(nonce), bytes.Clone(channelBinding), bytes.Clone(receiptKeyFP)}
+		switch number {
+		case 1:
+			return nil, errors.New("issuer refused the token request")
+		case 2:
+			return recovered, nil
+		default:
+			<-release
+			return nil, errors.New("the test is over")
+		}
+	}
+
+	// With a TLS server, as in production: the boot mint and every later one
+	// are asked for with the server's current leaf certificate.
+	tlsServer, err := enclavetls.NewSelfSigned("api.example")
+	if err != nil {
+		t.Fatalf("NewSelfSigned: %v", err)
+	}
+	wantLeaf := tlsServer.CurrentLeafDER()
+	if len(wantLeaf) == 0 {
+		t.Fatal("the test TLS server has no leaf certificate")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	// Deferred calls run last-registered first: the context is cancelled, then
+	// the held mint returns and the loop sees the cancelled context and stops.
+	defer close(release)
+	defer cancel()
+	if err := initializeReceiptSigner(ctx, tlsServer, deviceBlob, "api.example"); err != nil {
+		t.Fatalf("initializeReceiptSigner = %v after a refused boot mint; the gateway must still start", err)
+	}
+	commitment := receiptSigner.KeyCommitment()
+	wantCall := func(what string, got mintCall) {
+		t.Helper()
+		if !bytes.Equal(got.leaf, wantLeaf) {
+			t.Fatalf("%s passed a leaf of %d bytes, want the TLS server's current leaf (%d bytes)", what, len(got.leaf), len(wantLeaf))
+		}
+		if got.nonce != nil || got.channelBinding != nil {
+			t.Fatalf("%s passed nonce=%x channelBinding=%x, want neither", what, got.nonce, got.channelBinding)
+		}
+		if !bytes.Equal(got.device, deviceBlob) || !bytes.Equal(got.receiptKeyFP, commitment[:]) {
+			t.Fatalf("%s passed device=%q receiptKeyFP=%x, want %q and %x", what, got.device, got.receiptKeyFP, deviceBlob, commitment)
+		}
+	}
+	nextCall := func(what string, within time.Duration) mintCall {
+		t.Helper()
+		select {
+		case got := <-calls:
+			return got
+		case <-time.After(within):
+			t.Fatalf("%s was not asked for within %s", what, within)
+			return mintCall{}
+		}
+	}
+	wantCall("boot mint", nextCall("the boot mint", time.Millisecond))
+	if cached := receiptAttestationCache.Load(); cached != nil {
+		t.Fatalf("cache = %#v right after a refused boot mint, want none", cached)
+	}
+
+	wantCall("first retry", nextCall("a retry after the refused boot mint", 20*time.Second))
+	// The loop stores what it was granted before it asks again.
+	wantCall("next scheduled mint", nextCall("the mint after the granted one", 10*time.Second))
+	cached := receiptAttestationCache.Load()
+	if cached == nil || !bytes.Equal(cached.document, recovered) {
+		t.Fatalf("cache after the issuer answered = %#v, want the granted document", cached)
+	}
+	conn := newScriptedConn("GET /receipt-attestation HTTP/1.1\r\nHost: test\r\n\r\n", nil)
+	serveOne(context.Background(), conn, nil, nil, nil, deviceBlob, nil, nil)
+	resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, recovered) {
+		t.Fatalf("GET /receipt-attestation after the issuer answered: status=%d body=%q, want 200 and the granted document", resp.StatusCode, body)
+	}
+	conn = newScriptedConn("GET /receipt-key HTTP/1.1\r\nHost: test\r\n\r\n", nil)
+	serveOne(context.Background(), conn, nil, nil, nil, deviceBlob, nil, nil)
+	resp, body = readRawHTTPResponse(t, conn.writes.Bytes())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /receipt-key after the issuer answered: status=%d body=%s, want 200", resp.StatusCode, body)
+	}
+}
+
+// A scheduled renewal asks for a document with exactly what it was started
+// with: the device blob, the whole receipt-key fingerprint and, when the
+// gateway has one, the whole launch-config commitment in the nonce slot. It
+// never passes a channel binding.
+func TestScheduledReceiptAttestationRenewalPassesItsInputsWhole(t *testing.T) {
+	var fingerprint [32]byte
+	for i := range fingerprint {
+		fingerprint[i] = byte(0xc0 + i)
+	}
+	launchConfig := sha256.Sum256([]byte(`{"version":1,"keys":[]}`))
+	deviceBlob := []byte("devices-in-test")
+	type mintCall struct {
+		leaf, device, nonce, channelBinding, receiptKeyFP []byte
+	}
+	tlsServer, err := enclavetls.NewSelfSigned("api.example")
+	if err != nil {
+		t.Fatalf("NewSelfSigned: %v", err)
+	}
+	serverLeaf := tlsServer.CurrentLeafDER()
+	if len(serverLeaf) == 0 {
+		t.Fatal("the test TLS server has no leaf certificate")
+	}
+	for _, tc := range []struct {
+		name      string
+		wantNonce []byte
+		wantLeaf  []byte
+		run       func(ctx context.Context)
+	}{
+		{
+			name: "without a launch-config commitment",
+			run: func(ctx context.Context) {
+				runReceiptAttestationReminter(ctx, nil, deviceBlob, fingerprint, &bytes.Buffer{})
+			},
+		},
+		{
+			name:      "with a launch-config commitment",
+			wantNonce: launchConfig[:],
+			run: func(ctx context.Context) {
+				runReceiptAttestationReminterBound(ctx, nil, deviceBlob, fingerprint, launchConfig[:], &bytes.Buffer{})
+			},
+		},
+		{
+			name:     "with a TLS server",
+			wantLeaf: serverLeaf,
+			run: func(ctx context.Context) {
+				runReceiptAttestationReminter(ctx, tlsServer, deviceBlob, fingerprint, &bytes.Buffer{})
+			},
+		},
+		{
+			name:      "with a TLS server and a launch-config commitment",
+			wantNonce: launchConfig[:],
+			wantLeaf:  serverLeaf,
+			run: func(ctx context.Context) {
+				runReceiptAttestationReminterBound(ctx, tlsServer, deviceBlob, fingerprint, launchConfig[:], &bytes.Buffer{})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetReceiptTestState(t)
+			oldGetAttestation := getAttestation
+			oldInterval := receiptAttestationRemintInterval
+			defer func() {
+				getAttestation = oldGetAttestation
+				receiptAttestationRemintInterval = oldInterval
+			}()
+			receiptAttestationCache.Store(newCachedReceiptAttestation([]byte("old"), attestation.Kind))
+			seen := make(chan mintCall, 1)
+			getAttestation = func(_ context.Context, leaf, device, nonce, channelBinding, receiptKeyFP []byte) ([]byte, error) {
+				select {
+				case seen <- mintCall{bytes.Clone(leaf), bytes.Clone(device), bytes.Clone(nonce), bytes.Clone(channelBinding), bytes.Clone(receiptKeyFP)}:
+				default:
+				}
+				return []byte("new"), nil
+			}
+			receiptAttestationRemintInterval = 5 * time.Millisecond
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.run(ctx)
+			}()
+			var got mintCall
+			minted := false
+			select {
+			case got = <-seen:
+				minted = true
+			case <-time.After(10 * time.Second):
+			}
+			cancel()
+			<-done
+			if !minted {
+				t.Fatal("the scheduled renewal did not mint")
+			}
+			// The leaf is the TLS server's current one, and none without a server.
+			if (got.leaf == nil) != (tc.wantLeaf == nil) || !bytes.Equal(got.leaf, tc.wantLeaf) {
+				t.Fatalf("scheduled renewal passed a leaf of %d bytes, want %d", len(got.leaf), len(tc.wantLeaf))
+			}
+			if got.channelBinding != nil {
+				t.Fatalf("scheduled renewal passed channelBinding=%x, want none", got.channelBinding)
+			}
+			if !bytes.Equal(got.device, deviceBlob) {
+				t.Fatalf("scheduled renewal device blob = %q, want %q", got.device, deviceBlob)
+			}
+			if !bytes.Equal(got.receiptKeyFP, fingerprint[:]) {
+				t.Fatalf("scheduled renewal receiptKeyFP = %x, want %x", got.receiptKeyFP, fingerprint)
+			}
+			if (got.nonce == nil) != (tc.wantNonce == nil) || !bytes.Equal(got.nonce, tc.wantNonce) {
+				t.Fatalf("scheduled renewal nonce = %x, want %x", got.nonce, tc.wantNonce)
+			}
+		})
+	}
+}
+
+func TestLiveAttestationOmitsReceiptKeyFingerprintAndReceiptMintNeverTakesCallerNonce(t *testing.T) {
+	resetReceiptTestState(t)
+	oldGetAttestation := getAttestation
+	defer func() { getAttestation = oldGetAttestation }()
+
+	type capturedCall struct {
+		leaf           []byte
+		device         []byte
+		nonce          []byte
+		channelBinding []byte
+		receiptKeyFP   []byte
+	}
+	var calls []capturedCall
+	getAttestation = func(_ context.Context, leaf, device, nonce, channelBinding, receiptKeyFP []byte) ([]byte, error) {
+		calls = append(calls, capturedCall{
+			leaf:           bytes.Clone(leaf),
+			device:         bytes.Clone(device),
+			nonce:          bytes.Clone(nonce),
+			channelBinding: bytes.Clone(channelBinding),
+			receiptKeyFP:   bytes.Clone(receiptKeyFP),
+		})
+		return []byte("stub-attestation-doc"), nil
+	}
+
+	deviceBlob := []byte("devices")
+	// Each mint is asked for with the leaf and the device blob in their own
+	// places: either one in the other's place would bind the wrong hashes.
+	wantLeafAndDevice := func(t *testing.T, what string, got capturedCall, wantLeaf []byte) {
+		t.Helper()
+		if (got.leaf == nil) != (wantLeaf == nil) || !bytes.Equal(got.leaf, wantLeaf) {
+			t.Fatalf("%s leaf = %q, want %q", what, got.leaf, wantLeaf)
+		}
+		if !bytes.Equal(got.device, deviceBlob) {
+			t.Fatalf("%s device blob = %q, want %q", what, got.device, deviceBlob)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := initializeReceiptSigner(ctx, nil, deviceBlob, "api.example"); err != nil {
+		t.Fatalf("initializeReceiptSigner: %v", err)
+	}
+	if receiptSigner == nil {
+		t.Fatal("receiptSigner was not initialized")
+	}
+	instanceCommitment := receiptSigner.KeyCommitment()
+	if len(calls) != 1 {
+		t.Fatalf("initial receipt-key mint calls = %d, want 1", len(calls))
+	}
+	if !bytes.Equal(calls[0].receiptKeyFP, instanceCommitment[:]) {
+		t.Fatalf("initial receipt-key mint receiptKeyFP = %x, want %x", calls[0].receiptKeyFP, instanceCommitment)
+	}
+	if calls[0].nonce != nil || calls[0].channelBinding != nil {
+		t.Fatalf("initial receipt-key mint passed unexpected nonce=%x channelBinding=%x", calls[0].nonce, calls[0].channelBinding)
+	}
+	// No TLS server in this test, so the boot mint has no leaf to pass.
+	wantLeafAndDevice(t, "initial receipt-key mint", calls[0], nil)
+
+	launchConfigNonce := sha256.Sum256([]byte(`{"version":1,"keys":[]}`))
+	if err := remintReceiptAttestationBound([]byte("leaf-of-the-bound-mint"), deviceBlob, instanceCommitment[:], launchConfigNonce[:]); err != nil {
+		t.Fatalf("remintReceiptAttestationBound: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("bound receipt-key mint calls = %d, want 2", len(calls))
+	}
+	if !bytes.Equal(calls[1].receiptKeyFP, instanceCommitment[:]) {
+		t.Fatalf("bound receipt-key mint receiptKeyFP = %x, want %x", calls[1].receiptKeyFP, instanceCommitment)
+	}
+	if !bytes.Equal(calls[1].nonce, launchConfigNonce[:]) || calls[1].channelBinding != nil {
+		t.Fatalf("bound receipt-key mint nonce=%x channelBinding=%x", calls[1].nonce, calls[1].channelBinding)
+	}
+	wantLeafAndDevice(t, "bound receipt-key mint", calls[1], []byte("leaf-of-the-bound-mint"))
+
+	attackerSigner, err := receipt.NewSigner()
+	if err != nil {
+		t.Fatalf("attacker NewSigner: %v", err)
+	}
+	attackerCommitment := attackerSigner.KeyCommitment()
+	exporter := bytes.Repeat([]byte{0x42}, enclavetls.ExporterLength)
+
+	for _, tc := range []struct {
+		name       string
+		commitment [32]byte
+	}{
+		{name: "attacker key commitment as caller nonce", commitment: attackerCommitment},
+		{name: "instance key commitment as caller nonce", commitment: instanceCommitment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(calls)
+			nonceHex := hex.EncodeToString(tc.commitment[:])
+			if len(nonceHex) != 64 {
+				t.Fatalf("nonceHex length = %d, want 64", len(nonceHex))
+			}
+			conn := &attestationExporterConn{
+				scriptedConn: newScriptedConn("GET /attestation?nonce="+nonceHex+" HTTP/1.1\r\nHost: test\r\n\r\n", []byte("leaf")),
+				exporter:     exporter,
+			}
+			serveOne(context.Background(), conn, nil, nil, nil, deviceBlob, nil, nil)
+			resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+			if resp.StatusCode != http.StatusOK || string(body) != "stub-attestation-doc" {
+				t.Fatalf("live /attestation status=%d body=%s", resp.StatusCode, body)
+			}
+			if len(calls) != before+1 {
+				t.Fatalf("getAttestation calls = %d, want %d", len(calls), before+1)
+			}
+			got := calls[len(calls)-1]
+			wantLeafAndDevice(t, "live GET /attestation", got, []byte("leaf"))
+			if got.receiptKeyFP != nil {
+				t.Fatalf("live GET /attestation passed receiptKeyFP = %x, want nil", got.receiptKeyFP)
+			}
+			if !bytes.Equal(got.nonce, tc.commitment[:]) {
+				t.Fatalf("live GET /attestation nonce = %x, want %x", got.nonce, tc.commitment)
+			}
+			if !bytes.Equal(got.channelBinding, exporter) {
+				t.Fatalf("live GET /attestation channelBinding = %x, want %x", got.channelBinding, exporter)
+			}
+		})
+	}
+
+	// A request with no caller nonce is the other live shape. It must not fall
+	// back to the receipt-key commitment just because a signer exists.
+	t.Run("request without a caller nonce", func(t *testing.T) {
+		before := len(calls)
+		conn := &attestationExporterConn{
+			scriptedConn: newScriptedConn("GET /attestation HTTP/1.1\r\nHost: test\r\n\r\n", []byte("leaf")),
+			exporter:     exporter,
+		}
+		serveOne(context.Background(), conn, nil, nil, nil, deviceBlob, nil, nil)
+		resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+		if resp.StatusCode != http.StatusOK || string(body) != "stub-attestation-doc" {
+			t.Fatalf("live /attestation status=%d body=%s", resp.StatusCode, body)
+		}
+		if len(calls) != before+1 {
+			t.Fatalf("getAttestation calls = %d, want %d", len(calls), before+1)
+		}
+		got := calls[len(calls)-1]
+		wantLeafAndDevice(t, "live GET /attestation", got, []byte("leaf"))
+		if got.receiptKeyFP != nil {
+			t.Fatalf("live GET /attestation without a nonce passed receiptKeyFP = %x, want nil", got.receiptKeyFP)
+		}
+		if got.nonce != nil {
+			t.Fatalf("live GET /attestation without a nonce passed nonce = %x, want nil", got.nonce)
+		}
+		if !bytes.Equal(got.channelBinding, exporter) {
+			t.Fatalf("live GET /attestation channelBinding = %x, want %x", got.channelBinding, exporter)
+		}
+	})
+
+	// A caller's nonce is at most 37 bytes: 74 hex characters, the longest
+	// entry Confidential Space takes. Every length up to that reaches the
+	// mint whole, with no receipt-key fingerprint beside it. One byte more is
+	// a 400, and no token is asked for.
+	callerNonce := func(size int) []byte {
+		nonce := make([]byte, size)
+		for i := range nonce {
+			nonce[i] = byte(0xa1 + i)
+		}
+		return nonce
+	}
+	for _, size := range []int{1, 31, 32, 33, 36, 37} {
+		t.Run(fmt.Sprintf("caller nonce of %d bytes reaches the mint whole", size), func(t *testing.T) {
+			before := len(calls)
+			nonce := callerNonce(size)
+			nonceHex := hex.EncodeToString(nonce)
+			if len(nonceHex) != 2*size {
+				t.Fatalf("nonceHex length = %d, want %d", len(nonceHex), 2*size)
+			}
+			conn := &attestationExporterConn{
+				scriptedConn: newScriptedConn("GET /attestation?nonce="+nonceHex+" HTTP/1.1\r\nHost: test\r\n\r\n", []byte("leaf")),
+				exporter:     exporter,
+			}
+			serveOne(context.Background(), conn, nil, nil, nil, deviceBlob, nil, nil)
+			resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+			if resp.StatusCode != http.StatusOK || string(body) != "stub-attestation-doc" {
+				t.Fatalf("live /attestation status=%d body=%s", resp.StatusCode, body)
+			}
+			if len(calls) != before+1 {
+				t.Fatalf("getAttestation calls = %d, want %d", len(calls), before+1)
+			}
+			got := calls[len(calls)-1]
+			wantLeafAndDevice(t, "live GET /attestation", got, []byte("leaf"))
+			if got.receiptKeyFP != nil {
+				t.Fatalf("live GET /attestation passed receiptKeyFP = %x, want nil", got.receiptKeyFP)
+			}
+			if !bytes.Equal(got.nonce, nonce) {
+				t.Fatalf("live GET /attestation nonce = %x, want all %d bytes %x", got.nonce, size, nonce)
+			}
+			if !bytes.Equal(got.channelBinding, exporter) {
+				t.Fatalf("live GET /attestation channelBinding = %x, want %x", got.channelBinding, exporter)
+			}
+		})
+	}
+	for _, size := range []int{38, 39, 64} {
+		t.Run(fmt.Sprintf("caller nonce of %d bytes is refused before the mint", size), func(t *testing.T) {
+			before := len(calls)
+			conn := &attestationExporterConn{
+				scriptedConn: newScriptedConn("GET /attestation?nonce="+hex.EncodeToString(callerNonce(size))+" HTTP/1.1\r\nHost: test\r\n\r\n", []byte("leaf")),
+				exporter:     exporter,
+			}
+			serveOne(context.Background(), conn, nil, nil, nil, deviceBlob, nil, nil)
+			resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d body=%s, want 400", resp.StatusCode, body)
+			}
+			if !bytes.Contains(body, []byte("attestation nonce too large")) {
+				t.Fatalf("body = %s, want the too-large refusal", body)
+			}
+			if len(calls) != before {
+				t.Fatalf("getAttestation was called %d time(s) for a caller nonce of %d bytes", len(calls)-before, size)
+			}
+		})
+	}
+
+	// A caller's nonce is hex or it is refused before any token is asked for.
+	// The receipt-key label is not hex, so no spelling of it reaches the mint.
+	for _, tc := range []struct {
+		name  string
+		nonce string
+	}{
+		{name: "the instance's own labelled entry", nonce: "rkv1" + hex.EncodeToString(instanceCommitment[:])},
+		{name: "the label before another key's commitment", nonce: "rkv1" + hex.EncodeToString(attackerCommitment[:])},
+		{name: "the label alone", nonce: "rkv1"},
+		{name: "the label percent-encoded", nonce: "%72%6b%76%31" + hex.EncodeToString(attackerCommitment[:])},
+		{name: "the label in capitals", nonce: "RKV1" + hex.EncodeToString(attackerCommitment[:])},
+	} {
+		t.Run("caller nonce that is not hex: "+tc.name, func(t *testing.T) {
+			before := len(calls)
+			conn := &attestationExporterConn{
+				scriptedConn: newScriptedConn("GET /attestation?nonce="+tc.nonce+" HTTP/1.1\r\nHost: test\r\n\r\n", []byte("leaf")),
+				exporter:     exporter,
+			}
+			serveOne(context.Background(), conn, nil, nil, nil, deviceBlob, nil, nil)
+			resp, body := readRawHTTPResponse(t, conn.writes.Bytes())
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d body=%s, want 400", resp.StatusCode, body)
+			}
+			if len(calls) != before {
+				t.Fatalf("getAttestation was called %d time(s) for a caller nonce that is not hex", len(calls)-before)
+			}
+		})
+	}
+
+	beforeRemint := len(calls)
+	if err := remintReceiptAttestation([]byte("leaf-of-the-remint"), deviceBlob, instanceCommitment[:]); err != nil {
+		t.Fatalf("remintReceiptAttestation: %v", err)
+	}
+	if len(calls) != beforeRemint+1 {
+		t.Fatalf("remint calls = %d, want %d", len(calls), beforeRemint+1)
+	}
+	remintCall := calls[len(calls)-1]
+	if !bytes.Equal(remintCall.receiptKeyFP, instanceCommitment[:]) {
+		t.Fatalf("remint receiptKeyFP = %x, want %x", remintCall.receiptKeyFP, instanceCommitment)
+	}
+	if remintCall.nonce != nil || remintCall.channelBinding != nil {
+		t.Fatalf("remint leaked caller nonce=%x or channelBinding=%x", remintCall.nonce, remintCall.channelBinding)
+	}
+	wantLeafAndDevice(t, "remint", remintCall, []byte("leaf-of-the-remint"))
 }
 
 func TestSpendLeaseIssuerConfigIsBoundIntoBootReceiptAttestation(t *testing.T) {

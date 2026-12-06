@@ -189,7 +189,11 @@ C = SHA-256("inference-receipt-key-v1" ‖ 0x00 ‖ raw 32-byte public key)
 ```
 
 - GCP: `hex(C)` as an additional Confidential Space nonce entry, positioned
-  after the server-derived entries and before the caller nonce.
+  after the server-derived entries and before the caller nonce. The document
+  that commits to the receipt key also carries, as its last nonce entry,
+  `"rkv1"` followed by the same lowercase `hex(C)` (68 characters). The
+  gateway hex-encodes every nonce a caller supplies, so no entry a caller
+  supplies can equal or begin with that label.
 - AWS: UserData is 128 bytes when a receipt key exists:
   `certFP(32) ‖ deviceHash(32) ‖ exporter-or-zeros(32) ‖ C(32)`.
 - Azure: `runtime_data.receipt_key_fp = hex(C)` (alphabetically last).
