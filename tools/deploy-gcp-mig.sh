@@ -37,8 +37,8 @@
 #     answers, before any gate. A drain (--set-drain-region) takes the region
 #     out first.
 #
-# AUTOSCALING. A group may carry an autoscaler (none does today; the policy
-# would be quill-router's). This script never resizes an autoscaled group, and
+# AUTOSCALING. Every group carries an autoscaler (the policy is quill-router's
+# infra/gateway_autoscalers.tf). This script never resizes an autoscaled group, and
 # rolls a grown one with a surge that keeps it to two readiness holds per
 # zone. Suspending and resuming the autoscaler around a roll belongs to the
 # callers (tools/gcp-mig-autoscaler.sh).
