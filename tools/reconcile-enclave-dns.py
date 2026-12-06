@@ -210,6 +210,8 @@ CANONICAL_GEO = os.environ.get("QUILL_CANONICAL_GEO", "0") == "1"
 GEO_HEALTH_CHECK = os.environ.get("QUILL_GEO_HEALTH_CHECK", "").strip()
 GCLOUD_ATTEMPTS = _setting("QUILL_GCLOUD_ATTEMPTS", "3", int)
 GCLOUD_TIMEOUT_SECONDS = _setting("QUILL_GCLOUD_TIMEOUT_SECONDS", "10", float)
+# The wait before a gcloud read's first retry; it doubles at each retry after.
+GCLOUD_RETRY_SECONDS = 0.5
 ATTESTATION_SAMPLES = _setting("QUILL_ATTESTATION_SAMPLES", "1", int)
 ATTESTATION_TIMEOUT_SECONDS = _setting("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30", float)
 # How fast one pass may ask one region's instances for attestations
@@ -971,7 +973,7 @@ def gcloud_json(args: list[str]) -> object:
         if out_of_time:
             raise DeadlineExceeded(f"{_CALL.phase} reached its deadline")
         if attempt < GCLOUD_ATTEMPTS:
-            _sleep_bounded(0.5 * (2 ** (attempt - 1)))
+            _sleep_bounded(GCLOUD_RETRY_SECONDS * 2 ** (attempt - 1))
     raise RuntimeError(
         f"gcloud {' '.join(args[:3])} failed after {GCLOUD_ATTEMPTS} attempts: "
         f"{last_error}"
@@ -1070,7 +1072,7 @@ def recent_release_digests() -> list[str]:
                 f"attempt={attempt + 1}/3 exit={result.returncode}"
             )
         if attempt < 2:
-            time.sleep(0.5 * (2**attempt))
+            time.sleep(GCLOUD_RETRY_SECONDS * 2**attempt)
     return []
 
 
@@ -1111,6 +1113,34 @@ def attestations_per_probe(*, require_exporter: bool) -> int:
     return max(1, ATTESTATION_SAMPLES) * (2 if require_exporter else 1)
 
 
+@contextlib.contextmanager
+def _interrupts_held() -> Iterator[None]:
+    """Hold a Ctrl-C until the block is over, then raise it.
+
+    For a step that must not be cut in half. Python runs a signal's handler
+    on the main thread alone, so only the main thread is ever interrupted
+    (KeyboardInterrupt); on any other thread this does nothing. Nothing in
+    production sends SIGINT: a Cloud Run job is stopped with SIGTERM, then
+    SIGKILL, and SIGTERM's default action (no handler is set here) ends the
+    process at once, with no finally block run; a cancelled GitHub Actions
+    step's SIGINT and SIGTERM go to its shell alone, not to this process. An
+    operator's Ctrl-C reaches it, and this is for that.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    held: list[int] = []
+    previous = signal.signal(signal.SIGINT, lambda signum, _frame: held.append(signum))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if held:
+            # As it would have been handled: KeyboardInterrupt, unless the
+            # process ignores SIGINT.
+            signal.raise_signal(signal.SIGINT)
+
+
 # How long a killed verifier's process group has to close its output.
 VERIFIER_DRAIN_SECONDS = 2.0
 
@@ -1126,27 +1156,55 @@ def _run_verifier(argv: list[str], *, timeout: float) -> subprocess.CompletedPro
     attest() had given that address and its start to the next probe, and
     after the run had ended and released its lease. Every process in the
     group gets SIGKILL, which none can catch, and `uv` is reaped, so
-    attest() gives back its slot only once nothing of the probe can run.
-    The group is signalled while `uv` is unreaped, so its id is still ours.
+    attest() gives back its slot only once nothing of the probe can run
+    (_end_verifier).
+
+    A Ctrl-C (it reaches the main thread alone, where the balancer's checks
+    through its address run the verifier) is held while the group starts
+    and while it is killed: there is no moment at which the verifier runs
+    and nothing is left to kill it. Output is decoded with errors="replace":
+    a character the kill cut in half is no reason to lose the timeout.
     """
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+    process = None
     try:
+        with _interrupts_held():
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True, errors="replace",
+                                       start_new_session=True)
         stdout, stderr = process.communicate(timeout=timeout)
     except BaseException:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
-        try:
-            # Reaps `uv`, and reads what the group wrote until it has all exited.
-            process.communicate(timeout=VERIFIER_DRAIN_SECONDS)
-        except subprocess.TimeoutExpired:
-            # Something that left the group holds the output open: stop reading.
-            for pipe in (process.stdout, process.stderr):
-                if pipe is not None:
-                    pipe.close()
-            process.wait()
+        if process is not None:
+            with _interrupts_held():
+                _end_verifier(process)
         raise
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _end_verifier(process: subprocess.Popen) -> None:
+    """Kill `process`'s group, read its output for a moment, close it, reap `process`.
+
+    The group is signalled only while `uv` is unreaped: until it is reaped
+    its pid, the group's id, cannot be another process's, and nothing but
+    this call reaps it. communicate() reaps it itself if it ends while a
+    Ctrl-C is raised (it waits a moment for it): then nothing is sent, as
+    `uv` has ended, and the verifier it waits for before it ends.
+    """
+    try:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            # Reaps `uv`, and reads what the group wrote until it has all exited.
+            process.communicate(timeout=VERIFIER_DRAIN_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        # Something that left the group holds the output open, or it could
+        # not be read: stop reading.
+        pass
+    finally:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+        if process.returncode is None:
+            process.wait()
 
 
 def attest(
@@ -3417,6 +3475,9 @@ class DerivedProbes:
         and its names keep what they hold. An answer that raised is raised
         here, as the step's own probe would have raised it.
         """
+        if self._unknown is not None:
+            # What it waited for would not be read.
+            raise self._unknown
         wanted = [inst for inst in healthy if inst["ip"] in self._answers[tier]]
         while True:
             out = [answer for answer in (self._answers[tier][inst["ip"]] for inst in self._left_in(wanted))
@@ -4511,13 +4572,18 @@ def _end_run(run_probes: ProbeLimiter) -> None:
     started ahead for a step an early exit never reached) returns unhealthy
     at once instead of running after the run ended; one already running
     finishes within its own timeout and is waited for, as is background
-    work that has begun; the rest is cancelled.
+    work that has begun; the rest is cancelled. An executor stays listed
+    until it has been joined, and a Ctrl-C meanwhile is held until every
+    join is over (_interrupts_held): the lease is released after this, and
+    must not be while anything of the run still runs.
     """
     global _PROBES
-    run_probes.close()
-    while _RUN_EXECUTORS:
-        _RUN_EXECUTORS.pop().shutdown(wait=True, cancel_futures=True)
-    _PROBES = ProbeLimiter()
+    with _interrupts_held():
+        run_probes.close()
+        while _RUN_EXECUTORS:
+            _RUN_EXECUTORS[-1].shutdown(wait=True, cancel_futures=True)
+            _RUN_EXECUTORS.pop()
+        _PROBES = ProbeLimiter()
 
 
 def _main_once() -> int:

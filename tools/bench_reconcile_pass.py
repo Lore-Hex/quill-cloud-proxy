@@ -28,8 +28,9 @@ The model, per call, times a jitter of 0.9 to 1.1:
     token from gcloud, re-reads the drains, then sends the change;
   * the single-flight lease is taken and released through GCS;
   * every subprocess timeout and deadline the reconciler sets cuts the call
-    at it, and every sleep of the reconciler (its retries' backoffs) runs on
-    the bench's clock.
+    at it, and every wait of the reconciler (its retries' backoffs) runs on
+    the bench's clock, in the same unit as the deadline it is checked
+    against (clock_settings).
 
 --spread p90 multiplies every cost by the production job's ratio of its
 90th percentile to its median, phase by phase, at 8 instances: 1.5 for a
@@ -218,6 +219,74 @@ def load(source: Path) -> types.ModuleType:
     module.__file__ = str(SCRIPT)
     exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), module.__dict__)
     return module
+
+
+# What the reconciler sleeps: each retry's backoff, and the drain's settle.
+WAITS = ("GCLOUD_RETRY_SECONDS", "MEMBERSHIP_MARKER_RETRY_SECONDS", "MEMBERSHIP_RECORD_RETRY_SECONDS",
+         "BALANCER_DRAIN_SETTLE_SECONDS")
+
+
+def clock_settings(reconciler: types.ModuleType, scale: float,
+                   deadlines: float) -> tuple[dict, dict, bool]:
+    """What puts `reconciler` (a copy from load()) and its balancer module on
+    the bench's clock: (the reconciler's settings, the balancer module's,
+    whether time.sleep must be scaled instead).
+
+    Every duration they count in, in real seconds at `scale`: timeouts,
+    deadlines and their reserves, and every wait they sleep. A wait and the
+    deadline it is checked against (`_monotonic() + wait >= deadline`) are
+    then in one unit, the one the clock reads, and time.sleep runs as it is.
+    An older reconciler sleeps waits of literal seconds: its time.sleep is
+    scaled instead, and a retry of its near a deadline is checked in mixed
+    units (one can be refused that had the time). The job's deadlines are
+    times `deadlines`.
+    """
+    balancer = reconciler.balancer
+    waits_named = hasattr(reconciler, "GCLOUD_RETRY_SECONDS")
+    settings = {
+        "GCLOUD_TIMEOUT_SECONDS": reconciler.GCLOUD_TIMEOUT_SECONDS * scale,
+        "ATTESTATION_TIMEOUT_SECONDS": reconciler.ATTESTATION_TIMEOUT_SECONDS * scale,
+        "MEMBERSHIP_PHASE_SECONDS": reconciler.MEMBERSHIP_PHASE_SECONDS * scale * deadlines,
+        "MEMBERSHIP_RESERVED_SECONDS": reconciler.MEMBERSHIP_RESERVED_SECONDS * scale,
+        "RECONCILE_JOB_SECONDS": reconciler.RECONCILE_JOB_SECONDS * scale * deadlines,
+    }
+    for name in ("DERIVED_RECHECK_SECONDS", "REGIONAL_RESERVED_SECONDS", "REGIONAL_WRITE_RESERVED_SECONDS",
+                 "REGIONAL_END_RESERVED_SECONDS", "REDACTION_READ_SECONDS"):
+        if hasattr(reconciler, name):
+            settings[name] = getattr(reconciler, name) * scale
+    if hasattr(reconciler, "STARTUP_RESERVED_SECONDS"):
+        # The bench is the Cloud Run job, whose timeout counts its start-up.
+        settings["STARTUP_RESERVED_SECONDS"] = 28.0 * scale
+    if hasattr(reconciler, "ProbeLimiter"):
+        settings["PROBE_REGION_PER_MINUTE"] = reconciler.PROBE_REGION_PER_MINUTE / scale
+    balancer_settings = {"READ_TIMEOUT_SECONDS": balancer.READ_TIMEOUT_SECONDS * scale,
+                         "PROBE_TIMEOUT_SECONDS": balancer.PROBE_TIMEOUT_SECONDS * scale}
+    if waits_named:
+        for name in WAITS:
+            settings[name] = getattr(reconciler, name) * scale
+        balancer_settings["RETRY_SECONDS"] = balancer.RETRY_SECONDS * scale
+    return settings, balancer_settings, not waits_named
+
+
+@contextlib.contextmanager
+def bench_clock(reconciler: types.ModuleType, scale: float, deadlines: float):
+    """`reconciler` and its balancer module on the bench's clock (clock_settings) until the block ends."""
+    settings, balancer_settings, scale_sleeps = clock_settings(reconciler, scale, deadlines)
+    for name, value in settings.items():
+        setattr(reconciler, name, value)
+    balancer = reconciler.balancer
+    real = {name: getattr(balancer, name) for name in balancer_settings}
+    real_sleep = time.sleep
+    try:
+        for name, value in balancer_settings.items():
+            setattr(balancer, name, value)
+        if scale_sleeps:
+            time.sleep = lambda seconds: REAL_SLEEP(max(0.0, seconds) * scale)
+        yield
+    finally:
+        time.sleep = real_sleep
+        for name, value in real.items():
+            setattr(balancer, name, value)
 
 
 class Timeout(Exception):
@@ -533,39 +602,22 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         "RECONCILE_LOCK_BUCKET": "bench-lock",
         "CANONICAL_GEO": False,
         "PUBLISH_REGIONAL": True,
-        # Every time the reconciler counts, on the bench's clock.
-        "GCLOUD_TIMEOUT_SECONDS": reconciler.GCLOUD_TIMEOUT_SECONDS * scale,
-        "ATTESTATION_TIMEOUT_SECONDS": reconciler.ATTESTATION_TIMEOUT_SECONDS * scale,
-        "MEMBERSHIP_PHASE_SECONDS": reconciler.MEMBERSHIP_PHASE_SECONDS * scale * deadlines,
-        "MEMBERSHIP_RESERVED_SECONDS": reconciler.MEMBERSHIP_RESERVED_SECONDS * scale,
-        "RECONCILE_JOB_SECONDS": reconciler.RECONCILE_JOB_SECONDS * scale * deadlines,
     }
     # Older reconcilers probe and log the regional names in one function.
     regional = "probe_regional_instances" if hasattr(reconciler, "probe_regional_instances") \
         else "attest_regional_instances"
     patches[regional] = timed("regional probes", getattr(reconciler, regional))
-    if hasattr(reconciler, "DERIVED_RECHECK_SECONDS"):
-        patches["DERIVED_RECHECK_SECONDS"] = reconciler.DERIVED_RECHECK_SECONDS * scale
-    for name in ("REGIONAL_RESERVED_SECONDS", "REGIONAL_WRITE_RESERVED_SECONDS",
-                 "REGIONAL_END_RESERVED_SECONDS"):
-        if hasattr(reconciler, name):
-            patches[name] = getattr(reconciler, name) * scale
-    if hasattr(reconciler, "STARTUP_RESERVED_SECONDS"):
-        # The bench is the Cloud Run job, whose timeout counts its start-up.
-        patches["STARTUP_RESERVED_SECONDS"] = 28.0 * scale
     if hasattr(reconciler, "_run_verifier"):
         # Newer reconcilers start the verifier in a process group of its own;
         # the model above is the verifier.
         patches["_run_verifier"] = lambda argv, *, timeout: run(argv, timeout=timeout)
     if hasattr(reconciler, "ProbeLimiter"):
-        patches["PROBE_REGION_PER_MINUTE"] = reconciler.PROBE_REGION_PER_MINUTE / scale
         patches["PROBE_IN_FLIGHT"] = max(4, min(32, 8 * cpus))
     for name, value in patches.items():
         if not hasattr(reconciler, name):
             raise SystemExit(f"{source} has no {name}; the bench needs a newer reconciler")
         setattr(reconciler, name, value)
     balancer_patches = {
-        "READ_TIMEOUT_SECONDS": balancer.READ_TIMEOUT_SECONDS * scale,
         "address": balancer_address,
         "spoof_handshake": handshake(False),
         "control_handshake": handshake(True),
@@ -578,24 +630,24 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     real_balancer = {name: getattr(balancer, name) for name in balancer_patches}
 
     log = io.StringIO()
-    real = (subprocess.run, socket.socket.connect, sys.argv, urllib.request.urlopen, time.sleep)
+    real = (subprocess.run, socket.socket.connect, sys.argv, urllib.request.urlopen)
     subprocess.run = run
     socket.socket.connect = lambda *args: (_ for _ in ()).throw(AssertionError("the bench opens no socket"))
     sys.argv = [str(SCRIPT), "--apply"]
     urllib.request.urlopen = urlopen
-    # The reconciler's backoffs and retries, on the bench's clock.
-    time.sleep = lambda seconds: REAL_SLEEP(max(0.0, seconds) * scale)
     for name, value in balancer_patches.items():
         setattr(balancer, name, value)
     clock.zero = time.monotonic()
     try:
-        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
+        # Every time the reconciler counts, on the bench's clock.
+        with bench_clock(reconciler, scale, deadlines), contextlib.redirect_stderr(log), \
+                contextlib.redirect_stdout(log):
             try:
                 code = reconciler.main()
             except SystemExit as exc:
                 code = exc.code
     finally:
-        subprocess.run, socket.socket.connect, sys.argv, urllib.request.urlopen, time.sleep = real
+        subprocess.run, socket.socket.connect, sys.argv, urllib.request.urlopen = real
         for name, value in real_balancer.items():
             setattr(balancer, name, value)
     end = clock.now()

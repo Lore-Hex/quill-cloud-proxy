@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import contextlib
 import hashlib
@@ -10,6 +11,7 @@ import io
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -70,6 +72,13 @@ def _verifier_through_run(argv: list[str], *, timeout: float) -> subprocess.Comp
     # verifier as it fakes any command. Its process group, the one thing this
     # leaves out, is checked on the real one in VerifierProcessGroupTests.
     return reconciler.subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def ctrl_c_raises(test: unittest.TestCase) -> None:
+    """For the rest of `test`, SIGINT raises KeyboardInterrupt, as a Ctrl-C does
+    in a terminal: a process started in the background inherits it ignored."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    test.addCleanup(signal.signal, signal.SIGINT, previous)
 
 
 def balancer_address_unread() -> contextlib.ExitStack:
@@ -3120,6 +3129,17 @@ class ReleaseDigestFallbackTests(unittest.TestCase):
         self.assertIn("--include-tags", command)
         sleep.assert_called_once_with(0.5)
 
+    def test_recent_release_lookup_doubles_its_wait_and_gives_up_after_three(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="unavailable")
+        with (
+            mock.patch.object(reconciler.subprocess, "run", return_value=failed) as run,
+            mock.patch.object(reconciler.time, "sleep") as sleep,
+        ):
+            self.assertEqual(reconciler.recent_release_digests(), [])
+
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.5), mock.call(1.0)])
+
     def test_stable_fleet_never_reads_artifact_registry(self) -> None:
         fleet = [
             {"name": "one", "zone": "us-central1-a", "region": "us-central1", "ip": "1"},
@@ -5060,6 +5080,37 @@ class DerivedProbeTests(unittest.TestCase):
         self.assertEqual(seen.records, [])
         self.assertEqual(len(seen.reads), 1)
 
+    def test_after_a_failed_read_of_who_is_staying_a_later_step_waits_for_none_of_its_answers(self) -> None:
+        # They would be dropped unread: the step ends at once.
+        release = threading.Event()
+
+        def staying(instances):
+            raise reconciler.StayingUnknown("could not read again which instances are still running and staying")
+
+        with self.tiers(staying=staying):
+            answer = reconciler.attest
+
+            def attest(ip, digest, api_host=reconciler.API_HOST, **kwargs):
+                if kwargs.get("confidential_host"):
+                    release.wait(10)
+                return answer(ip, digest, api_host, **kwargs)
+
+            with mock.patch.object(reconciler, "attest", side_effect=attest), \
+                    mock.patch.object(reconciler, "DERIVED_RECHECK_SECONDS", 5.0):
+                derived = reconciler.start_derived_probes(self.HEALTHY, self.DIGEST, self.SIGNED)
+                try:
+                    concurrent.futures.wait(derived["nyte"].probes._answers["nyte"].values(), timeout=10)
+                    with self.assertRaisesRegex(reconciler.StayingUnknown, "could not read again"):
+                        reconciler.reconcile_nyte(self.HEALTHY, self.DIGEST, apply=True, probed=derived["nyte"])
+                    began = time.monotonic()
+                    with self.assertRaisesRegex(reconciler.StayingUnknown, "could not read again"):
+                        reconciler.reconcile_confidential(self.HEALTHY, self.DIGEST, apply=True,
+                                                          probed=derived["confidential"])
+                    took = time.monotonic() - began
+                finally:
+                    release.set()
+        self.assertLess(took, 1.0)
+
     def test_answers_not_in_by_the_deadline_end_the_step_by_it_and_nothing_is_written(self) -> None:
         release = threading.Event()
 
@@ -5127,6 +5178,7 @@ class VerifierProcessGroupTests(unittest.TestCase):
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         self.addCleanup(stack.close)
         self.addCleanup(self.limiter.close)
+        ctrl_c_raises(self)
         # The first start of a new executable can be slow (the system checks
         # it); pay for it here, not inside the probe's time.
         REAL_RUN([str(uv)], env={**os.environ, "VERIFIER_PID_FILE": ""}, check=True, timeout=60)
@@ -5158,17 +5210,24 @@ class VerifierProcessGroupTests(unittest.TestCase):
             time.sleep(0.01)
         return False
 
+    def assert_ended(self, process: subprocess.Popen) -> None:
+        """`uv` reaped, its output closed, and the probe's start and address given back."""
+        self.assertIsNotNone(process.returncode, "uv was left unreaped")
+        self.assertTrue(process.stdout.closed and process.stderr.closed, "its output was left open")
+        self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
+
     def test_a_probe_its_deadline_cuts_short_leaves_no_verifier_running(self) -> None:
         with self.assertRaises(reconciler.ProbeOutOfTime):
             reconciler.attest("203.0.113.1", "sha256:release",
                               deadline=reconciler.balancer._monotonic() + self.CUT)
-        self.assertEqual(self.limiter._running, 0)
+        self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
         self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
 
     def test_a_probe_that_runs_to_its_own_timeout_leaves_no_verifier_running(self) -> None:
         with mock.patch.object(reconciler, "ATTESTATION_TIMEOUT_SECONDS", self.CUT):
             self.assertFalse(reconciler.attest("203.0.113.1", "sha256:release"))
         self.assertEqual(self.limiter.ran_to_timeout(), frozenset({"203.0.113.1"}))
+        self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
         self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
 
     def test_a_verifier_that_answers_is_read_as_before(self) -> None:
@@ -5176,6 +5235,148 @@ class VerifierProcessGroupTests(unittest.TestCase):
             with self.subTest(code=code):
                 (self.bin / "uv").write_text(f"#!/bin/sh\necho checked\nexit {code}\n")
                 self.assertIs(reconciler.attest("203.0.113.1", "sha256:release"), healthy)
+
+    def test_a_verifier_that_cannot_start_is_unhealthy(self) -> None:
+        verifier = self.bin / "verifier"
+        verifier.write_text("#!/bin/sh\nexit 0\n")
+        verifier.chmod(0o644)
+        with mock.patch.object(reconciler, "verifier_command", return_value=[str(verifier)]):
+            self.assertIs(reconciler.attest("203.0.113.1", "sha256:release"), False)
+        self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
+
+    def test_a_ctrl_c_while_the_verifier_starts_leaves_nothing_running(self) -> None:
+        # SIGINT reaches the main thread alone, where the balancer's checks
+        # through its address run the verifier. Here it lands once the
+        # verifier runs and before Popen() has returned.
+        made: list[subprocess.Popen] = []
+        test = self
+
+        class InterruptedWhileStarting(REAL_POPEN):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                made.append(self)
+                test.verifier()
+                os.kill(os.getpid(), signal.SIGINT)
+                # Its handler has run by the end of this.
+                time.sleep(0.2)
+
+        with mock.patch.object(subprocess, "Popen", InterruptedWhileStarting), \
+                self.assertRaises(KeyboardInterrupt):
+            reconciler.attest("203.0.113.1", "sha256:release")
+        self.assert_ended(made[0])
+        self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
+
+    def test_a_verifier_reaped_before_a_ctrl_c_is_sent_no_signal(self) -> None:
+        # communicate() waits a moment for the process after a Ctrl-C, and
+        # reaps it if it ends meanwhile: its pid, the group's id, may then be
+        # another process's, and nothing may be sent to it.
+        made: list[subprocess.Popen] = []
+
+        class ReapedThenInterrupted(REAL_POPEN):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                made.append(self)
+
+            def communicate(self, *args, **kwargs):
+                answer = super().communicate(*args, **kwargs)
+                if len(made) == 1 and not hasattr(self, "interrupted"):
+                    self.interrupted = True
+                    raise KeyboardInterrupt
+                return answer
+
+        (self.bin / "uv").write_text("#!/bin/sh\necho checked\n")
+        with mock.patch.object(subprocess, "Popen", ReapedThenInterrupted), \
+                mock.patch.object(os, "killpg") as killpg, self.assertRaises(KeyboardInterrupt):
+            reconciler.attest("203.0.113.1", "sha256:release")
+        killpg.assert_not_called()
+        self.assert_ended(made[0])
+
+    def test_output_that_is_not_utf8_is_read_not_raised(self) -> None:
+        # Decoding follows the reap: a decoding error would come once the
+        # group's id may be another's, and attest() would not catch it.
+        uv = self.bin / "uv"
+        uv.write_text("#!/bin/sh\nprintf 'checked \\377\\342\\202'\nprintf '\\342' >&2\n")
+        with mock.patch.object(os, "killpg") as killpg:
+            self.assertIs(reconciler.attest("203.0.113.1", "sha256:release"), True)
+            result = REAL_RUN_VERIFIER([str(uv)], timeout=10)
+        killpg.assert_not_called()
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, "checked \ufffd\ufffd", "\ufffd"))
+
+    def test_a_character_the_timeout_cut_in_half_is_still_a_timeout(self) -> None:
+        (self.bin / "uv").write_text(self.WRAPPER.replace(
+            "wait\n", "printf 'checked \\342\\202'\nprintf '\\342' >&2\nwait\n"))
+        with mock.patch.object(reconciler, "ATTESTATION_TIMEOUT_SECONDS", self.CUT):
+            self.assertFalse(reconciler.attest("203.0.113.1", "sha256:release"))
+        self.assertEqual(self.limiter.ran_to_timeout(), frozenset({"203.0.113.1"}))
+        self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
+        self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
+
+    def test_a_drain_that_fails_or_is_interrupted_still_closes_the_output_and_reaps(self) -> None:
+        for how in ("OSError", "Ctrl-C"):
+            with self.subTest(how=how):
+                made: list[subprocess.Popen] = []
+
+                class DrainFails(REAL_POPEN):
+                    def __init__(self, *args, **kwargs) -> None:
+                        super().__init__(*args, **kwargs)
+                        self.calls = 0
+                        made.append(self)
+
+                    def communicate(self, *args, **kwargs):
+                        self.calls += 1
+                        if self.calls == 2:
+                            # The drain, once the group is killed.
+                            if how == "OSError":
+                                raise OSError("the output could not be read")
+                            os.kill(os.getpid(), signal.SIGINT)
+                        return super().communicate(*args, **kwargs)
+
+                self.pid_file.unlink(missing_ok=True)
+                with mock.patch.object(subprocess, "Popen", DrainFails), \
+                        mock.patch.object(reconciler, "ATTESTATION_TIMEOUT_SECONDS", self.CUT):
+                    if how == "OSError":
+                        # Still the probe's own timeout.
+                        self.assertFalse(reconciler.attest("203.0.113.1", "sha256:release"))
+                        self.assertEqual(self.limiter.ran_to_timeout(), frozenset({"203.0.113.1"}))
+                    else:
+                        with self.assertRaises(KeyboardInterrupt):
+                            reconciler.attest("203.0.113.1", "sha256:release")
+                self.assert_ended(made[0])
+                self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
+
+    def test_a_ctrl_c_interrupts_the_main_thread_alone(self) -> None:
+        # Why only the main thread's verifiers need a Ctrl-C held: Python runs
+        # a signal's handler on the main thread alone, so a verifier run on a
+        # pool thread (every instance probe's) is never interrupted.
+        uv = self.bin / "uv"
+        uv.write_text("#!/bin/sh\nsleep 0.5\necho checked\n")
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            running = pool.submit(REAL_RUN_VERIFIER, [str(uv)], timeout=10)
+            time.sleep(0.1)
+            with self.assertRaises(KeyboardInterrupt):
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(5)
+            result = running.result(timeout=10)
+        self.assertEqual((result.returncode, result.stdout), (0, "checked\n"))
+
+    def test_the_verifier_reads_none_of_the_reconcilers_input(self) -> None:
+        # Run from a terminal, a verifier reading its input would take what
+        # the operator types. Here the reconciler's input has a line waiting.
+        uv = self.bin / "uv"
+        uv.write_text('#!/bin/sh\nread line\necho "read:$line"\n')
+        read, write = os.pipe()
+        os.write(write, b"typed\n")
+        os.close(write)
+        saved = os.dup(0)
+        try:
+            os.dup2(read, 0)
+            result = REAL_RUN_VERIFIER([str(uv)], timeout=10)
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+            os.close(read)
+        self.assertEqual(result.stdout, "read:\n")
 
 
 class ProbesAheadThroughTheLimiterTests(unittest.TestCase):
@@ -6394,6 +6595,101 @@ class HungInstanceTests(unittest.TestCase):
                 self.assertEqual(after[name], sorted(by_region[region]), name)
 
 
+class BenchClockTests(unittest.TestCase):
+    """The bench (tools/bench_reconcile_pass.py) runs the reconciler on a clock
+    sped up by its scale. A retry's wait and the deadline it is checked
+    against must be in one unit there, or a retry near a deadline goes
+    otherwise than in the job: at 0.2, a 0.5 s backoff with a second left
+    was refused."""
+
+    def outcomes(self, call, left: float) -> dict[float, tuple[str, float]]:
+        """What `call(copy, deadline)` comes to at each scale, a gcloud read
+        always failing, its deadline `left` bench seconds away, and how
+        long it took in bench seconds."""
+        failed = subprocess.CompletedProcess([], 1, "", "refused")
+        seen = {}
+        for scale in (1.0, 0.2):
+            copy = bench.load(SCRIPT)
+            with bench.bench_clock(copy, scale, 1.0), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch.object(subprocess, "run", return_value=failed):
+                began = time.monotonic()
+                try:
+                    call(copy, copy.balancer._monotonic() + left * scale)
+                    outcome = "answered"
+                except Exception as exc:  # noqa: BLE001 - its kind is the outcome
+                    outcome = type(exc).__name__
+                seen[scale] = (outcome, (time.monotonic() - began) / scale)
+        return seen
+
+    def test_a_retry_near_its_deadline_goes_as_it_would_in_the_job(self) -> None:
+        def reconciler_read(copy, deadline) -> None:
+            copy.GCLOUD_ATTEMPTS = 2
+            with copy._calls_until(deadline):
+                copy.gcloud_json(["compute", "instances", "list"])
+
+        def balancer_read(copy, deadline) -> None:
+            copy.balancer.gcloud_json(["compute", "backend-services", "describe"], attempts=2,
+                                      deadline=deadline)
+
+        # The first backoff is 0.5 s (the reconciler's) and 1 s (the
+        # balancer module's): with more left it is waited out, in full, and
+        # the read fails after its second attempt; with less it is refused.
+        for call, left, outcome, waited in ((reconciler_read, 1.0, "RuntimeError", 0.5),
+                                            (reconciler_read, 0.4, "DeadlineExceeded", 0.0),
+                                            (balancer_read, 1.5, "Unreadable", 1.0),
+                                            (balancer_read, 0.8, "DeadlineReached", 0.0)):
+            with self.subTest(call=call.__name__, left=left):
+                seen = self.outcomes(call, left)
+                self.assertEqual({scale: kind for scale, (kind, _took) in seen.items()},
+                                 {1.0: outcome, 0.2: outcome})
+                for scale, (_kind, took) in seen.items():
+                    self.assertGreaterEqual(took, waited * 0.95, scale)
+
+    def test_every_wait_and_deadline_of_the_reconciler_is_a_setting_the_bench_scales(self) -> None:
+        # A wait of literal seconds runs unscaled on the bench, against
+        # deadlines that are scaled; a deadline of literal seconds is later
+        # on the bench than in the job.
+        settings, balancer_settings, scale_sleeps = bench.clock_settings(bench.load(SCRIPT), 1.0, 1.0)
+        self.assertFalse(scale_sleeps)
+        clocks = {"_monotonic()", "balancer._monotonic()", "time.monotonic()"}
+        for path, scaled, own in ((SCRIPT, set(settings), "_sleep_bounded"),
+                                  (SCRIPT.with_name("gcp_gateway_balancer.py"), set(balancer_settings), "_sleep")):
+            counted = []
+            for function in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(function, ast.FunctionDef) or function.name == own:
+                    continue
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Call) and ast.unparse(node.func) in {"time.sleep", "_sleep_bounded",
+                                                                                 "_sleep"}:
+                        duration = node.args[0]
+                    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) \
+                            and ast.unparse(node.left) in clocks:
+                        duration = node.right
+                    else:
+                        continue
+                    counted.append(ast.unparse(node))
+                    names = {name.id for name in ast.walk(duration) if isinstance(name, ast.Name)
+                             and name.id.isupper()}
+                    with self.subTest(path=path.name, counted=ast.unparse(node)):
+                        if isinstance(duration, ast.Name) and not names:
+                            continue  # a parameter: its callers are counted
+                        if isinstance(duration, ast.Constant):
+                            # An hour stands for no deadline.
+                            self.assertGreaterEqual(duration.value, 3600)
+                            continue
+                        self.assertTrue(names and names <= scaled, names)
+            self.assertTrue(counted, path.name)
+
+    def test_the_bench_keeps_the_cloud_run_jobs_time_for_its_start_up(self) -> None:
+        # The bench is the Cloud Run job, whose timeout counts its start-up.
+        with mock.patch.dict(os.environ, {"CLOUD_RUN_EXECUTION": "enclave-dns-reconciler-bench"}):
+            job = bench.load(SCRIPT)
+        self.assertGreater(job.STARTUP_RESERVED_SECONDS, 0)
+        for scale in (1.0, 0.2):
+            settings, _balancer_settings, _scale_sleeps = bench.clock_settings(bench.load(SCRIPT), scale, 1.0)
+            self.assertAlmostEqual(settings["STARTUP_RESERVED_SECONDS"], job.STARTUP_RESERVED_SECONDS * scale)
+
+
 class RunEndTests(unittest.TestCase):
     def test_a_run_ends_its_background_work_before_it_releases_the_lease(self) -> None:
         for fails in (False, True):
@@ -6436,6 +6732,35 @@ class RunEndTests(unittest.TestCase):
                 self.assertEqual(at_release["executors"], [])
                 self.assertIs(at_release["closed"], True)
                 self.assertEqual(reconciler._RUN_EXECUTORS, [])
+
+    def test_a_ctrl_c_while_the_run_ends_cuts_no_wait_short_and_the_lease_is_released_after(self) -> None:
+        # An operator's Ctrl-C reaches the main thread alone; here it lands
+        # while that thread waits for the run's background work.
+        ctrl_c_raises(self)
+        events: list[object] = []
+
+        def background() -> None:
+            time.sleep(0.2)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.3)
+            events.append("background finished")
+
+        def unlocked() -> int:
+            reconciler._background("test").submit(background)
+            return 0
+
+        def finish(lease, *, succeeded: bool) -> None:
+            events.append(("lease finished", succeeded))
+
+        with mock.patch.object(sys, "argv", [str(SCRIPT), "--apply"]), \
+                mock.patch.object(reconciler, "acquire_reconcile_lease",
+                                  return_value=reconciler.ReconcileLease("execution-one", 7, 100.0)), \
+                mock.patch.object(reconciler, "finish_reconcile_lease", side_effect=finish), \
+                mock.patch.object(reconciler, "_main_unlocked", side_effect=unlocked), \
+                self.assertRaises(KeyboardInterrupt):
+            reconciler.main()
+        self.assertEqual(events, ["background finished", ("lease finished", False)])
+        self.assertEqual(reconciler._RUN_EXECUTORS, [])
 
 
 if __name__ == "__main__":

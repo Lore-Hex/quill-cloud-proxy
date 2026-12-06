@@ -79,6 +79,8 @@ ARTIFACT_REGISTRY_API = "https://artifactregistry.googleapis.com/v1"
 SPOOF_LINE = b"PROXY TCP4 192.0.2.1 192.0.2.2 12345 443\r\n"
 PROBE_TIMEOUT_SECONDS = 8.0
 READ_ATTEMPTS = 3
+# The wait before a read's n-th retry is n times this (a capacity change's, twice that).
+RETRY_SECONDS = 1.0
 READ_TIMEOUT_SECONDS = 15.0
 _NAME = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
 _GROUP_URL = re.compile(
@@ -180,9 +182,9 @@ def gcloud_json(
             else:
                 last = f"exit status {result.returncode}"
         if attempt < attempts:
-            if deadline is not None and _monotonic() + attempt >= deadline:
+            if deadline is not None and _monotonic() + RETRY_SECONDS * attempt >= deadline:
                 raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")
-            _sleep(float(attempt))
+            _sleep(RETRY_SECONDS * attempt)
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
 
@@ -415,7 +417,7 @@ def require_proxies_write_the_line() -> None:
         except gate.Refused as exc:
             refusal = str(exc)
             if attempt < READ_ATTEMPTS:
-                _sleep(float(attempt))
+                _sleep(RETRY_SECONDS * attempt)
     else:
         raise Refused(f"a target TCP proxy does not write the PROXY line, or could not be read: {refusal}")
     proxy = gcloud_json(["compute", "target-tcp-proxies", "describe", TARGET_PROXY, "--global"])
@@ -602,7 +604,7 @@ def capable_digests() -> set[str]:
             # can carry the URL.
             last = type(exc).__name__
         if attempt < READ_ATTEMPTS:
-            _sleep(float(attempt))
+            _sleep(RETRY_SECONDS * attempt)
     raise Unreadable(f"the capability tags could not be listed ({last})")
 
 
@@ -707,7 +709,7 @@ def set_capacity(region: str, value: float, *, attempts: int = 3) -> str:
             else:
                 last = f"exit status {result.returncode}"
         if attempt < attempts:
-            _sleep(float(2 * attempt))
+            _sleep(2 * RETRY_SECONDS * attempt)
     raise Unreadable(f"could not set the capacity of {region}'s backend to {argument} ({last})")
 
 

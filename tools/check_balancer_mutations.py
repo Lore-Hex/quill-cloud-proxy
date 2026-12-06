@@ -602,9 +602,9 @@ MUTATIONS = [
      f"{T_RECONCILE}:TheWayBackPrintsNoAddressTests.test_set_balancer_mode_off_prints_no_address_and_is_never_refused"),
     ("a failed read quotes gcloud", B,
      '                last = f"exit status {result.returncode}"\n        if attempt < attempts:\n'
-     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
+     '            if deadline is not None and _monotonic() + RETRY_SECONDS * attempt >= deadline:\n',
      '                last = result.stderr\n        if attempt < attempts:\n'
-     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
+     '            if deadline is not None and _monotonic() + RETRY_SECONDS * attempt >= deadline:\n',
      f"{T_MODULE}:ReadTests.test_a_read_is_retried_and_then_gives_up_without_quoting_gcloud"),
     ("the standing probe says what it found", B,
      "    if spoof_handshake(target, host):\n        print(GENERIC_FAILURE)",
