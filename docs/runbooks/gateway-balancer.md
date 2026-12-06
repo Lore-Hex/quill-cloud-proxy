@@ -690,8 +690,12 @@ a verifying pass changed, is refused rather than trusted.
   both keep their last-good value, and the marker ages. Fifteen minutes on,
   receipt-key collection stops succeeding; the `[FAIL] only N healthy` alert
   will have fired long before.
-- It is written just before the canonical record, so an instance joins it no
-  later than the name, and leaves it no later either.
+- It is written before the canonical record, so an instance joins it no
+  later than the name, and leaves it no later either. With flat records it
+  is written before the NYTE, confidential and Trusted names too, whose
+  probes can take most of a pass and would otherwise use up its deadline
+  (below); with GEO routing, after its checks, just before the canonical
+  record.
 - The groups read for it are those of its members' regions alone, so a
   drained, pending or excluded region's group, which may be the one that
   cannot be read, never keeps it from being written. With `off` they are
@@ -710,8 +714,10 @@ a verifying pass changed, is refused rather than trusted.
 - The whole phase, the groups' read included, has a deadline
   (`MEMBERSHIP_PHASE_SECONDS`, 45 s, and no later than a minute before the
   job's 180 s timeout, counted from when the run began), so that its retries
-  never keep the pass from the canonical names, the mirror and the regional
-  names after it. Every read, write and backoff in it is bounded by the
+  never keep the pass from the names after it: the derived names (with flat
+  records), the canonical names, the mirror and the regional names. Those
+  have no deadline of their own; the job's timeout is theirs. Every read,
+  write and backoff in it is bounded by the
   deadline, a change request's answer included: one that is still arriving
   at the deadline, however steadily, is abandoned there (it may still land,
   and the next pass reads the record again). A phase the deadline cuts

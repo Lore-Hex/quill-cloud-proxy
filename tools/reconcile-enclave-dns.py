@@ -2122,7 +2122,9 @@ MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
 # and over no later than MEMBERSHIP_RESERVED_SECONDS before the scheduled
 # job's timeout, RECONCILE_JOB_SECONDS after the run began, so that the
 # canonical name, its mirrors and the regional names after it keep the time
-# they had before the membership existed. Every read, write and backoff of
+# they had before the membership existed. With flat records the phase runs
+# before the derived names (NYTE, confidential, Trusted), so their probes
+# cannot use up that time first. Every read, write and backoff of
 # the phase, a change request's answer included, is bounded by it
 # (_calls_until); one it cuts short fails the pass.
 MEMBERSHIP_PHASE_SECONDS = 45.0
@@ -2456,11 +2458,14 @@ def reconcile_membership(
     Called after the floor, so below it the records keep their last-good
     value, as the canonical name does, and their markers age. Called before
     the canonical record, so an instance joins the membership no later than
-    the name and leaves it no later either. Every call is bounded by
-    `deadline` (membership_deadline), so that the phase cannot keep the pass
-    from the canonical names; one it cuts short fails the pass. A record that
-    is not reconciled is a warning only if the failure may wait for the next
-    pass and its marker is young (_membership_not_reconciled); with `strict`
+    the name and leaves it no later either: with flat records before the
+    NYTE, confidential and Trusted names too, whose probes would otherwise
+    use up its deadline; with GEO routing after its checks. Every call is
+    bounded by `deadline` (membership_deadline), so that the phase cannot
+    keep the pass from the names after it; one it cuts short fails the
+    pass. A record that is not reconciled is a warning only if the failure
+    may wait for the next pass and its marker is young
+    (_membership_not_reconciled); with `strict`
     (the mode workflow entering `only`), or on a dry run, none may wait.
     Either way the caller reconciles the canonical record as usual, and on a
     failure then ends the pass with a `[FAIL]` line and
@@ -3242,8 +3247,33 @@ def _main_unlocked() -> int:
             )
         )
 
+    # Nothing below changes healthy_ips before the floor reads it, so the
+    # floor is known here, before the derived names.
+    below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)
+
+    def membership() -> bool:
+        # No setting puts an instance its group is deleting or abandoning
+        # in the membership. With the setting on the pass has read the
+        # groups; with `off`, or if that read failed, the members' own
+        # groups are read there, for the membership alone. Bounded by its
+        # own deadline, so that it leaves the names after it the time they
+        # had before it (membership_deadline).
+        return not reconcile_membership(
+            canonical_healthy, leaving_read, apply=args.apply,
+            strict=args.strict_membership, deadline=membership_deadline(run_started),
+        )
+
     try:
         with pinned_drains(persistent, mode=balancer_mode):
+            # Above the floor, and with flat records, the membership records
+            # come first: they need nothing the derived names find, and the
+            # derived names' probes can take most of a pass (80 s on
+            # 2026-12-06, when the membership phase then started 121 s in and
+            # was left no time). Like the canonical name, below the floor
+            # they keep their last-good value. With GEO routing they still
+            # come after its checks, below.
+            if not CANONICAL_GEO and not below_the_floor:
+                membership_failed = membership()
             try:
                 reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -3261,7 +3291,7 @@ def _main_unlocked() -> int:
                 confidential_failed = True
                 log(f"reconcile: Trusted membership update failed: {exc}")
 
-            if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):
+            if below_the_floor:
                 if publisher is not None:
                     withdraw_balancer_below_the_floor(publisher, apply=args.apply)
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
@@ -3289,16 +3319,8 @@ def _main_unlocked() -> int:
             if CANONICAL_GEO and not geo_degraded:
                 verify_geo_zones(canonical_healthy)
 
-            # No setting puts an instance its group is deleting or abandoning
-            # in the membership. With the setting on the pass has read the
-            # groups; with `off`, or if that read failed, the members' own
-            # groups are read there, after the floor, for the membership alone.
-            # Bounded by its own deadline, so that it leaves the names after
-            # it the time they had before it (membership_deadline).
-            membership_failed = not reconcile_membership(
-                canonical_healthy, leaving_read, apply=args.apply,
-                strict=args.strict_membership, deadline=membership_deadline(run_started),
-            )
+            if CANONICAL_GEO:
+                membership_failed = membership()
 
             reconcile_canonical_record(
                 DNS_ZONE,

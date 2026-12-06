@@ -297,8 +297,8 @@ MUTATIONS = [
      "        if False:\n            return [self.verdict.address]",
      f"{T_RECONCILE}:PublishedTests.test_only_publishes_the_balancer_alone_and_passes_the_floor"),
     ("the floor is dropped when the setting is only", R,
-     "            if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):",
-     '            if balancer_mode != "only" and (not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)):',
+     "\n    below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)\n",
+     '\n    below_the_floor = balancer_mode != "only" and (not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY))\n',
      f"{T_RECONCILE}:WithdrawnTests.test_only_keeps_the_floor_when_the_balancer_is_withdrawn"),
     # The address is never printed ------------------------------------------
     ("log lines are not redacted", R,

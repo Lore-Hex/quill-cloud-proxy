@@ -824,14 +824,38 @@ class DrainSnapshotTests(unittest.TestCase):
 
     CANONICAL = ("api.trustedrouter.com.", "api.quillrouter.com.")
     CONFIDENTIAL = ("api.confidential.trustedrouter.com.", "api.confidential.quillrouter.com.")
-    # Written just before the canonical record (reconcile_membership).
+    # Written first, before the derived and canonical names (reconcile_membership).
     MEMBERSHIP = ("_gateway-vms.api.trustedrouter.com.", "_gateway-vms.api.quillrouter.com.")
     DRAIN = {"us-east4": "rollout:35669248961"}
 
-    def test_a_drain_set_during_the_confidential_round_stops_the_pass_before_any_write(self) -> None:
-        # The snapshot sees nothing drained. While this pass attests the
-        # confidential hosts, the deploy drains us-east4. The first change of
-        # the pass is a confidential record; its re-read sees the drain.
+    def test_a_drain_set_before_the_first_write_stops_the_pass_before_any_write(self) -> None:
+        # The snapshot sees nothing drained. While this pass reads the first
+        # name it would change, the first membership record, the deploy
+        # drains us-east4. That change's re-read sees the drain.
+        result = run_reconcile(
+            pending=frozenset(),
+            drain_during_dns_read=(self.MEMBERSHIP[0], self.DRAIN, 1),
+            real_confidential=True,
+        )
+
+        self.assertEqual(result.code, 1)
+        self.assertEqual(result.writes, {})
+        self.assertEqual(result.commands, [])
+        self.assertEqual(result.membership_changes, [])
+        self.assertEqual(len(result.drain_reads), 2)
+        self.assertIn(
+            "reconcile: REFUSED: persistent drains changed during this pass: "
+            "<none> -> us-east4 (rollout:35669248961).",
+            result.log,
+        )
+        self.assertIn("the next pass reads the new set", result.log)
+
+    def test_a_drain_set_during_the_confidential_round_stops_the_pass_at_the_confidential_write(self) -> None:
+        # The deploy drains us-east4 while this pass attests the
+        # confidential hosts. The membership records came first, and were
+        # written while the snapshot still held (each re-read matched). The
+        # next change is a confidential record; its re-read sees the drain,
+        # and nothing more is written.
         result = run_reconcile(
             pending=frozenset(),
             drain_during_attestation=("api.confidential.", self.DRAIN),
@@ -839,9 +863,15 @@ class DrainSnapshotTests(unittest.TestCase):
         )
 
         self.assertEqual(result.code, 1)
-        self.assertEqual(result.writes, {})
-        self.assertEqual(result.commands, [])
-        self.assertEqual(len(result.drain_reads), 2)
+        self.assertEqual(result.writes, {record: [CENTRAL, EAST] for record in self.MEMBERSHIP})
+        # The commands are the two markers; the records are atomic changes.
+        self.assertEqual([(argv[3], argv[4]) for argv in result.commands],
+                         [("create", record) for record in self.MEMBERSHIP])
+        # The snapshot, a re-read before each membership record and marker,
+        # and the confidential record's, which refused.
+        self.assertEqual(len(result.drain_reads), 1 + 4 + 1)
+        self.assertEqual(result.drain_reads[-1], self.DRAIN)
+        self.assertEqual(result.drain_reads[:-1], [{}] * 5)
         self.assertIn(
             "reconcile: REFUSED: persistent drains changed during this pass: "
             "<none> -> us-east4 (rollout:35669248961).",
@@ -1037,7 +1067,9 @@ class DrainSnapshotTests(unittest.TestCase):
             lease=True,
         )
         self.assertEqual(result.code, 1)
-        self.assertEqual(result.writes, {})
+        # Only the membership records, written before the drain was set.
+        self.assertEqual(sorted(result.writes), sorted(self.MEMBERSHIP))
+        self.assertIn("reconcile: REFUSED: persistent drains changed", result.log)
         self.assertEqual(result.finished, [("execution-one", False)])
         # Positive control: a pass that writes releases it as a success.
         clean = run_reconcile(pending=frozenset(), real_confidential=True, lease=True)
@@ -1048,8 +1080,8 @@ class DrainSnapshotTests(unittest.TestCase):
 class MembershipRecordTests(unittest.TestCase):
     """The attested membership, as an A record beside the canonical name and
     its mirror (reconcile_membership): the set the canonical name gets with
-    the balancer `off`, less any instance leaving its group, written just
-    before it, and left as it was below the floor; beside it, a freshness
+    the balancer `off`, less any instance leaving its group, written before
+    it (PassOrderTests), and left as it was below the floor; beside it, a freshness
     marker. quill-router's receipt-key collector reads both."""
 
     MEMBERSHIP = ("_gateway-vms.api.trustedrouter.com.", "_gateway-vms.api.quillrouter.com.")
@@ -2503,6 +2535,115 @@ sys.exit(result.code if isinstance(result.code, int) else 1)
                 self.assertIn("reconcile: WARNING: membership _gateway-vms.api.trustedrouter.com. not "
                               "reconciled", output)
                 self.assertNotIn("[FAIL]", output)
+
+
+# The real one, before setUpModule stands it in.
+REAL_RECONCILE_TRUSTED = reconciler.reconcile_trusted
+
+
+class PassOrderTests(unittest.TestCase):
+    """Where the membership records fall in a pass: with flat records before
+    the NYTE, confidential and Trusted names, with GEO routing after its
+    checks, and below the floor not at all."""
+
+    DERIVED = (*(f"{host}." for host in reconciler.NYTE_API_HOSTS),
+               *(f"{host}." for host in reconciler.CONFIDENTIAL_HOSTS[:2]))
+    CONFIDENTIAL = tuple(f"{host}." for host in reconciler.CONFIDENTIAL_HOSTS[:2])
+    # quill-router infra/dns_reconciler_alerts.tf: textPayload=~"^\[FAIL\] ".
+    ALERT = re.compile(r"^\[FAIL\] ", re.MULTILINE)
+
+    def first(self, result: SimpleNamespace, names) -> int:
+        return min(index for index, (name, _type) in enumerate(result.order) if name in names)
+
+    def test_flat_the_membership_is_written_before_the_derived_names_and_with_geo_after(self) -> None:
+        for geo in (False, True):
+            with self.subTest(geo=geo), \
+                    mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                    mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED):
+                result = run_reconcile(pending=frozenset(), geo=geo, real_confidential=True)
+                self.assertEqual(result.code, 0, result.log)
+                membership = self.first(result, MEMBERSHIP_NAMES)
+                derived = self.first(result, self.DERIVED)
+                canonical = self.first(result, {"api.trustedrouter.com."})
+                if geo:
+                    self.assertLess(derived, membership)
+                else:
+                    self.assertLess(membership, derived)
+                self.assertLess(membership, canonical)
+
+    def test_below_the_floor_the_membership_and_canonical_names_keep_their_values(self) -> None:
+        with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED):
+            result = run_reconcile(pending=frozenset(), real_confidential=True, minimum=3)
+        self.assertIn("refusing to shrink DNS", str(result.code))
+        self.assertFalse(set(result.writes) & MEMBERSHIP_NAMES)
+        self.assertNotIn("api.trustedrouter.com.", result.writes)
+        # The derived names are still written below the floor, as before.
+        for record in self.CONFIDENTIAL:
+            self.assertEqual(result.writes[record], [CENTRAL, EAST])
+
+    def test_a_slow_derived_phase_leaves_the_membership_its_time(self) -> None:
+        # 2026-12-06: the derived names' probes and writes took 80 s, and the
+        # membership phase, then after them, began 121 s into the pass, past
+        # the latest its deadline allows (membership_deadline: 120 s after
+        # the run began). It had no time, and the pass failed. Now it comes
+        # first, with its whole 45 s, and the slow names after it are
+        # written as usual.
+        clock = [1000.0]
+        seen: list[tuple[float, float]] = []
+        real_membership, real_confidential = reconciler.reconcile_membership, reconciler.reconcile_confidential
+
+        def membership(*args, **kwargs):
+            seen.append((clock[0], kwargs["deadline"]))
+            return real_membership(*args, **kwargs)
+
+        def slow(*args, **kwargs):
+            clock[0] += 130.0
+            return real_confidential(*args, **kwargs)
+
+        with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(reconciler, "reconcile_membership", side_effect=membership), \
+                mock.patch.object(reconciler, "reconcile_confidential", side_effect=slow):
+            result = run_reconcile(pending=frozenset(), real_confidential=True)
+
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(seen, [(1000.0, 1045.0)])
+        self.assertEqual(clock, [1130.0])
+        self.assertNotIn("reached its deadline", result.log)
+        self.assertIsNone(self.ALERT.search(result.log))
+        for record in MEMBERSHIP_NAMES:
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        # The membership's deadline bounds its own calls alone: the slow
+        # names after it, and the canonical names, are written past it.
+        for record in (*self.CONFIDENTIAL, "api.trustedrouter.com.", "api.quillrouter.com."):
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        self.assertLess(self.first(result, MEMBERSHIP_NAMES), self.first(result, self.CONFIDENTIAL))
+
+    def test_a_membership_phase_cut_at_its_deadline_leaves_the_derived_names_their_time(self) -> None:
+        # The other way round: Cloud DNS holds the membership's first read
+        # until the phase's deadline. The derived names have no deadline of
+        # their own, so they and the canonical names are still written after
+        # it; the pass fails on the membership alone, with one [FAIL] line.
+        clock = [1000.0]
+        real_current = reconciler.current_dns_record
+
+        def current(zone: str, record: str, record_type: str) -> dict | None:
+            if record in MEMBERSHIP_NAMES:
+                clock[0] = max(clock[0], 1045.0)
+            return real_current(zone, record, record_type)
+
+        with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(reconciler, "current_dns_record", side_effect=current):
+            result = run_reconcile(pending=frozenset(), real_confidential=True)
+
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertFalse(set(result.writes) & MEMBERSHIP_NAMES)
+        for record in sorted(MEMBERSHIP_NAMES):
+            self.assertIn(f"reconcile: ERROR: membership {record} not reconciled: the membership phase "
+                          "reached its deadline", result.log)
+        for record in (*self.CONFIDENTIAL, "api.trustedrouter.com.", "api.quillrouter.com."):
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        self.assertEqual(len(self.ALERT.findall(result.log)), 1, result.log)
 
 
 class ReconcileLeaseTests(unittest.TestCase):
