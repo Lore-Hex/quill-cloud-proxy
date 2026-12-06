@@ -659,18 +659,32 @@ resolver keeps an instance that left for longer than a minute. The canonical
 names' own writer still compares addresses only.
 
 Beside each A record is a freshness marker, one TXT value at the same name:
-`v1 at=<unix seconds>`, the time a pass last verified the record (wrote it, or
-read it back as right). A pass rewrites it when it is missing, unreadable,
-ahead of the pass's clock, or five minutes old
+`v2 at=<unix seconds> set=<digest>`, the time a pass last verified the record
+(wrote it, or read it back as right) and which addresses it verified. The
+digest is the first 16 hex digits of the SHA-256 of those addresses, each as
+its dotted quad, without duplicates, sorted as strings (so `203.0.113.10`
+before `203.0.113.9`) and joined by newlines, with no newline at the end:
+
+```bash
+printf '%s' "$(dig +short _gateway-vms.api.trustedrouter.com A | LC_ALL=C sort -u)" | shasum -a 256 | cut -c1-16
+```
+
+The marker is written only after the A record is verified, for the set
+verified. A pass rewrites it when it is missing, malformed, more than 30
+seconds ahead of the pass's clock (`MEMBERSHIP_MARKER_SKEW_SECONDS`; up to
+that it counts as written now), for another set, or five minutes old
 (`MEMBERSHIP_MARKER_REFRESH_SECONDS`), so about one Cloud DNS write per name
-every six minutes, and while passes succeed it is at most about eight
+every six minutes, and while passes succeed it is at most about seven
 minutes old. One rewrite is tried three times, two and then four seconds
 apart, with the same verb; it switches between update and create only when
 a read shows the marker appeared or disappeared meanwhile. The collector
-refuses a membership whose marker is missing, malformed, more than 15
-minutes old or more than five minutes ahead of its clock: that run is
-incomplete (503, no heartbeat), so a record that stopped being reconciled is
-refused rather than trusted.
+refuses a membership whose marker is missing, malformed (`v1 at=<seconds>`,
+from before the digest, included: no reader ever accepted it), more than 15
+minutes old, more than five minutes ahead of its clock, or for another set
+than the A record it reads beside it, and refuses either answer if it came
+through a CNAME or under another name. That run is incomplete (503, no
+heartbeat), so a record that stopped being reconciled, or that anything but
+a verifying pass changed, is refused rather than trusted.
 
 - Below the floor the pass writes neither the canonical name nor this record:
   both keep their last-good value, and the marker ages. Fifteen minutes on,
@@ -688,29 +702,59 @@ refused rather than trusted.
   with an instance already; if that read failed, the members' groups are
   read again for this record. If they cannot be read, this record is not
   written.
-- A record that is not reconciled, whatever failed (its write, its marker's
-  rewrite, the groups' read, or every instance leaving), is a warning while
-  its marker is younger than ten minutes (`MEMBERSHIP_MARKER_ALERT_SECONDS`):
+- An A record write is tried three times, two and then four seconds apart,
+  on a server error, a conflict, a rate limit, a transport failure (refused,
+  reset, timed out or truncated) or a token failure; each attempt reads the
+  record again and re-checks the drains. One that still fails, or fails
+  otherwise (a 403, say), fails the pass at once.
+- The whole phase, the groups' read included, has a deadline
+  (`MEMBERSHIP_PHASE_SECONDS`, 45 s, and no later than a minute before the
+  job's 180 s timeout, counted from when the run began), so that its retries
+  never keep the pass from the canonical names, the mirror and the regional
+  names after it. Every read, write and backoff in it is bounded by the
+  deadline; a phase it cuts short fails the pass.
+- Only two failures may wait for the next pass: a read that failed (the
+  groups', or the record's own before any write), and a marker that alone
+  could not be rewritten. Each is a warning while the record's marker is
+  younger than eight minutes (`MEMBERSHIP_MARKER_ALERT_SECONDS`, 480 s) and,
+  for a marker, names the set the pass verified:
   `reconcile: WARNING: membership <name> not reconciled (<why>); its marker
   is N s old, and the next pass tries again`. The next pass does try again,
-  and the collector still trusts the last-good record for about five
-  minutes, two or three passes.
-- From ten minutes on, or with no marker it can trust (missing, malformed,
-  ahead of the clock, or unreadable), it is an error
-  (`reconcile: ERROR: membership <name> not reconciled: <why>`). The
-  canonical record is still reconciled, and the pass ends with the line
-  `[FAIL] the gateway membership records were not all reconciled ...`, which
-  the reconciler's fatal alert in quill-router
-  (`infra/dns_reconciler_alerts.tf`) reads, and exits 4
-  (`MEMBERSHIP_FAILED_STATUS`) when nothing else failed. So a failure that
-  lasts pages about ten minutes after the record was last verified, five
-  before the collector refuses it, and one that the next pass heals pages
-  never. A dry run reports every failure as an error.
+  and the collector still trusts the last-good record for at least seven
+  minutes, three passes.
+- Everything else is an error
+  (`reconcile: ERROR: membership <name> not reconciled: <why>`): one of
+  those two with a marker eight minutes old or one it cannot trust
+  (missing, malformed, too far ahead of the clock, unreadable, or for
+  another set), an A record not written after its retries, no instance left
+  to publish, the phase's deadline, any failure on a strict pass (below),
+  and any on a dry run. The canonical record is still reconciled, and the
+  pass ends with the line
+  `[FAIL] the gateway membership records were not all reconciled ...`, at
+  the start of a stderr line as every fatal guard's is, and exits 4
+  (`MEMBERSHIP_FAILED_STATUS`) when nothing else failed. With passes two
+  minutes apart, a read failure that lasts pages on the first pass that sees
+  the marker eight minutes old: under ten minutes after the record was last
+  verified, and at least five before the collector refuses it. One that the
+  next pass heals pages never.
+- What pages on that line is quill-router's
+  `infra/dns_reconciler_alerts.tf` (quill-router#3203): the log metric
+  `dns_reconciler_fatal` (`textPayload=~"^\[FAIL\] "` on the job's log) and
+  the policy "TR Gateway: the DNS reconciler stopped a pass on a [FAIL]
+  guard". A pass that ends with 4 still releases the lease as a pass that
+  succeeded, so the same file's stall policy ("no DNS reconciler pass has
+  finished in ten minutes") does not fire on it. The order is: #3203 merged
+  and applied, then this change live, then the collector
+  (Lore-Hex/quill-router#3214), so that nothing reads the record before it
+  is written and nothing fails on it before something pages.
 - That alert's own text describes the guards that stop a pass before the
   canonical names. When it fires on this line instead, the canonical names
   were reconciled, the `reconcile: ERROR: membership` lines above it say what
   failed, and the collector refuses the record once its marker is 15 minutes
-  old.
+  old, or at once if the record was changed without its marker.
+- A dry run reads each marker and says what it would write
+  (`reconcile: DRY-RUN membership marker <name> -> <value>`) or that it is
+  current; a marker it cannot read is an error.
 - A membership failure never stops or fails a rollout or a recovery. Every
   step and script that runs a pass goes through
   `tools/enclave-rollout-drain-lib.sh` (`reconcile_dns_pass`, or
@@ -722,10 +766,12 @@ refused rather than trusted.
   still run), the stockout drain, and the mode workflow. Every other failed
   pass, and every failed copy, still fails them. A secondary roll goes on
   after it, as after any failed pass. The one exception is the mode workflow
-  entering `only` (`--fail-on-membership`): it runs the full copy and then
-  fails with 4, since under `only` the collector has nothing but this record.
-  The scheduled reconciler's `[FAIL]` line is what pages. A drain or setting
-  that changed meanwhile stops the pass like any other write.
+  entering `only` (`--fail-on-membership`): its pass is strict
+  (`--strict-membership`), so any membership record it could not reconcile
+  fails it whatever the record's marker's age, and it runs the full copy and
+  then fails with 4, since under `only` the collector has nothing but this
+  record. The scheduled reconciler's `[FAIL]` line is what pages. A drain or
+  setting that changed meanwhile stops the pass like any other write.
 - No client connects to it and no certificate names it.
 
 Rolling back. A reconciler from before this record does not write it, and
@@ -736,12 +782,15 @@ rolling the reconciler back:
 2. Revert the collector change in quill-router (Lore-Hex/quill-router#3214)
    and deploy it. Otherwise collection stops succeeding within 15 minutes of
    the rollback, when the markers age out.
-3. Roll back both writers: the scheduled reconciler job (redeploy its image
-   from the reverted `main`: **Deploy enclave DNS reconciler**) and the
-   workflows that run the reconciler from `main` (the five-minute workflow
-   `.github/workflows/reconcile-enclave-dns.yml`, the rollouts and the
-   recovery), by reverting this change on `main`.
-4. Delete the record and its marker at both names:
+3. Roll back both writers: the workflows that run the reconciler from `main`
+   (the five-minute workflow `.github/workflows/reconcile-enclave-dns.yml`,
+   the rollouts and the recovery), by reverting this change on `main`, and
+   the scheduled reconciler job, by **Deploy enclave DNS reconciler** from
+   the reverted `main`. Then wait: for that deploy run to finish, and for
+   every run of the five-minute workflow, a rollout or a recovery that
+   started from a commit before the revert to finish or be cancelled. Any of
+   them writes the record again on its next pass.
+4. Only then delete the record and its marker at both names:
 
 ```bash
 gcloud dns record-sets delete _gateway-vms.api.trustedrouter.com. --type=A --zone=trustedrouter-com --project=quill-cloud-proxy
@@ -756,11 +805,11 @@ Read it:
 
 ```bash
 dig +short _gateway-vms.api.trustedrouter.com A | wc -l   # the instance count
-dig +short _gateway-vms.api.trustedrouter.com TXT         # "v1 at=<unix seconds>"
+dig +short _gateway-vms.api.trustedrouter.com TXT         # "v2 at=<unix seconds> set=<digest>"
 ```
 
-Count the A answers; there is no need to paste them. Compare the marker with
-`date +%s`.
+Count the A answers; there is no need to paste them. Compare the marker's
+time with `date +%s`, and its digest with the one computed above.
 
 ## Open interleavings
 
