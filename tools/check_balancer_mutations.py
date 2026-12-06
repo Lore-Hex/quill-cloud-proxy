@@ -11,8 +11,8 @@ written: a name it uses is not defined, a call does not fit its function (a
 builtin's too), a module has no such attribute, an import fails (in Python,
 seen as raised in the copy's code even where that code catches it: run_gate),
 or a command is not found (in a shell script's output), where the test did
-not do so before: at the same place, the same file and line (a line below
-the change at the line it was on: judged), with the same error. The watch
+not do so before: at the same place, the same file and line (each line of the
+mutant at the line it was in the file: change_of), with the same error. The watch
 runs in every Python process a test starts, a `python3 -c` program and a
 file a test copies into a folder of its own included, and every gate suite
 hands it to each environment it makes from nothing
@@ -35,6 +35,7 @@ check_every_reader_is_swept).
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
 import json
 import os
@@ -2630,8 +2631,8 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '        if not any((kind, text) == (site["kind"], site["text"]) for _file, _line, kind, text in held):\n',
      f"{T_CHECKER}:MutantsThatCannotRun.test_a_name_left_undefined_below_the_change_is_build_broken_where_the_untouched_copy_raises_it_elsewhere"),
     ("a line after the change is held to the line it is on now", CHECKER,
-     '            line -= change["new"] - change["old"]\n',
-     '',
+     '                else line - (change["new"] - change["old"])\n',
+     '                else line\n',
      f"{T_CHECKER}:MutantsThatCannotRun.test_a_mutant_that_moves_lines_is_held_to_what_was_raised_where_the_lines_were"),
     ("an error is written down again in each caller it reaches", CHECKER,
      '            if origin(raised_from.tb_frame.f_code) is not None:\n                return\n',
@@ -2654,8 +2655,7 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '',
      f"{T_CHECKER}:MutantsThatCannotRun.test_an_interpreter_without_sys_monitoring_is_watched_by_settrace"),
     ("a builtin called with arguments that do not fit is a kill", CHECKER,
-     '               r"takes (?:no|exactly (?:one|\\d+)|at (?:least|most) \\d+) (?:positional )?arguments? \\(\\d+ given\\)|"\n'
-     '               r"takes no keyword arguments|expected (?:at (?:least|most) )?\\d+ arguments?, got \\d+|"\n',
+     '    r"takes (?:no|exactly (?:one|\\d+)|at (?:least|most) \\d+) (?:positional )?arguments? \\(\\d+ given\\)",\n',
      '',
      f"{T_CHECKER}:MutantsThatCannotRun.test_a_builtin_called_with_arguments_that_do_not_fit_is_build_broken"),
     ("a module not found where no watch runs is a kill", CHECKER,
@@ -2683,13 +2683,162 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '    return containers, leaves, counterparts\n',
      f"{T_CHECKER}:SweptMeansRun.test_a_value_shape_is_handed_as_it_is_never_stripped"),
     ("a value handed in place of one good value is a shape for each shape it equals", CHECKER,
-     '        refused = joined.shapes()\n',
-     '        refused = {node for node in joined.parent if node[0] == "shape"}\n',
+     '        refused = _matched(refusals)\n',
+     '        refused = len({ident for ident, _call in refusals})\n',
      f"{T_CHECKER}:SweptMeansRun.test_one_value_handed_for_every_shape_is_one_shape_handed"),
-    ("a value in place of another good value is the same value handed", CHECKER,
-     '                shapes += [(ident, (tuple(held), None if counterpart is None else tuple(counterpart)))\n',
-     '                shapes += [(ident, (tuple(held), None))\n',
-     f"{T_CHECKER}:SweptMeansRun.test_every_reader_of_this_checkout_is_swept"),
+    # What counts as a kill, and what a sweep is (review, round 13) ----------
+    ("a call counts once for each subtest it runs in", CHECKER,
+     '                call = " ".join(sorted({*record["parts"], *leaves}))\n',
+     '                call = " ".join(sorted({*record["parts"], *leaves, *record["subtests"]}))\n',
+     f"{T_CHECKER}:SweptMeansRun.test_one_constant_is_one_value_handed_whatever_it_stands_in_for"),
+    ("a call counts once for an answer and once for a name", CHECKER,
+     '                refusals |= {(ident, call) for ident in shapes}\n',
+     '                refusals |= {(ident, f"{call} {ident in record[\'handed\']}") for ident in shapes}\n',
+     f"{T_CHECKER}:SweptMeansRun.test_one_constant_is_one_value_handed_whatever_it_stands_in_for"),
+    ("a call counts by the names it was handed alone", CHECKER,
+     '                call = " ".join(sorted({*record["parts"], *leaves}))\n',
+     '                call = " ".join(sorted({*leaves}))\n',
+     f"{T_CHECKER}:SweptMeansRun.test_values_of_their_own_are_shapes_handed"),
+    ("a call counts by the answers it was handed alone", CHECKER,
+     '                call = " ".join(sorted({*record["parts"], *leaves}))\n',
+     '                call = " ".join(sorted({*record["parts"]}))\n',
+     f"{T_CHECKER}:SweptMeansRun.test_values_of_their_own_are_shapes_handed"),
+    ("a name counts by the parameter it is in", CHECKER,
+     '                leaves = {":".join(held) for name, held in record["slots"].items() if (name, tuple(held)) in leaf_held}\n',
+     '                leaves = {":".join([name, *held]) for name, held in record["slots"].items() if (name, tuple(held)) in leaf_held}\n',
+     f"{T_CHECKER}:SweptMeansRun.test_one_constant_is_one_value_handed_whatever_it_stands_in_for"),
+    ("a call counts by every parameter", CHECKER,
+     '                leaves = {":".join(held) for name, held in record["slots"].items() if (name, tuple(held)) in leaf_held}\n',
+     '                leaves = {":".join(held) for name, held in record["slots"].items() if leaf_held}\n',
+     f"{T_CHECKER}:SweptMeansRun.test_one_constant_is_one_value_handed_whatever_it_stands_in_for"),
+    ("a call handed many shapes counts for each", CHECKER,
+     '    return sum(assign(call, set()) for call in shapes_of)\n',
+     '    return len({ident for ident, _call in delivered})\n',
+     f"{T_CHECKER}:SweptMeansRun.test_a_shape_counts_once_and_so_does_a_call"),
+    ("a shape counts once for each call it was handed in", CHECKER,
+     '    return sum(assign(call, set()) for call in shapes_of)\n',
+     '    return len(shapes_of)\n',
+     f"{T_CHECKER}:SweptMeansRun.test_a_shape_counts_once_and_so_does_a_call"),
+    ("a call keeps the first shape it could stand for", CHECKER,
+     '                if ident not in owner or assign(owner[ident], seen):\n',
+     '                if ident not in owner:\n',
+     f"{T_CHECKER}:SweptMeansRun.test_a_shape_counts_once_and_so_does_a_call"),
+    ("a call counts by everything it holds", CHECKER,
+     '        record["parts"] = sorted(record["parts"] & made)\n',
+     '        record["parts"] = sorted(record["parts"])\n',
+     f"{T_CHECKER}:SweptMeansRun.test_one_constant_is_one_value_handed_whatever_it_stands_in_for"),
+    ("a call counts by what the makers had made by then", CHECKER,
+     '                record["parts"].update(*map(_parts, around))\n',
+     '                record["parts"].update(*map(_parts, around))\n'
+     '                record["parts"] &= {_shape_id(node) for found in marks.values() for _ident, nodes, _leaves in found\n'
+     '                                    for node in nodes}\n',
+     f"{T_CHECKER}:SweptMeansRun.test_one_constant_is_one_value_handed_whatever_it_stands_in_for"),
+    ("a call counts by the reader's own arguments alone", CHECKER,
+     '                around, caller = list(arguments.values()), frame.f_back\n',
+     '                around, caller = list(arguments.values()), None\n',
+     f"{T_CHECKER}:SweptMeansRun.test_values_of_their_own_are_shapes_handed"),
+    ("a call counts by nothing returned into it", CHECKER,
+     '                        record["parts"].update(_parts(value))\n',
+     '                        record["parts"].update(())\n',
+     f"{T_CHECKER}:SweptMeansRun.test_what_a_fake_makes_and_drops_is_handed_to_no_reader"),
+    ("a call counts by what is returned into it until it is handed a shape", CHECKER,
+     '                    if id(frame) in inside:\n'
+     '                        record["parts"]',
+     '                    if id(frame) in inside and not record["handed"]:\n'
+     '                        record["parts"]',
+     f"{T_CHECKER}:SweptMeansRun.test_one_constant_is_one_value_handed_whatever_it_stands_in_for"),
+    ("a changed line is held to every line its change replaced", CHECKER,
+     '                was[j] = [i1 + j - j1]\n',
+     '                was[j] = list(range(i1, i2))\n',
+     f"{T_CHECKER}:LinesOfAMutant.test_every_line_of_a_mutant_is_held_to_its_own_line_alone"),
+    ("an added line is held to the line it was added at", CHECKER,
+     '            else:\n                was[j] = list(range(i1, i2))\n',
+     '            else:\n                was[j] = list(range(i1, i2)) or [i1]\n',
+     f"{T_CHECKER}:LinesOfAMutant.test_every_line_of_a_mutant_is_held_to_its_own_line_alone"),
+    ("a line the change leaves as it was is held to any of the change's lines", CHECKER,
+     '                kept[j] = i1 + j - j1\n',
+     '                was[j] = list(range(len(before)))\n',
+     f"{T_CHECKER}:LinesOfAMutant.test_an_anchors_unchanged_lines_are_held_each_to_its_own_line"),
+    ("a line the change joins to the one before is the line it was", CHECKER,
+     '    if (original[begin:start] + new).rpartition("\\n")[2] and stop == end and stop < len(original):\n',
+     '    if False and stop == end and stop < len(original):\n',
+     f"{T_CHECKER}:LinesOfAMutant.test_every_line_of_a_mutant_is_held_to_its_own_line_alone"),
+    ("the change's block starts where the change does", CHECKER,
+     '    begin = original.rfind("\\n", 0, start) + 1\n',
+     '    begin = start\n',
+     f"{T_CHECKER}:LinesOfAMutant.test_every_line_of_a_mutant_is_held_to_its_own_line_alone"),
+    ("a changed line is held to any line that raised its error", CHECKER,
+     '                if not any((site["file"], change["first"] + was, site["kind"], site["text"]) in held\n                           for was in change["was"][place]):\n',
+     '                if not any((kind, text) == (site["kind"], site["text"]) for _file, _line, kind, text in held):\n',
+     f"{T_CHECKER}:LinesOfAMutant.test_a_crash_the_untouched_copy_raised_on_another_line_is_new"),
+    ("a line the change leaves as it was is held where it is now", CHECKER,
+     '            line = change["first"] + change["kept"][place] if place in change["kept"] \\\n',
+     '            line = line if place in change["kept"] \\\n',
+     f"{T_CHECKER}:LinesOfAMutant.test_an_anchors_unchanged_lines_are_held_each_to_its_own_line"),
+    ("the sitecustomize behind the watch is not the one imported", CHECKER,
+     '        _sys.modules["sitecustomize"] = module\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_the_sitecustomize_the_watch_stands_in_front_of_is_the_one_imported"),
+    ("a program this checker quotes is the checker's", CHECKER,
+     '\n                                                  or _os.path.basename(path) == "check_balancer_mutations.py",\n',
+     ',\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_a_program_this_checker_quotes_too_is_the_scripts"),
+    ("a WATCH may leave out what it carries", CHECKER,
+     '                    and ast.dump(node.value) != ast.dump(ast.parse(WATCH_DEFINITION, mode="eval").body)):\n',
+     '                    and False):\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_every_environment_a_gate_makes_from_nothing_carries_the_watch"),
+    ("a gate's process writes bytecode", CHECKER,
+     '            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": path,\n',
+     '            env={**os.environ, "PYTHONPATH": path,\n',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_no_process_a_gate_starts_writes_bytecode"),
+    ("a call that does not fit (missing arguments) is a kill", CHECKER,
+     '    r"missing \\d+ required (?:positional|keyword-only) arguments?",\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_every_message_of_a_call_that_does_not_fit_is_one"),
+    ("a call that does not fit (too many arguments for a def) is a kill", CHECKER,
+     '    r"takes (?:from \\d+ to )?\\d+ positional arguments? but \\d+ (?:was|were) given",\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_every_message_of_a_call_that_does_not_fit_is_one"),
+    ("a call that does not fit (a keyword a function has none of) is a kill", CHECKER,
+     '    r"got an unexpected keyword argument",\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_every_message_of_a_call_that_does_not_fit_is_one"),
+    ("a call that does not fit (an argument given twice) is a kill", CHECKER,
+     '    r"got multiple values for argument",\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_every_message_of_a_call_that_does_not_fit_is_one"),
+    ("a call that does not fit (a positional-only argument by keyword) is a kill", CHECKER,
+     '    r"positional-only arguments? passed as keyword",\n',
+     '',
+     f"{T_CHECKER}:MutantsThatCannotRun.test_every_message_of_a_call_that_does_not_fit_is_one"),
+    ("a call that does not fit (no arguments taken) is a kill", CHECKER,
+     '    r"takes no (?:positional |keyword )?arguments",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_a_builtin_whose_signature_is_not_told_says_so_too"),
+    ("a call that does not fit (one count of arguments or another) is a kill", CHECKER,
+     '    r"takes \\d+ or \\d+ arguments",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_a_builtin_whose_signature_is_not_told_says_so_too"),
+    ("a call that does not fit (a count expected) is a kill", CHECKER,
+     '    r"expected (?:at (?:least|most) )?\\d+ arguments?, got \\d+",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_every_builtin_call_that_does_not_fit_says_so"),
+    ("a call that does not fit (a missing argument) is a kill", CHECKER,
+     '    r"missing required argument",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_every_builtin_call_that_does_not_fit_says_so"),
+    ("a call that does not fit (a method without its object) is a kill", CHECKER,
+     '    r"unbound method \\S+ needs an argument",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_a_builtin_whose_signature_is_not_told_says_so_too"),
+    ("a call that does not fit (at least so many arguments) is a kill", CHECKER,
+     '    r"must have at least (?:one|two|\\d+) arguments?",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_a_builtin_whose_signature_is_not_told_says_so_too"),
+    ("a call that does not fit (a keyword a builtin has none of) is a kill", CHECKER,
+     '    r"is an invalid keyword argument for",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_a_builtin_whose_signature_is_not_told_says_so_too"),
 ]
 
 
@@ -3029,6 +3178,23 @@ def _slot(value: object) -> list | None:
     return [type(value).__name__, hashlib.sha256(shown.encode("utf-8", "backslashreplace")).hexdigest()[:20]]
 
 
+def _parts(value: object, depth: int = 0) -> frozenset:
+    """Each dict and list that holds something in `value` (itself, and what
+    it holds: _inside), by what it says (_shape_id). Text that is JSON is
+    read as what it says."""
+    if isinstance(value, str):
+        if value[:64].lstrip()[:1] not in ("[", "{") or len(value) > 1_000_000:
+            return frozenset()
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return frozenset()
+    found = {_shape_id(value)} if isinstance(value, (dict, list)) and value else set()
+    if depth < 8:
+        found.update(*(_parts(item, depth + 1) for item in _inside(value)))
+    return frozenset(found)
+
+
 def _trace_sweep(spec: dict) -> dict:
     """Run one test with every reader in spec["readers"] watched (sys.monitoring):
     each call's outcome, what it returned (as _REFUSED_BY reads it), the
@@ -3056,7 +3222,19 @@ def _trace_sweep(spec: dict) -> dict:
     constant, is no shape handed, and nor is one that never holds the good
     value on a good call: it is not where the reader reads that value
     (_swept_problems). Each shape is one by what it says (_shape_id). The
-    shape reaches the reader, not only the subtest's label."""
+    shape reaches the reader, not only the subtest's label.
+
+    Each call keeps what it was made of (`parts`): every container the makers
+    made in the test (_parts) that its own arguments hold, or the frames of
+    the code under test it was called in, or what is returned into it. It is
+    told apart from another call by that, and by the leaves it was handed
+    (_swept_problems), never by the subtest it ran in: so the same value the
+    code under test takes from each of several answers ({"accessConfigs": []}
+    of each interface, [] of each list) is refused once for each answer; and
+    one call a test makes in every subtest is refused once, however many
+    shapes its values hold or equal, in however many parameters, with
+    whatever else beside them (a label, a list of every value so far), and
+    whatever the code under test keeps of them (review, round 13)."""
     import contextlib
     import unittest
     import unittest.case
@@ -3104,8 +3282,8 @@ def _trace_sweep(spec: dict) -> dict:
                            if any(value.endswith(label) for value in values) for found in made]
         return chosen[key]
 
-    def waiting() -> list[dict]:
-        return [record for _code, _who, record, shapes, _frame in running if shapes and not record["handed"]]
+    def watched() -> list[tuple[dict, list, object]]:
+        return [(record, shapes, frame) for _code, _who, record, shapes, frame in running if shapes]
 
     def started(code, offset):
         who = role(code)
@@ -3116,26 +3294,30 @@ def _trace_sweep(spec: dict) -> dict:
             shapes = candidates(values)
             frame = sys._getframe(1)
             arguments = dict(frame.f_locals)
-            record = {"subtests": values, "answers": [], "traced": bool(shapes), "handed": [], "leaves": {},
+            record = {"subtests": values, "answers": [], "traced": bool(shapes), "handed": set(), "leaves": {},
+                      "parts": set(),
                       "slots": {name: found for name, value in arguments.items()
                                 if (found := _slot(value)) is not None}}
             if shapes:
-                record["handed"] = sorted({ident for value in arguments.values() for ident in _held_by(value, shapes)})
+                around, caller = list(arguments.values()), frame.f_back
+                while caller is not None and tested(caller.f_code):
+                    around.extend(caller.f_locals.values())
+                    caller = caller.f_back
+                record["parts"].update(*map(_parts, around))
+                for value in arguments.values():
+                    record["handed"].update(_held_by(value, shapes))
                 for name, value in arguments.items():
                     # Each shape whose leaf it is, with what the good call
                     # holds there instead (None: anything).
-                    matched = sorted({(ident, None if counterpart is _NO_COUNTERPART else tuple(_slot(counterpart) or ()))
-                                      for ident, _containers, leaves in shapes
-                                      for leaf, counterpart in leaves if _same(value, leaf)},
-                                     key=repr)
+                    matched = [[ident, None if counterpart is _NO_COUNTERPART else _slot(counterpart) or []]
+                               for ident, _containers, leaves in shapes
+                               for leaf, counterpart in leaves if _same(value, leaf)]
                     if matched:
-                        record["leaves"][name] = [[ident, None if held is None else list(held)]
-                                                  for ident, held in matched]
-            running.append((code, who, record, shapes, frame))
-            if shapes and not record["handed"]:
-                # What it calls returns may hand it the shape: watch every
-                # return again until it is handed one.
+                        record["leaves"][name] = matched
+                # What it calls returns hands it values too: watch every
+                # return again while it runs.
                 monitoring.restart_events()
+            running.append((code, who, record, shapes, frame))
         return None
 
     def finished(code, who: str, outcome: str, value: object, frame) -> None:
@@ -3176,18 +3358,19 @@ def _trace_sweep(spec: dict) -> dict:
         # What it returned hands the shape to a reader only if it returns
         # into the code under test, inside that reader's call: a test's own
         # fake that gets it and drops it hands it to no one.
-        unhanded = waiting()
-        if unhanded and isinstance(value, (dict, list, tuple, str)):
+        handing = watched()
+        if handing and isinstance(value, (dict, list, tuple, str)):
             into = sys._getframe(1).f_back
             if into is not None and tested(into.f_code):
                 inside: set[int] = set()
                 while into is not None:
                     inside.add(id(into))
                     into = into.f_back
-                for _code, _who, record, shapes, frame in running:
-                    if id(frame) in inside and shapes and not record["handed"]:
-                        record["handed"] = _held_by(value, shapes)
-        if who is None and not unhanded:
+                for record, shapes, frame in handing:
+                    if id(frame) in inside:
+                        record["parts"].update(_parts(value))
+                        record["handed"].update(_held_by(value, shapes))
+        if who is None and not handing:
             return monitoring.DISABLE
         return None
 
@@ -3230,6 +3413,12 @@ def _trace_sweep(spec: dict) -> dict:
     finally:
         monitoring.set_events(_TRACE_TOOL, 0)
         monitoring.free_tool_id(_TRACE_TOOL)
+    # Of what each call was made of, what the makers made in the whole test.
+    made = {_shape_id(container) for found in marks.values() for _ident, containers, _leaves in found
+            for container in containers}
+    for record in (record for found in calls.values() for record in found):
+        record["parts"] = sorted(record["parts"] & made)
+        record["handed"] = sorted(record["handed"])
     return {"passed": result.wasSuccessful() and result.testsRun == 1, "calls": calls}
 
 
@@ -3237,31 +3426,25 @@ def _refused(record: dict, refusal: str | None) -> bool:
     return record["outcome"] == "raised" or (refusal is not None and refusal in record["returned"])
 
 
-class _OneByValue:
-    """The shapes a reader refused, joined where they are one: a shape is
-    one with each value it was handed as (its leaf, "" say, with the good
-    value it stands in for), and so with every other shape handed as that
-    same value in place of that same good value. A constant "" that equals
-    the value of two shapes of one good value is one shape handed, not two
-    (review, round 12); "" in place of two good values is two."""
+def _matched(delivered: set) -> int:
+    """How many shapes were refused each in a call of its own: the largest
+    matching of the calls, each by what it was handed (_swept_problems), to
+    the shapes each was handed (Kuhn's augmenting paths). A call handed many
+    counts once (review, round 13)."""
+    shapes_of: dict[str, list[str]] = {}
+    for ident, call in sorted(delivered):
+        shapes_of.setdefault(call, []).append(ident)
+    owner: dict[str, str] = {}
 
-    def __init__(self) -> None:
-        self.parent: dict[tuple, tuple] = {}
-
-    def root(self, node: tuple) -> tuple:
-        self.parent.setdefault(node, node)
-        while self.parent[node] != node:
-            self.parent[node] = self.parent[self.parent[node]]
-            node = self.parent[node]
-        return node
-
-    def add(self, ident: str, value: tuple | None) -> None:
-        shape = self.root(("shape", ident))
-        if value is not None:
-            self.parent[shape] = self.root(("value", value))
-
-    def shapes(self) -> set[tuple]:
-        return {self.root(node) for node in list(self.parent) if node[0] == "shape"}
+    def assign(call: str, seen: set) -> bool:
+        for ident in shapes_of[call]:
+            if ident not in seen:
+                seen.add(ident)
+                if ident not in owner or assign(owner[ident], seen):
+                    owner[ident] = call
+                    return True
+        return False
+    return sum(assign(call, set()) for call in shapes_of)
 
 
 def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str | None) -> list[str]:
@@ -3286,36 +3469,42 @@ def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str
         # parameter that holds the leaf whatever the subtest (a default, a
         # constant: `prefix=""`, `[]`), or that is not where the reader
         # reads that value, was handed nothing by the sweep (review, rounds
-        # 10 and 11). At least two, and two that are not one value handed
-        # (review, round 12).
+        # 10 and 11). At least two, each in a call of its own: one value
+        # counts once, whatever shapes it holds or equals and whatever good
+        # value it stands in for, and so do all the values of one call
+        # (review, rounds 12 and 13).
         good_held = {(name, tuple(held)) for record in calls if not _refused(record, refusal)
                      for name, held in record["slots"].items()}
         apart = good_held | {(name, tuple(held)) for record in calls for name, held in record["slots"].items()
                              if record["traced"] and name not in record["leaves"]}
-        # Each value handed as a leaf in place of one good value is one
-        # value, whatever the shapes it equals and the parameter it is
-        # handed in: the shapes it is the leaf of there are one shape
-        # handed, joined by it (_OneByValue).
-        joined = _OneByValue()
-        handed = 0
-        for record in calls:
-            shapes = [(ident, None) for ident in record["handed"]]
+        # The shapes each call was handed, and the parameters that were
+        # handed a leaf of one.
+        delivered, leaf_held = [set(record["handed"]) for record in calls], set()
+        for record, shapes in zip(calls, delivered):
             for name, matched in record["leaves"].items():
                 held = record["slots"].get(name)
                 if held is None or (name, tuple(held)) in apart:
                     continue
-                shapes += [(ident, (tuple(held), None if counterpart is None else tuple(counterpart)))
-                           for ident, counterpart in matched
-                           if counterpart is None or (name, tuple(counterpart)) in good_held]
-            handed += bool(shapes)
+                as_leaf = {ident for ident, counterpart in matched
+                           if counterpart is None or (name, tuple(counterpart)) in good_held}
+                shapes.update(as_leaf)
+                if as_leaf:
+                    leaf_held.add((name, tuple(held)))
+        # A call is told apart by everything it was handed that a maker made,
+        # whatever the subtest: what it was made of (_trace_sweep), and each
+        # leaf in a parameter that some subtest handed it in.
+        refusals = set()
+        for record, shapes in zip(calls, delivered):
             if _refused(record, refusal):
-                for ident, value in shapes:
-                    joined.add(ident, value)
-        refused = joined.shapes()
-        if len(refused) < 2:
+                leaves = {":".join(held) for name, held in record["slots"].items() if (name, tuple(held)) in leaf_held}
+                call = " ".join(sorted({*record["parts"], *leaves}))
+                refusals |= {(ident, call) for ident in shapes}
+        handed = sum(map(bool, delivered))
+        refused = _matched(refusals)
+        if refused < 2:
             problems.append(f"{reader}: {test} never has it refuse an answer a value shape maker made "
                             f"and handed it, two at least ({len(calls)} calls, {handed} handed such an "
-                            f"answer, {len(refused)} refused)")
+                            f"answer, {refused} refused)")
     else:
         refused = [record for record in calls if _refused(record, refusal)]
         if not any("" in record["answers"] for record in refused):
@@ -3407,13 +3596,23 @@ def check_every_reader_is_swept(root: Path = ROOT, *, swept: dict | None = None,
     return problems
 
 
+# What each gate suite hands every environment it makes from nothing
+# (check_fresh_environments): the run's watch, and its PYTHONDONTWRITEBYTECODE
+# whenever that is set.
+WATCH_DEFINITION = ('{key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE") '
+                    'if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}')
+
+
 def check_fresh_environments(root: Path = ROOT, mutations: list | None = None) -> list[str]:
     """The environments a gate's Python suite makes from nothing (a dict
     that names PATH, or one handed to a process as `env`; not one that
     updates another, os.environ.copy() say) without the mutation run's
     watch in them (`**WATCH`, all of os.environ, or a watch of its own),
     and the interpreters they start isolated from the environment (-I,
-    -E): what those start would run unwatched (_WATCH; review, round 12)."""
+    -E): what those start would run unwatched (_WATCH; review, round 12).
+    And a WATCH that is not WATCH_DEFINITION: one that leaves out the
+    watch, or the run's PYTHONDONTWRITEBYTECODE, so that what it starts
+    writes bytecode into the copy or the watch (review, round 13)."""
     suites = sorted({test.partition(":")[0] for *_rest, test in (MUTATIONS if mutations is None else mutations)
                      if test.partition(":")[0].endswith(".py")})
     problems = []
@@ -3432,6 +3631,10 @@ def check_fresh_environments(root: Path = ROOT, mutations: list | None = None) -
             spread = [ast.unparse(value) for key, value in zip(node.keys, node.values) if key is None]
             if not any(value in ("WATCH", "os.environ") for value in spread):
                 problems.append(f"{suite}:{node.lineno}: an environment made from nothing, without **WATCH")
+        for node in tree.body:
+            if (isinstance(node, ast.Assign) and [ast.unparse(target) for target in node.targets] == ["WATCH"]
+                    and ast.dump(node.value) != ast.dump(ast.parse(WATCH_DEFINITION, mode="eval").body)):
+                problems.append(f"{suite}:{node.lineno}: a WATCH that is not WATCH_DEFINITION")
         for node in ast.walk(tree):
             if isinstance(node, (ast.List, ast.Tuple)) and any(ast.unparse(item) == "sys.executable"
                                                                for item in node.elts):
@@ -3492,8 +3695,11 @@ def _watch():
                                     contents[path] = handle.read()
                             except OSError:
                                 pass
+        # The code under test before its tests and this checker, whose
+        # mutants quote it.
         order = sorted(contents, key=lambda path: (_os.path.basename(path) != named,
-                                                  _os.path.basename(path).startswith("test_") or "/tests/" in path,
+                                                  _os.path.basename(path).startswith("test_") or "/tests/" in path
+                                                  or _os.path.basename(path) == "check_balancer_mutations.py",
                                                   path))
         for path in order:
             at = contents[path].find(text)
@@ -3608,7 +3814,10 @@ def _next_sitecustomize():
     rest = [entry for entry in _sys.path if _os.path.realpath(entry or _os.curdir) != here]
     found = importlib.machinery.PathFinder.find_spec("sitecustomize", rest)
     if found is not None and found.loader is not None:
+        # It is the sitecustomize from here on: `import sitecustomize` gets
+        # it, as it would with no watch in front of it.
         module = importlib.util.module_from_spec(found)
+        _sys.modules["sitecustomize"] = module
         found.loader.exec_module(module)
 
 
@@ -3617,14 +3826,28 @@ _next_sitecustomize()
 del _watch, _next_sitecustomize
 """
 # A TypeError of a call that does not fit its function (a def's, or a
-# builtin's: len(), len(1, 2), isinstance(1), {}.get()), and an
-# AttributeError of a name a module or class does not have.
-_UNFIT_CALL = (r"missing \d+ required (?:positional|keyword-only) arguments?|takes (?:from \d+ to )?\d+ "
-               r"positional arguments? but \d+ (?:was|were) given|got an unexpected keyword argument|"
-               r"got multiple values for argument|positional-only arguments? passed as keyword|"
-               r"takes (?:no|exactly (?:one|\d+)|at (?:least|most) \d+) (?:positional )?arguments? \(\d+ given\)|"
-               r"takes no keyword arguments|expected (?:at (?:least|most) )?\d+ arguments?, got \d+|"
-               r"missing required argument")
+# builtin's: len(), len(1, 2), isinstance(1), {}.get(), object(1),
+# str.join(), map(), type(), enumerate(x=1)), and an AttributeError of a
+# name a module or class does not have. Every message this interpreter
+# gives for a call its signature refuses, of every builtin and every
+# method of the builtin types, is one of these
+# (test_check_balancer_mutations), and none it gives for a value of the
+# wrong kind is (review, rounds 12 and 13).
+_UNFIT_CALL = "|".join((
+    r"missing \d+ required (?:positional|keyword-only) arguments?",
+    r"takes (?:from \d+ to )?\d+ positional arguments? but \d+ (?:was|were) given",
+    r"got an unexpected keyword argument",
+    r"got multiple values for argument",
+    r"positional-only arguments? passed as keyword",
+    r"takes (?:no|exactly (?:one|\d+)|at (?:least|most) \d+) (?:positional )?arguments? \(\d+ given\)",
+    r"takes no (?:positional |keyword )?arguments",
+    r"takes \d+ or \d+ arguments",
+    r"expected (?:at (?:least|most) )?\d+ arguments?, got \d+",
+    r"missing required argument",
+    r"unbound method \S+ needs an argument",
+    r"must have at least (?:one|two|\d+) arguments?",
+    r"is an invalid keyword argument for",
+))
 _NO_SUCH_ATTRIBUTE = r"^(?:module|type object) '[^']+' has no attribute "
 # What a shell prints for a script that cannot run as written.
 _SHELL_UNRUNNABLE = re.compile(r"command not found|bad substitution|unbound variable")
@@ -3728,29 +3951,65 @@ def run_gate(copy: Path, test: str, scratch: dict[str, Path], watch: Path) -> di
     return details
 
 
+def _lines(text: str) -> list[str]:
+    """The lines of `text`, each without its newline."""
+    return text.split("\n")[:-1] if text.endswith("\n") else text.split("\n") if text else []
+
+
 def change_of(original: str, old: str, new: str, relative: str) -> dict:
-    """Where a mutant changes its file: its first line, and how many lines
-    the text it replaces and its own text go on for after that one."""
-    return {"file": relative, "first": original.count("\n", 0, original.index(old)) + 1,
-            "old": old.count("\n"), "new": new.count("\n")}
+    """Where a mutant changes its file, line by line. The block is the lines
+    from the one the change starts on to the one it ends on, whole: `first`
+    is its first line, `old` and `new` how many lines it is in the file and
+    in the mutant. A line of the block the change leaves as it was (one of
+    an anchor's lines around what it changes) is the line it was (`kept`,
+    by its place in the block); a line it changed stands in for the lines
+    of the file its own hunk replaced (`was`): in a hunk that writes as many
+    lines as it replaces, the one in the same place; in one that does not,
+    each line it replaced; for a line it only adds, none. A line after the
+    block is the line it was, moved by the lines the change adds or takes
+    away (review, round 13)."""
+    start = original.index(old)
+    end = start + len(old)
+    begin = original.rfind("\n", 0, start) + 1
+    stop = end if old.endswith("\n") else (original.find("\n", end) + 1 or len(original))
+    # A change that leaves its last line open joins the next line to it.
+    if (original[begin:start] + new).rpartition("\n")[2] and stop == end and stop < len(original):
+        stop = original.find("\n", stop) + 1 or len(original)
+    before = _lines(original[begin:stop])
+    after = _lines(original[begin:start] + new + original[end:stop])
+    kept: dict[int, int] = {}
+    was: dict[int, list[int]] = {}
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        for j in range(j1, j2):
+            if tag == "equal":
+                kept[j] = i1 + j - j1
+            elif tag == "replace" and i2 - i1 == j2 - j1:
+                was[j] = [i1 + j - j1]
+            else:
+                was[j] = list(range(i1, i2))
+    return {"file": relative, "first": original.count("\n", 0, begin) + 1, "old": len(before), "new": len(after),
+            "kept": kept, "was": was}
 
 
 def _added(mutant: list[dict], baseline: list[dict], change: dict | None) -> list[dict]:
-    """What the watch wrote down for a mutant at a place where the untouched
-    copy raised no such error: the same file, the same line (a line after
-    the change is the line it was before), the same error. In the change
-    itself, any line the change replaced (review, round 12)."""
+    """What the watch wrote down for a mutant where the untouched copy raised
+    no such error: the same error, in the same file, at the line the
+    mutant's line is in the file (change_of): a line the change left as it
+    was at its own line, each by itself; a line it changed at the lines it
+    stands in for, and nowhere else (review, rounds 12 and 13)."""
     held = {(site["file"], site["line"], site["kind"], site["text"]) for site in baseline}
     added = []
     for site in mutant:
         line = site["line"]
         if change is not None and site["file"] == change["file"] and line >= change["first"]:
-            if line <= change["first"] + change["new"]:
-                if not any(file == site["file"] and change["first"] <= was <= change["first"] + change["old"]
-                           and (kind, text) == (site["kind"], site["text"]) for file, was, kind, text in held):
+            place = line - change["first"]
+            if place in change["was"]:
+                if not any((site["file"], change["first"] + was, site["kind"], site["text"]) in held
+                           for was in change["was"][place]):
                     added.append(site)
                 continue
-            line -= change["new"] - change["old"]
+            line = change["first"] + change["kept"][place] if place in change["kept"] \
+                else line - (change["new"] - change["old"])
         if (site["file"], line, site["kind"], site["text"]) not in held:
             added.append(site)
     return added

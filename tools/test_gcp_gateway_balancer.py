@@ -38,9 +38,10 @@ from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absen
 ROOT = Path(__file__).resolve().parents[1]
 # A mutation run's watch (check_balancer_mutations.run_gate), carried into
 # every environment a test makes from nothing, so that what it starts runs
-# under the watch too (check_fresh_environments). Empty outside a run.
-WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
-         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
+# under the watch too, and writes no bytecode where none is to be written
+# (check_fresh_environments). Empty outside a run that asks for neither.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 COMPUTE = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
 # A documentation address stands in for the balancer's (RFC 5737).
 ADDRESS = "203.0.113.9"

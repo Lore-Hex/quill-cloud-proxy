@@ -40,9 +40,23 @@ whatever it raised elsewhere; a builtin's call that does not fit is one too;
 and the watch goes where the tests go: into processes started from nothing,
 `python3 -c` programs, copies in a folder of a test's own, and in front of
 any other sitecustomize.
+
+Each by construction, with every boundary tried (round 13): a call that
+refuses counts once, by what it was handed of the answers the makers made,
+so one constant is one however it is handed, in one parameter or several,
+in place of one good value or several, as an answer or through the code
+under test, and so are two constants handed in one call (SweptMeansRun,
+_one_constant_tests); each line of a mutant is held to the
+line it was in the untouched copy, and to no other (LinesOfAMutant); and
+every message this interpreter has for a call that does not fit, and none
+for a value of the wrong kind, is one that says the code cannot run
+(CallsThatDoNotFit).
 """
 from __future__ import annotations
 
+import ast
+import builtins
+import inspect
 import json
 import os
 import shutil
@@ -60,7 +74,7 @@ import check_balancer_mutations as checker  # noqa: E402
 READER = '''
 import json
 
-from cloud_dns_records import identity
+from cloud_dns_records import identity, members
 
 
 def name_of(answer):
@@ -100,6 +114,93 @@ def first_name(answer, extra):
 def bare(raw):
     """A reader of a name alone, by the value rule."""
     return identity(raw)
+
+
+def both_names(answer):
+    """A reader of two names, each by the value rule."""
+    return identity(answer["p"]["name"]) + identity(answer["q"]["name"])
+
+
+def listed(values):
+    """A reader of a list by the value rule, which the code under test calls."""
+    return members(values)
+
+
+def names_and_zones(answer):
+    """The code under test: it hands listed() each list of an answer."""
+    return listed(answer["names"]) + listed(answer["zones"])
+
+
+def fetched(run):
+    """The code under test: the same of an answer it asks `run` for."""
+    answer = run()
+    return listed(answer["names"]) + listed(answer["zones"])
+
+
+NAMES, SEEN = [], []
+
+
+def remembered():
+    """The code under test: it hands bare() the last name it was given, and
+    remembers each."""
+    seen = SEEN
+    seen.append(NAMES[-1])
+    return bare(seen[-1])
+
+
+def remembered_name():
+    """The same, of answers, for name_of()."""
+    seen = list(SEEN)
+    SEEN.append(NAMES[-1])
+    seen.append(NAMES[-1])
+    return name_of(seen[-1])
+
+
+def last_name(answers):
+    """The code under test: it hands name_of() the last of some answers."""
+    return name_of(answers[-1])
+
+
+def picked(answer):
+    """The code under test: it hands bare() one name of an answer."""
+    return bare(answer["raw"])
+
+
+def deep(answer):
+    """A reader of a name deep in an answer, by the value rule."""
+    return identity(answer["q"]["p"]["name"])
+
+
+def two_texts(first, second):
+    """A reader of two names alone, each by the value rule."""
+    return identity(first) + identity(second)
+
+
+def name_and_text(answer, raw):
+    """A reader of an answer's name and of a name alone, each by the value rule."""
+    return identity(answer["name"]) + identity(raw)
+
+
+def text_and_name(raw, answer):
+    """The code under test: it hands name_and_text() both."""
+    return name_and_text(answer, raw)
+
+
+def name_and_zone(first, second):
+    """A reader of two answers, each by the value rule."""
+    return identity(first["name"]) + identity(second["zone"])
+
+
+def asked_and_text(run, raw):
+    """A reader of the name of what `run` answers and of a name alone."""
+    answer = run()
+    return identity(answer["name"]) + identity(raw)
+
+
+def asked_twice(run):
+    """A reader of two answers of `run`, each by the value rule."""
+    first, second = run("name"), run("zone")
+    return identity(first["name"]) + identity(second["zone"])
 '''
 
 TESTS = '''
@@ -330,6 +431,148 @@ class OtherTests(unittest.TestCase):
         self.assertEqual(reader.text_of(printed("x")), "x")
 '''
 
+
+
+def _one_constant_tests() -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
+    """Round 13: every way one constant can stand in for the shapes it equals
+    or holds, in a test of its own: (the tests' source, each reader with the
+    test that hands it one constant, each reader with the test that hands
+    each shape a value of its own). In each, the constant is handed in every
+    subtest whose shape it is the value of (no subtest where it is not, so
+    nothing sets it apart), and a good call holds each good value it stands
+    in for, in each parameter it is in."""
+    tests, constant, own = [], [], []
+
+    def add(name, reader, good, keep, call, good_calls, swept=False):
+        tests.append(f"""
+    def test_{name}(self):
+        for label, answer in value_shapes({good!r}):
+            if {keep}:
+                with self.subTest(answer=label), self.assertRaises(ValueError):
+                    {call}
+{"".join(f"        {line}\n" for line in good_calls)}""")
+        (own if swept else constant).append((f"tools/fake_reader.py:{reader}", f"StrictReaderTests.test_{name}"))
+
+    text_goods = (("one_field", {"name": "a"}), ("two_fields_one_good_value", {"name": "a", "zone": "a"}),
+                  ("two_fields_two_good_values", {"name": "a", "zone": "x"}),
+                  ("two_quoted_values", {"name": '"a"', "zone": '"x"'}))
+    for good_name, good in text_goods:
+        values = sorted(set(good.values()))
+        for kind, value in (("empty", ""), ("blank", " \t")):
+            keep = f"label.endswith(' {kind}')"
+            for reader, call, good_call in (
+                    ("bare", f"reader.bare({value!r})", "reader.bare({good!r})"),
+                    ("labelled", f'reader.labelled("handcrafted", {value!r})', 'reader.labelled("a", {good!r})'),
+                    ("labelled", f"reader.labelled({value!r}, {value!r})", 'reader.labelled("a", {good!r})'),
+                    ("labelled", f"reader.labelled({value!r})", 'reader.labelled("a", {good!r})')):
+                shape = "_".join(part for part in call.replace("reader.", "").replace("(", " ").replace(")", " ")
+                                 .replace(",", " ").replace('"', " ").replace("'", " ").split()
+                                 if part.isidentifier()) or reader
+                add(f"one_{kind}_{shape}_{good_name}_{len(constant)}", reader, good, keep, call,
+                    [good_call.format(good=one) for one in values])
+        add(f"each_shape_its_own_value_{good_name}", "bare", good, "True",
+            'reader.bare(answer["zone" if label.startswith("zone") else "name"])',
+            [f"reader.bare({one!r})" for one in values], swept=True)
+    # A list: [] in place of two lists, whatever their good values.
+    for good_name, good in (("two_good_lists", {"a": [1], "b": [2]}), ("one_good_list", {"a": [1], "b": [1]})):
+        add(f"one_empty_list_{good_name}", "first_name", good, "True", 'reader.first_name({"names": [" "]}, [])',
+            [f"reader.first_name(LISTED, {one!r})" for one in (good["a"], good["b"])])
+    # Both parameters, the good call holding each good value in one.
+    add("one_empty_both_parameters_one_good_call", "labelled", {"name": "a", "zone": "x"},
+        "label.endswith(' empty')", 'reader.labelled("", "")', ['reader.labelled("a", "x")'])
+    # A constant answer: one that holds a container two shapes share, one
+    # that is one shape and holds another's, and one handed to the code
+    # under test, which hands the reader what it takes from it.
+    add("one_inner_answer_two_shapes_share", "name_of", {"p": {"name": "a"}, "q": {"name": "x"}},
+        "label.endswith(' empty')", 'reader.name_of({"name": ""})',
+        ['reader.name_of({"name": "a"})', 'reader.name_of({"name": "x"})'])
+    add("one_answer_that_holds_another_shape", "both_names", {"p": {"name": "a"}, "q": {"name": "a"}},
+        "label.endswith(' empty')", 'reader.both_names({"p": {"name": ""}, "q": {"name": "a"}})',
+        ['reader.both_names({"p": {"name": "a"}, "q": {"name": "a"}})'])
+    add("each_shape_its_own_answer_both_names", "both_names", {"p": {"name": "a"}, "q": {"name": "a"}},
+        "True", "reader.both_names(answer)", ['reader.both_names({"p": {"name": "a"}, "q": {"name": "a"}})'],
+        swept=True)
+    add("one_answer_through_the_code_under_test", "listed", {"names": ["a"], "zones": ["z"]},
+        "label in ('names empty', 'zones empty')", 'reader.names_and_zones({"names": [], "zones": ["z"]})',
+        ['reader.names_and_zones({"names": ["a"], "zones": ["z"]})'])
+    # A constant the code under test reads where the test put it, with a
+    # list it keeps, which holds it and grows with each call.
+    add("one_empty_the_code_under_test_remembers", "bare", {"name": "a", "zone": "x"}, "label.endswith(' empty')",
+        'reader.NAMES[:] = [""]; reader.remembered()',
+        ['reader.NAMES[:] = ["a"]; reader.remembered()', 'reader.NAMES[:] = ["x"]; reader.remembered()'])
+    add("one_answer_the_code_under_test_remembers", "name_of", {"p": {"name": "a"}, "q": {"name": "x"}},
+        "label.endswith(' empty')", 'reader.NAMES[:] = [{"name": ""}]; reader.remembered_name()',
+        ['reader.NAMES[:] = [{"name": "a"}]; reader.remembered_name()',
+         'reader.NAMES[:] = [{"name": "x"}]; reader.remembered_name()'])
+    # The same constant beside what differs each time: the subtest's label,
+    # or every constant so far. And a constant one of whose parts only a
+    # maker that runs later makes.
+    add("one_answer_beside_the_label", "both_names", {"p": {"name": "a"}, "q": {"name": "x"}},
+        "label.endswith(' empty')", 'reader.both_names({"case": label, "p": {"name": ""}, "q": {"name": "x"}})',
+        ['reader.both_names({"p": {"name": "a"}, "q": {"name": "x"}})'])
+    add("one_value_beside_the_label_through_the_code_under_test", "bare", {"name": "a", "zone": "x"},
+        "label.endswith(' empty')", 'reader.picked({"case": label, "raw": ""})',
+        ['reader.picked({"raw": "a"})', 'reader.picked({"raw": "x"})'])
+    add("one_answer_after_every_one_so_far", "name_of", {"p": {"name": "a"}, "q": {"name": "x"}},
+        "label.endswith(' empty')", 'reader.SEEN.append({"name": ""}); reader.last_name(reader.SEEN)',
+        ['reader.last_name([{"name": "a"}])', 'reader.last_name([{"name": "x"}])'])
+    tests.append("""
+    def test_one_answer_two_makers_make_of(self):
+        for good in ({"p": {"name": "a"}}, {"q": {"p": {"name": "a"}}}):
+            for label, answer in value_shapes(good):
+                if label.endswith(" empty"):
+                    with self.subTest(answer=label), self.assertRaises(ValueError):
+                        reader.deep({"q": {"p": {"name": ""}}})
+        reader.deep({"q": {"p": {"name": "a"}}})
+""")
+    constant.append(("tools/fake_reader.py:deep", "StrictReaderTests.test_one_answer_two_makers_make_of"))
+    # The same constant in one parameter or the other, and beside the label
+    # in another.
+    add("one_empty_in_each_parameter_in_turn", "two_texts", {"p": "a", "q": "x"}, "label.endswith(' empty')",
+        'reader.two_texts(*(("", "x") if label == "p empty" else ("a", "")))', ['reader.two_texts("a", "x")'])
+    add("one_empty_beside_the_label_in_a_parameter", "labelled", {"name": "a", "zone": "a"},
+        "label.endswith(' empty')", 'reader.labelled("", label)', ['reader.labelled("a", "x")'])
+    # One call of two constants, each the value of one shape: two names, an
+    # answer and a name, two answers, as the reader's arguments, through the
+    # code under test, or as what the reader asks for.
+    beside = {"p": {"name": "a"}, "q": "x"}
+    for call_name, reader, call, good_call in (
+            ("as_arguments", "name_and_text", 'reader.name_and_text({"name": ""}, "")',
+             'reader.name_and_text({"name": "a"}, "x")'),
+            ("through_the_code_under_test", "name_and_text", 'reader.text_and_name("", {"name": ""})',
+             'reader.text_and_name("x", {"name": "a"})'),
+            ("one_asked_for", "asked_and_text", 'reader.asked_and_text(lambda: {"name": ""}, "")',
+             'reader.asked_and_text(lambda: {"name": "a"}, "x")')):
+        add(f"an_answer_and_a_name_in_one_call_{call_name}", reader, beside, "label.endswith(' empty')", call, [good_call])
+    add("each_shape_its_own_answer_or_name", "name_and_text", beside, "True",
+        'reader.name_and_text(answer["p"], answer["q"])', ['reader.name_and_text({"name": "a"}, "x")'], swept=True)
+    answers = {"p": {"name": "a"}, "q": {"zone": "x"}}
+    add("two_names_in_one_call", "two_texts", {"p": "a", "q": "x"}, "label in ('p empty', 'q blank')",
+        'reader.two_texts("", " \t")', ['reader.two_texts("a", "x")'])
+    add("two_answers_in_one_call_as_arguments", "name_and_zone", answers, "label.endswith(' empty')",
+        'reader.name_and_zone({"name": ""}, {"zone": ""})', ['reader.name_and_zone({"name": "a"}, {"zone": "x"})'])
+    add("two_answers_in_one_call_asked_for", "asked_twice", answers, "label.endswith(' empty')",
+        'reader.asked_twice(lambda what: {what: ""})',
+        ['reader.asked_twice(lambda what: {what: "a" if what == "name" else "x"})'])
+    add("each_shape_its_own_answer_asked_for", "asked_twice", answers, "True",
+        'reader.asked_twice(lambda what: answer["p" if what == "name" else "q"])',
+        ['reader.asked_twice(lambda what: {what: "a" if what == "name" else "x"})'], swept=True)
+    add("each_shape_its_own_answer_through_the_code_under_test", "listed", {"names": ["a"], "zones": ["z"]},
+        "label in ('names empty', 'zones empty')", "reader.names_and_zones(answer)",
+        ['reader.names_and_zones({"names": ["a"], "zones": ["z"]})'], swept=True)
+    add("one_answer_the_code_under_test_fetches", "listed", {"names": ["a"], "zones": ["z"]},
+        "label in ('names empty', 'zones empty')", 'reader.fetched(lambda: {"names": [], "zones": []})',
+        ['reader.fetched(lambda: {"names": ["a"], "zones": ["z"]})'])
+    add("each_shape_its_own_answer_the_code_under_test_fetches", "listed", {"names": ["a"], "zones": ["z"]},
+        "label in ('names empty', 'zones empty')", "reader.fetched(lambda: answer)",
+        ['reader.fetched(lambda: {"names": ["a"], "zones": ["z"]})'], swept=True)
+    return "".join(tests), constant, own
+
+
+ONE_CONSTANT_TESTS, ONE_CONSTANT, EACH_ITS_OWN = _one_constant_tests()
+assert TESTS.count("\n\nclass OtherTests(") == 1
+TESTS = TESTS.replace("\n\nclass OtherTests(", ONE_CONSTANT_TESTS + "\n\nclass OtherTests(")
+
 GATE = "tools/test_fake.py:StrictReaderTests"
 NAME_OF, MARKER, TEXT_OF = "tools/fake_reader.py:name_of", "tools/fake_reader.py:marker", "tools/fake_reader.py:text_of"
 NAME_BY, LABELLED, FIRST_NAME = ("tools/fake_reader.py:name_by", "tools/fake_reader.py:labelled",
@@ -441,12 +684,47 @@ class SweptMeansRun(unittest.TestCase):
         # Two values, each in place of the good one, are two shapes handed.
         self.assertEqual(self.problems(BARE, "shapes", "StrictReaderTests.test_bare_swept_of_two"), [])
 
+    def test_one_constant_is_one_value_handed_whatever_it_stands_in_for(self) -> None:
+        # Round 13: every way one constant stands in for the shapes it
+        # equals or holds (_one_constant_tests): as the reader's argument,
+        # in one parameter or two, in place of one good value or several,
+        # quoted or not; [] in place of two lists; an answer two shapes
+        # share a part of, one that is one shape and holds another's, and
+        # one handed to the code under test. Each is one value handed. And
+        # one call of two constants, each the value of one shape, is one
+        # call.
+        self.assertGreaterEqual(len(ONE_CONSTANT), 53)
+        for reader, test in ONE_CONSTANT:
+            with self.subTest(test=test):
+                self.assert_refused(self.problems(reader, "shapes", test), "two at least (")
+
+    def test_values_of_their_own_are_shapes_handed(self) -> None:
+        # The same readers, each shape handed a value of its own: through
+        # the code under test too, which takes the same [] from each answer.
+        for reader, test in EACH_ITS_OWN:
+            with self.subTest(test=test):
+                self.assertEqual(self.problems(reader, "shapes", test), [])
+
+    def test_a_shape_counts_once_and_so_does_a_call(self) -> None:
+        # Round 13: as many as there are shapes each refused in a call of
+        # its own. One call handed every shape is one, one shape in every
+        # call is one, and a call handed either of two shapes stands for the
+        # one another call cannot.
+        for delivered, count in (({("a", "x")}, 1), ({("a", "x"), ("b", "x"), ("c", "x")}, 1),
+                                 ({("a", "x"), ("a", "y"), ("a", "z")}, 1), ({("a", "x"), ("b", "y")}, 2),
+                                 ({("a", "x"), ("b", "x"), ("a", "y")}, 2),
+                                 ({("b", "x"), ("a", "x"), ("a", "y"), ("c", "z"), ("b", "z")}, 3),
+                                 ({("a", "x"), ("b", "x"), ("a", "y"), ("b", "y")}, 2), (set(), 0)):
+            with self.subTest(delivered=sorted(delivered)):
+                self.assertEqual(checker._matched(delivered), count)
+
     def test_a_value_shape_is_handed_as_it_is_never_stripped(self) -> None:
         # Round 12: a blank value stripped is the empty one, which is another
         # shape's: "" is no shape's value but the empty ones', and those are
-        # in place of the quoted values, which the good call never held.
+        # in place of the quoted values, which the good call never held. So
+        # it is handed no shape, where one stripped would be one (round 13).
         self.assert_refused(self.problems(LABELLED, "shapes", "StrictReaderTests.test_constant_empty_of_two_quoted"),
-                            "two at least (")
+                            " calls, 0 handed such an answer, 0 refused)")
 
     def test_a_test_that_never_calls_the_reader_does_not_sweep_it(self) -> None:
         self.assert_refused(self.problems(MARKER, "shapes", "StrictReaderTests.test_swept",
@@ -599,6 +877,15 @@ def probed():
         offset  # noqa: F821 - shifted()'s name, a NameError its own code catches
     except NameError:
         return True
+
+
+def adjacent(values):
+    counted = None
+    try:
+        counted = sum(values)
+        offset  # noqa: F821 - a NameError its own code catches, right below the change
+    except NameError:
+        return counted
 """
 
 HELPER = """
@@ -616,8 +903,8 @@ import unittest
 
 import mod
 
-WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
-         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 
 
 class ModTests(unittest.TestCase):
@@ -633,6 +920,9 @@ class ModTests(unittest.TestCase):
 
     def test_shifted(self):
         self.assertEqual(mod.shifted([1, 2]), 4)
+
+    def test_adjacent(self):
+        self.assertEqual(mod.adjacent([1, 2]), 3)
 
     def test_total_in_a_process_of_its_own(self):
         # Started with an environment made from nothing, as the gates' own
@@ -799,10 +1089,22 @@ class MutantsThatCannotRun(unittest.TestCase):
                                "def parse(text): return int(text) + 1\n")
         self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "an assertion", []))
 
+    def test_a_name_left_undefined_on_the_changed_line_is_build_broken_where_the_next_line_raises_it(self) -> None:
+        # Round 13: the untouched copy catches the same NameError on the line
+        # right below the change, which the change's anchor (it ends at the
+        # line's end) was read as part of. Before, an assertion kill.
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_adjacent", "tools/mod.py",
+                               "        counted = sum(values)\n", "        counted = sum(offset)\n")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        line = MODULE.splitlines().index("        counted = sum(values)") + 1
+        self.assertEqual(verdict["unrunnable"], [f"NameError: name 'offset' is not defined (tools/mod.py:{line})"])
+
     def test_a_builtin_called_with_arguments_that_do_not_fit_is_build_broken(self) -> None:
         # Round 12: the TypeErrors of a builtin's own arity, caught by
         # total() as those of a def are.
-        for new in ("len()", "len(values, 2)", "isinstance(values)", "{}.get()", "(1).bit_length(2)"):
+        # Round 13: with no count, an unbound method's, and at least two.
+        for new in ("len()", "len(values, 2)", "isinstance(values)", "{}.get()", "(1).bit_length(2)",
+                    "object(values)", "str.join()", "str.split()", "map()", "type()"):
             with self.subTest(call=new):
                 verdict = self.verdict("tools/test_mod.py:ModTests.test_total", "tools/mod.py",
                                        "        return sum(values)\n", f"        return {new}\n")
@@ -815,7 +1117,8 @@ class MutantsThatCannotRun(unittest.TestCase):
         calls = (lambda: len(), lambda: len(1, 2), lambda: isinstance(1), lambda: {}.get(),  # noqa: PLC1802
                  lambda: (1).bit_length(2), lambda: len(obj=1), lambda: divmod(1), lambda: "x".split(1, 2, 3),
                  lambda: MODULE.count(), lambda: (lambda a: a)(), lambda: (lambda a: a)(1, 2),
-                 lambda: (lambda a: a)(b=1), lambda: (lambda a, /: a)(a=1), lambda: (lambda *, a: a)(1))
+                 lambda: (lambda a: a)(b=1), lambda: (lambda a, /: a)(a=1), lambda: (lambda *, a: a)(1),
+                 lambda: (lambda a: a)(1, a=1))
         for call in calls:
             try:
                 call()
@@ -861,6 +1164,18 @@ class MutantsThatCannotRun(unittest.TestCase):
                                "return len(text.split()) + 1")
         self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "its exit status", []))
 
+    def test_a_program_this_checker_quotes_too_is_the_scripts(self) -> None:
+        # Round 13: a mutant of the script has its program as it writes it
+        # in this checker, which is in the copy too and sorts ahead of the
+        # script; before, the crash was at the checker's line.
+        (self.copy / "tools" / "check_balancer_mutations.py").write_text(
+            'NEW = r"""' + COUNTING.replace("return len(text.split())", "return len(txt.split())") + '"""\n')
+        verdict = self.verdict("tools/counting.sh", "tools/counting.sh", "return len(text.split())",
+                               "return len(txt.split())")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        line = COUNTING.splitlines().index("        return len(text.split())") + 1
+        self.assertEqual(verdict["unrunnable"], [f"NameError: name 'txt' is not defined (tools/counting.sh:{line})"])
+
     def test_a_module_not_found_where_no_watch_runs_is_build_broken(self) -> None:
         # Round 12: python3 -I runs without the path the watch is on.
         verdict = self.verdict("tools/isolated.sh", "tools/isolated.sh", "import json;", "import jsom;")
@@ -883,6 +1198,29 @@ class MutantsThatCannotRun(unittest.TestCase):
         self.addCleanup(os.environ.pop, "PYTHONPATH", None)
         self.assertEqual(checker.run_gate(self.copy, "tools/test_site.py", self.scratch, self.root / "watch")["result"],
                          "survived")
+
+    def test_the_sitecustomize_the_watch_stands_in_front_of_is_the_one_imported(self) -> None:
+        # Round 13: a suite that imports sitecustomize, or a name from it,
+        # gets the one the interpreter would without the watch, values and
+        # all, and not the watch's own.
+        extra = self.root / "extra"
+        extra.mkdir()
+        (extra / "sitecustomize.py").write_text("VALUE = 7\n")
+        (self.copy / "tools" / "test_site.py").write_text(
+            "import os\nimport sys\nimport unittest\n\nimport sitecustomize\n\n"
+            "try:\n    from sitecustomize import VALUE\nexcept ImportError:\n    VALUE = None\n\n\n"
+            "class T(unittest.TestCase):\n    def test_value(self):\n"
+            "        self.assertEqual((getattr(sitecustomize, 'VALUE', None), VALUE), (7, 7))\n"
+            "        self.assertIs(sys.modules['sitecustomize'], sitecustomize)\n"
+            "        self.assertEqual(os.path.dirname(sitecustomize.__file__), os.environ['EXTRA'])\n"
+            "        self.assertIn('BALANCER_MUTANT_WATCH', os.environ)\n\n\n"
+            "if __name__ == '__main__':\n    unittest.main()\n")
+        os.environ["PYTHONPATH"], os.environ["EXTRA"] = str(extra), str(extra)
+        self.addCleanup(os.environ.pop, "PYTHONPATH", None)
+        self.addCleanup(os.environ.pop, "EXTRA", None)
+        gate = checker.run_gate(self.copy, "tools/test_site.py", self.scratch, self.root / "watch")
+        # Not what it raised, which a mutation run reads here as this test's.
+        self.assertEqual((gate["result"], len(gate["watched"])), ("survived", 0))
 
     def test_an_interpreter_without_sys_monitoring_is_watched_by_settrace(self) -> None:
         # Before 3.12 there is no sys.monitoring (macOS's /usr/bin/python3 is
@@ -907,11 +1245,41 @@ class MutantsThatCannotRun(unittest.TestCase):
         self.assertEqual(sorted((site["file"], site["line"], site["kind"]) for site in checker._watched(seen)),
                          [("tools/mod.py", line, "NameError"), ("tools/mod.py", probed, "NameError")])
 
+    def test_no_process_a_gate_starts_writes_bytecode(self) -> None:
+        # Round 13: run_gate runs its test without bytecode, and the WATCH
+        # each suite carries into the processes it starts, here the fixture
+        # with each suite's own, keeps those from writing any either: not in
+        # the copy's tools, and not in the watch's folder, whose
+        # sitecustomize is compiled before it can say so itself. Run as a
+        # mutation run's gate, this process is told to write none too:
+        # run_gate must tell its own.
+        told = os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+        if told is not None:
+            self.addCleanup(os.environ.__setitem__, "PYTHONDONTWRITEBYTECODE", told)
+        start = MODULE_TESTS.index("WATCH = {")
+        own = MODULE_TESTS[start:MODULE_TESTS.index("\n\n\nclass ModTests", start)]
+        watches = {suite.name: ast.unparse(node.value) for suite in sorted(TOOLS.glob("test_*.py"))
+                   for node in ast.parse(suite.read_text()).body
+                   if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "WATCH"}
+        self.assertGreaterEqual(len(watches), 5)
+        # And one that does not say so, for the check to see something.
+        watches["none"] = "{key: os.environ[key] for key in ('PYTHONPATH', 'BALANCER_MUTANT_WATCH') if key in os.environ}"
+        for name, watch in watches.items():
+            with self.subTest(suite=name):
+                (self.copy / "tools" / "test_mod.py").write_text(MODULE_TESTS.replace(own, f"WATCH = {watch}"))
+                folder = self.root / f"watch-{name.removesuffix('.py')}"
+                gate = checker.run_gate(self.copy, "tools/test_mod.py:ModTests.test_total_in_a_process_of_its_own",
+                                        self.scratch, folder)
+                self.assertEqual(gate["result"], "survived", gate)
+                found = sorted(str(path.relative_to(self.root)) for path in self.root.rglob("__pycache__"))
+                self.assertEqual(found, ["watch-none/__pycache__"] if name == "none" else [])
+
     def test_every_environment_a_gate_makes_from_nothing_carries_the_watch(self) -> None:
         self.assertEqual(checker.check_fresh_environments(), [])
         # One that does not, in a suite of a mutant's gate.
         suite = self.copy / "tools" / "test_fresh.py"
-        suite.write_text("import os, subprocess\nWATCH = {}\n"
+        suite.write_text("import os, subprocess\nWATCH = {key: os.environ[key] for key in ('PYTHONPATH', "
+                         "'BALANCER_MUTANT_WATCH') if key in os.environ}\n"
                          "subprocess.run(['true'], env={'PATH': '/bin'})\n"
                          "subprocess.run(['true'], env={**WATCH, 'PATH': '/bin'})\n"
                          "subprocess.run(['true'], env={**os.environ, 'X': '1'})\n"
@@ -920,9 +1288,12 @@ class MutantsThatCannotRun(unittest.TestCase):
                          "import sys\nsubprocess.run([sys.executable, '-I', '-c', 'pass'])\n"
                          "subprocess.run([sys.executable, '-s', '-c', 'pass'])\n")
         mutants = [("a mutant", "tools/mod.py", "x", "y", "tools/test_fresh.py:T")]
+        # And its WATCH leaves out what keeps the processes it starts from
+        # writing bytecode (round 13).
         self.assertEqual(checker.check_fresh_environments(self.copy, mutants), [
             "tools/test_fresh.py:3: an environment made from nothing, without **WATCH",
             "tools/test_fresh.py:6: an environment made from nothing, without **WATCH",
+            "tools/test_fresh.py:2: a WATCH that is not WATCH_DEFINITION",
             "tools/test_fresh.py:10: an interpreter that ignores the environment"])
 
     def test_every_gate_runs_under_the_watch_in_a_mutation_run(self) -> None:
@@ -932,6 +1303,209 @@ class MutantsThatCannotRun(unittest.TestCase):
         self.assertIn("run_gate(copy, test, scratch, watch)", main)
         self.assertIn("judged(run(test), baselines[test], change_of(original, old, new, relative))", main)
         self.assertNotIn("subprocess.run(  # noqa: S603", main)
+
+
+# Builtins a test must not call with whatever comes, or that need not answer.
+_NOT_CALLED = {"breakpoint", "input", "help", "exit", "quit", "open", "print", "exec", "eval", "compile",
+               "__import__", "copyright", "credits", "license", "delattr", "setattr", "aiter", "anext", "vars",
+               "globals", "locals", "dir"}
+
+
+def _builtin_calls():
+    """(name, what to call, the arguments it always gets first): every
+    builtin, and every method of the builtin types, on an instance (a copy
+    of its own, where it can change) and from the type."""
+    for name in sorted(set(dir(builtins)) - _NOT_CALLED):
+        found = getattr(builtins, name)
+        if not name.startswith("_") and callable(found) and not (
+                isinstance(found, type) and issubclass(found, BaseException)):
+            yield name, found, ()
+    for instance in ("s", b"s", [1], {"a": 1}, {1}, frozenset({1}), (1,), 1, 1.0, bytearray(b"s"), 1j, range(2)):
+        kind = type(instance)
+        for name in sorted(dir(kind)):
+            if name.startswith("_") or not callable(getattr(kind, name)):
+                continue
+            yield f"{kind.__name__}.{name}", getattr(kind, name), (instance,)
+            own = kind(instance) if isinstance(instance, (list, dict, set, bytearray)) else instance
+            yield f"{kind.__name__}().{name}", getattr(own, name), ()
+
+
+class CallsThatDoNotFit(unittest.TestCase):
+    """_UNFIT_CALL, on what this interpreter says of every builtin and every
+    method of a builtin type called with too many arguments, too few, a
+    keyword it has none of, or values of the wrong kind (round 13)."""
+
+    def test_every_builtin_call_that_does_not_fit_says_so(self) -> None:
+        # A call its own signature refuses is one that does not fit; one its
+        # signature takes and that raises a TypeError all the same is handed
+        # a value of the wrong kind, and is not.
+        fits_not = fits = 0
+        for name, call, lead in _builtin_calls():
+            try:
+                signature = inspect.signature(call)
+            except (TypeError, ValueError):
+                continue
+            for args, keywords in ((lead, {}), (lead + (None,), {}), (lead + (None, None), {}),
+                                   (lead + (None,) * 9, {}), (lead, {"zzz": 1})):
+                try:
+                    signature.bind(*args, **keywords)
+                    unfit = False
+                except TypeError:
+                    unfit = True
+                try:
+                    call(*args, **keywords)
+                except TypeError as exc:
+                    with self.subTest(call=name, arguments=len(args), keywords=sorted(keywords), message=str(exc)):
+                        if unfit:
+                            fits_not += 1
+                            self.assertRegex(str(exc), checker._UNFIT_CALL)
+                        else:
+                            fits += 1
+                            self.assertNotRegex(str(exc), checker._UNFIT_CALL)
+                except Exception:  # noqa: BLE001, S110 - what the call says of its values, not of its arguments
+                    pass
+        self.assertGreaterEqual(fits_not, 900, "builtins' calls that do not fit")
+        self.assertGreaterEqual(fits, 100, "builtins' calls handed a value of the wrong kind")
+
+    def test_a_builtin_whose_signature_is_not_told_says_so_too(self) -> None:
+        # Some builtins have no signature to ask: each said as it says it.
+        for call in (lambda: object(1), lambda: str.join(), lambda: str.split(), lambda: map(), lambda: map(str),
+                     lambda: type(), lambda: enumerate(zzz=1), lambda: [].sort(None), lambda: dict.fromkeys(),
+                     lambda: int.from_bytes(), lambda: "".maketrans()):
+            try:
+                call()
+            except TypeError as exc:
+                with self.subTest(message=str(exc)):
+                    self.assertRegex(str(exc), checker._UNFIT_CALL)
+            else:
+                self.fail("no TypeError")
+        # A value of the wrong kind, of the same builtins, is not.
+        for call in (lambda: str.join(1, "a"), lambda: "".join([1]), lambda: list(map(1, [1])), lambda: [1, 2].sort(key=1),
+                     lambda: dict.fromkeys(1), lambda: "".maketrans(1), lambda: int([]), lambda: max(1),
+                     lambda: sorted([1, "a"]), lambda at="a": [1][at],
+                     lambda none=None: none()):
+            try:
+                call()
+            except TypeError as exc:
+                with self.subTest(message=str(exc)):
+                    self.assertNotRegex(str(exc), checker._UNFIT_CALL)
+            else:
+                self.fail("no TypeError")
+
+
+class LinesOfAMutant(unittest.TestCase):
+    """change_of and _added: each line of a mutant is held to what the
+    untouched copy raised at that line alone, where it was: an unchanged line
+    at its own line, wherever the change moved it; a changed one at the lines
+    it stands in for; an added one at none (review, rounds 12 and 13)."""
+
+    LINES = [f"line{n}" for n in range(1, 9)]
+
+    def held_by(self, change: dict, line: int, lines: int) -> set[int]:
+        """The lines of the file at which an error the untouched copy raised
+        is the one a mutant raised at `line`."""
+        site = {"file": "tools/mod.py", "line": line, "kind": "NameError", "text": "name 'x' is not defined"}
+        return {was for was in range(1, lines + 1) if not checker._added([site], [{**site, "line": was}], change)}
+
+    @staticmethod
+    def expected(original: list[str], mutant: list[str]) -> list[set[int]]:
+        """For each line of a mutant that differs from its file in one place,
+        the lines of the file it was: read from the two files whole, with
+        no anchor and no diff."""
+        before = after = 0
+        while before < min(len(original), len(mutant)) and original[before] == mutant[before]:
+            before += 1
+        while after < min(len(original), len(mutant)) - before and original[-1 - after] == mutant[-1 - after]:
+            after += 1
+        replaced = range(before, len(original) - after)
+        wrote = range(before, len(mutant) - after)
+        held = []
+        for place in range(len(mutant)):
+            if place < before:
+                held.append({place + 1})
+            elif place >= len(mutant) - after:
+                held.append({place - len(mutant) + len(original) + 1})
+            elif len(replaced) == len(wrote):
+                held.append({place + 1})
+            else:
+                held.append({was + 1 for was in replaced})
+        return held
+
+    def check(self, original: str, old: str, new: str, expected: list[set[int]] | None = None) -> None:
+        self.assertEqual(original.count(old), 1, (old, original))
+        change = checker.change_of(original, old, new, "tools/mod.py")
+        mutant = original.replace(old, new)
+        lines = original.splitlines()
+        expected = self.expected(lines, mutant.splitlines()) if expected is None else expected
+        for place, held in enumerate(expected):
+            self.assertEqual(self.held_by(change, place + 1, len(lines)), held,
+                             f"line {place + 1} of the mutant, {mutant.splitlines()[place]!r}: {old!r} -> {new!r}")
+
+    def test_every_line_of_a_mutant_is_held_to_its_own_line_alone(self) -> None:
+        # Every way a change can sit on the lines, at the first line, in the
+        # middle and at the last, in a file that ends with a newline and one
+        # that does not: a whole line or part of one, with its newline or
+        # without, one line deleted or two, lines inserted before and after,
+        # one line made two and two made one, and an anchor of three lines
+        # that changes one of them or adds one between them.
+        lines = self.LINES
+        for ending in ("\n", ""):
+            original = "\n".join(lines) + ending
+            for at in (0, 3, len(lines) - 1):
+                line, last = lines[at], at == len(lines) - 1
+                end = "" if last and not ending else "\n"
+                cases = [("a whole line", line + end, "changed" + end), ("a line without its newline", line, "changed"),
+                         ("part of a line", line[1:], line[1:].upper()),
+                         ("a line deleted", line + end if end else "\n" + line, ""),
+                         ("a line after", line + end, line + end + "added" + end) if end else
+                         ("a line after", line, line + "\nadded"),
+                         ("a line before", line, "added\n" + line), ("one line made two", line[1:], "\n" + line[1:])]
+                if at:
+                    cases += [("a line deleted with the newline before it", "\n" + line, ""),
+                              ("part of the line before and the newline", lines[at - 1][1:] + "\n", "")]
+                if not last:
+                    both = f"{line}\n{lines[at + 1]}"
+                    cases += [("two lines deleted", both + "\n", ""), ("two lines made one", both, f"{line} {lines[at + 1]}"),
+                              ("two lines made one at the newline", line + "\n", line + " "),
+                              ("two lines changed", both, "changed one\nchanged two"),
+                              ("two lines made three", both, "changed one\nchanged two\nchanged three")]
+                if 0 < at < len(lines) - 2:
+                    around = f"{lines[at - 1]}\n{line}\n{lines[at + 1]}\n"
+                    cases += [("three lines, one changed", around, around.replace(line, "changed")),
+                              ("three lines, one added", around, around.replace(line, f"{line}\nadded")),
+                              ("three lines, one deleted", around, around.replace(f"{line}\n", ""))]
+                for name, old, new in cases:
+                    with self.subTest(change=name, at=at + 1, ending=repr(ending)):
+                        self.check(original, old, new)
+
+    def test_an_anchors_unchanged_lines_are_held_each_to_its_own_line(self) -> None:
+        # An anchor of three lines with two changes, in a file of eight.
+        original = "\n".join(self.LINES) + "\n"
+        old = "line3\nline4\nline5\n"
+        for new, expected in (("LINE3\nline4\nLINE5\n", [{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}]),
+                              ("LINE3\nline4\n", [{1}, {2}, {3}, {4}, {6}, {7}, {8}]),
+                              ("added\nline3\nline4\nLINE5\n", [{1}, {2}, set(), {3}, {4}, {5}, {6}, {7}, {8}])):
+            with self.subTest(new=new):
+                self.check(original, old, new, expected)
+
+    def test_a_crash_the_untouched_copy_raised_on_another_line_is_new(self) -> None:
+        # The reviewers' reproductions (round 13), each with the same error:
+        # on a replaced line where the untouched copy raised it on the line
+        # right below; on the line a deletion moved up to where the deleted
+        # line raised it; and right below a replaced line that raised it.
+        site = {"file": "tools/mod.py", "kind": "NameError", "text": "name 'offset' is not defined"}
+        original = "def f():\n    a = 1\n    return offset\n"
+        for name, text, old, new, was, now in (
+                ("the replaced line", original, "    a = 1\n", "    a = offset\n", 3, 2),
+                ("the line below a deletion", "def f():\n    print(offset)\n    y = 2\n    offset = 1\n    return offset\n",
+                 "    print(offset)\n    y = 2\n    offset = 1\n", "", 2, 2),
+                ("the line below a replaced one", original, "    a = 1\n", "    b = 1\n", 2, 3)):
+            with self.subTest(case=name):
+                change = checker.change_of(text, old, new, "tools/mod.py")
+                self.assertEqual(checker._added([{**site, "line": now}], [{**site, "line": was}], change),
+                                 [{**site, "line": now}])
+                # Where it was raised, it is not new.
+                self.assertEqual(checker._added([{**site, "line": 1}], [{**site, "line": 1}], change), [])
 
 
 if __name__ == "__main__":

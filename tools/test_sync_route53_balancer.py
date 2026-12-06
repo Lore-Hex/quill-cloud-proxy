@@ -1659,9 +1659,10 @@ class TodaysCopyTests(NoHandover):
 ROOT = Path(__file__).resolve().parents[1]
 # A mutation run's watch (check_balancer_mutations.run_gate), carried into
 # every environment a test makes from nothing, so that what it starts runs
-# under the watch too (check_fresh_environments). Empty outside a run.
-WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
-         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
+# under the watch too, and writes no bytecode where none is to be written
+# (check_fresh_environments). Empty outside a run that asks for neither.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 STUB = '#!/bin/bash\necho "$(basename "$0") $*" >> "${COMMAND_LOG}"\n'
 UV_STUB = STUB + 'case "$*" in *" --apply"*) exit "${RECONCILE_STATUS:-0}" ;; esac\nexit 0\n'
 PYTHON_STUB = STUB + ('case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;;\n'

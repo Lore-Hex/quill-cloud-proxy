@@ -70,9 +70,10 @@ def tearDownModule() -> None:
 SCRIPT = Path(__file__).with_name("reconcile-enclave-dns.py")
 # A mutation run's watch (check_balancer_mutations.run_gate), carried into
 # every environment a test makes from nothing, so that what it starts runs
-# under the watch too (check_fresh_environments). Empty outside a run.
-WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
-         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
+# under the watch too, and writes no bytecode where none is to be written
+# (check_fresh_environments). Empty outside a run that asks for neither.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 SPEC = importlib.util.spec_from_file_location("reconcile_enclave_dns", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 reconciler = importlib.util.module_from_spec(SPEC)

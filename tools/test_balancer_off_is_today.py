@@ -35,9 +35,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 # A mutation run's watch (check_balancer_mutations.run_gate), carried into
 # every environment a test makes from nothing, so that what it starts runs
-# under the watch too (check_fresh_environments). Empty outside a run.
-WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
-         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
+# under the watch too, and writes no bytecode where none is to be written
+# (check_fresh_environments). Empty outside a run that asks for neither.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 FIXTURES = ROOT / "tools/testdata/balancer-off"
 BEFORE = "2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c"
 TEST_BASH = os.environ.get("TR_TEST_BASH", "/bin/bash")
