@@ -229,6 +229,10 @@ class ProbesClosed(Exception):
     """The run that owned these probes is over; a probe not yet started never starts."""
 
 
+class ProbeOutOfTime(Exception):
+    """A probe given a deadline could not start, or finish, by it: no answer at all."""
+
+
 class ProbeLimiter:
     """When an attestation probe may start: every verifier attest() runs passes here.
 
@@ -291,7 +295,9 @@ class ProbeLimiter:
         return False
 
     @contextlib.contextmanager
-    def slot(self, ip: str, cost: int = 1) -> Iterator[None]:
+    def slot(self, ip: str, cost: int = 1, deadline: float | None = None) -> Iterator[None]:
+        """Hold a start for `ip`; raises ProbeOutOfTime if none comes by
+        `deadline` (balancer._monotonic), when one is given."""
         if cost < 1:
             raise ValueError("a probe costs at least one attestation")
         with self._condition:
@@ -303,6 +309,11 @@ class ProbeLimiter:
                 while True:
                     if self._closed:
                         raise ProbesClosed(ip)
+                    left = None if deadline is None else deadline - balancer._monotonic()
+                    if left is not None and left <= 0:
+                        # Those behind it in its region may go now.
+                        self._condition.notify_all()
+                        raise ProbeOutOfTime(ip)
                     now = time.monotonic()
                     wait: float | None = None
                     if ip in self._busy or (region is not None and (
@@ -312,6 +323,8 @@ class ProbeLimiter:
                         wait = self._next_start[region] - now
                     else:
                         break
+                    if left is not None:
+                        wait = left if wait is None else min(wait, left)
                     self._condition.wait(wait)
             finally:
                 del self._waiting[ticket]
@@ -970,6 +983,7 @@ def attest(
     *,
     confidential_host: str | None = None,
     require_exporter: bool = False,
+    deadline: float | None = None,
 ) -> bool:
     """True iff the instance at `ip` passes full attestation for `api_host`.
 
@@ -977,6 +991,10 @@ def attest(
     instance probes waive (below). The balancer path sets it: there the
     question is whether TLS ends in the workload or in something in front of
     it, and a failure only returns the name to instance addresses.
+
+    With a `deadline` (balancer._monotonic) the probe ends by it: one that
+    cannot start by then, or that the deadline cuts short of its own
+    timeout, raises ProbeOutOfTime, which is no answer, not a failure.
     """
     try:
         # DNS membership gates on image-digest attestation identity + liveness:
@@ -986,12 +1004,22 @@ def attest(
         # against not-yet-upgraded instances before the MIG can roll, recreating
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
-        with _PROBES.slot(ip, attestations_per_probe(require_exporter=require_exporter)):
-            p = subprocess.run(
-                verifier_command(ip, digest, api_host, confidential_host=confidential_host,
-                                 require_exporter=require_exporter),
-                capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
-            )
+        with _PROBES.slot(ip, attestations_per_probe(require_exporter=require_exporter), deadline):
+            timeout = ATTESTATION_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, deadline - balancer._monotonic())
+                if timeout <= 0:
+                    raise ProbeOutOfTime(ip)
+            try:
+                p = subprocess.run(
+                    verifier_command(ip, digest, api_host, confidential_host=confidential_host,
+                                     require_exporter=require_exporter),
+                    capture_output=True, text=True, timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                if timeout < ATTESTATION_TIMEOUT_SECONDS:
+                    raise ProbeOutOfTime(ip) from None
+                raise
         return p.returncode == 0
     except ProbesClosed:
         # Its run is over and nothing reads this answer; unhealthy all the same.
@@ -2619,6 +2647,33 @@ def derived_deadline(run_started: float) -> float:
     return ends - MEMBERSHIP_PHASE_SECONDS if CANONICAL_GEO else ends
 
 
+# What the job's timeout keeps after the regional names' probes, and after
+# the start of the last regional write. Both keep the container's start-up
+# before main(), which the timeout counts too (28 s at its 99th
+# percentile), and the lease's release; the first keeps the four regional
+# writes (26 s at the 90th percentile of a pass that changes them all), the
+# second one of them. The canonical name and its mirror can still be being
+# written when the probes end, so the regional writes may start later.
+REGIONAL_RESERVED_SECONDS = 55.0
+REGIONAL_WRITE_RESERVED_SECONDS = 35.0
+
+
+def regional_deadline(run_started: float) -> float:
+    """When the regional names' probes must be in (balancer._monotonic).
+
+    Every regional probe ends by then (attest's `deadline`). A region whose
+    probes are not all in writes nothing, its name keeps what it holds, and
+    the pass exits 1, as a derived name's step that runs out of time does.
+    """
+    return run_started + RECONCILE_JOB_SECONDS - REGIONAL_RESERVED_SECONDS
+
+
+def regional_write_deadline(run_started: float) -> float:
+    """When the last regional write may start (balancer._monotonic); a region
+    whose turn comes later keeps what it holds, and the pass exits 1."""
+    return run_started + RECONCILE_JOB_SECONDS - REGIONAL_WRITE_RESERVED_SECONDS
+
+
 def reconcile_membership(
     members: list[dict],
     leaving: frozenset[str] | None,
@@ -3203,11 +3258,18 @@ def attest_regional_instances(
     return regional_attested(probe_regional_instances(healthy, digest))
 
 
-def probe_regional_instances(healthy: list[dict], digest: str) -> list[tuple[dict, str, bool]]:
+def probe_regional_instances(
+    healthy: list[dict],
+    digest: str,
+    *,
+    deadline: float | None = None,
+) -> list[tuple[dict, str, bool | None]]:
     """attest_regional_instances' probes: (instance, regional name, passed), logging nothing.
 
     main() starts them in the background as the canonical and mirror names
-    are written, and logs them in their place (regional_attested).
+    are written, and logs them in their place (regional_attested). With a
+    `deadline` (regional_deadline) every probe ends by it, and one it cut
+    short, or that could not start by then, answers None.
     """
     known_regions = known_enclave_regions()
     regional_candidates = [
@@ -3217,24 +3279,24 @@ def probe_regional_instances(healthy: list[dict], digest: str) -> list[tuple[dic
     ]
     if not regional_candidates:
         return []
+    by_deadline = {} if deadline is None else {"deadline": deadline}
+
+    def probe(item: tuple[dict, str]) -> tuple[dict, str, bool | None]:
+        inst, host = item
+        try:
+            return inst, host, attest(inst["ip"], digest, host, **by_deadline)
+        except ProbeOutOfTime:
+            return inst, host, None
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(regional_candidates))) as ex:
-        return list(
-            ex.map(
-                lambda item: (
-                    item[0],
-                    item[1],
-                    attest(item[0]["ip"], digest, item[1]),
-                ),
-                regional_candidates,
-            )
-        )
+        return list(ex.map(probe, regional_candidates))
 
 
-def regional_attested(results: list[tuple[dict, str, bool]]) -> dict[str, list[str]]:
+def regional_attested(results: list[tuple[dict, str, bool | None]]) -> dict[str, list[str]]:
     """Region -> the addresses that passed, from probe_regional_instances; logs each."""
     by_region: dict[str, list[str]] = {}
     for inst, host, ok in results:
-        mark = "ok " if ok else "FAIL"
+        mark = "late" if ok is None else "ok " if ok else "FAIL"
         log(
             f"  [regional {mark}] {inst['region']:14s} "
             f"{inst['ip']:15s} {host}"
@@ -3249,14 +3311,26 @@ def reconcile_regional(
     apply: bool,
     *,
     drained_regions: set[str] | None = None,
-) -> None:
+    unanswered: set[str] | frozenset[str] = frozenset(),
+    deadline: float | None = None,
+) -> bool:
     """Publish api-<gcp-region>.<suffix> A = that region's healthy IPs.
 
     Region-pinned retry hostnames must resolve only to VMs that whitelist the
     regional SNI (i.e. that region's VMs). Safety floor: never SHRINK a regional
     record below MIN_HEALTHY_REGIONAL (default 1) — a region with 0 healthy IPs,
     or fewer than the floor when it currently has more, is left at last-good
-    rather than blanked/shrunk. Growing a record is always allowed."""
+    rather than blanked/shrunk. Growing a record is always allowed.
+
+    A region in `unanswered`, whose probes were not all in by
+    regional_deadline, and one whose turn comes after `deadline`
+    (regional_write_deadline), keeps what it holds: False then, True if
+    neither happened."""
+    in_time = True
+    for region in sorted(unanswered):
+        log(f"  regional {regional_host(region)}.: not reconciled, its probes were not all "
+            "answered in time; leaving last-good")
+        in_time = False
     drained = drained_regions or set()
     # A pending region is published here like a serving one: same cold-CNAME
     # hold, same promotion override, same floor. Only canonical DNS differs.
@@ -3264,11 +3338,15 @@ def reconcile_regional(
     ignored_regions = set(by_region) - known_regions
     for region in sorted(ignored_regions):
         log(f"  regional {region}: retired/non-inventory region ignored")
-    for region in sorted(set(by_region) & known_regions):
+    for region in sorted(set(by_region) & known_regions - set(unanswered)):
         ips = sorted(set(by_region[region]))
         if not ips:
             continue  # never publish/blank to an empty record
         record = regional_host(region) + "."
+        if deadline is not None and balancer._monotonic() >= deadline:
+            log(f"  regional {record}: not reconciled, no time was left to write it; leaving last-good")
+            in_time = False
+            continue
         # First-deploy safety: do not turn a cold alias into a live regional
         # endpoint until the deploy workflow has directly attested and invoked
         # every new instance. Existing A records continue normal reconciliation
@@ -3295,6 +3373,7 @@ def reconcile_regional(
         if apply:
             set_dns_ips(REGIONAL_ZONE, record, ips)
             log(f"  regional {record} APPLIED")
+    return in_time
 
 
 def log_balancer_verdict(publisher: BalancerPublisher) -> None:
@@ -3629,6 +3708,8 @@ def _main_unlocked() -> int:
     # fails the signed set, rather than scanning release history every two
     # minutes during steady state.
     membership_failed = False
+    # A regional name left as it was for lack of time (reconcile_regional).
+    regional_late = False
     # The certificate delegations touch no A record and need nothing below,
     # so they run beside the attestation round. They are waited for before
     # the first A record is written (pinned_drains, below): they still end
@@ -3822,10 +3903,12 @@ def _main_unlocked() -> int:
                 # its probe could only fail (or, leaving, the pass leaves it
                 # out of every name), and would wait out its timeout. The
                 # probes run as the canonical and mirror names are written,
-                # and are read, and logged, where they were.
+                # and are read, and logged, where they were. Each ends by
+                # regional_deadline.
                 gone = gone.union(*(probed.probes.dropped() for probed in derived.values()))
                 regional_probes = _background("regional-probes").submit(
-                    probe_regional_instances, [inst for inst in healthy if inst["ip"] not in gone], digest)
+                    probe_regional_instances, [inst for inst in healthy if inst["ip"] not in gone], digest,
+                    deadline=regional_deadline(run_started))
 
             reconcile_canonical_record(
                 DNS_ZONE,
@@ -3851,11 +3934,13 @@ def _main_unlocked() -> int:
                 if gone:
                     log(f"reconcile: leaving {sorted(i['name'] for i in healthy if i['ip'] in gone)} out "
                         "of the regional names: they stopped running or began leaving their group")
-                regional_by_region = regional_attested(regional_probes.result())
-                reconcile_regional(
-                    regional_by_region,
+                regional_results = regional_probes.result()
+                regional_late = not reconcile_regional(
+                    regional_attested(regional_results),
                     args.apply,
                     drained_regions=persistent_excludes,
+                    unanswered={inst["region"] for inst, _host, ok in regional_results if ok is None},
+                    deadline=regional_write_deadline(run_started),
                 )
     except DrainsChangedError as exc:
         if "balancer setting" in str(exc):
@@ -3897,9 +3982,10 @@ def _main_unlocked() -> int:
             return BALANCER_EMERGENCY_STATUS
         if publisher.verdict.inconsistent:
             return 1
-    if membership_failed and not (confidential_failed or geo_degraded):
+    failed = confidential_failed or geo_degraded or regional_late
+    if membership_failed and not failed:
         return MEMBERSHIP_FAILED_STATUS
-    return 1 if confidential_failed or geo_degraded else 0
+    return 1 if failed else 0
 
 
 def _without_the_address(run):

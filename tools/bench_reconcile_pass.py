@@ -59,7 +59,7 @@ those; `--mode mixed` or `off` writes them too.
 
 A pass is ok when it meets everything the job holds it to: the membership
 step has ended by 120 seconds, the pass ends within the job's timeout less
-the p99 start-up, nothing unexpected was asked, and no name holds the
+the p99 start-up, nothing unexpected was asked, the lease was released, and no name holds the
 address of an instance that could not be verified unless it held it before
 the pass. Without a fault it must also exit 0 with no [FAIL] line; with one
 it may fail the pass (exit 1), as a name that keeps what it holds does. The
@@ -73,6 +73,7 @@ import io
 import json
 import os
 import random
+import re
 import socket
 import subprocess
 import sys
@@ -459,6 +460,9 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
     patches[regional] = timed("regional probes", getattr(reconciler, regional))
     if hasattr(reconciler, "DERIVED_RECHECK_SECONDS"):
         patches["DERIVED_RECHECK_SECONDS"] = reconciler.DERIVED_RECHECK_SECONDS * scale
+    for name in ("REGIONAL_RESERVED_SECONDS", "REGIONAL_WRITE_RESERVED_SECONDS"):
+        if hasattr(reconciler, name):
+            patches[name] = getattr(reconciler, name) * scale
     if hasattr(reconciler, "ProbeLimiter"):
         patches["PROBE_REGION_PER_MINUTE"] = reconciler.PROBE_REGION_PER_MINUTE / scale
         patches["PROBE_IN_FLIGHT"] = max(4, min(32, 8 * cpus))
@@ -514,6 +518,11 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         derived_kept = all(list(store.get(key, {}).get("rrdatas", [])) == before.get(key, [])
                            for key in before if key[1] == "A" and (".confidential." in key[0]
                                                                    or ".trusted." in key[0]))
+    # A regional name the pass did not reconcile, its probes out of time,
+    # keeps what it held.
+    late = re.findall(r"regional (\S+): not reconciled", log.getvalue())
+    regional_kept = all(list(store.get((name, "A"), {}).get("rrdatas", [])) == before.get((name, "A"), [])
+                        for name in late)
     return {
         "code": code,
         "fail_lines": [line for line in log.getvalue().splitlines() if "[FAIL]" in line],
@@ -524,8 +533,16 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         "busiest_minute": max((busiest_minute(v) for v in starts.values()), default=0),
         "unexpected": sorted(set(unexpected)),
         "lease_calls": len(lease_calls),
+        "lease_state": lease["payload"].get("state"),
         "unverified": unverified,
         "derived_kept": derived_kept,
+        "late_regional": late,
+        "regional_kept": regional_kept,
+        "faulty": faulty,
+        # Every A record, before the pass and after it.
+        "records_before": {key[0]: sorted(value) for key, value in before.items() if key[1] == "A"},
+        "records_after": {key[0]: sorted(value.get("rrdatas", [])) for key, value in store.items()
+                          if key[1] == "A"},
         "fault": fault,
         "phases": phases,
         "log": log.getvalue(),
@@ -539,7 +556,9 @@ def passed(result: dict) -> bool:
     if result["fault"] != "none":
         clean = result["code"] in (0, 1, None) and not result["fail_lines"]
     return (clean and not result["unexpected"] and not result["unverified"]
-            and result["derived_kept"] is not False and result["lease_calls"] >= 2
+            and result["derived_kept"] is not False and result["regional_kept"]
+            and result["lease_calls"] >= 2
+            and result["lease_state"] in {"cooldown", "failed"}
             and end is not None and end <= MEMBERSHIP_ENDS_BY
             and result["end"] + STARTUP_P99 <= JOB_SECONDS)
 
@@ -555,14 +574,18 @@ def main() -> int:
     parser.add_argument("--spread", default="median", choices=sorted(SPREADS))
     parser.add_argument("--fault", default="none", choices=FAULTS)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--passes", nargs="+", default=["steady", "changing"], choices=("steady", "changing"))
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--json", action="store_true",
+                        help="one JSON object a pass instead of the table (the tests read it)")
     args = parser.parse_args()
 
-    print(f"{args.script.name}  cpus={args.cpus}  balancer={args.mode}  spread={args.spread}  "
-          f"fault={args.fault}  (membership must end by {MEMBERSHIP_ENDS_BY:.0f}; "
-          f"job timeout {JOB_SECONDS:.0f} incl. start-up)")
-    print(f"{'VMs':>4} {'pass':<9} {'memb start':>10} {'memb end':>9} {'to 120':>7} {'end':>6} "
-          f"{'+p50 start':>10} {'+p99 start':>10} {'to 180':>7} {'probes':>6} {'attest/min':>10}  result")
+    if not args.json:
+        print(f"{args.script.name}  cpus={args.cpus}  balancer={args.mode}  spread={args.spread}  "
+              f"fault={args.fault}  (membership must end by {MEMBERSHIP_ENDS_BY:.0f}; "
+              f"job timeout {JOB_SECONDS:.0f} incl. start-up)")
+        print(f"{'VMs':>4} {'pass':<9} {'memb start':>10} {'memb end':>9} {'to 120':>7} {'end':>6} "
+              f"{'+p50 start':>10} {'+p99 start':>10} {'to 180':>7} {'probes':>6} {'attest/min':>10}  result")
     failed = False
     for per_region in args.per_region:
         store: dict = {}
@@ -573,12 +596,18 @@ def main() -> int:
                  store=store, seed=args.seed, mode=args.mode, deadlines=10.0)
         for label, rows in (("steady", instances(per_region)),
                             ("changing", instances(per_region, replaced=True))):
+            if label not in args.passes:
+                continue
             result = one_pass(args.script, rows=rows, cpus=args.cpus, scale=args.scale,
                               store=store, seed=args.seed, mode=args.mode, spread=args.spread,
                               fault=args.fault)
             start, end = result["membership_start"], result["membership_end"]
             ok = passed(result)
             failed |= not ok
+            if args.json:
+                print(json.dumps({"vms": 4 * per_region, "pass": label, "ok": ok,
+                                  **{key: value for key, value in result.items() if key != "log"}}))
+                continue
             nan = float("nan")
             print(f"{4 * per_region:>4} {label:<9} "
                   f"{start if start is not None else nan:>10.1f} "
@@ -599,7 +628,7 @@ def main() -> int:
                 print("     " + "  ".join(f"{name} {at:.1f}" for name, at in
                                          sorted(result["phases"].items(), key=lambda item: item[1])))
                 for line in result["log"].splitlines():
-                    if "failed" in line or "could not" in line or "leaving" in line or "[FAIL]" in line:
+                    if any(word in line for word in ("failed", "could not", "leaving", "not reconciled", "[FAIL]")):
                         print(f"       | {line[:160]}")
     return 1 if failed else 0
 

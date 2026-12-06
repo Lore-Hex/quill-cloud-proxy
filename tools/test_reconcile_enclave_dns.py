@@ -411,6 +411,7 @@ def run_reconcile(
     extra_args: tuple[str, ...] = (),
     membership_change_errors: list[BaseException] | None = None,
     delegation=None,
+    publish_regional: bool = True,
 ) -> SimpleNamespace:
     """Drive the real main() over FLEET_ROWS with --apply. Only gcloud reads,
     attestation and the gcloud subprocesses that change DNS are faked: the
@@ -462,7 +463,8 @@ def run_reconcile(
     or --dry-run on the command line. `membership_change_errors` are raised,
     one per attempt and in order, by the membership changes, which then do
     not land. `delegation` stands in for the confidential certificate
-    delegation (by default one that has nothing to do). Every read and change
+    delegation (by default one that has nothing to do). `publish_regional`
+    False leaves the regional names out (QUILL_PUBLISH_REGIONAL). Every read and change
     is bounded by the reconciler's deadline while one is set, as the real
     ones are (_bounded)."""
     scripted = list(drain_reads) if drain_reads is not None else [dict(drains or {})]
@@ -605,7 +607,7 @@ def run_reconcile(
         "DNS_ZONE": "trustedrouter-com",
         "RECORD": "api.trustedrouter.com.",
         "CANONICAL_MIRRORS": [("quillrouter-com", "api.quillrouter.com.")],
-        "PUBLISH_REGIONAL": True,
+        "PUBLISH_REGIONAL": publish_regional,
         "REGIONAL_ZONE": "quillrouter-com",
         "REGIONAL_SUFFIX": "quillrouter.com",
         "MIN_HEALTHY": minimum,
@@ -4111,7 +4113,7 @@ class ProbeLimiterTests(unittest.TestCase):
 
         class Recording:
             @contextlib.contextmanager
-            def slot(self, ip: str, cost: int = 1):
+            def slot(self, ip: str, cost: int = 1, deadline: float | None = None):
                 asked.append(cost)
                 yield
 
@@ -5094,6 +5096,393 @@ class PassOrderTests(unittest.TestCase):
         self.assertTrue(canonical_lines)
         self.assertLess(max(canonical_lines), min(regional_lines))
         self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+
+
+EAST_REGIONAL = "api-us-east4.quillrouter.com."
+CENTRAL_REGIONAL = "api-us-central1.quillrouter.com."
+
+
+class RegionalDeadlineTests(unittest.TestCase):
+    """The regional names' round ends in time: its probes by regional_deadline,
+    its last write's start by regional_write_deadline. A region that runs out
+    of time keeps what it holds, and the pass exits 1."""
+
+    def held(self, ip: str):
+        """A thread holding `ip`'s probe slot until the returned event is set."""
+        release, holding = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with reconciler._PROBES.slot(ip):
+                holding.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(holding.wait(5))
+
+        def stop() -> None:
+            release.set()
+            holder.join(5)
+
+        self.addCleanup(stop)
+        return release
+
+    def limiter(self, spacing: float = 0.001) -> reconciler.ProbeLimiter:
+        limiter = reconciler.ProbeLimiter(per_minute=60 / spacing, in_flight=8)
+        limiter.register(located(("203.0.113.1", "us-east4"), ("203.0.113.2", "us-east4"),
+                                 ("203.0.113.3", "us-east4")))
+        patch = mock.patch.object(reconciler, "_PROBES", limiter)
+        patch.start()
+        self.addCleanup(patch.stop)
+        # A probe a failed assertion left waiting must not outlive the test.
+        self.addCleanup(limiter.close)
+        return limiter
+
+    def test_the_deadlines_leave_the_writes_and_the_start_up_their_time(self) -> None:
+        for geo in (False, True):
+            with self.subTest(geo=geo), mock.patch.object(reconciler, "CANONICAL_GEO", geo):
+                self.assertEqual(reconciler.regional_deadline(1000.0), 1125.0)
+                self.assertEqual(reconciler.regional_write_deadline(1000.0), 1145.0)
+
+    def test_a_probe_waiting_for_its_address_stops_at_its_deadline(self) -> None:
+        limiter = self.limiter()
+        self.held("203.0.113.1")
+        began = time.monotonic()
+        with self.assertRaises(reconciler.ProbeOutOfTime):
+            with limiter.slot("203.0.113.1", deadline=reconciler.balancer._monotonic() + 0.3):
+                self.fail("a busy address gave a second probe its slot")
+        waited = time.monotonic() - began
+        self.assertGreater(waited, 0.25)
+        self.assertLess(waited, 3)
+        self.assertEqual(limiter._waiting, {})
+
+    def test_a_probe_waiting_on_its_regions_pace_stops_at_its_deadline(self) -> None:
+        limiter = self.limiter(spacing=5.0)
+        with limiter.slot("203.0.113.1"):
+            pass
+        began = time.monotonic()
+        with self.assertRaises(reconciler.ProbeOutOfTime):
+            with limiter.slot("203.0.113.2", deadline=reconciler.balancer._monotonic() + 0.3):
+                self.fail("the region's pace was not kept")
+        self.assertLess(time.monotonic() - began, 3)
+
+    def test_a_deadline_does_not_hold_a_probe_back_and_a_past_one_starts_nothing(self) -> None:
+        limiter = self.limiter()
+        began = time.monotonic()
+        with limiter.slot("203.0.113.1", deadline=reconciler.balancer._monotonic() + 60):
+            pass
+        self.assertLess(time.monotonic() - began, 1)
+        with self.assertRaises(reconciler.ProbeOutOfTime):
+            with limiter.slot("203.0.113.2", deadline=reconciler.balancer._monotonic()):
+                self.fail("a probe started after its deadline")
+        # Nor at it, with its start free.
+        with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
+                self.assertRaises(reconciler.ProbeOutOfTime):
+            with limiter.slot("203.0.113.3", deadline=1000.0):
+                self.fail("a probe started at its deadline")
+
+    def test_a_probe_behind_one_that_runs_out_of_time_goes_on(self) -> None:
+        # The first in the region's line waits on its pace and gives up at its
+        # deadline; the next, with none, waits behind it until then, and then
+        # starts at its pace instead of waiting for a wake-up that never comes.
+        limiter = self.limiter(spacing=0.6)
+        with limiter.slot("203.0.113.1"):
+            pass
+        outcomes: list[str] = []
+
+        def first() -> None:
+            try:
+                with limiter.slot("203.0.113.2", deadline=reconciler.balancer._monotonic() + 0.2):
+                    outcomes.append("first started")
+            except reconciler.ProbeOutOfTime:
+                outcomes.append("first out of time")
+
+        def second() -> None:
+            try:
+                with limiter.slot("203.0.113.3"):
+                    outcomes.append("second started")
+            except reconciler.ProbesClosed:
+                outcomes.append("second never started")
+
+        ahead = threading.Thread(target=first)
+        ahead.start()
+        waited = time.monotonic() + 5
+        while not limiter._waiting and time.monotonic() < waited:
+            time.sleep(0.005)
+        behind = threading.Thread(target=second)
+        behind.start()
+        ahead.join(5)
+        behind.join(3)
+        limiter.close()
+        behind.join(5)
+        self.assertEqual(outcomes, ["first out of time", "second started"])
+
+    def test_attest_ends_by_its_deadline(self) -> None:
+        self.limiter()
+        completed = mock.Mock(returncode=0, stdout="", stderr="")
+        full = reconciler.ATTESTATION_TIMEOUT_SECONDS
+        with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
+                mock.patch.object(reconciler.subprocess, "run", return_value=completed) as run:
+            for deadline, timeout in ((1000.5, 0.5), (1010.0, 10.0), (1000.0 + full, full), (5000.0, full),
+                                      (None, full)):
+                with self.subTest(deadline=deadline):
+                    self.assertTrue(reconciler.attest("203.0.113.1", "sha256:release", deadline=deadline))
+                    self.assertEqual(run.call_args.kwargs,
+                                     {"capture_output": True, "text": True, "timeout": timeout})
+
+    def test_attest_cut_short_by_its_deadline_is_no_answer_and_its_own_timeout_a_failure(self) -> None:
+        self.limiter()
+        full = reconciler.ATTESTATION_TIMEOUT_SECONDS
+        with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
+                mock.patch.object(reconciler.subprocess, "run",
+                                  side_effect=subprocess.TimeoutExpired(["verify"], 1.0)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(reconciler.ProbeOutOfTime):
+                reconciler.attest("203.0.113.1", "sha256:release", deadline=1010.0)
+            self.assertEqual(err.getvalue(), "")
+            for deadline in (1000.0 + full, 5000.0, None):
+                with self.subTest(deadline=deadline):
+                    self.assertFalse(reconciler.attest("203.0.113.1", "sha256:release", deadline=deadline))
+        self.assertIn("[probe-error] 203.0.113.1: TimeoutExpired", err.getvalue())
+
+    def test_attest_starts_no_verifier_once_its_deadline_has_passed(self) -> None:
+        handed: list[float | None] = []
+
+        class Free:
+            @contextlib.contextmanager
+            def slot(self, ip: str, cost: int = 1, deadline: float | None = None):
+                handed.append(deadline)
+                yield
+
+        with mock.patch.object(reconciler, "_PROBES", Free()), \
+                mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
+                mock.patch.object(reconciler.subprocess, "run") as run:
+            for deadline in (1000.0, 999.0):
+                with self.subTest(deadline=deadline), self.assertRaises(reconciler.ProbeOutOfTime):
+                    reconciler.attest("203.0.113.1", "sha256:release", deadline=deadline)
+        run.assert_not_called()
+        self.assertEqual(handed, [1000.0, 999.0])
+
+    def regional(self):
+        stack = contextlib.ExitStack()
+        for name, value in (("GCP_ENCLAVE_REGIONS", SERVING), ("GCP_ENCLAVE_PENDING_REGIONS", PENDING),
+                            ("REGIONAL_SUFFIX", "quillrouter.com")):
+            stack.enter_context(mock.patch.object(reconciler, name, value))
+        self.addCleanup(stack.close)
+
+    def test_the_regional_probes_hand_their_deadline_on_and_a_cut_one_answers_none(self) -> None:
+        self.regional()
+        asked: list[tuple[str, str, dict]] = []
+
+        def attest(ip: str, digest: str, host: str, **kwargs: object) -> bool:
+            asked.append((ip, host, kwargs))
+            if ip == EAST:
+                raise reconciler.ProbeOutOfTime(ip)
+            return True
+
+        healthy = [{"name": "central", "region": "us-central1", "ip": CENTRAL},
+                   {"name": "east", "region": "us-east4", "ip": EAST}]
+        with mock.patch.object(reconciler, "attest", side_effect=attest):
+            results = reconciler.probe_regional_instances(healthy, "sha256:release", deadline=1234.0)
+        self.assertEqual([(inst["ip"], host, ok) for inst, host, ok in results],
+                         [(CENTRAL, CENTRAL_REGIONAL[:-1], True), (EAST, EAST_REGIONAL[:-1], None)])
+        self.assertEqual(sorted(asked), [(CENTRAL, CENTRAL_REGIONAL[:-1], {"deadline": 1234.0}),
+                                         (EAST, EAST_REGIONAL[:-1], {"deadline": 1234.0})])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            by_region = reconciler.regional_attested(results)
+        self.assertEqual(by_region, {"us-central1": [CENTRAL]})
+        self.assertIn(f"  [regional late] us-east4       {EAST:15s} {EAST_REGIONAL[:-1]}", err.getvalue())
+
+    def test_a_region_whose_probes_were_not_all_in_keeps_its_name(self) -> None:
+        self.regional()
+        for by_region in ({"us-central1": [CENTRAL], "us-east4": [EAST]}, {"us-central1": [CENTRAL]}):
+            with self.subTest(by_region=by_region), \
+                    mock.patch.object(reconciler, "current_dns_record", return_value=None), \
+                    mock.patch.object(reconciler, "current_dns_ips", return_value=[]), \
+                    mock.patch.object(reconciler, "set_dns_ips") as set_ips, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(reconciler.reconcile_regional(by_region, True, unanswered={"us-east4"}))
+            set_ips.assert_called_once_with(reconciler.REGIONAL_ZONE, CENTRAL_REGIONAL, [CENTRAL])
+            self.assertIn(f"  regional {EAST_REGIONAL}: not reconciled, its probes were not all answered "
+                          "in time; leaving last-good", err.getvalue())
+
+    def test_a_region_whose_turn_comes_after_the_write_deadline_keeps_its_name(self) -> None:
+        self.regional()
+        for clock, written, in_time in (([1149.9, 1150.0], [CENTRAL_REGIONAL], False),
+                                        ([1149.0, 1149.9], [CENTRAL_REGIONAL, EAST_REGIONAL], True)):
+            with self.subTest(clock=clock), \
+                    mock.patch.object(reconciler.balancer, "_monotonic", side_effect=clock), \
+                    mock.patch.object(reconciler, "current_dns_record", return_value=None), \
+                    mock.patch.object(reconciler, "current_dns_ips", return_value=[]), \
+                    mock.patch.object(reconciler, "set_dns_ips") as set_ips, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIs(reconciler.reconcile_regional({"us-central1": [CENTRAL], "us-east4": [EAST]},
+                                                            True, deadline=1150.0), in_time)
+            self.assertEqual([call.args[1] for call in set_ips.call_args_list], written)
+            self.assertEqual(f"  regional {EAST_REGIONAL}: not reconciled, no time was left to write it; "
+                             "leaving last-good" in err.getvalue(), not in_time)
+        # Without a deadline (a direct caller) no clock is read.
+        with mock.patch.object(reconciler.balancer, "_monotonic") as clock, \
+                mock.patch.object(reconciler, "current_dns_record", return_value=None), \
+                mock.patch.object(reconciler, "current_dns_ips", return_value=[]), \
+                mock.patch.object(reconciler, "set_dns_ips"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIs(reconciler.reconcile_regional({"us-east4": [EAST]}, True), True)
+        clock.assert_not_called()
+
+    def test_main_hands_both_deadlines_on_and_a_late_region_keeps_its_name_and_fails_the_pass(self) -> None:
+        real = {name: getattr(reconciler, name) for name in
+                ("derived_deadline", "regional_deadline", "regional_write_deadline",
+                 "probe_regional_instances", "reconcile_regional")}
+        began: dict[str, list[float]] = {"derived_deadline": [], "regional_deadline": [],
+                                         "regional_write_deadline": []}
+        handed: dict[str, object] = {}
+
+        def counted(name: str):
+            def deadline(run_started: float) -> float:
+                began[name].append(run_started)
+                return real[name](run_started)
+            return deadline
+
+        def probe(healthy, digest, **kwargs):
+            handed["probes"] = kwargs.get("deadline")
+            return [(inst, host, None if inst["ip"] == EAST else ok)
+                    for inst, host, ok in real["probe_regional_instances"](healthy, digest, **kwargs)]
+
+        def regional(*args, **kwargs):
+            handed["writes"] = kwargs.get("deadline")
+            handed["unanswered"] = kwargs.get("unanswered")
+            return real["reconcile_regional"](*args, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            for name in began:
+                stack.enter_context(mock.patch.object(reconciler, name, side_effect=counted(name)))
+            stack.enter_context(mock.patch.object(reconciler, "probe_regional_instances", side_effect=probe))
+            stack.enter_context(mock.patch.object(reconciler, "reconcile_regional", side_effect=regional))
+            result = run_reconcile(pending=frozenset())
+        self.assertEqual(result.code, 1, result.log)
+        started = began["derived_deadline"]
+        self.assertEqual(len(started), 1)
+        self.assertEqual(began["regional_deadline"], started)
+        self.assertEqual(began["regional_write_deadline"], started)
+        self.assertEqual(handed, {"probes": real["regional_deadline"](started[0]),
+                                  "writes": real["regional_write_deadline"](started[0]),
+                                  "unanswered": {"us-east4"}})
+        self.assertNotIn(EAST_REGIONAL, result.writes)
+        self.assertEqual(result.writes[CENTRAL_REGIONAL], [CENTRAL])
+        # The canonical name and its mirror, as in every pass.
+        self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
+        self.assertEqual(result.writes["api.quillrouter.com."], [CENTRAL, EAST])
+        self.assertIn(f"  regional {EAST_REGIONAL}: not reconciled, its probes were not all answered in time",
+                      result.log)
+        self.assertNotIn("[FAIL]", result.log)
+
+    def test_a_pass_that_publishes_no_regional_name_runs_out_of_no_time(self) -> None:
+        result = run_reconcile(pending=frozenset(), publish_regional=False)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
+        self.assertFalse([name for name in result.writes if name.startswith("api-")])
+
+    def test_a_late_region_beside_a_failed_membership_exits_1(self) -> None:
+        # A failed membership alone is its own status; with anything else
+        # failed too, the pass exits 1.
+        real_regional = reconciler.reconcile_regional
+        for late, status in ((False, reconciler.MEMBERSHIP_FAILED_STATUS), (True, 1)):
+            def regional(*args, **kwargs):
+                return real_regional(*args, **kwargs) and not late
+
+            with self.subTest(late=late), \
+                    mock.patch.object(reconciler, "reconcile_membership", return_value=False), \
+                    mock.patch.object(reconciler, "reconcile_regional", side_effect=regional):
+                result = run_reconcile(pending=frozenset())
+            self.assertEqual(result.code, status, result.log)
+
+
+BENCH = Path(__file__).with_name("bench_reconcile_pass.py")
+BENCH_SPEC = importlib.util.spec_from_file_location("bench_reconcile_pass", BENCH)
+assert BENCH_SPEC is not None and BENCH_SPEC.loader is not None
+bench = importlib.util.module_from_spec(BENCH_SPEC)
+BENCH_SPEC.loader.exec_module(bench)
+
+
+class HungInstanceTests(unittest.TestCase):
+    """One instance stays up and every attestation of it hangs, after the first
+    round: the bench's hung-vm pass (tools/bench_reconcile_pass.py), the real
+    main() on the production job's measured costs at their 90th percentile,
+    with one instance of each region replaced. The six passes run side by
+    side, each in its own process."""
+
+    SIZES = (2, 8)
+    MODES = ("off", "mixed", "only")
+    # Real seconds a bench second: a pass takes about fifteen.
+    SCALE = "0.1"
+
+    def test_a_hung_instance_cannot_hold_the_pass_past_the_jobs_timeout(self) -> None:
+        runs = {}
+        for mode in self.MODES:
+            for per_region in self.SIZES:
+                runs[mode, per_region] = subprocess.Popen(
+                    [sys.executable, str(BENCH), "--cpus", "4", "--per-region", str(per_region),
+                     "--spread", "p90", "--mode", mode, "--fault", "hung-vm", "--passes", "changing",
+                     "--scale", self.SCALE, "--json"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            outputs = {key: run.communicate(timeout=600) for key, run in runs.items()}
+        finally:
+            for run in runs.values():
+                if run.poll() is None:
+                    run.kill()
+                    run.wait()
+        for (mode, per_region), (out, err) in outputs.items():
+            with self.subTest(mode=mode, instances=4 * per_region):
+                self.assertTrue(out.strip(), err)
+                self.assert_hung_pass(json.loads(out.splitlines()[-1]), mode, per_region)
+
+    def assert_hung_pass(self, result: dict, mode: str, per_region: int) -> None:
+        fleet = bench.instances(per_region, replaced=True)
+        address = {row["name"]: row["networkInterfaces"][0]["accessConfigs"][0]["natIP"] for row in fleet}
+        everyone = sorted(address.values())
+        by_region: dict[str, list[str]] = {}
+        for row in fleet:
+            by_region.setdefault(row["zone"].split("/")[-1][:-2], []).append(address[row["name"]])
+        before, after, hung = result["records_before"], result["records_after"], result["faulty"]
+        # The pass ends inside the job's timeout, start-up included, its
+        # membership by its deadline, with the lease released; it fails.
+        self.assertEqual(result["code"], 1)
+        self.assertLessEqual(result["end"] + bench.STARTUP_P99, bench.JOB_SECONDS)
+        self.assertLessEqual(result["membership_end"], bench.MEMBERSHIP_ENDS_BY)
+        self.assertEqual(result["lease_state"], "cooldown")
+        self.assertEqual((result["fail_lines"], result["unexpected"], result["unverified"]), ([], [], []))
+        self.assertTrue(result["ok"])
+        # The membership records, the canonical name and its mirror, as in a
+        # pass without the hung instance: it attested in the first round.
+        canonical = {"off": everyone, "mixed": sorted([*everyone, bench.BALANCER_ADDRESS]),
+                     "only": [bench.BALANCER_ADDRESS]}[mode]
+        for name in sorted(MEMBERSHIP_NAMES):
+            self.assertEqual(after[name], everyone, name)
+        for name in ("api.trustedrouter.com.", "api.quillrouter.com."):
+            self.assertEqual(after[name], canonical, name)
+        # The policy names wait on the hung instance until their deadline and
+        # keep what they hold; a derived name written without it holds none
+        # but the fleet's.
+        regional = {f"api-{region}.quillrouter.com.": region for region in by_region}
+        derived = set(after) - set(regional) - MEMBERSHIP_NAMES - {"api.trustedrouter.com.", "api.quillrouter.com."}
+        self.assertTrue(derived)
+        for name in sorted(derived):
+            if ".confidential." in name and "nytokenexchange" not in name or ".trusted." in name:
+                self.assertEqual(after[name], before[name], name)
+            elif after[name] != before.get(name):
+                self.assertNotIn(hung, after[name], name)
+                self.assertLessEqual(set(after[name]), {*everyone, bench.BALANCER_ADDRESS}, name)
+        # The hung instance's region runs out of time and keeps its name, as
+        # does every region the pass names; any other is the region's fleet.
+        east = "api-us-east4.quillrouter.com."
+        self.assertIn(east, result["late_regional"])
+        for name, region in regional.items():
+            if name in result["late_regional"]:
+                self.assertEqual(after[name], before[name], name)
+            else:
+                self.assertEqual(after[name], sorted(by_region[region]), name)
 
 
 class RunEndTests(unittest.TestCase):
