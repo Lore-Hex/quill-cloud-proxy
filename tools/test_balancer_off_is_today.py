@@ -769,7 +769,10 @@ class AutoscaledGroups(unittest.TestCase):
         self.assertIn("is autoscaled: it keeps its size of 6", result.stderr)
 
     def test_a_grown_group_rolls_with_a_surge_of_half_of_it_per_zone(self) -> None:
-        for size, zones, surge in ((2, 2, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6)):
+        # Up to the autoscalers' ceiling (quill-router infra/gateway_autoscalers.tf,
+        # 16), in two zones (us-west1) and three (the other groups).
+        for size, zones, surge in ((2, 2, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6),
+                                   (16, 2, 16), (16, 3, 24)):
             harness = Harness(self, autoscaler="OFF", size=size,
                               zones=[f"{REGION}-{letter}" for letter in "abc"[:zones]])
             result = deploy_mig_block(harness)

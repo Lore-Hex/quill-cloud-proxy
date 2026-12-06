@@ -2,14 +2,15 @@
 # Hold a gateway group's autoscaler still while the group is drained, rolled,
 # recovered or relieved, and let it go afterwards.
 #
-# No gateway group has an autoscaler today. On a group with none every command
-# here reads the group once and changes nothing, so the rollout that calls
-# them is the rollout it was before this script existed.
+# Every gateway group has an autoscaler (quill-router infra/gateway_autoscalers.tf).
+# On a group with none, as after the stockout workflow detached it, every
+# command here reads the group once and changes nothing.
 #
 # The autoscaler's policy (size bounds, target, initialization period) is not
-# set here: it would be quill-router's Terraform (the design note there,
-# docs/design/gateway-load-balancer.md, step 5). This script owns one thing,
-# the autoscaler's MODE, which Terraform is to leave alone:
+# set here: it is quill-router's Terraform (the design note there,
+# docs/design/gateway-load-balancer.md, step 5, and its "The ceiling" for the
+# size bounds). This script owns one thing, the autoscaler's MODE, which
+# Terraform leaves alone:
 #
 #   suspend  Mode OFF, which freezes the group's size. Callers run it before a
 #            region is drained or its template changes: every instance in the

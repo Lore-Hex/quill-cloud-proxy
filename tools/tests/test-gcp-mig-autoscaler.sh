@@ -119,7 +119,7 @@ state="${tmp}/state.json"
 gcloud_log="${tmp}/gcloud.log"
 export GCLOUD_STATE="${state}" GCLOUD_LOG="${gcloud_log}"
 # A policy as quill-router's Terraform would declare it. Only its mode is ours.
-policy='{"minNumReplicas": 2, "maxNumReplicas": 8, "coolDownPeriodSec": 480, "cpuUtilization": {"utilizationTarget": 0.6}'
+policy='{"minNumReplicas": 2, "maxNumReplicas": 16, "coolDownPeriodSec": 480, "cpuUtilization": {"utilizationTarget": 0.6}'
 
 # set_state <autoscaler mode|none> [setting payload] [faults JSON]
 set_state() {
@@ -218,7 +218,7 @@ expect_mutations 0 "suspend (second run)"
 run_autoscaler mode
 [ "$(cat "${tmp}/out")" = OFF ] || fail "mode printed '$(cat "${tmp}/out")', want OFF"
 # The policy is not ours: nothing but the mode moved.
-expect_state 'mig["autoscaler"]["policy"]["maxNumReplicas"]' 8
+expect_state 'mig["autoscaler"]["policy"]["maxNumReplicas"]' 16
 expect_state 'mig["targetSize"]' 4
 
 set_state ON
