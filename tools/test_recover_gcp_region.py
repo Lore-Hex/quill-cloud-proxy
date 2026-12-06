@@ -172,33 +172,42 @@ class RecoverGCPRegionTests(unittest.TestCase):
         self.assertLess(commands.index("--clear-drain-region europe-west4"),
                         commands.rindex("sync-route53-api-aliases.py --apply"))
 
-    def test_run_by_hand_its_passes_hand_their_copies_a_private_membership(self) -> None:
-        # No workflow's RUNNER_TEMP and no QUILL_MEMBERSHIP_FILE: under
-        # `only` a copy would otherwise refuse the canonical record.
-        for verify_fails in (False, True):
-            with self.subTest(verify_fails=verify_fails):
-                handovers: list[str] = []
-                completed, _ = self.run_recovery(
-                    fail_verify=verify_fails, handovers=handovers,
-                    environment={"RUNNER_TEMP": None, "QUILL_MEMBERSHIP_FILE": None})
-                self.assertEqual(completed.returncode != 0, verify_fails, completed.stderr)
-                files = {line.split()[1] for line in handovers}
-                self.assertEqual(len(files), 1, handovers)
-                (path,) = files
-                self.assertTrue(path.endswith("/membership.json"), path)
-                self.assertTrue(all(line.endswith(" present") for line in handovers), handovers)
-                self.assertTrue(any(line.startswith("copy ") for line in handovers), handovers)
-                # Removed on the way out, whether the recovery succeeded or not.
-                self.assertFalse(Path(path).parent.exists())
-        # In a workflow job nothing is made: the job's own file is used.
-        handovers = []
-        completed, _ = self.run_recovery(handovers=handovers)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual({line.split()[1] for line in handovers}, {"<unset>"})
+    def test_every_pass_hands_its_copy_a_file_new_for_it(self) -> None:
+        # Run by hand (no RUNNER_TEMP, no QUILL_MEMBERSHIP_FILE) or in a
+        # workflow job: each pass that a copy follows hands over in a file
+        # in a folder made for that pass, which the copy right after it
+        # reads, and which is removed after the copy, whether the recovery
+        # succeeded or not. A file an earlier pass left can then never stand
+        # for a later pass that failed.
+        for environment in ({"RUNNER_TEMP": None, "QUILL_MEMBERSHIP_FILE": None}, {}):
+            for verify_fails in (False, True):
+                with self.subTest(by_hand=bool(environment), verify_fails=verify_fails):
+                    handovers: list[str] = []
+                    completed, _ = self.run_recovery(
+                        fail_verify=verify_fails, handovers=handovers, environment=environment)
+                    self.assertEqual(completed.returncode != 0, verify_fails, completed.stderr)
+                    copies = [index for index, line in enumerate(handovers) if line.startswith("copy ")]
+                    self.assertTrue(copies, handovers)
+                    paths = []
+                    for index in copies:
+                        path = handovers[index].split()[1]
+                        self.assertEqual(handovers[index], f"copy {path} present")
+                        self.assertEqual(handovers[index - 1], f"pass {path} present")
+                        self.assertTrue(path.endswith("/handover.json"), path)
+                        self.assertFalse(Path(path).parent.exists(), path)
+                        paths.append(path)
+                    self.assertEqual(len(set(paths)), len(paths), handovers)
+                    # A pass no copy follows is handed no file, and hands
+                    # nothing over.
+                    for index, line in enumerate(handovers):
+                        if line.startswith("pass ") and index + 1 not in copies:
+                            self.assertTrue(line.startswith("pass <unset>"), handovers)
 
     def test_in_a_wave_a_pass_and_the_copy_after_it_hold_the_lock_together(self) -> None:
-        # One handover file for the whole wave: a peer's pass between this
-        # pass and its copy would replace the membership the copy takes.
+        # A peer's pass between this pass and its copy would change the
+        # records the copy reads: each pass hands over in a file of its own,
+        # and the copy takes only what both its pass published and the
+        # record still holds, but the two still hold the lock together.
         with tempfile.TemporaryDirectory() as wave:
             for verify_fails in (False, True):
                 with self.subTest(verify_fails=verify_fails):

@@ -195,8 +195,11 @@ trap "trap '' TERM INT PIPE; exit 143" TERM
 # A pass that fails does not fail the roll, as it never has (every caller
 # runs this through rollout_step or `|| true`); only the copy after it can
 # (enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns_going_on).
+# `draining`, right after the drain: there a copy that left any backup name
+# as it was fails the roll too, before the region is touched.
 reconcile_dns() {
   local lock="${lock_dir}/dns-reconcile.lock"
+  local mode="${1-}"
   (
     flock 9
     QUILL_RECONCILE_APPLY=1 \
@@ -206,7 +209,7 @@ reconcile_dns() {
     QUILL_REGIONAL_ZONE=quillrouter-com \
     QUILL_REGIONAL_SUFFIX=quillrouter.com \
     QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS="${QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS:-}" \
-      reconcile_and_copy_backup_dns_going_on
+      reconcile_and_copy_backup_dns_going_on "${mode}"
   ) 9>"${lock}"
 }
 
@@ -303,7 +306,7 @@ echo "draining ${region} from canonical API DNS"
 record_state started
 drain_started=1
 rollout_step update_drain set "${region}" rollout
-rollout_step reconcile_dns
+rollout_step reconcile_dns draining
 rollout_step interruptible bash tools/wait-canonical-drained.sh "${region}"
 rollout_step bash tools/deploy-gcp-mig.sh "${region}"
 rollout_step wait_region_stable_with_dns_refresh "${mig}" "${region}"

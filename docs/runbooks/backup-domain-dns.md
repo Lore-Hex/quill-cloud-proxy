@@ -17,9 +17,26 @@ already-gated set into these Route53 records:
 | `api.uptimerouter.com` | `Z00893363GIOMU7Z8647K` |
 
 The copy runs after every deploy-time drain/re-add and every five-minute health
-reconcile. It requires at least two public IPv4 addresses. On any discovery or
-validation failure it leaves Route53 unchanged, preserving the last-good set,
-except that the balancer's address leaves every backup name (below).
+reconcile. It requires at least two public IPv4 addresses. On a discovery or
+validation failure of a source it leaves that source's backup names
+unchanged, preserving their last-good set, except that the balancer's address
+leaves every backup name (below).
+
+The copy copies only what the reconcile pass run just before it, in the
+same job, handed over: from each source record, the addresses that pass
+published there (or found there already) and that the record still holds,
+under the drains it published them under. A record the pass did not publish
+is not copied, and its backup names keep their last-good set: the canonical
+record below the floor, or every record after a pass that failed before it
+got to them. The pass hands this over in a file (`QUILL_MEMBERSHIP_FILE`)
+that every caller makes new for each pass, in a private directory it
+removes after the copy (`new_pass_handover` in
+`tools/enclave-rollout-drain-lib.sh`), so a copy never reads what an earlier
+pass wrote. The copy takes it only if it is a plain file of the runner's own
+that no one else can write, not a link, at most 64 KiB and at most ten
+minutes old. A copy run on its own, with no pass before it in the same call,
+refuses every source and fails; by hand, run both through the library
+([gateway-balancer.md](./gateway-balancer.md), "The way back").
 
 The backup names never carry the gateway load balancer's address, in any
 setting. The reconciler has a setting, `off` by default, that can publish it
@@ -29,34 +46,28 @@ included (a canonical record can still hold the address after the way back),
 the copy reads the balancer's address by resource name, never prints it, and
 leaves it out: a source that holds it beside instance addresses is copied
 without it and must still hold two. A source that is the balancer's address
-alone (`only`) is replaced by the attested membership that the reconcile
-pass run just before the copy, in the same job, handed over: the instances
-that attested in that pass, less drained, pending and excluded regions and
-instances their group is removing. A pass writes it only with the setting
-on, once it has published the canonical record above the floor and has
-confirmed that no instance in it is being removed (every group read, every
-instance in a group of the inventory), to
-`QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`; it removes it
-first thing, so a pass that fails or stops below the floor hands over
-nothing. The copy takes it only if it is a plain file of the runner's own
-that no one else can write, not a link and at most 64 KiB, at most ten
-minutes old, holding at least two
-addresses, and computed under the drains that are still the drains.
-Otherwise the source is refused: the backup names keep their
-last-good set and the run fails. No older list of addresses stands in (the
-per-region records can hold instances that no longer attest). So a client of
-a backup domain reaches the attested instances without the balancer, which
-is what the backup domains are for. Any other single address is still
-refused. If the balancer's address cannot be read, the ordinary source is
-refused, since any of its addresses could be the balancer's. To run the
-copy by hand under `only`, run a pass first with the same
-`QUILL_MEMBERSHIP_FILE=<a file of your own>` in front of both.
+alone (`only`) is replaced by the attested membership the same pass handed
+over with the setting on: the instances that attested in that pass, outside
+drained, pending and excluded regions, that their own group lists as staying
+(current action `NONE`, `VERIFYING` or `REFRESHING`), each confirmed by name,
+and at least two of them. Otherwise that source is not copied, and its
+backup names keep their last-good set. No older list of addresses stands in
+(the per-region records can hold instances that no longer attest). So a
+client of a backup domain reaches the attested instances without the
+balancer, which is what the backup domains are for. Any other single address
+is still refused. If the balancer's address cannot be read, the ordinary
+source is refused, since any of its addresses could be the balancer's.
 
-Every copy carries the drains it was made under: for the attested
-membership, those the pass computed it under; for a source record, policy
-names included, those read right before it. The copy reads the drains again
-before every write and stops if they changed or cannot be read, so a drain
-set while it runs is not undone by a copy made before it.
+Every copy carries the drains its source was published under: those the
+pass pinned while it published that record (policy names included), or
+computed the attested membership under, never drains read later. The copy
+reads the drains again before every write and stops if they changed or
+cannot be read, so a drain set after the pass is not undone by a copy of
+what it published before it.
+
+Every source and every backup name is copied on its own: one that is
+refused or fails does not keep the others from being copied, the policy
+names above all.
 
 The balancer's address also leaves a backup name when nothing else is
 copied. The full copy runs only after a reconcile pass that succeeds, and a
@@ -68,15 +79,18 @@ balancer's address out of every backup name that holds it, keeping the
 name's other addresses. A name that is the balancer's address alone gets the
 attested membership on the same terms, or is left and the run fails; a
 policy name (confidential, trusted) is never given it. The ordinary copy
-does the same, for every backup name, when it refuses any source or stops
-part way. Every rollout step, recovery and stockout step that copies after a
-pass does the same through one shared library; a secondary roll goes on with
-the copy after a failed pass, as it always has, and the copy follows the
-withdrawal itself. A copy that stopped only because no current attested
-membership could take the balancer's place, after the withdrawal reached
-every backup name, exits 4: a secondary roll warns and goes on, and every
-other caller fails as for any failed copy. See [gateway-balancer.md](./gateway-balancer.md), "Below
-the floor".
+does the same, for every backup name, when any source was not copied or any
+name not updated, or it was cancelled part way. Every rollout step, recovery
+and stockout step that copies after a pass does the same through one shared
+library; a secondary roll goes on with the copy after a failed pass, as it
+always has, and the copy follows the withdrawal itself. A copy whose only
+sources not copied were ones the pass published nothing current in, or no
+membership for, with every other source copied, the withdrawal through
+every backup name and no certificate delegation failed, exits 4: a
+secondary roll warns and goes on, except right after it drains its region,
+where it stops before the region is touched, and every other caller fails
+as for any failed copy. See [gateway-balancer.md](./gateway-balancer.md),
+"Below the floor".
 
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates
 are issued and private keys remain inside Confidential Space.

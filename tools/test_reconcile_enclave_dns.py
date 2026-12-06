@@ -178,8 +178,8 @@ class ConfidentialDNSPolicyTests(unittest.TestCase):
         self.assertIn("_acme-challenge.api-confidential-quillrouter.trustedrouter.com.", command)
 
     def test_confidential_dns_failures_do_not_skip_ordinary_updates(self) -> None:
-        fleet = [{"ip": "34.1.1.1", "name": "one", "region": "us-central1"},
-                 {"ip": "34.1.1.2", "name": "two", "region": "us-east4"}]
+        fleet = [{"ip": "100.64.1.1", "name": "one", "region": "us-central1"},
+                 {"ip": "100.64.1.2", "name": "two", "region": "us-east4"}]
         for operation in ("provision_confidential_challenge_delegation", "reconcile_confidential"):
             with (
                 self.subTest(operation=operation),
@@ -198,7 +198,8 @@ class ConfidentialDNSPolicyTests(unittest.TestCase):
             ):
                 self.assertEqual(reconciler._main_unlocked(), 1)
                 publish.assert_any_call(reconciler.DNS_ZONE, reconciler.RECORD,
-                                        ["34.1.1.1", "34.1.1.2"], apply=True, label="canonical", current_ips=[])
+                                        ["100.64.1.1", "100.64.1.2"], apply=True, label="canonical", current_ips=[],
+                                        floor_fallback=False)
 
     def test_zero_qualified_instances_removes_unsafe_records(self) -> None:
         with (
@@ -2208,14 +2209,21 @@ class GeoReaderTests(unittest.TestCase):
         sync = self.load_script("sync-route53-api-aliases")
         for shape in (GeoCanonicalTests.flat, GeoCanonicalTests.geo_record, self.legacy_geo):
             row = shape(sync.SOURCE_RECORD)
-            # Route53 additionally requires public (not documentation) IPv4.
-            row = json.loads(json.dumps(row).replace(CENTRAL, "34.1.1.1").replace(EAST, "34.2.2.2"))
+            # Route53 additionally refuses what `ipaddress` calls private, the
+            # documentation ranges included: the shared address space of RFC
+            # 6598 is reserved, and not.
+            row = json.loads(json.dumps(row).replace(CENTRAL, "100.64.2.1").replace(EAST, "100.64.2.2"))
             # The gateway balancer's address is read in every setting and left
-            # out of the copy; here it is in no record.
+            # out of the copy; here it is in no record. The copy copies what
+            # the pass before it published, as that pass handed it over.
             sync._VIEW.clear()
-            with mock.patch.object(sync, "run_json", side_effect=lambda command: (
-                    {"address": "100.64.0.9"} if "addresses" in command else [row])):
-                self.assertEqual(sync.source_ips(), ["34.1.1.1", "34.2.2.2"])
+            with tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": f"{directory}/handover.json"}), \
+                    mock.patch.object(sync, "run_json", side_effect=lambda command: (
+                        {"address": "100.64.0.9"} if "addresses" in command else [row])):
+                sync.balancer.write_membership(None, [], published={
+                    (sync.SOURCE_ZONE, sync.SOURCE_RECORD): ["100.64.2.1", "100.64.2.2"]})
+                self.assertEqual(sync.source_ips(), ["100.64.2.1", "100.64.2.2"])
 
     def test_unknown_or_malformed_policies_fail_closed(self):
         invalid_targets = [{"externalEndpoints": "34.1.1.1"}, {"internalLoadBalancers": []},

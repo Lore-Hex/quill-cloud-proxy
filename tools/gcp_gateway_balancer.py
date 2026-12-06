@@ -11,9 +11,11 @@ it. With `off` no name points at the balancer and nothing here is called by a
 reconcile pass.
 
 This module holds every read of the balancer (its health check included), the
-one read of the gateway groups a pass needs beside it (which instances a group is removing), the two
-probes of its path, and the one change the tooling makes to it (a backend's
-capacity). Standard library only: the reconciler's image carries it
+one read of the gateway groups a pass needs beside it (what each group is
+doing to each of its instances), the two probes of its path, the one change
+the tooling makes to it (a backend's capacity), and the file a reconcile pass
+hands the Route 53 copy after it. Standard library only, beside
+cloud_dns_records of this directory: the reconciler's image carries both
 (tools/Dockerfile.reconciler).
 
 THE ADDRESS IS NEVER PRINTED. It is read at run time by resource name and
@@ -41,7 +43,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Iterable, NamedTuple
+from typing import Iterable, Mapping, NamedTuple
+
+from cloud_dns_records import record_ips
 
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
 ADDRESS = "tr-gateway-lb"
@@ -64,7 +68,11 @@ STATE_RECORD = "_rollout-drain.api.trustedrouter.com."
 # (reconcile-enclave-dns.py RECORD and CANONICAL_MIRRORS with the same
 # QUILL_API_HOST): where a pass can have left the balancer's address.
 CANONICAL_RECORDS = (("trustedrouter-com", "api.trustedrouter.com."),
-                     ("quillrouter-com", "api.quillrouter.com."))
+                     ("quillrouter-com", "api.quillrouter.com."),
+                     # The plain NYTE name takes the balancer's address under
+                     # `mixed` and `only` too (reconcile_nyte), and a pass can
+                     # fail to take it out after the way back.
+                     ("exchange-nytokenexchange-com", "api.nytokenexchange.com."))
 MODES = ("off", "mixed", "only")
 PUBLISHED_VERSION = "v3"
 # The gateway requires and reads the balancer's PROXY line from this commit on
@@ -108,6 +116,14 @@ READINESS_RESPONSE = "ready"
 # or with draining 0 removes it at once), and it is about to stop answering
 # on its own address, or to stop being a gateway the group answers for.
 LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING"})
+# The actions under which an instance stays in its group on its own address:
+# none, the check of a new instance, and a change of its configuration made
+# without stopping it. An instance that attested is a member that stands in
+# for the balancer, or survives below the floor, only if its group lists it
+# under one of these: one the group restarts, recreates, stops or suspends is
+# about to stop answering, and one it no longer lists at all may already be
+# gone.
+STAYING_ACTIONS = frozenset({"NONE", "VERIFYING", "REFRESHING"})
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REDACTED = "<balancer>"
 
@@ -219,7 +235,10 @@ def current_mode() -> str:
     values: list[str] = []
     for row in rows:
         if isinstance(row, dict) and row.get("name") == STATE_RECORD and row.get("type") == "TXT":
-            values = [str(value) for value in row.get("rrdatas", [])]
+            rrdatas = row.get("rrdatas")
+            if not isinstance(rrdatas, list):
+                raise Unreadable("the drain record has no list of values")
+            values += [str(value) for value in rrdatas]
     if not values:
         return "off"
     if len(values) != 1:
@@ -230,41 +249,64 @@ def current_mode() -> str:
         raise Unreadable(str(exc)) from exc
 
 
-# The attested membership, handed to the Route 53 copy ----------------------
+# What a pass handed to the Route 53 copy -----------------------------------
 #
 # The copy (tools/sync-route53-api-aliases.py) has no verifier of its own, and
-# under `only` the canonical record is the balancer's address alone, which a
-# backup name never holds. What the backup names get instead is what the
-# reconcile pass run before the copy, in the same job, found in that pass:
-# the canonical instances (running, attested, not in an excluded or drained
-# region, and not being removed by their group), handed over in this file.
-# A pass removes it before it reads anything, and writes it, with the
-# setting on (where the instances a group is removing are known), only once
-# it has published the canonical record above the floor; so a pass that
-# fails before that, or stops below the floor, leaves none. The copy takes
-# it only while it is fresh and the drains it was computed under are still
-# the drains (read_membership, and the copy's own check before each write).
+# reads no drains of its own for what it copies: what it copies is bound to
+# the drains it was published under. The reconcile pass run before the copy,
+# in the same job, writes this file (write_membership): the drains it
+# computed every record under (the snapshot it pinned), what it published,
+# or found already published, in each record it reconciled (`published`), and
+# with the setting on the attested membership (`addresses`) that a backup
+# name copied from a record that is the balancer's address alone gets
+# instead: the canonical instances (running, attested, not in an excluded or
+# drained region) that their group lists as staying (STAYING_ACTIONS). The
+# copy copies from a source record only what this pass published in it, and
+# only while the drains are still the ones it was published under.
+#
+# Every caller names a new file for every pass (QUILL_MEMBERSHIP_FILE, made
+# by tools/enclave-rollout-drain-lib.sh, new_pass_handover), so a copy never
+# reads what an earlier pass wrote: not even a file that pass could not
+# remove. A pass also removes the file before it reads anything, and writes
+# it once its records are published, below the floor included; a pass that
+# fails before that, or whose drains changed under it, leaves none.
 
-MEMBERSHIP_VERSION = 1
+MEMBERSHIP_VERSION = 2
 MEMBERSHIP_MAX_AGE_SECONDS = 600.0
 # Some hundreds of addresses at most; anything larger is not one.
 MEMBERSHIP_MAX_BYTES = 65536
 
 
 class Membership(NamedTuple):
-    addresses: list[str]
+    # The attested membership that stands in for the balancer's address, or
+    # None when the pass handed over none (the setting off, or too few
+    # instances confirmed as staying).
+    addresses: list[str] | None
     drained: frozenset[str]
+    # (zone, record, addresses): what the pass published in each record it
+    # reconciled, under `drained`. A record it did not reconcile is absent.
+    published: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+
+    def published_in(self, zone: str, record: str) -> frozenset[str] | None:
+        """What the pass published in `record`, or None if it did not reconcile it."""
+        for found_zone, found_record, addresses in self.published:
+            if (found_zone, found_record) == (zone, record):
+                return frozenset(addresses)
+        return None
+
+
+class MembershipAbsent(ValueError):
+    """No pass in this job handed anything over that is still current: there
+    is no file, or it is older than MEMBERSHIP_MAX_AGE_SECONDS. Every other
+    refusal of a file is a ValueError of its own: something is wrong."""
 
 
 def membership_file() -> Path | None:
-    """QUILL_MEMBERSHIP_FILE, or a file in the workflow job's own RUNNER_TEMP;
-    None outside a workflow run when the variable is not set (nothing is
-    handed over then)."""
+    """QUILL_MEMBERSHIP_FILE: a file of the caller's own, new for each pass.
+    None when it is not set: nothing is handed over then, and a copy has
+    nothing to copy."""
     explicit = os.environ.get("QUILL_MEMBERSHIP_FILE", "").strip()
-    if explicit:
-        return Path(explicit)
-    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
-    return Path(runner_temp) / "quill-canonical-membership.json" if runner_temp else None
+    return Path(explicit) if explicit else None
 
 
 def clear_membership() -> None:
@@ -273,7 +315,13 @@ def clear_membership() -> None:
         path.unlink(missing_ok=True)
 
 
-def write_membership(addresses: Iterable[str], drained: Iterable[str], *, now: float | None = None) -> None:
+def write_membership(
+    addresses: Iterable[str] | None,
+    drained: Iterable[str],
+    *,
+    published: Mapping[tuple[str, str], Iterable[str]] | None = None,
+    now: float | None = None,
+) -> None:
     path = membership_file()
     if path is None:
         return
@@ -281,7 +329,11 @@ def write_membership(addresses: Iterable[str], drained: Iterable[str], *, now: f
         "version": MEMBERSHIP_VERSION,
         "written_at": time.time() if now is None else now,
         "drained": sorted(drained),
-        "addresses": sorted(addresses),
+        "published": [
+            {"zone": zone, "record": record, "addresses": sorted(set(values))}
+            for (zone, record), values in sorted((published or {}).items())
+        ],
+        "addresses": None if addresses is None else sorted(addresses),
     }
     # A new file of this process's own (mkstemp: created exclusively, mode
     # 0600, never through a link someone left), renamed over the old one.
@@ -297,14 +349,19 @@ def write_membership(addresses: Iterable[str], drained: Iterable[str], *, now: f
         raise
 
 
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 def read_membership(*, now: float | None = None) -> Membership:
-    """The membership a reconcile pass handed over. Raises ValueError, saying
-    why, for anything but a fresh, well-formed file of this user's that no
+    """What a reconcile pass handed over. Raises MembershipAbsent when there is
+    nothing current (no file, or one too old), and ValueError, saying why,
+    for anything else but a fresh, well-formed file of this user's that no
     other user can write. Says nothing of the addresses it holds."""
     path = membership_file()
     if path is None:
-        raise ValueError("no membership file is configured (QUILL_MEMBERSHIP_FILE, or RUNNER_TEMP in a "
-                         "workflow run)")
+        raise ValueError("no handover file is configured (QUILL_MEMBERSHIP_FILE); a copy runs only "
+                         "after a pass that hands over to it (enclave-rollout-drain-lib.sh)")
     try:
         found = os.lstat(path)
         if stat.S_ISLNK(found.st_mode):
@@ -316,21 +373,20 @@ def read_membership(*, now: float | None = None) -> Membership:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(descriptor, "rb") as handle:
             status = os.fstat(handle.fileno())
-            if not stat.S_ISREG(status.st_mode):
-                raise ValueError("the attested membership file is not a plain file")
+            # Before a byte is read: whose it is, and who else can write it.
+            if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+                raise ValueError("the attested membership file is not a plain file of this user's that "
+                                 "no one else can write")
             raw = handle.read(MEMBERSHIP_MAX_BYTES + 1)
         if len(raw) > MEMBERSHIP_MAX_BYTES:
             raise ValueError(f"the attested membership is larger than {MEMBERSHIP_MAX_BYTES} bytes")
         text = raw.decode("utf-8")
     except FileNotFoundError:
-        raise ValueError("no reconcile pass in this job handed over its attested membership "
-                         "(it failed, stopped below the floor, ran with the setting off, or did "
-                         "not run)") from None
+        raise MembershipAbsent("no reconcile pass in this job handed anything over (it failed before "
+                               "its records were published, its drains changed under it, or it did "
+                               "not run)") from None
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"the attested membership could not be read ({type(exc).__name__})") from None
-    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
-        raise ValueError("the attested membership file is not a plain file of this user's that "
-                         "no one else can write")
     try:
         document = json.loads(text)
     except ValueError:
@@ -342,14 +398,25 @@ def read_membership(*, now: float | None = None) -> Membership:
     if isinstance(written, bool) or not isinstance(written, (int, float)):
         raise ValueError("the attested membership has no time")
     age = (time.time() if now is None else now) - float(written)
-    if not -60.0 <= age <= MEMBERSHIP_MAX_AGE_SECONDS:
-        raise ValueError(f"the attested membership is {age:.0f} s old (at most "
-                         f"{MEMBERSHIP_MAX_AGE_SECONDS:.0f} s)")
-    addresses, drained = document.get("addresses"), document.get("drained")
-    if not (isinstance(addresses, list) and all(isinstance(item, str) for item in addresses)
-            and isinstance(drained, list) and all(isinstance(item, str) for item in drained)):
+    if age < -60.0:
+        raise ValueError(f"the attested membership is {age:.0f} s old: written after now")
+    if age > MEMBERSHIP_MAX_AGE_SECONDS:
+        raise MembershipAbsent(f"the attested membership is {age:.0f} s old (at most "
+                               f"{MEMBERSHIP_MAX_AGE_SECONDS:.0f} s)")
+    addresses, drained, listed = document.get("addresses"), document.get("drained"), document.get("published")
+    if not ((addresses is None or (_strings(addresses) and addresses)) and _strings(drained)
+            and isinstance(listed, list)):
         raise ValueError("the attested membership cannot be understood")
-    return Membership(list(addresses), frozenset(drained))
+    published: list[tuple[str, str, tuple[str, ...]]] = []
+    for entry in listed:
+        if not (isinstance(entry, dict) and set(entry) == {"zone", "record", "addresses"}
+                and isinstance(entry["zone"], str) and isinstance(entry["record"], str)
+                and _strings(entry["addresses"])):
+            raise ValueError("the attested membership cannot be understood")
+        published.append((entry["zone"], entry["record"], tuple(entry["addresses"])))
+    if len({(zone, record) for zone, record, _ in published}) != len(published):
+        raise ValueError("the attested membership names a record twice")
+    return Membership(None if addresses is None else list(addresses), frozenset(drained), tuple(published))
 
 
 # Reads -------------------------------------------------------------------
@@ -374,37 +441,25 @@ def address() -> str:
                  f"address resource {ADDRESS}")
 
 
-def _rrdatas(value: object) -> list[str]:
-    """Every value of every `rrdatas` list in a record set, its routing policy's included."""
-    if isinstance(value, list):
-        return [item for inner in value for item in _rrdatas(inner)]
-    if not isinstance(value, dict):
-        return []
-    found: list[str] = []
-    for key, inner in value.items():
-        if key == "rrdatas" and isinstance(inner, list):
-            found += [str(item).strip() for item in inner]
-        else:
-            found += _rrdatas(inner)
-    return found
-
-
 def records_holding(address_value: str, records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS) -> list[str]:
     """The records of `records` (zone, name) whose A record holds `address_value`.
 
-    Raises Unreadable if one cannot be read. Never print `address_value`.
+    Raises Unreadable if one cannot be read or understood: an empty answer
+    is not an absent record. Never print `address_value`.
     """
     held: list[str] = []
     for zone, record in records:
         rows = gcloud_json(["dns", "record-sets", "list", "--zone", zone, "--name", record, "--type", "A"])
-        if rows is None:
-            rows = []
         if not isinstance(rows, list):
             raise Unreadable(f"the A record {record} could not be listed")
         for row in rows:
-            if isinstance(row, dict) and row.get("name") == record and row.get("type") == "A" \
-                    and address_value in _rrdatas(row):
-                held.append(record)
+            if isinstance(row, dict) and row.get("name") == record and row.get("type") == "A":
+                try:
+                    values = record_ips(row)
+                except ValueError as exc:
+                    raise Unreadable(f"the A record {record} cannot be understood ({exc})") from None
+                if address_value in [value.strip() for value in values]:
+                    held.append(record)
     return held
 
 
@@ -456,8 +511,6 @@ def health() -> dict[str, list[tuple[str, str]]]:
     listed = gcloud_json(
         ["compute", "backend-services", "get-health", BACKEND_SERVICE, "--global"]
     )
-    if listed is None:
-        listed = []
     if not isinstance(listed, list):
         raise Unreadable("the health listing was not a list")
     by_region: dict[str, list[tuple[str, str]]] = {}
@@ -511,33 +564,25 @@ def health_check_requires_readiness(service: dict) -> bool:
     )
 
 
-def instances_leaving(groups: dict[str, str]) -> set[str]:
-    """Names of the instances that these groups are deleting or abandoning.
-
-    `groups` is region -> managed instance group. One read per group. An
-    instance under one of LEAVING_ACTIONS takes no new balancer connection
-    and is about to stop answering on its own address. Raises Unreadable if
-    a group cannot be read, or names an instance or an action it cannot be
-    understood to: no answer is taken as "nothing is leaving".
-    """
-    leaving: set[str] = set()
-    for region, group in sorted(groups.items()):
-        listed = gcloud_json(
-            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region]
-        )
-        if listed is None:
-            listed = []
-        if not isinstance(listed, list):
-            raise Unreadable(f"the instances of {group} could not be listed")
-        for entry in listed:
-            url = entry.get("instance") if isinstance(entry, dict) else None
-            named = _INSTANCE_URL.search(url) if isinstance(url, str) else None
-            action = entry.get("currentAction") if isinstance(entry, dict) else None
-            if named is None or not isinstance(action, str) or not action:
-                raise Unreadable(f"an instance of {group} names no instance or action")
-            if action in LEAVING_ACTIONS:
-                leaving.add(named.group("name"))
-    return leaving
+def group_members(region: str, group: str) -> dict[str, str]:
+    """name -> current action of every instance the regional group `group`
+    lists. Raises Unreadable if it cannot be read, or names an instance or
+    an action it cannot be understood to: an empty answer is not an empty
+    group (gcloud lists one as [])."""
+    listed = gcloud_json(
+        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region]
+    )
+    if not isinstance(listed, list):
+        raise Unreadable(f"the instances of {group} could not be listed")
+    members: dict[str, str] = {}
+    for entry in listed:
+        url = entry.get("instance") if isinstance(entry, dict) else None
+        named = _INSTANCE_URL.search(url) if isinstance(url, str) else None
+        action = entry.get("currentAction") if isinstance(entry, dict) else None
+        if named is None or not isinstance(action, str) or not action:
+            raise Unreadable(f"an instance of {group} names no instance or action")
+        members[named.group("name")] = action
+    return members
 
 
 def require_proxies_write_the_line() -> None:

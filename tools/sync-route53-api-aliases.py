@@ -9,6 +9,21 @@ The GCP reconciler remains the health authority: it publishes only instances
 that pass live attestation. This script copies that already-gated IP set into
 Route53 and freezes the last-good records if the source is missing or too small.
 
+What it copies is bound to the drains it was published under. The reconcile
+pass run before the copy, in the same job, hands over what it published in
+each record and the drains it published under (gcp_gateway_balancer.
+read_membership; every caller names a new file for each pass,
+tools/enclave-rollout-drain-lib.sh). From a source record the copy takes only
+what that pass published in it and the record still holds (source_copy), and
+before each write it reads the drains again and stops if they are not the
+ones the pass published under (check_drains): a drain set after the pass is
+not undone by a copy of what the source held before it, policy names
+included. A source the pass published nothing current in (no handover, one
+older than ten minutes, or a record the pass did not reconcile, as the
+canonical record below the floor) is not copied: its backup names keep what
+they hold (NoMembership). Every other source is still copied: each source,
+and each name, on its own.
+
 The reconciler has a setting that can publish the gateway load balancer's
 address under the canonical names (tools/reconcile-enclave-dns.py: `off`,
 `mixed` or `only`). The backup names never take that address, in any
@@ -18,22 +33,11 @@ what they are for. The address is read by resource name at the start of
 every run, whatever the setting (a canonical record can still hold it after
 the way back to `off`), and left out of every copy. A source that holds it
 beside instance addresses is copied without it, and must still hold
-MIN_HEALTHY. A source that is the balancer's address alone (`only`, or what
-the way back leaves below the floor) is replaced by the attested membership
-that the reconcile pass run before the copy, in the same job, handed over
-(gcp_gateway_balancer.read_membership): the instances that attested in that
-pass, less excluded and drained regions and instances their group is
-removing. It is taken only while it is fresh, holds MIN_HEALTHY addresses,
-and was computed under the drains that are still the drains
-(attested_membership). Otherwise the source is refused: the backup names
-keep what they hold, and the run fails.
-
-Every copy carries the drains it was made under (Drains): those read right
-before its source record was read, or, for the attested membership, those
-the reconcile pass computed it under. They are read again before each write
-made from it, policy names included, and a change stops the run there
-(check_drains): a drain set while the copy runs must not be undone by a
-copy of what the source held before it. If the address cannot be read, the ordinary
+MIN_HEALTHY. A source that is the balancer's address alone (`only`) is
+replaced by the attested membership the same pass handed over: the
+instances that attested in that pass, less excluded and drained regions,
+each listed by its own group as staying. With none handed over the source
+is not copied (NoMembership). If the address cannot be read, the ordinary
 source is refused, since any of its addresses could be the balancer's. Any
 other single address is still "too small".
 
@@ -45,6 +49,12 @@ the copy still carried it, or one a refused or failed copy did not reach.
 Every caller that runs this after a reconcile pass runs `--withdrawal-only`
 after one that failed, and after a full copy that failed
 (tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
+
+Exit status: 0 when every source was copied; NO_MEMBERSHIP_STATUS when the
+only sources not copied are ones the pass published nothing current in, and
+everything else (every other copy, the withdrawal, the certificate
+delegations) succeeded; 1 or a raised failure for anything else, a handover
+that is there and cannot be used included.
 """
 
 from __future__ import annotations
@@ -144,14 +154,19 @@ class BalancerView(NamedTuple):
 
 
 class NoMembership(ValueError):
-    """No current attested membership can take the place of the balancer's address."""
+    """The reconcile pass before this copy published nothing current that a
+    source's copy could take: no handover, a record it did not reconcile, or
+    no attested membership for a source that is the balancer's address alone."""
 
 
-# The status of a copy that stopped only because no current attested
-# membership could take the balancer's place in a source (NoMembership),
-# after the withdrawal reached every backup name: they keep what they held,
-# less the balancer's address. The secondary rolls go on after it
-# (enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns_going_on).
+# The status of a copy that copied every source but the ones the reconcile
+# pass before it published nothing current in (NoMembership: no handover, a
+# record it did not reconcile, or no attested membership for a source that
+# is the balancer's address alone), after every other copy and the
+# withdrawal succeeded: those names keep what they held, less the
+# balancer's address. The secondary rolls go on after it, except at the
+# step that drains the region they roll (enclave-rollout-drain-lib.sh,
+# reconcile_and_copy_backup_dns_going_on).
 NO_MEMBERSHIP_STATUS = 4
 
 
@@ -163,8 +178,8 @@ class Drains(NamedTuple):
     """The drains a copy was made under, and what it was made from."""
 
     regions: frozenset[str]
-    # The source record read right after them; None for the attested
-    # membership, which carries the drains the reconcile pass computed it under.
+    # The source record whose copy the reconcile pass published under them;
+    # None for the attested membership, computed under them.
     source: str | None = None
 
 
@@ -286,16 +301,37 @@ def check_drains(drains: Drains) -> None:
         if drains.source is None:
             raise DrainsMoved("the drains changed after the reconcile pass computed the attested "
                               "membership")
-        raise DrainsMoved(f"the drains changed after {drains.source} was read")
+        raise DrainsMoved(f"the drains changed after the reconcile pass published {drains.source}")
 
 
-def drains_for(record: str) -> Drains:
-    """The drains now, read right before `record` is: what its copy is made under."""
+def handover() -> balancer.Membership:
+    """What the reconcile pass run before this copy, in the same job, handed
+    over (gcp_gateway_balancer.read_membership): the drains it published
+    under, what it published in each record, and the attested membership.
+    Raises NoMembership when there is nothing current (no file: the pass
+    failed before its records were published, its drains changed under it,
+    or it did not run; or a file too old), and ValueError for a file that
+    is there and cannot be used: that is a failure, never "nothing to copy"."""
     try:
-        return Drains(current_drains(), record)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        raise ValueError(f"{record} is not copied: the drain record could not be read, so the "
-                         "copy could not be checked against it before each write") from None
+        return balancer.read_membership()
+    except balancer.MembershipAbsent as exc:
+        raise NoMembership(_text(exc)) from None
+    except ValueError as exc:
+        raise ValueError(f"what the reconcile pass handed over cannot be used: {_text(exc)}") from None
+
+
+def published_under(record: str) -> tuple[frozenset[str], Drains]:
+    """(addresses, drains): what the reconcile pass before this copy
+    published in `record`, and the drains it published them under. Raises
+    NoMembership if it handed nothing current over or did not reconcile
+    `record` (below the floor, the canonical record), ValueError if what it
+    handed over cannot be used."""
+    found = handover()
+    published = found.published_in(SOURCE_ZONE, record)
+    if published is None:
+        raise NoMembership(f"the reconcile pass in this job did not publish {record} (below the "
+                           "floor, or it failed before it got there)")
+    return published, Drains(found.drained, record)
 
 
 def attested_membership(address: str) -> tuple[list[str], Drains]:
@@ -303,24 +339,19 @@ def attested_membership(address: str) -> tuple[list[str], Drains]:
     balancer's address alone gets instead. The attested membership the
     reconcile pass before this run handed over, the balancer's address left
     out, and the drains it was computed under (to be checked again before
-    each write). Raises NoMembership when there is none, when it is not
-    fresh, when the drains changed since, or when it holds fewer than
-    MIN_HEALTHY addresses: one would put every caller of a backup domain on
-    one instance."""
+    each write). Raises NoMembership when there is none that is current, and
+    ValueError when what was handed over cannot be used or holds an address
+    no copy writes, or fewer than MIN_HEALTHY (a pass never hands over
+    fewer)."""
+    found = handover()
+    if found.addresses is None:
+        raise NoMembership("the reconcile pass in this job handed over no attested membership (the "
+                           "setting off, or too few instances confirmed as staying in their group)")
+    kept = [value for value in found.addresses if _same_address(value) != address]
     try:
-        membership = balancer.read_membership()
+        return normalized_ipv4(kept, minimum=MIN_HEALTHY), Drains(found.drained)
     except ValueError as exc:
-        raise NoMembership(_text(exc)) from None
-    drains = Drains(membership.drained)
-    try:
-        check_drains(drains)
-    except DrainsMoved as exc:
-        raise NoMembership(_text(exc)) from None
-    kept = [value for value in membership.addresses if _same_address(value) != address]
-    try:
-        return normalized_ipv4(kept, minimum=MIN_HEALTHY), drains
-    except ValueError as exc:
-        raise NoMembership(f"the attested membership does not stand in: {exc}") from None
+        raise ValueError(f"the attested membership does not stand in: {exc}") from None
 
 
 def source_ips(record: str = SOURCE_RECORD) -> list[str]:
@@ -329,12 +360,21 @@ def source_ips(record: str = SOURCE_RECORD) -> list[str]:
 
 def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], Drains]:
     """(addresses, drains): what the backup names copied from `record` get,
-    and the drains to check again before each write (check_drains)."""
+    and the drains to check again before each write (check_drains).
+
+    Only what the reconcile pass before this copy published in `record`
+    (published_under), and that the record still holds: an address another
+    writer put there since (the scheduled reconciler, a hand edit) was
+    published under drains that are not known here. The drains are the
+    ones that pass published under, not drains read now: a drain set after
+    the pass and before this copy then stops the copy (check_drains),
+    instead of being taken for the drains the record was published under.
+    """
     view = balancer_view()
-    drains = drains_for(record)
     rows = run_json(_source_command(record))
     if not isinstance(rows, list):
         raise ValueError("canonical DNS query returned a non-list response")
+    values: list[str] | None = None
     for row in rows:
         if (
             isinstance(row, dict)
@@ -344,23 +384,27 @@ def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], Drains]:
             # Copy the complete attested membership, not one GEO location.
             # Independent Route53 backups intentionally remain flat A records.
             values = record_ips(row)
-            if record in POLICY_SOURCES:
-                # A policy name never holds the balancer's address; one that
-                # did would still not pass it on.
-                return normalized_ipv4(
-                    [value for value in values if _same_address(value) != view.address], minimum=0), drains
-            if view.address is None:
-                raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")
-            # A backup name never holds the balancer's address (module docstring).
-            kept = [value for value in values if _same_address(value) != view.address]
-            if values and not kept:
-                print(f"{record} is the balancer's address alone; copying the attested membership "
-                      "the reconcile pass handed over instead")
-                return attested_membership(view.address)
-            return normalized_ipv4(kept, minimum=MIN_HEALTHY), drains
+            break
+    if values is None:
+        if record not in POLICY_SOURCES:
+            raise ValueError(f"canonical A record {record} was not found")
+        values = []
+    published, drains = published_under(record)
+    bound = [value for value in values if _same_address(value) in published]
     if record in POLICY_SOURCES:
-        return [], drains
-    raise ValueError(f"canonical A record {record} was not found")
+        # A policy name never holds the balancer's address; one that did
+        # would still not pass it on.
+        return normalized_ipv4(
+            [value for value in bound if _same_address(value) != view.address], minimum=0), drains
+    if view.address is None:
+        raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")
+    # A backup name never holds the balancer's address (module docstring).
+    if values and all(_same_address(value) == view.address for value in values):
+        print(f"{record} is the balancer's address alone; copying the attested membership "
+              "the reconcile pass handed over instead")
+        return attested_membership(view.address)
+    kept = [value for value in bound if _same_address(value) != view.address]
+    return normalized_ipv4(kept, minimum=MIN_HEALTHY), drains
 
 
 def _same_address(value: object) -> str:
@@ -736,59 +780,93 @@ def main() -> int:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         delegation_failed = True
         print(f"confidential certificate delegation failed: {exc}", file=sys.stderr)
-    sources: dict[str, tuple[list[str], Drains]] = {}
     changed = False
-    try:
-        for alias in ALIASES:
-            if alias.source not in sources:
-                sources[alias.source] = source_copy(alias.source)
-            ips, drained = sources[alias.source]
-            current = current_alias_ips(alias)
-            if current == ips:
-                print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
-                continue
-            changed = True
-            print(f"{alias.name} {shown(current)} -> {shown(ips)}")
-            if args.apply:
-                # Stop if a drain was set or cleared since the source was
-                # read (or the attested membership computed): check_drains.
-                check_drains(drained)
-                change_id = apply_alias(alias, ips)
-                print(f"{alias.name} update submitted: {change_id}")
-    except BaseException as exc:
-        # Stopped part way, by a refused source or by anything else (a read
-        # or a write that failed, a cancelled run), and nothing more is
-        # copied: the names not yet reached would keep whatever they hold,
-        # the balancer's address included. In every setting the address
-        # still follows every source out of every name before the failure
-        # stands, and the failure is raised again with the address redacted
-        # if what Python prints for it names it. A cancellation during the
-        # withdrawal is raised so too: it is raised while this failure is
-        # handled, so it would print it. If the address could not be read,
-        # nothing can be checked, that is said, and every IPv4 address in
-        # the failure is redacted. The run fails either way. A view that was
-        # never read means no source was, and nothing was copied.
+    # Every source and every name on its own: one that is refused or fails
+    # does not keep the others from being copied, the policy names above all,
+    # whose copy is what takes an instance that lost its policy out of them.
+    failures: list[Exception] = []
+    unpublished: list[NoMembership] = []
+
+    def printable(exc: BaseException) -> str:
         view = _VIEW[0] if _VIEW else _NO_BALANCER
-        if view.address is not None:
-            address = view.address
-            union = _once(lambda: attested_membership(address))
+        return _redact(_text(exc), view.address)
+
+    try:
+        for source in dict.fromkeys(alias.source for alias in ALIASES):
             try:
-                withdrawn = follow_withdrawal_everywhere(view.address, apply=args.apply, union=union)
-            except BaseException as during:
-                raise_without_address(during, view.address)
-                raise
-            if isinstance(exc, NoMembership) and withdrawn and not delegation_failed:
-                print(f"{balancer.redact(_text(exc), view.address)}; nothing more is copied, and every "
-                      "backup name keeps what it holds, less the balancer's address", file=sys.stderr)
+                ips, drained = source_copy(source)
+            except NoMembership as exc:
+                unpublished.append(exc)
+                print(f"{source} is not copied: {printable(exc)}; the backup names copied from it "
+                      "keep what they hold", file=sys.stderr)
+                continue
+            except Exception as exc:  # noqa: BLE001 - one source never stops the others
+                failures.append(exc)
+                print(f"{source} is not copied: {printable(exc)}", file=sys.stderr)
+                continue
+            for alias in ALIASES:
+                if alias.source != source:
+                    continue
+                try:
+                    current = current_alias_ips(alias)
+                    if current == ips:
+                        print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
+                        continue
+                    changed = True
+                    print(f"{alias.name} {shown(current)} -> {shown(ips)}")
+                    if args.apply:
+                        # Stop if a drain was set or cleared since the pass
+                        # published what this copies: check_drains.
+                        check_drains(drained)
+                        change_id = apply_alias(alias, ips)
+                        print(f"{alias.name} update submitted: {change_id}")
+                except Exception as exc:  # noqa: BLE001 - one name never stops its siblings
+                    failures.append(exc)
+                    print(f"{alias.name} was not updated: {printable(exc)}", file=sys.stderr)
+    except BaseException as exc:
+        # A cancellation (KeyboardInterrupt, SystemExit) part way: the names
+        # not yet reached keep whatever they hold, so the withdrawal below
+        # still runs first, and the cancellation is raised redacted.
+        failures.insert(0, exc)  # type: ignore[arg-type]
+    if not failures and not unpublished:
+        if changed and not args.apply:
+            print("dry run only; pass --apply to update Route53")
+        return 1 if delegation_failed else 0
+    # Some source was not copied, or some name not updated: it may hold
+    # whatever it held, the balancer's address included. In every setting the
+    # address still follows every source out of every backup name, and a
+    # failure is raised again with the address redacted if what Python
+    # prints for it names it. A cancellation during the withdrawal is raised
+    # so too. If the address could not be read, nothing can be checked, that
+    # is said, and every IPv4 address in the failure is redacted. A view that
+    # was never read means no source was, and nothing was copied.
+    view = _VIEW[0] if _VIEW else _NO_BALANCER
+    first: BaseException | None = failures[0] if failures else None
+    if view.address is not None:
+        address = view.address
+        union = _once(lambda: attested_membership(address))
+        try:
+            withdrawn = follow_withdrawal_everywhere(view.address, apply=args.apply, union=union)
+        except BaseException as during:
+            raise_without_address(during, view.address)
+            raise
+        if first is None:
+            # Only sources this job's pass published nothing current in (or
+            # no membership for): every other source was copied, and every
+            # backup name keeps what it holds, less the balancer's address.
+            if withdrawn and not delegation_failed:
+                print("nothing more is copied: every backup name copied from a source above keeps "
+                      "what it holds, less the balancer's address", file=sys.stderr)
                 return NO_MEMBERSHIP_STATUS
-            raise_without_address(exc, view.address)
-        elif not view.printable:
-            print(ADDRESS_UNREAD, file=sys.stderr)
-            raise_without_address(exc, None)
-        raise
-    if changed and not args.apply:
-        print("dry run only; pass --apply to update Route53")
-    return 1 if delegation_failed else 0
+            return 1
+        raise_without_address(first, view.address)
+    elif not view.printable:
+        print(ADDRESS_UNREAD, file=sys.stderr)
+        if first is not None:
+            raise_without_address(first, None)
+    if first is None:
+        return 1
+    raise first
 
 
 if __name__ == "__main__":

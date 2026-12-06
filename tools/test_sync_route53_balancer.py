@@ -8,7 +8,9 @@ hold it. A source that holds it beside instance addresses is copied without
 it; a source that is the balancer's address alone (`only`) is replaced by the
 attested membership that the reconcile pass before the copy handed over, or
 refused when there is none that is current; and the address is never
-printed. tools/test_sync_route53_api_aliases.py covers the rest.
+printed. What is copied from a source is only what that pass published in
+it, under the drains it published under, checked again before each write.
+tools/test_sync_route53_api_aliases.py covers the rest.
 """
 
 from __future__ import annotations
@@ -46,10 +48,10 @@ STATE_RECORD = "_rollout-drain.api.trustedrouter.com."
 
 
 class NoHandover(unittest.TestCase):
-    """No reconcile pass has handed over a membership, whatever the
-    environment of the test run holds (a workflow's RUNNER_TEMP):
-    QUILL_MEMBERSHIP_FILE names a file that does not exist yet, in a
-    directory of the test's own. hand_over() writes it as a pass would."""
+    """No reconcile pass has handed anything over, whatever the environment
+    of the test run holds: QUILL_MEMBERSHIP_FILE names a file that does not
+    exist yet, in a directory of the test's own. hand_over() writes it as a
+    pass would."""
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -59,12 +61,53 @@ class NoHandover(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def hand_over(self, addresses: list[str] | None, drained: tuple[str, ...] = (), *, age: float = 0.0) -> None:
+    def hand_over(self, addresses: list[str] | None = None, drained: tuple[str, ...] = (), *,
+                  published: dict[str, list[str]] | None = None, age: float = 0.0) -> None:
         """What a reconcile pass hands over (gcp_gateway_balancer.write_membership),
-        `age` seconds ago; None: nothing."""
+        `age` seconds ago: the attested membership (None: none), the drains it
+        published under, and what it published in each record of the source
+        zone, by record."""
         self.membership.unlink(missing_ok=True)
-        if addresses is not None:
-            SYNC.balancer.write_membership(addresses, drained, now=time.time() - age)
+        SYNC.balancer.write_membership(
+            addresses, drained, now=time.time() - age,
+            published={(SYNC.SOURCE_ZONE, record): ips for record, ips in (published or {}).items()})
+
+    def nothing_handed_over(self) -> None:
+        self.membership.unlink(missing_ok=True)
+
+    def pass_published(self, sources: dict[str, object], addresses: list[str] | None = None,
+                       drained: tuple[str, ...] = ()) -> None:
+        """A pass that published what `sources` hold, under `drained`: each
+        record that holds a list, and a policy record that is absent as empty
+        (the pass deleted it). An absent ordinary record, or one that cannot
+        be read, it did not publish."""
+        published: dict[str, list[str]] = {}
+        for record, value in sources.items():
+            if isinstance(value, list):
+                published[record] = list(value)
+            elif value is None and record in SYNC.POLICY_SOURCES:
+                published[record] = []
+        self.hand_over(addresses, drained, published=published)
+
+    def world_published(self, world: "World", addresses: list[str] | None = None) -> None:
+        """A pass that published what `world`'s sources hold, under the drains
+        its drain record holds."""
+        self.pass_published(world.sources, addresses, drains_of(world.state))
+
+    def published_as(self, cloud: "Cloud", addresses: list[str] | None = None,
+                     drained: tuple[str, ...] = ()) -> None:
+        """A pass that published what `cloud` answers for every source record."""
+        self.pass_published({record: list(cloud.source) for record in
+                             (SYNC.SOURCE_RECORD, SYNC.CONFIDENTIAL_SOURCE_RECORD, SYNC.TRUSTED_SOURCE_RECORD)},
+                            addresses, drained)
+
+
+def drains_of(state: object) -> tuple[str, ...]:
+    """The regions a drain record value drains; none for one that is absent or a failure."""
+    if not isinstance(state, str):
+        return ()
+    _, entries = SYNC.balancer.split_state_payload(state.strip('"'))
+    return tuple(entry.partition("=")[0] for entry in entries if entry)
 
 
 class Cloud:
@@ -128,42 +171,48 @@ class BalancerInTheSourceTests(NoHandover):
             with self.subTest(state=state):
                 SYNC._VIEW.clear()
                 cloud = Cloud(state, source=[VM_TWO, BALANCER, VM_ONE])
+                self.published_as(cloud, drained=drained)
                 self.assertEqual(self.copied(cloud),
                                  ([VM_ONE, VM_TWO], SYNC.Drains(frozenset(drained), SYNC.SOURCE_RECORD)))
                 self.assertEqual(cloud.reads("addresses describe"), 1)
                 self.assertEqual(cloud.commands[0], [
                     "gcloud", "compute", "addresses", "describe", "tr-gateway-lb", "--global",
                     "--project", "quill-cloud-proxy", "--format=json"])
-                # The setting decides nothing here. The drain record is read
-                # once, right before the source, and its drains go with the
-                # copy, to be checked again before each write.
-                self.assertEqual(cloud.reads("TXT"), 1)
-                self.assertIn("TXT", cloud.commands[1])
+                # The setting decides nothing here, and the drain record is
+                # not read: the copy carries the drains the pass published
+                # under, to be checked again before each write.
+                self.assertEqual(cloud.reads("TXT"), 0)
                 self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(BALANCER, True))
                 self.assertEqual(SYNC.shown([VM_ONE, BALANCER]), f"['{VM_ONE}', '<balancer>']")
 
-    def test_every_source_carries_the_drains_read_right_before_it(self) -> None:
-        state = '"v3;balancer=mixed;us-east4=operator"'
+    def test_every_source_carries_the_drains_it_was_published_under(self) -> None:
+        # Not the drains read now: a drain set after the pass and before the
+        # copy must stop the copy (check_drains), not be taken for the drains
+        # the record was published under. Policy sources too.
         for record in (SYNC.SOURCE_RECORD, SYNC.CONFIDENTIAL_SOURCE_RECORD, SYNC.TRUSTED_SOURCE_RECORD):
             with self.subTest(record=record):
                 SYNC._VIEW.clear()
-                cloud = Cloud(state, source=[VM_ONE, VM_TWO])
-                self.assertEqual(self.copied(cloud, record),
-                                 ([VM_ONE, VM_TWO], SYNC.Drains(frozenset({"us-east4"}), record)))
-                self.assertEqual([("TXT" in command, record in command) for command in cloud.commands[1:]],
-                                 [(True, False), (False, True)])
-        # A drain record that cannot be read or understood: no source is
-        # copied, a policy source neither, since nothing could be checked
-        # again before a write.
+                cloud = Cloud('"v3;balancer=mixed;us-east4=operator;europe-west4=rollout:7"', source=[VM_ONE, VM_TWO])
+                self.published_as(cloud, drained=("us-east4",))
+                copied = self.copied(cloud, record)
+                self.assertEqual(copied, ([VM_ONE, VM_TWO], SYNC.Drains(frozenset({"us-east4"}), record)))
+                self.assertEqual(cloud.reads("TXT"), 0)
+                with mock.patch.object(SYNC, "run_json", side_effect=cloud), \
+                        self.assertRaisesRegex(SYNC.DrainsMoved, re.escape(
+                            f"the drains changed after the reconcile pass published {record}")):
+                    SYNC.check_drains(copied[1])
+                with mock.patch.object(SYNC, "run_json", side_effect=Cloud('"v2;us-east4=operator"')):
+                    SYNC.check_drains(copied[1])
+        # A drain record that cannot be read or understood before a write:
+        # nothing is written from any source, a policy source neither.
         for broken in (RuntimeError("gcloud dns record-sets failed"), '"v9"'):
             for record in (SYNC.SOURCE_RECORD, SYNC.CONFIDENTIAL_SOURCE_RECORD):
-                with self.subTest(broken=str(broken), record=record):
-                    SYNC._VIEW.clear()
-                    cloud = Cloud(broken, source=[VM_ONE, VM_TWO])
-                    with self.assertRaisesRegex(ValueError, re.escape(
-                            f"{record} is not copied: the drain record could not be read")):
-                        self.copied(cloud, record)
-                    self.assertEqual(cloud.reads(f"--name {record}"), 0)
+                with self.subTest(broken=str(broken), record=record), \
+                        mock.patch.object(SYNC, "run_json", side_effect=Cloud(broken)), \
+                        self.assertRaisesRegex(SYNC.DrainsMoved, re.escape(
+                            f"the drain record could not be read, so whether the copy of {record} is "
+                            "still current is not known")):
+                    SYNC.check_drains(SYNC.Drains(frozenset(), record))
 
     def test_a_drain_record_listing_that_says_nothing_is_not_no_drains(self) -> None:
         # gcloud lists an absent record as []; an empty answer reads as {}.
@@ -185,91 +234,162 @@ class BalancerInTheSourceTests(NoHandover):
             for state in ('"v2"', '"v3;balancer=mixed"'):
                 with self.subTest(source=source, state=state):
                     SYNC._VIEW.clear()
+                    cloud = Cloud(state, source=source)
+                    self.published_as(cloud)
                     with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
-                        self.source(Cloud(state, source=source))
+                        self.source(cloud)
 
     def test_the_balancer_alone_is_replaced_by_the_attested_membership_handed_over(self) -> None:
         # Under `only` the canonical record is always the balancer's address
         # alone; under `off` and `mixed` it is what the way back leaves below
         # the floor. Either way the backup names get what attested in the
-        # pass before the copy, under the drains that are still the drains.
+        # pass before the copy, with the drains it was computed under.
         for state, drained in (('"v3;balancer=only"', ()),
                                ('"v3;balancer=only;us-east4=operator;europe-west4=rollout:7"',
                                 ("us-east4", "europe-west4")),
                                ('"v2"', ()), ('"v3;balancer=mixed"', ())):
             with self.subTest(state=state):
                 SYNC._VIEW.clear()
-                self.hand_over([VM_THREE, VM_ONE, VM_TWO], drained)
                 cloud = Cloud(state, source=[BALANCER])
+                self.published_as(cloud, [VM_THREE, VM_ONE, VM_TWO], drained)
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(self.copied(cloud),
                                      ([VM_ONE, VM_TWO, VM_THREE], SYNC.Drains(frozenset(drained))))
                 self.assertIn("is the balancer's address alone; copying the attested membership", out.getvalue())
-                # The drains are read before the source, and again to check
-                # the membership is current.
-                self.assertEqual(cloud.reads("TXT"), 2)
+                # Checked again before each write (check_drains), not here.
+                self.assertEqual(cloud.reads("TXT"), 0)
                 self.assertEqual(cloud.reads("addresses describe"), 1)
 
     def test_without_a_current_membership_the_balancer_alone_is_refused(self) -> None:
         # Nothing older than the pass before the copy stands in: an older list
         # of addresses can hold instances that no longer attest, that their
-        # group is deleting, or that are in a region drained since.
-        cases = (
-            ("no pass handed one over", None, (), 0.0, '"v3;balancer=only"', "no reconcile pass in this job"),
-            ("handed over too long ago", [VM_ONE, VM_TWO], (), 601.0, '"v3;balancer=only"', "601 s old"),
-            ("written in the future", [VM_ONE, VM_TWO], (), -120.0, '"v3;balancer=only"', "-120 s old"),
-            ("computed under other drains", [VM_ONE, VM_TWO], ("us-east4",), 0.0, '"v3;balancer=only"',
-             "the drains changed after the reconcile pass computed the attested membership"),
-            ("a drain set since", [VM_ONE, VM_TWO], (), 0.0, '"v3;balancer=only;us-east4=operator"',
-             "the drains changed after the reconcile pass computed the attested membership"),
-            ("one instance", [VM_ONE], (), 0.0, '"v3;balancer=only"', "only 1 healthy API addresses"),
-            ("an instance and the balancer", [VM_ONE, BALANCER], (), 0.0, '"v3;balancer=only"',
-             "only 1 healthy API addresses"),
-            # Read before the source, and no longer when the membership is checked.
-            ("drains that cannot be read", [VM_ONE, VM_TWO], (), 0.0,
-             ('"v3;balancer=only"', RuntimeError("gcloud dns failed")),
-             "the drain record could not be read, so whether the attested membership is still current"),
-            ("drains that cannot be understood", [VM_ONE, VM_TWO], (), 0.0, ('"v3;balancer=only"', '"v9"'),
-             "the drain record could not be read, so whether the attested membership is still current"),
+        # group is deleting, or that are in a region drained since. With
+        # nothing current, the source is not copied as nothing to copy
+        # (NoMembership: its names keep what they hold).
+        canonical = {SYNC.SOURCE_RECORD: [BALANCER]}
+        absent = (
+            ("no pass handed one over", None, "no reconcile pass in this job"),
+            ("handed over too long ago", dict(addresses=[VM_ONE, VM_TWO], published=canonical, age=601.0),
+             "601 s old"),
+            ("handed over with no membership", dict(published=canonical),
+             "the reconcile pass in this job handed over no attested membership"),
+            ("the record not published", dict(addresses=[VM_ONE, VM_TWO]),
+             f"the reconcile pass in this job did not publish {SYNC.SOURCE_RECORD}"),
         )
-        for name, addresses, drained, age, state, reason in cases:
+        for name, handed, reason in absent:
             with self.subTest(name):
                 SYNC._VIEW.clear()
-                self.hand_over(addresses, drained, age=age)
-                first, later = state if isinstance(state, tuple) else (state, None)
+                if handed is None:
+                    self.nothing_handed_over()
+                else:
+                    self.hand_over(**handed)
                 with contextlib.redirect_stdout(io.StringIO()), \
                         self.assertRaisesRegex(SYNC.NoMembership, re.escape(reason)) as refused:
-                    self.copied(Cloud(first, source=[BALANCER], later_state=later))
-                self.assertIsInstance(refused.exception, ValueError)
+                    self.copied(Cloud('"v3;balancer=only"', source=[BALANCER]))
+                self.assertNotIn(BALANCER, str(refused.exception))
+        # What was handed over and cannot be used is a failure, never nothing
+        # to copy: a pass never hands over fewer than MIN_HEALTHY, an address
+        # no copy writes, or a file written after now.
+        broken = (
+            ("written in the future", dict(addresses=[VM_ONE, VM_TWO], published=canonical, age=-120.0),
+             "-120 s old: written after now"),
+            ("one instance", dict(addresses=[VM_ONE], published=canonical), "only 1 healthy API addresses"),
+            ("an instance and the balancer", dict(addresses=[VM_ONE, BALANCER], published=canonical),
+             "only 1 healthy API addresses"),
+            ("an address no copy writes", dict(addresses=[VM_ONE, "10.0.0.5"], published=canonical),
+             "API address must be public IPv4"),
+        )
+        for name, handed, reason in broken:
+            with self.subTest(name):
+                SYNC._VIEW.clear()
+                self.hand_over(**handed)
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(ValueError, re.escape(reason)) as refused:
+                    self.copied(Cloud('"v3;balancer=only"', source=[BALANCER]))
+                self.assertNotIsInstance(refused.exception, SYNC.NoMembership)
                 self.assertNotIn(BALANCER, str(refused.exception))
 
-    def test_any_other_single_address_is_one_instance_and_refused(self) -> None:
+    def test_the_membership_carries_the_drains_it_was_computed_under(self) -> None:
+        # Checked again before each write made from it (check_drains): other
+        # drains, or a drain record that cannot be read, stop the write.
+        cloud = Cloud('"v3;balancer=only"', source=[BALANCER])
+        self.published_as(cloud, [VM_ONE, VM_TWO], ("us-east4",))
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, drains = self.copied(cloud)
+        self.assertEqual(drains, SYNC.Drains(frozenset({"us-east4"})))
+        for name, state, reason in (
+                ("a drain cleared since", '"v3;balancer=only"',
+                 "the drains changed after the reconcile pass computed the attested membership"),
+                ("a drain set since", '"v3;balancer=only;us-east4=operator;europe-west4=rollout:7"',
+                 "the drains changed after the reconcile pass computed the attested membership"),
+                ("drains that cannot be read", RuntimeError("gcloud dns failed"),
+                 "the drain record could not be read, so whether the attested membership is still current"),
+                ("drains that cannot be understood", '"v9"',
+                 "the drain record could not be read, so whether the attested membership is still current")):
+            with self.subTest(name), mock.patch.object(SYNC, "run_json", side_effect=Cloud(state)), \
+                    self.assertRaisesRegex(SYNC.DrainsMoved, re.escape(reason)):
+                SYNC.check_drains(drains)
+        with mock.patch.object(SYNC, "run_json", side_effect=Cloud('"v3;balancer=only;us-east4=operator"')):
+            SYNC.check_drains(drains)
+
+    def test_only_what_the_pass_published_is_copied(self) -> None:
+        # An address another writer put in the record after the pass (the
+        # scheduled reconciler, a hand edit) was published under drains not
+        # known here, and is not copied; nor is one the pass published that
+        # the record no longer holds.
+        self.hand_over(published={record: [VM_ONE, VM_TWO] for record in
+                                  (SYNC.SOURCE_RECORD, SYNC.CONFIDENTIAL_SOURCE_RECORD)})
+        cloud = Cloud('"v3;balancer=mixed"', source=[VM_ONE, VM_TWO, VM_THREE])
+        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
+        self.assertEqual(self.source(cloud, SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE, VM_TWO])
+        # Too few left: the ordinary source is refused; a policy source
+        # copies what is left.
+        cloud = Cloud('"v3;balancer=mixed"', source=[VM_ONE, VM_THREE])
         with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
-            self.source(Cloud('"v3;balancer=only"', source=[VM_ONE]))
+            self.source(cloud)
+        self.assertEqual(self.source(cloud, SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE])
+        # A record the pass did not publish is not copied, as nothing to copy.
+        with self.assertRaisesRegex(SYNC.NoMembership,
+                                    re.escape(f"did not publish {SYNC.TRUSTED_SOURCE_RECORD}")):
+            self.source(cloud, SYNC.TRUSTED_SOURCE_RECORD)
+        # A policy record the pass emptied gives its names nothing, whatever
+        # it holds now.
+        self.hand_over(published={SYNC.CONFIDENTIAL_SOURCE_RECORD: []})
+        self.assertEqual(self.source(Cloud(None, source=[VM_ONE, VM_TWO]), SYNC.CONFIDENTIAL_SOURCE_RECORD), [])
+
+    def test_any_other_single_address_is_one_instance_and_refused(self) -> None:
+        cloud = Cloud('"v3;balancer=only"', source=[VM_ONE])
+        self.published_as(cloud, [VM_ONE, VM_TWO])
+        with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
+            self.source(cloud)
 
     def test_mixed_copies_the_instances_without_the_balancer(self) -> None:
-        self.hand_over([VM_THREE, VM_ONE])
         cloud = Cloud('"v3;balancer=mixed"', source=[VM_TWO, BALANCER, VM_ONE])
+        self.published_as(cloud, [VM_THREE, VM_ONE])
         # The source's own instances, not the membership.
         self.assertEqual(self.copied(cloud), ([VM_ONE, VM_TWO], SYNC.Drains(frozenset(), SYNC.SOURCE_RECORD)))
         # A policy source never passes it on either.
         SYNC._VIEW.clear()
-        self.assertEqual(self.source(Cloud('"v3;balancer=mixed"', source=[VM_ONE, BALANCER]),
-                                     SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE])
+        cloud = Cloud('"v3;balancer=mixed"', source=[VM_ONE, BALANCER])
+        self.published_as(cloud)
+        self.assertEqual(self.source(cloud, SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE])
 
     def test_the_address_is_read_once_per_run(self) -> None:
         cloud = Cloud('"v3;balancer=mixed"', source=[VM_ONE, VM_TWO, BALANCER])
+        self.published_as(cloud)
         with mock.patch.object(SYNC, "run_json", side_effect=cloud):
             for record in (SYNC.SOURCE_RECORD, SYNC.CONFIDENTIAL_SOURCE_RECORD, SYNC.TRUSTED_SOURCE_RECORD):
                 SYNC.source_ips(record)
-        # The drains, by contrast, are read for each source.
-        self.assertEqual(cloud.reads("TXT"), 3)
+        # The drain record is read before each write instead
+        # (DrainsBeforeEveryWriteTests).
+        self.assertEqual(cloud.reads("TXT"), 0)
         self.assertEqual(cloud.reads("addresses describe"), 1)
 
     def test_the_balancers_address_is_never_printed(self) -> None:
         for state in ('"v3;balancer=mixed"', '"v2"'):
             SYNC._VIEW.clear()
             cloud = Cloud(state, source=[VM_ONE, VM_TWO, BALANCER])
+            self.published_as(cloud)
             with self.subTest(state=state), \
                     mock.patch.object(SYNC, "parse_args", return_value=mock.Mock(apply=True)), \
                     mock.patch.object(SYNC, "provision_confidential_challenge_delegations"), \
@@ -291,6 +411,7 @@ class BalancerInTheSourceTests(NoHandover):
             for state in ('"v2"', '"v3;balancer=mixed"'):
                 SYNC._VIEW.clear()
                 cloud = Cloud(state, address=address, source=[VM_ONE, VM_TWO, BALANCER])
+                self.published_as(cloud)
                 with self.subTest(address=address, state=state):
                     # Any of them could be the balancer's, which a backup name
                     # never holds: the ordinary source is refused, in every
@@ -300,13 +421,15 @@ class BalancerInTheSourceTests(NoHandover):
                     self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
                     self.assertEqual(SYNC.shown([VM_ONE, VM_TWO, BALANCER]), "<3 address(es)>")
                     SYNC._VIEW.clear()
-                    self.hand_over([VM_ONE, VM_TWO])
+                    alone = Cloud('"v3;balancer=only"', address=address, source=[BALANCER])
+                    self.published_as(alone, [VM_ONE, VM_TWO])
                     with self.assertRaisesRegex(ValueError, "is not copied"):
-                        self.source(Cloud('"v3;balancer=only"', address=address, source=[BALANCER]))
+                        self.source(alone)
                     # A policy source holds instances its probe qualified, and is copied.
                     SYNC._VIEW.clear()
-                    self.assertEqual(self.source(Cloud(state, address=address, source=[VM_ONE, VM_TWO]),
-                                                 SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE, VM_TWO])
+                    policy = Cloud(state, address=address, source=[VM_ONE, VM_TWO])
+                    self.published_as(policy)
+                    self.assertEqual(self.source(policy, SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE, VM_TWO])
 
     def test_a_run_that_never_read_a_source_prints_as_before(self) -> None:
         self.assertEqual(SYNC.shown([VM_ONE]), str([VM_ONE]))
@@ -478,52 +601,61 @@ class WithdrawalTests(NoHandover):
         for name in ORDINARY:
             self.assertEqual(world.changes[name], [VM_ONE, VM_TWO, VM_THREE])
         self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
-        # The drains are read once to take the membership, and again before
-        # each of the two writes made from it.
-        self.assertEqual(world.reads("TXT"), 3)
+        # The membership is what the pass handed over; the drains are read
+        # before each of the two writes made from it, and for nothing else.
+        self.assertEqual(world.reads("TXT"), 2)
 
     def test_a_name_that_is_the_balancer_alone_is_left_when_nothing_can_stand_in(self) -> None:
-        for name, addresses, state in (
-                ("nothing handed over", None, '"v3;balancer=only"'),
-                ("one instance handed over", [VM_ONE], '"v3;balancer=only"'),
-                ("a drain set since", [VM_ONE, VM_TWO], '"v3;balancer=only;us-east4=operator"'),
-                ("drains that cannot be read", [VM_ONE, VM_TWO], RuntimeError("the drain record could not be read"))):
+        alone = "api.allyrouter.com. is the balancer's address alone; left in place: "
+        for name, handed, state, reason in (
+                ("nothing handed over", None, '"v3;balancer=only"', alone + "no reconcile pass in this job"),
+                ("no membership handed over", {}, '"v3;balancer=only"',
+                 alone + "the reconcile pass in this job handed over no attested membership"),
+                ("a drain set since", dict(addresses=[VM_ONE, VM_TWO]), '"v3;balancer=only;us-east4=operator"',
+                 alone + "the drains changed after the reconcile pass computed the attested membership"),
+                ("drains that cannot be read", dict(addresses=[VM_ONE, VM_TWO]),
+                 RuntimeError("the drain record could not be read"), alone + "the drain record could not be read"),
+                # A failure, not nothing to stand in: a pass never hands over fewer.
+                ("one instance handed over", dict(addresses=[VM_ONE]), '"v3;balancer=only"',
+                 "api.allyrouter.com. could not be read or changed: the attested membership does not stand in: "
+                 "only 1 healthy API addresses")):
             with self.subTest(name):
-                self.hand_over(addresses)
+                if handed is None:
+                    self.nothing_handed_over()
+                else:
+                    self.hand_over(**handed)
                 world = self.withdrawn_world(state, backups={name: [BALANCER] for name in ORDINARY})
                 result = run(SYNC, world, "--apply", "--withdrawal-only")
                 self.assertEqual(result["outcome"], 1)
                 self.assertFalse(set(ORDINARY) & set(world.changes))
-                self.assertIn("api.allyrouter.com. is the balancer's address alone; left in place",
-                              result["stderr"])
+                self.assertIn(reason, result["stderr"])
                 self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
                 # Every other name still lost it.
                 self.assertEqual(set(world.changes), set(CONFIDENTIAL) | set(TRUSTED))
 
     def test_a_drain_set_after_the_membership_was_taken_stops_every_write_from_it(self) -> None:
-        # The drains match when the membership is taken; a deploy drains
-        # us-east4 before the first write. Nothing is written from the
+        # The pass hands the membership over under no drains; a deploy drains
+        # us-east4 before the copy writes. Nothing is written from the
         # membership, by the withdrawal or by the full copy, and the run
-        # fails. (The full copy stops at its first write of any source:
+        # fails. (Every write of the full copy is checked so:
         # DrainsBeforeEveryWriteTests.)
         for arguments in (("--apply", "--withdrawal-only"), ("--apply",)):
             with self.subTest(arguments=arguments):
-                self.hand_over([VM_ONE, VM_TWO, VM_THREE])
-                world = self.withdrawn_world('"v3;balancer=only"', later_state='"v3;balancer=only;us-east4=rollout:7"',
+                world = self.withdrawn_world('"v3;balancer=only;us-east4=rollout:7"',
                                              sources={SYNC.SOURCE_RECORD: [BALANCER]},
                                              backups={name: [BALANCER] for name in ORDINARY})
+                self.pass_published(world.sources, [VM_ONE, VM_TWO, VM_THREE], ())
                 result = run(SYNC, world, *arguments)
                 self.assertFalse(set(ORDINARY) & set(world.changes), world.changes)
+                self.assertIn("the drains changed after the reconcile pass computed the attested membership",
+                              result["stderr"])
                 if "--withdrawal-only" in arguments:
-                    self.assertIn("the drains changed after the reconcile pass computed the attested membership",
-                                  result["stderr"])
                     self.assertEqual(result["outcome"], 1)
                 else:
-                    self.assertTrue(str(result["outcome"]).startswith("DrainsMoved: the drains changed after"),
-                                    result["outcome"])
-                    self.assertIn("the drains changed after the reconcile pass computed the attested membership",
-                                  result["stderr"])
-                # The names of the other sources still lost the address.
+                    self.assertEqual(result["outcome"], "DrainsMoved: the drains changed after the reconcile "
+                                                        f"pass published {SYNC.CONFIDENTIAL_SOURCE_RECORD}")
+                # The names of the other sources still lost the address: the
+                # withdrawal takes one address out and copies nothing.
                 self.assertTrue(all(BALANCER not in world.backups[name] for name in CONFIDENTIAL + TRUSTED))
                 self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
 
@@ -536,20 +668,112 @@ class WithdrawalTests(NoHandover):
         self.assertIn("a policy name is never given addresses its own probe did not qualify", result["stderr"])
         self.assertEqual(world.reads("TXT"), 0)
 
-    def test_a_refused_copy_gives_a_name_that_is_the_balancer_alone_the_attested_membership(self) -> None:
-        # The confidential source comes first and is refused, so the copy
-        # never reaches the ordinary names; the withdrawal after it gives
-        # them the attested membership as --withdrawal-only does.
-        self.hand_over([VM_ONE, VM_TWO, VM_THREE])
+    def test_a_refused_source_does_not_keep_the_balancer_alone_from_the_attested_membership(self) -> None:
+        # The confidential source comes first and is refused; the ordinary
+        # names are still copied, from the attested membership, and the
+        # withdrawal after it takes the address out of every other name.
         world = self.withdrawn_world('"v3;balancer=only"', backups={name: [BALANCER] for name in ORDINARY},
                                      sources={SYNC.SOURCE_RECORD: [BALANCER],
                                               SYNC.CONFIDENTIAL_SOURCE_RECORD: ["10.0.0.5"]})
+        self.world_published(world, [VM_ONE, VM_TWO, VM_THREE])
         result = run(SYNC, world, "--apply")
         self.assertEqual(result["outcome"], "ValueError: API address must be public IPv4: 10.0.0.5")
         for name in ORDINARY:
             self.assertEqual(world.changes[name], [VM_ONE, VM_TWO, VM_THREE])
         self.assertTrue(all(BALANCER not in world.backups[alias.name] for alias in SYNC.ALIASES), world.backups)
         self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+
+    def test_a_refused_ordinary_source_still_gives_a_name_that_is_the_balancer_alone_the_membership(self) -> None:
+        # The ordinary source is refused (too few beside the balancer's
+        # address); the withdrawal after it gives the ordinary names that are
+        # the balancer's address alone the attested membership.
+        world = self.withdrawn_world('"v3;balancer=mixed"', backups={name: [BALANCER] for name in ORDINARY},
+                                     sources={SYNC.SOURCE_RECORD: [VM_ONE, BALANCER]})
+        self.world_published(world, [VM_ONE, VM_TWO, VM_THREE])
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], "ValueError: only 1 healthy API addresses; refusing to replace "
+                                            "last-good DNS")
+        for name in ORDINARY:
+            self.assertEqual(world.changes[name], [VM_ONE, VM_TWO, VM_THREE])
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+
+    def test_a_refused_source_does_not_keep_the_sources_after_it_from_being_copied(self) -> None:
+        # The confidential source comes first and is refused; the ordinary
+        # and Trusted sources after it are still copied, and the run fails
+        # with the refusal.
+        world = World('"v2"', sources={SYNC.CONFIDENTIAL_SOURCE_RECORD: ["10.0.0.5"],
+                                        SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, VM_THREE],
+                                        SYNC.TRUSTED_SOURCE_RECORD: [VM_ONE, VM_TWO, VM_THREE]})
+        self.world_published(world)
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], "ValueError: API address must be public IPv4: 10.0.0.5")
+        self.assertEqual(world.changes, {alias.name: [VM_ONE, VM_TWO, VM_THREE] for alias in SYNC.ALIASES
+                                         if alias.source != SYNC.CONFIDENTIAL_SOURCE_RECORD})
+
+    def test_a_source_with_nothing_published_does_not_keep_the_others_from_being_copied(self) -> None:
+        # Under `only` with no membership handed over (too few confirmed as
+        # staying in their group): the policy names, before and after it,
+        # are still copied. Status 4 only when every other copy, the
+        # withdrawal and the certificate delegations succeeded.
+        def fresh() -> World:
+            backups = {name: [VM_ONE] for name in CONFIDENTIAL + TRUSTED}
+            backups.update({name: [VM_ONE, VM_TWO] for name in ORDINARY})
+            return World('"v3;balancer=only"', sources={SYNC.SOURCE_RECORD: [BALANCER],
+                                                        SYNC.TRUSTED_SOURCE_RECORD: [VM_ONE, VM_TWO, VM_THREE]},
+                         backups=backups)
+
+        copied = fresh()
+        self.world_published(copied)
+        result = run(SYNC, copied, "--apply")
+        self.assertEqual(result["outcome"], SYNC.NO_MEMBERSHIP_STATUS, result["stderr"])
+        expected = {name: [VM_ONE, VM_TWO] for name in CONFIDENTIAL}
+        expected.update({name: [VM_ONE, VM_TWO, VM_THREE] for name in TRUSTED})
+        self.assertEqual(copied.changes, expected)
+        self.assertIn(f"{SYNC.SOURCE_RECORD} is not copied: the reconcile pass in this job handed over no "
+                      "attested membership", result["stderr"])
+        self.assertIn("nothing more is copied: every backup name copied from a source above keeps what it "
+                      "holds, less the balancer's address", result["stderr"])
+        # Nothing handed over at all: nothing is copied, and that is all.
+        nothing = fresh()
+        self.nothing_handed_over()
+        result = run(SYNC, nothing, "--apply")
+        self.assertEqual((result["outcome"], nothing.changes), (SYNC.NO_MEMBERSHIP_STATUS, {}))
+        # Not 4 when anything else failed as well: a later source refused,
+        refused = fresh()
+        refused.sources[SYNC.TRUSTED_SOURCE_RECORD] = ["10.0.0.5"]
+        self.world_published(refused)
+        result = run(SYNC, refused, "--apply")
+        self.assertEqual(result["outcome"], "ValueError: API address must be public IPv4: 10.0.0.5")
+        self.assertEqual(set(refused.changes), set(CONFIDENTIAL))
+        # a name that could not be written,
+        self.world_published(fresh())
+        with mock.patch.object(SYNC, "apply_alias", side_effect=RuntimeError("Route 53 refused the change")):
+            result = run(SYNC, fresh(), "--apply")
+        self.assertEqual(result["outcome"], "RuntimeError: Route 53 refused the change")
+        # the certificate delegations,
+        delegations = fresh()
+        self.world_published(delegations)
+        with mock.patch.object(SYNC, "provision_confidential_challenge_delegations",
+                               side_effect=RuntimeError("no such zone")):
+            result = run(SYNC, delegations, "--apply")
+        self.assertEqual(result["outcome"], 1)
+        self.assertEqual(delegations.changes, expected)
+        # or the withdrawal after it.
+        withdrawal = fresh()
+        withdrawal.backups["api.uptimerouter.com."] = [BALANCER]
+        self.world_published(withdrawal)
+        result = run(SYNC, withdrawal, "--apply")
+        self.assertEqual(result["outcome"], 1)
+        self.assertIn("api.uptimerouter.com. is the balancer's address alone; left in place", result["stderr"])
+        # And a handover that is there and cannot be used is a failure of
+        # every source, never nothing to copy.
+        self.membership.write_text("{", encoding="utf-8")
+        self.membership.chmod(0o600)
+        broken = fresh()
+        result = run(SYNC, broken, "--apply")
+        self.assertEqual(result["outcome"], "ValueError: what the reconcile pass handed over cannot be used: "
+                                            "the attested membership is not JSON")
+        self.assertEqual(broken.changes, {})
 
     def test_a_source_whose_names_cannot_be_followed_does_not_stop_the_others(self) -> None:
         # follow_withdrawal takes each name on its own and reads no source,
@@ -605,15 +829,15 @@ class WithdrawalTests(NoHandover):
                 self.assertIn("the backup names were not checked", result["stderr"])
 
     def test_a_copy_that_refuses_its_source_still_follows_the_withdrawal(self) -> None:
-        # The ordinary copy, run by hand or after a failed pass (a secondary
-        # roll, the stockout workflow's last step), below the floor. Names are
-        # copied in ALIASES order and the refusal stops the loop, so every
-        # source is followed first: every backup name loses the address,
-        # the trusted names after the refused source included. In every
-        # setting: with `off` too the address is read, once.
+        # The ordinary copy, run after a pass that published a source too
+        # small. Each source is copied on its own, so the trusted names after
+        # the refused source are copied too, and the withdrawal follows every
+        # source: every backup name loses the address. In every setting:
+        # with `off` too the address is read, once.
         for state in ('"v3;balancer=mixed"', '"v2"'):
             with self.subTest(state=state):
                 world = self.withdrawn_world(state)
+                self.world_published(world)
                 result = run(SYNC, world, "--apply")
                 self.assertEqual(result["outcome"], "ValueError: only 1 healthy API addresses; refusing to "
                                                     "replace last-good DNS")
@@ -627,29 +851,43 @@ class WithdrawalTests(NoHandover):
                 run(SYNC, alone, "--apply", "--withdrawal-only")
                 self.assertEqual(alone.backups, world.backups)
 
-    def test_after_mixed_to_off_below_the_floor_the_record_mixed_left_is_copied_without_the_balancer(self) -> None:
+    def test_after_mixed_to_off_below_the_floor_the_record_mixed_left_is_not_copied(self) -> None:
         # `--set-balancer-mode off` while fewer than MIN_HEALTHY instances
-        # attest: the pass stops at the floor and leaves the canonical record
-        # as `mixed` wrote it, the balancer's address beside the instances.
-        # The copy under `off` still leaves the address out, and takes it out
-        # of a backup name that holds it.
+        # attest: the pass stops at the floor and publishes nothing in the
+        # canonical record, which may still hold the balancer's address
+        # beside the instances, as `mixed` wrote it. Nothing is copied from
+        # it, every other source is, and the address leaves every backup name
+        # that holds it: status 4.
         for held in ([VM_ONE, VM_TWO, BALANCER], [VM_ONE], [VM_ONE, VM_TWO]):
             with self.subTest(held=held):
                 world = World('"v2"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER]},
                               backups={name: list(held) for name in ORDINARY})
+                self.pass_published({record: value for record, value in world.sources.items()
+                                     if record != SYNC.SOURCE_RECORD})
                 result = run(SYNC, world, "--apply")
-                self.assertEqual(result["outcome"], 0, result["stderr"])
+                self.assertEqual(result["outcome"], SYNC.NO_MEMBERSHIP_STATUS, result["stderr"])
+                self.assertIn(f"{SYNC.SOURCE_RECORD} is not copied: the reconcile pass in this job did not "
+                              "publish", result["stderr"])
                 self.assertEqual({name: world.backups[name] for name in ORDINARY},
-                                 {name: [VM_ONE, VM_TWO] for name in ORDINARY})
+                                 {name: [value for value in held if value != BALANCER] for name in ORDINARY})
                 self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
                 self.assertFalse([command for command in world.commands
                                   if "change-resource-record-sets" in command and BALANCER in " ".join(command)])
+        # A record the pass did publish with the address beside the
+        # instances is copied without it, in every setting.
+        world = World('"v2"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER]},
+                      backups={name: [VM_ONE] for name in ORDINARY})
+        self.world_published(world)
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], 0, result["stderr"])
+        self.assertEqual({name: world.backups[name] for name in ORDINARY}, {name: [VM_ONE, VM_TWO] for name in ORDINARY})
 
     def test_a_refusal_at_any_source_follows_every_source(self) -> None:
         # The first source refused (an address no copy accepts), and the last.
         for refused in (SYNC.CONFIDENTIAL_SOURCE_RECORD, SYNC.TRUSTED_SOURCE_RECORD):
             with self.subTest(refused=refused):
                 world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO], refused: ["10.0.0.5"]})
+                self.world_published(world)
                 result = run(SYNC, world, "--apply")
                 self.assertEqual(result["outcome"], "ValueError: API address must be public IPv4: 10.0.0.5")
                 self.assertTrue(all(BALANCER not in world.backups[alias.name] for alias in SYNC.ALIASES),
@@ -660,12 +898,14 @@ class WithdrawalTests(NoHandover):
         for address in (RuntimeError("gcloud compute addresses failed"), "2001:db8::1"):
             with self.subTest(address=address):
                 world = self.withdrawn_world(address=address)
+                self.world_published(world)
                 result = run(SYNC, world, "--apply")
                 self.assertEqual(result["outcome"], f"ValueError: {SYNC.SOURCE_RECORD} is not copied: "
                                                     f"{SYNC.ADDRESS_UNREAD_FOR_COPY}")
                 self.assertIn(SYNC.ADDRESS_UNREAD, result["stderr"])
-                # Only what the copy itself reached before the refusal.
-                self.assertEqual(set(world.changes), set(CONFIDENTIAL))
+                # Only what the copy itself wrote: the policy names, which
+                # never take an address their probe did not qualify.
+                self.assertEqual(set(world.changes), set(CONFIDENTIAL) | set(TRUSTED))
 
 
 class DrainedFromRead(World):
@@ -682,16 +922,19 @@ class DrainedFromRead(World):
 
 
 class DrainsBeforeEveryWriteTests(NoHandover):
-    """Every copy carries the drains read right before its source was (or,
-    from the attested membership, those it was computed under), and they
-    are read again before each write made from it, policy names included:
-    a drain set while the copy runs stops it there."""
+    """Every copy carries the drains the pass before it published its source
+    under (or, from the attested membership, those it was computed under),
+    and they are read again before each write made from it, policy names
+    included: a drain set after the pass, before the copy or while it runs,
+    stops every write after it."""
 
     DRAINED = '"v3;balancer=mixed;us-east4=rollout:7"'
 
-    def world(self, **kwargs) -> World:
+    def world(self, state: object = '"v3;balancer=mixed"', drained: tuple[str, ...] = (), **kwargs) -> World:
         # Every backup name differs from its source, so every name is written.
-        return World('"v3;balancer=mixed"', backups={alias.name: [VM_ONE] for alias in SYNC.ALIASES}, **kwargs)
+        world = World(state, backups={alias.name: [VM_ONE] for alias in SYNC.ALIASES}, **kwargs)
+        self.pass_published(world.sources, drained=drained)
+        return world
 
     def test_each_write_is_preceded_by_a_read_of_the_drains(self) -> None:
         world = self.world()
@@ -703,57 +946,69 @@ class DrainsBeforeEveryWriteTests(NoHandover):
             if "change-resource-record-sets" in command:
                 last = max(position for position in gcloud if position < index)
                 self.assertIn("TXT", world.commands[last], command)
-        # One before each of the three sources, one before each of the six writes.
-        self.assertEqual(world.reads("TXT"), 3 + 6)
+        # One before each of the six writes, and none with the sources.
+        self.assertEqual(world.reads("TXT"), 6)
+
+    def test_a_drain_set_after_the_pass_stops_every_write(self) -> None:
+        # Set after the pass and before the copy: the copy carries the drains
+        # the pass published under, not ones read now, so not one name is
+        # written, a policy name neither. Before, the copy read the drains
+        # right before each source, took the new drain for the drains its
+        # source was published under, and wrote what the pass had published
+        # before the drain.
+        world = self.world(self.DRAINED)
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], "DrainsMoved: the drains changed after the reconcile pass "
+                                            f"published {SYNC.CONFIDENTIAL_SOURCE_RECORD}")
+        self.assertEqual(world.changes, {})
+        for record in (SYNC.SOURCE_RECORD, SYNC.TRUSTED_SOURCE_RECORD):
+            self.assertIn(f"the drains changed after the reconcile pass published {record}", result["stderr"])
+        # The same drain, set before the pass published: what it published
+        # is copied.
+        world = self.world(self.DRAINED, ("us-east4",))
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], 0, result["stderr"])
+        self.assertEqual(len(world.changes), 6)
 
     def test_a_drain_set_during_the_copy_stops_the_next_write_of_any_name(self) -> None:
-        # The second read of the drain record, right before the first write
-        # (a confidential name), answers with a drain set since the source
-        # was read: that write and every later one is not made, and the run
-        # fails. Before, a copy in `mixed` wrote both ordinary names without
-        # reading the drains once.
-        world = self.world(later_state=self.DRAINED)
-        result = run(SYNC, world, "--apply")
-        self.assertEqual(result["outcome"], "DrainsMoved: the drains changed after "
-                                            f"{SYNC.CONFIDENTIAL_SOURCE_RECORD} was read")
-        self.assertEqual(world.changes, {})
-        # Later in the copy: the confidential names already match, and the
-        # drain is set after the ordinary source was read (the third read of
-        # the drain record: confidential source, ordinary source, first
-        # ordinary write). Neither ordinary name is written.
+        # From the third read of the drain record on, right before the first
+        # ordinary write: the two confidential names are written, no name
+        # after them.
         world = DrainedFromRead(3, self.DRAINED, '"v3;balancer=mixed"',
-                                backups={alias.name: [VM_ONE, VM_TWO] if alias.source == SYNC.CONFIDENTIAL_SOURCE_RECORD
-                                         else [VM_THREE] for alias in SYNC.ALIASES})
+                                backups={alias.name: [VM_ONE] for alias in SYNC.ALIASES})
+        self.pass_published(world.sources)
         result = run(SYNC, world, "--apply")
-        self.assertEqual(result["outcome"], f"DrainsMoved: the drains changed after {SYNC.SOURCE_RECORD} was read")
-        self.assertEqual(world.changes, {})
-        self.assertEqual(world.reads("TXT"), 3)
+        self.assertEqual(result["outcome"], "DrainsMoved: the drains changed after the reconcile pass "
+                                            f"published {SYNC.SOURCE_RECORD}")
+        self.assertEqual(set(world.changes), set(CONFIDENTIAL))
+        self.assertEqual(world.reads("TXT"), 6)
 
     def test_a_drain_record_that_cannot_be_read_before_a_write_stops_it(self) -> None:
-        world = self.world(later_state=RuntimeError("gcloud dns record-sets failed"))
+        world = self.world(RuntimeError("gcloud dns record-sets failed"))
         result = run(SYNC, world, "--apply")
         self.assertEqual(result["outcome"], "DrainsMoved: the drain record could not be read, so whether "
                                             f"the copy of {SYNC.CONFIDENTIAL_SOURCE_RECORD} is still current "
                                             "is not known")
         self.assertEqual(world.changes, {})
 
-    def test_a_dry_run_reads_the_drains_only_with_each_source(self) -> None:
+    def test_a_dry_run_reads_no_drains(self) -> None:
         world = self.world()
         result = run(SYNC, world)
         self.assertEqual(result["outcome"], 0, result["stderr"])
         self.assertEqual(world.changes, {})
-        self.assertEqual(world.reads("TXT"), 3)
+        self.assertEqual(world.reads("TXT"), 0)
 
 
 class TodaysCopyTests(NoHandover):
     """The ordinary copy against the script as it was before the balancer's
     step 4, kept under tools/testdata/before-step4/. Same scenarios, same fake
     world: the same output, outcome and changes, and the same commands but
-    these. The drain record is no longer read once to decide whether to read
-    the balancer's address: it is read right before each source and again
-    right before each write (check_drains). The address is read in every
-    setting, `off` included. A refusal also looks at the backup names before
-    it stands. Where the copy differs by design, CHANGED says how."""
+    these, after a pass that published what each source holds. The drain
+    record is no longer read once to decide whether to read the balancer's
+    address: it is read right before each write (check_drains). The address
+    is read in every setting, `off` included. A refusal also looks at the
+    backup names before it stands, and no longer stops the sources after it.
+    Where the copy differs by design, CHANGED says how."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -798,24 +1053,22 @@ class TodaysCopyTests(NoHandover):
         for name, world in self.SCENARIOS.items():
             for arguments in (("--apply",), ()):
                 with self.subTest(scenario=name, arguments=arguments):
+                    # After a pass that published what each source holds.
+                    self.world_published(World(**world))
                     before = run(self.before, World(**world), *arguments)
                     after = run(SYNC, World(**world), *arguments)
                     added = list(after.pop("commands"))
                     expected = before.pop("commands")
                     # The drain record, read before once to decide whether to
-                    # read the address, is read now right before each source
-                    # and right before each write, and nowhere else.
+                    # read the address, is read now right before each write,
+                    # and nowhere else.
                     self.assertEqual(expected.count(STATE_READ), 1)
                     expected = [command for command in expected if command != STATE_READ]
-                    sources = [i for i, command in enumerate(added) if command[:3] == ["gcloud", "dns", "record-sets"]
-                               and "A" in command and STATE_READ != command]
                     writes = [i for i, command in enumerate(added) if "change-resource-record-sets" in command]
-                    for index in sources:
-                        self.assertEqual(added[index - 1], STATE_READ)
                     for index in writes:
                         last = max(i for i, command in enumerate(added[:index]) if command[0] == "gcloud")
                         self.assertEqual(added[last], STATE_READ)
-                    self.assertEqual(added.count(STATE_READ), len(sources) + len(writes))
+                    self.assertEqual(added.count(STATE_READ), len(writes))
                     added = [command for command in added if command != STATE_READ]
                     for command in expected:
                         self.assertIn(command, added)
@@ -824,24 +1077,52 @@ class TodaysCopyTests(NoHandover):
                     # publishes it, is read in every setting now, once.
                     self.assertEqual(added.count(ADDRESS_READ), 0 if ADDRESS_READ in expected else 1)
                     added = [command for command in added if command != ADDRESS_READ]
+                    later = self.after_the_refusal(name, before, after)
                     self.assertEqual(after, before)
                     self.assertTrue(all(any(read in " ".join(command) for read in self.READS)
+                                        or command in [SYNC._source_command(source) for source in later]
                                         for command in added), added)
                     if name not in self.REFUSED:
                         self.assertEqual(added, [], "only a refusal may read more")
                     # In order, too: the commands of before are a subsequence.
+                    self.world_published(World(**world))
                     rerun = run(SYNC, World(**world), *arguments)["commands"]
                     positions = [rerun.index(command) for command in expected]
                     self.assertEqual(positions, sorted(positions))
 
+    def after_the_refusal(self, name: str, before: dict, after: dict) -> list[str]:
+        """A refusal no longer stops the sources after it: they are read and
+        copied as if it had not happened (here every name of them already
+        matches), and the refusal is said. The sources after it, with what
+        `after` printed for them and for the refusal taken out of it; after
+        that it must be `before`."""
+        if name not in self.REFUSED:
+            return []
+        sources = list(dict.fromkeys(alias.source for alias in SYNC.ALIASES))
+        refused = SYNC.SOURCE_RECORD
+        later = sources[sources.index(refused) + 1:]
+        names = [alias.name for alias in SYNC.ALIASES if alias.source in later]
+        printed = after["stdout"].splitlines(keepends=True)
+        kept = [line for line in printed if not any(line.startswith(f"{alias} already matches") for alias in names)]
+        self.assertEqual(len(printed) - len(kept), len(names), after["stdout"])
+        after["stdout"] = "".join(kept)
+        said = f"{refused} is not copied: {str(before['outcome']).partition(': ')[2]}\n"
+        self.assertTrue(after["stderr"].startswith(said), after["stderr"])
+        after["stderr"] = after["stderr"][len(said):]
+        return later
+
     def test_the_scenarios_make_real_changes_and_real_refusals(self) -> None:
         # A comparison of two runs that did nothing would pass too.
+        self.world_published(World(**self.SCENARIOS["off, a copy"]))
         copied = run(SYNC, World(**self.SCENARIOS["off, a copy"]), "--apply")
         self.assertEqual(copied["changes"], {"api.allyrouter.com.": [VM_ONE, VM_TWO]})
         for name in self.REFUSED:
+            self.world_published(World(**self.SCENARIOS[name]))
             refused = run(SYNC, World(**self.SCENARIOS[name]), "--apply")
             self.assertTrue(str(refused["outcome"]).startswith("ValueError"), name)
-        withdrawn = run(SYNC, World(**self.SCENARIOS["mixed, withdrawn by a pass that succeeded"]), "--apply")
+        withdrawn_world = World(**self.SCENARIOS["mixed, withdrawn by a pass that succeeded"])
+        self.world_published(withdrawn_world)
+        withdrawn = run(SYNC, withdrawn_world, "--apply")
         self.assertEqual(withdrawn["changes"], {name: [VM_ONE, VM_TWO] for name in ORDINARY})
 
     def test_the_changed_scenarios_differ_only_as_designed(self) -> None:
@@ -849,8 +1130,8 @@ class TodaysCopyTests(NoHandover):
             # Before: every name got the balancer beside the instances. Now
             # the names already hold the instances, and nothing is written.
             "mixed, a copy": ([VM_ONE, VM_TWO, BALANCER], 0, None, 0),
-            # The same under `off` (the way back below the floor): before, the
-            # balancer was not looked for and was copied.
+            # The same under `off`: before, the balancer was not looked for
+            # and was copied.
             "off, the record mixed left": ([VM_ONE, VM_TWO, BALANCER], 0, None, 0),
             # Before: every ordinary name got the balancer alone. Now they get
             # the attested membership the pass before handed over.
@@ -858,7 +1139,7 @@ class TodaysCopyTests(NoHandover):
         }
         for name, (old, old_outcome, new, new_outcome) in expected.items():
             with self.subTest(scenario=name):
-                self.hand_over([VM_THREE, VM_ONE, VM_TWO])
+                self.world_published(World(**self.CHANGED[name]), [VM_THREE, VM_ONE, VM_TWO])
                 before = run(self.before, World(**self.CHANGED[name]), "--apply")
                 after = run(SYNC, World(**self.CHANGED[name]), "--apply")
                 self.assertEqual((before["outcome"], after["outcome"]), (old_outcome, new_outcome), after["stderr"])
@@ -870,26 +1151,29 @@ class TodaysCopyTests(NoHandover):
         # any setting, any address could be the balancer's. The names the
         # copy would have reached are left (the address could not be read to
         # withdraw, or no name holds it).
-        self.hand_over(None)
         for name in ("only, the balancer alone and nothing handed over", "mixed, an address that cannot be read",
                      "off, an address that cannot be read"):
             with self.subTest(scenario=name):
+                self.world_published(World(**self.CHANGED[name]))
                 after = run(SYNC, World(**self.CHANGED[name]), "--apply")
                 if name.startswith("only"):
                     # Refused only because nothing could stand in: its own status.
                     self.assertEqual(after["outcome"], SYNC.NO_MEMBERSHIP_STATUS, after)
-                    self.assertIn("nothing more is copied, and every backup name keeps what it holds",
-                                  after["stderr"])
+                    self.assertIn("nothing more is copied: every backup name copied from a source above keeps "
+                                  "what it holds", after["stderr"])
                 else:
                     self.assertTrue(str(after["outcome"]).startswith("ValueError"), after)
                 self.assertFalse(set(ORDINARY) & set(after["changes"]))
                 self.assertNotIn(BALANCER, after["stdout"] + after["stderr"])
 
     def test_the_one_difference_is_the_withdrawal_after_a_refusal(self) -> None:
+        # (Besides the sources after the refusal, which are copied too, and
+        # here already match: test_every_scenario_is_todays.)
         for state in ('"v3;balancer=mixed"', '"v2"'):
             with self.subTest(state=state):
                 world = dict(state=state, sources={SYNC.SOURCE_RECORD: [VM_ONE]},
                              backups={name: [VM_ONE, VM_TWO, BALANCER] for name in ORDINARY})
+                self.world_published(World(**world))
                 before = run(self.before, World(**world), "--apply")
                 after = run(SYNC, World(**world), "--apply")
                 self.assertEqual(after["outcome"], before["outcome"])
@@ -1015,7 +1299,7 @@ class CallerTests(unittest.TestCase):
         # The secondary rolls go on after a failed pass with the copy, as they
         # always have (tools/test_balancer_off_is_today.py, FailedPassTests).
         secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
-        self.assertEqual(secondary.count("reconcile_and_copy_backup_dns_going_on\n"), 1)
+        self.assertEqual(secondary.count('reconcile_and_copy_backup_dns_going_on "${mode}"\n'), 1)
         self.assertNotIn("reconcile_and_copy_backup_dns\n", secondary)
         recover = (ROOT / "tools/recover-gcp-region.sh").read_text()
         self.assertIn("with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true", recover)
@@ -1023,35 +1307,126 @@ class CallerTests(unittest.TestCase):
                       recover)
 
     def test_a_secondary_roll_goes_on_when_only_the_membership_was_missing(self) -> None:
-        # Under `only` a pass that failed hands over no membership, and the
-        # copy after it stops with its own status (4); before the backup
-        # names stopped taking the balancer's address that copy succeeded.
+        # A pass that failed hands nothing over, and the copy after it stops
+        # with its own status (4); before the copy was bound to what the pass
+        # published, that copy succeeded.
         script = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns_going_on\n"
         for reconcile in ("0", "1"):
             with self.subTest(reconcile=reconcile):
                 code, commands, output = run_step(script, RECONCILE_STATUS=reconcile, COPY_STATUS="4")
                 self.assertEqual((code, commands), (0, [RECONCILE, COPY]))
-                self.assertIn("::warning::no attested membership could take the balancer's place in the "
-                              "backup domains", output)
+                self.assertIn("::warning::the pass published nothing current for some backup names; they keep "
+                              "what they hold, and the roll goes on", output)
         # Every other failed copy still fails the roll, as it always has.
         for status in ("1", "2", "3"):
             with self.subTest(copy=status):
                 self.assertEqual(run_step(script, RECONCILE_STATUS="1", COPY_STATUS=status)[:2],
                                  (int(status), [RECONCILE, COPY]))
         self.assertEqual(run_step(script, RECONCILE_STATUS="1")[:2], (0, [RECONCILE, COPY]))
+        # Except right after the roll drained its region: there status 4
+        # may leave the region's instances in the backup names, and fails
+        # the roll before the region is touched.
+        draining = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns_going_on draining\n"
+        for reconcile in ("0", "1"):
+            with self.subTest(draining=reconcile):
+                code, commands, output = run_step(draining, RECONCILE_STATUS=reconcile, COPY_STATUS="4")
+                self.assertEqual((code, commands), (4, [RECONCILE, COPY]))
+                self.assertIn("::error::the backup domains were not all copied from the pass that drained "
+                              "this region", output)
+        self.assertEqual(run_step(draining)[:2], (0, [RECONCILE, COPY]))
+        secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
+        self.assertEqual(secondary.count("rollout_step reconcile_dns draining\n"), 1)
+        self.assertIn('reconcile_and_copy_backup_dns_going_on "${mode}"\n', secondary)
+
+    def test_each_call_hands_over_in_a_file_new_for_it(self) -> None:
+        # The pass and the copy after it share a file made for that call, and
+        # removed after it. A later call never sees an earlier call's, so a
+        # pass that fails is never covered by what an earlier pass handed
+        # over: the copy after it (the secondary rolls copy after a failed
+        # pass) finds nothing, and copies nothing.
+        uv = ('#!/bin/bash\necho "uv ${QUILL_MEMBERSHIP_FILE:-<unset>}" >> "${COMMAND_LOG}"\n'
+              '[ "${RECONCILE_STATUS:-0}" = 0 ] || exit "${RECONCILE_STATUS}"\n'
+              'echo handed > "${QUILL_MEMBERSHIP_FILE}"\n')
+        python = ('#!/bin/bash\nif [ -f "${QUILL_MEMBERSHIP_FILE:-/nonexistent}" ]; then found=handed; '
+                  'else found=nothing; fi\n'
+                  'echo "python3 ${QUILL_MEMBERSHIP_FILE:-<unset>} ${found} $*" >> "${COMMAND_LOG}"\n'
+                  '[ "${found}" = handed ] || [[ "$*" == *--withdrawal-only* ]] || exit 4\n')
+        script = ("source tools/enclave-rollout-drain-lib.sh\n"
+                  "reconcile_and_copy_backup_dns_going_on\n"
+                  "RECONCILE_STATUS=1 reconcile_and_copy_backup_dns_going_on\n"
+                  "reconcile_and_copy_backup_dns\n"
+                  "RECONCILE_STATUS=1 reconcile_and_copy_backup_dns || true\n")
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for name, body in (("uv", uv), ("python3", python)):
+                (folder / name).write_text(body)
+                (folder / name).chmod(0o755)
+            log = folder / "commands.log"
+            done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                  cwd=ROOT, env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log),
+                                                 "RUNNER_TEMP": directory},
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = [line.split() for line in log.read_text().splitlines()]
+            files = [line[1] for line in lines]
+            self.assertEqual([line[0] for line in lines], ["uv", "python3"] * 4)
+            # Each call one file, the same for its pass and its copy, and a
+            # new one for every call, in a folder of its own under RUNNER_TEMP.
+            self.assertEqual([files[0], files[2], files[4], files[6]], [files[1], files[3], files[5], files[7]])
+            self.assertEqual(len(set(files)), 4, files)
+            self.assertTrue(all(Path(name).parent.parent == folder and Path(name).name == "handover.json"
+                                for name in files), files)
+            self.assertEqual([line[2] for line in lines if line[0] == "python3"],
+                             ["handed", "nothing", "handed", "nothing"])
+            self.assertIn("--withdrawal-only", lines[7])
+            self.assertIn("::warning::the pass published nothing current", done.stderr)
+            # Removed after each call.
+            self.assertFalse([name for name in files if Path(name).parent.exists()])
+
+    def test_only_a_folder_new_pass_handover_made_is_removed(self) -> None:
+        # The cleanup after each call removes the folder new_pass_handover
+        # made for it, and nothing else: a QUILL_MEMBERSHIP_FILE of any other
+        # shape (a folder shared with anything else, the temporary folder
+        # itself, none at all) is left as it is, with a warning.
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            made, shared, longer, other = (folder / name for name in (
+                "quill-handover-a1B2c3", "shared", "quill-handover-a1B2c3x", "quill-handover-q7Zz09"))
+            for path in (made, shared, longer, other):
+                path.mkdir()
+                (path / "keep").write_text("x")
+            cases = [(str(shared / "handover.json"), shared), (str(longer / "handover.json"), longer),
+                     (str(other / "other.json"), other), (f"{directory}/", folder), (f"{directory}/x", folder),
+                     ("", folder), (str(made / "handover.json"), None)]
+            for named, kept in cases:
+                with self.subTest(named=named):
+                    done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c",
+                                           "source tools/enclave-rollout-drain-lib.sh\nend_pass_handover\n"],
+                                          cwd=ROOT, env={"PATH": "/usr/bin:/bin", "QUILL_MEMBERSHIP_FILE": named},
+                                          capture_output=True, text=True, timeout=30)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    if kept is None:
+                        self.assertFalse(made.exists())
+                        self.assertEqual(done.stderr, "")
+                    else:
+                        self.assertTrue(kept.is_dir())
+                        self.assertTrue(all((path / "keep").exists() for path in (shared, longer, other)))
+                        self.assertIn("is not a handover new_pass_handover made; left as it is", done.stderr)
+            self.assertTrue(folder.is_dir())
 
     def test_the_stockout_finalizer_copies_only_what_its_own_pass_handed_over(self) -> None:
-        # The drain step's pass wrote the job's default file minutes before;
-        # a cleanup that fails before its own pass must not leave the copy
-        # that file (gcp_gateway_balancer.membership_file).
+        # The drain step's pass handed over minutes before, in a file of its
+        # own; a cleanup that fails before its own pass must not leave the
+        # copy that file. No file is the default anywhere
+        # (gcp_gateway_balancer.membership_file): a copy without one copies
+        # nothing.
         lines = (ROOT / ".github/workflows/relieve-mig-stockout.yml").read_text().splitlines()
         start = lines.index("      - name: Clear the drain if the region is healthy, and reconcile DNS")
         end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("      - name: "))
         step = [line.strip() for line in lines[start:end]]
         self.assertIn("QUILL_MEMBERSHIP_FILE: ${{ runner.temp }}/final-pass-membership.json", step)
-        self.assertNotEqual("final-pass-membership.json", "quill-canonical-membership.json")
         with mock.patch.dict(os.environ, {"RUNNER_TEMP": "/runner", "QUILL_MEMBERSHIP_FILE": ""}):
-            self.assertEqual(SYNC.balancer.membership_file().name, "quill-canonical-membership.json")
+            self.assertIsNone(SYNC.balancer.membership_file())
         drain = lines.index("      - name: Drain the region from canonical API DNS")
         drain_end = next(i for i in range(drain + 1, len(lines)) if lines[i].startswith("      - name: "))
         self.assertFalse([line for line in lines[drain:drain_end] if "QUILL_MEMBERSHIP_FILE" in line])

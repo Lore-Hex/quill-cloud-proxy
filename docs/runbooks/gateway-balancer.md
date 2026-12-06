@@ -39,40 +39,62 @@ Derived names are the mirror (`api.quillrouter.com`) and the plain NYTE name
 rollout's gates and the regional monitors need them. So do the backup
 domains' copies in Route 53 (`tools/sync-route53-api-aliases.py`): a backup
 name never holds the balancer's address, in any setting, and the copy reads
-the address and leaves it out under `off` too. One whose source is the
-balancer's address alone (under `only`) gets instead the attested membership
-that the reconcile pass before the copy, in the same job, handed over: the
-instances that attested in that pass, less drained, pending and excluded
-regions and instances their group is removing. It is taken only if it is at
-most ten minutes old, holds at least two addresses, and was computed under
-the drains that are still the drains; otherwise the backup name keeps what it has and the
-copy fails. The pass writes it only with the setting on, to
-`QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`, and removes
-it at the start of every pass, so a pass that fails, or stops below the
-floor, hands over nothing. A dry run neither writes it nor removes it; a
-file that cannot be removed is an error, and the pass goes on (its own
-write replaces it). It is written as a new file of the pass's own (created
-exclusively, mode 0600) and renamed into place, and read only if it is a
-plain file of this user's that no one else can write, not a link, and at
-most 64 KiB. It hands over nothing either when it cannot
-confirm that no instance in it is being removed: a group that could not be
-read (`reconcile: the attested membership is not handed to the Route 53
-copy: which instances their groups are removing could not be read ...`), or
-an instance in a region with no group of the inventory. By hand, put the same
-`QUILL_MEMBERSHIP_FILE=<a file of your own>` in front of the pass and the
-copy, and run the copy within ten minutes. `tools/recover-gcp-region.sh` run
-by hand, with neither `RUNNER_TEMP` nor `QUILL_MEMBERSHIP_FILE`, makes a
-private one of its own and removes it on the way out. The stockout
-workflow's last step names a file of its own, so its copy takes only what
-that step's pass handed over, never what the drain step's pass left.
+the address and leaves it out under `off` too.
 
-Every copy carries the drains it was made under: those the pass computed
-the attested membership under, or, for a copy of a source record (a policy
-name's included), the drains read right before that record. The copy reads
-the drains again before every write, and stops if they changed
-(`... the drains changed after <source> was read`) or cannot be read: a
-drain set while the copy runs is not undone by a copy of what the source
-held before it.
+The copy copies only what the reconcile pass before it, in the same job,
+handed over: from each source record, the addresses that pass published
+there (or found there already) and that the record still holds, under the
+drains that pass published them under. A record the pass did not publish is
+not copied, and its backup names keep what they hold, less the balancer's
+address: the canonical record below the floor, or every record after a pass
+that failed before it got to them. A backup name whose source is the
+balancer's address alone (under `only`) gets instead the attested membership
+the pass handed over with the setting on: the instances that attested in
+that pass, outside drained, pending and excluded regions, that their own
+group lists as staying (current action `NONE`, `VERIFYING` or `REFRESHING`),
+each confirmed by name. Each region's group is read on its own: one that
+cannot be read leaves only its own region's instances out (`reconcile: left
+out of the attested membership handed to the Route 53 copy, as not
+confirmed staying in their group: [...]`), and so do an instance its group
+does not list and one it lists as doing anything else. With fewer than two
+confirmed, no membership is handed over.
+
+What a pass hands over is a file (`QUILL_MEMBERSHIP_FILE`) new for that
+pass: every caller makes it in a private directory of its own
+(`new_pass_handover` in `tools/enclave-rollout-drain-lib.sh`) and removes that
+directory after the copy (`end_pass_handover`, which removes no folder of
+any other shape), so a copy never reads what an earlier pass wrote,
+not even a file that pass could not remove. The pass writes it once its
+records are published, and below the floor or after a failure in one record
+too, with only what it did publish; it writes nothing if it failed before
+that, or if the drains or the setting changed under it, and a dry run
+writes nothing. A file named again by hand that cannot be removed (a
+directory, say) is an error, and the pass goes on with DNS; its write then
+fails too, so the copy after it copies nothing and fails: never name the
+same file for two passes. The file is written as a new file of the pass's own (created
+exclusively, mode 0600) and renamed into place, and read only if it is a
+plain file of this user's that no one else can write, not a link, at most
+64 KiB and at most ten minutes old. With no `QUILL_MEMBERSHIP_FILE` a pass
+hands nothing over, and a copy refuses every source and fails. The stockout
+workflow's last step and every recovery pass name a file of their own in
+the same way, so each copy takes only what its own pass handed over.
+
+Every source and every backup name is copied on its own: one that is
+refused or fails does not keep the others from being copied, the policy
+names above all. When the only sources not copied are ones the pass
+published nothing current in, or handed over no membership for, every other
+source was copied, the withdrawal (below) reached every backup name and no
+certificate delegation failed, the copy exits 4 (`nothing more is copied:
+every backup name copied from a source above keeps what it holds, less the
+balancer's address`). Any other failure fails it as before.
+
+Every copy carries the drains its source was published under: those the
+pass pinned while it published that record (a policy name's included), or
+computed the attested membership under, never drains read later. The copy
+reads the drains again before every write, and stops if they changed
+(`... the drains changed after the reconcile pass published <source>`) or
+cannot be read: a drain set after the pass is not undone by a copy of what
+the pass published before it.
 
 The policy names keep instance addresses in every setting too, `mixed` and
 `only` included: the confidential and trusted names
@@ -137,23 +159,32 @@ was.
 
 The backup domains never hold the balancer's address, so the way back
 changes nothing there by itself; the next copy after that pass (the
-five-minute workflow runs it) copies the attested instances, as before. To
-copy by hand, with Route 53 credentials:
+five-minute workflow runs it) copies the attested instances, as before. A
+copy takes only what a pass in the same call published, so a copy run on
+its own refuses every source and fails. To copy by hand, run a pass and the
+copy together, with Route 53 credentials and the five-minute workflow's
+variables:
 
 ```bash
-python3 tools/sync-route53-api-aliases.py           # what it would change
-python3 tools/sync-route53-api-aliases.py --apply
+export QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
+  QUILL_CANONICAL_DNS_MIRRORS=quillrouter-com:api.quillrouter.com. \
+  QUILL_NYTE_API_ALIASES_ENABLED=1 QUILL_PUBLISH_REGIONAL=1 \
+  QUILL_REGIONAL_ZONE=quillrouter-com QUILL_REGIONAL_SUFFIX=quillrouter.com
+source tools/enclave-rollout-drain-lib.sh
+reconcile_and_copy_backup_dns   # an applied pass, then the copy of what it published
 ```
 
 Below the floor `off` still takes the address out wherever something can
 take its place ("Below the floor", below): from a record that holds instance
 addresses beside it, keeping them, and from a record that is the balancer's
 address alone, by publishing the instances that attest in that pass, even
-one. One attested instance serves callers; a balancer you turned away from
-may not. With none, or if their groups cannot be read, the pass keeps the
-record and fails with an error that says so (`... the setting is off, but
-nothing can take its place (...); left in place, so callers still reach the
-balancer`); see "Below the floor, by hand". The copy still reads the balancer's address under `off` and leaves it out,
+one, each confirmed by name as staying in its group (the floor fallback,
+written at a time to live of 59 s; later passes below the floor keep it
+following the instances that attest). One attested instance serves callers;
+a balancer you turned away from may not. With none confirmed, the pass keeps
+the record and fails with an error that says so (`... the setting is off,
+but nothing can take its place (...); left in place, so callers still reach
+the balancer`); see "Below the floor, by hand". The copy still reads the balancer's address under `off` and leaves it out,
 so no backup name takes it from a record the way back left.
 
 It holds during a rollout too. A drain flag that is waiting out its settle
@@ -443,18 +474,20 @@ record and its mirror (`canonical_below_the_floor`):
 |---|---|---|
 | `only` | not looked at | kept; in the B7 emergency, as under `mixed` |
 | `mixed` | rewritten without it, the instance addresses kept | kept, and reported as an error |
-| `off` | rewritten without it, the instance addresses kept | replaced by the instances that attest in this pass, even one; kept, and reported as an error, if there are none |
+| `off` | rewritten without it, the instance addresses kept | replaced by the instances that attest in this pass, even one (the floor fallback, which later passes below the floor keep following); kept, and reported as an error, if there are none |
 
 `reconcile: floor: withdrawing the balancer's address from ...` and
 `reconcile: floor: ... is the balancer's address alone and the setting is
 off: publishing the 1 instance(s) that attest in this pass [...] in its
-place, below the floor of 2` say what was done. `reconcile: floor: ... is the
+place, below the floor of 2 (the floor fallback, TTL 59)` say what was
+done. `reconcile: floor: ... is the
 balancer's address alone (setting mixed), and fewer than 2 instances attest,
 so nothing current can take its place; left in place` and `reconcile: floor:
 ... is the balancer's address alone and the setting is off, but nothing can
 take its place (<why>); left in place, so callers still reach the balancer`
-say what was not. The pass still fails, and hands the Route 53 copy no
-attested membership. If the B7 emergency stands as well, it fails with the
+say what was not. The pass still fails. It hands the Route 53 copy what it
+did publish (the NYTE and policy names), never the canonical record or its
+mirror, and no attested membership. If the B7 emergency stands as well, it fails with the
 emergency's status, 3 (`[FAIL] only N healthy (< MIN_HEALTHY=2); the
 last-good record is left in place, and the B7 emergency stands`), and its
 lease is released as failed. Two more records to know about:
@@ -468,11 +501,12 @@ lease is released as failed. Two more records to know about:
   keeping its other addresses. It does that in every setting (after the way
   back, `off`, a backup name must not keep the address either) and never
   prints the address. The ordinary
-  copy, in every setting, does the same when it refuses any one source
-  or stops part way for any other reason (a read or a write that fails, a
-  cancelled run: the names after it would otherwise keep the address), then
-  fails as before. The error the copy fails with is printed with the
-  balancer's address redacted, and so is a cancellation during the
+  copy takes every source and every backup name on its own (above), and,
+  in every setting, does the same withdrawal when any source was not
+  copied or any name not updated, for any reason, or the run was cancelled
+  part way (the names it did not reach would otherwise keep the address),
+  then fails as before, or exits 4 (above). The error the copy fails with
+  is printed with the balancer's address redacted, and so is a cancellation during the
   withdrawal of either. Both try every backup name of every source on its
   own. A name that cannot be read or changed, for any reason (`<name>
   could not be read or changed: ...; it may still hold the balancer's
@@ -540,18 +574,22 @@ lease is released as failed. Two more records to know about:
     reconcile step (which fails the roll if its copy fails, and a recovery
     that then fails runs the withdrawal on its way out), or the five-minute
     workflow, which runs the withdrawal after a failed copy. One copy that
-    fails does not fail the roll there either: a copy that stopped only
-    because no current attested membership could take the balancer's place,
-    after the withdrawal reached every backup name and with no certificate
-    delegation failed, exits 4 (`... nothing more is copied, and every
-    backup name keeps what it holds, less the balancer's address`), and the
-    roll warns and goes on. Under `only` a pass that failed hands over no
-    membership, and before the backup names stopped taking the balancer's
-    address that copy succeeded. Everywhere else status 4 fails the step as
-    any failed copy does.
+    fails does not fail the roll there either: one that exits 4 (above:
+    only sources the pass published nothing current in, or no membership
+    for, were not copied), and the roll warns and goes on. Their backup
+    names keep what they hold, less the balancer's address, as after a pass
+    that failed before the copy was bound to what passes publish, when that
+    copy succeeded. Except at the step right after the roll drains its
+    region (`rollout_step reconcile_dns draining`): there such a copy may
+    have left the region's instances in a backup name, and the roll's wait
+    for the drain (`tools/wait-canonical-drained.sh`) reads no backup name,
+    so status 4 fails the roll there (`::error::the backup domains were not
+    all copied from the pass that drained this region ...`), before the
+    region is touched. Everywhere else status 4 fails the step as any
+    failed copy does.
   - A recovery runs each pass and the copy after it under one hold of the
-    wave's lock (one handover file serves the whole wave, and a peer's pass
-    in between would replace it). A failed recovery runs a pass and the
+    wave's lock (each pass hands its copy a file new for it, and a peer's
+    drain change in between would stop the copy). A failed recovery runs a pass and the
     withdrawal on its way out, under one hold too, and still fails.
   - The stockout workflow's last step copies after a failed pass as it
     always did; the copy then follows the withdrawal itself.
@@ -567,11 +605,21 @@ lease is released as failed. Two more records to know about:
   its place. Under `off` it is replaced by the instances that attest in this
   pass, even one: `off` is the way away from a balancer that may be what is
   broken. They are the ones outside drained, pending and excluded regions
-  that their group is confirmed not to be removing; the groups are read for
-  this, though `off` reads them nowhere else. If a group cannot be read, or
-  an instance is in a region with no group of the inventory, or none
-  attests, nothing is published and the record is kept, with an error that
-  says why. An older list of addresses is never used. The
+  that their own group lists as staying (current action `NONE`,
+  `VERIFYING` or `REFRESHING`), each confirmed by name; the groups are read
+  for this, each region's on its own, though `off` reads them nowhere else.
+  An instance whose region's group cannot be read, that its group does not
+  list, or that it lists as doing anything else (deleting, abandoning,
+  restarting or recreating it, say) is left out, and said; with none left,
+  or none attesting, nothing is published and the record is kept, with an
+  error that says why. What is published is the floor fallback: it is
+  written at a time to live of 59 s, one short of the ordinary 60, and that
+  marks it. Every later pass below the floor under `off` gives a record so
+  marked the instances that attest in that pass, so an instance that stops
+  attesting does not stay the one address callers get (with none, it is
+  kept, as an error); the first pass above the floor writes it again at
+  60 s, and it is an ordinary record again. An older list of addresses is
+  never used. The
   per-region records, say, keep what each region's last-good pass left,
   which can be an instance that no longer attests, or one its group is
   deleting, and publishing them would replace a working balancer with
@@ -605,7 +653,7 @@ A pass with the setting `off` below the floor reads the balancer's address
 whenever the canonical record or its mirror holds anything, and takes it out
 (above): after `mixed`, from beside the last-good instances; after `only`,
 by publishing what attests in that pass. It reads the groups only for a
-record that is the address alone. Above the floor, the first `off` pass
+record that is the address alone, or the floor fallback. Above the floor, the first `off` pass
 publishes the attested instances as it always did.
 
 ### Below the floor, by hand
@@ -633,7 +681,7 @@ export CLOUDSDK_CORE_PROJECT=quill-cloud-proxy
 QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
   uv run --script tools/reconcile-enclave-dns.py --list-drain-regions --regions-only
 # 2. The running enclave instances, and what each group is doing to them:
-#    leave out any whose current action is not NONE.
+#    keep only those whose current action is NONE, VERIFYING or REFRESHING.
 gcloud compute instances list --filter='tags.items=quill-enclave AND status=RUNNING' \
   --format='table(name,zone.basename(),networkInterfaces[0].accessConfigs[0].natIP)'
 gcloud compute instance-groups managed list-instances <group> --region=<region> \
@@ -650,12 +698,21 @@ gcloud dns record-sets update api.trustedrouter.com. --zone=trustedrouter-com \
   --type=A --ttl=60 --rrdatas="${ips}"
 gcloud dns record-sets update api.quillrouter.com. --zone=quillrouter-com \
   --type=A --ttl=60 --rrdatas="${ips}"
-# 5. The backup domains, with Route 53 credentials.
-python3 tools/sync-route53-api-aliases.py --apply
+# 5. The backup domains, with Route 53 credentials: take the balancer's
+#    address out of every backup name that holds it. Nothing is copied: a
+#    copy takes only what a pass in the same call published, and it refuses
+#    a source of fewer than two addresses anyway. The first pass above the
+#    floor, and the copy after it, put the instances there.
+python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only
 ```
 
+A backup name that is the balancer's address alone is left as it is by
+step 5, and the run says so and fails: by hand no pass handed over an
+attested membership to take its place.
+
 A pass below the floor with `off` leaves a record without the balancer's
-address as it is, so these stay as published by hand; the first pass above the floor
+address as it is (one at the ordinary time to live is not the floor
+fallback), so these stay as published by hand; the first pass above the floor
 publishes the attested instances in their place. What was checked by hand is
 true when it was checked: this is a last resort to take the balancer's
 address out, not a health statement.
@@ -736,17 +793,22 @@ region's name at the start of that time and not at its end. Other actions
 (`RECREATING`, `RESTARTING` and the like) keep the instance a member: it is
 judged by attestation like any other.
 
-- A group that cannot be read leaves nothing out, which is what every pass
-  did before (`could not read which instances their groups are deleting`).
+- A group that cannot be read leaves nothing of its own region out, which
+  is what every pass did before (`reconcile: the instances of <group> could
+  not be read (...); none of <region> is left out as leaving, or confirmed
+  as staying, this pass`). Every other region's group is still read and
+  used on its own.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no group is read and every name is what it was,
   except below the floor for a canonical record that is the balancer's
-  address alone ("Below the floor", above).
-- The pass hands the Route 53 copy no attested membership unless every
-  instance in it is confirmed not to be leaving: a group that could not be
-  read, or an instance in a region with no group of the inventory, holds it
-  back ("The setting", above).
+  address alone or the floor fallback ("Below the floor", above).
+- The attested membership handed to the Route 53 copy holds only instances
+  that their own group lists as staying (`NONE`, `VERIFYING` or
+  `REFRESHING`), each confirmed by name: one whose region's group could not
+  be read, that its group does not list, or that it lists as doing anything
+  else (`RECREATING` and `RESTARTING` included) is left out of it, and with
+  fewer than two left none is handed over ("The setting", above).
 
 ## Open interleavings
 

@@ -187,6 +187,17 @@ class ReadTests(ModuleTest):
         with self.assertRaises(balancer.Unreadable):
             balancer.current_mode()
 
+    def test_a_drain_record_of_another_shape_is_never_off(self) -> None:
+        # No list of values (none, or text that would read as no value), an
+        # empty answer, and two rows: each value counts, the last row does
+        # not stand for the others.
+        row = {"name": balancer.STATE_RECORD, "type": "TXT"}
+        for answer in ([dict(row, rrdatas=None)], [dict(row, rrdatas="")], [dict(row)], None,
+                       [dict(row, rrdatas=['"v3;balancer=only"']), dict(row, rrdatas=['"v2"'])]):
+            with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", return_value=answer):
+                balancer.current_mode()
+
     def test_a_read_is_retried_and_then_gives_up_without_quoting_gcloud(self) -> None:
         self.gcloud.fail = {"addresses describe": 2}
         self.assertEqual(balancer.address(), ADDRESS)
@@ -249,9 +260,8 @@ class ReadTests(ModuleTest):
             })
         read.assert_called_once_with(
             ["compute", "backend-services", "get-health", balancer.BACKEND_SERVICE, "--global"])
-        with mock.patch.object(balancer, "gcloud_json", return_value=None):
-            self.assertEqual(balancer.health(), {})
-        for bad in ({}, [{"backend": "nowhere"}],
+        # An empty answer (gcloud lists none as []) is not "no backend".
+        for bad in (None, {}, [{"backend": "nowhere"}],
                     [{"backend": group_url("us-east4"), "status": {"healthStatus": [{"instance": "x"}]}}],
                     [{"backend": group_url("us-east4"), "status": {"healthStatus": [
                         {"instance": f"{COMPUTE}/zones/z/instances/a"}]}}]):
@@ -728,48 +738,36 @@ def managed(name: str, action: str, zone: str = "us-east4-a") -> dict:
             "version": {"instanceTemplate": f"{COMPUTE}/global/instanceTemplates/quill-enclave-tpl-useast4-009"}}
 
 
-class LeavingTests(unittest.TestCase):
-    def test_deleting_and_abandoning_are_leaving_and_nothing_else_is(self) -> None:
-        answers = {
-            "quill-enclave-mig-useast4": [managed("e-1", "DELETING"), managed("e-2", "NONE"),
-                                          managed("e-3", "ABANDONING"), managed("e-4", "CREATING")],
-            "quill-enclave-mig-us": [managed("c-1", "RECREATING", "us-central1-b"),
-                                     managed("c-2", "VERIFYING", "us-central1-b")],
-            "quill-enclave-mig-eu": None,  # an empty group answers nothing
-        }
-        asked: list[list[str]] = []
-
-        def read(args: list[str]) -> object:
-            asked.append(args)
-            return answers[args[4]]
-
-        with mock.patch.object(balancer, "gcloud_json", side_effect=read):
-            leaving = balancer.instances_leaving({
-                "us-east4": "quill-enclave-mig-useast4", "us-central1": "quill-enclave-mig-us",
-                "europe-west4": "quill-enclave-mig-eu"})
-        self.assertEqual(leaving, {"e-1", "e-3"})
+class GroupMembersTests(unittest.TestCase):
+    def test_each_instance_with_the_action_its_group_names(self) -> None:
+        listing = [managed("e-1", "DELETING"), managed("e-2", "NONE"), managed("e-3", "ABANDONING"),
+                   managed("e-4", "CREATING"), managed("e-5", "VERIFYING"), managed("e-6", "RECREATING")]
+        with mock.patch.object(balancer, "gcloud_json", return_value=listing) as read:
+            members = balancer.group_members("us-east4", "quill-enclave-mig-useast4")
+        self.assertEqual(members, {"e-1": "DELETING", "e-2": "NONE", "e-3": "ABANDONING",
+                                   "e-4": "CREATING", "e-5": "VERIFYING", "e-6": "RECREATING"})
+        read.assert_called_once_with(["compute", "instance-groups", "managed", "list-instances",
+                                      "quill-enclave-mig-useast4", "--region", "us-east4"])
         self.assertEqual(balancer.LEAVING_ACTIONS, frozenset({"DELETING", "ABANDONING"}))
-        self.assertEqual(asked, [
-            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-eu",
-             "--region", "europe-west4"],
-            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-us",
-             "--region", "us-central1"],
-            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-useast4",
-             "--region", "us-east4"],
-        ])
-        with mock.patch.object(balancer, "gcloud_json", side_effect=AssertionError("read")):
-            self.assertEqual(balancer.instances_leaving({}), set())
+        self.assertEqual(balancer.STAYING_ACTIONS, frozenset({"NONE", "VERIFYING", "REFRESHING"}))
+        self.assertFalse(balancer.LEAVING_ACTIONS & balancer.STAYING_ACTIONS)
+        # gcloud lists an empty group as [].
+        with mock.patch.object(balancer, "gcloud_json", return_value=[]):
+            self.assertEqual(balancer.group_members("us-east4", "quill-enclave-mig-useast4"), {})
 
-    def test_an_answer_that_cannot_be_understood_is_never_nothing_leaving(self) -> None:
-        for answer in ({}, "x", [{"currentAction": "DELETING"}], [{"instance": "nowhere", "currentAction": "NONE"}],
+    def test_an_answer_that_cannot_be_understood_is_never_an_empty_group(self) -> None:
+        # An empty answer (exit 0, nothing printed) included: it would list
+        # no instance as leaving, and confirm none as gone.
+        for answer in (None, {}, "x", [{"currentAction": "DELETING"}],
+                       [{"instance": "nowhere", "currentAction": "NONE"}],
                        [dict(managed("e-1", "DELETING"), currentAction=None)],
                        [dict(managed("e-1", "DELETING"), currentAction="")], [7]):
             with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
                     mock.patch.object(balancer, "gcloud_json", return_value=answer):
-                balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+                balancer.group_members("us-east4", "quill-enclave-mig-useast4")
         with self.assertRaises(balancer.Unreadable), mock.patch.object(
                 balancer, "gcloud_json", side_effect=balancer.Unreadable("failed after 3 attempts")):
-            balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+            balancer.group_members("us-east4", "quill-enclave-mig-useast4")
 
 
 class ProxyHeaderTests(unittest.TestCase):
@@ -821,8 +819,11 @@ class ProxyHeaderTests(unittest.TestCase):
 
 
 class MembershipTests(unittest.TestCase):
-    """The attested membership a reconcile pass hands the Route 53 copy: where
-    it is kept, what is written, and every way a file is refused."""
+    """What a reconcile pass hands the Route 53 copy: where it is kept, what is
+    written, and every way a file is refused."""
+
+    PUBLISHED = [{"zone": "trustedrouter-com", "record": "api.trustedrouter.com.",
+                  "addresses": ["203.0.113.1", "203.0.113.2"]}]
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -834,48 +835,85 @@ class MembershipTests(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def document(self, **changes: object) -> None:
-        document = {"version": 1, "written_at": time.time(), "drained": ["us-east4"],
-                    "addresses": ["203.0.113.1", "203.0.113.2"], **changes}
+        document = {"version": 2, "written_at": time.time(), "drained": ["us-east4"],
+                    "published": self.PUBLISHED, "addresses": ["203.0.113.1", "203.0.113.2"], **changes}
         self.path.write_text(json.dumps(document), encoding="utf-8")
         self.path.chmod(0o600)
 
     def test_where_it_is_kept(self) -> None:
         with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/somewhere/m.json", "RUNNER_TEMP": "/runner"}):
             self.assertEqual(balancer.membership_file(), Path("/somewhere/m.json"))
-        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "", "RUNNER_TEMP": "/runner"}):
-            self.assertEqual(balancer.membership_file(), Path("/runner/quill-canonical-membership.json"))
-        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": " ", "RUNNER_TEMP": ""}):
-            self.assertIsNone(balancer.membership_file())
-            # Nothing is written or removed then, and nothing can be read.
-            balancer.write_membership(["203.0.113.1"], [])
-            balancer.clear_membership()
-            with self.assertRaisesRegex(ValueError, "no membership file is configured"):
-                balancer.read_membership()
+        # Only where the caller says: a workflow's RUNNER_TEMP is no default,
+        # since a file there would outlive the pass that wrote it.
+        for unset in ({"QUILL_MEMBERSHIP_FILE": "", "RUNNER_TEMP": "/runner"},
+                      {"QUILL_MEMBERSHIP_FILE": " ", "RUNNER_TEMP": ""}):
+            with self.subTest(unset=unset), mock.patch.dict(os.environ, unset):
+                self.assertIsNone(balancer.membership_file())
+                # Nothing is written or removed then, and nothing can be read:
+                # that is a failure, not "nothing handed over".
+                balancer.write_membership(["203.0.113.1"], [])
+                balancer.clear_membership()
+                with self.assertRaisesRegex(ValueError, "no handover file is configured") as refused:
+                    balancer.read_membership()
+                self.assertNotIsInstance(refused.exception, balancer.MembershipAbsent)
+        self.assertFalse(Path("/runner").exists())
 
     def test_what_is_written_is_read_back(self) -> None:
-        balancer.write_membership(["203.0.113.2", "203.0.113.1"], {"us-east4": "rollout:7"}, now=1000.0)
+        balancer.write_membership(
+            ["203.0.113.2", "203.0.113.1"], {"us-east4": "rollout:7"}, now=1000.0,
+            published={("trustedrouter-com", "api.trustedrouter.com."): ["203.0.113.2", "203.0.113.1"],
+                       ("trustedrouter-com", "api.trusted.trustedrouter.com."): []})
         self.assertEqual(json.loads(self.path.read_text()), {
-            "version": 1, "written_at": 1000.0, "drained": ["us-east4"],
+            "version": 2, "written_at": 1000.0, "drained": ["us-east4"],
+            "published": [
+                {"zone": "trustedrouter-com", "record": "api.trusted.trustedrouter.com.", "addresses": []},
+                {"zone": "trustedrouter-com", "record": "api.trustedrouter.com.",
+                 "addresses": ["203.0.113.1", "203.0.113.2"]}],
             "addresses": ["203.0.113.1", "203.0.113.2"]})
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(sorted(item.name for item in self.directory.iterdir()), ["membership.json"])
-        self.assertEqual(balancer.read_membership(now=1600.0),
-                         balancer.Membership(["203.0.113.1", "203.0.113.2"], frozenset({"us-east4"})))
+        read = balancer.read_membership(now=1600.0)
+        self.assertEqual(read.addresses, ["203.0.113.1", "203.0.113.2"])
+        self.assertEqual(read.drained, frozenset({"us-east4"}))
+        self.assertEqual(read.published_in("trustedrouter-com", "api.trustedrouter.com."),
+                         frozenset({"203.0.113.1", "203.0.113.2"}))
+        self.assertEqual(read.published_in("trustedrouter-com", "api.trusted.trustedrouter.com."), frozenset())
+        # A record the pass did not reconcile, or one of the same name in
+        # another zone, is not one it published anything in.
+        self.assertIsNone(read.published_in("trustedrouter-com", "api.confidential.trustedrouter.com."))
+        self.assertIsNone(read.published_in("quillrouter-com", "api.trustedrouter.com."))
         # As fresh as allowed both ways: ten minutes old, a minute ahead.
         balancer.read_membership(now=940.0)
+        # No membership handed over (the setting off): published records still are.
+        balancer.write_membership(None, [], now=1000.0, published={("z", "r."): ["203.0.113.9"]})
+        read = balancer.read_membership(now=1000.0)
+        self.assertIsNone(read.addresses)
+        self.assertEqual(read.published_in("z", "r."), frozenset({"203.0.113.9"}))
         balancer.clear_membership()
         self.assertFalse(self.path.exists())
         balancer.clear_membership()  # nothing there: nothing happens
 
+    def test_nothing_current_is_told_apart_from_a_file_that_cannot_be_used(self) -> None:
+        now = time.time()
+        absent = {
+            "it is not there": (lambda: None, "no reconcile pass in this job handed anything over"),
+            "it is too old": (lambda: self.document(written_at=now - 601), "601 s old"),
+        }
+        for name, (make, reason) in absent.items():
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                make()
+                with self.assertRaisesRegex(balancer.MembershipAbsent, reason):
+                    balancer.read_membership(now=now)
+
     def test_every_other_file_is_refused(self) -> None:
         now = time.time()
         cases = {
-            "it is not there": (lambda: None, "no reconcile pass in this job handed over"),
-            "it is too old": (lambda: self.document(written_at=now - 601), "601 s old"),
             "it is from the future": (lambda: self.document(written_at=now + 61), "-61 s old"),
             "it has no time": (lambda: self.document(written_at=None), "has no time"),
             "its time is a truth value": (lambda: self.document(written_at=True), "has no time"),
-            "it is of another version": (lambda: self.document(version=2), "not of a version this reads"),
+            "it is of the version before": (lambda: self.document(version=1), "not of a version this reads"),
+            "it is of another version": (lambda: self.document(version=3), "not of a version this reads"),
             # JSON true equals 1 in Python.
             "its version is a truth value": (lambda: self.document(version=True), "not of a version this reads"),
             "it has no version": (lambda: self.document(version=None), "not of a version this reads"),
@@ -883,8 +921,20 @@ class MembershipTests(unittest.TestCase):
             "it is not an object": (lambda: self.path.write_text("[]", encoding="utf-8"),
                                     "not of a version this reads"),
             "its addresses are not a list": (lambda: self.document(addresses="203.0.113.1"), "cannot be understood"),
+            "its addresses are an empty list": (lambda: self.document(addresses=[]), "cannot be understood"),
             "an address is not text": (lambda: self.document(addresses=["203.0.113.1", 7]), "cannot be understood"),
             "its drains are not a list": (lambda: self.document(drained=None), "cannot be understood"),
+            "it has no published records": (lambda: self.document(published=None), "cannot be understood"),
+            "a published record has no zone": (
+                lambda: self.document(published=[{"record": "r.", "addresses": []}]), "cannot be understood"),
+            "a published record has more": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], drained=[])]), "cannot be understood"),
+            "a published address is not text": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], addresses=[7])]), "cannot be understood"),
+            "a published record is not an object": (
+                lambda: self.document(published=["api.trustedrouter.com."]), "cannot be understood"),
+            "a record is published twice": (
+                lambda: self.document(published=self.PUBLISHED * 2), "names a record twice"),
             "others can write it": (lambda: (self.document(), self.path.chmod(0o620)), "no one else can write"),
             "anyone can write it": (lambda: (self.document(), self.path.chmod(0o602)), "no one else can write"),
             "it is a directory": (lambda: self.path.mkdir(), "not a plain file"),
@@ -904,6 +954,8 @@ class MembershipTests(unittest.TestCase):
                 make()
                 with self.assertRaisesRegex(ValueError, reason) as refused:
                     balancer.read_membership(now=now)
+                # Something is wrong: never "nothing handed over".
+                self.assertNotIsInstance(refused.exception, balancer.MembershipAbsent)
                 # It says why, never what the file holds.
                 self.assertNotIn("203.0.113", str(refused.exception))
 
@@ -931,7 +983,7 @@ class MembershipTests(unittest.TestCase):
         self.assertEqual(balancer.read_membership().addresses, ["203.0.113.1", "203.0.113.2"])
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
-    def test_a_link_or_a_file_of_another_user_is_refused(self) -> None:
+    def test_a_link_or_a_file_of_another_user_is_refused_before_a_byte_is_read(self) -> None:
         self.document()
         target = self.directory / "elsewhere.json"
         self.path.rename(target)
@@ -941,9 +993,30 @@ class MembershipTests(unittest.TestCase):
         self.path.unlink()
         target.rename(self.path)
         balancer.read_membership()
-        with mock.patch.object(balancer.os, "getuid", return_value=os.getuid() + 1), \
-                self.assertRaisesRegex(ValueError, "not a plain file of this user's"):
-            balancer.read_membership()
+        opened: list[str] = []
+        real_fdopen = balancer.os.fdopen
+
+        def fdopen(*args: object, **kwargs: object):
+            handle = real_fdopen(*args, **kwargs)
+            read = handle.read
+
+            def reading(*a: object) -> bytes:
+                opened.append("read")
+                return read(*a)
+
+            handle.read = reading  # type: ignore[method-assign]
+            return handle
+
+        for name, patch in (("another user", mock.patch.object(balancer.os, "getuid", return_value=os.getuid() + 1)),
+                            ("others can write it", contextlib.nullcontext())):
+            with self.subTest(name):
+                if name == "others can write it":
+                    self.path.chmod(0o622)
+                opened.clear()
+                with patch, mock.patch.object(balancer.os, "fdopen", side_effect=fdopen), \
+                        self.assertRaisesRegex(ValueError, "not a plain file of this user's"):
+                    balancer.read_membership()
+                self.assertEqual(opened, [])
 
 
 class CapacityTests(ModuleTest):
@@ -1016,14 +1089,22 @@ class PrerollTests(ModuleTest):
              "api.trustedrouter.com.", "--type", "A", *tail],
             ["gcloud", "dns", "record-sets", "list", "--zone", "quillrouter-com", "--name",
              "api.quillrouter.com.", "--type", "A", *tail],
+            ["gcloud", "dns", "record-sets", "list", "--zone", "exchange-nytokenexchange-com", "--name",
+             "api.nytokenexchange.com.", "--type", "A", *tail],
         ])
 
     def test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0(self) -> None:
         # The way back is not finished: callers still reach the balancer.
         for name, record in (("api.trustedrouter.com.", {"rrdatas": [ADDRESS]}),
                              ("api.quillrouter.com.", {"rrdatas": ["203.0.113.1", ADDRESS]}),
+                             # The plain NYTE name takes it under `mixed` and `only` too.
+                             ("api.nytokenexchange.com.", {"rrdatas": [ADDRESS]}),
                              ("api.trustedrouter.com.", {"routingPolicy": {"geo": {"items": [
-                                 {"location": "us-east4", "rrdatas": [ADDRESS]}]}}})):
+                                 {"location": "us-east4", "rrdatas": [ADDRESS]}]}}}),
+                             # A GEO item's health-checked targets are addresses too.
+                             ("api.trustedrouter.com.", {"routingPolicy": {"geo": {"items": [
+                                 {"location": "us-east4",
+                                  "healthCheckedTargets": {"externalEndpoints": [ADDRESS]}}]}}})):
             with self.subTest(name=name, record=record):
                 self.gcloud.a_records = {name: record}
                 self.gcloud.capacities["us-east4"] = 1.0
@@ -1045,6 +1126,17 @@ class PrerollTests(ModuleTest):
             code, message = self.run_preroll()
             self.assertEqual(code, 1)
             self.assertIn("could not be listed", message)
+        self.gcloud.a_list_answer = None
+        # An empty answer is not an absent record, and a record that cannot
+        # be understood is not one without the address.
+        for answer, reason in ((None, "could not be listed"),
+                               ([{"name": "api.trustedrouter.com.", "type": "A", "rrdatas": None}],
+                                "cannot be understood"),
+                               ([{"name": "api.trustedrouter.com.", "type": "A",
+                                  "routingPolicy": {"wrr": {}}}], "cannot be understood")):
+            with self.subTest(answer=answer), mock.patch.object(balancer, "gcloud_json", return_value=answer), \
+                    self.assertRaisesRegex(balancer.Unreadable, reason):
+                balancer.records_holding(ADDRESS)
             self.assertNotIn(ADDRESS, message)
         self.assertEqual(self.gcloud.mutations(), [])
 

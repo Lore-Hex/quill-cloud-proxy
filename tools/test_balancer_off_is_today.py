@@ -48,9 +48,10 @@ READ_SETTING = (
     "gcloud dns record-sets list --zone trustedrouter-com --name _rollout-drain.api.trustedrouter.com. "
     "--type TXT --project quill-cloud-proxy --format=json"
 )
-# With the setting off, the roll guard also asks whether the canonical name or
-# its mirror still holds the balancer's address (the way back from `only` is
-# not finished until neither does): its address and the two A records.
+# With the setting off, the roll guard also asks whether the canonical name,
+# its mirror or the NYTE name (which carries what the canonical record does)
+# still holds the balancer's address (the way back from `only` is not
+# finished until none does): its address and the three A records.
 READ_ADDRESS = "gcloud compute addresses describe tr-gateway-lb --global --project quill-cloud-proxy --format=json"
 READ_CANONICAL = (
     "gcloud dns record-sets list --zone trustedrouter-com --name api.trustedrouter.com. "
@@ -58,6 +59,10 @@ READ_CANONICAL = (
 )
 READ_MIRROR = (
     "gcloud dns record-sets list --zone quillrouter-com --name api.quillrouter.com. "
+    "--type A --project quill-cloud-proxy --format=json"
+)
+READ_NYTE = (
+    "gcloud dns record-sets list --zone exchange-nytokenexchange-com --name api.nytokenexchange.com. "
     "--type A --project quill-cloud-proxy --format=json"
 )
 READ_ONLY_VERBS = (" describe ", " list ", " get-named-ports ", " get-health ", " wait-until ")
@@ -378,6 +383,8 @@ def deploy_mig_block(harness: Harness, **extra: str):
     module = harness.root / "tools/gcp_gateway_balancer.py"
     if module.exists():
         shutil.copyfile(module, tools / "gcp_gateway_balancer.py")
+        # Which it imports, beside it in the checkout and in the image.
+        shutil.copyfile(harness.root / "tools/cloud_dns_records.py", tools / "cloud_dns_records.py")
     (harness.bin / "python3").unlink()
     (harness.bin / "python3").symlink_to(sys.executable)
     (harness.bin / "bash").unlink()
@@ -434,8 +441,8 @@ ADDED_READS = {
     "recovery-to-active": [SUSPEND, SUSPEND],
     "recovery-to-operator-drain": [SUSPEND, SUSPEND],
     "drain-cleanup": [PRIMARY, SUSPEND],
-    "deploy-update": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR],
-    "deploy-update-and-resize": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR],
+    "deploy-update": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR, READ_NYTE],
+    "deploy-update-and-resize": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR, READ_NYTE],
     "deploy-create": [LIST_GROUP],
     "primary-drain-step": [PRIMARY],
     "primary-restore-step": [PRIMARY],

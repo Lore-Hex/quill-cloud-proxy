@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import traceback
 import unittest
 from pathlib import Path
@@ -35,7 +36,7 @@ class Route53AliasSyncTests(unittest.TestCase):
         with (
             mock.patch.object(SYNC, "parse_args", return_value=mock.Mock(apply=True)),
             mock.patch.object(SYNC, "provision_confidential_challenge_delegations", side_effect=RuntimeError("DNS unavailable")),
-            mock.patch.object(SYNC, "source_copy", return_value=(["34.1.1.1", "34.1.1.2"], SYNC.Drains(frozenset()))),
+            mock.patch.object(SYNC, "source_copy", return_value=([VM_A, VM_B], SYNC.Drains(frozenset()))),
             mock.patch.object(SYNC, "check_drains") as checked,
             mock.patch.object(SYNC, "current_alias_ips", return_value=[]),
             mock.patch.object(SYNC, "apply_alias") as publish,
@@ -90,7 +91,8 @@ class Route53AliasSyncTests(unittest.TestCase):
                 self.assertEqual(alias.source, "api.trusted.trustedrouter.com.")
             if ".confidential." in alias.name:
                 self.assertEqual(alias.source, "api.confidential.trustedrouter.com.")
-        with mock.patch.object(SYNC, "run_json", return_value=[]):
+        with mock.patch.object(SYNC, "run_json", return_value=[]), \
+                handover_of({(SYNC.SOURCE_ZONE, SYNC.CONFIDENTIAL_SOURCE_RECORD): []}):
             self.assertEqual(SYNC.source_ips(SYNC.CONFIDENTIAL_SOURCE_RECORD), [])
             with self.assertRaises(ValueError):
                 SYNC.source_ips()
@@ -245,10 +247,46 @@ class Fleet:
         return sum(needle in " ".join(command) for command in self.commands)
 
 
-def copy(fleet: Fleet, *arguments: str, module=SYNC, stderr: io.StringIO | None = None) -> tuple[object, str, str]:
-    """main() against `fleet`: what it returned or raised, and what it printed
-    (on `stderr`, if given, as its standard error)."""
+def published(fleet: Fleet) -> dict[tuple[str, str], list[str]]:
+    """What a pass that left `fleet`'s sources as they are published: each
+    record that holds a list, and a policy record that is absent as empty
+    (the pass deleted it)."""
+    found: dict[tuple[str, str], list[str]] = {}
+    for record, value in fleet.sources.items():
+        if isinstance(value, list):
+            found[(SYNC.SOURCE_ZONE, record)] = list(value)
+        elif value is None and record in SYNC.POLICY_SOURCES:
+            found[(SYNC.SOURCE_ZONE, record)] = []
+    return found
+
+
+@contextlib.contextmanager
+def handover_of(records: dict[tuple[str, str], list[str]] | None, membership: list[str] | None = None,
+                module=SYNC):
+    """QUILL_MEMBERSHIP_FILE, in a directory of its own, holding what a
+    reconcile pass hands over: what it published in `records`, under no
+    drains, and `membership` as the attested membership. None for
+    `records`: a pass that handed nothing over."""
+    with tempfile.TemporaryDirectory() as directory, \
+            mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": f"{directory}/handover.json"}):
+        if records is not None:
+            module.balancer.write_membership(membership, (), published=records)
+        yield
+
+
+def copy(fleet: Fleet, *arguments: str, module=SYNC, stderr: io.StringIO | None = None,
+         membership: list[str] | None = None, handed_over: bool = True) -> tuple[object, str, str]:
+    """main() against `fleet`, right after a reconcile pass that published
+    what its sources hold, under no drains, and handed over `membership` as
+    the attested membership (handed_over=False: a pass that handed nothing
+    over). What it returned or raised, and what it printed (on `stderr`, if
+    given, as its standard error)."""
     module._VIEW.clear()
+    with handover_of(published(fleet) if handed_over else None, membership, module):
+        return _copy(fleet, *arguments, module=module, stderr=stderr)
+
+
+def _copy(fleet: Fleet, *arguments: str, module, stderr: io.StringIO | None) -> tuple[object, str, str]:
     with mock.patch.object(module, "run_json", side_effect=fleet), \
             mock.patch.object(module.time, "sleep"), \
             mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", *arguments]), \
@@ -323,12 +361,19 @@ class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
         self.assertNotIn(LB, out + err)
 
     def test_a_failure_whose_address_cannot_be_read_says_so(self) -> None:
+        # The first write (a confidential name) is refused. The policy
+        # names, which hold only what their probe qualified, are still
+        # copied, each on its own; the ordinary names are not (any address
+        # could be the balancer's), nor is the address withdrawn from them.
         fleet = Fleet(MIXED, address=RuntimeError("gcloud compute addresses failed"),
                       once={FIRST_CHANGE: RuntimeError("throttled")})
         outcome, _, err = copy(fleet, "--apply")
         self.assertIsInstance(outcome, RuntimeError)
         self.assertIn(SYNC.ADDRESS_UNREAD, err)
-        self.assertEqual(fleet.changes, {})
+        self.assertEqual(set(fleet.changes), {alias.name for alias in SYNC.ALIASES
+                                              if alias.source in SYNC.POLICY_SOURCES} - {"api.confidential.allyrouter.com."})
+        self.assertTrue(all(LB in fleet.backups[alias.name] for alias in SYNC.ALIASES
+                            if alias.source == SYNC.SOURCE_RECORD))
 
 
 ALLY_WRITE = '"Name":"api.allyrouter.com."'
@@ -509,7 +554,8 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import test_sync_route53_api_aliases as here
 address = here.LB if sys.argv[3] == "readable" else RuntimeError("gcloud compute addresses failed with exit 1")
-_, _, run = here.mixed_copy_whose_write_fails(sys.argv[2], address)
+fleet, _, run = here.mixed_copy_whose_write_fails(sys.argv[2], address)
+here.SYNC.balancer.write_membership(None, (), published=here.published(fleet))
 here.SYNC.subprocess.run = run
 here.SYNC.time.sleep = lambda seconds: None
 sys.argv = ["sync-route53-api-aliases.py", "--apply"]
@@ -530,27 +576,36 @@ class RaisedAgainRedactedTests(unittest.TestCase):
         # With the address unreadable, any address could be the balancer's:
         # every one is redacted.
         for address, redacted in (("readable", "<balancer>"), ("unreadable", "<address>")):
-            with self.subTest(address=address):
+            with self.subTest(address=address), tempfile.TemporaryDirectory() as directory:
                 completed = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
                     [sys.executable, "-c", CHILD, str(Path(__file__).resolve().parent), self.CLI_ERROR, address],
                     capture_output=True, text=True, timeout=120, check=False,
-                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                         "QUILL_MEMBERSHIP_FILE": f"{directory}/handover.json"})
                 printed = completed.stdout + completed.stderr
                 self.assertNotIn(LB, printed)
                 self.assertEqual(completed.returncode, 1, printed)
-                # Still said, with the address redacted, and once: not
-                # chained to the original.
+                # Still said, with the address redacted: once where the name
+                # failed (each name on its own), and once as the failure the
+                # run ends with, not chained to the original.
                 self.assertIn("change-resource-record-sets failed with exit 254: "
                               "An error occurred (InvalidChangeBatch)", completed.stderr)
                 self.assertIn(f"value {redacted} for api.allyrouter.com. was rejected", completed.stderr)
-                self.assertEqual(completed.stderr.count("InvalidChangeBatch"), 1, printed)
+                self.assertEqual(completed.stderr.count("InvalidChangeBatch"), 2, printed)
+                self.assertIn("api.confidential.allyrouter.com. was not updated: aws route53 "
+                              "change-resource-record-sets failed with exit 254", completed.stderr)
+                self.assertNotIn("During handling of the above exception", completed.stderr)
+                self.assertNotIn("direct cause", completed.stderr)
                 self.assertEqual(SYNC.ADDRESS_UNREAD in completed.stderr, address == "unreadable")
 
     @staticmethod
-    def main_with(run) -> tuple[BaseException, str, str]:
-        """main() with `run` for subprocess.run: what it raised, and printed."""
+    def main_with(made: tuple[Fleet, list[list[str]], object]) -> tuple[BaseException, str, str]:
+        """main() against what mixed_copy_whose_write_fails made, after a pass
+        that published what its sources hold: what it raised, and printed."""
+        fleet, _, run = made
         SYNC._VIEW.clear()
-        with mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
+        with handover_of(published(fleet)), \
+                mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
                 mock.patch.object(SYNC.time, "sleep"), \
                 mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
                 contextlib.redirect_stdout(io.StringIO()) as out, \
@@ -565,8 +620,9 @@ class RaisedAgainRedactedTests(unittest.TestCase):
         return raised, out.getvalue(), err.getvalue()
 
     def test_the_failure_is_raised_again_redacted_and_unchained(self) -> None:
-        _, refused, run = mixed_copy_whose_write_fails(self.CLI_ERROR)
-        exc, out, err = self.main_with(run)
+        made = mixed_copy_whose_write_fails(self.CLI_ERROR)
+        refused = made[1]
+        exc, out, err = self.main_with(made)
         # What the CLI was given does not name the address (no copy carries
         # it); its answer does.
         self.assertNotIn(LB, refused[0][refused[0].index("--change-batch") + 1])
@@ -578,7 +634,7 @@ class RaisedAgainRedactedTests(unittest.TestCase):
         self.assertTrue(exc.__suppress_context__)
 
     def test_the_redacted_failure_keeps_the_frames_it_came_through(self) -> None:
-        exc, _, _ = self.main_with(mixed_copy_whose_write_fails(self.CLI_ERROR)[2])
+        exc, _, _ = self.main_with(mixed_copy_whose_write_fails(self.CLI_ERROR))
         frames = [frame.name for frame in traceback.extract_tb(exc.__traceback__)]
         self.assertIn("apply_alias", frames)
         self.assertIn("run_json", frames)
@@ -609,30 +665,36 @@ class RaisedAgainRedactedTests(unittest.TestCase):
                 self.assertNotIn(LB, printed)
 
     def test_a_cancellation_during_the_withdrawal_is_raised_redacted(self) -> None:
-        # The copy's write is refused; the withdrawal that follows is
-        # cancelled at its first read. The cancellation is raised while the
-        # refusal is handled, so a refusal that names the address would be
-        # printed with it. Either way the cancellation ends the run, not
-        # the refusal.
+        # One write is refused, and the next command is cancelled: with the
+        # refused name an ordinary one, that is the next name's read in the
+        # copy; with it the last name copied, the first read of the
+        # withdrawal that follows. Either way the cancellation ends the run,
+        # not the refusal, and a refusal that names the address is never
+        # printed with it.
         refusals = {
             "names the address": f"aws route53 change-resource-record-sets failed with exit 254: {self.CLI_ERROR}",
             "names no address": "aws route53 change-resource-record-sets failed with exit 254: throttled",
         }
-        backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES if alias.source != SYNC.SOURCE_RECORD}
-        backups["api.allyrouter.com."] = [VM_A]
-        for refusal, message in refusals.items():
-            for then in (KeyboardInterrupt(), SystemExit(2)):
-                with self.subTest(refusal=refusal, then=type(then).__name__):
-                    fleet = CancelledAfterTheRefusedWrite(
-                        MIXED, then=type(then)(*then.args), sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
-                        backups=dict(backups), once={FIRST_CHANGE: RuntimeError(message)})
-                    outcome, out, err = copy(fleet, "--apply")
-                    self.assertIs(type(outcome), type(then))
-                    self.assertTrue(fleet.cancelled)
-                    printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
-                    self.assertNotIn(LB, printed + out + err)
-                    if isinstance(then, SystemExit):
-                        self.assertEqual(outcome.code, 2)  # its status is kept
+        for refused in ("api.allyrouter.com.", "api.trusted.uptimerouter.com."):
+            backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES}
+            backups[refused] = [VM_A]
+            for refusal, message in refusals.items():
+                for then in (KeyboardInterrupt(), SystemExit(2)):
+                    with self.subTest(refused=refused, refusal=refusal, then=type(then).__name__):
+                        fleet = CancelledAfterTheRefusedWrite(
+                            MIXED, then=type(then)(*then.args), sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]},
+                            backups=dict(backups), once={FIRST_CHANGE: RuntimeError(message)})
+                        outcome, out, err = copy(fleet, "--apply")
+                        self.assertIs(type(outcome), type(then))
+                        self.assertTrue(fleet.cancelled)
+                        cancelled_at = " ".join(fleet.commands[-1])
+                        self.assertIn("list-resource-record-sets", cancelled_at)
+                        self.assertEqual(f"--start-record-name {SYNC.ALIASES[0].name}" in cancelled_at,
+                                         refused == SYNC.ALIASES[-1].name, cancelled_at)
+                        printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+                        self.assertNotIn(LB, printed + out + err)
+                        if isinstance(then, SystemExit):
+                            self.assertEqual(outcome.code, 2)  # its status is kept
 
     def test_a_cancelled_withdrawal_only_that_names_no_address_is_raised_as_it_is(self) -> None:
         # --withdrawal-only cancelled at a backup name's read or at its write,
@@ -759,19 +821,23 @@ class OffLeavesTheBalancerOutTests(unittest.TestCase):
         self.assertTrue(all(LB not in backups for backups in fleet.backups.values()), fleet.backups)
 
     def test_the_balancer_alone_under_off_is_refused_and_withdrawn(self) -> None:
-        # With nothing handed over, the copy turns the balancer alone down
-        # under `off` just as under `only`, and the refusal takes the address
-        # out of every name after it, as with the setting on.
-        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/nonexistent/membership.json"}):
-            fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]})
-            outcome, out, err = copy(fleet, "--apply")
-        # Only the membership was missing, and the withdrawal reached every
-        # name: the run says so in its status (the secondary rolls go on).
-        self.assertEqual(outcome, SYNC.NO_MEMBERSHIP_STATUS)
-        self.assertIn("no reconcile pass in this job handed over its attested membership", err)
-        self.assertEqual(fleet.reads("addresses describe"), 1)
-        self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
-        self.assertNotIn(LB, out + err)
+        # With no membership handed over (`off` hands none over), the copy
+        # turns the balancer alone down under `off` just as under `only`, and
+        # the address leaves every name, as with the setting on. With nothing
+        # handed over at all, no source is copied, and the same follows.
+        for handed_over, reason in ((True, "the reconcile pass in this job handed over no attested membership"),
+                                    (False, "no reconcile pass in this job handed anything over")):
+            with self.subTest(handed_over=handed_over):
+                fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]})
+                outcome, out, err = copy(fleet, "--apply", handed_over=handed_over)
+                # Only what was published was missing, and the withdrawal
+                # reached every name: the run says so in its status (the
+                # secondary rolls go on).
+                self.assertEqual(outcome, SYNC.NO_MEMBERSHIP_STATUS)
+                self.assertIn(f"{SYNC.SOURCE_RECORD} is not copied: {reason}", err)
+                self.assertEqual(fleet.reads("addresses describe"), 1)
+                self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
+                self.assertNotIn(LB, out + err)
 
     def test_only_a_missing_membership_alone_has_its_own_status(self) -> None:
         # Anything else that failed as well (a backup name the withdrawal
@@ -779,15 +845,16 @@ class OffLeavesTheBalancerOutTests(unittest.TestCase):
         # every failure does.
         for name, always in (("a backup name cannot be changed", {"change-resource-record-sets": RuntimeError("throttled")}),
                              ("the delegations failed", {"_acme-challenge": RuntimeError("throttled")})):
-            with self.subTest(name), \
-                    mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/nonexistent/membership.json"}):
+            with self.subTest(name):
                 # The other sources' names already match: the canonical
-                # source is the first refusal, and the withdrawal follows it.
+                # source is the one not copied, and the withdrawal follows it.
                 backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES
                            if alias.source != SYNC.SOURCE_RECORD}
                 fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]}, backups=backups, always=always)
                 outcome, out, err = copy(fleet, "--apply")
-                self.assertIsInstance(outcome, SYNC.NoMembership)
+                self.assertEqual(outcome, 1)
+                self.assertIn(f"{SYNC.SOURCE_RECORD} is not copied: the reconcile pass in this job handed over "
+                              "no attested membership", err)
                 self.assertNotIn(LB, out + err)
 
 
@@ -816,7 +883,8 @@ class FailedCommandTracebackTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 0, stdout=json.dumps(fleet(command)), stderr="")
 
                 SYNC._VIEW.clear()
-                with mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
+                with handover_of(published(fleet)), \
+                        mock.patch.object(SYNC.subprocess, "run", side_effect=run), \
                         mock.patch.object(SYNC.time, "sleep"), \
                         mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", "--apply"]), \
                         contextlib.redirect_stdout(io.StringIO()) as out, \

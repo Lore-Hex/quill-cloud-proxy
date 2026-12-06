@@ -29,13 +29,37 @@ rollout_restore_drain_operation() {
   esac
 }
 
+# Every pass that a copy follows hands the copy what it published in a file
+# of its own, new for that pass (QUILL_MEMBERSHIP_FILE,
+# gcp_gateway_balancer.membership_file): in a private directory made for it
+# and removed after the copy. A copy never reads what an earlier pass wrote,
+# not even a file that pass could not remove. Prints the file's name.
+new_pass_handover() {
+  local directory
+  directory="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/quill-handover-XXXXXX")" || return 1
+  printf '%s\n' "${directory}/handover.json"
+}
+
+# Removes the directory new_pass_handover made for the pass, and nothing else:
+# a QUILL_MEMBERSHIP_FILE of any other shape (a caller's own, a folder shared
+# with anything else) is left where it is, with a warning.
+end_pass_handover() {
+  local directory="${QUILL_MEMBERSHIP_FILE%/*}"
+  case "${directory##*/}/${QUILL_MEMBERSHIP_FILE##*/}" in
+    quill-handover-??????/handover.json) rm -rf "${directory}" ;;
+    *) echo "::warning::${QUILL_MEMBERSHIP_FILE:-QUILL_MEMBERSHIP_FILE} is not a handover new_pass_handover made; left as it is" >&2 ;;
+  esac
+}
+
 # After a reconcile pass that failed, nothing is copied to the backup domains,
 # but the gateway load balancer's address still follows the canonical record
 # out of them: below the floor, or after the B7 emergency, the pass takes it
 # out of the canonical record and then fails (docs/runbooks/
 # gateway-balancer.md, "Below the floor"). Also after a full copy that
 # failed. Copies nothing else; a failure here is a warning, because the
-# caller is already failing with the pass's or the copy's status.
+# caller is already failing with the pass's or the copy's status. A name
+# that is the balancer's address alone gets the attested membership the pass
+# before it handed over (QUILL_MEMBERSHIP_FILE, the caller's), if any.
 follow_backup_dns_withdrawal() {
   python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only ||
     echo "::warning::the backup domains could not be checked for the balancer's address" >&2
@@ -44,24 +68,28 @@ follow_backup_dns_withdrawal() {
 # One reconcile pass, then the backup domains: the full copy after a pass that
 # succeeded, only the withdrawal after one that failed. A full copy that fails
 # is followed by the withdrawal too. The copy withdraws on its own only with
-# the address read, in any setting, and only for a failure inside its loop
-# over the names: with the address unreadable, for a failure before the loop,
-# or when the copy's own process is killed, the names it did not reach would
-# keep the address. (A kill of the whole step or job runs nothing after
-# it, this included.) Returns the pass's own status when it failed, and the
-# copy's when it did not. Variables the caller puts in front of the call
-# reach the pass.
+# the address read, in any setting: with the address unreadable, for a
+# failure before it reads any source, or when the copy's own process is
+# killed, the names it did not reach would keep the address. (A kill of the
+# whole step or job runs nothing after it, this included.) Returns the
+# pass's own status when it failed, and the copy's when it did not.
+# Variables the caller puts in front of the call reach the pass. The pass
+# hands the copy what it published in a file new for this call
+# (new_pass_handover).
 reconcile_and_copy_backup_dns() {
   local status=0
+  local -x QUILL_MEMBERSHIP_FILE
+  QUILL_MEMBERSHIP_FILE="$(new_pass_handover)" || return 1
   uv run --script tools/reconcile-enclave-dns.py --apply || status=$?
   if [ "${status}" -eq 0 ]; then
     python3 tools/sync-route53-api-aliases.py --apply || status=$?
     if [ "${status}" -ne 0 ]; then
       follow_backup_dns_withdrawal
     fi
-    return "${status}"
+  else
+    follow_backup_dns_withdrawal
   fi
-  follow_backup_dns_withdrawal
+  end_pass_handover
   return "${status}"
 }
 
@@ -75,12 +103,18 @@ reconcile_and_copy_backup_dns() {
 # record that lost it, or refuses a source that is too small and takes the
 # address out of the backup names (sync-route53-api-aliases.py,
 # follow_withdrawal), in every setting.
-# One copy that fails does not fail the roll either: one that stopped only
-# because no current attested membership could take the balancer's place
-# (status 4, sync-route53-api-aliases.py NO_MEMBERSHIP_STATUS). Under `only`
-# a pass that failed hands over none, and before the backup names stopped
-# taking the balancer's address that copy succeeded; the names keep what
-# they hold, less that address, as after a pass that failed under `off`.
+# One copy that fails does not fail the roll either: one that copied every
+# source but those the pass published nothing current in (status 4,
+# sync-route53-api-aliases.py NO_MEMBERSHIP_STATUS): a pass that failed
+# before its records were published, below the floor (the canonical
+# record), or under `only` with no attested membership. Their names keep
+# what they hold, less the balancer's address, as after a pass that failed
+# before the copy was bound to what passes publish. Except with `draining`
+# as the first argument: the call right after the roll drains its region.
+# There such a copy may have left the region's instances in the backup
+# names, and the roll must not touch the region (the canonical wait,
+# wait-canonical-drained.sh, reads no backup name), so status 4 is returned
+# as it is and fails the roll before anything is rolled.
 # No withdrawal follows a copy that fails here. Not every failed copy fails
 # the roll: wait_region_stable_with_dns_refresh ignores it, as it always has.
 # What covers the names such a copy did not reach is the next copy: the
@@ -90,10 +124,17 @@ reconcile_and_copy_backup_dns() {
 # failed copy (reconcile_and_copy_backup_dns).
 reconcile_and_copy_backup_dns_going_on() {
   local status=0
+  local -x QUILL_MEMBERSHIP_FILE
+  QUILL_MEMBERSHIP_FILE="$(new_pass_handover)" || return 1
   uv run --script tools/reconcile-enclave-dns.py --apply || true
   python3 tools/sync-route53-api-aliases.py --apply || status=$?
+  end_pass_handover
+  if [ "${status}" -eq 4 ] && [ "${1-}" = draining ]; then
+    echo "::error::the backup domains were not all copied from the pass that drained this region, so they may still send callers to it; the roll stops before the region is touched" >&2
+    return 4
+  fi
   if [ "${status}" -eq 4 ]; then
-    echo "::warning::no attested membership could take the balancer's place in the backup domains; they keep what they hold, and the roll goes on" >&2
+    echo "::warning::the pass published nothing current for some backup names; they keep what they hold, and the roll goes on" >&2
     return 0
   fi
   return "${status}"

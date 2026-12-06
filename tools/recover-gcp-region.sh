@@ -14,7 +14,6 @@ api_hosts="$4"
 previous_template="$5"
 final_drain_state="${6-active}"
 final_drain_origin="${7-none}"
-membership_dir=""
 project="${QUILL_GCP_PROJECT_ID:-quill-cloud-proxy}"
 primary_host="${QUILL_API_HOST:-api.trustedrouter.com}"
 dns_zone="${QUILL_DNS_ZONE:-trustedrouter-com}"
@@ -80,23 +79,33 @@ reconcile_gcp_dns_unlocked() {
 }
 
 # A pass and the copy after it, under one hold of the wave's lock: the copy
-# takes the attested membership that very pass handed over (one file for the
-# whole wave), and a peer's pass or drain change in between would replace it
-# or stop the copy. A failed pass fails the caller; a failed copy only warns
-# with "$1": backup-domain reconciliation must not prevent restoration.
+# takes what that very pass handed over, in a file new for the pass
+# (new_pass_handover), and a peer's drain change in between would stop the
+# copy. A failed pass fails the caller; a failed copy only warns with "$1":
+# backup-domain reconciliation must not prevent restoration.
 reconcile_gcp_dns_and_sync_backup_dns() {
   with_wave_dns_lock reconcile_gcp_dns_and_sync_backup_dns_unlocked "$@"
 }
 
 reconcile_gcp_dns_and_sync_backup_dns_unlocked() {
-  reconcile_gcp_dns_unlocked || return $?
-  python3 tools/sync-route53-api-aliases.py --apply || echo "$1" >&2
+  local status=0
+  local -x QUILL_MEMBERSHIP_FILE
+  QUILL_MEMBERSHIP_FILE="$(new_pass_handover)" || return 1
+  reconcile_gcp_dns_unlocked || status=$?
+  if [ "${status}" -eq 0 ]; then
+    python3 tools/sync-route53-api-aliases.py --apply || echo "$1" >&2
+  fi
+  end_pass_handover
+  return "${status}"
 }
 
 # After a failure: the same hold, for the pass and the withdrawal after it.
 reconcile_gcp_dns_and_follow_withdrawal_unlocked() {
+  local -x QUILL_MEMBERSHIP_FILE
+  QUILL_MEMBERSHIP_FILE="$(new_pass_handover)" || return 1
   reconcile_gcp_dns_unlocked >/dev/null 2>&1 || true
   follow_backup_dns_withdrawal
+  end_pass_handover
 }
 
 resolve_template_digest() {
@@ -135,23 +144,11 @@ on_exit() {
     # domains are only checked for that address.
     with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true
   fi
-  if [ -n "${membership_dir}" ]; then
-    rm -rf "${membership_dir}"
-  fi
   exit "${status}"
 }
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-# Run by hand, with neither a workflow's RUNNER_TEMP nor QUILL_MEMBERSHIP_FILE,
-# a pass would hand the copy after it no attested membership, and under
-# `only` the copy would refuse the canonical record. A private directory of
-# this run's own, removed on the way out.
-if [ -z "${QUILL_MEMBERSHIP_FILE:-}" ] && [ -z "${RUNNER_TEMP:-}" ]; then
-  membership_dir="$(mktemp -d "${TMPDIR:-/tmp}/quill-membership-XXXXXX")"
-  export QUILL_MEMBERSHIP_FILE="${membership_dir}/membership.json"
-fi
 
 # Hold the group's size still through the rollback and its gates. Failing to
 # do so must not stop the rollback; a group with no autoscaler is read once.
