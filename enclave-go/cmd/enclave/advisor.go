@@ -795,7 +795,7 @@ func serveAdvisorNonStreaming(
 		totalIn,
 		totalOut,
 	)
-	selectedModel := final.Model
+	selectedModel := publicCallModel(final, final.Model)
 	if selectedModel == "" {
 		selectedModel = config.WorkerModels[0]
 	}
@@ -948,7 +948,7 @@ func serveAdvisorStreaming(
 		}
 		return
 	}
-	selectedModel := final.Model
+	selectedModel := publicCallModel(final, final.Model)
 	if selectedModel == "" {
 		selectedModel = config.WorkerModels[0]
 	}
@@ -1047,7 +1047,7 @@ func runAdvisor(
 				"stage": "worker",
 				"index": i,
 				"model": workerModel,
-				"error": err.Error(),
+				"error": publicOrchestrationErrorText(err),
 			})
 		}
 	}
@@ -1263,7 +1263,7 @@ func runAdvisorAdvice(
 					"stage": "advisor",
 					"index": i,
 					"model": advisorModel,
-					"error": err.Error(),
+					"error": publicOrchestrationErrorText(err),
 				})
 				return
 			}
@@ -2330,7 +2330,7 @@ func writeAdvisorStreamError(w io.Writer, requestID string, model string, create
 func advisorStreamErrorEvent(err error, workerAttempts []fusionCallResult, advisorAttempts []fusionCallResult) map[string]any {
 	event := map[string]any{
 		"event": "advisor.error",
-		"error": err.Error(),
+		"error": publicOrchestrationErrorText(err),
 	}
 	var callErr *orchestrationCallError
 	if errors.As(err, &callErr) && callErr != nil {
@@ -2374,14 +2374,14 @@ func advisorStreamErrorEvent(err error, workerAttempts []fusionCallResult, advis
 			event["output_tokens"] = outputTokens
 		}
 		event["provider_error_class"] = errorClass(err)
-		event["provider_error_detail"] = err.Error()
+		event["provider_error_detail"] = publicOrchestrationErrorText(err)
 		detail["provider_error_class"] = errorClass(err)
-		detail["provider_error_detail"] = err.Error()
+		detail["provider_error_detail"] = publicOrchestrationErrorText(err)
 		event["detail"] = detail
 		return event
 	}
 	event["provider_error_class"] = errorClass(err)
-	event["provider_error_detail"] = err.Error()
+	event["provider_error_detail"] = publicOrchestrationErrorText(err)
 	return event
 }
 

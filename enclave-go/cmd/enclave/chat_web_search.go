@@ -303,6 +303,8 @@ func (emitter *chatWebSearchEmitter) Fail(err error) error {
 	if asAdapterErr(err, &adapterErr) {
 		status, message = adapterErr.Status, adapterErr.Message
 	}
+	// A planner or final call on a hidden route may name what served it.
+	message = publicOrchestrationErrorMessage(message, err)
 	payload := map[string]any{"error": map[string]any{
 		"message": message, "type": "server_error", "code": "web_search_failed", "status": status,
 	}}

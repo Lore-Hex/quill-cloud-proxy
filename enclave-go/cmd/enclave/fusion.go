@@ -905,6 +905,14 @@ func newOrchestrationCallError(
 	if req != nil {
 		inputTokens = trustedrouter.EstimateInputTokens(req)
 	}
+	class, detail := errorClass(err), err.Error()
+	// These fields are published in orchestration error events; a hidden
+	// route's step names only its public model.
+	if hidesUpstreamIdentity(authz) {
+		model, endpoint, provider = hiddenRouteModel(authz), "", "trustedrouter"
+		detail = hiddenUpstreamErrorMessage
+		err = markHiddenUpstreamError(err, authz)
+	}
 	return &orchestrationCallError{
 		err:                 err,
 		Stage:               routeType,
@@ -914,8 +922,8 @@ func newOrchestrationCallError(
 		InputTokens:         inputTokens,
 		OutputTokens:        0,
 		UsageEstimated:      true,
-		ProviderErrorClass:  errorClass(err),
-		ProviderErrorDetail: err.Error(),
+		ProviderErrorClass:  class,
+		ProviderErrorDetail: detail,
 	}
 }
 
@@ -1526,9 +1534,9 @@ func serveFusionNonStreaming(
 			return
 		}
 		totalIn, totalOut := fusionPanelUsageTotals(panel)
-		responseModel := selected.Model
+		responseModel := publicCallModel(selected, selectedRouteModel(selected, finalModels[0]))
 		if responseModel == "" {
-			responseModel = selectedRouteModel(selected, finalModels[0])
+			responseModel = finalModels[0]
 		}
 		responseModel = requestOrchestrationResponseModel(req, responseModel)
 		var body bytes.Buffer
@@ -1544,7 +1552,7 @@ func serveFusionNonStreaming(
 			fusionAggregateStreamUsage(totalIn, totalOut, panel),
 			time.Now().Unix(),
 			selected.Result.FinishReason,
-			fusionResponseDetails(config, panel, nil, nil, responseModel, selected.Model),
+			fusionResponseDetails(config, panel, nil, nil, responseModel, publicCallModel(selected, selected.Model)),
 		); err != nil {
 			writeSpentError(conn, 500, "fusion response encoding error")
 			return
@@ -1572,7 +1580,7 @@ func serveFusionNonStreaming(
 		return
 	}
 	totalIn, totalOut := fusionUsageTotals(panel, judgeAttempts, finalAttempts...)
-	responseModel := final.Model
+	responseModel := publicCallModel(final, final.Model)
 	if responseModel == "" {
 		responseModel = finalModels[0]
 	}
@@ -1590,7 +1598,7 @@ func serveFusionNonStreaming(
 		fusionAggregateStreamUsage(totalIn, totalOut, panel, judgeAttempts, finalAttempts),
 		time.Now().Unix(),
 		final.Result.FinishReason,
-		fusionResponseDetails(config, panel, judgeAttempts, finalAttempts, responseModel, final.Model),
+		fusionResponseDetails(config, panel, judgeAttempts, finalAttempts, responseModel, publicCallModel(final, final.Model)),
 	); err != nil {
 		writeSpentError(conn, 500, "fusion response encoding error")
 		return
@@ -1815,7 +1823,7 @@ func runFusionPanelObserved(
 				)
 				panel[i] = fusionCallResult{
 					Result: adapter.StreamResult{
-						Text:         fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, err.Error()),
+						Text:         fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, publicOrchestrationErrorText(err)),
 						FinishReason: "error",
 					},
 					Model: model,
@@ -1825,7 +1833,7 @@ func runFusionPanelObserved(
 					"stage": "panel",
 					"index": i,
 					"model": model,
-					"error": err.Error(),
+					"error": publicOrchestrationErrorText(err),
 				})
 				return
 			}
@@ -1927,7 +1935,7 @@ func runFusionJudgeObserved(
 					"stage": "judge",
 					"index": i,
 					"model": judgeModel,
-					"error": err.Error(),
+					"error": publicOrchestrationErrorText(err),
 				})
 			}
 			if fusionCanTryNextFuser(ctx, config, err) {
@@ -2361,7 +2369,7 @@ func runAuthorizedFusionCallAttempt(
 			clientContext: trustedrouter.ClientContextFromContext(ctx),
 		})
 		if providerErr != nil {
-			err = errors.Join(providerErr, err)
+			err = markHiddenUpstreamError(errors.Join(providerErr, err), authz)
 		}
 		return fusionCallResult{}, &settlementAttemptedError{err}
 	}
@@ -2575,7 +2583,7 @@ func serveFusionFinalStreamingObserved(
 				"stage": "final",
 				"index": i,
 				"model": finalModel,
-				"error": err.Error(),
+				"error": publicOrchestrationErrorText(err),
 			})
 			if contentCommitted {
 				return err
@@ -2602,7 +2610,7 @@ func serveFusionFinalStreamingObserved(
 			return err
 		}
 		if chatIncludeUsage(req) {
-			details := fusionResponseDetails(config, panel, []fusionCallResult{judge}, []fusionCallResult{final}, responseModel, final.Model)
+			details := fusionResponseDetails(config, panel, []fusionCallResult{judge}, []fusionCallResult{final}, responseModel, publicCallModel(final, final.Model))
 			totalIn, totalOut := fusionUsageTotals(panel, []fusionCallResult{judge}, final)
 			usageResult := final
 			usageResult.InputTokens = totalIn
@@ -2936,7 +2944,7 @@ func writeFusionStreamError(w io.Writer, requestID string, model string, created
 	}
 	if writeErr := writeFusionStreamEvent(w, requestID, model, created, map[string]any{
 		"event": "synth.error",
-		"error": err.Error(),
+		"error": publicOrchestrationErrorText(err),
 	}); writeErr != nil {
 		return writeErr
 	}
@@ -3099,10 +3107,7 @@ func fusionPanelEvidence(panel []fusionCallResult) string {
 	var b strings.Builder
 	b.WriteString("Panel answers:\n")
 	for i, item := range panel {
-		model := item.Model
-		if model == "" && item.Authorization != nil {
-			model = item.Authorization.Model
-		}
+		model := publicCallModel(item, selectedRouteModel(item, ""))
 		text := strings.TrimSpace(item.Result.Text)
 		// Surface each panel member's ACTUAL tool calls (name + arguments) so the
 		// judge can compare them and the final synthesizer can fuse/emit the best
@@ -3285,6 +3290,7 @@ func fusionCallDetails(item fusionCallResult) map[string]any {
 	if len(item.Orchestration) > 0 {
 		detail["orchestration"] = item.Orchestration
 	}
+	redactHiddenCallDetail(detail, item.Authorization)
 	return detail
 }
 
