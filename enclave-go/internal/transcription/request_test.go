@@ -121,6 +121,18 @@ func TestRejectInvalidRequests(t *testing.T) {
 	}
 }
 
+func TestVoxtralTranscribe3BatchRegistry(t *testing.T) {
+	for _, native := range []string{"voxtral-mini-transcribe-3", "voxtral-small-transcribe-3"} {
+		spec, ok := Models["mistralai/"+native]
+		if !ok || spec.Provider != "mistral" || spec.Upstream != native || spec.URL != "https://api.mistral.ai/v1/audio/transcriptions" || spec.TokenBilled() {
+			t.Fatalf("incorrect batch transcription contract for %s", native)
+		}
+	}
+	if _, ok := Models["mistralai/voxtral-mini-transcribe-realtime-3"]; ok {
+		t.Fatal("realtime cannot use the batch transcription route")
+	}
+}
+
 func FuzzMeasure(f *testing.F) {
 	f.Add(wavFixture())
 	f.Add(silenceMP3)
