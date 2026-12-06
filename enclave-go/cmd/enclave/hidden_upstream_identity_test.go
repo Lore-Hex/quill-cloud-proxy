@@ -269,8 +269,8 @@ func TestHiddenRoutesDoNotRelayUpstreamIdentity(t *testing.T) {
 								message, _ = event["message"].(map[string]any)
 							}
 						}
-						if !bytes.Contains(run.body, []byte("\nid: "+wire.RequestID+"-0\n")) {
-							t.Fatalf("hidden native stream SSE id not rewritten to %q: %s", wire.RequestID, run.body)
+						if bytes.Contains(run.body, []byte("\nid:")) || bytes.Contains(run.body, []byte("\n:")) {
+							t.Fatalf("hidden native stream kept an SSE id or comment line: %s", run.body)
 						}
 					} else if err := json.Unmarshal(run.body, &message); err != nil {
 						t.Fatal(err)

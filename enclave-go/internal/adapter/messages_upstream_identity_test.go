@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -147,28 +148,284 @@ data: {"type":"message_stop"}
 
 `
 
-// The rewrite replaces only the JSON payload: id, retry and comment lines
-// stay, with the upstream identity they repeat replaced, and the model's own
-// text is untouched. A public stream is relayed byte for byte.
-func TestRelayAnthropicStreamKeepsSSEEnvelope(t *testing.T) {
-	if public, _ := relayHidden(t, strings.NewReader(envelopeStream), false); public != envelopeStream {
+// A hidden route writes each event as one event line and one data line: SSE
+// id, retry and comment lines, which repeat or locate the upstream, are
+// dropped rather than rewritten, so no field name can be rewritten either.
+// The model's own text is untouched. A public stream is relayed byte for byte.
+func TestRelayAnthropicStreamHiddenCanonicalEnvelope(t *testing.T) {
+	// The upstream model is also an SSE field name here.
+	fieldNamed := strings.ReplaceAll(envelopeStream, "claude-upstream-identity-2099", "retry")
+	for _, stream := range []string{envelopeStream, fieldNamed} {
+		public, publicResult := relayHidden(t, strings.NewReader(stream), false)
+		if public != stream {
+			t.Fatalf("public stream changed:\n%s", public)
+		}
+		hidden, hiddenResult := relayHidden(t, strings.NewReader(stream), true)
+		assertCanonicalSSE(t, hidden)
+		blocks := strings.Split(hidden, "\n\n")
+		if !strings.HasPrefix(blocks[0], "event: message_start\ndata: ") || !strings.Contains(blocks[0], `"id":"msg_gateway"`) || !strings.Contains(blocks[0], `"model":"private/proxy-model"`) {
+			t.Fatalf("message_start = %q", blocks[0])
+		}
+		// The text delta is re-encoded without its id line, its payload intact.
+		var got, want map[string]any
+		_, wantData, _ := strings.Cut(strings.SplitN(stream, "\n\n", 3)[1], "\ndata: ")
+		if json.Unmarshal([]byte(strings.TrimPrefix(blocks[1], "event: content_block_delta\ndata: ")), &got) != nil ||
+			json.Unmarshal([]byte(wantData), &want) != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("content_block_delta = %q, want payload %s", blocks[1], wantData)
+		}
+		if strings.Contains(strings.Replace(hidden, "I am claude-upstream-identity-2099", "", 1), "upstream-identity") {
+			t.Fatalf("hidden stream leaked the upstream identity outside the model's text:\n%s", hidden)
+		}
+		assertSameSettlement(t, hiddenResult, publicResult)
+	}
+}
+
+// assertCanonicalSSE checks that every block of a hidden stream is exactly
+// "event: <type>" and one data line holding a JSON object of that type.
+func assertCanonicalSSE(t *testing.T, out string) {
+	t.Helper()
+	if !strings.HasSuffix(out, "\n\n") {
+		t.Fatalf("stream does not end with a blank line:\n%s", out)
+	}
+	for _, block := range strings.Split(strings.TrimSuffix(out, "\n\n"), "\n\n") {
+		name, data, ok := strings.Cut(block, "\ndata: ")
+		var payload map[string]any
+		if !ok || !strings.HasPrefix(name, "event: ") || strings.ContainsAny(name[len("event: "):], "\r\n") ||
+			strings.ContainsAny(data, "\r\n") || json.Unmarshal([]byte(data), &payload) != nil || payload["type"] != name[len("event: "):] {
+			t.Fatalf("block is not one event line and one data line: %q\nin\n%s", block, out)
+		}
+	}
+}
+
+// assertSameSettlement checks that hiding changed nothing settlement reads.
+func assertSameSettlement(t *testing.T, hidden, public StreamResult) {
+	t.Helper()
+	if hidden.Usage == nil || public.Usage == nil || *hidden.Usage != *public.Usage || hidden.Text != public.Text ||
+		hidden.FinishReason != public.FinishReason || !reflect.DeepEqual(hidden.ToolCalls, public.ToolCalls) {
+		t.Fatalf("settlement differs:\nhidden %+v usage %+v\npublic %+v usage %+v", hidden, hidden.Usage, public, public.Usage)
+	}
+}
+
+// relayWithHook runs the relay with a settlement hook that records what it
+// saw and annotates the terminal usage, as the gateway's does.
+func relayWithHook(t *testing.T, stream string, hide bool) (string, StreamResult, []StreamTerminal) {
+	t.Helper()
+	var out bytes.Buffer
+	var seen []StreamTerminal
+	result, err := RelayAnthropicStreamWithOptions(strings.NewReader(stream), &out, "msg_gateway", "private/proxy-model", AnthropicRelayOptions{
+		HideUpstreamIdentity: hide,
+		BeforeTerminal: func(terminal StreamTerminal) error {
+			seen = append(seen, terminal)
+			terminal.UsageFields["cost"] = 0.5
+			return terminal.Emit()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.String(), result, seen
+}
+
+// providerMetadataStream is a native stream with the keys providers add to
+// the standard ones: usage.inference_geo, Bedrock's invocation metrics on
+// message_stop, and others at each level.
+const providerMetadataStream = `event: message_start
+data: {"type":"message_start","amazon-bedrock-trace":"bedrock-us-east-1","message":{"id":"msg_bdrk_01UpstreamIdentity","type":"message","role":"assistant","content":[],"model":"claude-upstream-identity-2099","stop_reason":null,"stop_sequence":null,"provider_region":"bedrock-us-east-1","usage":{"input_tokens":3,"cache_read_input_tokens":6034,"output_tokens":1,"inference_geo":"bedrock-us-east-1","service_tier":"standard"}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""},"amazon-bedrock-trace":"bedrock-us-east-1"}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"amazon-bedrock-stop":"bedrock-us-east-1"},"usage":{"output_tokens":10,"inference_geo":"bedrock-us-east-1"}}
+
+event: message_stop
+data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCount":3,"outputTokenCount":10,"invocationLatency":412,"firstByteLatency":180}}
+
+`
+
+// A hidden route relays only the standard Anthropic fields, in native and
+// synthetic framing, with or without the settlement hook: inference_geo,
+// Bedrock's invocation metrics and other provider keys are gone, settlement
+// and the hook see what a public route does, and the hook's own usage
+// annotation survives. A public route relays the provider keys as sent.
+func TestRelayAnthropicStreamHiddenProviderMetadata(t *testing.T) {
+	synthetic := strings.SplitN(providerMetadataStream, "\n\n", 3)[2]
+	for _, stream := range []string{providerMetadataStream, synthetic} {
+		public, publicResult := relayHidden(t, strings.NewReader(stream), false)
+		if stream == providerMetadataStream && public != stream {
+			t.Fatalf("public stream changed:\n%s", public)
+		}
+		if !strings.Contains(public, `"inference_geo":"bedrock-us-east-1"`) || !strings.Contains(public, "amazon-bedrock-invocationMetrics") {
+			t.Fatalf("public stream lost provider keys:\n%s", public)
+		}
+		hidden, hiddenResult := relayHidden(t, strings.NewReader(stream), true)
+		hooked, hookedResult, terminals := relayWithHook(t, stream, true)
+		publicHooked, publicHookedResult, publicTerminals := relayWithHook(t, stream, false)
+		if !strings.Contains(publicHooked, "amazon-bedrock-invocationMetrics") || len(terminals) != 1 || len(publicTerminals) != 1 {
+			t.Fatalf("hook ran %d/%d times; public:\n%s", len(terminals), len(publicTerminals), publicHooked)
+		}
+		for _, out := range []string{hidden, hooked} {
+			assertCanonicalSSE(t, out)
+			for _, leak := range []string{"bedrock", "inference_geo", "msg_bdrk", "upstream-identity", "invocation"} {
+				if strings.Contains(out, leak) {
+					t.Fatalf("hidden stream leaked %q:\n%s", leak, out)
+				}
+			}
+			if !strings.Contains(out, `"stop_reason":"end_turn"`) || !strings.Contains(out, `"output_tokens":10`) || !strings.Contains(out, `"text":"hi"`) {
+				t.Fatalf("hidden stream lost standard fields:\n%s", out)
+			}
+		}
+		if stream == providerMetadataStream && (!strings.Contains(hidden, `"cache_read_input_tokens":6034`) || !strings.Contains(hidden, `"stop_sequence":null`)) {
+			t.Fatalf("hidden native stream lost standard usage or delta fields:\n%s", hidden)
+		}
+		if !strings.Contains(hooked, `"cost":0.5`) {
+			t.Fatalf("hidden stream lost the hook's usage annotation:\n%s", hooked)
+		}
+		assertSameSettlement(t, hiddenResult, publicResult)
+		assertSameSettlement(t, hookedResult, publicHookedResult)
+		assertSameSettlement(t, terminals[0].Result, publicTerminals[0].Result)
+		if hiddenResult.Usage.OutputTokens != 10 || stream == providerMetadataStream && hiddenResult.Usage.CacheReadInputTokens != 6034 {
+			t.Fatalf("settlement usage = %+v", hiddenResult.Usage)
+		}
+	}
+}
+
+// Events before and after the first frame get the same envelope: a hidden
+// route drops SSE id, retry and comment lines from a ping or error whether or
+// not a message_start has been seen, and drops events that are not part of
+// the Messages stream. A public route relays all of it as sent.
+func TestRelayAnthropicStreamHiddenPreambleEnvelope(t *testing.T) {
+	start := strings.SplitAfter(upstreamIdentityStream, "\n\n")
+	stream := ": served by claude-upstream-identity-2099\nid: 41\nretry: 3000\nevent: ping\ndata: {\"type\":\"ping\"}\n\n" +
+		"id: 42\nevent: bedrock_trace\ndata: {\"type\":\"bedrock_trace\",\"region\":\"bedrock-us-east-1\"}\n\n" +
+		": upstream note\nid: 43\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n" +
+		"id: 44\n" + start[0] +
+		": keepalive\nid: 45\nevent: ping\ndata: {\"type\":\"ping\"}\n\n" +
+		"event: ping\ndata: {\"type\":\"ping\"}\n: trailing comment\n\n" +
+		"event: bedrock_trace\ndata: {\"type\":\"bedrock_trace\",\"region\":\"bedrock-us-east-1\"}\n\n" +
+		// The event field names this event, whatever the data's type says.
+		"event:bedrock_trace\ndata: {\"type\":\"ping\",\"region\":\"bedrock-us-east-1\"}\n\n" +
+		strings.Replace(strings.Join(start[1:], ""), "\"hi\"}}\n\n", "\"hi\"}}\nid: 46\n\n", 1)
+	public, publicResult := relayHidden(t, strings.NewReader(stream), false)
+	if public != stream {
 		t.Fatalf("public stream changed:\n%s", public)
 	}
-	hidden, _ := relayHidden(t, strings.NewReader(envelopeStream), true)
-	blocks := strings.Split(hidden, "\n\n")
-	wantStart := ": served by private/proxy-model\nid: msg_gateway-0\nretry: 3000\nevent: message_start\ndata: "
-	if !strings.HasPrefix(blocks[0], wantStart) || !strings.Contains(blocks[0], `"id":"msg_gateway"`) || !strings.Contains(blocks[0], `"model":"private/proxy-model"`) {
-		t.Fatalf("message_start envelope = %q", blocks[0])
+	hidden, hiddenResult := relayHidden(t, strings.NewReader(stream), true)
+	assertCanonicalSSE(t, hidden)
+	wantPreamble := "event: ping\ndata: {\"type\":\"ping\"}\n\nevent: error\ndata: {\"error\":{\"message\":\"upstream provider error\",\"type\":\"overloaded_error\"},\"type\":\"error\"}\n\nevent: message_start\n"
+	if !strings.HasPrefix(hidden, wantPreamble) || strings.Count(hidden, "event: ping\ndata: {\"type\":\"ping\"}\n\n") != 3 {
+		t.Fatalf("hidden preamble, want prefix %q:\n%s", wantPreamble, hidden)
 	}
-	wantDelta := "id: msg_gateway-1\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"I am claude-upstream-identity-2099\"}}"
-	if blocks[1] != wantDelta {
-		t.Fatalf("content_block_delta = %q, want %q", blocks[1], wantDelta)
+	if strings.Contains(hidden, "bedrock") || strings.Contains(hidden, "upstream-identity") || strings.Contains(hidden, "busy") {
+		t.Fatalf("hidden stream leaked:\n%s", hidden)
 	}
-	if !strings.Contains(hidden, "\nid: msg_gateway-2\nevent: message_delta\n") {
-		t.Fatalf("deferred terminal event SSE id not rewritten:\n%s", hidden)
+	assertSameSettlement(t, hiddenResult, publicResult)
+}
+
+// An "event:" line without the space, or no event line at all, names the
+// event as a spaced one would, before and after the mode is chosen: the
+// native framing is kept, settlement reads the frame, and a hidden route
+// rewrites it. A public route's bytes are unchanged.
+func TestRelayAnthropicStreamEventLineVariants(t *testing.T) {
+	blocks := strings.SplitAfter(upstreamIdentityStream, "\n\n")
+	geoDelta := strings.Replace(blocks[2], `"usage":{"output_tokens":10}`, `"usage":{"output_tokens":10,"inference_geo":"us-east-1"}`, 1)
+	for name, stream := range map[string]string{
+		"spaceless start": strings.Replace(blocks[0], "event: ", "event:", 1) + strings.Join(blocks[1:], ""),
+		"unnamed start":   strings.TrimPrefix(blocks[0], "event: message_start\n") + strings.Join(blocks[1:], ""),
+		"spaceless delta": blocks[0] + blocks[1] + strings.Replace(geoDelta, "event: ", "event:", 1) + strings.TrimPrefix(blocks[3], "event: message_stop\n"),
+		"spaced delta":    blocks[0] + blocks[1] + geoDelta + blocks[3],
+	} {
+		public, publicResult := relayHidden(t, strings.NewReader(stream), false)
+		if public != stream {
+			t.Fatalf("%s: public stream changed:\n%s", name, public)
+		}
+		if publicResult.Usage == nil || publicResult.Usage.CacheReadInputTokens != 6034 || publicResult.Usage.OutputTokens != 10 || publicResult.Text != "hi" || publicResult.FinishReason != "stop" {
+			t.Fatalf("%s: settlement = %+v usage %+v", name, publicResult, publicResult.Usage)
+		}
+		hidden, hiddenResult := relayHidden(t, strings.NewReader(stream), true)
+		assertCanonicalSSE(t, hidden)
+		if strings.Count(hidden, "event: message_start\n") != 1 || strings.Count(hidden, "event: message_stop\n") != 1 ||
+			strings.Contains(hidden, "msg_bdrk") || strings.Contains(hidden, "upstream-identity") || strings.Contains(hidden, "inference_geo") {
+			t.Fatalf("%s: hidden stream:\n%s", name, hidden)
+		}
+		assertSameSettlement(t, hiddenResult, publicResult)
+		_, hookedResult, terminals := relayWithHook(t, stream, true)
+		if len(terminals) != 1 || terminals[0].Result.Usage == nil || terminals[0].Result.Usage.OutputTokens != 10 {
+			t.Fatalf("%s: settlement hook saw %+v", name, terminals)
+		}
+		assertSameSettlement(t, hookedResult, publicResult)
 	}
-	if strings.Contains(strings.Replace(hidden, "I am claude-upstream-identity-2099", "", 1), "upstream-identity") {
-		t.Fatalf("hidden stream leaked the upstream identity outside the model's text:\n%s", hidden)
+}
+
+// Rewriting a block's payload leaves exactly one data line: SSE joins data
+// lines, so one left behind would corrupt the event or carry what the rewrite
+// removed. Other lines stay as sent.
+func TestReplaceSSEDataDropsOtherDataLines(t *testing.T) {
+	block := "id: 7\nevent: message_delta\ndata: {\"stale\":\"price_tier_input_tokens\"}\ndata: [1]\ndata:{\"spaceless\":true}\ndata: {\"type\":\"message_delta\"}\r"
+	got, err := replaceSSEData([]byte(block), map[string]any{"type": "message_delta", "usage": map[string]any{"output_tokens": 10}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "id: 7\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":10}}\r"; string(got) != want {
+		t.Fatalf("replaceSSEData = %q, want %q", got, want)
+	}
+	// Through the relay: the public price-tier rewrite and a hidden route.
+	stream := strings.Replace(upstreamIdentityStream, "event: message_delta\ndata: ", "id: 7\nevent: message_delta\ndata: {\"stale\":\"price_tier_input_tokens\"}\ndata: ", 1)
+	stream = strings.Replace(stream, `"usage":{"output_tokens":10}`, `"usage":{"output_tokens":10,"price_tier_input_tokens":9}`, 1)
+	public, publicResult := relayHidden(t, strings.NewReader(stream), false)
+	if want := "id: 7\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"type\":\"message_delta\",\"usage\":{\"output_tokens\":10}}\n\n"; !strings.Contains(public, want) || strings.Contains(public, "price_tier") {
+		t.Fatalf("public price-tier rewrite, want %q:\n%s", want, public)
+	}
+	hidden, hiddenResult := relayHidden(t, strings.NewReader(stream), true)
+	assertCanonicalSSE(t, hidden)
+	if strings.Contains(hidden, "price_tier") || publicResult.Usage.PriceTierInputTokens != 9 {
+		t.Fatalf("hidden stream:\n%s\nusage %+v", hidden, publicResult.Usage)
+	}
+	assertSameSettlement(t, hiddenResult, publicResult)
+}
+
+// A hidden error keeps only one of Anthropic's own error types; a provider's
+// type, even one shaped like a standard one, becomes api_error.
+func TestNeutralAnthropicErrorStandardTypes(t *testing.T) {
+	for reported, want := range map[string]string{
+		"invalid_request_error": "invalid_request_error", "authentication_error": "authentication_error",
+		"permission_error": "permission_error", "not_found_error": "not_found_error",
+		"request_too_large": "request_too_large", "rate_limit_error": "rate_limit_error",
+		"api_error": "api_error", "overloaded_error": "overloaded_error",
+		"bedrock_throttling_error": "api_error", "vertex_quota_error": "api_error", "service_unavailable_error": "api_error",
+		"Bedrock.ThrottlingException": "api_error", "OVERLOADED_ERROR": "api_error", "": "api_error",
+	} {
+		got := neutralAnthropicError(map[string]any{"type": "error", "error": map[string]any{"type": reported, "message": "Bedrock says no"}, "request_id": "req_bdrk"})
+		body, _ := json.Marshal(got)
+		if string(body) != `{"error":{"message":"upstream provider error","type":"`+want+`"},"type":"error"}` {
+			t.Fatalf("neutralAnthropicError(%q) = %s, want type %q", reported, body, want)
+		}
+	}
+}
+
+// Hiding adds no allocation per relayed event: a canonical block with nothing
+// to remove is written as received.
+func TestRelayAnthropicStreamHiddenAddsNoPerEventAllocations(t *testing.T) {
+	blocks := strings.SplitAfter(upstreamIdentityStream, "\n\n")
+	stream := func(deltas int) string {
+		return blocks[0] + strings.Repeat(blocks[1], deltas) + strings.Join(blocks[2:], "")
+	}
+	allocs := func(s string, hide bool) float64 {
+		return testing.AllocsPerRun(20, func() {
+			if _, err := RelayAnthropicStreamWithOptions(strings.NewReader(s), io.Discard, "msg_gateway", "private/proxy-model", AnthropicRelayOptions{HideUpstreamIdentity: hide}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	extra := func(deltas int) float64 { return allocs(stream(deltas), true) - allocs(stream(deltas), false) }
+	if few, many := extra(20), extra(220); many-few > 2 {
+		t.Fatalf("hiding costs %.0f allocations over 20 events and %.0f over 220", few, many)
 	}
 }
 
