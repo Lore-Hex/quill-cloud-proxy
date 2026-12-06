@@ -26,7 +26,7 @@ func TestTrustedHostsNeverAcceptLowerFloor(t *testing.T) {
 	for _, domain := range []string{"trustedrouter.com", "quillrouter.com", "allyrouter.com", "uptimerouter.com", "nytokenexchange.com"} {
 		host := "api.trusted." + domain
 		for _, pair := range [][2]string{{host, "api.confidential." + domain}, {"api." + domain, host}, {"api.confidential." + domain, host}} {
-			for _, floor := range []string{"", "any", "no_store", "zdr", "e2e", "confidential"} {
+			for _, floor := range []string{"", "any", "no_store", "zdr", "e2e", "confidential", "verified"} {
 				body := fmt.Sprintf(`{"provider":{"min_privacy":%q,"allow_fallbacks":true}}`, floor)
 				raw := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s", pair[0], len(body), body)
 				conn := &confidentialSNIConn{newScriptedConn(raw, nil), pair[1]}
@@ -59,6 +59,8 @@ func (c *confidentialSNIConn) ConnectionState() tls.ConnectionState {
 func TestConfidentialHostRejectsBeforeAuthorization(t *testing.T) {
 	for _, tc := range []struct{ name, host, sni string }{
 		{"host", "api.confidential.trustedrouter.com", "api.trustedrouter.com"},
+		{"verified host", "api.verified.trustedrouter.com", "api.trustedrouter.com"},
+		{"verified SNI", "api.trustedrouter.com", "api.verified.trustedrouter.com"},
 		{"sni cannot be bypassed", "api.trustedrouter.com", "api.confidential.trustedrouter.com"},
 		{"sni without host", "", "api.confidential.trustedrouter.com"},
 		{"quill", "api.confidential.quillrouter.com", ""},
@@ -87,6 +89,9 @@ func TestConfidentialHostRejectsBeforeAuthorization(t *testing.T) {
 func TestConfidentialHostRequestValidation(t *testing.T) {
 	gateway := trustedrouter.New("https://control.invalid", "internal", nil)
 	valid := []byte(`{"provider":{"min_privacy":"confidential","only":["tinfoil"],"zdr":true}}`)
+	if err := validateConfidentialHostRequest("POST", "/v1/chat/completions", []byte(`{"provider":{"min_privacy":"verified"}}`), gateway); err != nil {
+		t.Fatalf("explicit Verified tier rejected: %v", err)
+	}
 	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/responses/input_tokens", "/v1/embeddings"} {
 		if err := validateConfidentialHostRequest("POST", path, valid, gateway); err != nil {
 			t.Fatal(err)

@@ -29,27 +29,35 @@ PERMISSIONS = {
 }
 
 
-def required_binding(*, trusted_api: bool = False) -> dict:
+def required_binding(*, trusted_api: bool = False, verified_api: bool = False) -> dict:
+    if verified_api and trusted_api:
+        raise ValueError("Select a single API origin")
+    names = TRUSTED_RECORDS if trusted_api else RECORDS
+    title = "trusted-api-acme-txt-only" if trusted_api else "nyte-acme-txt-only"
+    description = ("Only the five Trusted API certificate validation TXT records" if trusted_api
+                   else "Only the two NYTE gateway certificate validation TXT records")
+    if verified_api:
+        names = ("_acme-challenge.api.verified.trustedrouter.com.",)
+        title, description = "verified-api-acme-txt-only", "Only the Verified API certificate validation TXT record"
     records = " || ".join(
-        f"resource.name.endsWith('/rrsets/{record}/TXT')" for record in (TRUSTED_RECORDS if trusted_api else RECORDS)
+        f"resource.name.endsWith('/rrsets/{record}/TXT')" for record in names
     )
     return {
         "role": ROLE,
         "members": [MEMBER],
         "condition": {
-            "title": "trusted-api-acme-txt-only" if trusted_api else "nyte-acme-txt-only",
-            "description": ("Only the five Trusted API certificate validation TXT records" if trusted_api
-                            else "Only the two NYTE gateway certificate validation TXT records"),
+            "title": title,
+            "description": description,
             "expression": "(resource.type == 'dns.googleapis.com/Change') || "
             "(resource.type == 'dns.googleapis.com/ResourceRecordSet' && (" + records + "))",
         },
     }
 
 
-def updated_policy(current: dict, *, trusted_api: bool = False) -> tuple[dict, bool]:
+def updated_policy(current: dict, *, trusted_api: bool = False, verified_api: bool = False) -> tuple[dict, bool]:
     if not current.get("etag"):
         raise ValueError("Refusing an IAM update without the current etag")
-    desired = required_binding(trusted_api=trusted_api)
+    desired = required_binding(trusted_api=trusted_api, verified_api=verified_api)
     for existing in current.get("bindings", []):
         if existing == desired:
             return copy.deepcopy(current), False
@@ -64,7 +72,9 @@ def updated_policy(current: dict, *, trusted_api: bool = False) -> tuple[dict, b
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--account", required=True, help="Separately authenticated deploy identity")
-    parser.add_argument("--trusted-api", action="store_true", help="Select only the five Trusted API TXT records instead of the NYTE grant")
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument("--trusted-api", action="store_true", help="Select only the five Trusted API TXT records instead of the NYTE grant")
+    origin.add_argument("--verified-api", action="store_true", help="Select only the api.verified.trustedrouter.com challenge TXT record")
     parser.add_argument("--apply", action="store_true", help="Apply only after explicit IAM approval")
     args = parser.parse_args(argv)
     if args.account.startswith("tr-ops-local@"):
@@ -82,8 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     if role.get("deleted") or set(role.get("includedPermissions", [])) != PERMISSIONS:
         raise ValueError("Certificate role must contain exactly the three approved DNS permissions")
     current = run("dns", "managed-zones", "get-iam-policy", ZONE)
-    binding = required_binding(trusted_api=args.trusted_api)
-    policy, changed = updated_policy(current, trusted_api=args.trusted_api)
+    binding = required_binding(trusted_api=args.trusted_api, verified_api=args.verified_api)
+    policy, changed = updated_policy(current, trusted_api=args.trusted_api, verified_api=args.verified_api)
     if not changed:
         print("Certificate TXT grant already matches; no change")
         return 0

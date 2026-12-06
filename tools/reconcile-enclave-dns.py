@@ -2626,6 +2626,7 @@ def reconcile_confidential(
     *,
     apply: bool,
     trusted_only: bool = False,
+    verified_alias: bool = False,
     publisher: BalancerPublisher | None = None,
 ) -> None:
     """Never mirror old attested binaries that lack confidential-host enforcement.
@@ -2639,6 +2640,12 @@ def reconcile_confidential(
     hosts = TRUSTED_HOSTS if trusted_only else CONFIDENTIAL_HOSTS
     zones = TRUSTED_GCP_ZONES if trusted_only else (("trustedrouter-com", hosts[0]), ("quillrouter-com", hosts[1]))
     tier = "trusted" if trusted_only else "confidential"
+    if verified_alias:
+        # Separate membership: bootstrap on the new SNI must not drain a
+        # working confidential origin. Never inherit its A records directly.
+        hosts = ("api.verified.trustedrouter.com",)
+        zones = (("trustedrouter-com", hosts[0]),)
+        tier = "verified"
 
     def check_instance(ip: str) -> list[tuple[str, bool]]:
         # One launcher serializes issuance for every SNI on this gateway.
@@ -2688,6 +2695,10 @@ def reconcile_trusted(
         raise RuntimeError("no approved gateway digest available for Trusted API verification")
     extra = {} if publisher is None else {"publisher": publisher}
     reconcile_confidential(healthy, ",".join(signed_digests), apply=apply, trusted_only=True, **extra)
+
+
+def reconcile_verified(healthy, digest, *, apply, publisher=None):
+    reconcile_confidential(healthy, digest, apply=apply, verified_alias=True, publisher=publisher)
 
 
 def provision_trusted_delegations(*, apply: bool) -> None:
@@ -3260,6 +3271,12 @@ def _main_unlocked() -> int:
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: Trusted membership update failed: {exc}")
+
+            try:
+                reconcile_verified(canonical_healthy, digest, apply=args.apply, **with_publisher)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                confidential_failed = True
+                log(f"reconcile: Verified membership update failed: {exc}")
 
             if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):
                 if publisher is not None:

@@ -8,6 +8,8 @@ import (
 
 var publicDomains = [...]string{"trustedrouter.com", "quillrouter.com", "allyrouter.com", "uptimerouter.com", "nytokenexchange.com"}
 
+const verifiedHost = "api.verified.trustedrouter.com"
+
 func hostname(authority string) string {
 	if host, _, err := net.SplitHostPort(authority); err == nil {
 		authority = host
@@ -17,7 +19,7 @@ func hostname(authority string) string {
 
 // Confidential checks an HTTP authority or TLS server name, never forwarding headers.
 func Confidential(authority string) bool {
-	return tierHost(authority, "confidential")
+	return hostname(authority) == verifiedHost || tierHost(authority, "confidential")
 }
 
 func Trusted(authority string) bool {
@@ -68,6 +70,9 @@ func WithConfidentialAliases(configured string) string {
 				names = append(names, alias)
 			}
 		}
+	}
+	if seen["api.trustedrouter.com"] && !seen[verifiedHost] {
+		names = append(names, verifiedHost)
 	}
 	return strings.Join(names, ",")
 }

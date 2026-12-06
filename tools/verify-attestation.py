@@ -1261,6 +1261,7 @@ CONFIDENTIAL_API_HOSTS = frozenset(
     for domain in ("trustedrouter.com", "quillrouter.com", "allyrouter.com", "uptimerouter.com", "nytokenexchange.com")
 )
 TRUSTED_API_HOSTS = frozenset(name.replace("api.confidential.", "api.trusted.", 1) for name in CONFIDENTIAL_API_HOSTS)
+CONFIDENTIAL_API_HOSTS = CONFIDENTIAL_API_HOSTS | {"api.verified.trustedrouter.com"}
 
 
 def confidential_policy_probe(host: str) -> bytes:

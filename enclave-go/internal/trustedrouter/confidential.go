@@ -22,7 +22,7 @@ func WithRequestPrivacy(ctx context.Context, model string, models []string, prov
 		switch strings.ToLower(strings.TrimSpace(provider.MinPrivacy)) {
 		case "trusted":
 			floor = "trusted"
-		case "confidential", "e2e", "e2ee", "max", "maximum":
+		case "verified", "confidential", "e2e", "e2ee", "max", "maximum":
 			floor = "confidential"
 		}
 	}
@@ -83,11 +83,11 @@ func ValidateHostRouting(ctx context.Context, provider *qtypes.ProviderRouting) 
 }
 
 func ValidateConfidentialRouting(provider *qtypes.ProviderRouting) *ControlPlaneError {
-	if provider == nil || provider.MinPrivacy != "confidential" {
+	if provider == nil || (provider.MinPrivacy != "confidential" && provider.MinPrivacy != "verified") {
 		return &ControlPlaneError{
 			StatusCode: 400,
 			Type:       "confidential_privacy_required",
-			Message:    `This hostname requires provider.min_privacy="confidential". No ordinary provider fallback is permitted.`,
+			Message:    `This hostname requires provider.min_privacy="verified" or "confidential". No ordinary provider fallback is permitted.`,
 		}
 	}
 	return nil

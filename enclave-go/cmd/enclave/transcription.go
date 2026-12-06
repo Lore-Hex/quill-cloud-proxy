@@ -67,7 +67,7 @@ func serveTranscription(ctx context.Context, conn io.Writer, raw []byte, gateway
 			return
 		}
 	}
-	if req.Provider != nil && req.Provider.MinPrivacy == "confidential" && !transcription.Models[req.Model].Confidential() {
+	if req.Provider != nil && (req.Provider.MinPrivacy == "confidential" || req.Provider.MinPrivacy == "verified") && !transcription.Models[req.Model].Confidential() {
 		writeOpenAIError(conn, 400, "This transcription model has no verified confidential route", "invalid_request_error", "no_matching_provider", "provider.min_privacy")
 		return
 	}

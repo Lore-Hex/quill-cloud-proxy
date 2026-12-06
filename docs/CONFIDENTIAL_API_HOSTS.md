@@ -1,7 +1,9 @@
 # Confidential-only API origins
 
 Public origins: `api.confidential.{trustedrouter,quillrouter,allyrouter,uptimerouter}.com`.
-Every inference request must explicitly contain `provider.min_privacy="confidential"`.
+The Verified origin, `api.verified.trustedrouter.com`, has its own DNS membership.
+Every inference request on these origins must explicitly contain
+`provider.min_privacy="verified"` or its legacy spelling `"confidential"`.
 The hostname does not repair or silently supply a missing setting. Neither ZDR
 alone nor the `e2e` model alias substitutes for that request field.
 
@@ -24,6 +26,14 @@ alone nor the `e2e` model alias substitutes for that request field.
 - The original request bytes, not any normalized payload, are receipt-hashed.
 
 ## Rollout and DNS
+
+For the Verified origin, dry-run `tools/nyte_acme_iam.py --verified-api --account=ACCOUNT`.
+Its only TXT owner is `_acme-challenge.api.verified.trustedrouter.com.`; apply
+only after explicit IAM approval. Keep its A record absent until the measured
+gateway serves its certificate and passes the policy probe on that hostname.
+Do not alias it to the ordinary API or include its readiness in the old
+confidential origin's membership. Check both spellings on the ordinary API
+and the new origin, as well as the weaker-policy rejection, before advertising.
 
 1. Run the Go test matrix and Python verifier/reconciler tests. Deploy through
    the existing sequential GCP regional rollout with normal health gates.
