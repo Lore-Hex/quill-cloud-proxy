@@ -7,10 +7,11 @@ quill-router docs/design/gateway-load-balancer.md). It relays TCP: TLS still
 ends inside the measured workload and the balancer holds no key. Whether any
 API name resolves to it is the DNS reconciler's setting
 (tools/reconcile-enclave-dns.py), which is `off` unless an operator changes
-it. With `off` no name points at the balancer, and a reconcile pass calls
-nothing here but the handover file's functions, instances_leaving for its
-membership records, and below the floor the reads that finish the way back
-(the reconciler's canonical_below_the_floor).
+it. With `off` no name points at the balancer, and a reconcile run calls
+nothing here but address, so that it can redact it, the handover file's
+functions, instances_leaving for its membership records, and below the
+floor the reads that finish the way back (the reconciler's
+canonical_below_the_floor).
 
 This module holds every read of the balancer (its health check included), the
 one read of the gateway groups a pass needs beside it (what each group is
@@ -533,9 +534,14 @@ def _ipv4(value: object, what: str) -> str:
     return value
 
 
-def address() -> str:
-    """The balancer's address, by resource name. Never print the result."""
-    described = gcloud_json(["compute", "addresses", "describe", ADDRESS, "--global"])
+def address(*, attempts: int = READ_ATTEMPTS, deadline: float | None = None) -> str:
+    """The balancer's address, by resource name. Never print the result.
+
+    `attempts` and `deadline` bound the read as in gcloud_json."""
+    described = gcloud_json(
+        ["compute", "addresses", "describe", ADDRESS, "--global"],
+        attempts=attempts, deadline=deadline,
+    )
     return _ipv4(described.get("address") if isinstance(described, dict) else None,
                  f"address resource {ADDRESS}")
 

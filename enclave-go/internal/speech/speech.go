@@ -52,6 +52,7 @@ var Models = map[string]Spec{
 	"mistralai/voxtral-4b-tts-2603":     {"tinfoil", "voxtral-tts", strings.Fields("neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male"), []string{"wav"}, 4096, 1, 1},
 	"x-ai/grok-voice-tts-1.0":           {"grok", "grok-voice-tts-1.0", []string{"eve", "ara", "rex", "sal", "leo"}, []string{"mp3", "pcm"}, 60000, 0.7, 1.5},
 	"mistralai/voxtral-mini-tts-2603":   {"mistral", "voxtral-mini-tts-2603", []string{"en_paul_neutral"}, []string{"mp3"}, 10000, 1, 1},
+	"mistralai/voxtral-mini-tts-3":      {"mistral", "voxtral-mini-tts-3", []string{"en_paul_neutral"}, []string{"mp3"}, 4096, 1, 1},
 	"google/gemini-3.8-flash-tts":       {"google-ai-studio", "gemini-3.8-flash-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
 	"google/gemini-3.8-flash-lite-tts":  {"google-ai-studio", "gemini-3.8-flash-lite-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
 	"elevenlabs/eleven-v3":              {"elevenlabs", "eleven_v3", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},

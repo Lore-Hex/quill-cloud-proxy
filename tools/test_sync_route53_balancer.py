@@ -437,8 +437,10 @@ class BalancerInTheSourceTests(NoHandover):
                     self.published_as(policy)
                     self.assertEqual(self.source(policy, SYNC.CONFIDENTIAL_SOURCE_RECORD), [VM_ONE, VM_TWO])
 
-    def test_a_run_that_never_read_a_source_prints_as_before(self) -> None:
-        self.assertEqual(SYNC.shown([VM_ONE]), str([VM_ONE]))
+    def test_a_run_that_never_read_the_balancer_prints_no_address(self) -> None:
+        # Nothing is known of its address until the view is read: any address
+        # could be it.
+        self.assertEqual(SYNC.shown([VM_ONE]), "<1 address(es)>")
 
 
 # The whole run: gcloud and Route 53 together ---------------------------------

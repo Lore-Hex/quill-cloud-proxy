@@ -1664,7 +1664,7 @@ func TransformResponsesStreamControlled(
 			}
 			citations, searchResults = providerProvenanceFromInternalEvent(dataJSON, citations, searchResults)
 			if meta != nil && usage != nil && usage.ServiceTier != "" {
-				meta.ActualServiceTier = usage.ServiceTier
+				meta.ActualServiceTier = control.publicServiceTier(usage.ServiceTier)
 			}
 		case "message_stop":
 			applyResponsesProviderProvenance(meta, captured.String(), citations, searchResults)

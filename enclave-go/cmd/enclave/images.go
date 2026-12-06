@@ -245,7 +245,8 @@ func serveImages(
 		if writeProviderCircuitError(conn, "images", collectErr) {
 			return
 		}
-		writeClassifiedOpenAIError(conn, status, message, collectErr)
+		// A hidden route's provider failure must not name what served it.
+		writeClassifiedOpenAIError(conn, status, publicProviderErrorMessage(message, collectErr, authorization), collectErr)
 		return
 	}
 	imageResult, err := parseGeneratedImage(result.Text)
