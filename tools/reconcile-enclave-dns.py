@@ -338,6 +338,12 @@ BALANCER_DRAIN_SETTLE_SECONDS = float(
 # Exit status of a pass that found the balancer taking a caller's own PROXY
 # line for its own. Distinct so a job log and a rollout step show it apart.
 BALANCER_EMERGENCY_STATUS = 3
+# Exit status of a pass whose one failure is the gateway membership records
+# (reconcile_membership): every name customers resolve was reconciled, so a
+# caller copies the records to the backup domains as after a pass that
+# succeeded, and only then fails with this status
+# (tools/enclave-rollout-drain-lib.sh, RECONCILE_MEMBERSHIP_FAILED_STATUS).
+MEMBERSHIP_FAILED_STATUS = 4
 # Set once a pass has read the balancer's address; log() and the top-level
 # error path replace it in everything they print. Empty with the setting `off`.
 _BALANCER_ADDRESS: str | None = None
@@ -1850,12 +1856,21 @@ def reconcile_canonical_record(
 # canonical name and each of its mirrors: _gateway-vms.api.trustedrouter.com
 # and _gateway-vms.api.quillrouter.com. It holds the instances this pass would
 # publish under the canonical name with the balancer `off` (attested, of a
-# region that gets canonical traffic, and, with the setting on, not leaving
-# their group), in every setting, so it never holds the balancer's address.
-# quill-router's receipt-key collector reads it to reach every instance once:
-# under `only` the canonical name is the balancer's address alone, and the
-# per-region names neither list every member nor only members.
+# region that gets canonical traffic), less any instance its group is
+# deleting or abandoning, in every setting, so it never holds the balancer's
+# address. quill-router's receipt-key collector reads it to reach every
+# instance once: under `only` the canonical name is the balancer's address
+# alone, and the per-region names neither list every member nor only members.
 MEMBERSHIP_PREFIX = "_gateway-vms."
+# Beside each A record, one TXT value `v1 at=<unix seconds>`: when a pass last
+# verified the record (wrote it, or read it back as right). A reader refuses a
+# membership whose marker is missing or old (quill-router: older than 15
+# minutes), so a record that stopped being reconciled is refused rather than
+# trusted. Rewritten at most every MEMBERSHIP_MARKER_REFRESH_SECONDS: with
+# passes two minutes apart, about one Cloud DNS write per name every six
+# minutes, and a marker at most about eight minutes old while passes succeed.
+MEMBERSHIP_MARKER_REFRESH_SECONDS = 300
+_MEMBERSHIP_MARKER = re.compile(r"v1 at=([0-9]{1,12})")
 
 
 def membership_record(record: str) -> str:
@@ -1863,27 +1878,121 @@ def membership_record(record: str) -> str:
     return MEMBERSHIP_PREFIX + record.rstrip(".") + "."
 
 
-def reconcile_membership(healthy_ips: list[str], *, apply: bool) -> bool:
-    """Reconcile the membership records to `healthy_ips`; False if a write failed.
+def membership_now() -> int:
+    """The time a freshness marker records, in Unix seconds."""
+    return int(time.time())
+
+
+def membership_marker_at(rrdatas: list[str]) -> int | None:
+    """The time in a freshness marker's one TXT value, or None if it has none."""
+    if len(rrdatas) != 1:
+        return None
+    match = _MEMBERSHIP_MARKER.fullmatch(rrdatas[0].strip().strip('"'))
+    return int(match.group(1)) if match else None
+
+
+def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -> None:
+    """Write `value` as `record`'s one TXT value, re-checking the drains first."""
+
+    def _run(verb: str) -> subprocess.CompletedProcess[str]:
+        # As in set_dns_ips: every attempt to change a record re-checks the
+        # drains and the setting this pass read, the retry included.
+        _check_pinned_drains()
+        return subprocess.run(
+            ["gcloud", "dns", "record-sets", verb, record,
+             "--zone", zone, "--project", PROJECT,
+             "--type", "TXT", "--ttl", str(TTL), "--rrdatas", value],
+            capture_output=True, text=True)
+
+    verb = "update" if exists else "create"
+    p = _run(verb)
+    if p.returncode != 0:
+        p = _run("create" if verb == "update" else "update")
+        if p.returncode != 0:
+            raise RuntimeError(
+                f"set_membership_marker({record}) failed: {(p.stderr or p.stdout).strip()}")
+
+
+def refresh_membership_marker(zone: str, record: str) -> None:
+    """Rewrite `record`'s freshness marker unless it is recent.
+
+    Called once the record is verified. A marker that is missing, unreadable,
+    ahead of this clock, or MEMBERSHIP_MARKER_REFRESH_SECONDS old is rewritten
+    with the time now; a recent one is left as it is.
+    """
+    current = current_dns_txt(zone, record)
+    now = membership_now()
+    at = membership_marker_at(current)
+    if at is not None and 0 <= now - at < MEMBERSHIP_MARKER_REFRESH_SECONDS:
+        return
+    set_membership_marker(zone, record, f'"v1 at={now}"', exists=bool(current))
+    log(f"reconcile: APPLIED membership marker {record} at={now}")
+
+
+def membership_leaving(results: list[tuple[dict, bool]]) -> frozenset[str] | None:
+    """With `off`, the instances their groups are deleting or abandoning; None if unknown.
+
+    Read for the membership records alone, after the floor, so that with
+    `off` every other name is what it always was and nothing else reads the
+    groups. With the setting on the pass has read them already
+    (leaving_instances), and this is not called.
+    """
+    try:
+        groups = gcp_enclave_groups()
+        read = {inst["region"]: groups[inst["region"]] for inst, _ok in results if inst["region"] in groups}
+        return frozenset(balancer.instances_leaving(read))
+    except (balancer.Unreadable, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        log(f"reconcile: could not read which instances their groups are deleting ({exc})")
+        return None
+
+
+def reconcile_membership(
+    members: list[dict],
+    leaving: frozenset[str] | None,
+    *,
+    apply: bool,
+) -> bool:
+    """Reconcile the membership records; False if any was not reconciled.
+
+    `members` is what the canonical name gets with `off`, `leaving` the
+    instances their groups are deleting or abandoning (None: unknown). The
+    records get `members` less `leaving`, in every setting; with `leaving`
+    unknown, or nothing left, they are not written. Each record is then
+    verified, and its freshness marker refreshed (refresh_membership_marker),
+    on a pass that applies.
 
     Called after the floor, so below it the records keep their last-good
-    value, as the canonical name does. Called before the canonical record, so
-    an instance joins the membership no later than the name and leaves it no
-    later either. A failed write is logged and the caller exits non-zero after
-    reconciling the canonical record as usual; a drain or setting that changed
-    meanwhile still stops the pass (DrainsChangedError, from set_dns_ips).
+    value, as the canonical name does, and their markers age. Called before
+    the canonical record, so an instance joins the membership no later than
+    the name and leaves it no later either. A failure is logged, and the
+    caller reconciles the canonical record as usual and then fails the pass
+    (MEMBERSHIP_FAILED_STATUS, after a `[FAIL]` line); a drain or setting that
+    changed meanwhile still stops the pass (DrainsChangedError, from
+    set_dns_ips or set_membership_marker).
     """
-    if not healthy_ips:
-        raise ValueError("refusing to publish an empty membership")
+    if leaving is None:
+        log("reconcile: ERROR: membership not reconciled: which instances their "
+            "groups are deleting or abandoning could not be read")
+        return False
+    gone = sorted(inst["name"] for inst in members if inst["name"] in leaving)
+    if gone:
+        log(f"reconcile: membership leaves out {gone}: their group is deleting or abandoning them")
+    ips = sorted({inst["ip"] for inst in members if inst["name"] not in leaving})
+    if not ips:
+        log("reconcile: ERROR: membership not reconciled: no instance is left to publish")
+        return False
     ok = True
     for zone, record in [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]:
         name = membership_record(record)
         try:
-            reconcile_dns_record(zone, name, healthy_ips, apply=apply, label="membership")
+            reconcile_dns_record(zone, name, ips, apply=apply, label="membership")
+            if apply:
+                refresh_membership_marker(zone, name)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             ok = False
             log(f"reconcile: ERROR: membership {name} not reconciled: {exc}")
     return ok
+
 
 CONFIDENTIAL_HOSTS = tuple(
     f"api.confidential.{domain}.com"
@@ -2538,10 +2647,15 @@ def _main_unlocked() -> int:
     # names included, and is no balancer target. The tooling never lets an
     # autoscaler scale in (tools/gcp-mig-autoscaler.sh); a roll, the stockout
     # relief or the group itself can still remove an instance. With `off`
-    # the groups are not read and every name is what it always was.
+    # the groups are read for the membership records alone (reconcile_membership,
+    # below), and every other name is what it always was.
     leaving: frozenset[str] = frozenset()
+    # What the groups said, kept for the membership records: None if they
+    # could not be read (or, with `off`, were not read here).
+    leaving_read: frozenset[str] | None = None
     if balancer_mode != "off":
-        leaving = leaving_instances(results) or frozenset()
+        leaving_read = leaving_instances(results)
+        leaving = leaving_read or frozenset()
         gone = sorted(inst["name"] for inst in healthy if inst["name"] in leaving)
         if gone:
             log(
@@ -2636,7 +2750,15 @@ def _main_unlocked() -> int:
             if CANONICAL_GEO and not geo_degraded:
                 verify_geo_zones(canonical_healthy)
 
-            membership_failed = not reconcile_membership(healthy_ips, apply=args.apply)
+            # No setting puts an instance its group is deleting or abandoning
+            # in the membership. With the setting on the pass has read the
+            # groups; with `off` they are read here, after the floor, for the
+            # membership alone.
+            membership_failed = not reconcile_membership(
+                canonical_healthy,
+                leaving_read if balancer_mode != "off" else membership_leaving(results),
+                apply=args.apply,
+            )
 
             reconcile_canonical_record(
                 DNS_ZONE,
@@ -2681,6 +2803,13 @@ def _main_unlocked() -> int:
         # has been released through its failure path.
         raise
     # Surface failures to monitoring, but only after ordinary DNS is reconciled.
+    if membership_failed:
+        # A line that starts with the marker is what the reconciler's alert
+        # reads (quill-router infra/dns_reconciler_alerts.tf): a membership
+        # that is not reconciled goes stale, and its reader then refuses it.
+        log("[FAIL] the gateway membership records were not all reconciled (the "
+            "ERROR lines above say why); the canonical names do not depend on them "
+            "and were reconciled as usual")
     if publisher is not None:
         # A balancer that was not published is not a failed pass: instance
         # addresses went out, as they would with `off`, and the withdrawal
@@ -2691,7 +2820,9 @@ def _main_unlocked() -> int:
             return BALANCER_EMERGENCY_STATUS
         if publisher.verdict.inconsistent:
             return 1
-    return 1 if confidential_failed or geo_degraded or membership_failed else 0
+    if confidential_failed or geo_degraded:
+        return 1
+    return MEMBERSHIP_FAILED_STATUS if membership_failed else 0
 
 
 def _without_the_address(run):

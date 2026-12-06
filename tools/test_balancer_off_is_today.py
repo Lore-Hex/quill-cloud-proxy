@@ -680,6 +680,33 @@ class FailedPassTests(unittest.TestCase):
         self.assertIn("::warning::the backup domains could not be checked for the balancer's address",
                       result.stderr)
 
+    def test_a_pass_whose_one_failure_is_the_membership_copies_then_fails(self) -> None:
+        # Status 4 (reconcile-enclave-dns.py, MEMBERSHIP_FAILED_STATUS): every
+        # name customers resolve was reconciled, and only the gateway
+        # membership records were not. The full copy runs, as after a pass
+        # that succeeded, no withdrawal follows it, and the step still fails
+        # with the pass's status, with nothing after it run.
+        for step, extra in ((DRAIN_STEP, {}), ("Reconcile enclave DNS", {}),
+                            (RESTORE_STEP, {"PREV_DRAIN_STATE": "active", "PREV_DRAIN_ORIGIN": "none"})):
+            with self.subTest(step=step):
+                harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+                result = primary_step(harness, step, RECONCILE_STATUS="4", **extra)
+                self.assertEqual(result.returncode, 4, result.stderr[-2000:])
+                commands = harness.commands()
+                self.assertEqual(commands[commands.index(RECONCILE):], [RECONCILE, COPY])
+            with self.subTest(step=step, copy="fails"):
+                # A copy that fails after it is followed, and its status stands.
+                harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+                result = primary_step(harness, step, RECONCILE_STATUS="4", COPY_STATUS="2", **extra)
+                self.assertEqual(result.returncode, 2, result.stderr[-2000:])
+                commands = harness.commands()
+                self.assertEqual(commands[commands.index(RECONCILE):], [RECONCILE, COPY, WITHDRAW])
+        # Any other failed pass still copies nothing.
+        harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
+        result = primary_step(harness, DRAIN_STEP, RECONCILE_STATUS="5")
+        self.assertEqual(result.returncode, 5, result.stderr[-2000:])
+        self.assert_followed(harness.commands())
+
     def test_a_pass_that_succeeds_copies_as_before(self) -> None:
         harness = Harness(self, mig="quill-enclave-mig-us", region="us-central1")
         self.assertEqual(primary_step(harness, DRAIN_STEP).returncode, 0)

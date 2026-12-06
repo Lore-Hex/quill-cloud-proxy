@@ -445,7 +445,10 @@ fails. Two more records to know about:
     (`reconcile_and_copy_backup_dns`) fail with the pass's own status, as
     they always did, after the withdrawal. After a pass that succeeded and
     a full copy that failed, they run the withdrawal too and still fail
-    with the copy's status. The copy withdraws on its own only with the
+    with the copy's status. A pass whose one failure is the membership
+    record (status 4, "The membership record") reconciled every name
+    customers resolve: it gets the full copy, and the step then fails with
+    4 (or with the copy's status, after the withdrawal, if the copy failed). The copy withdraws on its own only with the
     setting on and the address read, and only when it stops inside its
     loop over the names; with `off`, with the address unreadable, when it
     fails before that loop (a cancellation in the certificate delegations,
@@ -637,34 +640,62 @@ Every pass that writes the canonical name first writes the attested
 membership beside it, in every setting, as an A record of its own:
 `_gateway-vms.api.trustedrouter.com` (zone `trustedrouter-com`) and, for the
 mirror, `_gateway-vms.api.quillrouter.com` (zone `quillrouter-com`). It holds
-exactly the instances the canonical name would get with `off`: attested this
-pass, in a region that gets canonical traffic (not drained, pending or
-excluded) and, with the setting on, not leaving their group. It never holds
-the balancer's address. Its lifetime is the canonical record's (`TTL`, 60 s).
-quill-router's receipt-key collector reads it, so that under `only`, when the
-canonical name is the balancer's address alone, it still reaches every
-instance once.
+the instances the canonical name would get with `off` (attested this pass, in
+a region that gets canonical traffic: not drained, pending or excluded), less
+any instance its group is deleting or abandoning, in every setting. It never
+holds the balancer's address. Its lifetime is the canonical record's (`TTL`,
+60 s). quill-router's receipt-key collector reads it, so that under `only`,
+when the canonical name is the balancer's address alone, it still reaches
+every instance once.
+
+Beside each A record is a freshness marker, one TXT value at the same name:
+`v1 at=<unix seconds>`, the time a pass last verified the record (wrote it, or
+read it back as right). A pass rewrites it when it is missing, unreadable,
+ahead of the pass's clock, or five minutes old
+(`MEMBERSHIP_MARKER_REFRESH_SECONDS`), so about one Cloud DNS write per name
+every six minutes, and while passes succeed it is at most about eight
+minutes old. The collector refuses a membership whose marker is missing,
+malformed, more than 15 minutes old or more than five minutes ahead of its
+clock: that run is incomplete (503, no heartbeat), so a record that stopped
+being reconciled is refused rather than trusted.
 
 - Below the floor the pass writes neither the canonical name nor this record:
-  both keep their last-good value.
+  both keep their last-good value, and the marker ages. Fifteen minutes on,
+  receipt-key collection stops succeeding; the `[FAIL] only N healthy` alert
+  will have fired long before.
 - It is written just before the canonical record, so an instance joins it no
   later than the name, and leaves it no later either.
-- A write that fails is logged (`reconcile: ERROR: membership ... not
-  reconciled`), the canonical record is still reconciled, and the pass exits
-  1. A drain or setting that changed meanwhile stops it like any other write.
+- With `off` the groups are read for this record alone, after the floor, so
+  every other name is what it always was: after `only` and then `off`, an
+  instance being deleted or abandoned is back in the canonical name, as it
+  always was with `off`, and not in this record. If the groups cannot be read
+  (in any setting), this record is not written.
+- A failure (a write, the marker, the groups unreadable, or every instance
+  leaving) is logged (`reconcile: ERROR: membership ...`), the canonical
+  record is still reconciled, and the pass ends with the line
+  `[FAIL] the gateway membership records were not all reconciled ...`, which
+  the reconciler's fatal alert in quill-router (`infra/dns_reconciler_alerts.tf`)
+  reads, and exits 4 (`MEMBERSHIP_FAILED_STATUS`) when nothing else failed.
+  Every step that copies after a pass (`reconcile_and_copy_backup_dns`) treats
+  4 as a pass that succeeded for the copy: the full Route 53 copy runs, and
+  the step then fails with 4. A secondary roll goes on after it, as after any
+  failed pass. A drain or setting that changed meanwhile stops the pass like
+  any other write.
 - No client connects to it and no certificate names it.
 - A reconciler from before this record does not write it. If the reconciler
-  is ever rolled back to one, delete the record (both names) so that its
-  readers fail loudly instead of reading a frozen set, and put it back by
-  rolling forward.
+  is ever rolled back to one, the markers age and the collector refuses the
+  record within 15 minutes; delete the record and its marker (both names) as
+  well, and put them back by rolling forward.
 
 Read it:
 
 ```bash
 dig +short _gateway-vms.api.trustedrouter.com A | wc -l   # the instance count
+dig +short _gateway-vms.api.trustedrouter.com TXT         # "v1 at=<unix seconds>"
 ```
 
-Count the answers; there is no need to paste them.
+Count the A answers; there is no need to paste them. Compare the marker with
+`date +%s`.
 
 ## Open interleavings
 
