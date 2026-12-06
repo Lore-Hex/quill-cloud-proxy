@@ -29,6 +29,8 @@ const (
 	upstreamIdentityRequestID = "req_upstream_identity"
 	hiddenIdentityModel       = "private/proxy-model"
 	customIdentityModel       = "custom/legal-review"
+	identityRegion            = "identity-x-region"
+	identityLocation          = "identity-x-location"
 )
 
 // upstreamIdentityLeaks are the strings that name what served a request.
@@ -99,22 +101,43 @@ type identityRun struct {
 }
 
 // identityAuthorization is the authorization the gateway returns for access:
-// a public route, a private-proxy model, or a custom model whose
-// authorization does not also set HidePublicMetadata or ResponseModel.
+// a public route; a private-proxy model, with a response model or
+// ("private-proxy-bare") naming no public model at all; or a custom model
+// whose authorization does not also set HidePublicMetadata or ResponseModel,
+// with its ID or ("custom-blank") a blank one. Each carries a gateway region
+// and an inference location that a public reply shows.
 func identityAuthorization(access string) (*trustedrouter.Authorization, string) {
 	auth := costReportingAuthorization()
 	auth.AuthorizationID, auth.Model, auth.Provider, auth.EndpointID = "identity-auth", routedIdentityModel, routedIdentityProvider, routedIdentityEndpoint
+	auth.GatewayRegion = identityRegion
+	auth.InferenceLocation = &trustedrouter.InferenceLocationMetadata{ProviderDeclaredLocations: []string{identityLocation}}
 	requested := routedIdentityModel
 	switch access {
 	case "private-proxy":
 		requested = hiddenIdentityModel
 		auth.HidePublicMetadata, auth.ResponseModel = true, hiddenIdentityModel
+	case "private-proxy-bare":
+		requested = hiddenIdentityModel
+		auth.HidePublicMetadata = true
 	case "custom-model":
 		requested = customIdentityModel
 		auth.CustomModel = &trustedrouter.CustomModel{ID: customIdentityModel}
+	case "custom-blank":
+		requested = customIdentityModel
+		auth.CustomModel = &trustedrouter.CustomModel{}
 	}
-	auth.RequestedModel = requested
+	if access != "private-proxy-bare" {
+		auth.RequestedModel = requested
+	}
 	return auth, requested
+}
+
+// identityPublicModel is the model name a hidden access's reply carries.
+func identityPublicModel(access string) string {
+	if strings.HasPrefix(access, "custom") {
+		return customIdentityModel
+	}
+	return hiddenIdentityModel
 }
 
 func runIdentityRequest(t *testing.T, access, route string, stream bool, provider upstreamIdentityLLM) identityRun {
@@ -134,11 +157,12 @@ func runIdentityRequest(t *testing.T, access, route string, stream bool, provide
 				t.Error(err)
 			}
 			run.settle = append(run.settle, raw)
-			body = `{"data":{"cost_microdollars":21,"disposition":"finalized"}}`
+			// The gateway answers with the model and provider that served.
+			body = fmt.Sprintf(`{"data":{"cost_microdollars":21,"disposition":"finalized","model":%q,"provider":%q}}`, routedIdentityModel, routedIdentityProvider)
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})})
-	req := &types.OpenAIChatRequest{Model: requested, Stream: stream, StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hi"}}}
+	req := &types.OpenAIChatRequest{Model: requested, Stream: stream, StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hi"}}, OpenRouterMetadata: true}
 	if route == "responses" {
 		// Responses replies report the tier from the request's response state.
 		req.Response = &types.ResponseRequestMeta{}
@@ -148,7 +172,7 @@ func runIdentityRequest(t *testing.T, access, route string, stream bool, provide
 	switch {
 	case route == "messages":
 		body := []byte(fmt.Sprintf(`{"model":%q,"max_tokens":32,"stream":%t,"messages":[{"role":"user","content":"hi"}]}`, requested, stream))
-		serveMessages(context.Background(), &out, provider, body, gateway, nil, "test-key", "", "upstream-identity", requestAttributionHeaders{})
+		serveMessages(context.Background(), &out, provider, body, gateway, nil, "test-key", "", "upstream-identity", requestAttributionHeaders{OpenRouterMetadata: true})
 	case stream:
 		serveStreaming(context.Background(), &out, provider, req, &types.AnthropicMessagesRequest{}, options, gateway, auth, nil, time.Now(), nil, route, "upstream-identity", requested)
 	case route == "responses":
@@ -174,9 +198,9 @@ func runIdentityRequest(t *testing.T, access, route string, stream bool, provide
 // model (410, retired) before any reply is written.
 func identityAccesses(route string) []string {
 	if route == "messages" {
-		return []string{"public", "private-proxy"}
+		return []string{"public", "private-proxy", "private-proxy-bare"}
 	}
-	return []string{"public", "private-proxy", "custom-model"}
+	return []string{"public", "private-proxy", "private-proxy-bare", "custom-model", "custom-blank"}
 }
 
 // settleVaryingFields are the settle body fields that differ between any two
@@ -217,24 +241,25 @@ func TestHiddenRoutesDoNotRelayUpstreamIdentity(t *testing.T) {
 					}
 					settles[access] = settleVaryingFields.ReplaceAllString(string(run.settle[0]), `"$1":""`)
 					publishesTier := !(route == "messages" && !stream)
+					// The routing metadata X-OpenRouter-Metadata asks for.
+					publicRouting := []string{`"requested":"` + routedIdentityModel + `"`, `"summary":"available=1, selected=` + routedIdentityProvider + `"`, `"gateway_region":"` + identityRegion + `"`, `"is_byok":false`, identityLocation}
 					if access == "public" {
 						// Positive controls: the checks below can see each leak.
+						var wants []string
 						switch {
 						case route == "messages" && stream:
-							for _, want := range []string{upstreamIdentityMessageID, upstreamIdentityModel, `"service_tier":"` + providerTier + `"`} {
-								if !bytes.Contains(run.body, []byte(want)) {
-									t.Fatalf("public native stream lost %q: %s", want, run.body)
-								}
-							}
-						case route != "messages" && !stream:
-							for _, want := range []string{routedIdentityProvider, routedIdentityEndpoint, routedIdentityModel, `"service_tier":"` + providerTier + `"`} {
-								if !bytes.Contains(run.body, []byte(want)) {
-									t.Fatalf("public reply lost %q: %s", want, run.body)
-								}
-							}
-						case route != "messages":
-							if !bytes.Contains(run.body, []byte(`"service_tier":"`+providerTier+`"`)) {
-								t.Fatalf("public stream lost its service tier: %s", run.body)
+							wants = []string{upstreamIdentityMessageID, upstreamIdentityModel, `"service_tier":"` + providerTier + `"`}
+						case route == "messages":
+							// Settlement-only usage names what the gateway says served.
+							wants = []string{`"selected_model":"` + routedIdentityModel + `"`, `"selected_provider":"` + routedIdentityProvider + `"`}
+						case !stream:
+							wants = append([]string{routedIdentityProvider, routedIdentityEndpoint, routedIdentityModel, `"service_tier":"` + providerTier + `"`}, publicRouting...)
+						default:
+							wants = append([]string{`"model":"` + routedIdentityModel + `"`, `"service_tier":"` + providerTier + `"`}, publicRouting...)
+						}
+						for _, want := range wants {
+							if !bytes.Contains(run.body, []byte(want)) {
+								t.Fatalf("public reply lost %q: %s", want, run.body)
 							}
 						}
 						return
@@ -247,15 +272,29 @@ func TestHiddenRoutesDoNotRelayUpstreamIdentity(t *testing.T) {
 					if bytes.Contains(run.body, []byte(`"service_tier":"`+providerTier+`"`)) || publishesTier && !bytes.Contains(run.body, []byte(`"service_tier":"`+neutralTier+`"`)) {
 						t.Fatalf("hidden route service tier, want %q: %s", neutralTier, run.body)
 					}
-					publicModel := hiddenIdentityModel
-					if access == "custom-model" {
-						publicModel = customIdentityModel
-					}
+					publicModel := identityPublicModel(access)
 					if !bytes.Contains(run.body, []byte(`"`+publicModel+`"`)) {
 						t.Fatalf("hidden reply does not name %q: %s", publicModel, run.body)
 					}
 					if route != "messages" {
+						// The routing metadata names the public model (none when the
+						// authorization names none) and provider "trustedrouter" only.
+						requested := publicModel
+						if access == "private-proxy-bare" {
+							requested = ""
+						}
+						for _, want := range []string{`"requested":"` + requested + `"`, `"summary":"available=1, selected=trustedrouter"`} {
+							if !bytes.Contains(run.body, []byte(want)) {
+								t.Fatalf("hidden routing metadata lost %q: %s", want, run.body)
+							}
+						}
+						if bytes.Contains(run.body, []byte(`"is_byok"`)) {
+							t.Fatalf("hidden routing metadata names its billing: %s", run.body)
+						}
 						return
+					}
+					if !stream && !bytes.Contains(run.body, []byte(`"selected_provider":"trustedrouter"`)) {
+						t.Fatalf("hidden settlement-only usage not redacted: %s", run.body)
 					}
 					// The Messages reply names the gateway's message and the public model.
 					var message map[string]any

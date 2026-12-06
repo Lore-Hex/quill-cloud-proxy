@@ -2015,7 +2015,7 @@ func serveResponsesNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := publicResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2136,7 +2136,7 @@ func serveChatNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := publicResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
 	var body bytes.Buffer
 	if err := adapter.WriteChatCompletionResponseWithProviderMetadata(
 		&body, requestID, responseModel, result.Text, adapter.VisibleThinking(req, result.Thinking),
@@ -2302,7 +2302,7 @@ func serveStreaming(
 		}
 		defer stageDController.stopCadence()
 	}
-	responseModel := publicResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(requestedModel, req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2889,7 +2889,7 @@ func serveMessages(
 		if selectedModel != "" {
 			req.Model = selectedModel
 		}
-		responseModel := publicResponseModel(req.Model, authorization)
+		responseModel := publicResponseModel(native.Model, req.Model, authorization)
 		var envelope bytes.Buffer
 		if err := adapter.WriteMessagesResponse(&envelope, messageID, responseModel, result, inputTokens, outputTokens); err != nil {
 			// Nothing is delivered and nothing has been settled: close the hold.
@@ -2946,7 +2946,7 @@ func serveMessages(
 	if streamModel := selectedRoute.Model(req.Model, authorization); streamModel != "" {
 		req.Model = streamModel
 	}
-	responseModel := publicResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(native.Model, req.Model, authorization)
 	providerErr, headErr := selectedRoute.WriteStreamHead(conn)
 	if providerErr != nil {
 		_ = pr.Close()
