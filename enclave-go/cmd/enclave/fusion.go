@@ -2669,17 +2669,19 @@ func serveFusionFinalStreamingAttempt(
 		_ = pr.Close()
 		return false, &fusionRefundedProviderError{err: markHiddenUpstreamError(err, authorization)}
 	}
+	requestedModel := req.Model
 	streamModel := selectedRoute.Model(req.Model, authorization)
 	if streamModel != "" {
 		req.Model = streamModel
 	}
 	// req.Model now names what served the step, for settlement. A route that
-	// hides that publishes only its public name and a neutral service tier.
+	// hides that publishes only its public name (else the model this step
+	// asked for) and a neutral service tier.
 	hidden := hidesUpstreamIdentity(authorization)
 	publicModel := req.Model
 	var streamControl *adapter.StreamControl
 	if hidden {
-		publicModel = hiddenRouteModel(authorization)
+		publicModel = publicResponseModel(requestedModel, req.Model, authorization)
 		streamControl = &adapter.StreamControl{HideProviderServiceTier: true}
 	}
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {

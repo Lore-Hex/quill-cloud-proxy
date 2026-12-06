@@ -50,6 +50,9 @@ type hiddenOrchGateway struct {
 	// byokMissingKey makes the hidden route a BYOK route with no key, so its
 	// setup fails after authorization with an error naming its endpoint.
 	byokMissingKey bool
+	// bare hides the route without a public name of its own: no
+	// response_model and no requested_model.
+	bare bool
 }
 
 // newHiddenOrchGateway authorizes hiddenOrchModel onto the internal route.
@@ -91,13 +94,17 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 				data["model"], data["endpoint_id"], data["provider"] = hiddenOrchBacking, hiddenOrchEndpoint, hiddenOrchProvider
 			}
 			if model == hiddenOrchModel {
+				recorder.mu.Lock()
+				byok, bare := recorder.byokMissingKey, recorder.bare
+				recorder.mu.Unlock()
 				if hide {
 					data["hide_public_metadata"] = true
-					data["response_model"] = hiddenOrchModel
+					if bare {
+						delete(data, "requested_model")
+					} else {
+						data["response_model"] = hiddenOrchModel
+					}
 				}
-				recorder.mu.Lock()
-				byok := recorder.byokMissingKey
-				recorder.mu.Unlock()
 				if byok {
 					data["usage_type"] = "BYOK"
 					data["endpoint_id"] = hiddenOrchBacking + "@" + hiddenOrchProvider + "/" + hiddenOrchEndpoint
@@ -332,6 +339,8 @@ type hiddenOrchCase struct {
 	promptOnly bool
 	// byokMissingKey fails the hidden step's route setup.
 	byokMissingKey bool
+	// bare hides the step's route without a public name of its own.
+	bare bool
 	// overthink makes the hidden step overthink, so it is rescued;
 	// failRescue then fails the rescue.
 	overthink, failRescue bool
@@ -474,6 +483,7 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]b
 	gateway, recorder, closeGateway := newHiddenOrchGateway(t, hide)
 	recorder.dropSettle = tc.dropSettle
 	recorder.byokMissingKey = tc.byokMissingKey
+	recorder.bare = tc.bare
 	t.Cleanup(closeGateway)
 	provider := newHiddenOrchLLM(tc.fail)
 	provider.webSearch = tc.webSearch
@@ -587,6 +597,89 @@ func TestHiddenOrchestrationStepsPublishOnlyPublicIdentity(t *testing.T) {
 	}
 }
 
+// hiddenOrchReplyModels is the model each reply object names: a JSON reply's
+// own, or every streamed answer chunk's (progress events, which carry no
+// choices, name the run's request model).
+func hiddenOrchReplyModels(t *testing.T, body []byte) []string {
+	t.Helper()
+	type replyObject struct {
+		Object  string `json:"object"`
+		Model   string `json:"model"`
+		Choices []any  `json:"choices"`
+	}
+	var reply replyObject
+	if json.Unmarshal(body, &reply) == nil && reply.Object != "" {
+		return []string{reply.Model}
+	}
+	var models []string
+	for _, line := range strings.Split(string(body), "\n") {
+		chunk := replyObject{}
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data: ")
+		if ok && json.Unmarshal([]byte(data), &chunk) == nil && chunk.Object == "chat.completion.chunk" && len(chunk.Choices) > 0 {
+			models = append(models, chunk.Model)
+		}
+	}
+	if len(models) == 0 {
+		t.Fatalf("no reply objects in:\n%s", body)
+	}
+	return models
+}
+
+// A run whose answer is one step's (a selector's pick, a map-reduce reducer)
+// is named for that step: its routed model when public, its public name when
+// hidden, and the caller's model when the hidden route has no public name of
+// its own (no response_model or requested_model), never an empty one. A
+// streamed final step of such a route names the model it asked for.
+// Settlement and prompts still match the public run.
+func TestBareHiddenStepNeverPublishesEmptyModel(t *testing.T) {
+	for _, tc := range hiddenOrchCases() {
+		switch tc.name {
+		case "selector/caller-json", "selector/caller-stream", "mapreduce/caller-json", "mapreduce/caller-stream":
+		default:
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			assertReplyModel := func(body []byte, want string) {
+				t.Helper()
+				for _, model := range hiddenOrchReplyModels(t, body) {
+					if model != want {
+						t.Fatalf("reply named %q, want %q:\n%s", model, want, body)
+					}
+				}
+			}
+			named, _, _ := runHiddenOrchCase(t, tc, true, false)
+			assertReplyModel(named, hiddenOrchModel)
+			tc.bare = true
+			hiddenBody, hiddenLLM, hiddenGateway := runHiddenOrchCase(t, tc, true, false)
+			publicBody, publicLLM, publicGateway := runHiddenOrchCase(t, tc, false, false)
+			assertReplyModel(hiddenBody, "model/caller")
+			assertReplyModel(publicBody, hiddenOrchBacking)
+			for _, forbidden := range hiddenOrchForbidden {
+				if bytes.Contains(hiddenBody, []byte(forbidden)) {
+					t.Fatalf("bare hidden step published %q:\n%s", forbidden, hiddenBody)
+				}
+			}
+			assertHiddenOrchSameWork(t, tc, hiddenLLM, publicLLM, hiddenGateway, publicGateway)
+		})
+	}
+	t.Run("synth/final-stream", func(t *testing.T) {
+		t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+		resetProviderCircuitsForTest(t, time.Now)
+		gateway, recorder, closeGateway := newHiddenOrchGateway(t, true)
+		defer closeGateway()
+		recorder.bare = true
+		req := &types.OpenAIChatRequest{Model: trustedRouterSynthModel, Stream: true, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hard problem"}}}
+		var out bytes.Buffer
+		if err := serveFusionFinalStreaming(context.Background(), &out, hiddenOrchTierLLM{}, req, fusionConfig{MaxCompletionTokens: 64}, []string{hiddenOrchModel}, "analysis", nil, fusionCallResult{}, gateway, nil, "bearer", "req_bare_final", "log_bare_final", nil); err != nil {
+			t.Fatal(err)
+		}
+		hidden := out.String()
+		if strings.Contains(hidden, `"model":""`) || !strings.Contains(hidden, `"model":"`+hiddenOrchModel+`"`) || strings.Contains(hidden, hiddenOrchBacking) {
+			t.Fatalf("bare hidden final stream:\n%s", hidden)
+		}
+	})
+}
+
 // Without provider usage, settlement estimates input tokens from each prompt,
 // so a prompt that differs with hiding would bill differently.
 func TestHiddenOrchestrationSettlesMatchWithoutProviderUsage(t *testing.T) {
@@ -606,6 +699,41 @@ func TestHiddenOrchestrationSettlesMatchWithoutProviderUsage(t *testing.T) {
 	}
 }
 
+// hiddenOrchErrorRenderers are the five public renderings of a failed
+// orchestration step: the advisor and subagent stream events, the fusion
+// stream error, and the HTTP error body and message.
+func hiddenOrchErrorRenderers(t *testing.T) map[string]func(error) string {
+	return map[string]func(error) string{
+		"advisor event": func(err error) string {
+			encoded, _ := json.Marshal(advisorStreamErrorEvent(err, nil, nil))
+			return string(encoded)
+		},
+		"subagent stream": func(err error) string {
+			var stream bytes.Buffer
+			if writeErr := writeSubagentStreamError(&stream, "req", trustedRouterSubagentModel, 1, err, nil, nil); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			return stream.String()
+		},
+		"fusion stream": func(err error) string {
+			var stream bytes.Buffer
+			if writeErr := writeFusionStreamError(&stream, "req", trustedRouterSynthModel, 1, &fusionRefundedProviderError{err: err}); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			return stream.String()
+		},
+		"http body": func(err error) string {
+			_, body := providerErrorBody(err, nil)
+			encoded, _ := json.Marshal(body)
+			return string(encoded)
+		},
+		"http message": func(err error) string {
+			_, message := upstreamErrorResponse(err)
+			return publicProviderErrorMessage(message, err, nil)
+		},
+	}
+}
+
 func TestHiddenOrchestrationCallErrorEventsAreRedacted(t *testing.T) {
 	hidden := &trustedrouter.Authorization{
 		Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider,
@@ -613,60 +741,90 @@ func TestHiddenOrchestrationCallErrorEventsAreRedacted(t *testing.T) {
 	}
 	public := &trustedrouter.Authorization{Model: "model/b", EndpointID: "model/b@public-provider/prepaid", Provider: "public-provider"}
 	req := &types.OpenAIChatRequest{Model: hiddenOrchModel}
-	for _, tc := range []struct {
-		name  string
-		authz *trustedrouter.Authorization
-		want  bool
-	}{
-		{"hidden", hidden, true},
-		{"custom", &trustedrouter.Authorization{Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider, CustomModel: &trustedrouter.CustomModel{ID: hiddenOrchModel}}, true},
-		{"public", public, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, kind := range []string{"transport", "body", "maple"} {
-				original := hiddenOrchFailure(kind)
-				err := newOrchestrationCallError(original, "advisor.worker", req, tc.authz, nil, nil)
-				var events []map[string]any
-				events = append(events, advisorStreamErrorEvent(err, nil, nil))
-				var stream bytes.Buffer
-				if writeErr := writeSubagentStreamError(&stream, "req", trustedRouterSubagentModel, 1, err, nil, nil); writeErr != nil {
-					t.Fatal(writeErr)
-				}
-				var fusionStream bytes.Buffer
-				if writeErr := writeFusionStreamError(&fusionStream, "req", trustedRouterSynthModel, 1, &fusionRefundedProviderError{err: err}); writeErr != nil {
-					t.Fatal(writeErr)
-				}
-				encoded, _ := json.Marshal(events)
-				published := string(encoded) + stream.String() + fusionStream.String()
-				_, body := providerErrorBody(err, nil)
-				encodedBody, _ := json.Marshal(body)
-				_, message := upstreamErrorResponse(err)
-				published += string(encodedBody) + publicProviderErrorMessage(message, err, nil)
-				for _, forbidden := range hiddenOrchForbidden {
-					if strings.Contains(published, forbidden) == tc.want {
-						t.Fatalf("published %q = %t, want %t:\n%s", forbidden, !tc.want, tc.want, published)
+	renderers := hiddenOrchErrorRenderers(t)
+	custom := &trustedrouter.Authorization{Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider, CustomModel: &trustedrouter.CustomModel{ID: hiddenOrchModel}}
+	// proved records the renderers whose public rendering of some failure
+	// publishes every one of the route's names, so their hidden checks can
+	// fail.
+	proved := map[string]bool{}
+	for _, kind := range []string{"transport", "body", "maple"} {
+		original := hiddenOrchFailure(kind)
+		publicErr := newOrchestrationCallError(original, "advisor.worker", req, public, nil, nil)
+		for renderer, render := range renderers {
+			published := render(publicErr)
+			all := true
+			for _, forbidden := range hiddenOrchForbidden {
+				all = all && strings.Contains(published, forbidden)
+			}
+			proved[renderer] = proved[renderer] || all
+			if kind == "maple" && renderer == "advisor event" && !strings.Contains(published, `"provider_error_class":"maple_response_invalid"`) {
+				t.Fatalf("public %s lacks the provider's class, so the hidden check proves nothing:\n%s", renderer, published)
+			}
+		}
+		for name, authz := range map[string]*trustedrouter.Authorization{"hidden": hidden, "custom": custom} {
+			err := newOrchestrationCallError(original, "advisor.worker", req, authz, nil, nil)
+			var all strings.Builder
+			for renderer, render := range renderers {
+				published := render(err)
+				all.WriteString(published)
+				for _, forbidden := range append([]string{"maple_response_invalid"}, hiddenOrchForbidden...) {
+					if strings.Contains(published, forbidden) {
+						t.Fatalf("%s %s %s published %q:\n%s", name, kind, renderer, forbidden, published)
 					}
 				}
-				if tc.want && !strings.Contains(published, hiddenOrchModel) {
-					t.Fatalf("hidden error event lost the public model name:\n%s", published)
-				}
-				// A class that names the provider is published only for a
-				// public route; a hidden one publishes the neutral class.
-				if kind == "maple" && strings.Contains(published, "maple_response_invalid") == tc.want {
-					t.Fatalf("published maple_response_invalid = %t, want %t:\n%s", tc.want, !tc.want, published)
-				}
-				if tc.want && !strings.Contains(published, `"provider_error_class":"`+hiddenUpstreamErrorClass+`"`) {
-					t.Fatalf("hidden error event lacks the neutral class:\n%s", published)
-				}
-				// Classification, the error chain and the call error itself
-				// still see the original error.
-				var callErr *orchestrationCallError
-				if !errors.Is(err, original) || err.Error() != original.Error() || errorClass(err) != errorClass(original) ||
-					!errors.As(err, &callErr) || callErr.ProviderErrorClass != errorClass(original) || callErr.ProviderErrorDetail != original.Error() {
-					t.Fatalf("error chain or class changed: %v", err)
-				}
 			}
-		})
+			published := all.String()
+			if !strings.Contains(published, hiddenOrchModel) || !strings.Contains(published, `"provider_error_class":"`+hiddenUpstreamErrorClass+`"`) {
+				t.Fatalf("%s %s lost the public model name or the neutral class:\n%s", name, kind, published)
+			}
+			// Classification, the error chain and the call error itself
+			// still see the original error.
+			var callErr *orchestrationCallError
+			if !errors.Is(err, original) || err.Error() != original.Error() || errorClass(err) != errorClass(original) ||
+				!errors.As(err, &callErr) || callErr.ProviderErrorClass != errorClass(original) || callErr.ProviderErrorDetail != original.Error() {
+				t.Fatalf("error chain or class changed: %v", err)
+			}
+		}
+	}
+	for renderer := range renderers {
+		if !proved[renderer] {
+			t.Errorf("public %s never published the route's names, so its hidden check proves nothing", renderer)
+		}
+	}
+}
+
+// hiddenOrchClientInput is a caller's own input error, as an unsupported image
+// or content block is: the gateway's text, not the provider's.
+type hiddenOrchClientInput struct{}
+
+func (hiddenOrchClientInput) Error() string {
+	return "invalid image input: unsupported image URL scheme"
+}
+func (hiddenOrchClientInput) ClientInputMessage() string { return "invalid image input" }
+
+// A hidden step that fails on the caller's own input publishes that input
+// error's class and text, as its error text already does, and still names
+// only the public model and provider "trustedrouter".
+func TestHiddenOrchestrationClientInputErrorKeepsItsClass(t *testing.T) {
+	hidden := &trustedrouter.Authorization{
+		Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider,
+		HidePublicMetadata: true, ResponseModel: hiddenOrchModel, RequestedModel: hiddenOrchModel,
+	}
+	req := &types.OpenAIChatRequest{Model: hiddenOrchModel}
+	event := func(original error) map[string]any {
+		return advisorStreamErrorEvent(newOrchestrationCallError(original, "advisor.worker", req, hidden, nil, nil), nil, nil)
+	}
+	input := hiddenOrchClientInput{}
+	got := event(input)
+	if got["provider_error_class"] != errorClass(error(input)) || got["provider_error_detail"] != input.Error() || got["error"] != input.Error() {
+		t.Fatalf("client input error event = %#v", got)
+	}
+	if got["model"] != hiddenOrchModel || got["provider"] != "trustedrouter" || got["endpoint"] != "" {
+		t.Fatalf("client input error event names the route: %#v", got)
+	}
+	// Positive control: a provider failure on the same route is neutral.
+	if failed := event(hiddenOrchFailure("transport")); failed["provider_error_class"] != hiddenUpstreamErrorClass || failed["provider_error_detail"] != hiddenUpstreamErrorMessage {
+		t.Fatalf("provider failure event = %#v", failed)
 	}
 }
 
@@ -722,6 +880,51 @@ func TestFusionCallDetailsRedactsHiddenSteps(t *testing.T) {
 	public.Authorization = &trustedrouter.Authorization{Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider}
 	if got := fusionCallDetails(public); got["endpoint"] != hiddenOrchEndpoint || got["provider"] != hiddenOrchProvider || got["overthinking_model"] != hiddenOrchBacking {
 		t.Fatalf("public detail changed: %#v", got)
+	}
+}
+
+// A step that continues a hidden step, inside a hidden preset (a rescue of a
+// hidden route serving trustedrouter/athena's final step, say), publishes the
+// preset's name: the outermost hidden parent wins, as it does for errors. A
+// public parent never unhides it, and billing keeps the step's own route.
+func TestInheritHiddenVisibilityOutermostHiddenParentWins(t *testing.T) {
+	inner := &trustedrouter.Authorization{HidePublicMetadata: true, ResponseModel: hiddenOrchModel, RequestedModel: hiddenOrchModel}
+	preset := &trustedrouter.Authorization{HidePublicMetadata: true, ResponseModel: trustedRouterAthenaModel, RequestedModel: trustedRouterAthenaModel}
+	backing := &trustedrouter.Authorization{Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider}
+	call := fusionCallResult{
+		Model: hiddenOrchBacking, Endpoint: hiddenOrchEndpoint, Provider: hiddenOrchProvider, Authorization: backing,
+		Result: adapter.StreamResult{Text: "answer"},
+	}
+	published := func() (string, string) {
+		detail, _ := json.Marshal(fusionCallDetails(call))
+		return publicCallModel(call, call.Model), string(detail)
+	}
+	// Positive control: before any hidden parent, the step's own route is
+	// public and publishes the backing names.
+	if model, detail := published(); model != hiddenOrchBacking || !strings.Contains(detail, hiddenOrchEndpoint) {
+		t.Fatalf("public step published %q, %s", model, detail)
+	}
+	inheritHiddenVisibility(&call, inner)
+	if model, _ := published(); model != hiddenOrchModel {
+		t.Fatalf("rescue of a hidden step published %q, want %q", model, hiddenOrchModel)
+	}
+	inheritHiddenVisibility(&call, preset)
+	model, detail := published()
+	if model != trustedRouterAthenaModel || strings.Contains(detail, hiddenOrchModel) || !strings.Contains(detail, trustedRouterAthenaModel) {
+		t.Fatalf("hidden preset's final step published %q, %s; want only %q", model, detail, trustedRouterAthenaModel)
+	}
+	for _, forbidden := range hiddenOrchForbidden {
+		if strings.Contains(detail, forbidden) {
+			t.Fatalf("detail published %q: %s", forbidden, detail)
+		}
+	}
+	inheritHiddenVisibility(&call, &trustedrouter.Authorization{Model: "model/b", EndpointID: "model/b@public-provider/prepaid"})
+	inheritHiddenVisibility(&call, nil)
+	if model, _ := published(); model != trustedRouterAthenaModel {
+		t.Fatalf("a public parent unhid the step: %q", model)
+	}
+	if call.Authorization != backing || call.Model != hiddenOrchBacking {
+		t.Fatalf("billing identity changed: %#v", call)
 	}
 }
 
