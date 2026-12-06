@@ -140,7 +140,7 @@ class Balancer:
             "set_capacity": self._set_capacity,
             # `leaving` may be a function of the groups asked about: a group
             # that cannot be read fails only the reads that include it.
-            "instances_leaving": lambda groups: (self.leaving_asked.append(dict(groups)), self._value(
+            "instances_leaving": lambda groups, **kwargs: (self.leaving_asked.append(dict(groups)), self._value(
                 "leaving", self.leaving(groups) if callable(self.leaving) else self.leaving))[1],
             "health_check_requires_readiness": lambda service: self._value("readiness", self.readiness),
         }
@@ -352,65 +352,100 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         # where the canonical name was written. The one balancer function it
         # may call is instances_leaving, for the members' regions alone, and
         # not at all where nothing is published.
+        for name, kwargs in self.SCENARIOS.items():
+            with self.subTest(scenario=name):
+                self.assert_the_membership_is_all_that_off_adds(kwargs)
+
+    def test_the_differential_sees_a_canonical_deletion_inside_a_membership_change(self) -> None:
+        # The harness classifies a change by every name it adds or deletes,
+        # and applies its deletions: a membership change that also deleted
+        # the canonical record would otherwise pass for a membership change,
+        # and its deletion would never be seen. Inject one, and the
+        # differential must fail.
+        real = reconciler.replace_dns_record
+
+        def replace_and_delete_the_canonical(zone: str, desired: dict) -> None:
+            if desired["name"] in base.MEMBERSHIP_NAMES:
+                canonical = reconciler.current_dns_record(zone, desired["name"][len("_gateway-vms."):], "A")
+                if canonical is not None:
+                    reconciler.submit_dns_change(zone, {
+                        "additions": [desired], "deletions": [reconciler._dns_record_data(canonical)]})
+                    return
+            real(zone, desired)
+
+        kwargs = self.SCENARIOS["records that already match"]
+        self.assert_the_membership_is_all_that_off_adds(kwargs)
+        with mock.patch.object(reconciler, "replace_dns_record", side_effect=replace_and_delete_the_canonical):
+            with self.assertRaises(self.failureException):
+                self.assert_the_membership_is_all_that_off_adds(kwargs)
+            result = base.run_reconcile(**kwargs)
+        # Seen as a change of the canonical record, which it deleted: the
+        # canonical writer then reads it gone, and writes it again.
+        self.assertEqual(result.membership_changes, [])
+        self.assertTrue(any(old["name"] == CANONICAL for _, change in result.changes for old in change["deletions"]))
+        self.assertEqual(result.writes[CANONICAL], [CENTRAL, EAST])
+
+    def assert_the_membership_is_all_that_off_adds(self, kwargs: dict) -> None:
+        """test_the_membership_records_are_all_that_off_adds for one scenario."""
         names = {reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)}
+        self.assertEqual(names, base.MEMBERSHIP_NAMES)
         groups = reconciler.gcp_enclave_groups()
         region_of = {CENTRAL: "us-central1", EAST: "us-east4", WEST: "us-west1"}
 
         def about_membership(line: str) -> bool:
             return any(name in line for name in names)
 
-        for name, kwargs in self.SCENARIOS.items():
-            with self.subTest(scenario=name):
-                with mock.patch.object(base, "reconciler", self.old):
-                    before = self.comparable(base.run_reconcile(**kwargs))
-                asked: list[dict] = []
-                with untouched(allow=("instances_leaving",)), mock.patch.object(
-                        balancer, "instances_leaving",
-                        side_effect=lambda read: (asked.append(dict(read)), set())[1]):
-                    result = base.run_reconcile(**kwargs, real_membership_leaving=True)
-                after = self.comparable(result)
-                lines = after["log"].splitlines(keepends=True)
-                # The markers are gcloud commands; the records, atomic changes
-                # (base.run_reconcile keeps those apart from `changes`).
-                changes = [argv for argv in after["commands"] if argv[4] in names]
-                changes += result.membership_changes
-                after["commands"] = [argv for argv in after["commands"] if argv[4] not in names]
-                after["log"] = "".join(line for line in lines if not about_membership(line))
-                for field in ("writes", "dns", "a_reads"):
-                    after[field] = {key: value for key, value in after[field].items() if key not in names}
-                # A membership change re-reads the drains first, as every
-                # change does: every read the old pass made is still there, in
-                # order, with one more for each membership change.
-                self.assertTrue(is_subsequence(before["drain_reads"], after["drain_reads"]),
-                                (before["drain_reads"], after["drain_reads"]))
-                self.assertEqual(len(after["drain_reads"]), len(before["drain_reads"]) + len(changes))
-                after["drain_reads"] = before["drain_reads"]
-                self.assertEqual(after, before)
-                membership = {key: value for key, value in result.writes.items() if key in names}
-                # What the canonical name holds after the pass: written by it,
-                # or already right before it.
-                published = before["writes"].get(CANONICAL) or (
-                    sorted(base.record_ips(result.dns[CANONICAL])) if kwargs.get("initial_dns") else None)
-                for read in asked:
-                    self.assertEqual(read, {region: groups[region] for region in read})
-                asked_regions = [sorted(read) for read in asked]
-                if published is not None and kwargs.get("apply", True):
-                    self.assertEqual(membership, {record: published for record in names})
-                    # Each record verified, then its freshness marker written.
-                    self.assertEqual(result.txt_writes, {record: [f'"v1 at={base.NOW}"'] for record in names})
-                    self.assertEqual(asked_regions, [sorted({region_of[ip] for ip in published} & set(groups))])
-                elif not kwargs.get("apply", True):
-                    # A dry run reads and says what it would write, and writes nothing.
-                    self.assertEqual(changes, [])
-                    self.assertEqual(result.txt_writes, {})
-                    self.assertTrue([line for line in lines if about_membership(line)])
-                    self.assertEqual(asked_regions, [["us-central1", "us-east4"]])
-                else:
-                    self.assertEqual(changes, [], "no canonical write, no membership write")
-                    self.assertEqual(result.txt_writes, {})
-                    self.assertEqual([line for line in lines if about_membership(line)], [])
-                    self.assertEqual([key for key in result.a_reads if key in names], [])
-                    self.assertEqual(asked, [], "nothing published, no group read")
+        with mock.patch.object(base, "reconciler", self.old):
+            before = self.comparable(base.run_reconcile(**kwargs))
+        asked: list[dict] = []
+        with untouched(allow=("instances_leaving",)), mock.patch.object(
+                balancer, "instances_leaving",
+                side_effect=lambda read, **_: (asked.append(dict(read)), set())[1]):
+            result = base.run_reconcile(**kwargs, real_membership_leaving=True)
+        after = self.comparable(result)
+        lines = after["log"].splitlines(keepends=True)
+        # The markers are gcloud commands; the records, atomic changes
+        # (base.run_reconcile keeps those apart from `changes`).
+        changes = [argv for argv in after["commands"] if argv[4] in names]
+        changes += result.membership_changes
+        after["commands"] = [argv for argv in after["commands"] if argv[4] not in names]
+        after["log"] = "".join(line for line in lines if not about_membership(line))
+        for field in ("writes", "dns", "a_reads"):
+            after[field] = {key: value for key, value in after[field].items() if key not in names}
+        # A membership change re-reads the drains first, as every
+        # change does: every read the old pass made is still there, in
+        # order, with one more for each membership change.
+        self.assertTrue(is_subsequence(before["drain_reads"], after["drain_reads"]),
+                        (before["drain_reads"], after["drain_reads"]))
+        self.assertEqual(len(after["drain_reads"]), len(before["drain_reads"]) + len(changes))
+        after["drain_reads"] = before["drain_reads"]
+        self.assertEqual(after, before)
+        membership = {key: value for key, value in result.writes.items() if key in names}
+        # What the canonical name holds after the pass: written by it,
+        # or already right before it.
+        published = before["writes"].get(CANONICAL) or (
+            sorted(base.record_ips(result.dns[CANONICAL])) if kwargs.get("initial_dns") else None)
+        for read in asked:
+            self.assertEqual(read, {region: groups[region] for region in read})
+        asked_regions = [sorted(read) for read in asked]
+        if published is not None and kwargs.get("apply", True):
+            self.assertEqual(membership, {record: published for record in names})
+            # Each record verified, then its freshness marker written.
+            self.assertEqual(result.txt_writes, {record: [base.marker(base.NOW, tuple(published))]
+                                                 for record in names})
+            self.assertEqual(asked_regions, [sorted({region_of[ip] for ip in published} & set(groups))])
+        elif not kwargs.get("apply", True):
+            # A dry run reads and says what it would write, and writes nothing.
+            self.assertEqual(changes, [])
+            self.assertEqual(result.txt_writes, {})
+            self.assertTrue([line for line in lines if about_membership(line)])
+            self.assertEqual(asked_regions, [["us-central1", "us-east4"]])
+        else:
+            self.assertEqual(changes, [], "no canonical write, no membership write")
+            self.assertEqual(result.txt_writes, {})
+            self.assertEqual([line for line in lines if about_membership(line)], [])
+            self.assertEqual([key for key in result.a_reads if key in names], [])
+            self.assertEqual(asked, [], "nothing published, no group read")
 
     def test_the_scenarios_cover_both_outcomes_and_real_writes(self) -> None:
         # A differential that compared nothing would pass too.
@@ -519,7 +554,7 @@ class MembershipTests(unittest.TestCase):
                    {"name": "retired", "region": "southamerica-east1"}]
         asked: list[dict] = []
 
-        def instances_leaving(read: dict) -> set[str]:
+        def instances_leaving(read: dict, **kwargs: object) -> set[str]:
             asked.append(dict(read))
             return {"east"}
 
@@ -553,7 +588,7 @@ class MembershipTests(unittest.TestCase):
                 asked: list[dict] = []
                 with untouched(allow=("instances_leaving",)), mock.patch.object(
                         balancer, "instances_leaving",
-                        side_effect=lambda read: (asked.append(dict(read)), leaving(read))[1]):
+                        side_effect=lambda read, **kwargs: (asked.append(dict(read)), leaving(read))[1]):
                     result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS,
                                                 real_membership_leaving=True, **kwargs)
                 self.assertEqual(result.code, 0, result.log)

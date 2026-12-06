@@ -712,8 +712,11 @@ class MembershipFailureTests(unittest.TestCase):
     were not. In a rollout, a recovery and the drain cleanup that ends a
     rollout it is a warning, and everything after the pass runs, the full
     backup copy included. Every other failed pass, and every failed copy,
-    still fails them. (The five-minute workflow still fails on it:
-    tools/test_sync_route53_balancer.py, CallerTests.)"""
+    still fails them. (So it is in the five-minute workflow and an
+    operator's change; only the mode workflow entering `only` fails on it,
+    with a strict pass: tools/test_sync_route53_balancer.py, CallerTests,
+    and tools/test_reconcile_enclave_dns.py, StrictMembershipEndToEndTests.
+    What pages on it is the scheduled job's `[FAIL]` line.)"""
 
     PRIMARY = {"mig": "quill-enclave-mig-us", "region": "us-central1"}
     STEPS = ((DRAIN_STEP, {}), ("Reconcile enclave DNS", {}),

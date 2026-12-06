@@ -188,6 +188,52 @@ class ReadTests(ModuleTest):
         self.assertNotIn(ADDRESS, str(failure.exception))
         self.assertIn("3 attempts", str(failure.exception))
 
+    def test_a_read_with_a_deadline_never_runs_past_it(self) -> None:
+        # Every attempt hangs to its timeout; the backoff is a second, then two.
+        clock = [100.0]
+        timeouts: list[float] = []
+
+        def hang(command, timeout):
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        self.assertEqual((balancer.READ_ATTEMPTS, balancer.READ_TIMEOUT_SECONDS), (3, 15))
+        cases = {
+            # Unbounded: three full attempts and both backoffs.
+            None: ([15, 15, 15], 48.0, "failed after 3 attempts"),
+            # The second attempt is cut to what is left.
+            125.0: ([15, 9], 25.0, "reached its deadline after 2 attempts"),
+            # The backoff would pass it: no second attempt.
+            115.5: ([15], 15.0, "reached its deadline after 1 attempts"),
+            # Already passed: no attempt at all.
+            100.0: ([], 0.0, "reached its deadline after 0 attempts"),
+        }
+        for deadline, (expected, elapsed, said) in cases.items():
+            with (
+                self.subTest(deadline=deadline),
+                mock.patch.object(balancer, "_run", side_effect=hang),
+                mock.patch.object(balancer, "_sleep", side_effect=sleep),
+                mock.patch.object(balancer, "_monotonic", side_effect=lambda: clock[0]),
+            ):
+                clock[0] = 100.0
+                timeouts.clear()
+                with self.assertRaises(balancer.Unreadable) as failure:
+                    balancer.gcloud_json(["compute", "instance-groups", "managed", "list-instances", "g"],
+                                         deadline=deadline)
+                self.assertEqual(timeouts, expected)
+                self.assertEqual(clock[0] - 100.0, elapsed)
+                if deadline is not None:
+                    self.assertLessEqual(clock[0], deadline)
+                self.assertIn(said, str(failure.exception))
+        # The groups' read passes its deadline to every read.
+        with mock.patch.object(balancer, "gcloud_json", return_value=[]) as read:
+            balancer.instances_leaving({"us-east4": "g4", "us-central1": "g1"}, deadline=150.0)
+        self.assertEqual([call.kwargs for call in read.call_args_list], [{"deadline": 150.0}] * 2)
+
     def test_the_address_must_be_an_ipv4_address(self) -> None:
         for value in (None, "", "2001:db8::1", "not-an-address", 7):
             with self.subTest(value=value), mock.patch.object(
@@ -729,8 +775,9 @@ class LeavingTests(unittest.TestCase):
         }
         asked: list[list[str]] = []
 
-        def read(args: list[str]) -> object:
+        def read(args: list[str], *, deadline: float | None = None) -> object:
             asked.append(args)
+            self.assertIsNone(deadline)
             return answers[args[4]]
 
         with mock.patch.object(balancer, "gcloud_json", side_effect=read):

@@ -141,18 +141,28 @@ def _run(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]
     )
 
 
-def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
+def gcloud_json(
+    args: list[str], *, attempts: int = READ_ATTEMPTS, deadline: float | None = None
+) -> object:
     """One read-only gcloud command, with bounded retries, as parsed JSON.
 
     The error never carries gcloud's output: an answer about the address
-    resource would carry the address.
+    resource would carry the address. With `deadline` (_monotonic), no
+    attempt starts after it, and neither an attempt nor a backoff runs past
+    it: the read then fails.
     """
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     described = "gcloud " + " ".join(args[:3])
     last = "no attempt was made"
     for attempt in range(1, attempts + 1):
+        timeout = READ_TIMEOUT_SECONDS
+        if deadline is not None:
+            left = deadline - _monotonic()
+            if left <= 0:
+                raise Unreadable(f"{described} reached its deadline after {attempt - 1} attempts ({last})")
+            timeout = min(timeout, left)
         try:
-            result = _run(command, READ_TIMEOUT_SECONDS)
+            result = _run(command, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             last = type(exc).__name__
         else:
@@ -164,6 +174,8 @@ def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
             else:
                 last = f"exit status {result.returncode}"
         if attempt < attempts:
+            if deadline is not None and _monotonic() + attempt >= deadline:
+                raise Unreadable(f"{described} reached its deadline after {attempt} attempts ({last})")
             _sleep(float(attempt))
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
@@ -343,19 +355,21 @@ def health_check_requires_readiness(service: dict) -> bool:
     )
 
 
-def instances_leaving(groups: dict[str, str]) -> set[str]:
+def instances_leaving(groups: dict[str, str], *, deadline: float | None = None) -> set[str]:
     """Names of the instances that these groups are deleting or abandoning.
 
     `groups` is region -> managed instance group. One read per group. An
     instance under one of LEAVING_ACTIONS takes no new balancer connection
     and is about to stop answering on its own address. Raises Unreadable if
     a group cannot be read, or names an instance or an action it cannot be
-    understood to: no answer is taken as "nothing is leaving".
+    understood to: no answer is taken as "nothing is leaving". With
+    `deadline`, every read is bounded by it (gcloud_json).
     """
     leaving: set[str] = set()
     for region, group in sorted(groups.items()):
         listed = gcloud_json(
-            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region]
+            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],
+            deadline=deadline,
         )
         if listed is None:
             listed = []

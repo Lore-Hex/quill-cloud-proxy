@@ -72,6 +72,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
+import http.client
 import json
 import os
 import re
@@ -577,12 +579,53 @@ def reconcile_singleflight() -> Iterator[bool]:
         finish_reconcile_lease(lease, succeeded=True)
 
 
+# The deadline that every bounded call below honours while it is set. The
+# membership records' phase sets one (reconcile_membership), so that no retry
+# of theirs can keep a pass from reaching the canonical names. It is None
+# otherwise, and then every call is bounded by its own timeout alone, as it
+# always was.
+_CALL_DEADLINE: float | None = None
+
+
+class DeadlineExceeded(RuntimeError):
+    """The phase that set _CALL_DEADLINE ran out of time."""
+
+
+@contextlib.contextmanager
+def _calls_until(deadline: float | None) -> Iterator[None]:
+    """Bound every call made inside by `deadline` (balancer._monotonic), if one is given."""
+    global _CALL_DEADLINE
+    previous, _CALL_DEADLINE = _CALL_DEADLINE, deadline
+    try:
+        yield
+    finally:
+        _CALL_DEADLINE = previous
+
+
+def _bounded(timeout: float) -> float:
+    """`timeout`, cut to what is left before _CALL_DEADLINE; raises once it has passed."""
+    if _CALL_DEADLINE is None:
+        return timeout
+    left = _CALL_DEADLINE - balancer._monotonic()
+    if left <= 0:
+        raise DeadlineExceeded("the membership phase reached its deadline")
+    return min(timeout, left)
+
+
+def _sleep_bounded(seconds: float) -> None:
+    """Sleep `seconds` before a retry; raises instead if that would pass _CALL_DEADLINE."""
+    if _CALL_DEADLINE is not None and balancer._monotonic() + seconds >= _CALL_DEADLINE:
+        raise DeadlineExceeded("the membership phase reached its deadline")
+    time.sleep(seconds)
+
+
 def gcloud_json(args: list[str]) -> object:
     """Run a bounded read with retries and preserve the useful error text.
 
     The reconciler is a fail-closed control loop, but one transient metadata,
     token, or Google API timeout must not discard a complete attestation pass.
-    Every attempt is bounded so retries cannot outlive the Cloud Run job.
+    Every attempt is bounded so retries cannot outlive the Cloud Run job, and
+    by _CALL_DEADLINE while one is set.
     """
     if GCLOUD_ATTEMPTS < 1:
         raise ValueError("QUILL_GCLOUD_ATTEMPTS must be positive")
@@ -597,7 +640,7 @@ def gcloud_json(args: list[str]) -> object:
                 command,
                 capture_output=True,
                 text=True,
-                timeout=GCLOUD_TIMEOUT_SECONDS,
+                timeout=_bounded(GCLOUD_TIMEOUT_SECONDS),
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
@@ -617,7 +660,7 @@ def gcloud_json(args: list[str]) -> object:
             f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={last_error[:500]}"
         )
         if attempt < GCLOUD_ATTEMPTS:
-            time.sleep(0.5 * (2 ** (attempt - 1)))
+            _sleep_bounded(0.5 * (2 ** (attempt - 1)))
     raise RuntimeError(
         f"gcloud {' '.join(args[:3])} failed after {GCLOUD_ATTEMPTS} attempts: "
         f"{last_error}"
@@ -1787,7 +1830,7 @@ def submit_dns_change(zone: str, change: dict) -> None:
     """
     token = subprocess.run(
         ["gcloud", "auth", "print-access-token", "--project", PROJECT],
-        check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
+        check=True, capture_output=True, text=True, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS),
     ).stdout.strip()
     if not token:
         raise RuntimeError("gcloud returned no DNS access token")
@@ -1800,7 +1843,7 @@ def submit_dns_change(zone: str, change: dict) -> None:
     )
     # Token acquisition can take time; check immediately before the mutation.
     _check_pinned_drains()
-    with urllib.request.urlopen(request, timeout=GCLOUD_TIMEOUT_SECONDS) as response:
+    with urllib.request.urlopen(request, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS)) as response:
         result = json.load(response)
     if not result.get("id"):
         raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
@@ -1867,26 +1910,65 @@ def reconcile_canonical_record(
 # instance once: under `only` the canonical name is the balancer's address
 # alone, and the per-region names neither list every member nor only members.
 MEMBERSHIP_PREFIX = "_gateway-vms."
-# Beside each A record, one TXT value `v1 at=<unix seconds>`: when a pass last
-# verified the record (wrote it, or read it back as right). A reader refuses a
-# membership whose marker is missing or old (quill-router: older than 15
-# minutes), so a record that stopped being reconciled is refused rather than
-# trusted. Rewritten at most every MEMBERSHIP_MARKER_REFRESH_SECONDS: with
-# passes two minutes apart, about one Cloud DNS write per name every six
-# minutes, and a marker at most about eight minutes old while passes succeed.
+# Beside each A record, one TXT value `v2 at=<unix seconds> set=<digest>`:
+# when a pass last verified the record (wrote it, or read it back as right),
+# and which addresses it verified. The digest is the first 16 hex digits of
+# the SHA-256 of those addresses, each as its dotted quad, without
+# duplicates, sorted as strings and joined by newlines, with no newline at
+# the end (membership_set_digest). A reader refuses a membership whose marker
+# is missing, not of this form, old (quill-router: older than 15 minutes) or
+# ahead of its clock, or names another set of addresses than the A record
+# beside it, so a record that stopped being reconciled, or that anything but
+# a verifying pass changed, is refused rather than trusted. The marker is
+# written only after the A record is verified, and names the addresses
+# verified. Rewritten at most every MEMBERSHIP_MARKER_REFRESH_SECONDS, and
+# whenever the set changes: with passes two minutes apart, about one Cloud
+# DNS write per name every six minutes, and a marker at most about seven
+# minutes old while passes succeed. (There was a `v1 at=<seconds>`, with no
+# digest, before any reader: no reader accepts it, and a pass rewrites it.)
 MEMBERSHIP_MARKER_REFRESH_SECONDS = 300
-# A membership record that is not reconciled, whatever failed (its write,
-# its marker's, or the groups' read), is a warning while its marker is
-# younger than this: the next pass tries again, and the reader still has
-# about five minutes, two or three passes, before its 15-minute limit. From
-# this age on, or with no marker that can be read, it fails the pass, with
-# the line the reconciler's alert reads (_membership_not_reconciled).
-MEMBERSHIP_MARKER_ALERT_SECONDS = 600
+# A membership record that a pass could not reconcile because a read failed
+# (the groups', or the record's own before any write), or whose marker alone
+# could not be rewritten, is a warning while its marker is younger than this,
+# and, for a marker write, names the set the pass verified: the next pass
+# tries again, and the reader still has at least seven minutes, three passes,
+# before its 15-minute limit. The first pass to see a marker this old is
+# under ten minutes from its last refresh, at least five before the limit.
+# From this age on, with no marker that can be read, and for every other
+# failure (_membership_not_reconciled), the pass fails, with the line the
+# reconciler's alert reads.
+MEMBERSHIP_MARKER_ALERT_SECONDS = 480
+# How far ahead of this clock a marker may be and still count as written
+# now: another pass's clock, a little ahead of this one's. Further ahead,
+# it is not trusted, and is rewritten.
+MEMBERSHIP_MARKER_SKEW_SECONDS = 30
 # One marker write is tried this many times in all, after a backoff that
 # doubles from MEMBERSHIP_MARKER_RETRY_SECONDS (set_membership_marker).
 MEMBERSHIP_MARKER_WRITE_ATTEMPTS = 3
 MEMBERSHIP_MARKER_RETRY_SECONDS = 2.0
-_MEMBERSHIP_MARKER = re.compile(r"v1 at=([0-9]{1,12})")
+# The same for one membership A record's write (reconcile_membership_record):
+# each attempt reads the record again and re-checks the drains
+# (replace_dns_record). One that still fails fails the pass at once.
+MEMBERSHIP_RECORD_WRITE_ATTEMPTS = 3
+MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
+# The membership phase's deadline (membership_deadline): at most this long,
+# and over no later than MEMBERSHIP_RESERVED_SECONDS before the scheduled
+# job's timeout, RECONCILE_JOB_SECONDS after the run began, so that the
+# canonical name, its mirrors and the regional names after it keep the time
+# they had before the membership existed. Every read, write and backoff of
+# the phase is bounded by it (_calls_until); one it cuts short fails the pass.
+MEMBERSHIP_PHASE_SECONDS = 45.0
+MEMBERSHIP_RESERVED_SECONDS = 60.0
+RECONCILE_JOB_SECONDS = 180.0
+_MEMBERSHIP_MARKER = re.compile(r"v2 at=([0-9]{1,12}) set=([0-9a-f]{16})")
+
+
+class MembershipRecordNotWritten(RuntimeError):
+    """A membership A record's write failed, after its retries if it was transient."""
+
+
+class MembershipMarkerNotWritten(RuntimeError):
+    """A membership record's freshness marker could not be written."""
 
 
 def membership_record(record: str) -> str:
@@ -1899,12 +1981,38 @@ def membership_now() -> int:
     return int(time.time())
 
 
-def membership_marker_at(rrdatas: list[str]) -> int | None:
-    """The time in a freshness marker's one TXT value, or None if it has none."""
+def membership_set_digest(ips: list[str]) -> str:
+    """The digest of a set of addresses that a freshness marker names."""
+    joined = "\n".join(sorted(set(ips)))
+    return hashlib.sha256(joined.encode("ascii")).hexdigest()[:16]
+
+
+def membership_marker_value(at: int, ips: list[str]) -> str:
+    """The TXT value of a freshness marker, quoted as Cloud DNS takes it."""
+    return f'"v2 at={at} set={membership_set_digest(ips)}"'
+
+
+def membership_marker(rrdatas: list[str]) -> tuple[int, str] | None:
+    """(time, digest) of a freshness marker's one TXT value; None if it has none.
+
+    One pair of outer quotes is taken off, as Cloud DNS lists a TXT value;
+    nothing else is.
+    """
     if len(rrdatas) != 1:
         return None
-    match = _MEMBERSHIP_MARKER.fullmatch(rrdatas[0].strip().strip('"'))
-    return int(match.group(1)) if match else None
+    value = rrdatas[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        value = value[1:-1]
+    match = _MEMBERSHIP_MARKER.fullmatch(value)
+    return (int(match.group(1)), match.group(2)) if match else None
+
+
+def _marker_age(at: int, now: int) -> int | None:
+    """Seconds since `at`; 0 up to MEMBERSHIP_MARKER_SKEW_SECONDS ahead, None further."""
+    age = now - at
+    if age < -MEMBERSHIP_MARKER_SKEW_SECONDS:
+        return None
+    return max(age, 0)
 
 
 def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -> None:
@@ -1916,7 +2024,8 @@ def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -
     MEMBERSHIP_MARKER_RETRY_SECONDS. Before each retry the record is read
     again, and the verb changes only if the record appeared or disappeared
     meanwhile (another writer); otherwise the failure was transient, and the
-    same verb is tried again.
+    same verb is tried again. Raises MembershipMarkerNotWritten if every
+    attempt fails.
     """
 
     def _run(verb: str) -> tuple[int, str]:
@@ -1928,7 +2037,7 @@ def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -
                 ["gcloud", "dns", "record-sets", verb, record,
                  "--zone", zone, "--project", PROJECT,
                  "--type", "TXT", "--ttl", str(TTL), "--rrdatas", value],
-                capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS)
+                capture_output=True, text=True, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS))
         except subprocess.TimeoutExpired as exc:
             # The write may still have landed: the read before the retry says.
             return 1, f"TimeoutExpired: {exc}"
@@ -1937,68 +2046,99 @@ def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -
     failure = ""
     for attempt in range(1, MEMBERSHIP_MARKER_WRITE_ATTEMPTS + 1):
         if attempt > 1:
-            time.sleep(MEMBERSHIP_MARKER_RETRY_SECONDS * 2 ** (attempt - 2))
+            _sleep_bounded(MEMBERSHIP_MARKER_RETRY_SECONDS * 2 ** (attempt - 2))
             exists = bool(current_dns_txt(zone, record))
         code, failure = _run("update" if exists else "create")
         if code == 0:
             return
         log(f"reconcile: membership marker {record} not written "
             f"attempt={attempt}/{MEMBERSHIP_MARKER_WRITE_ATTEMPTS} error={failure[:500]}")
-    raise RuntimeError(
+    raise MembershipMarkerNotWritten(
         f"set_membership_marker({record}) failed after "
         f"{MEMBERSHIP_MARKER_WRITE_ATTEMPTS} attempts: {failure}")
 
 
-def refresh_membership_marker(zone: str, record: str) -> None:
-    """Rewrite `record`'s freshness marker unless it is recent.
+def refresh_membership_marker(zone: str, record: str, ips: list[str], *, apply: bool) -> None:
+    """Rewrite `record`'s freshness marker for the verified set `ips`, unless it is recent.
 
-    Called once the record is verified. A marker that is missing, unreadable,
-    ahead of this clock, or MEMBERSHIP_MARKER_REFRESH_SECONDS old is rewritten
-    with the time now; a recent one is left as it is. A read or a rewrite that
-    fails is raised: whether it fails the pass is reconcile_membership's call
+    Called once the record is verified to hold `ips`. A marker that is
+    missing, malformed, more than MEMBERSHIP_MARKER_SKEW_SECONDS ahead of this
+    clock, MEMBERSHIP_MARKER_REFRESH_SECONDS old, or for another set, is
+    rewritten with the time now and the digest of `ips`; a recent one for
+    `ips` is left as it is. On a dry run the marker is read and what would be
+    written is said, and nothing is written. A read or a rewrite that fails
+    is raised: whether it fails the pass is reconcile_membership's call
     (_membership_not_reconciled).
     """
     current = current_dns_txt(zone, record)
     now = membership_now()
-    at = membership_marker_at(current)
-    if at is not None and 0 <= now - at < MEMBERSHIP_MARKER_REFRESH_SECONDS:
+    marker = membership_marker(current)
+    if marker is not None and marker[1] == membership_set_digest(ips):
+        age = _marker_age(marker[0], now)
+        if age is not None and age < MEMBERSHIP_MARKER_REFRESH_SECONDS:
+            if not apply:
+                log(f"reconcile: membership marker {record} is current ({age} s old)")
+            return
+    value = membership_marker_value(now, ips)
+    if not apply:
+        log(f"reconcile: DRY-RUN membership marker {record} -> {value} (pass --apply to change DNS)")
         return
-    set_membership_marker(zone, record, f'"v1 at={now}"', exists=bool(current))
-    log(f"reconcile: APPLIED membership marker {record} at={now}")
+    set_membership_marker(zone, record, value, exists=bool(current))
+    log(f"reconcile: APPLIED membership marker {record} at={now} set={membership_set_digest(ips)}")
 
 
-def membership_marker_age(zone: str, record: str) -> int | None:
+# What reading a record or a marker can raise: a gcloud failure, the
+# deadline (a RuntimeError), an answer that cannot be parsed, or the
+# transport.
+_READ_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, http.client.HTTPException)
+
+
+def membership_marker_age(zone: str, record: str, ips: list[str] | None = None) -> int | None:
     """How many seconds ago `record`'s freshness marker was written.
 
     None if no reader would trust it: missing, unreadable, not one value of
-    the form `v1 at=<seconds>`, or ahead of this clock.
+    the form `v2 at=<seconds> set=<digest>`, or more than
+    MEMBERSHIP_MARKER_SKEW_SECONDS ahead of this clock; or, given `ips`, for
+    another set than `ips`.
     """
     try:
-        at = membership_marker_at(current_dns_txt(zone, record))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        marker = membership_marker(current_dns_txt(zone, record))
+    except _READ_ERRORS as exc:
         log(f"reconcile: membership marker {record} could not be read ({exc})")
         return None
-    if at is None:
+    if marker is None:
         return None
-    age = membership_now() - at
-    return age if age >= 0 else None
+    if ips is not None and marker[1] != membership_set_digest(ips):
+        log(f"reconcile: membership marker {record} names another set than {sorted(set(ips))}")
+        return None
+    return _marker_age(marker[0], membership_now())
 
 
-def _membership_not_reconciled(names: list[tuple[str, str]], why: str, *, apply: bool) -> bool:
+def _membership_not_reconciled(
+    names: list[tuple[str, str]],
+    why: str,
+    *,
+    may_wait: bool,
+    ips: list[str] | None = None,
+) -> bool:
     """Log that the membership records `names` were not reconciled; True if only a warning.
 
-    On a pass that applies, a record whose freshness marker is younger than
-    MEMBERSHIP_MARKER_ALERT_SECONDS is a warning: its reader still trusts it
-    for about five minutes, and the next pass tries again. A record whose
-    marker is that old, missing, unreadable or ahead of this clock, and any
-    record on a dry run, is an error, and fails the pass. So a failure that
-    lasts fails a pass, with the `[FAIL]` line the reconciler's alert reads,
-    once the marker is MEMBERSHIP_MARKER_ALERT_SECONDS old, whatever failed;
-    one the next pass heals fails none.
+    `may_wait` says whether the failure may wait for the next pass: a read
+    that failed, or a marker alone not written, on a pass that applies and
+    is not strict (reconcile_membership). Then a record whose freshness
+    marker is younger than MEMBERSHIP_MARKER_ALERT_SECONDS is a warning: its
+    reader still trusts it for at least seven minutes, and the next pass
+    tries again. Given `ips`, the set the pass verified, the marker must
+    also name that set: one for another set is refused by its reader now.
+    Any other record is an error, and fails the pass, with the `[FAIL]` line
+    the reconciler's alert reads: a marker that old, missing, unreadable,
+    too far ahead of this clock, or for another set, and every failure that
+    may not wait (an A record not written after its retries, no instance
+    left, the phase's deadline, a strict pass, a dry run).
     """
     warning_only = True
     for zone, name in names:
-        age = membership_marker_age(zone, name) if apply else None
+        age = membership_marker_age(zone, name, ips) if may_wait else None
         if age is not None and age < MEMBERSHIP_MARKER_ALERT_SECONDS:
             log(f"reconcile: WARNING: membership {name} not reconciled ({why}); "
                 f"its marker is {age} s old, and the next pass tries again")
@@ -2008,7 +2148,7 @@ def _membership_not_reconciled(names: list[tuple[str, str]], why: str, *, apply:
     return warning_only
 
 
-def membership_leaving(members: list[dict]) -> frozenset[str] | None:
+def membership_leaving(members: list[dict], *, deadline: float | None = None) -> frozenset[str] | None:
     """Which of `members` their groups are deleting or abandoning; None if unknown.
 
     Only the groups of the members' regions are read, so a group the
@@ -2016,15 +2156,32 @@ def membership_leaving(members: list[dict]) -> frozenset[str] | None:
     never keeps it from being written. Read after the floor, for the
     membership records alone: with `off`, so that every other name is what it
     always was and nothing else reads the groups; with the setting on, when
-    the pass's own read of every group (leaving_instances) failed.
+    the pass's own read of every group (leaving_instances) failed. Every read
+    is bounded by `deadline` (balancer.instances_leaving).
     """
     try:
         groups = gcp_enclave_groups()
         read = {inst["region"]: groups[inst["region"]] for inst in members if inst["region"] in groups}
-        return frozenset(balancer.instances_leaving(read))
-    except (balancer.Unreadable, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return frozenset(balancer.instances_leaving(read, deadline=deadline))
+    except (balancer.Unreadable, *_READ_ERRORS) as exc:
         log(f"reconcile: could not read which instances their groups are deleting ({exc})")
         return None
+
+
+def _transient_write_failure(exc: BaseException) -> bool:
+    """Whether a membership A record's write that raised `exc` is worth another attempt.
+
+    A server error, a conflict or a rate limit, the transport (a refused or
+    reset connection, a timeout, a truncated answer), the access token, a
+    read before the write, or an answer with no change ID: yes. Another HTTP
+    status (a 400 or a 403 is the same next time), or the deadline: no.
+    """
+    if isinstance(exc, DeadlineExceeded):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in {409, 412, 429} or exc.code >= 500
+    return isinstance(exc, (OSError, http.client.HTTPException, subprocess.SubprocessError,
+                            RuntimeError, json.JSONDecodeError))
 
 
 def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply: bool) -> None:
@@ -2034,7 +2191,12 @@ def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply
     (reconcile_dns_record) compares addresses only: a record with the right
     addresses but another TTL, a routing policy, or a CNAME in its place is
     replaced, in one atomic change (replace_dns_record), so that no resolver
-    keeps an instance that left for longer than TTL seconds.
+    keeps an instance that left for longer than TTL seconds. A write that
+    fails transiently (_transient_write_failure) is tried again, up to
+    MEMBERSHIP_RECORD_WRITE_ATTEMPTS in all, after a backoff that doubles from
+    MEMBERSHIP_RECORD_RETRY_SECONDS, each attempt reading the record again
+    and re-checking the drains. A write that still fails, or fails otherwise,
+    raises MembershipRecordNotWritten; the first read raises as it is.
     """
     desired = {"name": record, "type": "A", "ttl": TTL, "rrdatas": ips}
     current = current_dns_record(zone, record, "A")
@@ -2057,8 +2219,37 @@ def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply
     if not apply:
         log(f"reconcile: DRY-RUN membership {record} (pass --apply to change DNS)")
         return
-    replace_dns_record(zone, desired)
-    log(f"reconcile: APPLIED membership {record}")
+    failure: BaseException | None = None
+    for attempt in range(1, MEMBERSHIP_RECORD_WRITE_ATTEMPTS + 1):
+        if attempt > 1:
+            _sleep_bounded(MEMBERSHIP_RECORD_RETRY_SECONDS * 2 ** (attempt - 2))
+        try:
+            replace_dns_record(zone, desired)
+        except _READ_ERRORS as exc:
+            if isinstance(exc, DeadlineExceeded):
+                raise
+            if not _transient_write_failure(exc):
+                raise MembershipRecordNotWritten(f"membership {record} not written: {exc}") from exc
+            failure = exc
+            log(f"reconcile: membership {record} not written "
+                f"attempt={attempt}/{MEMBERSHIP_RECORD_WRITE_ATTEMPTS} error={str(exc)[:500]}")
+            continue
+        log(f"reconcile: APPLIED membership {record}")
+        return
+    raise MembershipRecordNotWritten(
+        f"membership {record} not written after {MEMBERSHIP_RECORD_WRITE_ATTEMPTS} attempts: {failure}"
+    ) from failure
+
+
+def membership_deadline(run_started: float) -> float:
+    """When the membership phase must be over (balancer._monotonic).
+
+    MEMBERSHIP_PHASE_SECONDS from now, and no later than
+    MEMBERSHIP_RESERVED_SECONDS before the job's timeout, which counts from
+    `run_started`, about when the run began.
+    """
+    return min(balancer._monotonic() + MEMBERSHIP_PHASE_SECONDS,
+               run_started + RECONCILE_JOB_SECONDS - MEMBERSHIP_RESERVED_SECONDS)
 
 
 def reconcile_membership(
@@ -2066,6 +2257,8 @@ def reconcile_membership(
     leaving: frozenset[str] | None,
     *,
     apply: bool,
+    strict: bool = False,
+    deadline: float | None = None,
 ) -> bool:
     """Reconcile the membership records; False if the pass should fail on them.
 
@@ -2076,47 +2269,62 @@ def reconcile_membership(
     The records get `members` less `leaving`, in every setting; with
     `leaving` unknown, or nothing left, they are not written. Each record is
     then verified whole, TTL and shape included (reconcile_membership_record),
-    and its freshness marker refreshed (refresh_membership_marker), on a pass
-    that applies. Only a production API host has them: an ad hoc run under
+    and only then its freshness marker refreshed for the set verified
+    (refresh_membership_marker); a dry run reads the marker and says what it
+    would write. Only a production API host has them: an ad hoc run under
     another host writes none, as reconcile_confidential and the others do.
 
     Called after the floor, so below it the records keep their last-good
     value, as the canonical name does, and their markers age. Called before
     the canonical record, so an instance joins the membership no later than
-    the name and leaves it no later either. A record that is not reconciled
-    is a warning while its marker is young, and fails the pass otherwise
-    (_membership_not_reconciled); either way the caller reconciles the
-    canonical record as usual, and on a failure then ends the pass with a
-    `[FAIL]` line and MEMBERSHIP_FAILED_STATUS. A drain or setting that
-    changed meanwhile still stops the pass (DrainsChangedError, from
-    replace_dns_record or set_membership_marker).
+    the name and leaves it no later either. Every call is bounded by
+    `deadline` (membership_deadline), so that the phase cannot keep the pass
+    from the canonical names; one it cuts short fails the pass. A record that
+    is not reconciled is a warning only if the failure may wait for the next
+    pass and its marker is young (_membership_not_reconciled); with `strict`
+    (the mode workflow entering `only`), or on a dry run, none may wait.
+    Either way the caller reconciles the canonical record as usual, and on a
+    failure then ends the pass with a `[FAIL]` line and
+    MEMBERSHIP_FAILED_STATUS. A drain or setting that changed meanwhile still
+    stops the pass (DrainsChangedError, from replace_dns_record or
+    set_membership_marker).
     """
     if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
         log(f"reconcile: membership not published: {API_HOST} is not a production API host")
         return True
     names = [(zone, membership_record(record)) for zone, record in [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]]
-    if leaving is None:
-        leaving = membership_leaving(members)
-    if leaving is None:
-        return _membership_not_reconciled(
-            names, "which instances their groups are deleting or abandoning could not be read",
-            apply=apply)
-    gone = sorted(inst["name"] for inst in members if inst["name"] in leaving)
-    if gone:
-        log(f"reconcile: membership leaves out {gone}: their group is deleting or abandoning them")
-    ips = sorted({inst["ip"] for inst in members if inst["name"] not in leaving})
-    if not ips:
-        return _membership_not_reconciled(names, "no instance is left to publish", apply=apply)
-    reconciled = True
-    for zone, name in names:
-        try:
-            reconcile_membership_record(zone, name, ips, apply=apply)
-            if apply:
-                refresh_membership_marker(zone, name)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            if not _membership_not_reconciled([(zone, name)], str(exc), apply=apply):
-                reconciled = False
-    return reconciled
+    may_wait = apply and not strict
+    with _calls_until(deadline):
+        if leaving is None:
+            leaving = membership_leaving(members, deadline=deadline)
+        if leaving is None:
+            return _membership_not_reconciled(
+                names, "which instances their groups are deleting or abandoning could not be read",
+                may_wait=may_wait)
+        gone = sorted(inst["name"] for inst in members if inst["name"] in leaving)
+        if gone:
+            log(f"reconcile: membership leaves out {gone}: their group is deleting or abandoning them")
+        ips = sorted({inst["ip"] for inst in members if inst["name"] not in leaving})
+        if not ips:
+            return _membership_not_reconciled(names, "no instance is left to publish", may_wait=False)
+        reconciled = True
+        for zone, name in names:
+            try:
+                reconcile_membership_record(zone, name, ips, apply=apply)
+            except (DeadlineExceeded, MembershipRecordNotWritten) as exc:
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+                continue
+            except _READ_ERRORS as exc:
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait)
+                continue
+            try:
+                refresh_membership_marker(zone, name, ips, apply=apply)
+            except DeadlineExceeded as exc:
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+            except _READ_ERRORS as exc:
+                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
+                                                         ips=ips)
+        return reconciled
 
 
 CONFIDENTIAL_HOSTS = tuple(
@@ -2648,7 +2856,14 @@ def _main_unlocked() -> int:
         action="store_true",
         help="with --list-drain-regions, print only region names",
     )
+    ap.add_argument(
+        "--strict-membership",
+        action="store_true",
+        help="with --apply, fail the pass (exit status 4) on any membership record "
+             "not reconciled, whatever its marker's age",
+    )
     args = ap.parse_args()
+    run_started = _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
 
     if args.set_drain_region:
         if args.drain_origin == "rollout":
@@ -2879,8 +3094,11 @@ def _main_unlocked() -> int:
             # in the membership. With the setting on the pass has read the
             # groups; with `off`, or if that read failed, the members' own
             # groups are read there, after the floor, for the membership alone.
+            # Bounded by its own deadline, so that it leaves the names after
+            # it the time they had before it (membership_deadline).
             membership_failed = not reconcile_membership(
                 canonical_healthy, leaving_read, apply=args.apply,
+                strict=args.strict_membership, deadline=membership_deadline(run_started),
             )
 
             reconcile_canonical_record(
@@ -2927,12 +3145,16 @@ def _main_unlocked() -> int:
         raise
     # Surface failures to monitoring, but only after ordinary DNS is reconciled.
     if membership_failed:
-        # A line that starts with the marker is what the reconciler's alert
-        # reads (quill-router infra/dns_reconciler_alerts.tf). On a pass that
-        # applies, only a record whose marker is MEMBERSHIP_MARKER_ALERT_SECONDS
-        # old, or untrustworthy, gets here (_membership_not_reconciled): its
-        # reader refuses it within about five minutes. A younger one was a
-        # warning.
+        # A line that starts with the marker, at column 0 on stderr, is what
+        # the reconciler's alert reads: quill-router infra/
+        # dns_reconciler_alerts.tf (quill-router#3203), the policy "TR
+        # Gateway: the DNS reconciler stopped a pass on a [FAIL] guard", on
+        # textPayload=~"^\[FAIL\] ". Only an ERROR gets here
+        # (_membership_not_reconciled): a write that failed after its
+        # retries, no instance left, the phase's deadline, a strict pass, or
+        # a failure that could wait but whose marker is
+        # MEMBERSHIP_MARKER_ALERT_SECONDS old or untrustworthy. A failure
+        # that could wait, with a younger marker, was a warning.
         log("[FAIL] the gateway membership records were not all reconciled (the "
             "ERROR lines above say why); the canonical names do not depend on them "
             "and were reconciled as usual")
@@ -2967,7 +3189,23 @@ def _without_the_address(run):
         raise
 
 
+# When main() began this run (balancer._monotonic), the lease's acquisition
+# included: the scheduled job's timeout, RECONCILE_JOB_SECONDS, counts from
+# about then (membership_deadline). None outside main(), where a pass counts
+# from its own start.
+_RUN_STARTED: float | None = None
+
+
 def main() -> int:
+    global _RUN_STARTED
+    _RUN_STARTED = balancer._monotonic()
+    try:
+        return _main_once()
+    finally:
+        _RUN_STARTED = None
+
+
+def _main_once() -> int:
     drain_flags = {
         "--set-drain-region",
         "--clear-drain-region",
