@@ -39,7 +39,7 @@ import subprocess
 import sys
 import time
 import traceback
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 
 import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
@@ -138,6 +138,9 @@ _UNPRINTABLE = BalancerView(None, False)
 # Read once per run (balancer_view). Until it is, nothing is known of the
 # balancer's address, and what is printed is printed as with it unreadable.
 _VIEW: list[BalancerView] = []
+# The balancer's address as --withdrawal-only read it (withdrawal_only); empty
+# until then. main() redacts what that run raises with it.
+_WITHDRAWAL_ADDRESS: list[str] = []
 
 
 def _read_json_with_retries(command: list[str], attempts: int = 3, timeout: float | None = None) -> Any:
@@ -366,28 +369,17 @@ def withdrawal_only(*, apply: bool) -> int:
     In every setting: a backup name may hold the balancer's address from a
     copy made while the setting was on, and the way back (`off`) does not
     change that by itself. Reads the balancer's address by resource name,
-    each source and each backup name; writes only a withdrawal. A
-    cancellation is raised as main() raises one during its withdrawal:
-    redacted, if what Python prints for it names the address (a failure it
-    interrupted the report of, say).
+    each source and each backup name; writes only a withdrawal. What it
+    raises, a cancellation say, main() raises redacted: with every IPv4
+    address until the address is read, with the address after.
     """
     try:
         address = _balancer_address()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         print(ADDRESS_UNREAD, file=sys.stderr)
         return 1
-    except BaseException as during:
-        # A cancellation between two attempts is raised while the failed one
-        # is handled, and that one can quote the address. Not known yet, it
-        # could be any: every IPv4 address is redacted.
-        raise_without_address(during, None)
-        raise
-    try:
-        withdrawn = follow_withdrawal_everywhere(address, apply=apply)
-    except BaseException as during:
-        raise_without_address(during, address)
-        raise
-    return 0 if withdrawn else 1
+    _WITHDRAWAL_ADDRESS.append(address)
+    return 0 if follow_withdrawal_everywhere(address, apply=apply) else 1
 
 
 ADDRESS_UNREAD = "the balancer's address could not be read; the backup names were not checked for it"
@@ -497,8 +489,17 @@ def apply_alias(alias: AliasRecord, ips: list[str]) -> str:
     return change_id
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse's parser, whose diagnostics have every IPv4 address redacted:
+    a refused argument is quoted in them, and nothing is known of the
+    balancer's address while the arguments are read."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(_redact(message, None))
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
+    parser = _Parser()
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -615,24 +616,55 @@ def raise_without_address(exc: BaseException, address: str | None) -> None:
         raise redacted from None
 
 
+def _redaction() -> str | None:
+    """The address what main() raises is redacted with: the one this run read,
+    by --withdrawal-only or for the view (BalancerView.address, or
+    BalancerView.redact_only with the setting off). None, so that every IPv4
+    address is redacted, while none is known: before it is read, while it is
+    read, and when it could not be."""
+    if _WITHDRAWAL_ADDRESS:
+        return _WITHDRAWAL_ADDRESS[0]
+    if _VIEW:
+        return _VIEW[0].address or _VIEW[0].redact_only
+    return None
+
+
 def main() -> int:
+    """Copy, or with --withdrawal-only withdraw, and raise whatever stops it
+    redacted.
+
+    Every run starts knowing nothing of the balancer's address: what an
+    earlier call in this process read stands in for nothing. Whatever the run
+    raises, from wherever it is raised, is raised again by without_address
+    with what the run knows of the address (_redaction): a handler's own body
+    included, since a cancellation while a failure is reported, or while an
+    address is read, is raised with that failure chained to it, and the
+    failure can quote the address. Its kind, and an exit's status, are kept.
+    """
+    _VIEW.clear()
+    _WITHDRAWAL_ADDRESS.clear()
+    try:
+        return _run()
+    except BaseException as exc:
+        raise_without_address(exc, _redaction())
+        raise
+
+
+def _run() -> int:
     args = parse_args()
     # Exactly True, as argparse sets it: a caller that builds its own
     # arguments without the flag gets the copy it always got.
     if getattr(args, "withdrawal_only", False) is True:
         return withdrawal_only(apply=args.apply)
     delegation_failed = False
-    # Before the balancer's view is read (by the first source read): what is
-    # printed or raised here has every IPv4 address redacted, as with the
-    # address unreadable.
+    # Before the balancer's view is read (by the first source read): a failure
+    # printed here has every IPv4 address redacted, as with the address
+    # unreadable.
     try:
         provision_confidential_challenge_delegations(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         delegation_failed = True
         print(f"confidential certificate delegation failed: {_redact(_text(exc), None)}", file=sys.stderr)
-    except BaseException as exc:
-        raise_without_address(exc, None)
-        raise
     sources: dict[str, list[str]] = {}
     changed = False
     try:
@@ -650,42 +682,22 @@ def main() -> int:
             if args.apply:
                 change_id = apply_alias(alias, ips)
                 print(f"{alias.name} update submitted: {change_id}")
-    except BaseException as exc:
+    except BaseException:
         # Stopped part way, by a refused source or by anything else (a read
         # or a write that failed, a cancelled run), and nothing more is
         # copied: the names not yet reached would keep whatever they hold,
         # the balancer's address included. With the setting on, the address
         # still follows every source out of every name before the failure
-        # stands, and the failure is raised again with the address redacted
-        # if what Python prints for it names it. A cancellation during the
-        # withdrawal is raised so too: it is raised while this failure is
-        # handled, so it would print it. If the address could not be read,
-        # nothing can be checked, that is said, and every IPv4 address in
-        # the failure is redacted. The run fails either way. With `off`
-        # nothing follows the address out, as before, and the failure is
-        # raised again redacted too: a backup name or a source can still
-        # hold the address after the way back, and an aws or gcloud error
-        # can quote it (BalancerView.redact_only). A view that was never read
-        # means no source was, and nothing was copied; it may have been
-        # stopped while it was read (a cancellation between two attempts is
-        # raised while the failed one, which can quote the address, is
-        # handled), so every IPv4 address is redacted, as with it unreadable.
-        if not _VIEW:
-            raise_without_address(exc, None)
-            raise
-        view = _VIEW[0]
-        if view.address is not None:
-            try:
-                follow_withdrawal_everywhere(view.address, apply=args.apply)
-            except BaseException as during:
-                raise_without_address(during, view.address)
-                raise
-            raise_without_address(exc, view.address)
-        elif not view.printable:
+        # stands. If the address could not be read, nothing can be checked,
+        # and that is said. With `off` nothing follows the address out, as
+        # before. A view that was never read means no source was, and
+        # nothing was copied. The run fails either way, and main() raises
+        # the failure, or a cancellation during the withdrawal, redacted.
+        view = _VIEW[0] if _VIEW else None
+        if view is not None and view.address is not None:
+            follow_withdrawal_everywhere(view.address, apply=args.apply)
+        elif view is not None and not view.printable:
             print(ADDRESS_UNREAD, file=sys.stderr)
-            raise_without_address(exc, None)
-        elif view.redact_only is not None:
-            raise_without_address(exc, view.redact_only)
         raise
     if changed and not args.apply:
         print("dry run only; pass --apply to update Route53")

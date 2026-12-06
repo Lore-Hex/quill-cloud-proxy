@@ -2408,6 +2408,71 @@ class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
                         reconciler.DrainsChangedError("the drains changed during the pass")))
                 self.assertNotIn(ADDRESS, printed(changed.exception))
 
+    def test_a_failure_that_names_no_address_is_raised_as_it_was(self) -> None:
+        for readable in (True, False):
+            cause = ValueError("the zone answered 503")
+            failure = RuntimeError("gcloud dns record-sets failed after 3 attempts: exit status 1")
+
+            def run() -> None:
+                try:
+                    raise cause
+                except ValueError:
+                    raise failure
+
+            with self.subTest(readable=readable), address_as_read(readable), \
+                    self.assertRaises(RuntimeError) as error:
+                reconciler._without_the_address(run)
+            self.assertIs(error.exception, failure)
+            self.assertIs(error.exception.__context__, cause)
+
+    def test_a_kind_that_cannot_be_made_from_a_message_is_raised_as_a_runtime_error(self) -> None:
+        for readable in (True, False):
+            redacted = "<balancer>" if readable else "<address>"
+            failure = subprocess.CalledProcessError(
+                1, ["gcloud", "dns", "record-sets", "update", MIRROR, f"--rrdatas={CENTRAL},{ADDRESS}"])
+
+            def run() -> None:
+                raise failure
+
+            with self.subTest(readable=readable), address_as_read(readable), \
+                    self.assertRaises(RuntimeError) as error:
+                reconciler._without_the_address(run)
+            self.assertIs(type(error.exception), RuntimeError)
+            self.assertIn(redacted, str(error.exception))
+            self.assertNotIn(ADDRESS, printed(error.exception))
+
+    def test_a_replacement_that_still_names_it_is_a_runtime_error(self) -> None:
+        class Computed(Exception):
+            def __str__(self) -> str:
+                return f"computed from {ADDRESS}"
+
+        def run() -> None:
+            raise Computed("x")
+
+        for readable in (True, False):
+            with self.subTest(readable=readable), address_as_read(readable), \
+                    self.assertRaises(RuntimeError) as error:
+                reconciler._without_the_address(run)
+            self.assertIs(type(error.exception), RuntimeError)
+            self.assertNotIn(ADDRESS, printed(error.exception))
+
+    def test_a_failure_whose_own_text_fails_keeps_its_kind(self) -> None:
+        class Unprintable(Exception):
+            def __str__(self) -> str:
+                raise ValueError("no text")
+
+        def run() -> None:
+            try:
+                raise RuntimeError(self.SAID)
+            except RuntimeError:
+                raise Unprintable()
+
+        for readable in (True, False):
+            with self.subTest(readable=readable), address_as_read(readable), \
+                    self.assertRaises(Unprintable) as error:
+                reconciler._without_the_address(run)
+            self.assertNotIn(ADDRESS, printed(error.exception))
+
     def test_an_error_cut_short_is_redacted_before_it_is_cut(self) -> None:
         # Cut at 500 characters, an address across the cut would leave its
         # first octets behind, which neither redaction matches.
@@ -2501,6 +2566,21 @@ class BeforeTheReadNothingIsKnownTests(unittest.TestCase):
         self.assertIn("lease write refused by <address>", out)
         self.assertNotIn(ADDRESS, out)
 
+    def test_a_refused_argument_is_printed_redacted(self) -> None:
+        # argparse quotes the argument it refuses, and prints it itself,
+        # before anything is read.
+        lease = lambda: contextlib.nullcontext(True)  # noqa: E731 - the lease, taken
+        for arguments in (("--set-balancer-mode", ADDRESS), (ADDRESS,), ("--drain-origin", ADDRESS),
+                          ("--apply", f"--zone={ADDRESS}")):
+            with self.subTest(arguments=len(arguments)):
+                code, out = self.as_run(*arguments, address=AssertionError("read the address"),
+                                        reconcile_singleflight=lease)
+                self.assertEqual(code, 2, out)
+                self.assertIn("usage:", out)
+                self.assertIn("error:", out)
+                self.assertIn("<address>", out)
+                self.assertNotIn(ADDRESS, out)
+
     def test_a_module_that_never_read_it_prints_no_address(self) -> None:
         spec = importlib.util.spec_from_file_location("reconcile_enclave_dns_unread", base.SCRIPT)
         assert spec is not None and spec.loader is not None
@@ -2551,6 +2631,16 @@ class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
         # The start's one attempt, the pass's full read, and no third.
         self.assertEqual(fake.calls.count(("address",)), 2)
         self.assertIn("the last-good records were not checked for the balancer's address", result.log)
+
+    def test_below_the_floor_an_unread_address_reads_no_record(self) -> None:
+        publisher = types.SimpleNamespace(verdict=types.SimpleNamespace(address=None))
+        with mock.patch.object(reconciler, "current_dns_record") as read, \
+                mock.patch.object(reconciler, "set_dns_ips") as write, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            reconciler.withdraw_balancer_below_the_floor(publisher, apply=True)
+        read.assert_not_called()
+        write.assert_not_called()
+        self.assertIn("the last-good records were not checked for the balancer's address", log.getvalue())
 
     def test_no_failure_to_read_it_refuses_the_way_back(self) -> None:
         # Whatever reading it raises, a RuntimeError included, `off` is written.

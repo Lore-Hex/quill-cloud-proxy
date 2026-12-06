@@ -267,11 +267,13 @@ class Fleet:
 
 
 def copy(fleet: Fleet, *arguments: str, module=SYNC, stderr: io.StringIO | None = None,
-         sleep: object = None) -> tuple[object, str, str]:
+         sleep: object = None, fresh: bool = True) -> tuple[object, str, str]:
     """main() against `fleet`: what it returned or raised, and what it printed
     (on `stderr`, if given, as its standard error). `sleep` is what a wait
-    between two attempts raises, if anything."""
-    module._VIEW.clear()
+    between two attempts raises, if anything. With `fresh` false, what an
+    earlier run left is not cleared first."""
+    if fresh:
+        module._VIEW.clear()
     with mock.patch.object(module, "run_json", side_effect=fleet), \
             mock.patch.object(module.time, "sleep", side_effect=sleep), \
             mock.patch.object(sys, "argv", ["sync-route53-api-aliases.py", *arguments]), \
@@ -501,15 +503,16 @@ class OneBackupNameDoesNotStopItsSiblingsTests(unittest.TestCase):
 
 
 class CancelledWhileReporting(io.StringIO):
-    """Standard error on which the first report of a backup name that could
-    not be read or changed is cancelled with `then`."""
+    """Standard error on which the first report that says `said` (by default,
+    of a backup name that could not be read or changed) is cancelled with
+    `then`."""
 
-    def __init__(self, then: BaseException) -> None:
+    def __init__(self, then: BaseException, said: str = "could not be read or changed") -> None:
         super().__init__()
-        self.then, self.cancelled = then, False
+        self.then, self.said, self.cancelled = then, said, False
 
     def write(self, text: str) -> int:
-        if not self.cancelled and "could not be read or changed" in text:
+        if not self.cancelled and self.said in text:
             self.cancelled = True
             raise self.then
         return super().write(text)
@@ -833,6 +836,77 @@ class BeforeTheAddressIsKnownTests(unittest.TestCase):
         printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
         self.assertNotIn(LB, printed + out + err)
         self.assertEqual(fleet.reads(ADDRESS_READ), 0)
+
+    def test_a_cancellation_while_a_failure_is_reported_prints_no_address(self) -> None:
+        # Raised in a handler's own body, so with the failure it handles
+        # chained to it, and no sibling handler sees it: only main() does.
+        # Each failure quotes the address, and nothing is known of it.
+        sites = {
+            # --withdrawal-only could not read the address, and says so.
+            "an unread address": (lambda: Fleet(MIXED, always={ADDRESS_READ: RuntimeError(self.QUOTED)}),
+                                  ("--apply", "--withdrawal-only"), SYNC.ADDRESS_UNREAD),
+            # A certificate delegation failed, before the view is read.
+            "a delegation": (lambda: Fleet(MIXED, once={"CNAME": RuntimeError(
+                f"aws route53 list-resource-record-sets failed with exit 254: {LB} was refused")}),
+                ("--apply",), "confidential certificate delegation failed"),
+            # The copy failed with the address unreadable, and says so.
+            "an unreadable view": (lambda: Fleet(
+                MIXED, address=RuntimeError("gcloud compute addresses failed with exit 1"),
+                sources={SYNC.SOURCE_RECORD: [VM_A, VM_B, LB]}, backups={"api.allyrouter.com.": [VM_A]},
+                always={ALLY_WRITE: RuntimeError(f"aws route53 change-resource-record-sets failed with exit 254: {LB}")}),
+                ("--apply",), SYNC.ADDRESS_UNREAD),
+        }
+        for site, (world_of, arguments, said) in sites.items():
+            for then in (KeyboardInterrupt(), SystemExit(2)):
+                with self.subTest(site=site, then=type(then).__name__):
+                    world = world_of()
+                    stderr = CancelledWhileReporting(type(then)(*then.args), said)
+                    outcome, out, err = copy(world, *arguments, stderr=stderr)
+                    self.assertTrue(stderr.cancelled)
+                    self.assertIs(type(outcome), type(then))
+                    printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+                    self.assertNotIn(LB, printed + out + err)
+                    if isinstance(then, SystemExit):
+                        self.assertEqual(outcome.code, 2)  # its status is kept
+
+    def test_after_the_read_only_the_balancers_address_is_redacted(self) -> None:
+        # Once --withdrawal-only has read it, what main() raises is redacted
+        # with it, not with every address: a cancellation whose chain names
+        # an instance alone is raised as it is.
+        then = KeyboardInterrupt()
+        stderr = CancelledWhileReporting(then)
+        fleet = Fleet(MIXED, always={BACKUP_READ: RuntimeError(
+            f"aws route53 list-resource-record-sets failed with exit 255: {VM_B} throttled")})
+        outcome, out, err = copy(fleet, "--apply", "--withdrawal-only", stderr=stderr)
+        self.assertIs(outcome, then)
+        self.assertIn(VM_B, "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__)))
+
+    def test_a_second_run_in_the_process_starts_knowing_nothing(self) -> None:
+        # An earlier run's view, one that redacts nothing, does not stand in
+        # for this run's: main() starts unknown.
+        SYNC._VIEW.clear()
+        SYNC._VIEW.append(SYNC.BalancerView(None, True))
+        self.addCleanup(SYNC._VIEW.clear)
+        fleet = Fleet(MIXED, once={ADDRESS_READ: RuntimeError(self.QUOTED)})
+        outcome, out, err = copy(fleet, "--apply", sleep=KeyboardInterrupt(), fresh=False)
+        self.assertEqual(fleet.reads(ADDRESS_READ), 1)  # this run's own read
+        self.assertIs(type(outcome), KeyboardInterrupt)
+        printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertNotIn(LB, printed + out + err)
+
+    def test_a_refused_argument_is_printed_redacted(self) -> None:
+        # argparse quotes the argument it refuses, and prints it itself.
+        for arguments in ((LB,), (f"--mode={LB}",), (f"--apply={LB}",), ("--withdrawal-only", LB)):
+            with self.subTest(arguments=len(arguments)):
+                fleet = Fleet(MIXED)
+                outcome, out, err = copy(fleet, *arguments)
+                self.assertIs(type(outcome), SystemExit)
+                self.assertEqual(outcome.code, 2)
+                self.assertIn("usage:", err)
+                self.assertIn("error:", err)
+                self.assertIn("<address>", err)
+                self.assertNotIn(LB, out + err)
+                self.assertEqual(fleet.commands, [])  # refused before anything is read
 
 
 class OffNeverPrintsTheBalancerTests(unittest.TestCase):

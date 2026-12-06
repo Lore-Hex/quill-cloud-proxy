@@ -91,7 +91,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Iterator, NamedTuple, NoReturn
 
 import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
@@ -2984,8 +2984,17 @@ def set_balancer_mode(target: str) -> int:
     return 0
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse's parser, whose diagnostics go through _redacted: a refused
+    argument is quoted in them, and they are printed before the balancer's
+    address is read, while any address could be it."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(_redacted(message))
+
+
 def _main_unlocked() -> int:
-    ap = argparse.ArgumentParser()
+    ap = _Parser()
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true",
                    help="(default) print the would-be healthy set; change nothing")
@@ -3058,12 +3067,8 @@ def _main_unlocked() -> int:
             origin = f"rollout:{args.github_run_id}"
         elif args.github_run_id:
             ap.error("--github-run-id requires --drain-origin=rollout")
-    elif args.clear_drain_region or args.list_drain_regions:
-        if args.drain_origin != "operator" or args.github_run_id:
-            ap.error("--drain-origin/--github-run-id require --set-drain-region")
-    else:
-        if args.drain_origin != "operator" or args.github_run_id:
-            ap.error("--drain-origin/--github-run-id require --set-drain-region")
+    elif args.drain_origin != "operator" or args.github_run_id:
+        ap.error("--drain-origin/--github-run-id require --set-drain-region")
     # Before anything that can print a record, whatever the setting and the
     # flag: a record can hold the balancer's address in any setting (the
     # first pass after the way back, `off`, replaces what `only` left).
