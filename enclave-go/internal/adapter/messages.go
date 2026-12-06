@@ -905,7 +905,7 @@ type hiddenRelay struct {
 	numbered         int              // blocks numbered so far
 	remap            map[int]int      // upstream index to number, once one differs
 	identity         int              // blocks 0 to identity-1 are numbered by upstream index
-	unknown          int              // objects of a type no schema here knows, dropped
+	unknown          uint64           // objects of a type no schema here knows, dropped
 }
 
 // block is what a hidden route publishes for a block the relay read as
@@ -983,7 +983,7 @@ func plainSSEData(block []byte) []byte {
 // dropped; with renumber set too, as a relayed stream keeps upstream
 // indexes, each event carries its block's number.
 func (h *hiddenRelay) hide(name string, payload map[string]any, track, renumber bool) (changed, keep bool) {
-	var unknown int
+	var unknown uint64
 	changed, keep = hideAnthropicEventIdentity(name, payload, h.messageID, h.model, &unknown)
 	if track && unknown > 0 {
 		h.unknown += unknown
@@ -1665,12 +1665,12 @@ var (
 
 // noteHiddenUnknownTypes adds n to hiddenUnknownTypes, logging the total at
 // most once a minute.
-func noteHiddenUnknownTypes(n int) { noteHiddenUnknownTypesAt(os.Stderr, n, time.Now().Unix()) }
+func noteHiddenUnknownTypes(n uint64) { noteHiddenUnknownTypesAt(os.Stderr, n, time.Now().Unix()) }
 
 // noteHiddenUnknownTypesAt is noteHiddenUnknownTypes at now, in Unix
 // seconds, logging to log.
-func noteHiddenUnknownTypesAt(log io.Writer, n int, now int64) {
-	total := hiddenUnknownTypes.Add(uint64(n))
+func noteHiddenUnknownTypesAt(log io.Writer, n uint64, now int64) {
+	total := hiddenUnknownTypes.Add(n)
 	if last := hiddenUnknownLogged.Load(); now-last >= 60 && hiddenUnknownLogged.CompareAndSwap(last, now) {
 		fmt.Fprintf(log, "enclave.hidden_unknown_type_dropped total=%d\n", total)
 	}
@@ -1685,7 +1685,7 @@ func noteHiddenUnknownTypesAt(log io.Writer, n int, now int64) {
 // block or delta of a standard type. Other events are left alone. Each
 // object it drops for being of no type its schema knows adds one to
 // *unknown.
-func hideAnthropicEventIdentity(eventName string, data map[string]any, messageID, model string, unknown *int) (changed, keep bool) {
+func hideAnthropicEventIdentity(eventName string, data map[string]any, messageID, model string, unknown *uint64) (changed, keep bool) {
 	fields, ok := hiddenEventFields[eventName]
 	if !ok {
 		return false, true
@@ -1722,7 +1722,7 @@ func setString(m map[string]any, key, want string, always bool) bool {
 // keepFields keeps only the keys of m that allowed has, each holding a value
 // its field allows, filtered, reporting whether it changed m and whether m
 // still holds every field allowed requires. A nil map has none.
-func keepFields(m map[string]any, allowed hiddenObject, unknown *int) (changed, ok bool) {
+func keepFields(m map[string]any, allowed hiddenObject, unknown *uint64) (changed, ok bool) {
 	for key, value := range m {
 		if keepField(m, key, value, allowed, unknown) {
 			changed = true
@@ -1751,7 +1751,7 @@ func hasRequired(m map[string]any, allowed hiddenObject) bool {
 // m may be published, being of a type types has and holding the fields that
 // type requires, and whether it changed m. One of no type types has adds
 // one to *unknown.
-func keepTyped(m map[string]any, types hiddenUnion, unknown *int) (ok, changed bool) {
+func keepTyped(m map[string]any, types hiddenUnion, unknown *uint64) (ok, changed bool) {
 	typ, _ := m["type"].(string)
 	fields, known := types[typ]
 	if !known {
@@ -1769,7 +1769,7 @@ func keepTyped(m map[string]any, types hiddenUnion, unknown *int) (ok, changed b
 // keepField deletes m[key], whose value is value, unless allowed has key and
 // its field allows the value, which it filters; it reports whether it
 // changed m.
-func keepField(m map[string]any, key string, value any, allowed hiddenObject, unknown *int) bool {
+func keepField(m map[string]any, key string, value any, allowed hiddenObject, unknown *uint64) bool {
 	field, ok := allowed[key]
 	if !ok || !field.kind.holds(value) {
 		delete(m, key)
@@ -1836,7 +1836,7 @@ func (f hiddenField) keepString(m map[string]any, key, value string) bool {
 
 // keepItem reports whether a list field f may hold item, which it filters,
 // and whether it changed item.
-func (f hiddenField) keepItem(item any, unknown *int) (keep, changed bool) {
+func (f hiddenField) keepItem(item any, unknown *uint64) (keep, changed bool) {
 	if f.of == nil {
 		return f.items.holds(item), false
 	}

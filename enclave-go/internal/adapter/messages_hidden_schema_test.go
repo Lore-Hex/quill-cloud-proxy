@@ -82,7 +82,7 @@ func TestRelayAnthropicStreamHiddenDropsHollowEnvelopes(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		events  string
-		unknown int
+		unknown uint64
 		want    []string
 	}{
 		"unknown citation":       {delta(`{"type":"citations_delta","citation":{"type":"bedrock_location","trace":"bedrock-us-east-1"}}`), 1, afterDelta},
@@ -115,7 +115,7 @@ func TestRelayAnthropicStreamHiddenDropsHollowEnvelopes(t *testing.T) {
 			stream := hiddenTestStart + tc.events + next + hiddenTestStop
 			before := hiddenUnknownTypes.Load()
 			hidden := assertHiddenPublishes(t, name, stream)
-			if counted := hiddenUnknownTypes.Load() - before; counted < uint64(tc.unknown) {
+			if counted := hiddenUnknownTypes.Load() - before; counted < tc.unknown {
 				t.Fatalf("counted %d unknown types, want %d", counted, tc.unknown)
 			}
 			assertHiddenEvents(t, name, hidden, tc.want, 1)
