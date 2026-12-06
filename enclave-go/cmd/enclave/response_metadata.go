@@ -242,6 +242,9 @@ func openRouterRoutingMetadata(
 	requested := ""
 	region := publicGatewayRegion(authorization)
 	usageType := ""
+	// A hidden route names only hiddenRouteModel: never the backing model,
+	// even when the authorization carries no public name at all.
+	hidden := hidesUpstreamIdentity(authorization)
 	if authorization != nil {
 		requested = authorization.RequestedModel
 		if requested == "" {
@@ -272,13 +275,8 @@ func openRouterRoutingMetadata(
 	selectedProviderInternal := selectedProvider
 	selectedEndpointInternal := selectedEndpoint
 	privateModelID := ""
-	if hidesUpstreamIdentity(authorization) {
-		privateModelID = authorizationResponseModel(requested, authorization)
-	}
-	if authorization != nil && authorization.CustomModel != nil {
-		privateModelID = strings.TrimSpace(authorization.CustomModel.ID)
-	}
-	if privateModelID != "" {
+	if hidden {
+		privateModelID = hiddenRouteModel(authorization)
 		requested = privateModelID
 		selectedModel = privateModelID
 		selectedProvider = "trustedrouter"
@@ -308,7 +306,7 @@ func openRouterRoutingMetadata(
 		if route.endpoint == "" {
 			selected = route.model == selectedModelInternal && route.provider == selectedProviderInternal
 		}
-		if privateModelID != "" {
+		if hidden {
 			model = privateModelID
 			provider = "trustedrouter"
 		}
@@ -339,7 +337,7 @@ func openRouterRoutingMetadata(
 			"available": available,
 		},
 	}
-	if privateModelID == "" {
+	if !hidden {
 		if region != "" {
 			metadata["gateway_region"] = region
 		}
