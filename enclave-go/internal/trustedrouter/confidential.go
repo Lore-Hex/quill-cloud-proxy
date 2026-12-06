@@ -10,6 +10,17 @@ import (
 type confidentialOnlyKey struct{}
 type requestFloorKey struct{}
 
+// Use the established tier on the authorization wire during mixed-version
+// rollouts. Do not alter the caller's request, which is used for receipts.
+func authorizationProvider(p *qtypes.ProviderRouting) *qtypes.ProviderRouting {
+	if p == nil || !strings.EqualFold(strings.TrimSpace(p.MinPrivacy), "verified") {
+		return p
+	}
+	copy := *p
+	copy.MinPrivacy = "confidential"
+	return &copy
+}
+
 // WithRequestPrivacy carries the strongest requested floor through subcalls,
 // even when a dispatcher constructs a fresh request or chooses a fallback.
 func WithRequestPrivacy(ctx context.Context, model string, models []string, provider *qtypes.ProviderRouting) context.Context {

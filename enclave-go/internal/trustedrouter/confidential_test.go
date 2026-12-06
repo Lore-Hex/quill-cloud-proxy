@@ -8,6 +8,23 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
+func TestVerifiedAuthorizationUsesLegacyWireTierAndPreservesOriginal(t *testing.T) {
+	p := &qtypes.ProviderRouting{MinPrivacy: "verified", Only: qtypes.StringList{"maple"}}
+	got := authorizationProvider(p)
+	if got == p || got.MinPrivacy != "confidential" || p.MinPrivacy != "verified" || len(got.Only) != 1 || got.Only[0] != "maple" {
+		t.Fatal("authorization changed the original request or lost the provider restriction")
+	}
+	if authorizationProvider(nil) != nil {
+		t.Fatal("missing routing must not acquire a privacy floor")
+	}
+	for _, floor := range []string{"", "zdr", "trusted", "confidential"} {
+		unchanged := &qtypes.ProviderRouting{MinPrivacy: floor}
+		if authorizationProvider(unchanged) != unchanged {
+			t.Fatalf("unexpected change for %q", floor)
+		}
+	}
+}
+
 func TestConfidentialNeverUsesLocalSpendLeaseAdmission(t *testing.T) {
 	ctx := WithConfidentialOnly(context.Background())
 	client := &Client{}
