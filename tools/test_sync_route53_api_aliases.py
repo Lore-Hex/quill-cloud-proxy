@@ -156,8 +156,19 @@ class Route53AliasSyncTests(unittest.TestCase):
                 RuntimeError,
                 "aws route53 list-resource-record-sets failed with exit 254: "
                 "The security token included in the request is expired",
-            ):
+            ) as raised:
                 SYNC.run_json(["aws", "route53", "list-resource-record-sets"])
+        # Not chained to the failed command: its command line, a change batch
+        # that can carry the balancer's address included, is never printed,
+        # whatever main() redacts after it.
+        failure.cmd = ["aws", "route53", "change-resource-record-sets", "--change-batch", f'"{LB}"']
+        with mock.patch.object(SYNC.subprocess, "run", side_effect=failure), \
+                self.assertRaises(RuntimeError) as raised:
+            SYNC.run_json(failure.cmd)
+        printed = "".join(traceback.format_exception(type(raised.exception), raised.exception,
+                                                     raised.exception.__traceback__))
+        self.assertNotIn("--change-batch", printed)
+        self.assertNotIn(LB, printed)
 
     def test_invalid_command_json_has_operation_context(self) -> None:
         result = subprocess.CompletedProcess(
@@ -269,6 +280,16 @@ def copy(fleet: Fleet, *arguments: str, module=SYNC, stderr: io.StringIO | None 
 
 
 ORDINARY_READ = "--name api.trustedrouter.com. --type A"
+ADDRESS_READ = "addresses describe"
+
+
+def without_the_address_read(commands: list[list[str]]) -> list[list[str]]:
+    """`commands` less the one read of the balancer's address a copy makes
+    with `off`, only to redact it (BalancerView.redact_only). Fails unless
+    there is exactly one."""
+    reads = [command for command in commands if ADDRESS_READ in " ".join(command)]
+    assert len(reads) == 1, reads
+    return [command for command in commands if command is not reads[0]]
 FIRST_CHANGE = "change-resource-record-sets"
 BACKUP_READ = "--start-record-name api.allyrouter.com. --start-record-type A"
 
@@ -313,17 +334,17 @@ class AnyFailedCopyFollowsTheWithdrawalTests(unittest.TestCase):
                 self.assertNotIn(LB, out + err)
             with self.subTest(failure=name, setting="off"):
                 # The names the copy never reached are left and nothing more
-                # is read: the same commands, output and outcome as the
-                # script from before step 4.
+                # is read but the balancer's address, to redact it: the same
+                # commands, output and outcome as the script from before
+                # step 4.
                 backups = {alias.name: [VM_A] for alias in SYNC.ALIASES}
                 before = Fleet(OFF, backups=backups, once={needle: answer})
                 after = Fleet(OFF, backups=backups, once={needle: answer})
                 was, now = copy(before, "--apply", module=BEFORE), copy(after, "--apply")
                 self.assertEqual(repr(now[0]), repr(was[0]))
                 self.assertEqual(now[1:], was[1:])
-                self.assertEqual(after.commands, before.commands)
+                self.assertEqual(without_the_address_read(after.commands), before.commands)
                 self.assertEqual(after.changes, before.changes)
-                self.assertEqual(after.reads("addresses describe"), 0)
                 # It did stop part way.
                 self.assertLess(len(after.changes), len(SYNC.ALIASES))
         # Under `off`, names that still hold the address from `mixed` keep it
@@ -708,12 +729,42 @@ class RaisedAgainRedactedTests(unittest.TestCase):
                 self.assertEqual(SYNC._redact(f"value {written} was rejected", None),
                                  f"value {redacted} was rejected")
 
-    def test_with_the_setting_off_the_failure_is_raised_as_it_is(self) -> None:
-        # `off` reads no balancer and redacts nothing, as before step 4.
+    def test_with_the_setting_off_a_failure_that_does_not_name_it_is_raised_as_it_is(self) -> None:
         refused = RuntimeError(f"aws route53 change-resource-record-sets failed with exit 254: value {VM_B}")
         fleet = Fleet(OFF, once={FIRST_CHANGE: refused})
         self.assertIs(copy(fleet, "--apply")[0], refused)
-        self.assertEqual(fleet.reads("addresses describe"), 0)
+        self.assertEqual(fleet.reads(ADDRESS_READ), 1)
+
+    def test_with_the_setting_off_the_failure_is_raised_again_redacted(self) -> None:
+        # The way back (`off`) leaves the address in every backup name a copy
+        # under `mixed` wrote, and the first copy after it writes them, in a
+        # public log: a refusal's message, or one chained to it, can quote
+        # it. Nothing is withdrawn with `off`, as before; the failure is
+        # redacted. With the address unreadable, every address is.
+        cli_error = f"aws route53 change-resource-record-sets failed with exit 254: {self.CLI_ERROR}"
+        chained = RuntimeError("aws route53 list-resource-record-sets failed with exit 255: throttled")
+        chained.__context__ = RuntimeError(f"unexpected value {LB}")
+        for readable in (True, False):
+            for failure, needle in ((RuntimeError(cli_error), FIRST_CHANGE), (chained, BACKUP_READ)):
+                with self.subTest(readable=readable, failure=str(failure)[:40]):
+                    fleet = Fleet(OFF, address=LB if readable else RuntimeError("gcloud compute addresses failed"),
+                                  once={needle: failure})
+                    outcome, out, err = copy(fleet, "--apply")
+                    self.assertIsInstance(outcome, RuntimeError)
+                    printed = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+                    self.assertNotIn(LB, printed + out + err)
+                    self.assertEqual(fleet.reads(ADDRESS_READ), 1)
+                    # Nothing follows the address out with `off`.
+                    self.assertIn(LB, fleet.backups["api.allyrouter.com."])
+                    if needle == FIRST_CHANGE:
+                        self.assertIn(f"value {'<balancer>' if readable else '<address>'} for api.allyrouter.com.",
+                                      str(outcome))
+                    else:
+                        self.assertIn("throttled", printed)
+                    if not readable:
+                        self.assertIn(SYNC.ADDRESS_UNREAD, err)
+                        for address in (VM_A, VM_B):
+                            self.assertNotIn(address, printed + out + err)
 
     def test_a_chained_exception_that_names_the_address_is_not_printed(self) -> None:
         # Python prints the exceptions chained to a failure too.
@@ -734,12 +785,13 @@ class RaisedAgainRedactedTests(unittest.TestCase):
 
 
 class OffNeverPrintsTheBalancerTests(unittest.TestCase):
-    """With the setting off the copy never reads the balancer. But the way back
-    (`off`) leaves its address in every backup name a copy under `mixed`
-    wrote, and the first copy after it takes it out, in a workflow log that
-    is public. Any one address of that line could be the balancer's."""
+    """With the setting off the copy reads the balancer's address only to
+    redact it. The way back (`off`) leaves it in every backup name a copy
+    under `mixed` wrote, and the first copy after it takes it out, in a
+    workflow log that is public. A name that loses an address and keeps
+    others is printed as counts, as before; every other line is redacted."""
 
-    def test_the_way_back_prints_counts_and_still_reads_nothing(self) -> None:
+    def test_the_way_back_prints_counts_and_reads_only_the_address(self) -> None:
         for arguments in (("--apply",), ()):
             with self.subTest(arguments=arguments):
                 fleet = Fleet(OFF)
@@ -748,7 +800,7 @@ class OffNeverPrintsTheBalancerTests(unittest.TestCase):
                 self.assertNotIn(LB, out + err)
                 for alias in SYNC.ALIASES:
                     self.assertIn(f"{alias.name} <3 address(es)> -> <2 address(es)>\n", out)
-                self.assertEqual(fleet.reads("addresses describe"), 0)
+                self.assertEqual(fleet.reads(ADDRESS_READ), 1)
                 expected = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES} if arguments else {}
                 self.assertEqual(fleet.changes, expected)
         with self.subTest(setting="mixed"):
@@ -765,7 +817,7 @@ class OffNeverPrintsTheBalancerTests(unittest.TestCase):
         # An `off` pass below the floor leaves the last-good record, which can
         # still hold the balancer's address. Only a name that loses an address
         # is counted: one that only gains addresses from that record is
-        # printed as before step 4, the address included (printed_view).
+        # printed as before step 4, the address redacted (printed_view).
         fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [VM_A, LB]})
         outcome, out, err = copy(fleet, "--apply")
         self.assertEqual(outcome, 0, err)
@@ -780,10 +832,35 @@ class OffNeverPrintsTheBalancerTests(unittest.TestCase):
         outcome, out, err = copy(fleet, "--apply")
         self.assertIsInstance(outcome, ValueError)
         self.assertIn("only 1 healthy API addresses", str(outcome))
-        self.assertEqual(fleet.reads("addresses describe"), 0)
+        self.assertEqual(fleet.reads(ADDRESS_READ), 1)
         self.assertEqual(set(fleet.changes), {"api.confidential.allyrouter.com.", "api.confidential.uptimerouter.com."})
         self.assertEqual(fleet.backups["api.trusted.allyrouter.com."], [VM_A, VM_B, LB])
         self.assertNotIn(LB, out + err)
+
+
+    def test_a_name_that_only_gains_or_is_emptied_prints_no_address(self) -> None:
+        # The two `off` lines printed as before step 4 that can still hold
+        # the address: a name that only gains addresses from a last-good
+        # record that holds it, and a name its policy source empties. The
+        # address is redacted; unreadable, every address is a count.
+        sources = {SYNC.SOURCE_RECORD: [VM_A, VM_B, LB], SYNC.CONFIDENTIAL_SOURCE_RECORD: None}
+        backups = {"api.allyrouter.com.": [VM_A], "api.confidential.allyrouter.com.": [VM_A, LB]}
+        for readable in (True, False):
+            with self.subTest(readable=readable):
+                fleet = Fleet(OFF, address=LB if readable else RuntimeError("gcloud compute addresses failed"),
+                              sources=sources, backups=backups)
+                outcome, out, err = copy(fleet, "--apply")
+                self.assertEqual(outcome, 0, err)
+                self.assertNotIn(LB, out + err)
+                if readable:
+                    self.assertIn(f"api.allyrouter.com. ['{VM_A}'] -> ['{VM_A}', '{VM_B}', '<balancer>']\n", out)
+                    self.assertIn(f"api.confidential.allyrouter.com. ['{VM_A}', '<balancer>'] -> []\n", out)
+                else:
+                    self.assertIn("api.allyrouter.com. <1 address(es)> -> <3 address(es)>\n", out)
+                    self.assertIn("api.confidential.allyrouter.com. <2 address(es)> -> <0 address(es)>\n", out)
+                # Copied all the same: with `off` the redaction decides nothing.
+                self.assertEqual(fleet.changes["api.allyrouter.com."], [VM_A, VM_B, LB])
+                self.assertEqual(fleet.changes["api.confidential.allyrouter.com."], None)
 
 
 class FailedCommandTracebackTests(unittest.TestCase):
@@ -792,12 +869,13 @@ class FailedCommandTracebackTests(unittest.TestCase):
 
     def test_a_failed_write_never_prints_its_change_batch(self) -> None:
         # Under `mixed` the canonical record holds the balancer's address, so
-        # every change batch for a name that lacks it carries it. With the
-        # setting on, main() also redacts the failure it raises again
-        # (RaisedAgainRedactedTests). With `off` nothing does: a last-good
-        # record can still hold the address, and the line that copies it
-        # prints it (a known line, printed_view), but the command line, and
-        # its change batch, stay out of the traceback all the same.
+        # every change batch for a name that lacks it carries it. main()
+        # redacts the failure it raises again, in every setting
+        # (RaisedAgainRedactedTests; with `off`, a last-good record can still
+        # hold the address), and the command line, and its change batch,
+        # stay out of the traceback all the same: run_json does not chain
+        # its error to the failed command (Route53AliasSyncTests.
+        # test_command_failure_reports_stderr).
         for state, address in ((MIXED, LB), (MIXED, RuntimeError("gcloud compute addresses failed with exit 1")),
                                (OFF, LB)):
             with self.subTest(state=state, address=address):

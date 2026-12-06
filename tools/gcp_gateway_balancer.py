@@ -243,9 +243,14 @@ def current_mode() -> str:
 # Reads -------------------------------------------------------------------
 
 
-def address() -> str:
-    """The balancer's address, by resource name. Never print the result."""
-    described = gcloud_json(["compute", "addresses", "describe", ADDRESS, "--global"])
+def address(*, attempts: int = READ_ATTEMPTS, deadline: float | None = None) -> str:
+    """The balancer's address, by resource name. Never print the result.
+
+    `attempts` and `deadline` bound the read as in gcloud_json."""
+    described = gcloud_json(
+        ["compute", "addresses", "describe", ADDRESS, "--global"],
+        attempts=attempts, deadline=deadline,
+    )
     value = described.get("address") if isinstance(described, dict) else None
     if not isinstance(value, str):
         raise Unreadable(f"address resource {ADDRESS} has no address")

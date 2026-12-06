@@ -26,10 +26,12 @@ still ends in the workload. Whether its address is published is this
 reconciler's setting, carried in the persistent drain record:
 
   off    (the default, and what a missing record means) this reconciler takes
-         no balancer branch at all: no read of the balancer, no probe, the
-         records of the paragraphs above. The one thing it reads beside them
-         is which instances the members' groups are deleting or abandoning,
-         for the membership records alone (reconcile_membership).
+         no balancer branch at all: no probe, the records of the paragraphs
+         above. It reads two things beside them: the balancer's address, at
+         the start of the run and only so that nothing it prints names it
+         (read_balancer_address: a record can still hold it after the way
+         back), and which instances the members' groups are deleting or
+         abandoning, for the membership records alone (reconcile_membership).
   mixed  the balancer's address beside the attested instance addresses.
   only   the balancer's address alone.
 
@@ -83,6 +85,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -383,21 +386,40 @@ def _shown(ips: list[str]) -> str:
     return str(ips)
 
 
+# The start of the run's read: one attempt, bounded, since nothing waits on
+# it but what the run prints. A pass that may publish the address reads it
+# again, with the full retries, only if this read failed (evaluate_balancer).
+REDACTION_READ_SECONDS = 10.0
+
+
+def _text(exc: BaseException) -> str:
+    """str(exc), or the name of its kind if its own __str__ fails."""
+    try:
+        return str(exc)
+    except Exception:  # noqa: BLE001 - any failure of a __str__ no one wrote here
+        return type(exc).__name__
+
+
 def read_balancer_address() -> None:
     """Read the balancer's address, for redaction only, before a run prints anything.
 
-    Never refuses: an address that cannot be read keeps no run from going
-    on, the way back (`off`) least of all; it only makes what the run
-    prints say less (_redacted, _shown).
+    Never refuses: an address that cannot be read, for any reason, keeps no
+    run from going on, the way back (`off`) least of all; it only makes what
+    the run prints say less (_redacted, _shown). One attempt, within
+    REDACTION_READ_SECONDS: an emergency `off` does not wait out the retries.
     """
     global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, False
     try:
-        _BALANCER_ADDRESS = balancer.address()
-    except (balancer.Unreadable, OSError, ValueError, subprocess.SubprocessError) as exc:
+        address = balancer.address(
+            attempts=1, deadline=balancer._monotonic() + REDACTION_READ_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - never refuses a run
         _BALANCER_ADDRESS_UNREAD = True
-        log(f"reconcile: the balancer's address could not be read ({exc}); "
+        log(f"reconcile: the balancer's address could not be read ({_text(exc)}); "
             "no address is printed while it is unknown")
+        return
+    _BALANCER_ADDRESS = address
 
 
 def log(msg: str) -> None:
@@ -701,7 +723,7 @@ def gcloud_json(args: list[str]) -> object:
                 )
         log(
             "reconcile: gcloud read failed "
-            f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={last_error[:500]}"
+            f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={_redacted(last_error)[:500]}"
         )
         if attempt < GCLOUD_ATTEMPTS:
             _sleep_bounded(0.5 * (2 ** (attempt - 1)))
@@ -1364,7 +1386,7 @@ def evaluate_balancer(
       P5  A plain handshake through the address completes, and one that
           follows a PROXY line of our own does not.
     """
-    global _BALANCER_ADDRESS
+    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     reasons: list[str] = []
     emergency = inconsistent = False
     address: str | None = None
@@ -1387,8 +1409,10 @@ def evaluate_balancer(
     if CANONICAL_GEO:
         reasons.append("GEO routing is on; the balancer is not published together with it")
     try:
-        address = balancer.address()
-        _BALANCER_ADDRESS = address
+        # The one read at the start of the run (read_balancer_address); read
+        # again here, with the full retries, only if that short read failed.
+        address = _BALANCER_ADDRESS or balancer.address()
+        _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
     except balancer.Unreadable as exc:
         reasons.append(str(exc))
     # The alarm first, so that no other read can keep it from being raised.
@@ -1628,18 +1652,15 @@ def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bo
     non-zero either way. A drain set or a setting that changed meanwhile
     still stops the pass (DrainsChangedError, from the write's own re-check).
     """
-    global _BALANCER_ADDRESS
+    # Read once a run: evaluate_balancer, which this pass ran, read it or
+    # failed to with the full retries; that failure is not waited out again.
     address = publisher.verdict.address
     if address is None:
-        try:
-            address = balancer.address()
-            _BALANCER_ADDRESS = address
-        except balancer.Unreadable as exc:
-            log(
-                "reconcile: floor: the last-good records were not checked for the "
-                f"balancer's address: {exc}"
-            )
-            return
+        log(
+            "reconcile: floor: the last-good records were not checked for the "
+            "balancer's address: it could not be read in this run"
+        )
+        return
     records = [(DNS_ZONE, RECORD, "canonical")]
     records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]
     for zone, record, label in records:
@@ -2185,7 +2206,7 @@ def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -
         if code == 0:
             return
         log(f"reconcile: membership marker {record} not written "
-            f"attempt={attempt}/{MEMBERSHIP_MARKER_WRITE_ATTEMPTS} error={failure[:500]}")
+            f"attempt={attempt}/{MEMBERSHIP_MARKER_WRITE_ATTEMPTS} error={_redacted(failure)[:500]}")
     raise MembershipMarkerNotWritten(
         f"set_membership_marker({record}) failed after "
         f"{MEMBERSHIP_MARKER_WRITE_ATTEMPTS} attempts: {failure}")
@@ -2376,7 +2397,7 @@ def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply
                 raise MembershipRecordNotWritten(f"membership {record} not written: {exc}") from exc
             failure = exc
             log(f"reconcile: membership {record} not written "
-                f"attempt={attempt}/{MEMBERSHIP_RECORD_WRITE_ATTEMPTS} error={str(exc)[:500]}")
+                f"attempt={attempt}/{MEMBERSHIP_RECORD_WRITE_ATTEMPTS} error={_redacted(str(exc))[:500]}")
             continue
         log(f"reconcile: APPLIED membership {record}")
         return
@@ -2817,7 +2838,7 @@ def report_balancer_status() -> int:
         return 0
     print("the balancer could not be published now:")
     for reason in publisher.withdrawn:
-        print("  - " + balancer.redact(reason, _BALANCER_ADDRESS))
+        print("  - " + _redacted(reason))
     return 1
 
 
@@ -3017,11 +3038,8 @@ def _main_unlocked() -> int:
     )
     args = ap.parse_args()
     run_started = _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
-    # Before anything that can print a record, whatever the setting and the
-    # flag: a record can hold the balancer's address in any setting (the
-    # first pass after the way back, `off`, replaces what `only` left).
-    read_balancer_address()
-
+    # Flags that do not go together are refused before anything is read.
+    origin = "operator"
     if args.set_drain_region:
         if args.drain_origin == "rollout":
             if not args.github_run_id or not re.fullmatch(
@@ -3031,10 +3049,22 @@ def _main_unlocked() -> int:
                     "--drain-origin=rollout requires a numeric --github-run-id"
                 )
             origin = f"rollout:{args.github_run_id}"
-        else:
-            if args.github_run_id:
-                ap.error("--github-run-id requires --drain-origin=rollout")
-            origin = "operator"
+        elif args.github_run_id:
+            ap.error("--github-run-id requires --drain-origin=rollout")
+    elif args.clear_drain_region or args.list_drain_regions:
+        if args.drain_origin != "operator" or args.github_run_id:
+            ap.error("--drain-origin/--github-run-id require --set-drain-region")
+    else:
+        if args.regions_only:
+            ap.error("--regions-only requires --list-drain-regions")
+        if args.drain_origin != "operator" or args.github_run_id:
+            ap.error("--drain-origin/--github-run-id require --set-drain-region")
+    # Before anything that can print a record, whatever the setting and the
+    # flag: a record can hold the balancer's address in any setting (the
+    # first pass after the way back, `off`, replaces what `only` left).
+    read_balancer_address()
+
+    if args.set_drain_region:
         try:
             drains = update_persistent_drain(
                 args.set_drain_region,
@@ -3052,8 +3082,6 @@ def _main_unlocked() -> int:
         )
         return 0
     if args.clear_drain_region:
-        if args.drain_origin != "operator" or args.github_run_id:
-            ap.error("--drain-origin/--github-run-id require --set-drain-region")
         drains = update_persistent_drain(args.clear_drain_region, enabled=False)
         log(
             "persistent canonical drains: "
@@ -3067,8 +3095,6 @@ def _main_unlocked() -> int:
         )
         return 0
     if args.list_drain_regions:
-        if args.drain_origin != "operator" or args.github_run_id:
-            ap.error("--drain-origin/--github-run-id require --set-drain-region")
         drains = persistent_drains()
         if args.regions_only:
             print("\n".join(sorted(drains)))
@@ -3079,10 +3105,6 @@ def _main_unlocked() -> int:
                 )
             )
         return 0
-    if args.regions_only:
-        ap.error("--regions-only requires --list-drain-regions")
-    if args.drain_origin != "operator" or args.github_run_id:
-        ap.error("--drain-origin/--github-run-id require --set-drain-region")
     if args.balancer_mode:
         persistent_drains()
         print(observed_balancer_mode())
@@ -3331,21 +3353,42 @@ def _main_unlocked() -> int:
     return 1 if confidential_failed or geo_degraded else 0
 
 
-def _without_the_address(run):
-    """Run `run`; an error that would print the balancer's address (any
-    address, while it is unknown) is reworded.
+def _printed(exc: BaseException) -> str:
+    """What Python prints for `exc`: its frames, notes, group members and
+    every exception chained to it."""
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
 
-    log() already redacts. This covers what is not logged: an uncaught error
-    whose message quotes a record, in a job log that may be public.
+
+def _without_the_address(run):
+    """Run `run`; a failure whose traceback would print the balancer's address
+    (any address, while it is unknown) is raised again without it.
+
+    log() already redacts. This covers what is not logged: an uncaught
+    failure, in a job log that may be public. All of what Python prints for
+    it is checked, not only its message: an error chained to it (a write
+    that quoted a record, then a read after it that failed), its notes, and
+    a cancellation (KeyboardInterrupt) or an exit raised while such an error
+    was handled. Such a failure is raised again as one of its kind, so that
+    main() still tells a DrainsChangedError and an exit keeps its status,
+    with its message redacted and from None; a RuntimeError of that message
+    when its kind cannot be made from one. sync-route53-api-aliases.py's
+    without_address does the same for the copy.
     """
     try:
         return run()
-    except DrainsChangedError:
-        raise
-    except Exception as exc:
-        if _redacted(str(exc)) != str(exc):
-            raise RuntimeError(_redacted(str(exc))) from None
-        raise
+    except BaseException as exc:
+        printed = _printed(exc)
+        if _redacted(printed) == printed:
+            raise
+        text = _text(exc)
+        message = _redacted(text)
+        try:
+            replacement = type(exc)(message) if message != text else type(exc)(*exc.args)
+        except Exception:  # noqa: BLE001 - a kind made from other arguments
+            replacement = RuntimeError(message)
+        if _redacted(_printed(replacement)) != _printed(replacement):
+            replacement = RuntimeError(message)
+        raise replacement.with_traceback(exc.__traceback__) from None
 
 
 # When main() began this run (balancer._monotonic), the lease's acquisition

@@ -42,6 +42,8 @@ SERVICE_LINK = re.compile(
 # gcloud can list several scopes and report some of them as failed on stderr
 # while still printing the rest. A listing like that is not complete.
 INCOMPLETE_LISTING = re.compile(r"did not succeed|unreachable|partial", re.IGNORECASE)
+# Every dotted IPv4 address, whatever digits or dots it is glued to.
+IPV4_RUN = re.compile(r"[0-9]+(?:\.[0-9]+){3,}")
 REMEDY = (
     "The gateway load balancer is defined in quill-router infra/gateway_lb.tf: its target TCP proxy "
     'must have proxy_header = "PROXY_V1", applied, before a release that reads the line rolls.'
@@ -67,8 +69,12 @@ def gcloud(deadline, *args):
                                 timeout=min(CALL_TIMEOUT_SECONDS, remaining))
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refused(f"could not run {described}: {type(exc).__name__}") from exc
-    # gcloud's own messages go to the job log untouched.
-    sys.stderr.write(result.stderr)
+    # gcloud's own messages go to the job log, which may be public, with
+    # every IPv4 address in them replaced: this check does not know the
+    # balancer's address, and any of them could be it. The reconciler runs
+    # this check too (gcp_gateway_balancer.require_proxies_write_the_line),
+    # and its own redaction never sees what is written here.
+    sys.stderr.write(IPV4_RUN.sub("<address>", result.stderr))
     if result.returncode != 0:
         raise Refused(f"{described} failed")
     if INCOMPLETE_LISTING.search(result.stderr):

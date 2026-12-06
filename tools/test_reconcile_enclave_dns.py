@@ -47,6 +47,16 @@ def setUpModule() -> None:
         unittest.addModuleCleanup(patch.stop)
 
 
+def balancer_address_unread() -> contextlib.ExitStack:
+    """What read_balancer_address sets, as a run finds it (unread), and put
+    back after: what an earlier test left never stands in for this run's read."""
+    stack = contextlib.ExitStack()
+    for name, unread in (("_BALANCER_ADDRESS", None), ("_BALANCER_ADDRESS_UNREAD", False)):
+        if hasattr(reconciler, name):
+            stack.enter_context(mock.patch.object(reconciler, name, unread))
+    return stack
+
+
 def tearDownModule() -> None:
     # pytest invokes unittest module hooks but does not run its cleanup stack.
     unittest.doModuleCleanups()
@@ -205,6 +215,7 @@ class ConfidentialDNSPolicyTests(unittest.TestCase):
                 mock.patch.object(reconciler, "replace_dns_record"),
                 mock.patch.object(reconciler, "refresh_membership_marker"),
                 mock.patch.object(reconciler, "PUBLISH_REGIONAL", False),
+                balancer_address_unread(),
             ):
                 self.assertEqual(reconciler._main_unlocked(), 1)
                 publish.assert_any_call(reconciler.DNS_ZONE, reconciler.RECORD,
@@ -348,9 +359,9 @@ CENTRAL, EAST, WEST, RETIRED = (
     "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4",
 )
 # What a run reads as the balancer's address unless a test says otherwise
-# (setUpModule). A documentation address (RFC 5737) in no record unless a
-# test puts it there.
-BALANCER_ADDRESS = "198.51.100.7"
+# (setUpModule). A documentation address (RFC 5737) that no other constant
+# or record in this file uses.
+BALANCER_ADDRESS = "198.51.100.77"
 # The freshness markers' clock in a pass (membership_now): any fixed time.
 NOW = 1_800_000_000
 FLEET_ROWS = [
@@ -629,10 +640,8 @@ def run_reconcile(
             stack.enter_context(mock.patch.object(reconciler, name, value))
         for name, fake in fakes.items():
             stack.enter_context(mock.patch.object(reconciler, name, side_effect=fake))
-        # What the run reads first (read_balancer_address) is put back after it.
-        for name in ("_BALANCER_ADDRESS", "_BALANCER_ADDRESS_UNREAD"):
-            if hasattr(reconciler, name):
-                stack.enter_context(mock.patch.object(reconciler, name, getattr(reconciler, name)))
+        # What the run reads first (read_balancer_address).
+        stack.enter_context(balancer_address_unread())
         if not membership:
             stack.enter_context(mock.patch.object(reconciler, "reconcile_membership", return_value=True))
         # Absent from the reconciler from before the membership records.
@@ -2836,6 +2845,7 @@ class PersistentDrainTests(unittest.TestCase):
                 [str(SCRIPT), "--list-drain-regions"],
             ),
             contextlib.redirect_stdout(io.StringIO()) as output,
+            balancer_address_unread(),
         ):
             self.assertEqual(reconciler._main_unlocked(), 0)
         self.assertEqual(
@@ -2851,6 +2861,7 @@ class PersistentDrainTests(unittest.TestCase):
                 [str(SCRIPT), "--list-drain-regions", "--regions-only"],
             ),
             contextlib.redirect_stdout(io.StringIO()) as output,
+            balancer_address_unread(),
         ):
             self.assertEqual(reconciler._main_unlocked(), 0)
         self.assertEqual(output.getvalue(), "europe-west4\nus-central1\n")
@@ -2875,6 +2886,7 @@ class PersistentDrainTests(unittest.TestCase):
                     "33807667585",
                 ],
             ),
+            balancer_address_unread(),
         ):
             self.assertEqual(reconciler._main_unlocked(), 0)
 
@@ -3803,6 +3815,20 @@ source tools/wait-canonical-drained.sh us-east4
             result = self.run_drain([row])
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("absent from authoritative", result.stdout)
+
+    def test_shell_drain_gate_timeout_prints_the_regions_addresses_and_a_count(self):
+        # The canonical record can hold the balancer's address (`mixed`, or
+        # after the way back), in a log that may be public: on a timeout only
+        # the region's addresses still in it are printed, and how many it holds.
+        row = GeoCanonicalTests.flat(GeoCanonicalTests.CANONICAL)
+        row["rrdatas"] = sorted([CENTRAL, EAST, BALANCER_ADDRESS])
+        result = self.run_drain([row])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("did not drain", result.stderr)
+        for other in (BALANCER_ADDRESS, CENTRAL):
+            self.assertNotIn(other, result.stdout + result.stderr)
+        self.assertIn(f"region IPs still in {GeoCanonicalTests.CANONICAL}:\n{EAST}\n", result.stderr)
+        self.assertIn(f"{GeoCanonicalTests.CANONICAL} holds 3 address(es)", result.stderr)
 
     def test_shell_drain_gate_fails_on_missing_record(self):
         result = self.run_drain([])

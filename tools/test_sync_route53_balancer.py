@@ -4,7 +4,8 @@
 The copy follows the canonical record. Two things must hold when the
 reconciler's balancer setting publishes the balancer there: one address is
 accepted only if it is the balancer's, and the balancer's address is never
-printed. With the setting off the copy behaves, and prints, as it always did.
+printed. With the setting off the copy behaves, and prints, as it always did,
+but that it reads the balancer's address, only to redact it.
 tools/test_sync_route53_api_aliases.py is unchanged and covers the rest.
 """
 
@@ -78,14 +79,24 @@ class BalancerInTheSourceTests(unittest.TestCase):
         with mock.patch.object(SYNC, "run_json", side_effect=cloud):
             return SYNC.source_ips(record)
 
-    def test_with_the_setting_off_the_balancer_is_never_read(self) -> None:
+    def test_with_the_setting_off_the_address_is_read_only_to_be_redacted(self) -> None:
+        # Once, in one attempt, and never trusted (one address is still too
+        # few): a source or a backup name can hold it after the way back.
         for state in (None, '"v2"', '"v2;us-east4=operator"', '"v1;us-east4"'):
             SYNC._VIEW.clear()
             cloud = Cloud(state)
             self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
-            self.assertEqual(cloud.reads("addresses describe"), 0)
-            self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, True))
+            self.assertEqual(cloud.reads("addresses describe"), 1)
+            self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, True, BALANCER))
             self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), str([VM_ONE, VM_TWO]))
+            self.assertEqual(SYNC.shown([VM_ONE, BALANCER]), str([VM_ONE, "<balancer>"]))
+        # Unreadable, it costs one attempt, and no address is printed.
+        SYNC._VIEW.clear()
+        cloud = Cloud('"v2"', address=RuntimeError("gcloud compute addresses failed with exit 1"))
+        self.assertEqual(self.source(cloud), [VM_ONE, VM_TWO])
+        self.assertEqual(cloud.reads("addresses describe"), 1)
+        self.assertEqual(SYNC.balancer_view(), SYNC.BalancerView(None, False))
+        self.assertEqual(SYNC.shown([VM_ONE, VM_TWO]), "<2 address(es)>")
 
     def test_with_the_setting_off_one_address_is_still_too_few(self) -> None:
         with self.assertRaisesRegex(ValueError, "only 1 healthy API addresses"):
@@ -371,14 +382,15 @@ class WithdrawalTests(unittest.TestCase):
         alone = self.withdrawn_world()
         run(SYNC, alone, "--apply", "--withdrawal-only")
         self.assertEqual(alone.backups, world.backups)
-        # With `off` the same refusal reads no balancer and stops where it
-        # always stopped: the names copied before it are copied, the rest
-        # are left.
+        # With `off` the same refusal reads the address only to redact it,
+        # and stops where it always stopped: the names copied before it are
+        # copied, the rest are left.
         world = self.withdrawn_world('"v2"')
         result = run(SYNC, world, "--apply")
         self.assertTrue(str(result["outcome"]).startswith("ValueError: only 1 healthy API addresses"))
-        self.assertEqual(world.reads("addresses describe"), 0)
+        self.assertEqual(world.reads("addresses describe"), 1)
         self.assertEqual(set(world.changes), set(CONFIDENTIAL))
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"] + str(result["outcome"]))
 
     def test_a_refusal_at_any_source_follows_every_source(self) -> None:
         # The first source refused (an address no copy accepts), and the last.
@@ -406,7 +418,9 @@ class TodaysCopyTests(unittest.TestCase):
     """The ordinary copy against the script as it was before this change, kept
     under tools/testdata/before-step4/. Same scenarios, same fake world: the
     same commands, output and outcome, except where the copy refused its
-    source while a backup name still held the balancer's address."""
+    source while a backup name still held the balancer's address, and one
+    read with `off`: the balancer's address, only so that nothing printed
+    names it."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -449,6 +463,10 @@ class TodaysCopyTests(unittest.TestCase):
                     after = run(SYNC, World(**world), *arguments)
                     added = list(after.pop("commands"))
                     expected = before.pop("commands")
+                    if name.startswith("off"):
+                        reads = [command for command in added if "addresses describe" in " ".join(command)]
+                        self.assertEqual(len(reads), 1, "with `off` the address is read once, to redact it")
+                        added.remove(reads[0])
                     if name == "mixed, an address that cannot be read":
                         # A refusal that could not check the backup names says so.
                         self.assertEqual(after["stderr"], before["stderr"] + SYNC.ADDRESS_UNREAD + "\n")

@@ -11,16 +11,18 @@ Route53 and freezes the last-good records if the source is missing or too small.
 
 The reconciler has a setting that can publish the gateway load balancer's
 address under the canonical names (tools/reconcile-enclave-dns.py; `off` by
-default, in which case nothing here differs from before the balancer existed).
+default, in which case nothing here differs from before the balancer existed
+but one read: its address, only so that nothing printed names it, since a
+source or a backup name can still hold it after the way back).
 A copy follows its source, so three things are handled here. One address is
 enough only when it is the balancer's, read by resource name at that moment:
 any other single address is still "too small". The balancer's address is
-never printed: with the setting on, or unreadable, addresses are redacted or
-replaced by a count, and with it off a name that loses an address and keeps
-others is printed as counts (printed_view). And the balancer's address
-follows its source OUT of a backup name even when nothing else is copied
-(follow_withdrawal): below the reconciler's floor the pass takes it out of
-the canonical record and fails, and a copy refuses a source that small, or
+never printed, in any setting: it is redacted, or, unreadable, every address
+is replaced by a count, and with the setting off a name that loses an
+address and keeps others is printed as counts as well (printed_view). And
+the balancer's address follows its source OUT of a backup name even when
+nothing else is copied (follow_withdrawal): below the reconciler's floor
+the pass takes it out of the canonical record and fails, and a copy refuses a source that small, or
 does not run at all; a copy that stops part way for any other reason must not
 leave it behind either. Every caller that runs this after a reconcile pass
 runs `--withdrawal-only` after one that failed, and after a full copy that
@@ -117,9 +119,14 @@ def normalized_ipv4(
 class BalancerView(NamedTuple):
     # The balancer's address, when the reconciler's setting may publish it.
     address: str | None
-    # False when it may be published and could not be read: no address is
-    # printed then, because any one of them could be the balancer's.
+    # False when it could not be read: no address is printed then, because
+    # any one of them could be the balancer's.
     printable: bool
+    # With the setting off: the balancer's address all the same, read only
+    # so that it is redacted wherever it is printed. A source or a backup
+    # name can still hold it after the way back. Never trusted: with `off`
+    # one address is still too few, and nothing follows it out.
+    redact_only: str | None = None
 
 
 _NO_BALANCER = BalancerView(None, True)
@@ -157,18 +164,23 @@ def _read_balancer_view() -> BalancerView:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         mode = None
     if mode == "off":
-        return _NO_BALANCER
+        # One attempt: the copy does not wait on what only its output needs.
+        try:
+            return BalancerView(None, True, _balancer_address(attempts=1))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return _UNPRINTABLE
     try:
         return BalancerView(_balancer_address(), True)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return BalancerView(None, False)
 
 
-def _balancer_address() -> str:
+def _balancer_address(attempts: int = 3) -> str:
     """The balancer's address, by resource name. Never print it."""
     described = _read_json_with_retries(
         ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS,
-         "--global", "--project", PROJECT, "--format=json"]
+         "--global", "--project", PROJECT, "--format=json"],
+        attempts,
     )
     value = described.get("address") if isinstance(described, dict) else None
     address = ipaddress.ip_address(str(value))
@@ -190,33 +202,30 @@ def shown(ips: list[str], view: BalancerView | None = None) -> str:
         view = _VIEW[0] if _VIEW else _NO_BALANCER
     if not view.printable:
         return f"<{len(ips)} address(es)>"
-    return balancer.redact(str(ips), view.address)
+    return balancer.redact(str(ips), view.address or view.redact_only)
 
 
 def printed_view(current: list[str], ips: list[str]) -> BalancerView:
     """The view a copy prints `current -> ips` with.
 
-    With the setting off the balancer is never read. A backup name can still
-    hold its address from a copy made while the setting was on, and the
-    first copy after the way back (`off`) takes it out of every such name,
-    keeping the instances, in a log that may be public. Any one address of
-    that line could be the balancer's, so with `off` a name that loses an
-    address and keeps others is printed as counts, as when the address cannot
-    be read; a routine scale-down is printed so too.
+    With the setting off the balancer's address is read only to be redacted
+    (BalancerView.redact_only). A backup name can still hold it from a copy
+    made while the setting was on, and the first copy after the way back
+    (`off`) takes it out of every such name, keeping the instances, in a log
+    that may be public. With `off` a name that loses an address and keeps
+    others is printed as counts, as when the address cannot be read; a
+    routine scale-down is printed so too.
 
-    Every other `off` line is printed as before, and two of them can still
-    hold the address: a name its (policy) source empties, and a name that
-    only gains addresses from a last-good canonical record an `off` pass
-    below the floor left. tools/test_sync_route53_balancer.py
-    (TodaysCopyTests) holds both lines, and their reads, to the script from
-    before step 4.
-
-    A third way: the view is read once per run, before the first source
-    (balancer_view). If the setting goes from `off` to `mixed` during the
-    run, a source read after a pass under `mixed` can hold the balancer's
-    address. It is copied under the `off` view: a name that only gains
-    addresses, the balancer's among them, is printed in clear, and an
-    error that names it is raised again unredacted.
+    Every other `off` line is printed as before, with the address redacted
+    where it appears: a name its (policy) source empties, a name that only
+    gains addresses from a last-good canonical record an `off` pass below
+    the floor left, and one copied after the setting went from `off` to
+    `mixed` during the run (the view is read once per run, before the first
+    source: balancer_view). An error that names it is raised again redacted
+    (main). With the address unreadable under `off`, every line is printed
+    as counts. tools/test_sync_route53_balancer.py (TodaysCopyTests) holds
+    the `off` lines, and their reads but that one, to the script from before
+    step 4.
     """
     view = balancer_view()
     if view.address is None and view.printable and ips and not set(current) <= set(ips):
@@ -630,8 +639,11 @@ def main() -> int:
         # withdrawal is raised so too: it is raised while this failure is
         # handled, so it would print it. If the address could not be read,
         # nothing can be checked, that is said, and every IPv4 address in
-        # the failure is redacted. The run fails either way. With `off` the
-        # balancer was never read, as before. A view that was never read
+        # the failure is redacted. The run fails either way. With `off`
+        # nothing follows the address out, as before, and the failure is
+        # raised again redacted too: a backup name or a source can still
+        # hold the address after the way back, and an aws or gcloud error
+        # can quote it (BalancerView.redact_only). A view that was never read
         # means no source was, and nothing was copied.
         view = _VIEW[0] if _VIEW else _NO_BALANCER
         if view.address is not None:
@@ -644,6 +656,8 @@ def main() -> int:
         elif not view.printable:
             print(ADDRESS_UNREAD, file=sys.stderr)
             raise_without_address(exc, None)
+        elif view.redact_only is not None:
+            raise_without_address(exc, view.redact_only)
         raise
     if changed and not args.apply:
         print("dry run only; pass --apply to update Route53")

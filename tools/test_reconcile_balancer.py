@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import types
 import unittest
 from pathlib import Path
@@ -65,6 +66,11 @@ DIGEST = "sha256:release"  # what the harness's trust set holds
 
 def setUpModule() -> None:
     base.setUpModule()
+    # Every run reads the balancer's address first (read_balancer_address):
+    # without a Balancer model installed, it is the model's all the same.
+    patch = mock.patch.object(balancer, "address", return_value=ADDRESS)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
 
 
 def tearDownModule() -> None:
@@ -99,6 +105,8 @@ class Balancer:
         self.readiness: object = True
         self.leaving_asked: list[dict] = []
         self.calls: list[tuple] = []
+        # How each read of the address was bounded (attempts, deadline).
+        self.address_bounds: list[dict] = []
 
     def service(self) -> dict:
         backends = []
@@ -131,7 +139,9 @@ class Balancer:
     @contextlib.contextmanager
     def installed(self):
         fakes = {
-            "address": lambda: self._value("address", self.address),
+            # A list is one answer a read, in order.
+            "address": lambda **bounds: (self.address_bounds.append(bounds), self._value(
+                "address", self.address.pop(0) if isinstance(self.address, list) else self.address))[1],
             "backend_service": lambda: self._value("backend_service", self.service_error or self.service()),
             "health": lambda: self._value("health", self.health_error or dict(self.members)),
             "capable_digests": lambda: self._value("capable_digests", self.capable),
@@ -148,7 +158,7 @@ class Balancer:
         with contextlib.ExitStack() as stack:
             for name, fake in fakes.items():
                 stack.enter_context(mock.patch.object(balancer, name, side_effect=fake))
-            stack.enter_context(mock.patch.object(reconciler, "_BALANCER_ADDRESS", None))
+            stack.enter_context(base.balancer_address_unread())
             yield self
 
 
@@ -159,7 +169,7 @@ def untouched(allow: tuple[str, ...] = ()) -> contextlib.ExitStack:
     stack = contextlib.ExitStack()
     reads: list[str] = []
 
-    def address() -> str:
+    def address(**bounds: object) -> str:
         reads.append(ADDRESS)
         if len(reads) > 1:
             raise AssertionError("off read balancer.address more than once")
@@ -2068,6 +2078,7 @@ class SetModeTests(unittest.TestCase):
 class CommandLineTests(unittest.TestCase):
     def run_main(self, *arguments: str, **patches: object):
         with contextlib.ExitStack() as stack:
+            stack.enter_context(base.balancer_address_unread())
             stack.enter_context(mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]))
             mocks = {name: stack.enter_context(mock.patch.object(reconciler, name, **spec))
                      for name, spec in patches.items()}
@@ -2119,17 +2130,20 @@ class CommandLineTests(unittest.TestCase):
             eligible=False, reasons=(f"something about {ADDRESS}",), emergency=False, inconsistent=False,
             address=ADDRESS, targets=(), capable="")
         publisher = reconciler.BalancerPublisher("mixed", verdict)
-        with mock.patch.object(reconciler, "_BALANCER_ADDRESS", ADDRESS):
-            code, out, err, mocks = self.run_main(
-                "--balancer-status", persistent_drains={"return_value": {}},
-                observed_balancer_mode={"return_value": "off"},
-                assess_balancer={"return_value": publisher})
-        self.assertEqual(code, 1)
-        self.assertIn("balancer setting: off", out)
-        self.assertIn("something about <balancer>", out)
-        self.assertNotIn(ADDRESS, out + err)
-        # With the setting off it asks what mixed would need.
-        mocks["assess_balancer"].assert_called_once_with("mixed")
+        # Read at the start of the run, or not: no address is printed either way.
+        for answer, shown in ((ADDRESS, "<balancer>"), (balancer.Unreadable("no address"), "<address>")):
+            with self.subTest(readable=not isinstance(answer, Exception)), \
+                    mock.patch.object(balancer, "address", side_effect=[answer]):
+                code, out, err, mocks = self.run_main(
+                    "--balancer-status", persistent_drains={"return_value": {}},
+                    observed_balancer_mode={"return_value": "off"},
+                    assess_balancer={"return_value": publisher})
+            self.assertEqual(code, 1)
+            self.assertIn("balancer setting: off", out)
+            self.assertIn(f"something about {shown}", out)
+            self.assertNotIn(ADDRESS, out + err)
+            # With the setting off it asks what mixed would need.
+            mocks["assess_balancer"].assert_called_once_with("mixed")
 
     def test_an_uncaught_error_does_not_print_the_address(self) -> None:
         def fails():
@@ -2151,14 +2165,18 @@ class CommandLineTests(unittest.TestCase):
 
 
 def as_the_process(main):
-    """`main` as `sys.exit(main())` runs it: an error it raises is printed to
-    stderr as Python prints it, and the status is 1."""
+    """`main` as `sys.exit(main())` runs it: a failure it raises, a
+    cancellation (KeyboardInterrupt) included, is printed to stderr as Python
+    prints it, and the status is not 0. An exit is raised as it is: Python
+    prints only its message, which the test reads from its code."""
     def run() -> object:
         try:
             return main()
-        except Exception as exc:  # noqa: BLE001 - printed, as the interpreter would
+        except SystemExit:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - printed, as the interpreter would
             sys.excepthook(type(exc), exc, exc.__traceback__)
-            raise SystemExit(1) from None
+            raise SystemExit(130 if isinstance(exc, KeyboardInterrupt) else 1) from None
     return run
 
 
@@ -2257,9 +2275,8 @@ class TheWayBackPrintsNoAddressTests(unittest.TestCase):
                                "rrdatas": [f'"v3;balancer={mode}"']}]
                     with contextlib.ExitStack() as stack:
                         # What the run sets is put back after it, as run_reconcile does.
-                        for name in ("_OBSERVED_BALANCER_MODE", "_BALANCER_ADDRESS_UNREAD"):
-                            if hasattr(reconciler, name):
-                                stack.enter_context(mock.patch.object(reconciler, name, getattr(reconciler, name)))
+                        stack.enter_context(mock.patch.object(
+                            reconciler, "_OBSERVED_BALANCER_MODE", reconciler._OBSERVED_BALANCER_MODE))
                         stack.enter_context(fake.installed())
                         stack.enter_context(mock.patch.object(
                             sys, "argv", [str(base.SCRIPT), "--set-balancer-mode", "off"]))
@@ -2286,6 +2303,219 @@ class TheWayBackPrintsNoAddressTests(unittest.TestCase):
                         self.assertIn(f"balancer setting: {mode} -> off", printed)
                     if not readable:
                         self.assertIsNone(ANY_ADDRESS.search(printed), printed)
+
+
+
+def printed(exc: BaseException) -> str:
+    """What Python prints for `exc`, chained exceptions and notes included."""
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+@contextlib.contextmanager
+def address_as_read(readable: bool):
+    """The run's start read the balancer's address, or could not."""
+    with mock.patch.object(reconciler, "_BALANCER_ADDRESS", ADDRESS if readable else None), \
+            mock.patch.object(reconciler, "_BALANCER_ADDRESS_UNREAD", not readable):
+        yield
+
+
+class AnUncaughtFailurePrintsNoAddressTests(unittest.TestCase):
+    """Whatever Python prints for a failure main() does not catch, not only its
+    message: an error chained to it, a note, a cancellation or an exit raised
+    while an error that names the address was handled."""
+
+    ZONE = "quillrouter-com"
+    CNAME = {"name": MIRROR, "type": "CNAME", "ttl": 300, "rrdatas": ["cold.quillrouter.com."]}
+    SAID = f"DNS transaction for {MIRROR} failed: ERROR: (gcloud.dns.record-sets.transaction) {ADDRESS} rejected"
+
+    def promote(self, again: BaseException) -> BaseException:
+        """set_dns_ips promoting a CNAME: the transaction fails, quoting the
+        address, and the read after it, which looks for a concurrent
+        promotion, fails with `again`."""
+        reads = iter([self.CNAME, again])
+
+        def read(zone: str, record: str, kind: str) -> dict | None:
+            answer = next(reads)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        with mock.patch.object(reconciler, "current_dns_record", side_effect=read), \
+                mock.patch.object(reconciler, "replace_cname_with_ips", side_effect=RuntimeError(self.SAID)), \
+                self.assertRaises(BaseException) as raised:
+            reconciler._without_the_address(
+                lambda: reconciler.set_dns_ips(self.ZONE, MIRROR, [CENTRAL, ADDRESS]))
+        return raised.exception
+
+    def test_a_failure_chained_to_one_that_names_the_address_prints_no_address(self) -> None:
+        for readable in (True, False):
+            with self.subTest(readable=readable), address_as_read(readable):
+                again = RuntimeError("gcloud dns record-sets failed after 3 attempts: exit status 1")
+                raised = self.promote(again)
+                self.assertIs(type(raised), RuntimeError)
+                self.assertEqual(str(raised), str(again))
+                self.assertNotIn(ADDRESS, printed(raised))
+                self.assertIn("exit status 1", printed(raised))
+
+    def test_a_cancellation_while_such_a_failure_is_handled_prints_no_address(self) -> None:
+        # GitHub cancels a step with SIGINT: a KeyboardInterrupt, raised
+        # wherever the run is, here in the read after the failed transaction.
+        for readable in (True, False):
+            with self.subTest(readable=readable), address_as_read(readable):
+                raised = self.promote(KeyboardInterrupt())
+                self.assertIs(type(raised), KeyboardInterrupt)
+                self.assertNotIn(ADDRESS, printed(raised))
+
+    def test_an_exit_a_note_and_a_changed_drain_print_no_address_and_keep_their_kind(self) -> None:
+        def raised_while_handled(error: BaseException):
+            def run() -> None:
+                try:
+                    raise RuntimeError(self.SAID)
+                except RuntimeError:
+                    raise error
+            return run
+
+        noted = RuntimeError("the change was refused")
+        noted.add_note(f"while the record held {ADDRESS}")
+        for readable in (True, False):
+            redacted = "<balancer>" if readable else "<address>"
+            with self.subTest(readable=readable), address_as_read(readable):
+                with self.assertRaises(SystemExit) as exit_:
+                    reconciler._without_the_address(raised_while_handled(SystemExit(f"[FAIL] {ADDRESS} refused")))
+                self.assertEqual(exit_.exception.code, f"[FAIL] {redacted} refused")
+                # An exit keeps its status; Python prints nothing else of it.
+                with self.assertRaises(SystemExit) as exit_:
+                    reconciler._without_the_address(raised_while_handled(SystemExit(4)))
+                self.assertEqual(exit_.exception.code, 4)
+                self.assertNotIn(ADDRESS, printed(exit_.exception))
+                with self.assertRaises(RuntimeError) as error:
+                    reconciler._without_the_address(raised_while_handled(noted))
+                self.assertNotIn(ADDRESS, printed(error.exception))
+                self.assertIn("the change was refused", printed(error.exception))
+                # main() still tells a changed drain from any other failure.
+                with self.assertRaises(reconciler.DrainsChangedError) as changed:
+                    reconciler._without_the_address(raised_while_handled(
+                        reconciler.DrainsChangedError("the drains changed during the pass")))
+                self.assertNotIn(ADDRESS, printed(changed.exception))
+
+    def test_an_error_cut_short_is_redacted_before_it_is_cut(self) -> None:
+        # Cut at 500 characters, an address across the cut would leave its
+        # first octets behind, which neither redaction matches.
+        long = "x" * 490 + ADDRESS + " and the rest"
+        partial = ADDRESS.rsplit(".", 1)[0]
+
+        def failed(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1, "", long)
+
+        writes = {
+            "a read": lambda: reconciler.gcloud_json(["dns", "record-sets", "list"]),
+            "a membership marker": lambda: reconciler.set_membership_marker(
+                "zone", "_membership.example.", '"t"', exists=True),
+            "a membership record": lambda: reconciler.reconcile_membership_record(
+                "zone", "members.example.", [CENTRAL], apply=True),
+        }
+        for readable in (True, False):
+            for name, write in writes.items():
+                with self.subTest(readable=readable, write=name), address_as_read(readable), \
+                        mock.patch.object(reconciler.subprocess, "run", side_effect=failed), \
+                        mock.patch.object(reconciler, "_sleep_bounded"), \
+                        mock.patch.object(reconciler, "_check_pinned_drains"), \
+                        mock.patch.object(reconciler, "current_dns_txt", return_value=['"t0"']), \
+                        mock.patch.object(reconciler, "current_dns_record", return_value=None), \
+                        mock.patch.object(reconciler, "replace_dns_record", side_effect=RuntimeError(long)), \
+                        contextlib.redirect_stderr(io.StringIO()) as log, \
+                        self.assertRaises(RuntimeError):
+                    write()
+                self.assertIn("error=" + "x" * 490 + "<", log.getvalue())
+                self.assertNotIn(partial, log.getvalue())
+
+
+class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
+    """The start of every run reads the balancer's address for redaction: one
+    attempt, within REDACTION_READ_SECONDS, and never a refusal. A pass that
+    may publish it reuses that read, and reads again, with the full retries,
+    only if it failed; nothing waits out the same failure twice in a run."""
+
+    def test_the_start_reads_once_briefly_and_a_publishing_pass_reuses_it(self) -> None:
+        fake = Balancer()
+        with mock.patch.object(balancer, "_monotonic", return_value=1000.0):
+            result = run_pass("mixed", fake)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, ADDRESS]))
+        self.assertEqual(fake.calls.count(("address",)), 1)
+        self.assertEqual(fake.address_bounds, [
+            {"attempts": 1, "deadline": 1000.0 + reconciler.REDACTION_READ_SECONDS}])
+        self.assertLessEqual(reconciler.REDACTION_READ_SECONDS, 10.0)
+        self.assertNotIn(ADDRESS, result.log)
+
+    def test_a_start_that_could_not_read_it_is_followed_by_one_full_read(self) -> None:
+        fake = Balancer()
+        fake.address = [balancer.Unreadable("gcloud compute addresses describe failed after 1 attempts"), ADDRESS]
+        result = run_pass("mixed", fake)
+        self.assertEqual(result.code, 0, result.log)
+        # Published: the second read, with every retry, found it.
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, ADDRESS]))
+        self.assertEqual([sorted(bounds) for bounds in fake.address_bounds], [["attempts", "deadline"], []])
+        self.assertNotIn(ADDRESS, result.log)
+        # Known now, it is redacted, not counted.
+        canonical = [line for line in result.log.splitlines() if line.startswith(f"reconcile: canonical {CANONICAL} ")]
+        self.assertTrue(canonical, result.log)
+        self.assertIn("<balancer>", canonical[0])
+        self.assertNotIn("address(es)", canonical[0])
+
+    def test_below_the_floor_a_failed_read_is_not_waited_out_again(self) -> None:
+        fake = Balancer()
+        fake.address = balancer.Unreadable("gcloud compute addresses describe failed after 3 attempts")
+        result = run_pass("mixed", fake, unhealthy=(EAST,))
+        self.assertTrue(str(result.code).startswith("[FAIL] only 1 healthy"), result.log)
+        # The start's one attempt, the pass's full read, and no third.
+        self.assertEqual(fake.calls.count(("address",)), 2)
+        self.assertIn("the last-good records were not checked for the balancer's address", result.log)
+
+    def test_no_failure_to_read_it_refuses_the_way_back(self) -> None:
+        # Whatever reading it raises, a RuntimeError included, `off` is written.
+        for failure in (RecursionError("maximum recursion depth exceeded"), ValueError("no address"),
+                        balancer.DeadlineReached("reached its deadline"), OSError("gcloud not found")):
+            with self.subTest(failure=type(failure).__name__):
+                fake = Balancer()
+                fake.address = failure
+                commands: list[list[str]] = []
+
+                def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                    commands.append(list(argv))
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+
+                record = [{"name": reconciler.DRAIN_RECORD, "type": "TXT", "rrdatas": ['"v3;balancer=only"']}]
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(
+                        reconciler, "_OBSERVED_BALANCER_MODE", reconciler._OBSERVED_BALANCER_MODE))
+                    stack.enter_context(fake.installed())
+                    stack.enter_context(mock.patch.object(
+                        sys, "argv", [str(base.SCRIPT), "--set-balancer-mode", "off"]))
+                    stack.enter_context(mock.patch.object(reconciler, "gcloud_json", return_value=record))
+                    stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    log = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                    code = reconciler.main()
+                self.assertEqual(code, 0, log.getvalue())
+                self.assertEqual(commands[0][commands[0].index("--rrdatas") + 1], '"v2"')
+                self.assertIn("the balancer's address could not be read", log.getvalue())
+
+    def test_flags_that_do_not_go_together_are_refused_before_anything_is_read(self) -> None:
+        for arguments in (("--regions-only",), ("--github-run-id", "7"), ("--drain-origin", "rollout"),
+                          ("--set-drain-region", "us-east4", "--drain-origin", "rollout"),
+                          ("--set-drain-region", "us-east4", "--github-run-id", "7"),
+                          ("--clear-drain-region", "us-east4", "--github-run-id", "7"),
+                          ("--list-drain-regions", "--drain-origin", "rollout"),
+                          ("--set-balancer-mode", "on")):
+            with self.subTest(arguments=arguments), base.balancer_address_unread(), \
+                    mock.patch.object(balancer, "address") as read, \
+                    mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as refused:
+                reconciler._main_unlocked()
+            self.assertEqual(refused.exception.code, 2)
+            read.assert_not_called()
 
 
 # Code from before the balancer, as the real script ----------------------------
