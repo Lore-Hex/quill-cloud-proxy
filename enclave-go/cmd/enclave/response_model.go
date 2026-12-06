@@ -16,14 +16,26 @@ func authorizationResponseModel(fallback string, authorization *trustedrouter.Au
 	return fallback
 }
 
-func hidesPublicRouteMetadata(authorization *trustedrouter.Authorization) bool {
-	return authorization != nil && authorization.HidePublicMetadata
-}
-
 // hidesUpstreamIdentity reports routes whose replies must not name what
 // serves them: private-proxy models (HidePublicMetadata) and custom models.
+// Every public redaction keys on it, so neither kind can be half hidden.
 func hidesUpstreamIdentity(authorization *trustedrouter.Authorization) bool {
-	return hidesPublicRouteMetadata(authorization) || (authorization != nil && authorization.CustomModel != nil)
+	return authorization != nil && (authorization.HidePublicMetadata || authorization.CustomModel != nil)
+}
+
+// hiddenRouteModel is the only model name a hidden route publishes: the
+// custom model's ID, the public response model, or the model the client
+// asked for. It never falls back to the model that served the request.
+func hiddenRouteModel(authorization *trustedrouter.Authorization) string {
+	if authorization == nil {
+		return ""
+	}
+	if authorization.CustomModel != nil {
+		if modelID := strings.TrimSpace(authorization.CustomModel.ID); modelID != "" {
+			return modelID
+		}
+	}
+	return authorizationResponseModel(strings.TrimSpace(authorization.RequestedModel), authorization)
 }
 
 func requestResponseModel(req *types.OpenAIChatRequest, fallback string) string {

@@ -122,7 +122,7 @@ func selectedRouteUsage(authorization *trustedrouter.Authorization, settlement *
 	// Custom models hide what serves them as private-proxy models do; their
 	// streams already omit this object (withChatRoutingMetadata).
 	if hidesUpstreamIdentity(authorization) {
-		selectedModel = authorizationResponseModel(selectedModel, authorization)
+		selectedModel = hiddenRouteModel(authorization)
 		selectedProvider = "trustedrouter"
 		selectedEndpoint = ""
 	}
@@ -189,8 +189,8 @@ func annotateSettlementOnlyUsage(
 	}
 	selectedModel := settlement.Model
 	selectedProvider := settlement.Provider
-	if hidesPublicRouteMetadata(authorization) {
-		selectedModel = authorizationResponseModel(selectedModel, authorization)
+	if hidesUpstreamIdentity(authorization) {
+		selectedModel = hiddenRouteModel(authorization)
 		selectedProvider = "trustedrouter"
 	}
 	if selectedModel != "" {
@@ -220,7 +220,7 @@ func annotateBatchSettlementOnlyUsage(
 }
 
 func publicGatewayRegion(authorization *trustedrouter.Authorization) string {
-	if authorization == nil || hidesPublicRouteMetadata(authorization) {
+	if authorization == nil || hidesUpstreamIdentity(authorization) {
 		return ""
 	}
 	return authorization.GatewayRegion
@@ -263,7 +263,7 @@ func openRouterRoutingMetadata(
 	selectedProviderInternal := selectedProvider
 	selectedEndpointInternal := selectedEndpoint
 	privateModelID := ""
-	if hidesPublicRouteMetadata(authorization) {
+	if hidesUpstreamIdentity(authorization) {
 		privateModelID = authorizationResponseModel(requested, authorization)
 	}
 	if authorization != nil && authorization.CustomModel != nil {
@@ -402,8 +402,8 @@ func decideTrustedRouterRouting(authorization *trustedrouter.Authorization, sett
 	}
 	// A native decision may wrap an upstream chat model, so missing provider
 	// metadata alone does not establish that TrustedRouter served it itself.
-	if hidesPublicRouteMetadata(authorization) {
-		selectedModel = authorizationResponseModel(selectedModel, authorization)
+	if hidesUpstreamIdentity(authorization) {
+		selectedModel = hiddenRouteModel(authorization)
 		selectedProvider = "trustedrouter"
 		selectedEndpoint = ""
 	}

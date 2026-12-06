@@ -2701,7 +2701,7 @@ func serveStreaming(
 		if !trGateway.AsyncSettlementNegotiated(authorization) {
 			terminalSettlement = nil
 		}
-		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesPublicRouteMetadata(authorization), terminalSettlement); writeErr == nil {
+		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesUpstreamIdentity(authorization), terminalSettlement); writeErr == nil {
 			// An explicit terminal SSE failure is a complete HTTP message,
 			// not a truncated successful stream. Preserve chunk framing only
 			// when the error and terminal event were both delivered.
@@ -3032,7 +3032,7 @@ func serveMessages(
 		if trEnabled && !settledBeforeTerminal {
 			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesPublicRouteMetadata(authorization)); writeErr == nil {
+		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesUpstreamIdentity(authorization)); writeErr == nil {
 			_ = chunkW.Complete()
 		}
 		return
