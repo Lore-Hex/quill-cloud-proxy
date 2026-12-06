@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -15,8 +16,11 @@ const bigInteger, bigIntegerRounded = "9007199254740993", "9007199254740992"
 // A hidden route that re-encodes an event keeps the digits of every number
 // in it, as a public route relays them: a tool's input in a block start or
 // in message_start's content, whether a provider field, an id line, a
-// repeated key, renumbering or CRLF framing is what makes it re-encode.
-// Settlement keeps the relay's own reading.
+// repeated key, renumbering or CRLF framing is what makes it re-encode;
+// and every event synthetic framing publishes, and the terminal event the
+// settlement hook emits, plain or renamed, where a public route's own
+// re-encoding rounds, as it always has. Settlement keeps the relay's own
+// reading.
 func TestRelayAnthropicStreamHiddenKeepsNumberDigits(t *testing.T) {
 	var reading map[string]any
 	if err := json.Unmarshal([]byte(`{"n":`+bigInteger+`}`), &reading); err != nil {
@@ -64,6 +68,52 @@ func TestRelayAnthropicStreamHiddenKeepsNumberDigits(t *testing.T) {
 				t.Fatalf("one-byte reads changed the hidden stream:\n%s", split)
 			}
 		})
+	}
+
+	terminal := `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":` + bigInteger + `}}`
+	// A block of three events, split by CRLF blank lines: an unreadable one
+	// holding an earlier terminal on one of its lines, the terminal the
+	// relay reads (its last data line that parses), and a readable event SSE
+	// names ping, whose data lines do not parse alone. The relay reads a
+	// message_delta that SSE renames.
+	renamedLast := "event: message_delta\ndata: " + strings.Replace(terminal, `"output_tokens":`+bigInteger, `"output_tokens":1`, 1) +
+		"\ndata: {\n\r\ndata: " + terminal + "\n\r\ndata: {\ndata: }\nevent:ping\n\n"
+	for name, tc := range map[string]struct {
+		stream string
+		hooked []bool // the runs whose hidden stream re-encodes every number
+	}{
+		"synthetic":                   {start("0", server) + stop("0") + canonicalEvent("message_delta", terminal) + hiddenTestStop, []bool{false, true}},
+		"hooked terminal":             {hiddenTestStart + canonicalEvent("message_delta", terminal) + hiddenTestStop, []bool{true}},
+		"hooked renamed terminal":     {hiddenTestStart + "event: message_delta\nevent:ping\ndata: " + terminal + "\n\n" + hiddenTestStop, []bool{true}},
+		"hooked renamed among events": {hiddenTestStart + renamedLast + hiddenTestStop, []bool{true}},
+	} {
+		for _, hooked := range tc.hooked {
+			t.Run(fmt.Sprintf("%s hook=%t", name, hooked), func(t *testing.T) {
+				relay := func(hide bool) (string, StreamResult) {
+					if !hooked {
+						return relayHidden(t, strings.NewReader(tc.stream), hide)
+					}
+					out, result, terminals := relayWithHook(t, tc.stream, hide)
+					if len(terminals) != 1 {
+						t.Fatalf("hide=%t: hook ran %d times", hide, len(terminals))
+					}
+					return out, result
+				}
+				public, publicResult := relay(false)
+				if !strings.Contains(public, bigIntegerRounded) {
+					t.Fatalf("public stream does not re-encode the number, so this proves nothing:\n%s", public)
+				}
+				hidden, hiddenResult := relay(true)
+				assertCanonicalSSE(t, hidden)
+				if !strings.Contains(hidden, `"output_tokens":`+bigInteger) || strings.Contains(hidden, bigIntegerRounded) {
+					t.Fatalf("hidden stream lost the digits:\n%s", hidden)
+				}
+				if strings.Contains(tc.stream, "1.5e3") && (!strings.Contains(hidden, `"n":`+bigInteger) || !strings.Contains(hidden, "1.5e3")) {
+					t.Fatalf("hidden stream rewrote a tool's input:\n%s", hidden)
+				}
+				assertSameSettlementOrNone(t, hiddenResult, publicResult)
+			})
+		}
 	}
 }
 
@@ -195,7 +245,7 @@ func TestHiddenRelayBlockMapsStayNilOnNormalStreams(t *testing.T) {
 		for _, block := range strings.Split(strings.TrimSuffix(stream, "\n\n"), "\n\n") {
 			raw := []byte(block)
 			name, data := parseSSEBlock(raw)
-			if _, _, err := h.block(raw, anthropicEventName(raw, name, data), data, false, true); err != nil {
+			if _, _, err := h.block(raw, anthropicEventName(raw, name, data), data, false, true, false); err != nil {
 				t.Fatal(err)
 			}
 		}

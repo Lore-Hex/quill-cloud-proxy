@@ -423,7 +423,9 @@ func TestNeutralAnthropicErrorStandardTypes(t *testing.T) {
 }
 
 // A hidden route's own work on a plain, canonical block with nothing to
-// remove allocates nothing: the block is relayed as received. This measures
+// remove, in a relayed stream, allocates nothing: the block is relayed as
+// received. (Synthetic framing and the settlement hook's emit re-encode the
+// event, and so read it again to keep its numbers' digits.) This measures
 // only that work, after the parse both routes share, so it is exact under
 // the race detector too; messages_alloc_norace_test.go measures whole
 // streams.
@@ -432,25 +434,23 @@ func TestHiddenRelayBlockAllocatesNothingForCanonicalBlocks(t *testing.T) {
 	for _, block := range blocks[2:] { // every frame after message_start
 		raw := []byte(block)
 		name, data := parseSSEBlock(raw)
-		for _, wantOut := range []bool{true, false} {
-			var out []byte
-			hidden := hiddenRelay{messageID: "msg_gateway", model: "private/proxy-model"}
-			allocs := testing.AllocsPerRun(100, func() {
-				var err error
-				if _, out, err = hidden.block(raw, name, data, false, wantOut); err != nil {
-					t.Fatal(err)
-				}
-			})
-			if allocs != 0 || wantOut && string(out) != block {
-				t.Fatalf("%s: %.1f allocations, relayed %q", name, allocs, out)
+		var out []byte
+		hidden := hiddenRelay{messageID: "msg_gateway", model: "private/proxy-model"}
+		allocs := testing.AllocsPerRun(100, func() {
+			var err error
+			if _, out, err = hidden.block(raw, name, data, false, true, false); err != nil {
+				t.Fatal(err)
 			}
+		})
+		if allocs != 0 || string(out) != block {
+			t.Fatalf("%s: %.1f allocations, relayed %q", name, allocs, out)
 		}
 	}
 	ping := []byte(blocks[0])
 	name, data := parseSSEBlock(ping)
 	hidden := hiddenRelay{messageID: "msg_gateway", model: "private/proxy-model"}
 	if allocs := testing.AllocsPerRun(100, func() {
-		_, _, _ = hidden.block(ping, name, data, false, true)
+		_, _, _ = hidden.block(ping, name, data, false, true, false)
 	}); allocs != 0 {
 		t.Fatalf("ping: %.1f allocations", allocs)
 	}

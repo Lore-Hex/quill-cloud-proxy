@@ -1,15 +1,15 @@
 package adapter
 
 import (
+	"bytes"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 	"testing"
 )
 
 // A server tool's error publishes one of that tool's documented codes, any
-// other code as unavailable, and never a provider's free-text diagnostic:
+// other code, an empty one included, as unavailable, and never a provider's
+// free-text diagnostic:
 // the text editor and tool search errors, whose message field is standard,
 // publish it as null, and the others drop it. A public route relays every
 // field as sent.
@@ -26,8 +26,11 @@ func TestRelayAnthropicStreamHiddenToolErrors(t *testing.T) {
 		{"text_editor_code_execution_tool_result", "text_editor_code_execution_tool_result_error", "file_not_found", true},
 		{"tool_search_tool_result", "tool_search_tool_result_error", "too_many_requests", true},
 	} {
-		for _, code := range []string{tc.documented, "bedrock_throttled"} {
+		for _, code := range []string{tc.documented, "bedrock_throttled", ""} {
 			name := tc.errorType + "/" + code
+			if code == "" {
+				name += "empty"
+			}
 			t.Run(name, func(t *testing.T) {
 				block := func(content string) string {
 					return `{"type":"content_block_start","index":0,"content_block":{"type":"` + tc.result + `","tool_use_id":"srvtoolu_01","content":` + content + `}}`
@@ -51,8 +54,9 @@ func TestRelayAnthropicStreamHiddenToolErrors(t *testing.T) {
 }
 
 // A hidden route publishes a block or delta only when it holds what its
-// type requires, each of a standard type: a delta's one value, a citation,
-// a tool result's content, a fetched page's document and the document's
+// type requires, each of a standard type: a delta's one value, or for a
+// compaction delta one of its two, a citation, a tool result's content, an
+// MCP tool result's included, a fetched page's document and the document's
 // source, a tool error's code. Otherwise it drops the event, and for a block
 // its later events, rather than publish a hollow envelope a typed client
 // rejects; a list keeps its other items. Each object dropped for a type no
@@ -81,18 +85,24 @@ func TestRelayAnthropicStreamHiddenDropsHollowEnvelopes(t *testing.T) {
 		unknown int
 		want    []string
 	}{
-		"unknown citation":        {delta(`{"type":"citations_delta","citation":{"type":"bedrock_location","trace":"bedrock-us-east-1"}}`), 1, afterDelta},
-		"no citation":             {delta(`{"type":"citations_delta"}`), 0, afterDelta},
-		"citation not an object":  {delta(`{"type":"citations_delta","citation":"bedrock-us-east-1"}`), 0, afterDelta},
-		"text not a string":       {delta(`{"type":"text_delta","text":{"region":"bedrock-us-east-1"}}`), 0, afterDelta},
-		"no text":                 {delta(`{"type":"text_delta"}`), 0, afterDelta},
-		"no partial json":         {delta(`{"type":"input_json_delta","bedrock":"x"}`), 0, afterDelta},
+		"unknown citation":       {delta(`{"type":"citations_delta","citation":{"type":"bedrock_location","trace":"bedrock-us-east-1"}}`), 1, afterDelta},
+		"no citation":            {delta(`{"type":"citations_delta"}`), 0, afterDelta},
+		"citation not an object": {delta(`{"type":"citations_delta","citation":"bedrock-us-east-1"}`), 0, afterDelta},
+		"text not a string":      {delta(`{"type":"text_delta","text":{"region":"bedrock-us-east-1"}}`), 0, afterDelta},
+		"no text":                {delta(`{"type":"text_delta"}`), 0, afterDelta},
+		"no partial json":        {delta(`{"type":"input_json_delta","bedrock":"x"}`), 0, afterDelta},
+		"no compaction part":     {delta(`{"type":"compaction_delta","bedrock":"x"}`), 0, afterDelta},
+		"compaction parts not strings": {
+			delta(`{"type":"compaction_delta","content":{"region":"bedrock-us-east-1"},"encrypted_content":5}`), 0, afterDelta,
+		},
 		"unknown fetched content": {fetched(`,"content":{"type":"bedrock_page","body":"bedrock-us-east-1"}`), 1, afterBlock},
 		"unknown document source": {fetched(`,"content":{"type":"document","source":{"type":"bedrock_s3","uri":"s3://bedrock-us-east-1"}}`), 1, afterBlock},
 		"no document source":      {fetched(`,"content":{"type":"document","title":"x"}`), 0, afterBlock},
 		"no fetched content":      {fetched(``), 0, afterBlock},
 		"unknown result content":  {block(`{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01","content":{"type":"bedrock_sandbox_result","host":"bedrock-us-east-1"}}`), 1, afterBlock},
 		"no result content":       {block(`{"type":"bash_code_execution_tool_result","tool_use_id":"srvtoolu_01"}`), 0, afterBlock},
+		"no mcp result content":   {block(`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_01","is_error":true}`), 0, afterBlock},
+		"mcp content an object":   {block(`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_01","content":{"region":"bedrock-us-east-1"}}`), 0, afterBlock},
 		"no error code":           {block(`{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_01","content":{"type":"tool_search_tool_result_error","error_message":"bedrock-us-east-1"}}`), 0, afterBlock},
 		"error code not a string": {block(`{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":{"type":"web_search_tool_result_error","error_code":429}}`), 0, afterBlock},
 		"unknown block":           {block(`{"type":"bedrock_guardrail","trace":"bedrock-us-east-1"}`), 1, afterBlock},
@@ -115,7 +125,7 @@ func TestRelayAnthropicStreamHiddenDropsHollowEnvelopes(t *testing.T) {
 			for _, block := range strings.Split(strings.TrimSuffix(stream, "\n\n"), "\n\n") {
 				raw := []byte(block)
 				name, data := parseSSEBlock(raw)
-				if _, _, err := h.block(raw, anthropicEventName(raw, name, data), data, false, true); err != nil {
+				if _, _, err := h.block(raw, anthropicEventName(raw, name, data), data, false, true, false); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -127,34 +137,26 @@ func TestRelayAnthropicStreamHiddenDropsHollowEnvelopes(t *testing.T) {
 }
 
 // The count of dropped unknown types is logged at most once a minute, with
-// nothing but the total, and a stream that drops none logs nothing.
+// nothing but the total, and a stream that drops none notes no count, so
+// logs nothing though a log is due.
 func TestNoteHiddenUnknownTypesLogsTotalOnly(t *testing.T) {
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderr, logged := os.Stderr, hiddenUnknownLogged.Load()
-	t.Cleanup(func() { os.Stderr = stderr; hiddenUnknownLogged.Store(logged) })
-	os.Stderr = writer
+	logged := hiddenUnknownLogged.Load()
+	t.Cleanup(func() { hiddenUnknownLogged.Store(logged) })
 	hiddenUnknownLogged.Store(0) // a log is due
 	before := hiddenUnknownTypes.Load()
 	relayHidden(t, strings.NewReader(leadingPingStream), true)
+	if hiddenUnknownLogged.Load() != 0 || hiddenUnknownTypes.Load() != before {
+		t.Fatalf("a stream that drops nothing noted a count: logged at %d, total %d", hiddenUnknownLogged.Load(), hiddenUnknownTypes.Load())
+	}
+	var out bytes.Buffer
 	hiddenUnknownLogged.Store(1000)
-	noteHiddenUnknownTypesAt(2, 1059) // within the minute: counted, not logged
-	noteHiddenUnknownTypesAt(3, 1060)
-	noteHiddenUnknownTypesAt(4, 1119)
-	noteHiddenUnknownTypesAt(5, 1120)
-	os.Stderr = stderr
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	out, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noteHiddenUnknownTypesAt(&out, 2, 1059) // within the minute: counted, not logged
+	noteHiddenUnknownTypesAt(&out, 3, 1060)
+	noteHiddenUnknownTypesAt(&out, 4, 1119)
+	noteHiddenUnknownTypesAt(&out, 5, 1120)
 	want := fmt.Sprintf("enclave.hidden_unknown_type_dropped total=%d\nenclave.hidden_unknown_type_dropped total=%d\n", before+5, before+14)
-	if string(out) != want || hiddenUnknownTypes.Load() != before+14 {
-		t.Fatalf("logged %q, want %q; total %d, want %d", out, want, hiddenUnknownTypes.Load(), before+14)
+	if out.String() != want || hiddenUnknownTypes.Load() != before+14 {
+		t.Fatalf("logged %q, want %q; total %d, want %d", out.String(), want, hiddenUnknownTypes.Load(), before+14)
 	}
 }
 

@@ -225,6 +225,8 @@ var standardBlocks = []string{
 	`{"type":"mcp_tool_use","id":"mcptoolu_01","name":"echo","server_name":"example","input":{"text":"hi"}}`,
 	`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_01","is_error":false,"content":[{"type":"text","text":"hi","citations":null}]}`,
 	`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_02","is_error":true,"content":"failed"}`,
+	`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_04","content":""}`,
+	`{"type":"mcp_tool_result","tool_use_id":"mcptoolu_05","content":[]}`,
 	`{"type":"container_upload","file_id":"file_03"}`,
 	// Newer standard fields and types.
 	`{"type":"compaction","content":"Summary of the earlier turns."}`,
@@ -256,11 +258,14 @@ func TestRelayAnthropicStreamHiddenStandardBlocksUnchanged(t *testing.T) {
 		`{"type":"citations_delta","citation":{"type":"web_search_result_location","cited_text":"d","url":"https://example.com","title":null,"encrypted_index":"enc"}}`,
 		`{"type":"citations_delta","citation":{"type":"page_location","cited_text":"b","document_index":1,"document_title":"T","start_page_number":1,"end_page_number":2,"file_id":"file_04"}}`,
 		`{"type":"compaction_delta","content":"Summary"}`,
+		`{"type":"compaction_delta","encrypted_content":"ZW5j"}`,
 		`{"type":"compaction_delta","content":null,"encrypted_content":null}`,
 	} {
 		body.WriteString(canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":`+delta+`}`))
 	}
 	body.WriteString(canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"output_tokens":5,"cache_creation":null,"server_tool_use":null}}`))
+	// An empty stop reason, which the relay reads as none.
+	body.WriteString(canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":""},"usage":{"output_tokens":6}}`))
 	body.WriteString(canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}`))
 	stream := hiddenTestStart + body.String() + hiddenTestStop
 	hidden := assertHiddenPublishes(t, "standard blocks", stream)
@@ -381,7 +386,8 @@ func assertSyntheticPublishes(t *testing.T, name, stream, knownOnly string) {
 
 // A hidden route tracks dropped blocks in the reading it publishes: the
 // events SSE reads from a relayed block, and in a synthetic stream the event
-// the relay read, which is all it re-encodes.
+// the relay read, which is all it re-encodes, unless no client can read the
+// block, when it publishes, and tracks, nothing of it.
 func TestRelayAnthropicStreamHiddenDropsFollowPublication(t *testing.T) {
 	unknownStart := `{"type":"content_block_start","index":1,"content_block":{"type":"bedrock_guardrail","trace":"bedrock-us-east-1"}}`
 	tail := canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"x"}}`) +
@@ -401,11 +407,11 @@ func TestRelayAnthropicStreamHiddenDropsFollowPublication(t *testing.T) {
 		`{"type":"content_block_stop","index":1}`,
 		`{"type":"message_stop"}`,
 	}, 1)
-	// No client can read this block's joined data, but a synthetic stream
-	// re-encodes the event the relay read: its block is dropped, and with it
-	// its later events.
+	// No client can read this block's joined data, so a synthetic stream
+	// publishes nothing of it, as if it were not there, though the relay
+	// reads an unknown block in one line.
 	repeated := "event: content_block_start\ndata: " + unknownStart + "\ndata: " + unknownStart + "\n\n" + tail
-	assertSyntheticDropsOnly(t, "repeated", repeated, strings.SplitN(tail, "\n\n", 3)[2])
+	assertSyntheticDropsOnly(t, "repeated", repeated, tail)
 	// A synthetic stream does not frame a block with no event line, but SSE
 	// names it by its type: its block is dropped, and with it its later
 	// events.
@@ -438,8 +444,10 @@ func assertHiddenEvents(t *testing.T, name, hidden string, want []string, skip i
 // A block whose data lines do not join into one JSON object is not an event
 // a client can read: a public route relays its bytes as sent, and a hidden
 // route publishes nothing of it, though the relay finds an object in one of
-// its lines. Settlement, and the event a settlement hook re-encodes, read
-// the block as the relay does, the same on both routes.
+// its lines, in a relayed or a synthetic stream, with or without the
+// settlement hook. Settlement, and the terminal hold, read the block as the
+// relay does, the same on both routes: the hook runs once on each, and a
+// public route emits the event the relay read.
 func TestRelayAnthropicStreamHiddenInvalidJoinedData(t *testing.T) {
 	twoDeltas := "event: content_block_delta\n" +
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}` + "\n" +
@@ -462,13 +470,37 @@ func TestRelayAnthropicStreamHiddenInvalidJoinedData(t *testing.T) {
 	if names, _ := sseEventsForTest(t, hidden); !reflect.DeepEqual(names, []string{"message_start", "message_stop"}) {
 		t.Fatalf("hidden events %v:\n%s", names, hidden)
 	}
-	hooked, hookedResult, terminals := relayWithHook(t, stream, true)
-	publicHooked, publicHookedResult, publicTerminals := relayWithHook(t, stream, false)
-	_, hookedPayloads := sseEventsForTest(t, hooked)
-	_, publicPayloads := sseEventsForTest(t, publicHooked)
-	if len(terminals) != 1 || len(publicTerminals) != 1 || len(hookedPayloads) != 3 || len(publicPayloads) != 3 ||
-		!reflect.DeepEqual(hookedPayloads[1], publicPayloads[1]) || getString(getMap(hookedPayloads[1], "delta"), "stop_reason") != "end_turn" {
-		t.Fatalf("hooked terminal differs:\nhidden\n%s\npublic\n%s", hooked, publicHooked)
+	synthetic := canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`) +
+		twoTerminals + hiddenTestStop
+	for name, tc := range map[string]struct {
+		stream string
+		want   []string // the hidden stream's events
+	}{
+		"relayed":          {stream, []string{"message_start", "message_stop"}},
+		"synthetic":        {synthetic, []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_stop"}},
+		"relayed at EOF":   {hiddenTestStart + twoTerminals, []string{"message_start", "message_stop"}},
+		"synthetic at EOF": {strings.TrimSuffix(synthetic, hiddenTestStop), []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_stop"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hidden, hiddenResult := relayHidden(t, strings.NewReader(tc.stream), true)
+			hooked, hookedResult, terminals := relayWithHook(t, tc.stream, true)
+			publicHooked, publicHookedResult, publicTerminals := relayWithHook(t, tc.stream, false)
+			_, publicResult := relayHidden(t, strings.NewReader(tc.stream), false)
+			for _, out := range []string{hidden, hooked} {
+				assertCanonicalSSE(t, out)
+				if names, _ := sseEventsForTest(t, out); !reflect.DeepEqual(names, tc.want) {
+					t.Fatalf("hidden events %v, want %v:\n%s", names, tc.want, out)
+				}
+			}
+			if len(terminals) != 1 || len(publicTerminals) != 1 || terminals[0].FinishReason != publicTerminals[0].FinishReason ||
+				!reflect.DeepEqual(terminals[0].Result, publicTerminals[0].Result) {
+				t.Fatalf("hook saw %+v hidden, %+v public", terminals, publicTerminals)
+			}
+			if !strings.Contains(publicHooked, `"stop_reason":"end_turn"`) || !strings.Contains(publicHooked, `"cost":0.5`) {
+				t.Fatalf("public hooked stream does not emit the event the relay read:\n%s", publicHooked)
+			}
+			assertSameSettlement(t, hiddenResult, publicResult)
+			assertSameSettlement(t, hookedResult, publicHookedResult)
+		})
 	}
-	assertSameSettlement(t, hookedResult, publicHookedResult)
 }

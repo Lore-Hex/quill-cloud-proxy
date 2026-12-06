@@ -54,6 +54,11 @@ func messagesSettleOracleStreams() map[string]string {
 	syntheticText := event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}`)
 	syntheticDelta := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":9,"output_tokens":3}}`
 	canonical := start + text + tool + delta + stop
+	// split is a message_delta of data after a data line no client can join
+	// with it: the relay reads data, and a client nothing.
+	split := func(data string) string {
+		return "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: " + data + "\n\n"
+	}
 	return map[string]string{
 		"canonical":            canonical,
 		"leading_ping":         event("ping", `{"type":"ping"}`) + canonical,
@@ -74,7 +79,9 @@ func messagesSettleOracleStreams() map[string]string {
 		"synthetic_unnamed":    syntheticText + unnamed(syntheticDelta) + unnamed(stopData),
 		"error_after_terminal": start + text + delta + event("error", `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`),
 		"renamed_terminal":     start + text + "event: message_delta\nevent:ping\ndata: " + deltaData + "\n\n" + stop,
-		"split_data":           start + text + "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: " + deltaData + "\n\n" + stop,
+		"split_data":           start + text + split(deltaData) + stop,
+		"split_data_eof":       start + text + split(deltaData),
+		"synthetic_split_data": syntheticText + split(syntheticDelta) + stop,
 		"crlf":                 strings.ReplaceAll(canonical, "\n", "\r\n"),
 		"repeated_keys":        start + text + event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"output_tokens":9}}`) + stop,
 		"unknown_block": start + event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"provider_trace","trace":"x"}}`) +

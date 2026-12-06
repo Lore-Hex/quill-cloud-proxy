@@ -511,19 +511,30 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	// writeTerminal writes the held terminal message_delta, through the
 	// settlement hook when there is one. The relay's own reading of the
 	// stream decides which event is terminal, never what a route publishes.
+	// A nil payload, a block no client can read on a hidden route, is
+	// published as nothing, though the hook still settles it.
 	writeTerminal := func(payload map[string]any) error {
-		emit := func() error { return writeEvent("message_delta", payload) }
+		emit := func() error {
+			if payload == nil {
+				return nil
+			}
+			return writeEvent("message_delta", payload)
+		}
 		if beforeTerminal == nil {
 			return emit()
 		}
 		// Translated and native providers may omit usage. Attach the map
 		// before the hook so settled cost is encoded by emit as well.
-		if getMap(payload, "usage") == nil {
-			payload["usage"] = map[string]any{}
+		usageFields := getMap(payload, "usage")
+		if usageFields == nil {
+			usageFields = map[string]any{}
+			if payload != nil {
+				payload["usage"] = usageFields
+			}
 		}
 		return beforeTerminal(StreamTerminal{
 			Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
-			UsageFields: getMap(payload, "usage"), FinishReason: finishReason, Emit: emit,
+			UsageFields: usageFields, FinishReason: finishReason, Emit: emit,
 		})
 	}
 	ensureStarted := func() error {
@@ -555,11 +566,12 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			"index": textIndex,
 		})
 	}
+	terminalHeld := false // a terminal message_delta awaits message_stop or EOF
 	var terminalDelta map[string]any
 	var terminalRaw string
 	hidden := hiddenRelay{messageID: messageID, model: model}
 	flushTerminal := func() error {
-		if terminalDelta == nil {
+		if !terminalHeld {
 			return nil
 		}
 		if passthrough && beforeTerminal == nil {
@@ -644,8 +656,11 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		var out []byte
 		wantOut := !modeChosen || passthrough
 		if options.HideUpstreamIdentity {
+			// Synthetic framing re-encodes every event it publishes, and the
+			// settlement hook's emit the terminal one.
+			reencode := !wantOut || terminal && beforeTerminal != nil
 			var err error
-			if pub, out, err = hidden.block(raw, eventName, dataJSON, rewritten, wantOut); err != nil {
+			if pub, out, err = hidden.block(raw, eventName, dataJSON, rewritten, wantOut, reencode); err != nil {
 				return StreamResult{}, err
 			}
 		} else if wantOut {
@@ -679,7 +694,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 					delta["stop_reason"] = normalizeAnthropicSSEStopReason(getString(delta, "stop_reason"))
 				}
 			}
-			terminalDelta, terminalRaw = pub, string(out)
+			terminalHeld, terminalDelta, terminalRaw = true, pub, string(out)
 			continue
 		}
 		if name == "message_stop" {
@@ -792,7 +807,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	if !sawUpstreamBytes {
 		return StreamResult{}, errEmptyUpstreamResponse
 	}
-	if terminalDelta != nil {
+	if terminalHeld {
 		if err := flushTerminal(); err != nil {
 			return StreamResult{}, err
 		}
@@ -900,41 +915,52 @@ type hiddenRelay struct {
 // read; a canonical one with nothing to remove is relayed as received,
 // without allocating. Any other block is read again by the SSE rules
 // (events), so no event it holds is lost or misnamed. Whatever is
-// re-encoded keeps the digits of every number its data holds.
-func (h *hiddenRelay) block(raw []byte, eventName string, dataJSON map[string]any, rewritten, wantOut bool) (map[string]any, []byte, error) {
+// re-encoded keeps the digits of every number its data holds: out, and pub
+// when reencode says the relay re-encodes it (synthetic framing, which
+// wants no out, or the settlement hook's emit).
+func (h *hiddenRelay) block(raw []byte, eventName string, dataJSON map[string]any, rewritten, wantOut, reencode bool) (map[string]any, []byte, error) {
 	if !plainSSEBlock(raw, eventName, dataJSON) {
-		return h.events(raw, eventName, dataJSON, rewritten, wantOut)
+		return h.events(raw, eventName, dataJSON, rewritten, wantOut, reencode)
 	}
 	changed, keep := h.hide(eventName, dataJSON, true, wantOut)
 	switch {
 	case !keep:
 		return nil, nil, nil
+	case !hiddenEventPublished(eventName):
+		return dataJSON, nil, nil // neither relayed nor re-encoded
 	case !wantOut:
-		return dataJSON, nil, nil
-	}
-	if !hiddenEventPublished(eventName) {
-		return dataJSON, nil, nil
+		return h.lossless(plainSSEData(raw), eventName, dataJSON), nil, nil
 	}
 	data, canonical := canonicalSSEData(raw, eventName)
 	if canonical && eventName != "error" && !rewritten && !changed && uniqueJSONKeys(data, dataJSON) {
+		if reencode {
+			return h.lossless(data, eventName, dataJSON), raw, nil
+		}
 		return dataJSON, raw, nil
 	}
 	if !canonical {
 		data = plainSSEData(raw)
 	}
-	pub := dataJSON
-	if lossless := losslessObject(data); lossless != nil {
-		// The same redaction, on a reading that keeps each number's digits,
-		// with the index hide gave the event.
-		h.hide(eventName, lossless, false, false)
-		if index, ok := dataJSON["index"]; ok {
-			lossless["index"] = index
-		}
-		pub = lossless
-	}
+	pub := h.lossless(data, eventName, dataJSON)
 	published, _ := hiddenEventPayload(eventName, pub)
 	out, err := canonicalSSEBlock(eventName, published)
 	return pub, out, err
+}
+
+// lossless is the event data holds, the JSON text the relay read as
+// dataJSON, read again keeping each number's digits and given the same
+// redaction, with the index hide gave dataJSON; dataJSON when data is not
+// one JSON object.
+func (h *hiddenRelay) lossless(data []byte, eventName string, dataJSON map[string]any) map[string]any {
+	lossless := losslessObject(data)
+	if lossless == nil {
+		return dataJSON
+	}
+	h.hide(eventName, lossless, false, false)
+	if index, ok := dataJSON["index"]; ok {
+		lossless["index"] = index
+	}
+	return lossless
 }
 
 // plainSSEData is the value of a plain block's one data line.
@@ -1142,9 +1168,11 @@ func hiddenEventPublished(eventName string) bool {
 // object is not published, though the relay's reading may find one in a
 // single line. When the relay rewrote the block, these are the events of
 // the block a public route relays (replaceSSEData). pub is the block's last
-// event when its data is one JSON object and SSE gives it the name the relay
-// read, else the event as the relay read it, redacted.
-func (h *hiddenRelay) events(raw []byte, eventName string, dataJSON map[string]any, rewritten, wantOut bool) (map[string]any, []byte, error) {
+// event: when SSE gives it the name the relay read, as SSE reads it; when
+// its data lines do not join into one JSON object, nothing, as no client
+// reads it; else (an event renamed) the event as the relay read it,
+// redacted, keeping its numbers' digits when reencode is set.
+func (h *hiddenRelay) events(raw []byte, eventName string, dataJSON map[string]any, rewritten, wantOut, reencode bool) (map[string]any, []byte, error) {
 	src := raw
 	if rewritten {
 		var err error
@@ -1155,7 +1183,8 @@ func (h *hiddenRelay) events(raw []byte, eventName string, dataJSON map[string]a
 	events := sseEvents(src)
 	var out []byte
 	var last map[string]any
-	lastNamed := false // the last event is one JSON object, named eventName
+	lastNamed := false  // the last event is one JSON object, named eventName
+	unreadable := false // the last event is not one JSON object
 	for i, event := range events {
 		isLast := i == len(events)-1
 		if !wantOut && !isLast {
@@ -1163,6 +1192,7 @@ func (h *hiddenRelay) events(raw []byte, eventName string, dataJSON map[string]a
 		}
 		payload := event.payload()
 		if payload == nil {
+			unreadable = isLast
 			continue
 		}
 		name := event.name
@@ -1193,17 +1223,34 @@ func (h *hiddenRelay) events(raw []byte, eventName string, dataJSON map[string]a
 		}
 		out = append(out, block...)
 	}
-	if lastNamed {
+	switch {
+	case lastNamed:
 		return last, out, nil
+	case unreadable:
+		return nil, out, nil
 	}
 	pub := dataJSON
 	if _, keep := h.hide(eventName, pub, !wantOut, false); !keep {
 		pub = nil
+	} else if reencode {
+		pub = h.lossless(relaySSEData(raw), eventName, dataJSON)
 	}
 	if eventName == "error" {
 		pub = neutralAnthropicError(dataJSON)
 	}
 	return pub, out, nil
+}
+
+// relaySSEData is the data line parseSSEBlock reads a block's payload from:
+// the last "data: " line, read by LF line ends, that holds a JSON object.
+func relaySSEData(block []byte) []byte {
+	var data []byte
+	for _, line := range bytes.Split(block, []byte("\n")) {
+		if value, ok := bytes.CutPrefix(bytes.TrimRight(line, "\r"), []byte("data: ")); ok && losslessObject(value) != nil {
+			data = value
+		}
+	}
+	return data
 }
 
 // sseEvent is one event of a block read by the SSE rules.
@@ -1379,14 +1426,16 @@ var (
 	}
 	hiddenMessageDeltaFields = hiddenObject{"stop_reason": hiddenStopReason, "stop_sequence": hiddenStringOrNull}
 	// hiddenStopReason is a stop reason: one the Messages API defines, as
-	// sent; another provider's word for one of them, as that one; and any
-	// other, as end_turn, which is how settlement reads it (mapStopReason).
+	// sent; another provider's word for one of them, as that one; an empty
+	// one, which the relay reads as none, as sent; and any other, as
+	// end_turn, which is how settlement reads it (mapStopReason).
 	hiddenStopReason = hiddenField{kind: kindString | kindNull, fallback: "end_turn", values: map[string]string{
 		"end_turn": "end_turn", "max_tokens": "max_tokens", "stop_sequence": "stop_sequence", "tool_use": "tool_use",
 		"pause_turn": "pause_turn", "refusal": "refusal", "model_context_window_exceeded": "model_context_window_exceeded",
 		"compaction": "compaction",
 		// Other providers' words for those.
 		"length": "max_tokens", "content_filter": "refusal", "guardrail_intervened": "refusal",
+		"": "",
 	}}
 	// usage.inference_geo and other provider-only usage keys locate or name
 	// the provider; token counts, cache detail and the tier stay.
@@ -1414,7 +1463,7 @@ var (
 		"server_tool_use": {"id": hiddenString, "name": hiddenString, "input": hiddenFreeObject, "caller": hiddenCaller},
 		"mcp_tool_use":    {"id": hiddenString, "name": hiddenString, "server_name": hiddenString, "input": hiddenFreeObject},
 		"mcp_tool_result": {"tool_use_id": hiddenString, "is_error": hiddenBool,
-			"content": {kind: kindString | kindArray, of: hiddenUnion{"text": hiddenTextFields, "image": hiddenImageFields}}},
+			"content": {kind: kindString | kindArray, of: hiddenUnion{"text": hiddenTextFields, "image": hiddenImageFields}, required: true}},
 		"container_upload":                       {"file_id": hiddenString},
 		"compaction":                             {"content": hiddenStringOrNull, "encrypted_content": hiddenStringOrNull, "signature": hiddenStringOrNull},
 		"web_search_tool_result":                 hiddenToolResult(kindObject|kindArray, hiddenWebSearchContent, true),
@@ -1425,14 +1474,15 @@ var (
 		"tool_search_tool_result":                hiddenToolResult(kindObject, hiddenToolSearchContent, false),
 	}
 	// hiddenDeltaTypes are the Messages API's content block delta types,
-	// with the beta compaction delta.
+	// with the beta compaction delta, which carries one or both of its
+	// parts.
 	hiddenDeltaTypes = hiddenUnion{
 		"text_delta":       {"text": hiddenRequiredString},
 		"thinking_delta":   {"thinking": hiddenRequiredString},
 		"signature_delta":  {"signature": hiddenRequiredString},
 		"input_json_delta": {"partial_json": hiddenRequiredString},
 		"citations_delta":  {"citation": {kind: kindObject, of: hiddenCitationTypes, required: true}},
-		"compaction_delta": {"content": hiddenStringOrNull, "encrypted_content": hiddenStringOrNull},
+		"compaction_delta": {"content": hiddenCompactionPart, "encrypted_content": hiddenCompactionPart},
 	}
 	hiddenTextFields  = hiddenObject{"text": hiddenString, "citations": {kind: kindArray | kindNull, of: hiddenCitationTypes}}
 	hiddenImageFields = hiddenObject{"source": {kind: kindObject, required: true, of: hiddenUnion{
@@ -1499,6 +1549,7 @@ var (
 	hiddenStringOrNull   = hiddenField{kind: kindString | kindNull}
 	hiddenFreeObject     = hiddenField{kind: kindObject} // a tool's input, kept as sent
 	hiddenObjectOrNull   = hiddenField{kind: kindObject | kindNull}
+	hiddenCompactionPart = hiddenField{kind: kindString | kindNull, anyOf: true}
 )
 
 // hiddenToolResult is a server tool result block: the tool_use_id it
@@ -1581,15 +1632,17 @@ func (k hiddenKind) holds(v any) bool {
 // or, with fields, is filtered to those; a list keeps only such objects, or
 // values of kind items; an object or list with none of these (a tool's
 // input) is kept as sent. A string with values is published as values has
-// it, any other non-empty one as fallback; a neutral one, a free-text
-// diagnostic, as null. An object without a required field it allows, or
-// with one of no type the field's union has, is not published.
+// it, any other as fallback; a neutral one, a free-text diagnostic, as
+// null. An object without a required field it allows, or with one of no
+// type the field's union has, or that allows anyOf fields and holds none,
+// is not published.
 type hiddenField struct {
 	kind     hiddenKind
 	of       hiddenUnion
 	fields   hiddenObject
 	items    hiddenKind
 	required bool
+	anyOf    bool
 	values   map[string]string
 	fallback string
 	neutral  bool
@@ -1612,13 +1665,14 @@ var (
 
 // noteHiddenUnknownTypes adds n to hiddenUnknownTypes, logging the total at
 // most once a minute.
-func noteHiddenUnknownTypes(n int) { noteHiddenUnknownTypesAt(n, time.Now().Unix()) }
+func noteHiddenUnknownTypes(n int) { noteHiddenUnknownTypesAt(os.Stderr, n, time.Now().Unix()) }
 
-// noteHiddenUnknownTypesAt is noteHiddenUnknownTypes at now, in Unix seconds.
-func noteHiddenUnknownTypesAt(n int, now int64) {
+// noteHiddenUnknownTypesAt is noteHiddenUnknownTypes at now, in Unix
+// seconds, logging to log.
+func noteHiddenUnknownTypesAt(log io.Writer, n int, now int64) {
 	total := hiddenUnknownTypes.Add(uint64(n))
 	if last := hiddenUnknownLogged.Load(); now-last >= 60 && hiddenUnknownLogged.CompareAndSwap(last, now) {
-		fmt.Fprintf(os.Stderr, "enclave.hidden_unknown_type_dropped total=%d\n", total)
+		fmt.Fprintf(log, "enclave.hidden_unknown_type_dropped total=%d\n", total)
 	}
 }
 
@@ -1677,14 +1731,20 @@ func keepFields(m map[string]any, allowed hiddenObject, unknown *int) (changed, 
 	return changed, hasRequired(m, allowed)
 }
 
-// hasRequired reports whether m holds every field allowed requires.
+// hasRequired reports whether m holds every field allowed requires, and
+// one of its anyOf fields when it has any.
 func hasRequired(m map[string]any, allowed hiddenObject) bool {
+	anyOf, held := false, false
 	for key, field := range allowed {
-		if _, ok := m[key]; field.required && !ok {
+		_, ok := m[key]
+		if field.required && !ok {
 			return false
 		}
+		if field.anyOf {
+			anyOf, held = true, held || ok
+		}
 	}
-	return true
+	return !anyOf || held
 }
 
 // keepTyped filters m to the fields of its type in types, reporting whether
@@ -1760,7 +1820,7 @@ func (f hiddenField) keepString(m map[string]any, key, value string) bool {
 	case f.neutral:
 		m[key] = nil
 		return true
-	case f.values == nil || value == "":
+	case f.values == nil:
 		return false
 	}
 	published, standard := f.values[value]
