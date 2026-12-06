@@ -1657,6 +1657,11 @@ class TodaysCopyTests(NoHandover):
 # The callers that run the copy after a reconcile pass ---------------------------
 
 ROOT = Path(__file__).resolve().parents[1]
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too (check_fresh_environments). Empty outside a run.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
+         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
 STUB = '#!/bin/bash\necho "$(basename "$0") $*" >> "${COMMAND_LOG}"\n'
 UV_STUB = STUB + 'case "$*" in *" --apply"*) exit "${RECONCILE_STATUS:-0}" ;; esac\nexit 0\n'
 PYTHON_STUB = STUB + ('case "$*" in *--withdrawal-only*) exit "${WITHDRAWAL_STATUS:-0}" ;;\n'
@@ -1693,7 +1698,7 @@ def run_step(script: str, **env: str) -> tuple[int, list[str], str]:
         # From the repository root, as the runner is: steps source the
         # shared library by a relative path.
         done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
-                              cwd=ROOT, env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log),
+                              cwd=ROOT, env={**WATCH, "PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log),
                                              "REGION": "us-east4", "GITHUB_RUN_ID": "7", **env},
                               capture_output=True, text=True, timeout=60)
         commands = log.read_text().splitlines() if log.exists() else []
@@ -1884,7 +1889,7 @@ class CallerTests(unittest.TestCase):
                 (folder / name).chmod(0o755)
             log = folder / "commands.log"
             done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
-                                  cwd=ROOT, env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log),
+                                  cwd=ROOT, env={**WATCH, "PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log),
                                                  "RUNNER_TEMP": directory},
                                   capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -1923,7 +1928,8 @@ class CallerTests(unittest.TestCase):
                 with self.subTest(named=named):
                     done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c",
                                            "source tools/enclave-rollout-drain-lib.sh\nend_pass_handover\n"],
-                                          cwd=ROOT, env={"PATH": "/usr/bin:/bin", "QUILL_MEMBERSHIP_FILE": named},
+                                          cwd=ROOT, env={**WATCH, "PATH": "/usr/bin:/bin",
+                                                         "QUILL_MEMBERSHIP_FILE": named},
                                           capture_output=True, text=True, timeout=30)
                     self.assertEqual(done.returncode, 0, done.stderr)
                     if kept is None:
@@ -1951,7 +1957,7 @@ class CallerTests(unittest.TestCase):
                 done = subprocess.run([bash, "--noprofile", "--norc", "-c",
                                        "set -euo pipefail\nsource tools/enclave-rollout-drain-lib.sh\n"
                                        "end_pass_handover\necho returned\n"],
-                                      cwd=ROOT, env={"PATH": "/usr/bin:/bin"},
+                                      cwd=ROOT, env={**WATCH, "PATH": "/usr/bin:/bin"},
                                       capture_output=True, text=True, timeout=30)
                 self.assertEqual((done.returncode, done.stdout), (0, "returned\n"), done.stderr)
                 self.assertIn("::warning::QUILL_MEMBERSHIP_FILE is not a handover new_pass_handover made; "
@@ -1972,7 +1978,7 @@ class CallerTests(unittest.TestCase):
                 done = subprocess.run([bash, "--noprofile", "--norc", "-c",
                                        f"set -euo pipefail\nsource {ROOT}/tools/enclave-rollout-drain-lib.sh\n"
                                        "end_pass_handover\n"],
-                                      cwd=directory, env={"PATH": "/usr/bin:/bin", "QUILL_MEMBERSHIP_FILE":
+                                      cwd=directory, env={**WATCH, "PATH": "/usr/bin:/bin", "QUILL_MEMBERSHIP_FILE":
                                                           "-x/quill-handover-a1B2c3/handover.json"},
                                       capture_output=True, text=True, timeout=30)
                 self.assertEqual(done.returncode, 0, done.stderr)

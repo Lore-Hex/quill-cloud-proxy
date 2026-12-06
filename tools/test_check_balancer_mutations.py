@@ -31,11 +31,22 @@ A mutant is killed only by a test that fails on what it changed (round 11):
 one whose code cannot run as written (a name it uses is not defined, a call
 that does not fit its function, even where the code catches what that
 raises, or a command not found) is build-broken (MutantsThatCannotRun).
+
+And a value is handed once (round 12): one value in place of one good
+value is one shape handed, whatever the shapes it equals and the parameter
+it is in, and a shape's value is as it is, never stripped. An error is new
+where the untouched copy did not raise it at that place (file and line),
+whatever it raised elsewhere; a builtin's call that does not fit is one too;
+and the watch goes where the tests go: into processes started from nothing,
+`python3 -c` programs, copies in a folder of a test's own, and in front of
+any other sitecustomize.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -262,6 +273,54 @@ class StrictReaderTests(unittest.TestCase):
                 reader.bare(answer["name"])
         self.assertEqual(reader.bare("a"), "a")
 
+    def test_constant_blank_good_is_the_value(self):
+        # Round 12: test_constant_blank_every_shape_text, with the good call
+        # holding the good value in the prefix too.
+        for label, _answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.labelled("handcrafted", "")
+        self.assertEqual(reader.labelled("a", "a"), "aa")
+
+    def test_constant_blank_good_elsewhere(self):
+        # Round 12: the shapes of another good answer, whose value the good
+        # call holds in the prefix.
+        for label, _answer in value_shapes({"name": "x"}):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.labelled("handcrafted", "")
+        self.assertEqual(reader.labelled("a", "x"), "xa")
+
+    def test_bare_constant_empty_of_two(self):
+        # Round 12: "" in every subtest, each the empty shape of one of two
+        # fields with the same good value: one value, in place of one.
+        for label, _answer in value_shapes({"name": "a", "zone": "a"}):
+            if label.endswith(" empty"):
+                with self.subTest(answer=label), self.assertRaises(ValueError):
+                    reader.bare("")
+        self.assertEqual(reader.bare("a"), "a")
+
+    def test_bare_swept_of_two(self):
+        for label, answer in value_shapes({"name": "a", "zone": "a"}):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.bare(answer["zone" if label.startswith("zone") else "name"])
+        self.assertEqual(reader.bare("a"), "a")
+
+    def test_bare_constant_empty(self):
+        # Round 12: the reader's one argument, "" in every subtest: the
+        # empty shape's value, and the blank one's stripped.
+        for label, _answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.bare("")
+        self.assertEqual(reader.bare("a"), "a")
+
+    def test_constant_empty_of_two_quoted(self):
+        # Round 12: "" in both parameters in every subtest, over the shapes
+        # of two quoted values, the good call holding each unquoted: a
+        # blank value stripped and unquoted is "" in place of each.
+        for label, _answer in value_shapes({"name": '"a"', "zone": '"x"'}):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.labelled("", "")
+        self.assertEqual(reader.labelled("a", "x"), "xa")
+
 
 class OtherTests(unittest.TestCase):
     def test_text(self):
@@ -368,6 +427,26 @@ class SweptMeansRun(unittest.TestCase):
         # once a shape however often it is made.
         self.assertEqual(self.problems(BARE, "shapes", "StrictReaderTests.test_bare_swept"), [])
         self.assertEqual(self.problems(BARE, "shapes", "StrictReaderTests.test_bare_swept_twice"), [])
+
+    def test_one_value_handed_for_every_shape_is_one_shape_handed(self) -> None:
+        # Round 12: a constant that equals a value of every text shape (the
+        # empty one's, and the blank one's stripped), in a parameter that
+        # holds the good value on the good call, or in the reader's one
+        # argument. Before, each shape it equalled was a shape handed.
+        for reader, test in ((LABELLED, "test_constant_blank_good_is_the_value"),
+                             (LABELLED, "test_constant_blank_good_elsewhere"), (BARE, "test_bare_constant_empty"),
+                             (BARE, "test_bare_constant_empty_of_two")):
+            with self.subTest(test=test):
+                self.assert_refused(self.problems(reader, "shapes", f"StrictReaderTests.{test}"), "two at least (")
+        # Two values, each in place of the good one, are two shapes handed.
+        self.assertEqual(self.problems(BARE, "shapes", "StrictReaderTests.test_bare_swept_of_two"), [])
+
+    def test_a_value_shape_is_handed_as_it_is_never_stripped(self) -> None:
+        # Round 12: a blank value stripped is the empty one, which is another
+        # shape's: "" is no shape's value but the empty ones', and those are
+        # in place of the quoted values, which the good call never held.
+        self.assert_refused(self.problems(LABELLED, "shapes", "StrictReaderTests.test_constant_empty_of_two_quoted"),
+                            "two at least (")
 
     def test_a_test_that_never_calls_the_reader_does_not_sweep_it(self) -> None:
         self.assert_refused(self.problems(MARKER, "shapes", "StrictReaderTests.test_swept",
@@ -509,9 +588,15 @@ def scaled(values):
     return helper.times(total(values), 2)
 
 
+def shifted(values):
+    offset = 1
+    counted = total(values)
+    return counted + offset
+
+
 def probed():
     try:
-        undefined_on_purpose  # noqa: F821 - a NameError its own code catches
+        offset  # noqa: F821 - shifted()'s name, a NameError its own code catches
     except NameError:
         return True
 """
@@ -522,9 +607,17 @@ def times(value, factor):
 """
 
 MODULE_TESTS = """
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import mod
+
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
+         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
 
 
 class ModTests(unittest.TestCase):
@@ -538,6 +631,28 @@ class ModTests(unittest.TestCase):
     def test_scaled(self):
         self.assertEqual(mod.scaled([1, 2]), 6)
 
+    def test_shifted(self):
+        self.assertEqual(mod.shifted([1, 2]), 4)
+
+    def test_total_in_a_process_of_its_own(self):
+        # Started with an environment made from nothing, as the gates' own
+        # harnesses start what they test, the watch carried in.
+        done = subprocess.run([sys.executable, "-c", "import mod; print(mod.total([1, 2]))"],
+                              cwd=os.path.dirname(os.path.abspath(__file__)),
+                              env={**WATCH, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        self.assertEqual(done.stdout, "3\\n", done.stderr)
+
+    def test_total_copied_into_a_folder_of_its_own(self):
+        # As deploy_mig_command runs the balancer module: a copy of it, in a
+        # temporary folder the test makes.
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("mod.py", "helper.py"):
+                shutil.copyfile(os.path.join(here, name), os.path.join(folder, name))
+            done = subprocess.run([sys.executable, "-c", "import mod; print(mod.total([2, 2]))"], cwd=folder,
+                                  env={**WATCH, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        self.assertEqual(done.stdout, "4\\n", done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -547,6 +662,28 @@ SCRIPT = """#!/bin/bash
 set -euo pipefail
 double() { echo $(( $1 * 2 )); }
 [ "$(double 3)" = 6 ] || { echo "wrong"; exit 1; }
+echo ok
+"""
+
+# A script with a Python program of its own (python3 -c, as deploy-gcp-mig.sh
+# reads a group), and one whose Python runs isolated, where no watch runs.
+COUNTING = """#!/bin/bash
+set -euo pipefail
+n="$(python3 -c '
+import sys
+def count(text):
+    try:
+        return len(text.split())
+    except Exception:
+        return 0
+print(count(sys.argv[1]))
+' "a b c")"
+[ "$n" = 3 ] || { echo "wrong: $n"; exit 1; }
+echo ok
+"""
+ISOLATED = """#!/bin/bash
+set -euo pipefail
+[ "$(python3 -I -c 'import json; print(json.dumps(1))')" = 1 ] || exit 1
 echo ok
 """
 
@@ -567,6 +704,8 @@ class MutantsThatCannotRun(unittest.TestCase):
         (tools / "helper.py").write_text(HELPER)
         (tools / "test_mod.py").write_text(MODULE_TESTS)
         (tools / "double.sh").write_text(SCRIPT)
+        (tools / "counting.sh").write_text(COUNTING)
+        (tools / "isolated.sh").write_text(ISOLATED)
         self.scratch = {"TMPDIR": self.root / "tmp", "RUNNER_TEMP": self.root / "runner-temp"}
         for folder in self.scratch.values():
             folder.mkdir()
@@ -574,6 +713,12 @@ class MutantsThatCannotRun(unittest.TestCase):
         # on its path: run_gate must put its own there.
         saved = {key: os.environ.pop(key) for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH") if key in os.environ}
         self.addCleanup(os.environ.update, saved)
+        # The scripts' python3 is this interpreter (3.12 or later).
+        found = self.root / "bin"
+        found.mkdir()
+        (found / "python3").symlink_to(sys.executable)
+        self.addCleanup(os.environ.__setitem__, "PATH", os.environ["PATH"])
+        os.environ["PATH"] = f"{found}{os.pathsep}{os.environ['PATH']}"
 
     def verdict(self, test: str, relative: str, old: str, new: str) -> dict:
         path = self.copy / relative
@@ -583,7 +728,8 @@ class MutantsThatCannotRun(unittest.TestCase):
         self.assertEqual(original.count(old), 1)
         path.write_text(original.replace(old, new))
         try:
-            return checker.judged(checker.run_gate(self.copy, test, self.scratch, self.root / "watch"), baseline)
+            return checker.judged(checker.run_gate(self.copy, test, self.scratch, self.root / "watch"), baseline,
+                                  checker.change_of(original, old, new, relative))
         finally:
             path.write_text(original)
 
@@ -593,7 +739,8 @@ class MutantsThatCannotRun(unittest.TestCase):
         verdict = self.verdict("tools/test_mod.py:ModTests.test_total", "tools/mod.py",
                                "        return sum(values)\n", "        return sum(valuez)\n")
         self.assertEqual(verdict["result"], "build-broken", verdict)
-        self.assertEqual(verdict["unrunnable"], ["NameError: name 'valuez' is not defined"])
+        line = MODULE.splitlines().index("        return sum(values)") + 1
+        self.assertEqual(verdict["unrunnable"], [f"NameError: name 'valuez' is not defined (tools/mod.py:{line})"])
 
     def test_a_call_that_does_not_fit_its_function_is_build_broken(self) -> None:
         verdict = self.verdict("tools/test_mod.py:ModTests.test_scaled", "tools/mod.py",
@@ -622,12 +769,168 @@ class MutantsThatCannotRun(unittest.TestCase):
         verdict = self.verdict("tools/double.sh", "tools/double.sh", "$(( $1 * 2 ))", "$(( $1 * 3 ))")
         self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "its exit status", []))
 
+    def test_a_name_the_untouched_copy_leaves_undefined_elsewhere_is_build_broken_where_it_is_new(self) -> None:
+        # Round 12: probed() raises the same NameError on every run, at its
+        # own line. Before, only the error's text was compared.
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_total", "tools/mod.py",
+                               "        return sum(values)\n", "        return sum(offset)\n")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        line = MODULE.splitlines().index("        return sum(values)") + 1
+        self.assertEqual(verdict["unrunnable"],
+                         [f"NameError: name 'offset' is not defined (tools/mod.py:{line})"])
+
+    def test_a_name_left_undefined_below_the_change_is_build_broken_where_the_untouched_copy_raises_it_elsewhere(
+            self) -> None:
+        # Round 12: the change renames shifted()'s local, and the NameError
+        # comes two lines below it, out of the change, with the text of the
+        # one probed() raises on every run at its own line.
+        verdict = self.verdict("tools/test_mod.py:ModTests", "tools/mod.py", "    offset = 1\n", "    offsets = 1\n")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        line = MODULE.splitlines().index("    return counted + offset") + 1
+        self.assertEqual(verdict["unrunnable"], [f"NameError: name 'offset' is not defined (tools/mod.py:{line})"])
+
+    def test_a_mutant_that_moves_lines_is_held_to_what_was_raised_where_the_lines_were(self) -> None:
+        # probed()'s NameError, below the change, is a line further down or
+        # up: the same place, raised by the untouched copy too.
+        verdict = self.verdict("tools/test_mod.py:ModTests", "tools/mod.py", "        return sum(values)\n",
+                               "        values = list(values)\n        return sum(values) + 1\n")
+        self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "an assertion", []))
+        verdict = self.verdict("tools/test_mod.py:ModTests", "tools/mod.py", "def parse(text):\n    return int(text)\n",
+                               "def parse(text): return int(text) + 1\n")
+        self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "an assertion", []))
+
+    def test_a_builtin_called_with_arguments_that_do_not_fit_is_build_broken(self) -> None:
+        # Round 12: the TypeErrors of a builtin's own arity, caught by
+        # total() as those of a def are.
+        for new in ("len()", "len(values, 2)", "isinstance(values)", "{}.get()", "(1).bit_length(2)"):
+            with self.subTest(call=new):
+                verdict = self.verdict("tools/test_mod.py:ModTests.test_total", "tools/mod.py",
+                                       "        return sum(values)\n", f"        return {new}\n")
+                self.assertEqual(verdict["result"], "build-broken", verdict)
+                self.assertEqual(len(verdict["unrunnable"]), 1, verdict)
+                self.assertTrue(verdict["unrunnable"][0].startswith("TypeError: "), verdict)
+
+    def test_every_message_of_a_call_that_does_not_fit_is_one(self) -> None:
+        # What this interpreter says for each, read as it says it.
+        calls = (lambda: len(), lambda: len(1, 2), lambda: isinstance(1), lambda: {}.get(),  # noqa: PLC1802
+                 lambda: (1).bit_length(2), lambda: len(obj=1), lambda: divmod(1), lambda: "x".split(1, 2, 3),
+                 lambda: MODULE.count(), lambda: (lambda a: a)(), lambda: (lambda a: a)(1, 2),
+                 lambda: (lambda a: a)(b=1), lambda: (lambda a, /: a)(a=1), lambda: (lambda *, a: a)(1))
+        for call in calls:
+            try:
+                call()
+            except TypeError as exc:
+                with self.subTest(message=str(exc)):
+                    self.assertRegex(str(exc), checker._UNFIT_CALL)
+            else:
+                self.fail("no TypeError")
+        # A value of the wrong kind is no call that does not fit.
+        for call in (lambda: len(5), lambda: sum(["a"]), lambda: int(None), lambda: "a" + 1, lambda: object()()):
+            try:
+                call()
+            except TypeError as exc:
+                with self.subTest(message=str(exc)):
+                    self.assertNotRegex(str(exc), checker._UNFIT_CALL)
+
+    def test_a_process_a_test_starts_from_nothing_is_watched(self) -> None:
+        # The test carries the watch into its own environment (WATCH), as
+        # each gate does (check_fresh_environments).
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_total_in_a_process_of_its_own", "tools/mod.py",
+                               "        return sum(values)\n", "        return sum(valuez)\n")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        self.assertIn("NameError: name 'valuez' is not defined (tools/mod.py:", verdict["unrunnable"][0])
+
+    def test_a_file_a_test_copies_into_a_folder_of_its_own_is_watched_where_it_came_from(self) -> None:
+        # Round 12: test_balancer_off_is_today runs the balancer module from
+        # a copy beside the script it tests. Before, that was never watched.
+        verdict = self.verdict("tools/test_mod.py:ModTests.test_total_copied_into_a_folder_of_its_own",
+                               "tools/mod.py", "        return sum(values)\n", "        return sum(valuez)\n")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        line = MODULE.splitlines().index("        return sum(values)") + 1
+        self.assertEqual(verdict["unrunnable"], [f"NameError: name 'valuez' is not defined (tools/mod.py:{line})"])
+
+    def test_a_python_program_of_a_script_is_watched_at_its_line_in_the_script(self) -> None:
+        # Round 12: python3 -c '...'. Before, a program run from text was
+        # never watched.
+        verdict = self.verdict("tools/counting.sh", "tools/counting.sh", "return len(text.split())",
+                               "return len(txt.split())")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+        line = COUNTING.splitlines().index("        return len(text.split())") + 1
+        self.assertEqual(verdict["unrunnable"], [f"NameError: name 'txt' is not defined (tools/counting.sh:{line})"])
+        verdict = self.verdict("tools/counting.sh", "tools/counting.sh", "return len(text.split())",
+                               "return len(text.split()) + 1")
+        self.assertEqual((verdict["result"], verdict["how"], verdict["unrunnable"]), ("red", "its exit status", []))
+
+    def test_a_module_not_found_where_no_watch_runs_is_build_broken(self) -> None:
+        # Round 12: python3 -I runs without the path the watch is on.
+        verdict = self.verdict("tools/isolated.sh", "tools/isolated.sh", "import json;", "import jsom;")
+        self.assertEqual(verdict["result"], "build-broken", verdict)
+
+    def test_the_sitecustomize_the_watch_stands_in_front_of_still_runs(self) -> None:
+        # Round 12: a Homebrew Python adds its packages from a sitecustomize
+        # of its own. Here another one, on the path behind the watch, makes
+        # a module importable; the test imports it.
+        extra = self.root / "extra"
+        (extra / "lib").mkdir(parents=True)
+        (extra / "sitecustomize.py").write_text(
+            "import os, sys\nsys.path.append(os.path.join(os.path.dirname(__file__), 'lib'))\n")
+        (extra / "lib" / "only_by_sitecustomize.py").write_text("VALUE = 7\n")
+        (self.copy / "tools" / "test_site.py").write_text(
+            "import unittest\nimport only_by_sitecustomize\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_value(self):\n        self.assertEqual(only_by_sitecustomize.VALUE, 7)\n\n\n"
+            "if __name__ == '__main__':\n    unittest.main()\n")
+        os.environ["PYTHONPATH"] = str(extra)
+        self.addCleanup(os.environ.pop, "PYTHONPATH", None)
+        self.assertEqual(checker.run_gate(self.copy, "tools/test_site.py", self.scratch, self.root / "watch")["result"],
+                         "survived")
+
+    def test_an_interpreter_without_sys_monitoring_is_watched_by_settrace(self) -> None:
+        # Before 3.12 there is no sys.monitoring (macOS's /usr/bin/python3 is
+        # 3.9): the watch traces the copy's frames instead. Here it is made
+        # to, in this interpreter.
+        watch = self.root / "watch"
+        watch.mkdir()
+        (watch / "sitecustomize.py").write_text(checker._WATCH)
+        seen = self.root / "seen.jsonl"
+        spec = {"top": os.path.realpath(self.copy) + os.sep, "root": os.path.realpath(self.copy / "tools") + os.sep,
+                "temp": os.path.realpath(self.scratch["TMPDIR"]) + os.sep, "out": str(seen), "tool": checker._WATCH_TOOL, "calls": checker._UNFIT_CALL,
+                "attributes": checker._NO_SUCH_ATTRIBUTE, "settrace": True}
+        mod = self.copy / "tools" / "mod.py"
+        mod.write_text(MODULE.replace("        return sum(values)\n", "        return sum(valuez)\n"))
+        done = subprocess.run([sys.executable, "-c", "import mod; print(mod.total([1]), mod.probed())"],
+                              cwd=self.copy / "tools", capture_output=True, text=True,
+                              env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(watch),
+                                   "BALANCER_MUTANT_WATCH": json.dumps(spec)})
+        self.assertEqual(done.stdout, "None True\n", done.stderr)
+        line = MODULE.splitlines().index("        return sum(values)") + 1
+        probed = MODULE.splitlines().index("        offset  # noqa: F821 - shifted()'s name, a NameError its own code catches") + 1
+        self.assertEqual(sorted((site["file"], site["line"], site["kind"]) for site in checker._watched(seen)),
+                         [("tools/mod.py", line, "NameError"), ("tools/mod.py", probed, "NameError")])
+
+    def test_every_environment_a_gate_makes_from_nothing_carries_the_watch(self) -> None:
+        self.assertEqual(checker.check_fresh_environments(), [])
+        # One that does not, in a suite of a mutant's gate.
+        suite = self.copy / "tools" / "test_fresh.py"
+        suite.write_text("import os, subprocess\nWATCH = {}\n"
+                         "subprocess.run(['true'], env={'PATH': '/bin'})\n"
+                         "subprocess.run(['true'], env={**WATCH, 'PATH': '/bin'})\n"
+                         "subprocess.run(['true'], env={**os.environ, 'X': '1'})\n"
+                         "subprocess.run(['true'], env={'HOME': '/'})\n"
+                         "env = os.environ.copy()\nenv.update({'PATH': '/bin'})\n"
+                         "import sys\nsubprocess.run([sys.executable, '-I', '-c', 'pass'])\n"
+                         "subprocess.run([sys.executable, '-s', '-c', 'pass'])\n")
+        mutants = [("a mutant", "tools/mod.py", "x", "y", "tools/test_fresh.py:T")]
+        self.assertEqual(checker.check_fresh_environments(self.copy, mutants), [
+            "tools/test_fresh.py:3: an environment made from nothing, without **WATCH",
+            "tools/test_fresh.py:6: an environment made from nothing, without **WATCH",
+            "tools/test_fresh.py:10: an interpreter that ignores the environment"])
+
     def test_every_gate_runs_under_the_watch_in_a_mutation_run(self) -> None:
         # main() judges every mutant through run_gate and judged.
         source = Path(checker.__file__).read_text()
         main = source[source.index("def main(names"):]
         self.assertIn("run_gate(copy, test, scratch, watch)", main)
-        self.assertIn("judged(run(test), baselines[test])", main)
+        self.assertIn("judged(run(test), baselines[test], change_of(original, old, new, relative))", main)
         self.assertNotIn("subprocess.run(  # noqa: S603", main)
 
 

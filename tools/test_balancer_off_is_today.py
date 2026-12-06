@@ -33,6 +33,11 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too (check_fresh_environments). Empty outside a run.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
+         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
 FIXTURES = ROOT / "tools/testdata/balancer-off"
 BEFORE = "2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c"
 TEST_BASH = os.environ.get("TR_TEST_BASH", "/bin/bash")
@@ -306,7 +311,7 @@ class Harness:
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
-            "PATH": self.path, "TMPDIR": str(self.temp), "HOME": str(self.temp),
+            **WATCH, "PATH": self.path, "TMPDIR": str(self.temp), "HOME": str(self.temp),
             "COMMAND_LOG": str(self.log), "FAKE_STATE": str(self.state_file),
             "REAL_PYTHON": sys.executable, "REAL_BASH": TEST_BASH,
             "LANES_FILE": str(self.temp / "lanes.json"), "STATUS_FILE": str(self.temp / "status.json"),

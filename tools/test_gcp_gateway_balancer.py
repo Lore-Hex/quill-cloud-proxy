@@ -36,6 +36,11 @@ from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absen
                                drain_payloads, leaks, value_shapes)
 
 ROOT = Path(__file__).resolve().parents[1]
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too (check_fresh_environments). Empty outside a run.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
+         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
 COMPUTE = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
 # A documentation address stands in for the balancer's (RFC 5737).
 ADDRESS = "203.0.113.9"
@@ -656,8 +661,9 @@ class ListingOverHttpTests(unittest.TestCase):
         )
         began = time.monotonic()
         try:
-            done = subprocess.run([sys.executable, "-I", "-c", child, str(Path(balancer.__file__).parent), self.url],
-                                  capture_output=True, text=True, timeout=10)
+            # -s -P, not -I: a mutation run's watch is on the path it is handed.
+            done = subprocess.run([sys.executable, "-s", "-P", "-c", child, str(Path(balancer.__file__).parent),
+                                   self.url], capture_output=True, text=True, timeout=10)
         except subprocess.TimeoutExpired:
             self.fail("the process was still running 10 s after its listing's 0.3 s deadline")
         self.assertEqual((done.returncode, done.stdout), (0, "timed out\n"), done.stderr)
@@ -1541,7 +1547,7 @@ class TagScriptTests(unittest.TestCase):
             result = subprocess.run(
                 ["/bin/bash", str(ROOT / "tools/tag-proxy-line-image.sh"),
                  *(arguments or [REPOSITORY, DIGEST, "abc1234"])],
-                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "COMMAND_LOG": str(log),
+                env={**WATCH, "PATH": f"{bin_dir}:/usr/bin:/bin", "COMMAND_LOG": str(log),
                      "TMPDIR": tempfile.gettempdir(),
                      "TAGS": json.dumps({"Tags": tags if tags is not None else ["gcp-release-abc1234"]}),
                      **environment},

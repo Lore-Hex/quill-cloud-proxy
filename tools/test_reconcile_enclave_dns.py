@@ -68,6 +68,11 @@ def tearDownModule() -> None:
 
 
 SCRIPT = Path(__file__).with_name("reconcile-enclave-dns.py")
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too (check_fresh_environments). Empty outside a run.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
+         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
 SPEC = importlib.util.spec_from_file_location("reconcile_enclave_dns", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 reconciler = importlib.util.module_from_spec(SPEC)
@@ -2548,7 +2553,7 @@ sys.exit(result.code if isinstance(result.code, int) else 1)
             done = subprocess.run(
                 ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
                 cwd=SCRIPT.parent.parent, capture_output=True, text=True, timeout=120,
-                env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log), "MODE": mode,
+                env={**WATCH, "PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log), "MODE": mode,
                      "REAL_PYTHON": sys.executable, "DRIVER": str(folder / "driver.py"),
                      "TOOLS": str(SCRIPT.parent)})
             commands = log.read_text().splitlines() if log.exists() else []

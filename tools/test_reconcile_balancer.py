@@ -48,6 +48,11 @@ balancer = reconciler.balancer
 RECONCILE_TRUSTED = reconciler.reconcile_trusted
 assert isinstance(RECONCILE_TRUSTED, types.FunctionType), "loaded after the harness replaced it"
 ROOT = Path(__file__).resolve().parents[1]
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too (check_fresh_environments). Empty outside a run.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH")
+         if "BALANCER_MUTANT_WATCH" in os.environ and key in os.environ}
 OLD_SOURCE = ROOT / "tools/testdata/before-balancer/reconcile-enclave-dns.py"
 # git rev-parse 2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c:tools/reconcile-enclave-dns.py
 OLD_BLOB = "9bab87b042598feb60d5a5ee5da36277c873a8f9"
@@ -3793,7 +3798,7 @@ class OldCodeLockoutTests(unittest.TestCase):
             calls = folder / "calls.jsonl"
             result = subprocess.run(
                 [sys.executable, str(tools / "reconcile-enclave-dns.py"), *arguments],
-                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": directory, "CALLS": str(calls),
+                env={**WATCH, "PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": directory, "CALLS": str(calls),
                      "STATE": state, "FLEET": json.dumps(OLD_FLEET),
                      "QUILL_API_HOST": "api.trustedrouter.com", "QUILL_DNS_ZONE": "trustedrouter-com",
                      "QUILL_TRUST_DIGEST_URL": digests.as_uri(), "QUILL_PUBLISH_REGIONAL": "1",
