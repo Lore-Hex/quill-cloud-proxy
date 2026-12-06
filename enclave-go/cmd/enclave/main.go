@@ -821,6 +821,8 @@ func serveOneRequest(
 		phases,
 	)
 	processingStartedAt := time.Now()
+	// The usage.cache expiry estimate counts from here, before preprocessing.
+	ctx = withCacheIngress(ctx, processingStartedAt)
 	// A load balancer's PROXY line precedes the first byte of TLS, so the read
 	// above has consumed it. From here on, and before any credential check,
 	// failed sign-ins count against the caller it named. No request header
@@ -2067,7 +2069,7 @@ func serveResponsesNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheHintsForRequest(req, anthropicReq, authorization, cacheEstimateAnchor(ctx, requestStarted)), usage)
 	if err == nil {
 		annotatedBody, err = annotatePolyphemusResponse(ctx, annotatedBody)
 	}
@@ -2177,7 +2179,7 @@ func serveChatNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheHintsForRequest(req, anthropicReq, authorization, cacheEstimateAnchor(ctx, requestStarted)), usage)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.chat_metadata_failed model=%q err=%v\n", req.Model, err)
 		writeSpentError(conn, 500, "chat completion encoding error")
@@ -2227,6 +2229,7 @@ func serveStreaming(
 ) {
 	stageDConfig := stageDConfigFromEnv()
 	stageDEligible := stageDStreamEligible(stageDConfig, authorization, req, routeType)
+	cacheHints := cacheHintsForRequest(req, anthropicReq, authorization, cacheEstimateAnchor(ctx, requestStarted))
 	receiptState, receiptEnabled := receiptState(req)
 	if receiptEnabled {
 		ctx = llm.WithUpstreamVerification(ctx, "", time.Time{}, time.Time{})
@@ -2640,10 +2643,13 @@ func serveStreaming(
 	stageDControl = withInferenceLocation(stageDControl, authorization, selectedRoute)
 	stageDControl = adapter.WithReasoningVisibility(stageDControl, req.ExcludeReasoning)
 	exposeResponsesUsage := stageDControl != nil
+	// Display-only, after settlement: streams without a gateway report it too.
+	stageDControl = withCacheInfo(stageDControl, routeType, cacheHints, func() string { return selectedRoute.Model(req.Model, authorization) })
 	// No liveness comment may follow the terminal event, including [DONE].
 	if stageDControl == nil {
 		stageDControl = &adapter.StreamControl{}
 	}
+	stageDControl.ExposeCacheWriteTokens = routeType == "chat.completions" && !cacheHints.HideRoute
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
@@ -2857,6 +2863,7 @@ func serveMessages(
 		}
 	}
 
+	cacheHints := cacheHintsForRequest(req, anthropicReq, authorization, cacheEstimateAnchor(ctx, requestStarted))
 	messageID := newMessageID()
 	if !native.Stream {
 		invocation := startProviderInvocation(ctx, br, req, anthropicReq, invokeOptions, trEnabled, authorization, requestLogID)
@@ -2920,6 +2927,9 @@ func serveMessages(
 			return
 		}
 		responseBody, err := annotateSettlementOnlyUsage(envelope.Bytes(), settlement, authorization, usage)
+		if err == nil {
+			responseBody, err = annotateJSONCacheInfo(responseBody, usage, cacheHints)
+		}
 		if err != nil {
 			writeAnthropicError(conn, 500, "messages encoding error")
 			return
@@ -3019,7 +3029,12 @@ func serveMessages(
 			return terminal.Emit()
 		}
 	}
-	result, err := adapter.RelayAnthropicStreamWithTerminalHook(pr, statsW, messageID, responseModel, beforeTerminal)
+	// Display-only, after settlement: streams without a gateway report it too.
+	beforeTerminal = cacheInfoTerminalHook(beforeTerminal, cacheHints, func() string { return selectedRoute.Model(req.Model, authorization) })
+	result, err := adapter.RelayAnthropicStreamWithOptions(pr, statsW, messageID, responseModel, adapter.AnthropicRelayOptions{
+		BeforeTerminal:  beforeTerminal,
+		HideCacheWrites: cacheHints.HideRoute,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		status, _ := upstreamErrorResponse(err)

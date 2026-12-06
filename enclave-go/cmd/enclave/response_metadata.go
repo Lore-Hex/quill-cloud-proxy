@@ -19,6 +19,7 @@ func annotateSettledResponseMetadata(
 	invokeOptions []llm.InvokeOptions,
 	result adapter.StreamResult,
 	includeOpenRouterMetadata bool,
+	cacheHints cacheRequestHints,
 	billedUsage ...trustedrouter.Usage,
 ) ([]byte, error) {
 	if len(body) == 0 {
@@ -46,7 +47,9 @@ func annotateSettledResponseMetadata(
 			usage["cache_read_input_tokens"] = cacheRead
 			routeUsage["cache_read_input_tokens"] = cacheRead
 		}
-		if cacheCreated > 0 {
+		// Only Anthropic-shaped backends report cache writes, so a route
+		// that hides its model family shows none (cache_info.go).
+		if cacheCreated > 0 && !cacheHints.HideRoute && !hidesServingModelFamily(authorization) {
 			usage["cache_creation_input_tokens"] = cacheCreated
 			routeUsage["cache_creation_input_tokens"] = cacheCreated
 		}
@@ -81,6 +84,19 @@ func annotateSettledResponseMetadata(
 		if settlement.UsageType != "" {
 			routeUsage["usage_type"] = settlement.UsageType
 		}
+	}
+	cacheUsage := trustedrouter.Usage{}
+	if len(billedUsage) > 0 {
+		cacheUsage = billedUsage[0]
+	} else if result.Usage != nil {
+		cacheUsage.CacheReadInputTokens = result.Usage.CacheReadInputTokens
+		cacheUsage.CacheCreationInputTokens = result.Usage.CacheCreationInputTokens
+		cacheUsage.CacheCreation1hInputTokens = result.Usage.CacheCreation1hInputTokens
+		cacheUsage.SelectedModel, _ = routeUsage["selected_model"].(string)
+	}
+	annotateCacheInfo(usage, cacheUsage, cacheHints)
+	if payload["object"] == "chat.completion" {
+		annotateCacheWriteTokens(usage, cacheUsage, cacheHints)
 	}
 	routeUsage = pruneEmptyProviderUsage(routeUsage)
 	selectedEndpoint, _ := routeUsage["selected_endpoint"].(string)
