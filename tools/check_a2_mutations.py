@@ -100,6 +100,12 @@ MUTATIONS = [
      '            values += _values(targets["externalEndpoints"])', '            pass'),
     ("GeoReaderTests::test_shell_drain_gate_fails_on_missing_record", PARSER,
      'raise ValueError(f"expected exactly one A record for {name}")', 'return []'),
+    # A timeout prints the whole canonical record, the balancer's address
+    # included (#1024's test).
+    ("GeoReaderTests::test_shell_drain_gate_timeout_prints_the_regions_addresses_and_a_count",
+     "tools/wait-canonical-drained.sh",
+     'comm -12 "${tmp_dir}/region" "${tmp_dir}/canonical" >&2 || true\n',
+     'cat "${tmp_dir}/canonical" >&2 || true\n'),
     ("GeoReaderTests::test_azure_deploy_refuses_canonical_or_mirror_dns_ownership", "tools/deploy-azure-aci.sh",
      '  api.trustedrouter.com|api.quillrouter.com)', '  api.unrelated.example)'),
 ]
