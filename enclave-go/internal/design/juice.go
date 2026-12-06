@@ -45,17 +45,32 @@ type Usage struct {
 	Images     *int64 `json:"images_generated"`
 }
 
+// Asset URLs are output for the caller. The gateway must never fetch them
+// with its Juice credential or use the list length as a billing counter.
+type Asset struct {
+	URL         string `json:"url"`
+	Width       int64  `json:"width"`
+	Height      int64  `json:"height"`
+	Alt         string `json:"alt"`
+	ContentType string `json:"content_type"`
+	Bytes       int64  `json:"bytes"`
+}
+
+type Artifacts struct {
+	HTML   string  `json:"html"`
+	Assets []Asset `json:"assets"`
+}
+
 type Job struct {
-	ID        string `json:"id"`
-	Object    string `json:"object"`
-	Reference string `json:"external_reference"`
-	ClientTag string `json:"client_user_id"`
-	Model     string `json:"model"`
-	Status    string `json:"status"`
-	Usage     *Usage `json:"usage"`
-	Artifacts *struct {
-		HTML string `json:"html"`
-	} `json:"artifacts"`
+	ID        string     `json:"id"`
+	Object    string     `json:"object"`
+	Reference string     `json:"external_reference"`
+	ClientTag string     `json:"client_user_id"`
+	Model     string     `json:"model"`
+	Status    string     `json:"status"`
+	Usage     *Usage     `json:"usage"`
+	Artifacts *Artifacts `json:"artifacts"`
+	Warnings  []string   `json:"warnings"`
 }
 
 func (j *Juice) request(ctx context.Context, method, url, reference string, body []byte) ([]byte, error) {
@@ -156,19 +171,27 @@ func (j *Juice) Retrieve(ctx context.Context, reference, id string, artifacts bo
 	if !operationID.MatchString(reference) || !jobID.MatchString(id) {
 		return nil, errors.New("juice: invalid job reference")
 	}
-	url := juiceURL + "/" + id
+	endpoint := juiceURL + "/" + id
 	if artifacts {
-		url += "?include=artifacts"
+		endpoint += "?include=artifacts"
 	}
-	job, err := j.do(ctx, http.MethodGet, url, reference, nil)
+	job, err := j.do(ctx, http.MethodGet, endpoint, reference, nil)
 	if err != nil {
 		return nil, err
 	}
 	if job.ID != id {
 		return nil, errors.New("juice: returned a different generation")
 	}
-	if artifacts && job.Status == "completed" && (job.Artifacts == nil || strings.TrimSpace(job.Artifacts.HTML) == "") {
-		return nil, errors.New("juice: completed design has no HTML")
+	if artifacts && job.Status == "completed" {
+		if job.Artifacts == nil || strings.TrimSpace(job.Artifacts.HTML) == "" || job.Artifacts.Assets == nil {
+			return nil, errors.New("juice: incomplete design artifacts")
+		}
+		for _, asset := range job.Artifacts.Assets {
+			u, err := url.Parse(asset.URL)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+				return nil, errors.New("juice: invalid hosted image URL")
+			}
+		}
 	}
 	return job, nil
 }

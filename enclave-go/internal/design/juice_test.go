@@ -14,7 +14,7 @@ type roundTrip func(*http.Request) (*http.Response, error)
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 const ref = "fixture_operation_1234"
-const receipt = `{"id":"gen_test","object":"generation","external_reference":"fixture_operation_1234","client_user_id":"fixture_operation_1234","model":"juice-1","status":"completed","usage":{"prompt_tokens":894,"completion_tokens":1200,"images_generated":0},"artifacts":{"html":"<!doctype html>"}}`
+const receipt = `{"id":"gen_test","object":"generation","external_reference":"fixture_operation_1234","client_user_id":"fixture_operation_1234","model":"juice-1","status":"completed","usage":{"prompt_tokens":894,"completion_tokens":1200,"images_generated":0},"artifacts":{"html":"<!doctype html>","assets":[]},"warnings":["test warning"]}`
 
 func response(code int, body string) *http.Response {
 	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
@@ -82,7 +82,9 @@ func TestJuiceRetrieveValidation(t *testing.T) {
 	for _, wrong := range [][2]string{
 		{"gen_test", "gen_other"}, {"juice-1", "juice-latest"}, {ref, "differentjobref123"},
 		{"894", "null"}, {"1200", "-3"}, {`"images_generated":0`, `"not_image_count":0`},
-		{"<!doctype html>", ""}, {"completed", "unknown"},
+		{"<!doctype html>", ""}, {"completed", "unknown"}, {`"assets":[]`, `"assets":null`},
+		{`"assets":[]`, `"assets":[{"url":"http://assets.example.test/x"}]`},
+		{`"assets":[]`, `"assets":[{"url":"https://user@assets.example.test/x"}]`},
 	} {
 		j, _ := NewJuice("fixture", roundTrip(func(r *http.Request) (*http.Response, error) {
 			if r.Method != "GET" || r.URL.String() != juiceURL+"/gen_test?include=artifacts" {
@@ -92,6 +94,28 @@ func TestJuiceRetrieveValidation(t *testing.T) {
 		}))
 		if _, err := j.Retrieve(context.Background(), ref, "gen_test", true); err == nil {
 			t.Errorf("accepted invalid %s", wrong[0])
+		}
+	}
+}
+
+func TestJuiceHTMLAndHostedImageManifest(t *testing.T) {
+	const asset = `{"url":"https://assets.example.test/image.webp","width":10,"height":8,"alt":"fixture","content_type":"image/webp","bytes":128}`
+	for _, images := range []string{"[]", "[" + asset + "]"} {
+		calls := 0
+		j, _ := NewJuice("fixture", roundTrip(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.String() != juiceURL+"/gen_test?include=artifacts" {
+				t.Fatal("unexpected request for external image")
+			}
+			return response(200, strings.Replace(receipt, `"assets":[]`, `"assets":`+images, 1)), nil
+		}))
+		job, err := j.Retrieve(context.Background(), ref, "gen_test", true)
+		if err != nil || calls != 1 || job.Artifacts.HTML != "<!doctype html>" || len(job.Warnings) != 1 {
+			t.Fatalf("unexpected design result: %v", err)
+		}
+		got, err := json.Marshal(job.Artifacts.Assets)
+		if err != nil || string(got) != images || *job.Usage.Images != 0 {
+			t.Fatal("asset metadata was dropped or used in place of metered usage")
 		}
 	}
 }
