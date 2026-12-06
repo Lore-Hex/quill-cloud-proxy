@@ -100,6 +100,41 @@ class GcloudReadTests(unittest.TestCase):
         ):
             reconciler.gcloud_json(["dns", "record-sets", "list"])
 
+    def test_an_empty_answer_is_retried_and_never_read_as_an_empty_list(self) -> None:
+        # gcloud lists nothing as []; an empty answer says nothing at all.
+        empty = mock.Mock(returncode=0, stdout="", stderr="")
+        listed = mock.Mock(returncode=0, stdout="[]\n", stderr="")
+        with (
+            mock.patch.object(reconciler.subprocess, "run", side_effect=[empty, listed]) as run,
+            mock.patch.object(reconciler.time, "sleep"),
+        ):
+            self.assertEqual(reconciler.gcloud_json(["dns", "record-sets", "list"]), [])
+        self.assertEqual(run.call_count, 2)
+        for stdout in ("", " \n"):
+            with (
+                self.subTest(stdout=stdout),
+                mock.patch.object(reconciler.subprocess, "run",
+                                  return_value=mock.Mock(returncode=0, stdout=stdout, stderr="")) as run,
+                mock.patch.object(reconciler.time, "sleep"),
+                self.assertRaisesRegex(RuntimeError, "the answer was empty"),
+            ):
+                reconciler.gcloud_json(["dns", "record-sets", "list"])
+            self.assertEqual(run.call_count, reconciler.GCLOUD_ATTEMPTS)
+
+    def test_a_listing_that_is_not_a_list_of_record_sets_cannot_be_read(self) -> None:
+        # Not "no such record": not "no drains" for the drain record, not "no
+        # balancer" for a canonical one. What it held is not said.
+        for rows in ({}, None, {"error": "198.51.100.7"}, [1], ["198.51.100.7"], "text"):
+            with self.subTest(rows=rows), mock.patch.object(reconciler, "gcloud_json", return_value=rows):
+                with self.assertRaisesRegex(RuntimeError, "the A record r. could not be listed") as raised:
+                    reconciler.current_dns_record("z", "r.", "A")
+                self.assertNotIn("198.51.100.7", str(raised.exception))
+                with self.assertRaisesRegex(RuntimeError, "the TXT record r. could not be listed"):
+                    reconciler.current_dns_txt("z", "r.")
+        with mock.patch.object(reconciler, "gcloud_json", return_value=[]):
+            self.assertIsNone(reconciler.current_dns_record("z", "r.", "A"))
+            self.assertEqual(reconciler.current_dns_txt("z", "r."), [])
+
 
 class ConfidentialDNSPolicyTests(unittest.TestCase):
     def test_hostnames_are_serial_per_gateway_but_gateways_are_parallel(self) -> None:

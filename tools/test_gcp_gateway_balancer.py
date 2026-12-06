@@ -1007,6 +1007,10 @@ class MembershipTests(unittest.TestCase):
             "it is from the future": (lambda: self.document(written_at=now + 61), "-61 s old"),
             "it has no time": (lambda: self.document(written_at=None), "has no time"),
             "its time is a truth value": (lambda: self.document(written_at=True), "has no time"),
+            # json writes and reads NaN and Infinity; NaN passes every age check.
+            "its time is not a number": (lambda: self.document(written_at=float("nan")), "has no time"),
+            "its time is infinitely old": (lambda: self.document(written_at=float("-inf")), "has no time"),
+            "its time is infinitely late": (lambda: self.document(written_at=float("inf")), "has no time"),
             "it is of the version before": (lambda: self.document(version=1), "not of a version this reads"),
             "it is of another version": (lambda: self.document(version=3), "not of a version this reads"),
             # JSON true equals 1 in Python.
@@ -1230,9 +1234,18 @@ class PrerollTests(ModuleTest):
                                ([{"name": "api.trustedrouter.com.", "type": "A",
                                   "routingPolicy": {"wrr": {}}}], "cannot be understood")):
             with self.subTest(answer=answer), mock.patch.object(balancer, "gcloud_json", return_value=answer), \
-                    self.assertRaisesRegex(balancer.Unreadable, reason):
+                    self.assertRaisesRegex(balancer.Unreadable, reason) as raised:
                 balancer.records_holding(ADDRESS)
-            self.assertNotIn(ADDRESS, message)
+            self.assertNotIn(ADDRESS, str(raised.exception))
+        # Through the real reader: gcloud's empty answer and one that is
+        # not a list are a record that cannot be read, never an absent one.
+        for stdout in ("", "  \n", "{}", '{"error": 1}', "null"):
+            with self.subTest(stdout=stdout), \
+                    mock.patch.object(balancer, "_run", return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=stdout, stderr="")), mock.patch.object(balancer, "_sleep"), \
+                    self.assertRaisesRegex(balancer.Unreadable, "could not be listed|not JSON") as raised:
+                balancer.records_holding(ADDRESS)
+            self.assertNotIn(ADDRESS, str(raised.exception))
         self.assertEqual(self.gcloud.mutations(), [])
 
     def test_a_published_balancer_needs_the_region_at_capacity_0(self) -> None:

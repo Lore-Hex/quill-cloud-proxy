@@ -69,6 +69,14 @@ Every source and every backup name is copied on its own: one that is
 refused or fails does not keep the others from being copied, the policy
 names above all.
 
+A policy record's copy is empty, which deletes its backup names, only after
+a pass that published nothing in it. If the pass published instances there
+and the record holds none of them when the copy reads it (the scheduled
+reconciler or a hand edit changed it since), that source is refused and its
+backup names keep what they hold; the run fails. A deletion deletes only the
+record set the copy decided from: a name changed in between is left, and
+the run fails.
+
 The balancer's address also leaves a backup name when nothing else is
 copied. The full copy runs only after a reconcile pass that succeeds, and a
 pass that fails because fewer than two instances attest can change the
@@ -76,7 +84,12 @@ canonical record first (gateway-balancer.md, "Below the floor") and then
 fails. So after a pass that fails, each caller runs the script with
 `--withdrawal-only`: it copies nothing and reads no source, and takes the
 balancer's address out of every backup name that holds it, keeping the
-name's other addresses. A name that is the balancer's address alone gets the
+name's other addresses. That change holds only if the name still holds what
+it was read as (Route 53 applies the deletion of that record set and the
+creation of the new one together or not at all), so a copy that writes the
+name in between, a rollout's say, is never undone by it: the name is read
+again, up to three times, and then left and the run fails. A name that is
+the balancer's address alone gets the
 attested membership on the same terms, or is left and the run fails; a
 policy name (confidential, trusted) is never given it. The ordinary copy
 does the same, for every backup name, when any source was not copied or any

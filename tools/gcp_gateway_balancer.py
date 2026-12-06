@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -414,7 +415,9 @@ def read_membership(*, now: float | None = None) -> Membership:
     if isinstance(version, bool) or version != MEMBERSHIP_VERSION:
         raise ValueError("the attested membership is not of a version this reads")
     written = document.get("written_at")
-    if isinstance(written, bool) or not isinstance(written, (int, float)):
+    # json reads NaN and Infinity as numbers; neither is a time, and NaN
+    # would pass both age checks below.
+    if isinstance(written, bool) or not isinstance(written, (int, float)) or not math.isfinite(written):
         raise ValueError("the attested membership has no time")
     age = (time.time() if now is None else now) - float(written)
     if age < -60.0:

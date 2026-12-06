@@ -22,13 +22,17 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Callable
 from unittest import mock
+
+from test_sync_route53_api_aliases import route53_change
 
 MODULE_PATH = Path(__file__).with_name("sync-route53-api-aliases.py")
 SPEC = importlib.util.spec_from_file_location("sync_route53_api_aliases_balancer", MODULE_PATH)
@@ -394,7 +398,9 @@ class BalancerInTheSourceTests(NoHandover):
                     mock.patch.object(SYNC, "parse_args", return_value=mock.Mock(apply=True)), \
                     mock.patch.object(SYNC, "provision_confidential_challenge_delegations"), \
                     mock.patch.object(SYNC, "run_json", side_effect=cloud), \
-                    mock.patch.object(SYNC, "current_alias_ips", return_value=[VM_ONE, BALANCER]), \
+                    mock.patch.object(SYNC, "current_alias_record", side_effect=lambda alias: {
+                        "Name": alias.name, "Type": "A", "TTL": 60,
+                        "ResourceRecords": [{"Value": VM_ONE}, {"Value": BALANCER}]}), \
                     mock.patch.object(SYNC, "apply_alias", return_value="change-1") as publish, \
                     contextlib.redirect_stdout(io.StringIO()) as out, \
                     contextlib.redirect_stderr(io.StringIO()) as err:
@@ -474,6 +480,11 @@ class World:
         self.backups.update(backups or {})
         self.commands: list[list[str]] = []
         self.changes: dict[str, list[str] | None] = {}
+        # Called with a backup name and how many times it has been read,
+        # right after each read of it: another writer, in between.
+        self.after_read: Callable[[str, int], None] | None = None
+        # A backup name's time to live, where it is not 60.
+        self.ttls: dict[str, int] = {}
 
     def __call__(self, command: list[str]) -> object:
         self.commands.append(list(command))
@@ -498,9 +509,15 @@ class World:
         if command[:3] == ["aws", "route53", "list-resource-record-sets"]:
             name = command[command.index("--start-record-name") + 1]
             kind = command[command.index("--start-record-type") + 1]
-            if kind == "A" and self.backups.get(name):
-                return {"ResourceRecordSets": [{"Name": name, "Type": "A", "TTL": 60, "ResourceRecords": [
-                    {"Value": value} for value in self.backups[name]]}]}
+            if kind == "A":
+                answer = {"ResourceRecordSets": [{"Name": name, "Type": "A", "TTL": self.ttls.get(name, 60),
+                                                  "ResourceRecords": [{"Value": value} for value in self.backups[name]]}]
+                          if self.backups.get(name) else []}
+                # Another writer (a copy in another job), right after this read.
+                if self.after_read is not None:
+                    self.after_read(name, sum(read == command for read in self.commands))
+                if answer["ResourceRecordSets"]:
+                    return answer
             if kind == "CNAME" and name.startswith("_acme-challenge."):
                 owner, tier = name.split(".")[-3], name.split(".")[2]
                 target = f"_acme-challenge.api-{tier}-{owner}.trustedrouter.com."
@@ -508,20 +525,27 @@ class World:
                                                 "ResourceRecords": [{"Value": target}]}]}
             return {"ResourceRecordSets": []}
         if command[:3] == ["aws", "route53", "change-resource-record-sets"]:
-            batch = json.loads(command[command.index("--change-batch") + 1])
-            for change in batch["Changes"]:
-                record = change["ResourceRecordSet"]
-                if change["Action"] == "UPSERT":
-                    self.changes[record["Name"]] = [item["Value"] for item in record["ResourceRecords"]]
-                    self.backups[record["Name"]] = self.changes[record["Name"]]
-                else:
-                    self.changes[record["Name"]] = None
-                    self.backups.pop(record["Name"], None)
+            route53_change(self.backups, self.changes, json.loads(command[command.index("--change-batch") + 1]),
+                           self.ttls)
             return {"ChangeInfo": {"Id": f"/change/{len(self.changes)}"}}
         raise AssertionError(f"unexpected command: {command}")
 
     def reads(self, needle: str) -> int:
         return sum(needle in " ".join(command) for command in self.commands)
+
+
+def written(world: World) -> list[tuple[str, str, list[str]]]:
+    """(action, name, values) of every record set a change sent to Route 53
+    creates or upserts, in order."""
+    found = []
+    for command in world.commands:
+        if "change-resource-record-sets" in command:
+            for change in json.loads(command[command.index("--change-batch") + 1])["Changes"]:
+                if change["Action"] in ("CREATE", "UPSERT"):
+                    record = change["ResourceRecordSet"]
+                    found.append((change["Action"], record["Name"],
+                                  [item["Value"] for item in record["ResourceRecords"]]))
+    return found
 
 
 def run(module, world: World, *arguments: str) -> dict:
@@ -713,7 +737,7 @@ class WithdrawalTests(NoHandover):
     def test_a_source_with_nothing_published_does_not_keep_the_others_from_being_copied(self) -> None:
         # Under `only` with no membership handed over (too few confirmed as
         # staying in their group): the policy names, before and after it,
-        # are still copied. Status 4 only when every other copy, the
+        # are still copied. Status 5 only when every other copy, the
         # withdrawal and the certificate delegations succeeded.
         def fresh() -> World:
             backups = {name: [VM_ONE] for name in CONFIDENTIAL + TRUSTED}
@@ -801,6 +825,103 @@ class WithdrawalTests(NoHandover):
                 self.assertIn(f"the backup names copied from {sources[0]} were not checked", err.getvalue())
                 self.assertNotIn(BALANCER, err.getvalue())
 
+    def test_its_change_holds_only_on_what_it_read(self) -> None:
+        # One change per name: the record set as read deleted, and the same
+        # name less the address created, which Route 53 applies whole or not
+        # at all.
+        world = self.withdrawn_world()
+        result = run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(result["outcome"], 0, result["stderr"])
+        batches = [json.loads(command[command.index("--change-batch") + 1])["Changes"]
+                   for command in world.commands if "change-resource-record-sets" in command]
+        self.assertEqual(len(batches), 6)
+        for changes in batches:
+            name = changes[0]["ResourceRecordSet"]["Name"]
+            self.assertEqual(changes, [
+                {"Action": "DELETE", "ResourceRecordSet": {"Name": name, "Type": "A", "TTL": 60, "ResourceRecords": [
+                    {"Value": value} for value in (VM_ONE, VM_TWO, BALANCER)]}},
+                {"Action": "CREATE", "ResourceRecordSet": {"Name": name, "Type": "A", "TTL": SYNC.TTL,
+                                                           "ResourceRecords": [{"Value": VM_ONE}, {"Value": VM_TWO}]}}])
+
+    def test_a_copy_in_between_is_never_undone(self) -> None:
+        # The withdrawal reads a name; a rollout's copy in another job then
+        # writes it (VM_ONE's region drained, VM_THREE its replacement),
+        # with or without the address; then the withdrawal writes. Route 53
+        # refuses its change, and it reads the name again: the drained
+        # address is not put back, the replacement not dropped. Before, it
+        # wrote what it had read, less the address, over the copy.
+        for copied in ([VM_TWO, VM_THREE], [VM_TWO, VM_THREE, BALANCER]):
+            with self.subTest(copied=copied):
+                world = self.withdrawn_world()
+
+                def copy_in_between(name: str, reads: int, world: World = world, copied: list = copied) -> None:
+                    if name == "api.allyrouter.com." and reads == 1:
+                        world.backups[name] = list(copied)
+
+                world.after_read = copy_in_between
+                result = run(SYNC, world, "--apply", "--withdrawal-only")
+                self.assertEqual(result["outcome"], 0, result["stderr"])
+                self.assertEqual(world.backups["api.allyrouter.com."], [VM_TWO, VM_THREE])
+                self.assertIn("Route 53 refused the change to api.allyrouter.com.: it no longer holds what the "
+                              "change was decided from; reading it again", result["stderr"])
+                self.assertEqual(world.reads("--start-record-name api.allyrouter.com."), 2)
+                # Every other name lost the address at its first attempt.
+                self.assertTrue(all(world.backups[alias.name] == [VM_ONE, VM_TWO]
+                                    for alias in SYNC.ALIASES if alias.name != "api.allyrouter.com."))
+                self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+
+    def test_a_copy_in_between_is_never_undone_in_a_full_copys_withdrawal_either(self) -> None:
+        # The same name, in the withdrawal that follows a full copy whose
+        # ordinary source was refused (a source too small).
+        world = self.withdrawn_world(sources={SYNC.SOURCE_RECORD: [VM_ONE]})
+        self.world_published(world)
+
+        def copy_in_between(name: str, reads: int) -> None:
+            # The refused source's names are first read by the withdrawal.
+            if name == "api.allyrouter.com." and reads == 1:
+                world.backups[name] = [VM_TWO, VM_THREE]
+
+        world.after_read = copy_in_between
+        result = run(SYNC, world, "--apply")
+        self.assertIn("only 1 healthy API addresses", str(result["outcome"]))
+        self.assertEqual(world.backups["api.allyrouter.com."], [VM_TWO, VM_THREE])
+        self.assertEqual(world.backups["api.uptimerouter.com."], [VM_ONE, VM_TWO])
+        self.assertEqual(world.reads("--start-record-name api.allyrouter.com."), 2)
+
+    def test_a_name_that_keeps_changing_is_left_and_fails_the_run(self) -> None:
+        world = self.withdrawn_world()
+
+        def always_in_between(name: str, reads: int) -> None:
+            if name == "api.allyrouter.com.":
+                world.backups[name] = [(VM_ONE, VM_TWO)[reads % 2], VM_THREE, BALANCER]
+
+        world.after_read = always_in_between
+        result = run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(result["outcome"], 1)
+        self.assertEqual(world.reads("--start-record-name api.allyrouter.com."), SYNC.WITHDRAWAL_ATTEMPTS)
+        self.assertNotIn("api.allyrouter.com.", world.changes)
+        self.assertIn(f"api.allyrouter.com. changed each time it was read ({SYNC.WITHDRAWAL_ATTEMPTS} times); "
+                      "left as it is: it may still hold the balancer's address", result["stderr"])
+        self.assertEqual(len(world.changes), 5)
+        self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
+
+    def test_a_name_that_is_the_balancer_alone_reads_the_drains_again_before_each_attempt(self) -> None:
+        # The first attempt is refused (the name changed in between, still
+        # the address alone); the drains are read again before the second.
+        self.hand_over([VM_THREE, VM_ONE, VM_TWO])
+        world = self.withdrawn_world('"v3;balancer=only"', backups={"api.allyrouter.com.": [BALANCER]})
+
+        def in_between(name: str, reads: int) -> None:
+            if name == "api.allyrouter.com." and reads == 1:
+                # The same address, written again at another time to live.
+                world.ttls[name] = 300
+
+        world.after_read = in_between
+        result = run(SYNC, world, "--apply", "--withdrawal-only")
+        self.assertEqual(result["outcome"], 0, result["stderr"])
+        self.assertEqual(world.backups["api.allyrouter.com."], [VM_ONE, VM_TWO, VM_THREE])
+        self.assertEqual(world.reads("TXT"), 2)
+
     def test_a_dry_run_changes_nothing(self) -> None:
         world = self.withdrawn_world()
         result = run(SYNC, world, "--withdrawal-only")
@@ -871,8 +992,10 @@ class WithdrawalTests(NoHandover):
                 self.assertEqual({name: world.backups[name] for name in ORDINARY},
                                  {name: [value for value in held if value != BALANCER] for name in ORDINARY})
                 self.assertNotIn(BALANCER, result["stdout"] + result["stderr"])
-                self.assertFalse([command for command in world.commands
-                                  if "change-resource-record-sets" in command and BALANCER in " ".join(command)])
+                # No change writes it: a withdrawal's change names it only in
+                # the record set it deletes, on the condition that the name
+                # still holds exactly that.
+                self.assertFalse([record for record in written(world) if BALANCER in record[2]])
         # A record the pass did publish with the address beside the
         # instances is copied without it, in every setting.
         world = World('"v2"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER]},
@@ -997,6 +1120,81 @@ class DrainsBeforeEveryWriteTests(NoHandover):
         self.assertEqual(result["outcome"], 0, result["stderr"])
         self.assertEqual(world.changes, {})
         self.assertEqual(world.reads("TXT"), 0)
+
+
+class PolicyCopyTests(NoHandover):
+    """A policy record's copy is empty, and its backup names deleted, only
+    after a pass that published nothing in it; and a deletion deletes only
+    the record set it was decided from."""
+
+    CHANGED = (f"{SYNC.CONFIDENTIAL_SOURCE_RECORD} holds none of what the reconcile pass in this job published "
+               "in it: it changed after that pass, and the backup names copied from it keep what they hold")
+
+    def test_a_record_that_changed_after_the_pass_is_not_copied_and_its_names_keep_what_they_hold(self) -> None:
+        # The pass published VM_ONE and VM_TWO in each policy record. Before
+        # the copy reads them another writer (the scheduled reconciler, a
+        # hand edit) puts other instances there, or deletes them. Before,
+        # the copy took none of that, deleted the four backup policy names,
+        # and exited 0.
+        for now in ([VM_THREE], None):
+            with self.subTest(now=now):
+                world = World(None)
+                self.world_published(world)
+                for record in SYNC.POLICY_SOURCES:
+                    world.sources[record] = now
+                result = run(SYNC, world, "--apply")
+                self.assertEqual(result["outcome"], f"ValueError: {self.CHANGED}")
+                self.assertEqual(world.changes, {})
+                self.assertTrue(all(world.backups[name] == [VM_ONE, VM_TWO] for name in CONFIDENTIAL + TRUSTED))
+                self.assertIn(f"{SYNC.TRUSTED_SOURCE_RECORD} is not copied: {SYNC.TRUSTED_SOURCE_RECORD} holds none "
+                              "of what the reconcile pass", result["stderr"])
+                # The ordinary source between them is still copied.
+                self.assertIn("api.allyrouter.com. already matches", result["stdout"])
+
+    def test_after_a_pass_that_published_nothing_in_it_its_names_are_deleted(self) -> None:
+        # What the copy always did: nothing qualified for the policy, so its
+        # names go, whatever another writer put in the record since.
+        for now in ([VM_THREE], None):
+            with self.subTest(now=now):
+                world = World(None)
+                self.pass_published({**world.sources, SYNC.CONFIDENTIAL_SOURCE_RECORD: None})
+                world.sources[SYNC.CONFIDENTIAL_SOURCE_RECORD] = now
+                result = run(SYNC, world, "--apply")
+                self.assertEqual(result["outcome"], 0, result["stderr"])
+                self.assertEqual(world.changes, {name: None for name in CONFIDENTIAL})
+
+    def test_a_record_that_still_holds_some_of_what_was_published_is_copied_with_that(self) -> None:
+        world = World(None)
+        self.world_published(world)
+        world.sources[SYNC.CONFIDENTIAL_SOURCE_RECORD] = [VM_ONE, VM_THREE]
+        result = run(SYNC, world, "--apply")
+        self.assertEqual(result["outcome"], 0, result["stderr"])
+        self.assertEqual(world.changes, {name: [VM_ONE] for name in CONFIDENTIAL})
+
+    def test_a_deletion_deletes_only_the_record_set_it_was_decided_from(self) -> None:
+        # The pass published nothing in the confidential record. Another
+        # writer changes a backup name after the copy read it (it is read
+        # again right before it is deleted), or after that read too (Route
+        # 53 refuses the deletion then): the name is not deleted, its
+        # sibling is, and the run fails.
+        name, sibling = CONFIDENTIAL
+        for nth, said in ((1, f"ChangedSinceRead: {name} changed after it was read; it is not deleted"),
+                          (2, f"ChangedSinceRead: Route 53 refused the change to {name}: it no longer holds "
+                              "what the change was decided from")):
+            with self.subTest(nth=nth):
+                world = World(None)
+                self.pass_published({**world.sources, SYNC.CONFIDENTIAL_SOURCE_RECORD: None})
+                world.sources[SYNC.CONFIDENTIAL_SOURCE_RECORD] = None
+
+                def in_between(read: str, reads: int, world: World = world, nth: int = nth) -> None:
+                    if read == name and reads == nth:
+                        world.backups[read] = [VM_THREE]
+
+                world.after_read = in_between
+                result = run(SYNC, world, "--apply")
+                self.assertEqual(result["outcome"], said)
+                self.assertEqual(world.backups[name], [VM_THREE])
+                self.assertEqual(world.changes, {sibling: None})
 
 
 class TodaysCopyTests(NoHandover):
@@ -1461,6 +1659,51 @@ class CallerTests(unittest.TestCase):
                         self.assertTrue(all((path / "keep").exists() for path in (shared, longer, other)))
                         self.assertIn("is not a handover new_pass_handover made; left as it is", done.stderr)
             self.assertTrue(folder.is_dir())
+
+    # Every bash at hand: the /bin/bash of macOS (3.2) does not stop at an
+    # unset variable in ${VAR%/*} under set -u; the runners' bash does.
+    BASHES = tuple(dict.fromkeys(path for path in ("/bin/bash", os.environ.get("TR_TEST_BASH"), shutil.which("bash"))
+                                 if path))
+
+    def test_the_cleanup_with_no_file_named_under_set_u_is_a_warning(self) -> None:
+        # Every caller runs under set -u: with QUILL_MEMBERSHIP_FILE unset the
+        # cleanup warns and removes nothing, instead of stopping the caller.
+        for bash in self.BASHES:
+            with self.subTest(bash=bash), tempfile.TemporaryDirectory() as directory:
+                made = Path(directory) / "quill-handover-a1B2c3"
+                made.mkdir()
+                (made / "handover.json").write_text("{}")
+                done = subprocess.run([bash, "--noprofile", "--norc", "-c",
+                                       "set -euo pipefail\nsource tools/enclave-rollout-drain-lib.sh\n"
+                                       "end_pass_handover\necho returned\n"],
+                                      cwd=ROOT, env={"PATH": "/usr/bin:/bin"},
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual((done.returncode, done.stdout), (0, "returned\n"), done.stderr)
+                self.assertIn("::warning::QUILL_MEMBERSHIP_FILE is not a handover new_pass_handover made; "
+                              "left as it is", done.stderr)
+                self.assertTrue((made / "handover.json").exists())
+
+    def test_a_handover_folder_whose_name_starts_with_a_dash_is_removed(self) -> None:
+        # A folder named relative to the current one, starting with a dash,
+        # is still a folder to remove, not options for rm; the folder it is
+        # in, and the one beside it, stay.
+        for bash in self.BASHES:
+            with self.subTest(bash=bash), tempfile.TemporaryDirectory() as directory:
+                parent = Path(directory) / "-x"
+                made, beside = parent / "quill-handover-a1B2c3", parent / "quill-handover-q7Zz09x"
+                for path in (made, beside):
+                    path.mkdir(parents=True)
+                    (path / "handover.json").write_text("{}")
+                done = subprocess.run([bash, "--noprofile", "--norc", "-c",
+                                       f"set -euo pipefail\nsource {ROOT}/tools/enclave-rollout-drain-lib.sh\n"
+                                       "end_pass_handover\n"],
+                                      cwd=directory, env={"PATH": "/usr/bin:/bin", "QUILL_MEMBERSHIP_FILE":
+                                                          "-x/quill-handover-a1B2c3/handover.json"},
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertFalse(made.exists())
+                self.assertTrue((beside / "handover.json").exists())
+                self.assertTrue(parent.is_dir())
 
     def test_the_stockout_finalizer_copies_only_what_its_own_pass_handed_over(self) -> None:
         # The drain step's pass handed over minutes before, in a file of its

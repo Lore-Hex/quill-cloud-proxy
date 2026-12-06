@@ -42,12 +42,14 @@ new_pass_handover() {
 
 # Removes the directory new_pass_handover made for the pass, and nothing else:
 # a QUILL_MEMBERSHIP_FILE of any other shape (a caller's own, a folder shared
-# with anything else) is left where it is, with a warning.
+# with anything else, none at all, under set -u too) is left where it is, with
+# a warning.
 end_pass_handover() {
-  local directory="${QUILL_MEMBERSHIP_FILE%/*}"
-  case "${directory##*/}/${QUILL_MEMBERSHIP_FILE##*/}" in
-    quill-handover-??????/handover.json) rm -rf "${directory}" ;;
-    *) echo "::warning::${QUILL_MEMBERSHIP_FILE:-QUILL_MEMBERSHIP_FILE} is not a handover new_pass_handover made; left as it is" >&2 ;;
+  local file="${QUILL_MEMBERSHIP_FILE-}"
+  local directory="${file%/*}"
+  case "${directory##*/}/${file##*/}" in
+    quill-handover-??????/handover.json) rm -rf -- "${directory}" ;;
+    *) echo "::warning::${file:-QUILL_MEMBERSHIP_FILE} is not a handover new_pass_handover made; left as it is" >&2 ;;
   esac
 }
 

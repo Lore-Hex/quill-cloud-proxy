@@ -46,6 +46,9 @@ and with it unreadable every address list is replaced by a count (shown).
 And the balancer's address leaves every backup name that still holds it
 even when nothing else is copied (follow_withdrawal): a name copied while
 the copy still carried it, or one a refused or failed copy did not reach.
+That change holds only if the name still holds what it was read as, so a
+copy that wrote the name in between is never undone by it; the name is read
+again instead.
 Every caller that runs this after a reconcile pass runs `--withdrawal-only`
 after one that failed, and after a full copy that failed
 (tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
@@ -372,6 +375,9 @@ def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], Drains]:
     ones that pass published under, not drains read now: a drain set after
     the pass and before this copy then stops the copy (check_drains),
     instead of being taken for the drains the record was published under.
+    The copy of a policy record is empty (its backup names are deleted) only
+    after a pass that published nothing in it; one that published instances
+    the record no longer holds any of is refused (ValueError).
     """
     view = balancer_view()
     rows = run_json(_source_command(record))
@@ -397,8 +403,18 @@ def source_copy(record: str = SOURCE_RECORD) -> tuple[list[str], Drains]:
     if record in POLICY_SOURCES:
         # A policy name never holds the balancer's address; one that did
         # would still not pass it on.
-        return normalized_ipv4(
-            [value for value in bound if _same_address(value) != view.address], minimum=0), drains
+        kept = [value for value in bound if _same_address(value) != view.address]
+        if published and not kept:
+            # The pass published instances here and the record holds none of
+            # them now: another writer (the scheduled reconciler, a hand
+            # edit) changed it after the pass, under drains not known here.
+            # An empty copy would delete the backup names on that change
+            # alone. Deleting them is what a pass that published nothing in
+            # the record asks for, and only that.
+            raise ValueError(f"{record} holds none of what the reconcile pass in this job published in it: "
+                             "it changed after that pass, and the backup names copied from it keep what "
+                             "they hold")
+        return normalized_ipv4(kept, minimum=0), drains
     if view.address is None:
         raise ValueError(f"{record} is not copied: {ADDRESS_UNREAD_FOR_COPY}")
     # A backup name never holds the balancer's address (module docstring).
@@ -460,13 +476,18 @@ def follow_withdrawal(
 
     Nothing else is copied, and the source is not read. Each name keeps every
     other address it has, as the reconciler's floor keeps the canonical
-    record's: taking one address out copies nothing, so no drains are read
-    for it. A name that is the balancer's address alone gets `union()`
-    (the attested membership, attested_membership) if it is an ordinary name
-    and there is one, and if the drains it was computed under are still the
-    drains when it is written; otherwise it is left as it is, said, and
-    counts as a failure. A policy name never gets addresses its own probe
-    did not qualify.
+    record's. The change holds only if the name still holds exactly what it
+    was read as (apply_alias, decided_from): what is written is then the
+    name as it stands at the write, less the balancer's address, so it
+    never puts back an address that a copy in between took out (a drained
+    region's) or drops one it put in. Refused because the name changed, it
+    is read again and decided again, WITHDRAWAL_ATTEMPTS times in all. A
+    name that is the balancer's address alone gets `union()` (the attested
+    membership, attested_membership) if it is an ordinary name and there is
+    one, and if the drains it was computed under are still the drains
+    before each attempt to write it; otherwise it is left as it is, said,
+    and counts as a failure. A policy name never gets addresses its own
+    probe did not qualify.
 
     Each name on its own: one that cannot be read or changed, for any
     reason (a zone that refuses access, an address no copy writes, an
@@ -478,43 +499,62 @@ def follow_withdrawal(
         if alias.source != source:
             continue
         try:
-            current = current_alias_ips(alias)
-            if address not in current:
-                continue
-            kept = [ip for ip in current if ip != address]
-            drained: Drains | None = None
-            if not kept:
-                if source in POLICY_SOURCES:
-                    failed = True
-                    print(f"{alias.name} is the balancer's address alone; left in place: a policy "
-                          "name is never given addresses its own probe did not qualify", file=sys.stderr)
-                    continue
-                try:
-                    kept, drained = union()
-                except NoMembership as exc:
-                    failed = True
-                    print(f"{alias.name} is the balancer's address alone; left in place: "
-                          f"{balancer.redact(_text(exc), address)}", file=sys.stderr)
-                    continue
-            print(f"{alias.name} {balancer.redact(str(current), address)} -> "
-                  f"{balancer.redact(str(kept), address)}: a backup name never holds "
-                  "the balancer's address")
-            if apply:
-                if drained is not None:
-                    try:
-                        check_drains(drained)
-                    except DrainsMoved as exc:
-                        failed = True
-                        print(f"{alias.name} is the balancer's address alone; left in place: "
-                              f"{balancer.redact(_text(exc), address)}", file=sys.stderr)
-                        continue
-                change_id = apply_alias(alias, kept)
-                print(f"{alias.name} update submitted: {change_id}")
+            if not _withdraw_from(alias, address, apply=apply, union=union):
+                failed = True
         except Exception as exc:  # noqa: BLE001 - one name never stops its siblings
             failed = True
             print(f"{alias.name} could not be read or changed: {balancer.redact(_text(exc), address)}; "
                   "it may still hold the balancer's address", file=sys.stderr)
     return not failed
+
+
+# How many times a withdrawal reads a name and decides its change, when
+# Route 53 refuses the change because the name changed after it was read.
+WITHDRAWAL_ATTEMPTS = 3
+
+
+def _withdraw_from(alias: AliasRecord, address: str, *, apply: bool, union: Union) -> bool:
+    """follow_withdrawal for one name: False if it was left holding the address."""
+    for _attempt in range(WITHDRAWAL_ATTEMPTS):
+        read = current_alias_record(alias)
+        current = alias_ips(read)
+        if address not in current:
+            return True
+        kept = [ip for ip in current if ip != address]
+        drained: Drains | None = None
+        if not kept:
+            if alias.source in POLICY_SOURCES:
+                print(f"{alias.name} is the balancer's address alone; left in place: a policy "
+                      "name is never given addresses its own probe did not qualify", file=sys.stderr)
+                return False
+            try:
+                kept, drained = union()
+            except NoMembership as exc:
+                print(f"{alias.name} is the balancer's address alone; left in place: "
+                      f"{balancer.redact(_text(exc), address)}", file=sys.stderr)
+                return False
+        print(f"{alias.name} {balancer.redact(str(current), address)} -> "
+              f"{balancer.redact(str(kept), address)}: a backup name never holds "
+              "the balancer's address")
+        if not apply:
+            return True
+        if drained is not None:
+            try:
+                check_drains(drained)
+            except DrainsMoved as exc:
+                print(f"{alias.name} is the balancer's address alone; left in place: "
+                      f"{balancer.redact(_text(exc), address)}", file=sys.stderr)
+                return False
+        try:
+            change_id = apply_alias(alias, kept, decided_from=read)
+        except ChangedSinceRead as exc:
+            print(f"{balancer.redact(_text(exc), address)}; reading it again", file=sys.stderr)
+            continue
+        print(f"{alias.name} update submitted: {change_id}")
+        return True
+    print(f"{alias.name} changed each time it was read ({WITHDRAWAL_ATTEMPTS} times); left as it is: "
+          "it may still hold the balancer's address", file=sys.stderr)
+    return False
 
 
 def withdrawal_only(*, apply: bool) -> int:
@@ -593,8 +633,8 @@ def current_alias_record(alias: AliasRecord, record_type: str = "A") -> dict[str
     return row
 
 
-def current_alias_ips(alias: AliasRecord) -> list[str]:
-    row = current_alias_record(alias)
+def alias_ips(row: dict[str, Any] | None) -> list[str]:
+    """The addresses of a record set as current_alias_record reads it."""
     if row is None:
         return []
     resources = row.get("ResourceRecords", [])
@@ -621,30 +661,70 @@ def change_batch(alias: AliasRecord, ips: list[str]) -> dict[str, object]:
     }
 
 
-def apply_alias(alias: AliasRecord, ips: list[str]) -> str:
+class ChangedSinceRead(RuntimeError):
+    """A backup name no longer holds what a change to it was decided from:
+    something else (a copy in another job, an operator) wrote it in between."""
+
+
+# apply_alias without decided_from: the copy's own write.
+_UNREAD: Any = object()
+
+
+def conditional_batch(alias: AliasRecord, ips: list[str], decided_from: dict[str, Any] | None) -> dict[str, object]:
+    """`ips` in place of `decided_from` (None: no record), as one change that
+    Route 53 applies whole or not at all: it refuses to delete a record set
+    that is not exactly the one named, and to create one that exists."""
+    changes: list[dict[str, object]] = []
+    if decided_from is not None:
+        changes.append({"Action": "DELETE", "ResourceRecordSet": decided_from})
+    changes.append({"Action": "CREATE", "ResourceRecordSet": {
+        "Name": alias.name, "Type": "A", "TTL": TTL, "ResourceRecords": [{"Value": ip} for ip in ips]}})
+    return {"Comment": "Mirror attested TrustedRouter gateway membership", "Changes": changes}
+
+
+def apply_alias(alias: AliasRecord, ips: list[str], *, decided_from: Any = _UNREAD) -> str:
+    """Write `ips` to `alias`; an empty list deletes a policy name.
+
+    With `decided_from`, the record set as current_alias_record read it when
+    the change was decided (None: there was none), the change holds only if
+    the name still holds exactly that, and ChangedSinceRead is raised if it
+    does not. Without it, a copy's UPSERT of what the pass published (its
+    drains read again right before it, check_drains); a deletion is always
+    of the record set read right before it."""
+    conditional = decided_from is not _UNREAD
     if ips:
-        batch = change_batch(alias, ips)
+        batch = conditional_batch(alias, ips, decided_from) if conditional else change_batch(alias, ips)
     else:
         if alias.source not in POLICY_SOURCES:
             raise ValueError("refusing to delete ordinary API alias")
         current = current_alias_record(alias)
+        if conditional and current != decided_from:
+            raise ChangedSinceRead(f"{alias.name} changed after it was read; it is not deleted")
         if current is None:
             return "already absent"
         batch = {"Comment": "Remove unqualified confidential API membership",
                  "Changes": [{"Action": "DELETE", "ResourceRecordSet": current}]}
-    payload = run_json(
-        [
-            "aws",
-            "route53",
-            "change-resource-record-sets",
-            "--hosted-zone-id",
-            alias.zone_id,
-            "--change-batch",
-            json.dumps(batch, separators=(",", ":")),
-            "--output",
-            "json",
-        ]
-    )
+    try:
+        payload = run_json(
+            [
+                "aws",
+                "route53",
+                "change-resource-record-sets",
+                "--hosted-zone-id",
+                alias.zone_id,
+                "--change-batch",
+                json.dumps(batch, separators=(",", ":")),
+                "--output",
+                "json",
+            ]
+        )
+    except RuntimeError as exc:
+        # The aws CLI names the error code: InvalidChangeBatch is what a
+        # record set that is not the one named (or one that exists) gets.
+        if conditional and "(InvalidChangeBatch)" in _text(exc):
+            raise ChangedSinceRead(f"Route 53 refused the change to {alias.name}: it no longer holds "
+                                   "what the change was decided from") from None
+        raise
     change = payload.get("ChangeInfo", {}) if isinstance(payload, dict) else {}
     change_id = change.get("Id") if isinstance(change, dict) else None
     if not isinstance(change_id, str) or not change_id:
@@ -811,7 +891,8 @@ def main() -> int:
                 if alias.source != source:
                     continue
                 try:
-                    current = current_alias_ips(alias)
+                    read = current_alias_record(alias)
+                    current = alias_ips(read)
                     if current == ips:
                         print(f"{alias.name} already matches attested canonical set ({len(ips)} A)")
                         continue
@@ -821,7 +902,11 @@ def main() -> int:
                         # Stop if a drain was set or cleared since the pass
                         # published what this copies: check_drains.
                         check_drains(drained)
-                        change_id = apply_alias(alias, ips)
+                        # A deletion (a policy name nothing qualified for)
+                        # deletes only what it was decided from; a name that
+                        # changed in between fails, and is not deleted.
+                        change_id = (apply_alias(alias, ips) if ips
+                                     else apply_alias(alias, ips, decided_from=read))
                         print(f"{alias.name} update submitted: {change_id}")
                 except Exception as exc:  # noqa: BLE001 - one name never stops its siblings
                     failures.append(exc)

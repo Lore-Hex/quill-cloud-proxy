@@ -38,7 +38,7 @@ class Route53AliasSyncTests(unittest.TestCase):
             mock.patch.object(SYNC, "provision_confidential_challenge_delegations", side_effect=RuntimeError("DNS unavailable")),
             mock.patch.object(SYNC, "source_copy", return_value=([VM_A, VM_B], SYNC.Drains(frozenset()))),
             mock.patch.object(SYNC, "check_drains") as checked,
-            mock.patch.object(SYNC, "current_alias_ips", return_value=[]),
+            mock.patch.object(SYNC, "current_alias_record", return_value=None),
             mock.patch.object(SYNC, "apply_alias") as publish,
         ):
             self.assertEqual(SYNC.main(), 1)
@@ -170,6 +170,47 @@ class Route53AliasSyncTests(unittest.TestCase):
                 SYNC.run_json(["gcloud", "dns", "record-sets"])
 
 
+def route53_change(backups: dict[str, list[str]], changes: dict[str, list[str] | None], batch: dict,
+                   ttls: dict[str, int] | None = None) -> None:
+    """A change batch as Route 53 applies it to `backups` (a name's A
+    record's values, none or [] for no record; at its TTL in `ttls`, 60 if
+    not there): whole or not at all. DELETE must name the record set exactly
+    as it is, and CREATE one that is not there, or the batch is refused as
+    the aws CLI reports it (InvalidChangeBatch); UPSERT writes either way.
+    `changes` records what each name the batch touched was left as (None:
+    no record)."""
+    ttls = {} if ttls is None else ttls
+    after = {name: list(values) for name, values in backups.items() if values}
+    after_ttls = dict(ttls)
+    for change in batch["Changes"]:
+        record, action = change["ResourceRecordSet"], change["Action"]
+        name = record["Name"]
+        held = after.get(name)
+        refused = ("aws route53 change-resource-record-sets failed with exit 254: An error occurred "
+                   "(InvalidChangeBatch) when calling the ChangeResourceRecordSets operation: "
+                   f"[Tried to {action.lower()} resource record set [name='{name}', type='A'] but ")
+        if action == "DELETE":
+            if held is None or record != {"Name": name, "Type": "A", "TTL": after_ttls.get(name, 60),
+                                          "ResourceRecords": [{"Value": value} for value in held]}:
+                raise RuntimeError(refused + "the values provided do not match the current values]")
+            del after[name]
+            after_ttls.pop(name, None)
+        elif action in ("CREATE", "UPSERT"):
+            if action == "CREATE" and held is not None:
+                raise RuntimeError(refused + "it already exists]")
+            after[name] = [item["Value"] for item in record["ResourceRecords"]]
+            after_ttls[name] = record["TTL"]
+        else:
+            raise AssertionError(f"unexpected change: {action}")
+    for change in batch["Changes"]:
+        name = change["ResourceRecordSet"]["Name"]
+        changes[name] = after.get(name)
+    backups.clear()
+    backups.update(after)
+    ttls.clear()
+    ttls.update(after_ttls)
+
+
 class Fleet:
     """What gcloud and the aws CLI answer, and what Route 53 holds.
 
@@ -232,14 +273,7 @@ class Fleet:
                     {"Value": f"_acme-challenge.api-{tier}-{owner}.trustedrouter.com."}]}]}
             return {"ResourceRecordSets": []}
         if command[:3] == ["aws", "route53", "change-resource-record-sets"]:
-            for change in json.loads(command[command.index("--change-batch") + 1])["Changes"]:
-                record = change["ResourceRecordSet"]
-                if change["Action"] == "UPSERT":
-                    self.backups[record["Name"]] = [item["Value"] for item in record["ResourceRecords"]]
-                    self.changes[record["Name"]] = self.backups[record["Name"]]
-                else:
-                    self.backups.pop(record["Name"], None)
-                    self.changes[record["Name"]] = None
+            route53_change(self.backups, self.changes, json.loads(command[command.index("--change-batch") + 1]))
             return {"ChangeInfo": {"Id": f"/change/{len(self.changes)}"}}
         raise AssertionError(f"unexpected command: {command}")
 

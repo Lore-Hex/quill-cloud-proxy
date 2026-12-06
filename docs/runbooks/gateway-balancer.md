@@ -149,15 +149,16 @@ balancer's: about 3 minutes in all, from `only` as from `mixed`. Setting it
 changes no backend capacity. Do not use the workflow for this: it queues
 behind a rollout.
 
-Until a pass has taken the address out of the canonical record and its
-mirror, callers still reach the balancer, so drains still follow it: a drain
-flag still takes the region's backend to capacity 0 (and a clear puts it
-back), and a roll still refuses a region whose backend is not at capacity 0. Each
-reads the canonical record and its mirror to tell (`balancer: the setting is
-off, but [...] still hold the balancer's address; drains still follow the
-balancer until a pass takes it out`), and a record that cannot be read
-counts as still holding it. Once no record holds it, `off` is what it always
-was.
+Until a pass has taken the address out of the canonical record, its mirror
+and the plain NYTE name (`api.nytokenexchange.com.`), callers still reach the
+balancer, so drains still follow it: a drain flag still takes the region's
+backend to capacity 0 (and a clear puts it back), and a roll still refuses a
+region whose backend is not at capacity 0. Each reads those records to tell
+(`balancer: the setting is off, but [...] still hold the balancer's address;
+drains still follow the balancer until a pass takes it out`), and a record
+that cannot be read counts as still holding it: an empty answer from gcloud,
+or one that is not a list of record sets, included. Once no record holds it,
+`off` is what it always was.
 
 The backup domains never hold the balancer's address, so the way back
 changes nothing there by itself; the next copy after that pass (the
@@ -501,7 +502,10 @@ lease is released as failed. Two more records to know about:
   `tools/sync-route53-api-aliases.py --withdrawal-only`, which copies
   nothing and makes one change: a backup name that holds the balancer's
   address loses it, whatever its source holds (the source is not read),
-  keeping its other addresses. It does that in every setting (after the way
+  keeping its other addresses, on the condition that the name still holds
+  what it was read as: a copy that writes the name in between (a rollout's,
+  in another job) is never undone, and the name is read again. It does that
+  in every setting (after the way
   back, `off`, a backup name must not keep the address either) and never
   prints the address. The ordinary
   copy takes every source and every backup name on its own (above), and,
@@ -1104,7 +1108,8 @@ and the clear after its gates puts it back.
 
 - `tools/deploy-gcp-mig.sh` refuses to roll a region whose backend is not at
   capacity 0 while the balancer is published, `off` included while the
-  canonical record or its mirror still holds its address: under the readiness check a
+  canonical record, its mirror or the plain NYTE name (`api.nytokenexchange.com.`)
+  still holds its address: under the readiness check a
   new instance takes balancer traffic once it has served one attestation,
   which is before the rollout's gates. Drain first.
 - A deploy run from before this tooling cannot roll while the setting is on:

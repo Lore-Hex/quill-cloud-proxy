@@ -1260,6 +1260,38 @@ class WithdrawnTests(unittest.TestCase):
         self.assertNotIn(CANONICAL, result.writes)
         self.assertEqual(result.writes[MIRROR], [CENTRAL])
 
+    def test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record(self) -> None:
+        # Through the real reader (gcloud_json, then each record's listing):
+        # an empty answer, or one that is not a list of record sets, is a
+        # record that cannot be read, reported as an error, and the other
+        # record is still handled. Read as absent it was skipped in silence,
+        # and an answer that was not a list stopped the floor's handling.
+        for stdout in ("", "{}", "null", '{"error": 1}', "[1]"):
+            with self.subTest(stdout=stdout):
+                answer = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+                with Balancer().installed(), \
+                        mock.patch.object(reconciler.subprocess, "run", return_value=answer) as run, \
+                        mock.patch.object(reconciler.time, "sleep"), \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    replaced = reconciler.canonical_below_the_floor(
+                        "off", None, apply=True, survivors=lambda: ([CENTRAL], None))
+                self.assertFalse(replaced)
+                records = [("canonical", reconciler.RECORD)]
+                records += [("compatibility mirror", record) for _zone, record in reconciler.CANONICAL_MIRRORS]
+                self.assertEqual(len(records), 2)
+                for label, record in records:
+                    self.assertIn(f"ERROR: reconcile: floor: {label} {record} could not be read", log.getvalue())
+                self.assertTrue(all(call.args[0][1:4] == ["dns", "record-sets", "list"]
+                                    for call in run.call_args_list), run.call_args_list)
+        # [] is an absent record: nothing to handle, and nothing to report.
+        with Balancer().installed(), \
+                mock.patch.object(reconciler.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, stdout="[]", stderr="")), \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            self.assertFalse(reconciler.canonical_below_the_floor(
+                "off", None, apply=True, survivors=lambda: ([CENTRAL], None)))
+        self.assertNotIn("ERROR", log.getvalue())
+
     def test_off_below_the_floor_a_drain_set_during_the_withdrawal_stops_it(self) -> None:
         # The withdrawal's write re-reads the drains first, as every write of
         # a pass does: one set meanwhile stops it.
@@ -2289,6 +2321,48 @@ class DrainFlagTests(unittest.TestCase):
         # With the setting on the records are not asked about.
         self.flag("mixed", {}, "us-east4", enabled=True)
         self.asked.assert_not_called()
+
+    def test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held(self) -> None:
+        # Through the real reader (gcloud_json, then each record's listing):
+        # an empty answer, or one that is not a list of record sets, is a
+        # record that cannot be read, never one without the balancer's
+        # address. So a drain set under `off` still takes the region out of
+        # the balancer before it is recorded. Only [] is an absent record.
+        for stdout, held in (("", True), (" \n", True), ("{}", True), ("null", True), ('{"error": 1}', True),
+                             ("[1]", True), ('"text"', True), ("[]", False)):
+            with self.subTest(stdout=stdout):
+                fake = Balancer()
+                events: list[tuple] = []
+
+                def set_capacity(region: str, value: float, fake: Balancer = fake) -> str:
+                    events.append(("capacity", region, value))
+                    return fake._set_capacity(region, value)
+
+                answer = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+                with fake.installed(), \
+                        mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                        mock.patch.object(reconciler.subprocess, "run", return_value=answer) as run, \
+                        mock.patch.object(balancer, "set_capacity", side_effect=set_capacity), \
+                        mock.patch.object(reconciler, "persistent_drains", return_value={}), \
+                        mock.patch.object(reconciler, "observed_balancer_mode", return_value="off"), \
+                        mock.patch.object(reconciler, "set_dns_txt",
+                                          side_effect=lambda zone, record, values: events.append(("txt", values))), \
+                        mock.patch.object(reconciler.time, "sleep"), \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    returned = reconciler.update_persistent_drain("us-east4", enabled=True, origin="rollout:7")
+                self.assertEqual(returned, {"us-east4": "rollout:7"})
+                recorded = ("txt", ['"v2;us-east4=rollout:7"'])
+                if held:
+                    self.assertEqual(events, [("capacity", "us-east4", 0), recorded])
+                    self.assertIn("could not be read", log.getvalue())
+                    self.assertIn("drains still follow the balancer", log.getvalue())
+                else:
+                    self.assertEqual(events, [recorded])
+                self.assertNotIn(ADDRESS, log.getvalue())
+                # Every command was a record listing, through the real reader.
+                self.assertTrue(run.call_args_list)
+                self.assertTrue(all(call.args[0][1:4] == ["dns", "record-sets", "list"]
+                                    for call in run.call_args_list), run.call_args_list)
 
     def test_whether_a_record_holds_the_balancer_is_read_from_the_records_and_its_address(self) -> None:
         cases = {

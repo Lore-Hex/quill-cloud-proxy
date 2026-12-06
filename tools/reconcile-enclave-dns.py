@@ -702,10 +702,18 @@ def gcloud_json(args: list[str]) -> object:
             last_error = f"{type(exc).__name__}: {exc}"
         else:
             if result.returncode == 0:
-                try:
-                    return json.loads(result.stdout or "[]")
-                except json.JSONDecodeError as exc:
-                    last_error = f"invalid JSON: {exc}"
+                # gcloud answers an empty listing with [] and a describe
+                # with an object, never with nothing. An empty answer says
+                # nothing: read as [] it would be "no such record", and a
+                # canonical record that still holds the balancer's address
+                # would read as one that does not (balancer_engaged).
+                if not (result.stdout or "").strip():
+                    last_error = "the answer was empty"
+                else:
+                    try:
+                        return json.loads(result.stdout)
+                    except json.JSONDecodeError as exc:
+                        last_error = f"invalid JSON: {exc}"
             else:
                 last_error = (result.stderr or result.stdout).strip() or (
                     f"exit status {result.returncode}"
@@ -909,14 +917,28 @@ def current_dns_record(
     record: str,
     record_type: str,
 ) -> dict | None:
-    rows = gcloud_json([
-        "dns", "record-sets", "list", "--zone", zone,
-        "--name", record, "--type", record_type,
-    ])
+    rows = _record_listing(zone, record, record_type)
     for r in rows:
         if r.get("name") == record and r.get("type") == record_type:
             return dict(r)
     return None
+
+
+def _record_listing(zone: str, record: str, record_type: str) -> list[dict]:
+    """The record sets gcloud lists for `record` and `record_type`.
+
+    Raises RuntimeError for an answer that is not a list of objects: only
+    [] says the record is absent. What the answer held is not said, since it
+    can be the balancer's address.
+    """
+    rows = gcloud_json([
+        "dns", "record-sets", "list", "--zone", zone,
+        "--name", record, "--type", record_type,
+    ])
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError(f"the {record_type} record {record} could not be listed: "
+                           "the answer was not a list of record sets")
+    return rows
 
 
 def current_dns_ips(zone: str, record: str) -> list[str]:
@@ -927,10 +949,7 @@ def current_dns_ips(zone: str, record: str) -> list[str]:
 
 
 def current_dns_txt(zone: str, record: str) -> list[str]:
-    rows = gcloud_json([
-        "dns", "record-sets", "list", "--zone", zone,
-        "--name", record, "--type", "TXT",
-    ])
+    rows = _record_listing(zone, record, "TXT")
     for row in rows:
         if row.get("name") == record and row.get("type") == "TXT":
             return list(row.get("rrdatas", []))
@@ -1145,6 +1164,8 @@ def records_holding_the_balancer() -> list[str]:
     now.
 
     Raises if the address or a record cannot be read: then it is not known.
+    An empty answer, or one that is not a list of record sets, is a record
+    that cannot be read (_record_listing), never one that is absent.
     """
     global _BALANCER_ADDRESS
     address = balancer.address()

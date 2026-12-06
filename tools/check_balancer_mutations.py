@@ -58,14 +58,18 @@ PAIR = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
         "          python3 tools/sync-route53-api-aliases.py --apply\n")
 GO_ENCLAVE = "go:./cmd/enclave"
 
-# No mutant here changes a cleanup: what is removed (rm, rmtree, unlink, the
-# reconciler's clear_membership, the library's end_pass_handover), when, or
+# No mutant here changes a cleanup: what is removed (rm, rmdir, rmtree,
+# unlink, any remove, the reconciler's clear_membership, the library's
+# end_pass_handover), when, or
 # which file or folder it acts on (where a handover is made or named). One
 # such mutant once removed a shared temporary folder. Each of those behaviours
 # is asserted by its own test instead:
 #   - a folder of another shape is never removed, and the pass's own always
-#     is: test_sync_route53_balancer.py CallerTests.
-#     test_only_a_folder_new_pass_handover_made_is_removed and
+#     is, none named under set -u and one whose name starts with a dash
+#     included: test_sync_route53_balancer.py CallerTests.
+#     test_only_a_folder_new_pass_handover_made_is_removed,
+#     test_the_cleanup_with_no_file_named_under_set_u_is_a_warning,
+#     test_a_handover_folder_whose_name_starts_with_a_dash_is_removed and
 #     test_each_call_hands_over_in_a_file_new_for_it;
 #   - a recovery's every pass gets a file new for it, removed after it:
 #     test_recover_gcp_region.py RecoverGCPRegionTests.
@@ -78,7 +82,7 @@ GO_ENCLAVE = "go:./cmd/enclave"
 #     temporary one (test_gcp_gateway_balancer.py MembershipTests).
 # check_mutations_touch_no_cleanup below refuses to run a list that has one.
 CLEANUP_PATTERN = re.compile(
-    r"\brm\b|rmtree|unlink|os\.remove|clear_membership|end_pass_handover|new_pass_handover"
+    r"\brm\b|rmdir|rmtree|unlink|remove|clear_membership|end_pass_handover|new_pass_handover"
     r"|mktemp|mkdtemp|TemporaryDirectory|QUILL_MEMBERSHIP_FILE|RUNNER_TEMP|TMPDIR")
 
 MUTATIONS = [
@@ -389,7 +393,9 @@ MUTATIONS = [
      '        return [view.address], drains\n',
      f"{T_SYNC}:BalancerInTheSourceTests.test_the_balancer_alone_is_replaced_by_the_attested_membership_handed_over"),
     ('the Route 53 copy keeps the balancer beside instances', SYNC,
+     '        return attested_membership(view.address)\n'
      '    kept = [value for value in bound if _same_address(value) != view.address]\n',
+     '        return attested_membership(view.address)\n'
      '    kept = list(bound)\n',
      f"{T_SYNC}:BalancerInTheSourceTests.test_mixed_copies_the_instances_without_the_balancer"),
     ('the membership stand-in carries drains read now, not those it was computed under', SYNC,
@@ -444,10 +450,6 @@ MUTATIONS = [
      '        return\n'
      '        raise DrainsMoved(f"the drain record could not be read, so whether {subject} is still "',
      f"{T_SYNC}:DrainsBeforeEveryWriteTests.test_a_drain_record_that_cannot_be_read_before_a_write_stops_it"),
-    ("drains that cannot be read before a write pass the drain check", SYNC,
-     "        raise DrainsMoved(f\"the drain record could not be read, so whether {subject} is still \"",
-     "        return\n        raise DrainsMoved(f\"the drain record could not be read, so whether {subject} is still \"",
-     f"{T_SYNC}:DrainsBeforeEveryWriteTests.test_a_drain_record_that_cannot_be_read_before_a_write_stops_it"),
     ('the drain check ignores a changed drain', SYNC,
      '    if current != drains.regions:',
      '    if False:',
@@ -486,12 +488,16 @@ MUTATIONS = [
      '    return published, Drains(frozenset(), record)',
      f"{T_SYNC}:BalancerInTheSourceTests.test_every_source_carries_the_drains_it_was_published_under"),
     ('a policy source carries no drains', SYNC,
-     '            [value for value in bound if _same_address(value) != view.address], minimum=0), drains',
-     '            [value for value in bound if _same_address(value) != view.address], minimum=0), Drains(frozenset(), record)',
+     '        return normalized_ipv4(kept, minimum=0), drains',
+     '        return normalized_ipv4(kept, minimum=0), Drains(frozenset(), record)',
      f"{T_SYNC}:BalancerInTheSourceTests.test_every_source_carries_the_drains_it_was_published_under"),
-    ("the withdrawal checks the drains only when it takes the membership", SYNC,
-     "                if drained is not None:\n                    try:\n                        check_drains(drained)",
-     "                if False:\n                    try:\n                        check_drains(drained)",
+    ('the withdrawal checks the drains only when it takes the membership', SYNC,
+     '        if drained is not None:\n'
+     '            try:\n'
+     '                check_drains(drained)',
+     '        if False:\n'
+     '            try:\n'
+     '                check_drains(drained)',
      f"{T_SYNC}:WithdrawalTests.test_a_drain_set_after_the_membership_was_taken_stops_every_write_from_it"),
     ('the Route 53 copy looks for no balancer with the setting off', SYNC,
      '    try:\n'
@@ -704,9 +710,13 @@ MUTATIONS = [
      "    if isinstance(version, bool) or version != MEMBERSHIP_VERSION:",
      "    if False:",
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
-    ("a membership without a time is read", B,
-     "    if isinstance(written, bool) or not isinstance(written, (int, float)):\n        raise ValueError(",
-     "    if isinstance(written, bool) or not isinstance(written, (int, float)):\n        written = time.time()\n    if False:\n        raise ValueError(",
+    ('a membership without a time is read', B,
+     '    if isinstance(written, bool) or not isinstance(written, (int, float)) or not math.isfinite(written):\n'
+     '        raise ValueError(',
+     '    if isinstance(written, bool) or not isinstance(written, (int, float)):\n'
+     '        written = time.time()\n'
+     '    if False:\n'
+     '        raise ValueError(',
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
     ('a membership of addresses that are not text is read', B,
      '    return isinstance(value, list) and all(isinstance(item, str) for item in value)',
@@ -1299,25 +1309,35 @@ MUTATIONS = [
      '        if named is None:',
      f"{T_MODULE}:GroupMembersTests.test_an_answer_that_cannot_be_understood_is_never_an_empty_group"),
     # The backup domains follow the withdrawal -----------------------------------
-    ("the withdrawal copies the source", SYNC,
-     "            kept = [ip for ip in current if ip != address]",
-     "            kept = [ip for ip in published if ip != address]",
+    ('the withdrawal copies the source', SYNC,
+     '        kept = [ip for ip in current if ip != address]\n',
+     '        kept = [ip for ip in published if ip != address]\n',
      f"{T_SYNC}:WithdrawalTests.test_it_never_adds_an_address_or_copies_the_source"),
-    ("the withdrawal changes nothing", SYNC,
-     "            if apply:\n                if drained is not None:\n                    try:",
-     "            if False:\n                if drained is not None:\n                    try:",
+    ('the withdrawal changes nothing', SYNC,
+     '        if not apply:\n'
+     '            return True\n',
+     '        if True:\n'
+     '            return True\n',
      f"{T_SYNC}:WithdrawalTests.test_after_a_failed_pass_the_address_leaves_every_backup_name_and_nothing_else_changes"),
-    ("a backup name that is the balancer alone keeps it", SYNC,
-     "                    kept, drained = union()\n",
-     "                    kept, drained = [address], None\n",
+    ('a backup name that is the balancer alone keeps it', SYNC,
+     '                kept, drained = union()\n',
+     '                kept, drained = [address], None\n',
      f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attested_membership"),
-    ("a policy backup name that is the balancer alone gets the attested membership", SYNC,
-     "                if source in POLICY_SOURCES:\n                    failed = True\n",
-     "                if False:\n                    failed = True\n",
+    ('a policy backup name that is the balancer alone gets the attested membership', SYNC,
+     '            if alias.source in POLICY_SOURCES:\n'
+     '                print(',
+     '            if False:\n'
+     '                print(',
      f"{T_SYNC}:WithdrawalTests.test_a_policy_name_that_is_the_balancer_alone_never_gets_the_membership"),
-    ("a backup name left as the balancer alone passes the run", SYNC,
-     "                except NoMembership as exc:\n                    failed = True\n",
-     "                except NoMembership as exc:\n",
+    ('a backup name left as the balancer alone passes the run', SYNC,
+     '            except NoMembership as exc:\n'
+     '                print(f"{alias.name} is the balancer\'s address alone; left in place: "\n'
+     '                      f"{balancer.redact(_text(exc), address)}", file=sys.stderr)\n'
+     '                return False\n',
+     '            except NoMembership as exc:\n'
+     '                print(f"{alias.name} is the balancer\'s address alone; left in place: "\n'
+     '                      f"{balancer.redact(_text(exc), address)}", file=sys.stderr)\n'
+     '                return True\n',
      f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_is_left_when_nothing_can_stand_in"),
     ("the withdrawal-only run never stands in for the balancer alone", SYNC,
      "        withdrawn = follow_withdrawal_everywhere(address, apply=apply, union=union)",
@@ -1327,12 +1347,21 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '            withdrawn = follow_withdrawal_everywhere(view.address, apply=args.apply, union=union)',
      '            withdrawn = follow_withdrawal_everywhere(view.address, apply=args.apply)',
      f"{T_SYNC}:WithdrawalTests.test_a_refused_ordinary_source_still_gives_a_name_that_is_the_balancer_alone_the_membership"),
-    ("a name keeps the address while its source holds it", SYNC,
-     "    failed = False\n    for alias in ALIASES:\n        if alias.source != source:\n            continue\n        try:\n"
-     "            current = current_alias_ips(alias)\n",
-     "    if address in source_ips(source):\n        return True\n"
-     "    failed = False\n    for alias in ALIASES:\n        if alias.source != source:\n            continue\n        try:\n"
-     "            current = current_alias_ips(alias)\n",
+    ('a name keeps the address while its source holds it', SYNC,
+     '    failed = False\n'
+     '    for alias in ALIASES:\n'
+     '        if alias.source != source:\n'
+     '            continue\n'
+     '        try:\n'
+     '            if not _withdraw_from(alias, address, apply=apply, union=union):\n',
+     '    if address in source_ips(source):\n'
+     '        return True\n'
+     '    failed = False\n'
+     '    for alias in ALIASES:\n'
+     '        if alias.source != source:\n'
+     '            continue\n'
+     '        try:\n'
+     '            if not _withdraw_from(alias, address, apply=apply, union=union):\n',
      f"{T_SYNC}:WithdrawalTests.test_a_name_loses_the_address_whatever_its_source_holds"),
     ("the withdrawal acts only under a published setting", SYNC,
      "    union = _once(lambda: attested_membership(address))\n    try:\n        withdrawn = ",
@@ -1340,10 +1369,132 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "            [\"gcloud\", \"dns\", \"record-sets\", \"list\", \"--project\", PROJECT, \"--zone\", SOURCE_ZONE, \"--name\", balancer.STATE_RECORD, \"--type\", \"TXT\", \"--format=json\"])):\n"
      "        return 0\n    union = _once(lambda: attested_membership(address))\n    try:\n        withdrawn = ",
      f"{T_SYNC}:WithdrawalTests.test_it_acts_in_every_setting_and_never_reads_the_setting"),
-    ("the withdrawal prints the address", SYNC,
-     "            print(f\"{alias.name} {balancer.redact(str(current), address)} -> \"",
-     "            print(f\"{alias.name} {current} -> \"",
+    ('the withdrawal prints the address', SYNC,
+     '        print(f"{alias.name} {balancer.redact(str(current), address)} -> "',
+     '        print(f"{alias.name} {current} -> "',
      f"{T_SYNC}:WithdrawalTests.test_after_a_failed_pass_the_address_leaves_every_backup_name_and_nothing_else_changes"),
+    ('the withdrawal writes unconditionally', SYNC,
+     '            change_id = apply_alias(alias, kept, decided_from=read)\n',
+     '            change_id = apply_alias(alias, kept)\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_in_between_is_never_undone"),
+    ("the withdrawal's change names only the new set", SYNC,
+     '            change_id = apply_alias(alias, kept, decided_from=read)\n',
+     '            change_id = apply_alias(alias, kept)\n',
+     f"{T_SYNC}:WithdrawalTests.test_its_change_holds_only_on_what_it_read"),
+    ('a refused withdrawal gives up at once', SYNC,
+     '            print(f"{balancer.redact(_text(exc), address)}; reading it again", file=sys.stderr)\n'
+     '            continue\n',
+     '            print(f"{balancer.redact(_text(exc), address)}; reading it again", file=sys.stderr)\n'
+     '            return False\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_in_between_is_never_undone"),
+    ('a name that keeps changing passes the run', SYNC,
+     '          "it may still hold the balancer\'s address", file=sys.stderr)\n'
+     '    return False\n'
+     '\n'
+     '\n'
+     'def withdrawal_only',
+     '          "it may still hold the balancer\'s address", file=sys.stderr)\n'
+     '    return True\n'
+     '\n'
+     '\n'
+     'def withdrawal_only',
+     f"{T_SYNC}:WithdrawalTests.test_a_name_that_keeps_changing_is_left_and_fails_the_run"),
+    ('the drains are read only before the first attempt', SYNC,
+     '        if drained is not None:\n'
+     '            try:\n'
+     '                check_drains(drained)',
+     '        if drained is not None and _attempt == 0:\n'
+     '            try:\n'
+     '                check_drains(drained)',
+     f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_reads_the_drains_again_before_each_attempt"),
+    ('a refused conditional change is not told from a failure', SYNC,
+     '        if conditional and "(InvalidChangeBatch)" in _text(exc):\n',
+     '        if False:\n',
+     f"{T_SYNC}:WithdrawalTests.test_a_copy_in_between_is_never_undone"),
+    ('a refused conditional deletion is a plain failure', SYNC,
+     '        if conditional and "(InvalidChangeBatch)" in _text(exc):\n',
+     '        if False:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_deletes_only_the_record_set_it_was_decided_from"),
+    ('the conditional change deletes nothing first', SYNC,
+     '        changes.append({"Action": "DELETE", "ResourceRecordSet": decided_from})\n',
+     '        pass\n',
+     f"{T_SYNC}:WithdrawalTests.test_its_change_holds_only_on_what_it_read"),
+    ('a deletion deletes a name that changed since it was decided', SYNC,
+     '        if conditional and current != decided_from:\n',
+     '        if False:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_deletes_only_the_record_set_it_was_decided_from"),
+    ("a copy's deletion is not decided from what it read", SYNC,
+     '                                     else apply_alias(alias, ips, decided_from=read))\n',
+     '                                     else apply_alias(alias, ips))\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_deletion_deletes_only_the_record_set_it_was_decided_from"),
+    ('a policy record another writer changed is copied empty', SYNC,
+     '        if published and not kept:\n',
+     '        if False:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_a_record_that_changed_after_the_pass_is_not_copied_and_its_names_keep_what_they_hold"),
+    ('a policy record the pass published nothing in is refused', SYNC,
+     '        if published and not kept:\n',
+     '        if not kept:\n',
+     f"{T_SYNC}:PolicyCopyTests.test_after_a_pass_that_published_nothing_in_it_its_names_are_deleted"),
+    ('an empty gcloud answer is an empty list', R,
+     '                if not (result.stdout or "").strip():\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout)\n',
+     '                if False:\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout or "[]")\n',
+     f"{T_DNS}:GcloudReadTests.test_an_empty_answer_is_retried_and_never_read_as_an_empty_list"),
+    ('an empty gcloud answer under off says no record holds the balancer', R,
+     '                if not (result.stdout or "").strip():\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout)\n',
+     '                if False:\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout or "[]")\n',
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held"),
+    ('an empty gcloud answer below the floor is skipped in silence', R,
+     '                if not (result.stdout or "").strip():\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout)\n',
+     '                if False:\n'
+     '                    last_error = "the answer was empty"\n'
+     '                else:\n'
+     '                    try:\n'
+     '                        return json.loads(result.stdout or "[]")\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
+    ('a record listing that is not a list is read as one', R,
+     '    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):\n',
+     '    if False:\n',
+     f"{T_DNS}:GcloudReadTests.test_a_listing_that_is_not_a_list_of_record_sets_cannot_be_read"),
+    ('a listing that is not a list under off says no record holds the balancer', R,
+     '    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):\n',
+     '    if not isinstance(rows, (list, dict)) or not all(isinstance(row, (dict, str)) for row in rows):\n',
+     f"{T_RECONCILE}:DrainFlagTests.test_with_the_setting_off_an_answer_that_says_nothing_counts_as_held"),
+    ('a listing of something other than record sets is read', R,
+     '    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):\n',
+     '    if not isinstance(rows, list):\n',
+     f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_an_answer_that_says_nothing_is_an_error_for_its_record"),
+    ('a membership whose time is not a number is read', B,
+     ' or not math.isfinite(written):\n',
+     ':\n',
+     f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
+    ("an unlistable record's error names the address", B,
+     '            raise Unreadable(f"the A record {record} could not be listed")\n',
+     '            raise Unreadable(f"the A record {record} could not be listed ({address_value})")\n',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
+    ('a record that cannot be understood names the address in its error', B,
+     '                    raise Unreadable(f"the A record {record} cannot be understood ({exc})") from None\n',
+     '                    raise Unreadable(f"the A record {record} cannot be understood ({exc}, {address_value})") from None\n',
+     f"{T_MODULE}:PrerollTests.test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0"),
     ("a failed withdrawal prints the address", SYNC,
      "f\"balancer's address: {balancer.redact(_text(exc), address)}\"",
      "f\"balancer's address: {exc}\"",
