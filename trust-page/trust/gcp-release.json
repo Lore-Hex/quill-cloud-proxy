@@ -1,16 +1,18 @@
 {
   "accepted_image_digests": [
     "sha256:023a1fb0245bbacf6f271c72b34ebb48ec28005d4434228170c5d143b8ee220f",
-    "sha256:4ecf36348335deef574e879901223fa2201f5eee913faac6f6aa6482552c4b1b"
+    "sha256:4ecf36348335deef574e879901223fa2201f5eee913faac6f6aa6482552c4b1b",
+    "sha256:224eda38a52d7cb96a7a49899b821baca8cff9a55d2c7880e205f9535d819bcd"
   ],
   "accepted_image_references": [
     "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-2bfb8e67",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-a5c00bde"
+    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-a5c00bde",
+    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-da4d2154"
   ],
   "api_base_url": "https://api.trustedrouter.com/v1",
   "attestation_audience": "quill-cloud",
   "attestation_issuer": "https://confidentialcomputing.googleapis.com",
-  "commit": "a5c00bde",
+  "commit": "da4d2154",
   "compliance": {
     "hipaa_readiness": "https://trustedrouter.com/legal/hipaa-readiness",
     "hipaa_status": "readiness_documentation_prepared_baa_required_for_phi",
@@ -26,8 +28,8 @@
     "control_plane_prompt_access": false,
     "prompt_output_storage": false
   },
-  "image_digest": "sha256:4ecf36348335deef574e879901223fa2201f5eee913faac6f6aa6482552c4b1b",
-  "image_reference": "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-a5c00bde",
+  "image_digest": "sha256:224eda38a52d7cb96a7a49899b821baca8cff9a55d2c7880e205f9535d819bcd",
+  "image_reference": "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-da4d2154",
   "platform": "gcp-confidential-space",
   "receipts": {
     "accepted_specs": [
@@ -47,7 +49,7 @@
   },
   "release_state": "rolling",
   "released_by": "github-actions:deploy-enclave-gcp",
-  "source_commit": "a5c00bde",
+  "source_commit": "da4d2154",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
   "source_repositories": {
     "attested_gateway": "https://github.com/Lore-Hex/quill-cloud-proxy",
