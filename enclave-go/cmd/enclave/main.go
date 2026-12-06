@@ -2015,7 +2015,7 @@ func serveResponsesNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2136,7 +2136,7 @@ func serveChatNonStreaming(
 	if selectedModel != "" {
 		req.Model = selectedModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(req.Model, authorization)
 	var body bytes.Buffer
 	if err := adapter.WriteChatCompletionResponseWithProviderMetadata(
 		&body, requestID, responseModel, result.Text, adapter.VisibleThinking(req, result.Thinking),
@@ -2302,7 +2302,7 @@ func serveStreaming(
 		}
 		defer stageDController.stopCadence()
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(req.Model, authorization)
 	if polyphemusReceiptFromContext(ctx) != nil {
 		responseModel = polyphemusModel
 	}
@@ -2644,6 +2644,8 @@ func serveStreaming(
 	if stageDControl == nil {
 		stageDControl = &adapter.StreamControl{}
 	}
+	// The provider's word for the ordinary tier tells which provider served.
+	stageDControl.HideProviderServiceTier = hidesUpstreamIdentity(authorization)
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
@@ -2887,7 +2889,7 @@ func serveMessages(
 		if selectedModel != "" {
 			req.Model = selectedModel
 		}
-		responseModel := authorizationResponseModel(req.Model, authorization)
+		responseModel := publicResponseModel(req.Model, authorization)
 		var envelope bytes.Buffer
 		if err := adapter.WriteMessagesResponse(&envelope, messageID, responseModel, result, inputTokens, outputTokens); err != nil {
 			// Nothing is delivered and nothing has been settled: close the hold.
@@ -2944,7 +2946,7 @@ func serveMessages(
 	if streamModel := selectedRoute.Model(req.Model, authorization); streamModel != "" {
 		req.Model = streamModel
 	}
-	responseModel := authorizationResponseModel(req.Model, authorization)
+	responseModel := publicResponseModel(req.Model, authorization)
 	providerErr, headErr := selectedRoute.WriteStreamHead(conn)
 	if providerErr != nil {
 		_ = pr.Close()

@@ -53,9 +53,18 @@ func annotateSettledResponseMetadata(
 		if result.Usage.ReasoningTokens > 0 {
 			routeUsage["reasoning_tokens"] = result.Usage.ReasoningTokens
 		}
-		if result.Usage.ServiceTier != "" {
-			payload["service_tier"] = result.Usage.ServiceTier
-			routeUsage["service_tier"] = result.Usage.ServiceTier
+		if tier := result.Usage.ServiceTier; tier != "" {
+			if hidesUpstreamIdentity(authorization) {
+				// The provider's word for the ordinary tier tells which
+				// provider served; settlement already has the original.
+				tier = adapter.NeutralServiceTier(tier, false)
+			}
+			if tier != "" {
+				payload["service_tier"] = tier
+				routeUsage["service_tier"] = tier
+			} else {
+				delete(payload, "service_tier")
+			}
 		}
 	}
 	if promptTokens := tokenCountFromUsage(usage, "prompt_tokens", "input_tokens"); promptTokens > 0 {

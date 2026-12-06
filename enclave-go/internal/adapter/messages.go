@@ -437,11 +437,13 @@ type AnthropicRelayOptions struct {
 	// BeforeTerminal annotates the terminal message_delta usage before it is
 	// encoded, and must call Emit.
 	BeforeTerminal func(StreamTerminal) error
-	// HideUpstreamIdentity replaces a native message_start's message.id and
-	// message.model with the relay's messageID and model, for routes that
-	// hide what serves them. A native stream otherwise relays the upstream
-	// message ID and model name, and both name the serving model and
-	// provider. Synthetic streams already use messageID and model.
+	// HideUpstreamIdentity is for routes that hide what serves them. A native
+	// message_start's message.id and message.model become the relay's
+	// messageID and model, a usage service_tier becomes NeutralServiceTier,
+	// and an upstream error event keeps only its error type. SSE id, retry and
+	// comment lines are kept, with the upstream message ID and model replaced
+	// wherever they repeat them. Synthetic streams already use messageID and
+	// model. Settlement reads every value before it is rewritten.
 	HideUpstreamIdentity bool
 }
 
@@ -454,7 +456,10 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	scanner.Split(SplitDoubleNewline)
 
 	passthrough := false
-	first := true
+	modeChosen := false
+	// identity replaces the upstream message ID and model in the SSE fields
+	// around a hidden route's data lines; nil until a message_start names them.
+	var identity *strings.Replacer
 	started := false       // synthetic message_start written
 	textBlockOpen := false // synthetic text block open
 	nextIndex := 0
@@ -526,7 +531,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			return nil
 		}
 		if passthrough && beforeTerminal == nil {
-			_, err := io.WriteString(w, terminalRaw+"\n\n")
+			_, err := io.WriteString(w, string(sanitizeSSEFields([]byte(terminalRaw), identity))+"\n\n")
 			return err
 		}
 		return writeEvent("message_delta", terminalDelta)
@@ -539,8 +544,23 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		if dataJSON == nil {
 			continue
 		}
-		if first {
-			first = false
+		if !modeChosen {
+			if !anthropicStructuralEvent(eventName) {
+				// A preamble event (a ping, say) precedes the first frame. Relay it
+				// as sent and pick the mode at the first frame, so a native stream
+				// is never mistaken for one that needs synthetic framing.
+				if options.HideUpstreamIdentity && eventName == "error" {
+					var err error
+					if raw, err = replaceSSEData(raw, neutralAnthropicError(dataJSON)); err != nil {
+						return StreamResult{}, err
+					}
+				}
+				if _, err := w.Write(append(append([]byte{}, raw...), '\n', '\n')); err != nil {
+					return StreamResult{}, err
+				}
+				continue
+			}
+			modeChosen = true
 			passthrough = eventName == "message_start"
 		}
 
@@ -553,13 +573,14 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			// (input_tokens:0) would settle on the chars/4 estimate here.
 			mergeMessageStartUsage(&usage, getMap(dataJSON, "message"))
 			if message := getMap(dataJSON, "message"); options.HideUpstreamIdentity && message != nil {
+				identity = upstreamIdentityReplacer(identity, getString(message, "id"), messageID, getString(message, "model"), model)
 				message["id"], message["model"] = messageID, model
-				// Passthrough writes raw bytes, so re-encode them.
-				body, err := json.Marshal(dataJSON)
-				if err != nil {
+				neutralizeServiceTier(getMap(message, "usage"))
+				// Passthrough writes raw bytes, so re-encode the data line.
+				var err error
+				if raw, err = replaceSSEData(raw, dataJSON); err != nil {
 					return StreamResult{}, err
 				}
-				raw = []byte("event: " + eventName + "\ndata: " + string(body))
 			}
 		case "content_block_start":
 			if block := getMap(dataJSON, "content_block"); block != nil && getString(block, "type") == "tool_use" {
@@ -589,14 +610,24 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			}
 			usageBody := getMap(dataJSON, "usage")
 			mergeUsage(&usage, usageBody)
-			if _, private := usageBody["price_tier_input_tokens"]; private {
-				delete(usageBody, "price_tier_input_tokens")
+			_, private := usageBody["price_tier_input_tokens"]
+			delete(usageBody, "price_tier_input_tokens")
+			if options.HideUpstreamIdentity && neutralizeServiceTier(usageBody) {
+				private = true
+			}
+			if private {
 				// Passthrough and deferred terminal events also use raw bytes.
-				body, err := json.Marshal(dataJSON)
-				if err != nil {
+				var err error
+				if raw, err = replaceSSEData(raw, dataJSON); err != nil {
 					return StreamResult{}, err
 				}
-				raw = []byte("event: " + eventName + "\ndata: " + string(body))
+			}
+		case "error":
+			if options.HideUpstreamIdentity {
+				var err error
+				if raw, err = replaceSSEData(raw, neutralAnthropicError(dataJSON)); err != nil {
+					return StreamResult{}, err
+				}
 			}
 		}
 
@@ -630,7 +661,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				}
 				continue
 			}
-			if _, err := w.Write(raw); err != nil {
+			if _, err := w.Write(sanitizeSSEFields(raw, identity)); err != nil {
 				return StreamResult{}, err
 			}
 			if _, err := w.Write([]byte("\n\n")); err != nil {
@@ -734,6 +765,135 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		}
 	}
 	return relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder), nil
+}
+
+// anthropicStructuralEvent reports the events that frame a Messages stream.
+func anthropicStructuralEvent(name string) bool {
+	switch name {
+	case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
+		return true
+	}
+	return false
+}
+
+// replaceSSEData re-encodes payload into the block's JSON data line, the one
+// parseSSEBlock reads, and keeps every other line (event, id, retry, comments)
+// as the upstream sent it.
+func replaceSSEData(block []byte, payload map[string]any) ([]byte, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(block), "\n")
+	target := -1
+	for i, line := range lines {
+		if data, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "data: "); ok {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(data), &parsed) == nil {
+				target = i
+			}
+		}
+	}
+	if target < 0 {
+		return block, nil
+	}
+	suffix := ""
+	if strings.HasSuffix(lines[target], "\r") {
+		suffix = "\r"
+	}
+	lines[target] = "data: " + string(body) + suffix
+	return []byte(strings.Join(lines, "\n")), nil
+}
+
+// upstreamIdentityReplacer adds the upstream message ID and model a hidden
+// route's message_start named to the replacer for the SSE fields around it.
+func upstreamIdentityReplacer(current *strings.Replacer, upstreamID, messageID, upstreamModel, model string) *strings.Replacer {
+	var pairs []string
+	if upstreamID != "" && upstreamID != messageID {
+		pairs = append(pairs, upstreamID, messageID)
+	}
+	if upstreamModel != "" && upstreamModel != model {
+		pairs = append(pairs, upstreamModel, model)
+	}
+	if len(pairs) == 0 {
+		return current
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+// sanitizeSSEFields replaces the upstream message ID and model in a block's
+// non-data lines (an SSE id, a comment). Data lines are left alone: their
+// JSON is rewritten field by field, and text the model wrote is not touched.
+func sanitizeSSEFields(block []byte, identity *strings.Replacer) []byte {
+	if identity == nil {
+		return block
+	}
+	lines := strings.Split(string(block), "\n")
+	changed := false
+	for i, line := range lines {
+		if strings.HasPrefix(line, "data:") || strings.HasPrefix(line, "event:") {
+			continue
+		}
+		if replaced := identity.Replace(line); replaced != line {
+			lines[i], changed = replaced, true
+		}
+	}
+	if !changed {
+		return block
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
+
+// NeutralServiceTier is the service tier a route that hides what serves it
+// may publish. Providers name the ordinary tier differently (Anthropic
+// "standard", OpenAI "default"), so the raw word tells which one served. The
+// ordinary tier is published as the API shape's own word, priority as is, and
+// a tier only some providers have is omitted (""). Settlement keeps the
+// provider's value.
+func NeutralServiceTier(reported string, messagesShape bool) string {
+	switch strings.ToLower(strings.TrimSpace(reported)) {
+	case "standard", "default":
+		if messagesShape {
+			return "standard"
+		}
+		return "default"
+	case "priority":
+		return "priority"
+	}
+	return ""
+}
+
+// neutralizeServiceTier rewrites an Anthropic usage object's service_tier to
+// NeutralServiceTier, reporting whether it changed anything.
+func neutralizeServiceTier(usageBody map[string]any) bool {
+	raw, ok := usageBody["service_tier"]
+	if !ok {
+		return false
+	}
+	reported, _ := raw.(string)
+	neutral := NeutralServiceTier(reported, true)
+	if neutral == "" {
+		delete(usageBody, "service_tier")
+		return true
+	}
+	if neutral == raw {
+		return false
+	}
+	usageBody["service_tier"] = neutral
+	return true
+}
+
+// neutralAnthropicError is the error event a hidden route relays: the
+// standard error type, without the provider's message or request ID.
+func neutralAnthropicError(event map[string]any) map[string]any {
+	errorType := getString(getMap(event, "error"), "type")
+	if !strings.HasSuffix(errorType, "_error") || strings.TrimRight(errorType, "abcdefghijklmnopqrstuvwxyz_") != "" {
+		errorType = "api_error"
+	}
+	return map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": errorType, "message": "upstream provider error"},
+	}
 }
 
 func relayResult(

@@ -38,6 +38,18 @@ func hiddenRouteModel(authorization *trustedrouter.Authorization) string {
 	return authorizationResponseModel(strings.TrimSpace(authorization.RequestedModel), authorization)
 }
 
+// publicResponseModel is the model name a reply carries: hiddenRouteModel on
+// a route that hides what serves it, else the authorization's response model
+// or fallback (the model the request names).
+func publicResponseModel(fallback string, authorization *trustedrouter.Authorization) string {
+	if hidesUpstreamIdentity(authorization) {
+		if modelID := hiddenRouteModel(authorization); modelID != "" {
+			return modelID
+		}
+	}
+	return authorizationResponseModel(fallback, authorization)
+}
+
 func requestResponseModel(req *types.OpenAIChatRequest, fallback string) string {
 	if req != nil {
 		modelID := strings.TrimSpace(req.ResponseModel)

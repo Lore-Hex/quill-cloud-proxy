@@ -844,6 +844,18 @@ type StreamControl struct {
 	BeforeTerminal       func(StreamTerminal) error
 	// ToolCallID rewrites the call_id the client sees for each function call.
 	ToolCallID func(string) string
+	// HideProviderServiceTier publishes NeutralServiceTier in place of the
+	// provider's service tier, for routes that hide what serves them. The
+	// StreamResult keeps the provider's value for settlement.
+	HideProviderServiceTier bool
+}
+
+// publicServiceTier is the service tier a chat or Responses stream shows.
+func (control *StreamControl) publicServiceTier(reported string) string {
+	if control != nil && control.HideProviderServiceTier {
+		return NeutralServiceTier(reported, false)
+	}
+	return reported
 }
 
 type StreamTerminal struct {
@@ -1027,7 +1039,14 @@ func TransformStreamCaptureControlled(
 				return err
 			}
 			if emitUsageChunk && (usage != nil || len(usageFields) > 0) {
-				if err := writeUsageChunk(w, requestID, model, created, usage, usageFields); err != nil {
+				chunkUsage := usage
+				if usage != nil && control.publicServiceTier(usage.ServiceTier) != usage.ServiceTier {
+					// A copy, so the StreamResult keeps the provider's tier.
+					public := *usage
+					public.ServiceTier = control.publicServiceTier(usage.ServiceTier)
+					chunkUsage = &public
+				}
+				if err := writeUsageChunk(w, requestID, model, created, chunkUsage, usageFields); err != nil {
 					return err
 				}
 			}
