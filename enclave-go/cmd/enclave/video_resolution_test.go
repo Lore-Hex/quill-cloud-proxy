@@ -70,7 +70,7 @@ func TestVideoResolutionTariffDispatchAndSettlement(t *testing.T) {
 				case "/queue":
 					veniceQueues++
 					if tc.primary == "venice" {
-						w.WriteHeader(http.StatusServiceUnavailable)
+						w.WriteHeader(http.StatusTooManyRequests)
 						return
 					}
 					io.WriteString(w, `{"model":"venice-native","queue_id":"venice-job"}`)

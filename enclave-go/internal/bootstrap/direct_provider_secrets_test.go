@@ -26,22 +26,23 @@ func TestDirectProviderSecretSpecsAreDistinctAndAssignByProvider(t *testing.T) {
 }
 
 func TestResolveDirectProviderSecretNames(t *testing.T) {
-	for _, spec := range directproviders.All() {
+	for _, spec := range directproviders.GCP() {
 		t.Setenv(spec.SecretEnv, "")
 	}
 	t.Setenv("QUILL_NEXTBIT_SECRET", " trustedrouter-nextbit-api-key ")
 	t.Setenv("QUILL_TENCENT_SECRET", " trustedrouter-tencent-tokenhub-api-key ")
+	t.Setenv("QUILL_JUICE_SECRET", "trustedrouter-juice-api-key")
 	names, err := resolveDirectProviderSecretNames("bootstrap/test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 2 || names["nextbit"] != "trustedrouter-nextbit-api-key" || names["tencent"] != "trustedrouter-tencent-tokenhub-api-key" {
+	if len(names) != 3 || names["nextbit"] != "trustedrouter-nextbit-api-key" || names["tencent"] != "trustedrouter-tencent-tokenhub-api-key" || names["juice"] != "trustedrouter-juice-api-key" {
 		t.Fatalf("resolved names = %#v", names)
 	}
 }
 
 func TestResolveDirectProviderSecretNamesRejectsWhitespace(t *testing.T) {
-	for _, spec := range directproviders.All() {
+	for _, spec := range directproviders.GCP() {
 		t.Setenv(spec.SecretEnv, "")
 	}
 	for _, env := range []string{"QUILL_NEXTBIT_SECRET", "QUILL_TENCENT_SECRET"} {

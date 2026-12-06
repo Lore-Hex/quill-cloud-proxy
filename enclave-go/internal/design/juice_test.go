@@ -3,10 +3,13 @@ package design
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/asyncjob"
 )
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -128,7 +131,7 @@ func TestJuiceNoRedirectOrReplay(t *testing.T) {
 		resp.Header.Set("Location", "https://other.example/")
 		return resp, nil
 	}))
-	if _, err := j.Create(context.Background(), ref, "brief"); err == nil || strings.Contains(err.Error(), "private upstream text") || calls != 1 {
+	if _, err := j.Create(context.Background(), ref, "brief"); !errors.Is(err, asyncjob.Unconfirmed) || strings.Contains(err.Error(), "private upstream text") || calls != 1 {
 		t.Fatal("did not fail closed")
 	}
 	if _, err := j.Retrieve(context.Background(), ref, "../gen_test", false); err == nil || calls != 1 {
@@ -136,5 +139,22 @@ func TestJuiceNoRedirectOrReplay(t *testing.T) {
 	}
 	if _, err := j.Create(context.Background(), "", "brief"); err == nil || calls != 1 {
 		t.Fatal("invalid operation reached upstream")
+	}
+}
+
+func TestJuiceCreateDisposition(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		unknown bool
+	}{{200, true}, {409, true}, {502, true}, {400, false}, {429, false}} {
+		calls := 0
+		j, _ := NewJuice("fixture", roundTrip(func(*http.Request) (*http.Response, error) {
+			calls++
+			return response(tc.status, "not a receipt"), nil
+		}))
+		_, err := j.Create(context.Background(), ref, "brief")
+		if err == nil || errors.Is(err, asyncjob.Unconfirmed) != tc.unknown || calls != 1 {
+			t.Fatalf("status=%d error=%v calls=%d", tc.status, err, calls)
+		}
 	}
 }

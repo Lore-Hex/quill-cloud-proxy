@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/asyncjob"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -335,6 +336,12 @@ func (s *videoService) serveCreate(ctx context.Context, conn io.Writer, body []b
 	}
 	selected, queued, err := s.queueVideoJob(ctx, resolved, routes, auth)
 	if err != nil {
+		if errors.Is(err, asyncjob.Unconfirmed) {
+			// The durable job is the caller's handle, including on replay. Do
+			// not refund in this request or try another paid route.
+			writeVideoJobResponse(conn, http.StatusAccepted, stored)
+			return
+		}
 		_ = s.control.Refund(ctx, auth, videoErrorStatus(err), "video_provider_error", 0.001, nil)
 		_, _ = s.control.UpdateVideoJob(ctx, stored, "failed", "", "FAILED", "", "provider_error", 5)
 		writeVideoProviderError(conn, err, "video provider rejected the job")
@@ -348,7 +355,7 @@ func (s *videoService) serveCreate(ctx context.Context, conn io.Writer, body []b
 		// The provider may already be working. Do not submit a duplicate and do
 		// not pretend the job failed; the deterministic idempotency record keeps
 		// the hold bounded while operators repair this rare control-plane split.
-		writeOpenAIError(conn, 503, "video job was queued but its status is temporarily unavailable", "server_error", "video_job_update_unavailable", "")
+		writeVideoJobResponse(conn, http.StatusAccepted, stored)
 		return
 	}
 	writeVideoJobResponse(conn, http.StatusAccepted, stored)
@@ -559,6 +566,16 @@ func (s *videoService) queueVideoJob(
 		}
 		lastErr = err
 		var rejection *video.HTTPError
+		var input *video.InputError
+		if !errors.As(err, &input) {
+			status := 0
+			if errors.As(err, &rejection) {
+				status = rejection.Status
+			}
+			if classified := asyncjob.SubmissionError(err, status); errors.Is(classified, asyncjob.Unconfirmed) {
+				return route, nil, classified
+			}
+		}
 		if route.Provider == "fal" && errors.As(err, &rejection) && rejection.Provider == "fal" && rejection.Status == http.StatusPaymentRequired &&
 			s.providers.IsPairedFALPrimary(route.ManagedKeyGeneration) && len(shadowAuth) > 0 {
 			s.control.ReportFALPrimary402(ctx, shadowAuth[0], route.EndpointID, route.ManagedKeyGeneration)
@@ -828,6 +845,10 @@ func parseVideoJobPath(path string) (string, bool, bool) {
 }
 
 func videoRequestFingerprint(bearer string, req *video.CreateRequest) string {
+	return paidJobFingerprint(bearer, req)
+}
+
+func paidJobFingerprint(bearer string, req any) string {
 	canonical, err := json.Marshal(req)
 	if err != nil {
 		return ""

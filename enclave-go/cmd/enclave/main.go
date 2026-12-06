@@ -39,6 +39,7 @@ import (
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/bootstrap"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/design"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/entropy"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
@@ -320,6 +321,10 @@ func main() {
 	trGateway.SetCredentialGuard(authProtector)
 	authProtector.StartStats(ctx, os.Stderr, time.Minute)
 	startProviderCircuitStats(ctx, os.Stderr, time.Minute)
+	if key := boot.ProviderAPIKeys["juice"]; key != "" && !pqtransport.Required {
+		juiceGateway, _ = design.NewJuice(key, llm.NewProviderHTTPClient().Transport)
+		startDesignWorker(ctx, trGateway, juiceGateway)
+	}
 	videoGateway = newVideoService(videoProviderKeys(boot), trGateway)
 	if !pqtransport.Required {
 		videoGateway.Start(ctx)
@@ -1198,6 +1203,9 @@ func serveOneRequest(
 		return
 	}
 
+	if maybeServeDesign(ctx, conn, method, routePath, body, trGateway, bearer, idempotencyKey, attribution.IdempotencyRepeated) {
+		return
+	}
 	if maybeServeVideoRoute(ctx, conn, method, routePath, body, trGateway, bearer, idempotencyKey) {
 		return
 	}
