@@ -1201,7 +1201,7 @@ class PolicyCopyTests(NoHandover):
 
     def test_a_deletion_reads_the_values_of_a_record_set_as_a_set(self) -> None:
         # Two readings that list the same values in another order hold the
-        # same (Neon's nit, round 8): the name is deleted, as Route 53 would.
+        # same (review, round 8): the name is deleted, as Route 53 would.
         # A value another writer changed is still caught (the test above),
         # and so is one it added or took away, and the same values at
         # another TTL: only the order of the values is not compared.

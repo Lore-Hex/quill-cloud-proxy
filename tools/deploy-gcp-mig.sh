@@ -661,12 +661,14 @@ retry_read() {
 # ignores TMPDIR). It is always called in a command substitution, and the
 # trap removes both files when that subshell ends, interrupted or not: the
 # command writes to them directly, as a nested command substitution would
-# keep bash 3.2 from running the trap on SIGTERM.
+# keep bash 3.2 from running the trap on SIGTERM. Every return removes them
+# itself (the trap runs after the function's locals are gone), the one for
+# a second file that cannot be made included.
 retry_read_json() {
   local attempt output="" errors="" answer=""
   trap 'rm -f -- ${errors:+"$errors"} ${answer:+"$answer"}' EXIT
   errors="$(mktemp "${TMPDIR:-/tmp}/deploy-gcp-mig.XXXXXX")" || return 1
-  answer="$(mktemp "${TMPDIR:-/tmp}/deploy-gcp-mig.XXXXXX")" || return 1
+  answer="$(mktemp "${TMPDIR:-/tmp}/deploy-gcp-mig.XXXXXX")" || { rm -f -- "$errors"; return 1; }
   for attempt in 1 2 3; do
     if "$@" >"$answer" 2>"$errors" && output="$(cat "$answer")" && [[ "$output" == *[![:space:]]* ]] \
         && ! grep -q -i -E 'did not succeed|unreachable|partial' "$errors"; then

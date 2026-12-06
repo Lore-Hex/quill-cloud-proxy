@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2693,6 +2694,11 @@ MUTATIONS += generated_mutations()
 
 # What a test of the value rule feeds a reader (malformed_answers).
 _SHAPE_MAKERS = frozenset({"value_shapes", "cloud_dns_listings", "route53_listings", "drain_payloads"})
+# The makers whose answers the sweep trace follows to a reader (_trace_sweep).
+# The listings make their value-rule answers with value_shapes, so those are
+# followed all the same; their other labels ("null", "an empty answer") are
+# what a test's own answer can be labelled too, and are not.
+_TRACED_MAKERS = frozenset({"value_shapes", "drain_payloads"})
 # What a reader that refuses by its answer, not by raising, returns when it
 # refuses (malformed_answers.REFUSALS).
 _REFUSED_BY = {
@@ -2705,13 +2711,105 @@ _REFUSED_BY = {
 _TRACE_TOOL = 4
 
 
+def _shape_marks(good: object, answer: object) -> tuple[list, list]:
+    """What holds a value shape (malformed_answers.value_shapes) of `good`:
+    the containers from `answer` down to the value that differs from
+    `good` (each holds that value), and, as leaves, that value as it is and,
+    if it is text, stripped and unquoted, unless it is a container that
+    holds something."""
+    chain = [answer]
+    while (isinstance(good, (dict, list)) and type(good) is type(answer) and len(good) == len(answer)
+           and (not isinstance(good, dict) or set(good) == set(answer))):
+        steps = list(good) if isinstance(good, dict) else range(len(good))
+        differing = [step for step in steps if good[step] != answer[step]]
+        if len(differing) != 1:
+            break
+        good, answer = good[differing[0]], answer[differing[0]]
+        chain.append(answer)
+    containers = [node for node in chain if isinstance(node, (dict, list)) and node]
+    leaves = [] if isinstance(chain[-1], (dict, list)) and chain[-1] else [chain[-1]]
+    leaves += [leaf.strip().strip('"') for leaf in leaves if isinstance(leaf, str)]
+    return containers, leaves
+
+
+def _payload_marks(text: str) -> tuple[list, list]:
+    """What holds a drain payload (malformed_answers.drain_payloads): the
+    listing and each of its rows and value lists, and, as leaves, the
+    listing's text and each value, as it is and as a drain record is read
+    (stripped, unquoted)."""
+    listing = json.loads(text)
+    rows = [row for row in listing if isinstance(row, dict)] if isinstance(listing, list) else []
+    lists = [row["rrdatas"] for row in rows if isinstance(row.get("rrdatas"), list) and row["rrdatas"]]
+    values = [value for found in lists for value in found if isinstance(value, str)]
+    return [listing, *rows, *lists], [text, *values, *(value.strip().strip('"') for value in values)]
+
+
+def _same(value: object, mark: object) -> bool:
+    try:
+        return type(value) is type(mark) and bool(value == mark)
+    except Exception:  # noqa: BLE001 - an object whose == fails is no mark
+        return False
+
+
+# The iterators over a sequence, which say what they walk (__reduce__).
+_SEQUENCE_ITERATORS = (type(iter([])), type(iter(())))
+
+
+def _inside(value: object) -> tuple:
+    """What `value` holds: a dict's values, a list's or a tuple's entries,
+    what a generator not yet run walks (its frame's locals: a generator
+    expression's iterator), and the sequence an iterator over one walks.
+    Nothing is consumed."""
+    if isinstance(value, dict):
+        return tuple(value.values())
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    if isinstance(value, types.GeneratorType) and value.gi_frame is not None:
+        return tuple(value.gi_frame.f_locals.values())
+    if isinstance(value, _SEQUENCE_ITERATORS):
+        reduced = value.__reduce__()
+        return tuple(reduced[1]) if len(reduced) > 1 else ()
+    return ()
+
+
+def _holds(value: object, containers: list, depth: int = 0) -> bool:
+    """Is `value`, or a value inside it (_inside), one of `containers`? Text
+    that is JSON is read as what it says."""
+    if isinstance(value, str):
+        if not containers or value[:64].lstrip()[:1] not in ("[", "{") or len(value) > 1_000_000:
+            return False
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return False
+    if isinstance(value, (dict, list)) and value and any(_same(value, mark) for mark in containers):
+        return True
+    return depth < 8 and any(_holds(item, containers, depth + 1) for item in _inside(value))
+
+
+def _handed(arguments: list, candidates: list) -> bool:
+    """Do `arguments` (what a reader was called with) hold one of the
+    candidate shapes: one of its containers, inside them or as JSON text,
+    or one of its leaves as an argument of its own?"""
+    return any(_holds(value, containers) or any(_same(value, leaf) for leaf in leaves)
+               for value in arguments for containers, leaves in candidates)
+
+
 def _trace_sweep(spec: dict) -> dict:
     """Run one test with every reader in spec["readers"] watched (sys.monitoring):
     each call's outcome, what it returned (as _REFUSED_BY reads it), the
-    subtests it ran in, and, for a text reader, the answers its command
-    runner gave it (its `result`'s stdout, and that of a text reader it
-    called). Also the label of every answer a shape maker (_SHAPE_MAKERS)
-    made. Runs in its own process (check_every_reader_is_swept)."""
+    subtests it ran in, whether it was handed an answer a traced shape maker
+    (_TRACED_MAKERS) made for one of those subtests, and, for a text reader,
+    the answers its command runner gave it (its `result`'s stdout, when that
+    command succeeded, and that of a text reader it called). Runs in its own
+    process (check_every_reader_is_swept).
+
+    A reader is handed a shape when one of its arguments holds it (the shape
+    or a value inside it, its JSON text included, what a generator it is
+    handed walks, or the value that makes it a shape), or a function it
+    calls returns what holds it (a command runner that parses the JSON, a
+    mock, a file that is read): the shape reaches the reader, not only the
+    subtest's label."""
     import contextlib
     import unittest
     import unittest.case
@@ -2722,12 +2820,16 @@ def _trace_sweep(spec: dict) -> dict:
     for reader in spec["readers"]:
         relative, _, name = reader.partition(":")
         wanted[(os.path.realpath(root / relative), name)] = reader
-    makers = {(os.path.realpath(root / "tools/malformed_answers.py"), name) for name in _SHAPE_MAKERS}
+    makers = {(os.path.realpath(root / "tools/malformed_answers.py"), name) for name in _TRACED_MAKERS}
     calls: dict[str, list[dict]] = {reader: [] for reader in spec["readers"]}
-    labels: set[str] = set()
+    # label -> the marks (_shape_marks, _payload_marks) of each answer made
+    # with that label.
+    marks: dict[str, list[tuple[list, list]]] = {}
     subtests: list[list[str]] = []
-    running: list[tuple[object, str, dict]] = []
+    # (code, reader, record, the candidate shapes of its subtests)
+    running: list[tuple[object, str, dict, list]] = []
     roles: dict[object, str | None] = {}
+    chosen: dict[tuple, list] = {}
     monitoring = sys.monitoring
 
     def role(code) -> str | None:
@@ -2736,42 +2838,76 @@ def _trace_sweep(spec: dict) -> dict:
             roles[code] = wanted.get(key) or ("<maker>" if key in makers else None)
         return roles[code]
 
+    def candidates(values: list[str]) -> list:
+        key = (tuple(values), len(marks), sum(len(found) for found in marks.values()))
+        if key not in chosen:
+            chosen[key] = [found for label, made in marks.items()
+                           if any(value.endswith(label) for value in values) for found in made]
+        return chosen[key]
+
+    def waiting() -> list[dict]:
+        return [record for _code, _who, record, shapes in running if shapes and not record["handed"]]
+
     def started(code, offset):
         who = role(code)
         if who is None:
             return monitoring.DISABLE
         if who != "<maker>":
-            running.append((code, who, {"subtests": [value for level in subtests for value in level],
-                                        "answers": []}))
+            values = [value for level in subtests for value in level]
+            shapes = candidates(values)
+            record = {"subtests": values, "answers": [], "handed": False}
+            if shapes:
+                record["handed"] = _handed(list(sys._getframe(1).f_locals.values()), shapes)
+            running.append((code, who, record, shapes))
+            if shapes and not record["handed"]:
+                # What it calls returns may hand it the shape: watch every
+                # return again until it is handed one.
+                monitoring.restart_events()
         return None
 
     def finished(code, who: str, outcome: str, value: object, frame) -> None:
         for index in range(len(running) - 1, -1, -1):
             if running[index][0] is code:
-                _code, _who, record = running.pop(index)
+                _code, _who, record, _shapes = running.pop(index)
                 break
         else:
             return
         record["outcome"] = outcome
         record["returned"] = sorted(kind for kind, refused in _REFUSED_BY.items()
                                     if outcome == "returned" and refused(value))
-        stdout = getattr(frame.f_locals.get("result"), "stdout", None)
-        if isinstance(stdout, str):
+        # Only what a command that succeeded printed: an empty answer from
+        # one that failed is a failure, which any reader refuses.
+        result = frame.f_locals.get("result")
+        stdout = getattr(result, "stdout", None)
+        if isinstance(stdout, str) and getattr(result, "returncode", None) == 0:
             record["answers"].append(stdout)
         # What a text reader's runner gave it is what the text readers that
         # called it were given too.
-        for _code, _who, outer in running:
+        for _code, _who, outer, _shapes in running:
             outer["answers"].extend(record["answers"])
         calls[who].append(record)
 
+    def take(name: str, frame, made) -> None:
+        for label, answer in made:
+            found = (_shape_marks(frame.f_locals.get("good"), answer) if name == "value_shapes"
+                     else _payload_marks(answer))
+            marks.setdefault(label, []).append(found)
+
     def returned(code, offset, value):
         who = role(code)
-        if who is None:
-            return monitoring.DISABLE
         if who == "<maker>":
-            labels.update(label for label, _answer in value)
-        else:
+            take(code.co_name, sys._getframe(1), value)
+            return None
+        if who is not None:
             finished(code, who, "returned", value, sys._getframe(1))
+        # What it returned hands the shape to the readers that called it.
+        unhanded = waiting()
+        if unhanded and isinstance(value, (dict, list, str)):
+            for _code, _who, record, shapes in running:
+                if shapes and not record["handed"] and any(_holds(value, containers) for containers, _ in shapes):
+                    record["handed"] = True
+        if who is None and not unhanded:
+            return monitoring.DISABLE
         return None
 
     def unwound(code, offset, exc):
@@ -2813,7 +2949,7 @@ def _trace_sweep(spec: dict) -> dict:
     finally:
         monitoring.set_events(_TRACE_TOOL, 0)
         monitoring.free_tool_id(_TRACE_TOOL)
-    return {"passed": result.wasSuccessful() and result.testsRun == 1, "calls": calls, "labels": sorted(labels)}
+    return {"passed": result.wasSuccessful() and result.testsRun == 1, "calls": calls}
 
 
 def _refused(record: dict, refusal: str | None) -> bool:
@@ -2821,8 +2957,8 @@ def _refused(record: dict, refusal: str | None) -> bool:
 
 
 def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str | None) -> list[str]:
-    """What the trace of `test` says is missing for `reader`: that it ran on
-    the answers it is swept by and refused them, and read a good one."""
+    """What the trace of `test` says is missing for `reader`: that it was
+    handed the answers it is swept by and refused them, and read a good one."""
     if not trace["passed"]:
         return [f"{reader}: {test} does not pass"]
     calls = trace["calls"][reader]
@@ -2832,12 +2968,10 @@ def _swept_problems(reader: str, kind: str, test: str, trace: dict, refusal: str
     if not any(not _refused(record, refusal) for record in calls):
         problems.append(f"{reader}: {test} never has it read a good answer")
     if kind == "shapes":
-        labels = trace["labels"]
-        shaped = [record for record in calls
-                  if any(value.endswith(label) for value in record["subtests"] for label in labels)]
-        if not any(_refused(record, refusal) for record in shaped):
+        handed = [record for record in calls if record["handed"]]
+        if not any(_refused(record, refusal) for record in handed):
             problems.append(f"{reader}: {test} never has it refuse an answer a value shape maker made "
-                            f"({len(calls)} calls, {len(shaped)} in a subtest of such an answer)")
+                            f"and handed it ({len(calls)} calls, {len(handed)} handed such an answer)")
     else:
         refused = [record for record in calls if _refused(record, refusal)]
         if not any("" in record["answers"] for record in refused):
@@ -2856,11 +2990,14 @@ def check_every_reader_is_swept(root: Path = ROOT, *, swept: dict | None = None,
     run the reader on what it is swept by.
 
     The last is seen, not read from the test's text: each test is run with
-    its readers watched (_trace_sweep). A test of the value shapes must have
-    its reader refuse (raise, or answer as malformed_answers.REFUSALS says
-    it refuses) in a subtest of an answer one of the shape makers made; a
-    test of a text reader must have it refuse an empty answer and a blank
-    one from its command runner. Each must also have it read a good answer.
+    its readers watched (_trace_sweep). A test of the value shapes must hand
+    its reader an answer a traced shape maker made for the subtest it runs
+    in (_TRACED_MAKERS; the listings' value-rule answers are value_shapes'),
+    and have it refuse that answer (raise, or answer as
+    malformed_answers.REFUSALS says it refuses): a subtest's label alone is
+    not the answer. A test of a text reader must have it refuse an empty
+    answer and a blank one from a command runner whose command succeeded.
+    Each must also have it read a good answer.
     A reader written in Python inside a shell script runs where no trace
     sees it; its test must be in its gate and make value shapes, and the
     value-rule mutants of its program, run against that gate, show the rest.

@@ -9,6 +9,12 @@ never reads a good answer, tries a blank answer but no empty one, sits
 outside the reader's gate, fails, or never calls the reader is refused; the
 test that does all of it is not. The check also runs on this checkout's own
 readers, so CI holds each of them to it.
+
+What counts is what reaches the reader (round 9): a shape run under its
+label while the reader is handed something else, a listing's labels on
+answers made by hand, and the empty or blank output of a command that failed
+are refused too, here and on copies of this checkout with one test cut off
+from its reader.
 """
 from __future__ import annotations
 
@@ -49,7 +55,7 @@ import subprocess
 import unittest
 
 import fake_reader as reader
-from malformed_answers import NOTHING, value_shapes
+from malformed_answers import NOTHING, cloud_dns_listings, value_shapes
 
 GOOD = {"name": "a"}
 
@@ -74,6 +80,22 @@ class StrictReaderTests(unittest.TestCase):
         for label, _answer in value_shapes(GOOD):
             with self.subTest(answer=label):
                 self.assertEqual(reader.name_of(GOOD), "a")
+
+    def test_shapes_not_handed(self):
+        # Every shape is made and run under its own label; the reader is
+        # handed an answer made by hand.
+        for label, _answer in value_shapes(GOOD):
+            with self.subTest(answer=label), self.assertRaises(ValueError):
+                reader.name_of({"name": None})
+        self.assertEqual(reader.name_of(GOOD), "a")
+
+    def test_listing_labels(self):
+        # A listing's labels ("null", "an empty answer", "the value rule:
+        # ..."), on answers made by hand.
+        for label, _answer in cloud_dns_listings("r.", "A", "192.0.2.1"):
+            with self.subTest(answer=f"by hand, {label}"), self.assertRaises(ValueError):
+                reader.name_of({"name": None})
+        self.assertEqual(reader.name_of(GOOD), "a")
 
     def test_refusals_by_hand(self):
         for answer in ({"name": ""}, {"name": " "}):
@@ -102,6 +124,13 @@ class StrictReaderTests(unittest.TestCase):
         for label, answer in NOTHING[:2]:
             with self.subTest(answer=label), self.assertRaises(ValueError):
                 reader.text_of(printed(answer))
+        self.assertEqual(reader.text_of(printed("x")), "x")
+
+    def test_text_failed(self):
+        # An empty answer and a blank one, from a command that failed.
+        for text in ("", " \\n"):
+            with self.subTest(answer=repr(text)), self.assertRaises(ValueError):
+                reader.text_of(subprocess.CompletedProcess(["fake"], 1, stdout=text, stderr=""))
         self.assertEqual(reader.text_of(printed("x")), "x")
 
     def test_text_blank_only(self):
@@ -154,7 +183,8 @@ class SweptMeansRun(unittest.TestCase):
         self.assertEqual(self.problems(TEXT_OF, "text", "StrictReaderTests.test_text"), [])
 
     def test_naming_the_shape_makers_is_not_feeding_them(self) -> None:
-        for test in ("test_names_only", "test_shapes_unused", "test_refusals_by_hand"):
+        for test in ("test_names_only", "test_shapes_unused", "test_refusals_by_hand", "test_shapes_not_handed",
+                     "test_listing_labels"):
             with self.subTest(test=test):
                 self.assert_refused(self.problems(NAME_OF, "shapes", f"StrictReaderTests.{test}"),
                                     "never has it refuse an answer a value shape maker made")
@@ -180,6 +210,12 @@ class SweptMeansRun(unittest.TestCase):
     def test_a_text_reader_must_refuse_an_empty_answer_and_a_blank_one_in_its_gate(self) -> None:
         self.assert_refused(self.problems(TEXT_OF, "text", "StrictReaderTests.test_text_blank_only"),
                             "never has it refuse an empty answer")
+        # What a command that failed printed is a failure, which any reader
+        # refuses: not an empty answer, nor a blank one.
+        problems = self.problems(TEXT_OF, "text", "StrictReaderTests.test_text_failed")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("never has it refuse an empty answer", problems[0])
+        self.assertIn("never has it refuse a blank answer", problems[1])
         self.assert_refused(self.problems(TEXT_OF, "text", "OtherTests.test_text"), "is not in its gate")
         self.assert_refused(self.problems(TEXT_OF, "text", "StrictReaderTests.test_missing"), "is not a test")
 
@@ -197,6 +233,80 @@ class SweptMeansRun(unittest.TestCase):
             f"{NAME_OF}: in malformed_answers.SWEPT, but no reader",
             f"{MARKER}: in malformed_answers.REFUSALS, but not swept",
         ]))
+
+
+class OneTestCutOffFromItsReader(unittest.TestCase):
+    """The check on a copy of this checkout's tools with one edit to one
+    test, which still passes: its reader is no longer handed the shapes, or
+    no longer reads a good answer (review, round 9)."""
+
+    def copy_with(self, relative: str, old: str, new: str) -> Path:
+        root = Path(tempfile.mkdtemp(prefix="swept-copy-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        shutil.copytree(TOOLS, root / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        path = root / relative
+        text = path.read_text()
+        self.assertEqual(text.count(old), 1, old)
+        path.write_text(text.replace(old, new))
+        return root
+
+    @staticmethod
+    def problems(root: Path, readers: tuple[str, ...], refusals: dict | None = None) -> list[str]:
+        import malformed_answers
+        gates = {f"{relative}:{name}": test for relative, test, names in checker.READERS for name in names}
+        return checker.check_every_reader_is_swept(
+            root, swept={reader: malformed_answers.SWEPT[reader] for reader in readers},
+            gates={reader: gates[reader] for reader in readers},
+            refusals={reader: malformed_answers.REFUSALS[reader] for reader in readers
+                      if reader in malformed_answers.REFUSALS} if refusals is None else refusals)
+
+    def test_a_check_handed_none_in_place_of_each_shape(self) -> None:
+        reader = "tools/cloud_dns_records.py:one_of"
+        root = self.copy_with("tools/test_reconcile_enclave_dns.py",
+                              'one_of(shaped["state"], ("HEALTHY", "UNHEALTHY"))',
+                              'one_of(None, ("HEALTHY", "UNHEALTHY"))')
+        problems = self.problems(root, (reader,))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"{reader}: ", problems[0])
+        self.assertIn("never has it refuse an answer a value shape maker made", problems[0])
+
+    def test_the_roll_guard_without_its_value_shapes(self) -> None:
+        readers = tuple(f"tools/gcp_gateway_balancer.py:{name}"
+                        for name in ("address", "_ipv4", "backend_service", "backends", "preroll"))
+        cut = """        served = service({"us-central1": 1.0, "us-east4": 0.0, "europe-west4": 1.0})
+        for label, answer in value_shapes(served, keys={"backends": ("group",)},
+                                          unread=frozenset({"description", "backends[].balancingMode"})):
+            cases.append((f"mixed, the backend service, the value rule: {label}",
+                          self.production(state=mixed, backend=json.dumps(answer))))
+        for label, answer in value_shapes({"name": balancer.ADDRESS, "address": ADDRESS},
+                                          unread=frozenset({"name"})):
+            cases.append((f"off, the address, the value rule: {label}",
+                          self.production(state=off, address=json.dumps(answer))))
+"""
+        kept = """        served = service({"us-central1": 1.0, "us-east4": 0.0, "europe-west4": 1.0})
+"""
+        problems = self.problems(self.copy_with("tools/test_gcp_gateway_balancer.py", cut, kept), readers)
+        # The roll guard itself (preroll) is still handed the setting's and
+        # the canonical record's listings; what reads the address and the
+        # backend service is handed answers made by hand alone.
+        self.assertEqual([problem.partition(": ")[0] for problem in problems], sorted(readers[:4]), problems)
+        for problem in problems:
+            self.assertIn("never has it refuse an answer a value shape maker made", problem)
+
+    def test_a_reader_that_refuses_by_false_without_its_positive_controls(self) -> None:
+        reader = "tools/gcp_gateway_balancer.py:health_check_requires_readiness"
+        cut = """        # Positive controls: the API leaves out a field at its default.
+        for check in (health_check(), health_check(portSpecification=None, proxyHeader=None)):
+            self.assertIs(self.read(lambda command: json.dumps(check),
+                                    lambda: balancer.health_check_requires_readiness(backend))[0], True)
+"""
+        root = self.copy_with("tools/test_gcp_gateway_balancer.py", cut, "")
+        problems = self.problems(root, (reader,))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("never has it read a good answer", problems[0])
+        # It refuses by answering False (malformed_answers.REFUSALS): without
+        # that, each False would be a good answer read.
+        self.assertEqual(self.problems(root, (reader,), refusals={}), [])
 
 
 if __name__ == "__main__":

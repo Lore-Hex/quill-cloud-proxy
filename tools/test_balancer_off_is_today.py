@@ -1263,7 +1263,7 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
             pass
 
     def test_the_round_8_reviewers_repros(self) -> None:
-        """A zone in another region that cannot be reached (Neon, round 8):
+        """A zone in another region that cannot be reached (review, round 8):
         the group listing asks for this region only, so it neither waits
         for nor is refused over what it does not read, and the roll goes on."""
         harness = Harness(self, zone_elsewhere_unreachable=True)
@@ -1271,7 +1271,7 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assertEqual(harness.commands().count(LIST_GROUP), 1)
         self.assertNotIn("did not succeed", result.stderr)
-        # The temporary file a listing's stderr goes to is gone (Neon's nit),
+        # The temporary file a listing's stderr goes to is gone (review, round 8),
         # also when the deploy is interrupted while it lists.
         self.assertEqual([path.name for path in harness.temp.iterdir() if path.name.startswith("deploy-gcp-mig.")], [])
         harness = Harness(self, group_listing_hangs=True)
@@ -1299,6 +1299,32 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
                 break
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
+        self.assertEqual([path.name for path in harness.temp.iterdir() if path.name.startswith("deploy-gcp-mig.")], [])
+
+    def test_a_listing_file_that_cannot_be_made_leaves_none_behind(self) -> None:
+        """The group listing's stderr file is made and its answer file
+        cannot be (review, round 9): the roll is refused before any change,
+        and the file that was made is removed."""
+        real = shutil.which("mktemp", path="/usr/bin:/bin")
+        assert real is not None
+        harness = Harness(self)
+        made = harness.temp / "mktemp.made"
+        (harness.bin / "mktemp").write_text(
+            "#!/bin/bash\n"
+            "# A listing's second temporary file cannot be made; every other one is.\n"
+            'case "${!#}" in\n'
+            '  */deploy-gcp-mig.*)\n'
+            '    if [ -s "${MADE}" ]; then echo "mktemp: no space left" >&2; exit 1; fi ;;\n'
+            "esac\n"
+            f'path="$({real} "$@")" || exit 1\n'
+            'case "${!#}" in */deploy-gcp-mig.*) echo "${path}" >> "${MADE}" ;; esac\n'
+            'printf "%s\\n" "${path}"\n')
+        (harness.bin / "mktemp").chmod(0o755)
+        result = deploy_mig_block(harness, MADE=str(made))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"could not read whether {MIG} exists; refusing to roll", result.stderr)
+        self.assertNotIn(LIST_GROUP, harness.commands())
+        self.assertEqual(len(made.read_text().splitlines()), 1, made.read_text())
         self.assertEqual([path.name for path in harness.temp.iterdir() if path.name.startswith("deploy-gcp-mig.")], [])
 
     def test_the_guard_reads_come_before_anything_is_pruned_or_created(self) -> None:

@@ -3599,11 +3599,18 @@ class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
     def test_below_the_floor_a_failed_read_is_not_waited_out_again(self) -> None:
         fake = Balancer()
         fake.address = balancer.Unreadable("gcloud compute addresses describe failed after 3 attempts")
-        result = run_pass("mixed", fake, unhealthy=(EAST,))
+        # The last-good records hold addresses, so the floor asks for the
+        # balancer's (canonical_below_the_floor returns before it otherwise).
+        last_good = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, EAST, ADDRESS]}
+                     for name in (CANONICAL, MIRROR)}
+        result = run_pass("mixed", fake, unhealthy=(EAST,), initial_dns=last_good)
         self.assertTrue(str(result.code).startswith("[FAIL] only 1 healthy"), result.log)
         # The start's one attempt, the pass's full read, and no third: below
-        # the floor (canonical_below_the_floor) the pass's failure stands.
+        # the floor the pass's failure stands, and the records keep what
+        # they hold, which is said.
         self.assertEqual(fake.calls.count(("address",)), 2)
+        self.assertIn("the last-good records were not checked for the balancer's address", result.log)
+        self.assertNotIn(CANONICAL, result.writes)
         self.assertNotIn(ADDRESS, result.log)
 
     def test_below_the_floor_an_unread_address_is_not_read_again_and_changes_nothing(self) -> None:

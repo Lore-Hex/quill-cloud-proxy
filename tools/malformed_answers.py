@@ -256,7 +256,7 @@ def cloud_dns_listings(name: str, record_type: str, good: str) -> tuple[tuple[st
                                                        "healthCheckedTargets": {"externalEndpoints": [good]}})),
             ("an address in both forms of one GEO item", geo({"location": "us-east4", "rrdatas": [good],
                                                               "healthCheckedTargets": {"externalEndpoints": [good]}})),
-            # An address with whitespace around it (Neon's nit, round 8):
+            # An address with whitespace around it (review, round 8):
             # the balancer's address is compared with each as it is listed.
             ("an address with whitespace around it", _dumps([row(rrdatas=[f" {good}"])])),
             ("a GEO address with whitespace around it", geo({"location": "us-east4", "rrdatas": [f"{good}\n"]})),
@@ -512,6 +512,7 @@ REFUSALS: dict[str, str] = {
     "tools/reconcile-enclave-dns.py:_template_image_digest": "None",
     "tools/reconcile-enclave-dns.py:rollback_template_refusals": "refusals",
     "tools/gcp_gateway_balancer.py:_strings": "False",
+    "tools/gcp_gateway_balancer.py:health_check_requires_readiness": "False",
     "tools/gcp_gateway_balancer.py:preroll": "a nonzero status",
 }
 
