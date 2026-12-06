@@ -570,18 +570,22 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	var terminalDelta map[string]any
 	var terminalRaw string
 	hidden := hiddenRelay{messageID: messageID, model: model}
+	// flushTerminal writes the held terminal event, and runs the settlement
+	// hook, at most once: it consumes the hold before writing.
 	flushTerminal := func() error {
 		if !terminalHeld {
 			return nil
 		}
+		delta, raw := terminalDelta, terminalRaw
+		terminalHeld, terminalDelta, terminalRaw = false, nil, ""
 		if passthrough && beforeTerminal == nil {
-			if terminalRaw == "" {
+			if raw == "" {
 				return nil // a hidden route publishes nothing of the block
 			}
-			_, err := io.WriteString(w, terminalRaw+"\n\n")
+			_, err := io.WriteString(w, raw+"\n\n")
 			return err
 		}
-		return writeTerminal(terminalDelta)
+		return writeTerminal(delta)
 	}
 
 	for scanner.Scan() {
@@ -721,9 +725,12 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			continue
 		}
 
-		// Synthetic mode: inject framing + remap indexes.
-		if pub == nil {
-			continue // a hidden route publishes nothing of this block
+		// Synthetic mode: inject framing + remap indexes. A hidden route
+		// publishes nothing of a block it drops (pub is nil), though the
+		// relay's reading of a message_stop still ends the stream, as in a
+		// relayed one.
+		if pub == nil && name != "message_stop" {
+			continue
 		}
 		switch name {
 		case "content_block_start":
@@ -795,8 +802,10 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			if err := closeTextBlock(); err != nil {
 				return StreamResult{}, err
 			}
-			if err := writeEvent(eventName, pub); err != nil {
-				return StreamResult{}, err
+			if pub != nil {
+				if err := writeEvent(eventName, pub); err != nil {
+					return StreamResult{}, err
+				}
 			}
 			return relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder), nil
 		}

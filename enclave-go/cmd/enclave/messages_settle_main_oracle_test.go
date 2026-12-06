@@ -59,6 +59,9 @@ func messagesSettleOracleStreams() map[string]string {
 	split := func(data string) string {
 		return "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: " + data + "\n\n"
 	}
+	// splitStop is the same for a message_stop: the relay reads a stop that
+	// ends the stream, and a client nothing.
+	splitStop := "event: message_stop\ndata: {\"type\":\"message_stop\",\ndata: " + stopData + "\n\n"
 	return map[string]string{
 		"canonical":            canonical,
 		"leading_ping":         event("ping", `{"type":"ping"}`) + canonical,
@@ -82,8 +85,13 @@ func messagesSettleOracleStreams() map[string]string {
 		"split_data":           start + text + split(deltaData) + stop,
 		"split_data_eof":       start + text + split(deltaData),
 		"synthetic_split_data": syntheticText + split(syntheticDelta) + stop,
-		"crlf":                 strings.ReplaceAll(canonical, "\n", "\r\n"),
-		"repeated_keys":        start + text + event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"output_tokens":9}}`) + stop,
+		"split_stop_trailing":  start + text + delta + splitStop + tool + event("message_delta", laterData) + stop,
+		"synthetic_split_stop": syntheticText + event("message_delta", syntheticDelta) + splitStop,
+		"synthetic_split_stop_trailing": syntheticText + event("message_delta", syntheticDelta) + splitStop + tool +
+			event("message_delta", laterData) + stop,
+		"synthetic_split_stop_unheld": syntheticText + splitStop + event("message_delta", laterData),
+		"crlf":                        strings.ReplaceAll(canonical, "\n", "\r\n"),
+		"repeated_keys":               start + text + event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"output_tokens":9}}`) + stop,
 		"unknown_block": start + event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"provider_trace","trace":"x"}}`) +
 			event("content_block_stop", `{"type":"content_block_stop","index":0}`) + strings.ReplaceAll(text, `"index":0`, `"index":1`) + delta + stop,
 		"cache_1h": strings.Replace(start, `"output_tokens":1,`, `"output_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":10},`, 1) + text + delta + stop,
@@ -97,8 +105,9 @@ var messagesSettleOracleVarying = regexp.MustCompile(`"(request_id|elapsed_secon
 
 // runMessagesSettleOracle streams provider through serveMessages for a
 // public route or a private-proxy one, and returns what the gateway was
-// sent after authorization, each body without its varying fields.
-func runMessagesSettleOracle(t *testing.T, provider rawMessagesStream, access string) string {
+// sent after authorization, each body without its varying fields, and the
+// stream the client was sent.
+func runMessagesSettleOracle(t *testing.T, provider rawMessagesStream, access string) (record, stream string) {
 	t.Helper()
 	settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 100)}
 	auth := costReportingAuthorization()
@@ -133,9 +142,47 @@ func runMessagesSettleOracle(t *testing.T, provider rawMessagesStream, access st
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.Copy(io.Discard, response.Body)
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	response.Body.Close()
-	return fmt.Sprintf("access=%s status=%d calls=%d\n%s\n", access, response.StatusCode, len(calls), strings.Join(calls, "\n"))
+	return fmt.Sprintf("access=%s status=%d calls=%d\n%s\n", access, response.StatusCode, len(calls), strings.Join(calls, "\n")), string(body)
+}
+
+// messagesOracleEvents counts a client stream's events by name, as a client
+// reads them: the last "event" field names an event, and an event without
+// one is named by its data's "type".
+func messagesOracleEvents(stream string) map[string]int {
+	counts := map[string]int{}
+	stream = strings.ReplaceAll(strings.ReplaceAll(stream, "\r\n", "\n"), "\r", "\n")
+	for _, block := range strings.Split(stream, "\n\n") {
+		name := ""
+		var data []string
+		for _, line := range strings.Split(block, "\n") {
+			field, value, _ := strings.Cut(line, ":")
+			switch field {
+			case "event":
+				name = strings.TrimPrefix(value, " ")
+			case "data":
+				data = append(data, strings.TrimPrefix(value, " "))
+			}
+		}
+		if len(data) == 0 {
+			continue
+		}
+		if name == "" {
+			var payload struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal([]byte(strings.Join(data, "\n")), &payload) != nil {
+				continue
+			}
+			name = payload.Type
+		}
+		counts[name]++
+	}
+	return counts
 }
 
 // A native Messages stream settles exactly as main settled it, on a public
@@ -159,8 +206,19 @@ func TestMessagesStreamSettlementMatchesMain(t *testing.T) {
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			var got strings.Builder
+			events := map[string]map[string]int{}
 			for _, access := range []string{"public", "private-proxy"} {
-				got.WriteString(runMessagesSettleOracle(t, rawMessagesStream(streams[name]), access))
+				record, stream := runMessagesSettleOracle(t, rawMessagesStream(streams[name]), access)
+				got.WriteString(record)
+				events[access] = messagesOracleEvents(stream)
+			}
+			// Hiding what serves a stream never adds a terminal event or a
+			// stop: a private-proxy client gets each at most as often as a
+			// public one.
+			for _, event := range []string{"message_delta", "message_stop"} {
+				if public, private := events["public"][event], events["private-proxy"][event]; private > public {
+					t.Fatalf("private-proxy stream has %d %s events, public %d", private, event, public)
+				}
 			}
 			path := filepath.Join("testdata", "messages_settle_main", name+".txt")
 			if os.Getenv("GENERATE_MESSAGES_SETTLE_MAIN_ORACLE") == "1" {

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strconv"
 	"strings"
@@ -502,5 +503,80 @@ func TestRelayAnthropicStreamHiddenInvalidJoinedData(t *testing.T) {
 			assertSameSettlement(t, hiddenResult, publicResult)
 			assertSameSettlement(t, hookedResult, publicHookedResult)
 		})
+	}
+}
+
+// A message_stop whose data lines do not join into one JSON object, though
+// its last one parses, still ends the stream by the relay's reading, in a
+// synthetic stream as in a relayed one. The settlement hook runs once, a
+// hidden route publishes the held terminal event once and nothing of the
+// stop, and nothing after the stop is published or settled. A public route,
+// which relays the stop as the relay read it, is the control.
+func TestRelayAnthropicStreamHiddenUnreadableMessageStop(t *testing.T) {
+	badStop := "event: message_stop\n" +
+		`data: {"type":"message_stop",` + "\n" +
+		`data: {"type":"message_stop"}` + "\n\n"
+	text := canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`)
+	terminal := canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}`)
+	trailing := canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" late"}}`) +
+		canonicalEvent("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_late","name":"late","input":{}}}`) +
+		canonicalEvent("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`) +
+		canonicalEvent("content_block_stop", `{"type":"content_block_stop","index":1}`) +
+		canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":99}}`)
+	synthetic := []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta"}
+	relayed := []string{"message_start", "message_delta"}
+	for name, tc := range map[string]struct {
+		stream  string
+		want    []string // the hidden stream's events
+		settles int      // terminal events, and hook runs, on each route
+	}{
+		"synthetic at EOF":                      {text + terminal + badStop, synthetic, 1},
+		"synthetic, trailing blocks":            {text + terminal + badStop + trailing, synthetic, 1},
+		"synthetic, trailing blocks and a stop": {text + terminal + badStop + trailing + hiddenTestStop, synthetic, 1},
+		"synthetic, no terminal":                {text + badStop + trailing, synthetic[:4], 0},
+		"relayed at EOF":                        {hiddenTestStart + terminal + badStop, relayed, 1},
+		"relayed, trailing blocks and a stop":   {hiddenTestStart + terminal + badStop + trailing + hiddenTestStop, relayed, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hidden, hiddenResult := relayHidden(t, strings.NewReader(tc.stream), true)
+			hooked, hookedResult, terminals := relayWithHook(t, tc.stream, true)
+			public, publicResult := relayHidden(t, strings.NewReader(tc.stream), false)
+			publicHooked, publicHookedResult, publicTerminals := relayWithHook(t, tc.stream, false)
+			for _, out := range []string{hidden, hooked} {
+				assertCanonicalSSE(t, out)
+				if names, _ := sseEventsForTest(t, out); !reflect.DeepEqual(names, tc.want) {
+					t.Fatalf("hidden events %v, want %v:\n%s", names, tc.want, out)
+				}
+			}
+			for _, out := range []string{public, publicHooked} {
+				if strings.Contains(out, "late") || strings.Count(out, "event: message_delta\n") != tc.settles {
+					t.Fatalf("public stream does not end at the stop:\n%s", out)
+				}
+			}
+			if len(terminals) != tc.settles || len(publicTerminals) != tc.settles {
+				t.Fatalf("hook ran %d times hidden, %d public, want %d", len(terminals), len(publicTerminals), tc.settles)
+			}
+			for i := range terminals {
+				if terminals[i].FinishReason != publicTerminals[i].FinishReason || !reflect.DeepEqual(terminals[i].Result, publicTerminals[i].Result) {
+					t.Fatalf("hook saw %+v hidden, %+v public", terminals[i], publicTerminals[i])
+				}
+			}
+			for _, result := range []StreamResult{hiddenResult, hookedResult, publicResult, publicHookedResult} {
+				if strings.Contains(result.Text, "late") || len(result.ToolCalls) != 0 || result.FinishReason == "tool_calls" {
+					t.Fatalf("settled past the stop: %+v", result)
+				}
+			}
+			assertSameSettlementOrNone(t, hiddenResult, publicResult)
+			assertSameSettlementOrNone(t, hookedResult, publicHookedResult)
+		})
+	}
+	// A failed write of a synthetic stream's stop ends the relay with the
+	// error, on both routes.
+	for _, hide := range []bool{false, true} {
+		w := &failOnWrite{marker: "event: message_stop"}
+		_, err := RelayAnthropicStreamWithOptions(strings.NewReader(text+terminal+hiddenTestStop), w, "msg_gateway", "private/proxy-model", AnthropicRelayOptions{HideUpstreamIdentity: hide})
+		if !errors.Is(err, errWriteFailed) {
+			t.Fatalf("hide %v: relay returned %v after a failed write:\n%s", hide, err, w.out.String())
+		}
 	}
 }
