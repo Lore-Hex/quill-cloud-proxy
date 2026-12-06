@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -28,10 +29,11 @@ import (
 
 // A private-proxy model serving one step of an orchestration. The gateway
 // routes it to an internal backing model, provider and endpoint; none of the
-// three may reach the client when the step's authorization hides them.
+// three may reach the client when the step's authorization hides them. The
+// backing model is a GLM-5.2, so synth-code arms its overthinking rescue.
 const (
 	hiddenOrchModel    = "private/orchestration-proxy"
-	hiddenOrchBacking  = "upstream/orchestration-backing-2099"
+	hiddenOrchBacking  = "upstream/glm-5.2-orchestration-backing-2099"
 	hiddenOrchProvider = "orchestration-hidden-provider"
 	hiddenOrchEndpoint = "orchestration-hidden-endpoint-7f3a"
 	hiddenOrchAnswer   = "hidden step answer"
@@ -45,13 +47,18 @@ type hiddenOrchGateway struct {
 	settle    []map[string]any
 	// dropSettle fails the hidden step's settlement by closing the connection.
 	dropSettle bool
+	// byokMissingKey makes the hidden route a BYOK route with no key, so its
+	// setup fails after authorization with an error naming its endpoint.
+	byokMissingKey bool
 }
 
-// newHiddenOrchGateway authorizes hiddenOrchModel (and its backing model,
-// which web search pins its continuation to) onto the internal route. With
-// hide it marks that route hidden, as the control plane does for a private
-// proxy; without, the same route is returned public, so the internal names
-// show up and the test's forbidden-string checks are proven able to fail.
+// newHiddenOrchGateway authorizes hiddenOrchModel onto the internal route.
+// With hide it marks that route hidden, as the control plane does for a
+// private proxy; without, the same route is returned public, so the internal
+// names show up and the test's forbidden-string checks are proven able to
+// fail. A web-search continuation or overthinking rescue authorizes the
+// backing model itself: that reaches the same internal route but, as a direct
+// request for that model, is never hidden.
 func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hiddenOrchGateway, func()) {
 	t.Helper()
 	recorder := &hiddenOrchGateway{}
@@ -82,9 +89,18 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 			}
 			if model == hiddenOrchModel || model == hiddenOrchBacking {
 				data["model"], data["endpoint_id"], data["provider"] = hiddenOrchBacking, hiddenOrchEndpoint, hiddenOrchProvider
+			}
+			if model == hiddenOrchModel {
 				if hide {
 					data["hide_public_metadata"] = true
 					data["response_model"] = hiddenOrchModel
+				}
+				recorder.mu.Lock()
+				byok := recorder.byokMissingKey
+				recorder.mu.Unlock()
+				if byok {
+					data["usage_type"] = "BYOK"
+					data["endpoint_id"] = hiddenOrchBacking + "@" + hiddenOrchProvider + "/" + hiddenOrchEndpoint
 				}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
@@ -156,8 +172,12 @@ func (g *hiddenOrchGateway) normalizedSettles(t *testing.T) []string {
 // connection failure whose text names it.
 func hiddenOrchFailure(kind string) error {
 	identity := fmt.Sprintf("%s endpoint %s could not serve %s", hiddenOrchProvider, hiddenOrchEndpoint, hiddenOrchBacking)
-	if kind == "transport" {
+	switch kind {
+	case "transport":
 		return fmt.Errorf("dial upstream: connection reset: %s", identity)
+	case "maple":
+		// Classified maple_response_invalid, a class that names its provider.
+		return fmt.Errorf("llm/maple: encrypted response incomplete or invalid: %s", identity)
 	}
 	body, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "api_error", "message": identity}})
 	return &upstreamerror.Error{Status: 502, Body: string(body)}
@@ -172,14 +192,46 @@ type hiddenOrchLLM struct {
 	webSearch bool
 	// subagentController delegates one task, then answers once it returns.
 	subagentController string
+	// noUsage strips provider usage from every reply, so settlement estimates
+	// tokens from the prompt and any prompt change shows up in settle bodies.
+	noUsage bool
+	// failRescue fails an overthinking rescue with an error naming the route.
+	failRescue bool
+
+	promptMu sync.Mutex
+	// prompts is every request's model and full message list, as sent.
+	prompts []string
+}
+
+// usageStrippingWriter drops "usage" objects from each Anthropic stream chunk.
+type usageStrippingWriter struct{ out io.Writer }
+
+var hiddenOrchUsageField = regexp.MustCompile(`,"usage":\{[^{}]*\}`)
+
+func (w usageStrippingWriter) Write(p []byte) (int, error) {
+	if _, err := w.out.Write(hiddenOrchUsageField.ReplaceAll(p, nil)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (l *hiddenOrchLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
+	if encoded, err := json.Marshal(map[string]any{"model": req.Model, "messages": req.Messages, "tools": req.Tools}); err == nil {
+		l.promptMu.Lock()
+		l.prompts = append(l.prompts, string(encoded))
+		l.promptMu.Unlock()
+	}
+	if l.noUsage {
+		out = usageStrippingWriter{out: out}
+	}
 	hasToolResult := false
 	for _, message := range req.Messages {
 		hasToolResult = hasToolResult || message.Role == "tool"
 	}
 	final := !l.webSearch || hasToolResult
+	if l.failRescue && strings.Contains(lastChatMessageText(req.Messages), fusionOverthinkingRescueInstruction) {
+		return hiddenOrchFailure("transport")
+	}
 	if kind := l.fail[req.Model]; final && kind != "" {
 		if kind == "partial" {
 			// Metered output, then a failure: the step is billed.
@@ -203,7 +255,7 @@ func (l *hiddenOrchLLM) InvokeStreaming(ctx context.Context, req *types.OpenAICh
 		if !final {
 			return writeAnthropicToolUseArgsTestStream(out, adapter.TrustedRouterWebSearchFunction, `{"query":"trusted router release"}`)
 		}
-		return writeAnthropicTextTestStream(out, "msg-model", "The release is live at https://example.com/release")
+		return writeHiddenOrchTierStream(out, "msg-model", "The release is live at https://example.com/release")
 	}
 	return l.fusionEchoLLM.InvokeStreaming(ctx, req, anthropicReq, out, options...)
 }
@@ -275,6 +327,19 @@ type hiddenOrchCase struct {
 	publicMember string
 	// failed runs end in a provider error rather than an answer.
 	failed bool
+	// promptOnly failures are never published: they reach only a later
+	// model's prompt, which hiding leaves unchanged so settlement is too.
+	promptOnly bool
+	// byokMissingKey fails the hidden step's route setup.
+	byokMissingKey bool
+	// overthink makes the hidden step overthink, so it is rescued;
+	// failRescue then fails the rescue.
+	overthink, failRescue bool
+	// publicClass is an error class that names the provider: published on
+	// the public run, never on the hidden one.
+	publicClass string
+	// tier: the reply publishes the provider's service tier, which names it.
+	tier bool
 }
 
 func chatOrchestrationBody(model, tool string, params string, stream bool) string {
@@ -358,12 +423,12 @@ func hiddenOrchCases() []hiddenOrchCase {
 		{name: "advisor/stream", serve: advisor(true)},
 		{name: "subagent/json", serve: subagent(false)},
 		{name: "subagent/stream", serve: subagent(true)},
-		{name: "chat-web-search/json", webSearch: true, serve: httpCase("/v1/chat/completions", chatSearch(false))},
+		{name: "chat-web-search/json", webSearch: true, serve: httpCase("/v1/chat/completions", chatSearch(false)), tier: true},
 		{name: "chat-web-search/stream", webSearch: true, serve: httpCase("/v1/chat/completions", chatSearch(true))},
 		{name: "responses-web-search/json", webSearch: true, serve: httpCase("/v1/responses", responsesSearch(false))},
 		{name: "responses-web-search/stream", webSearch: true, serve: httpCase("/v1/responses", responsesSearch(true))},
 		// Provider failures that name the route.
-		{name: "selector/panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", selector), failed: true},
+		{name: "selector/panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", selector), failed: true, promptOnly: true},
 		{name: "synth/stream-final-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", `{"analysis_models":["model/b"],"judge_models":["model/judge"],"final_models":[`+fmt.Sprintf("%q", hiddenOrchModel)+`],"max_completion_tokens":64}`, true)), failed: true},
 		{name: "advisor/stream-worker-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: advisor(true), failed: true},
 		{name: "advisor/stream-adviser-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: advisorWith(true, "model/b", hiddenOrchModel, true)},
@@ -371,16 +436,28 @@ func hiddenOrchCases() []hiddenOrchCase {
 		{name: "advisor/stream-worker-settle-failure-after-refusal", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisorWith(true, hiddenOrchModel, "model/refuser", false), failed: true},
 		{name: "advisor/stream-worker-and-final-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisorWith(true, hiddenOrchModel, hiddenOrchModel, false), failed: true},
 		{name: "synth/stream-panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", panelFails, true))},
+		{name: "synth/json-panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", panelFails, false))},
 		{name: "synth/stream-judge-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", judgeFails, true)), failed: true},
-		{name: "selector/panel-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: httpCase("/v1/chat/completions", selector), failed: true},
-		{name: "subagent/stream-worker-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, subagentController: "model/b", serve: subagentWith(true, "model/b", hiddenOrchModel)},
+		{name: "selector/panel-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: httpCase("/v1/chat/completions", selector), failed: true, promptOnly: true},
+		{name: "subagent/stream-worker-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, subagentController: "model/b", serve: subagentWith(true, "model/b", hiddenOrchModel), promptOnly: true},
 		{name: "subagent/stream-controller-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: subagent(true), failed: true},
 		{name: "chat-web-search/stream-final-body-error", webSearch: true, fail: map[string]string{hiddenOrchBacking: "body"}, serve: httpCase("/v1/chat/completions", chatSearch(true)), failed: true},
 		{name: "responses-web-search/stream-final-body-error", webSearch: true, fail: map[string]string{hiddenOrchBacking: "body"}, serve: httpCase("/v1/responses", responsesSearch(true)), failed: true},
+		// Setup after authorization fails: the error names the endpoint.
+		{name: "advisor/stream-worker-key-unavailable", byokMissingKey: true, serve: advisor(true), failed: true},
+		{name: "synth/stream-panel-key-unavailable", byokMissingKey: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", synthParams, true)), failed: true},
+		{name: "subagent/stream-controller-key-unavailable", byokMissingKey: true, serve: subagent(true), failed: true},
+		// A provider-specific error class.
+		{name: "advisor/stream-worker-and-final-maple-error", fail: map[string]string{hiddenOrchBacking: "maple"}, serve: advisorWith(true, hiddenOrchModel, hiddenOrchModel, false), failed: true, publicClass: "maple_response_invalid"},
+		{name: "subagent/stream-controller-maple-error", fail: map[string]string{hiddenOrchBacking: "maple"}, serve: subagent(true), failed: true, publicClass: "maple_response_invalid"},
+		// The rescue is authorized for the backing model, which is not hidden.
+		{name: "synth-code/json-overthinking-rescue", overthink: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, false)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "synth-code/stream-overthinking-rescue", overthink: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, true)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "synth-code/stream-overthinking-rescue-error", overthink: true, failRescue: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, true)), failed: true},
 	}
 }
 
-func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide bool) ([]byte, *hiddenOrchLLM, *hiddenOrchGateway) {
+func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]byte, *hiddenOrchLLM, *hiddenOrchGateway) {
 	t.Helper()
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	// Each run starts with closed circuits, so one case's failures never
@@ -396,10 +473,17 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide bool) ([]byte, *hid
 	}
 	gateway, recorder, closeGateway := newHiddenOrchGateway(t, hide)
 	recorder.dropSettle = tc.dropSettle
+	recorder.byokMissingKey = tc.byokMissingKey
 	t.Cleanup(closeGateway)
 	provider := newHiddenOrchLLM(tc.fail)
 	provider.webSearch = tc.webSearch
 	provider.subagentController = tc.subagentController
+	provider.noUsage = noUsage
+	provider.failRescue = tc.failRescue
+	if tc.overthink {
+		provider.overthinkModels = map[string]bool{hiddenOrchBacking: true}
+		provider.rescueTextByModel = map[string]string{hiddenOrchBacking: "rescued " + hiddenOrchAnswer}
+	}
 	status, body := tc.serve(t, gateway, provider)
 	if !tc.failed && status != http.StatusOK {
 		t.Fatalf("hide=%t status=%d body=%s", hide, status, body)
@@ -407,41 +491,68 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide bool) ([]byte, *hid
 	return body, provider, recorder
 }
 
+var (
+	hiddenOrchGatewayAddr = regexp.MustCompile(`http://[^/]+/internal/gateway/`)
+	hiddenOrchClassField  = regexp.MustCompile(`"provider_error_class":"([^"]*)"`)
+)
+
+// hiddenOrchPrompts is every prompt the run sent, sorted, since panel members
+// run concurrently. Each run's fake gateway listens on its own port, which a
+// failed settlement's error text names.
 func hiddenOrchPrompts(provider *hiddenOrchLLM) string {
-	provider.mu.Lock()
-	defer provider.mu.Unlock()
-	var b strings.Builder
-	for _, call := range provider.calls {
-		b.WriteString(call.SystemMessage + "\n" + call.LastMessage + "\n")
+	provider.promptMu.Lock()
+	defer provider.promptMu.Unlock()
+	prompts := make([]string, 0, len(provider.prompts))
+	for _, prompt := range provider.prompts {
+		prompts = append(prompts, hiddenOrchGatewayAddr.ReplaceAllString(prompt, "http://gateway/internal/gateway/"))
 	}
-	return b.String()
+	sort.Strings(prompts)
+	return strings.Join(prompts, "\n")
+}
+
+// assertHiddenOrchSameWork checks that hiding changed nothing a model sees or
+// settlement bills: the prompts and the settle bodies match the public run.
+func assertHiddenOrchSameWork(t *testing.T, tc hiddenOrchCase, hiddenLLM, publicLLM *hiddenOrchLLM, hiddenGateway, publicGateway *hiddenOrchGateway) {
+	t.Helper()
+	if !tc.dropSettle {
+		hiddenSettles, publicSettles := hiddenGateway.normalizedSettles(t), publicGateway.normalizedSettles(t)
+		if strings.Join(hiddenSettles, "\n") != strings.Join(publicSettles, "\n") {
+			t.Fatalf("settle bodies differ with hiding:\nhidden=%s\npublic=%s", hiddenSettles, publicSettles)
+		}
+		if !tc.failed && len(hiddenSettles) == 0 {
+			t.Fatal("no settle bodies recorded")
+		}
+	}
+	if hidden, public := hiddenOrchPrompts(hiddenLLM), hiddenOrchPrompts(publicLLM); hidden != public {
+		t.Fatalf("prompts differ with hiding:\nhidden=%s\npublic=%s", hidden, public)
+	}
 }
 
 func TestHiddenOrchestrationStepsPublishOnlyPublicIdentity(t *testing.T) {
 	for _, tc := range hiddenOrchCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			hiddenBody, hiddenLLM, hiddenGateway := runHiddenOrchCase(t, tc, true)
-			publicBody, publicLLM, publicGateway := runHiddenOrchCase(t, tc, false)
+			hiddenBody, hiddenLLM, hiddenGateway := runHiddenOrchCase(t, tc, true, false)
+			publicBody, publicLLM, publicGateway := runHiddenOrchCase(t, tc, false, false)
 
 			for _, forbidden := range hiddenOrchForbidden {
 				if bytes.Contains(hiddenBody, []byte(forbidden)) {
 					t.Fatalf("hidden step published %q:\n%s", forbidden, hiddenBody)
 				}
-				if prompts := hiddenOrchPrompts(hiddenLLM); strings.Contains(prompts, forbidden) {
-					t.Fatalf("hidden step's %q reached another model's prompt:\n%s", forbidden, prompts)
+				// Positive control: the same route left public publishes each
+				// name, so the check above can fail for every one of them. An
+				// unpublished failure must at least reach the next prompt.
+				if tc.promptOnly {
+					if !strings.Contains(hiddenOrchPrompts(publicLLM), forbidden) {
+						t.Fatalf("failure never reached a prompt with %q, so this case proves nothing for it", forbidden)
+					}
+				} else if !bytes.Contains(publicBody, []byte(forbidden)) {
+					t.Fatalf("public run did not publish %q, so this case proves nothing for it:\n%s", forbidden, publicBody)
 				}
 			}
-			// Positive control: the same route left public does publish what
-			// served it, so the checks above can fail.
-			leaked := false
-			for _, forbidden := range hiddenOrchForbidden {
-				leaked = leaked || bytes.Contains(publicBody, []byte(forbidden)) || strings.Contains(hiddenOrchPrompts(publicLLM), forbidden)
-			}
-			if !leaked {
-				t.Fatalf("public run named no internal route, so this case proves nothing:\n%s", publicBody)
-			}
-			if tc.failed || len(tc.fail) > 0 {
-				if !bytes.Contains(hiddenBody, []byte(hiddenUpstreamErrorMessage)) && !strings.Contains(hiddenOrchPrompts(hiddenLLM), hiddenUpstreamErrorMessage) {
+			if tc.promptOnly {
+				// Nothing about the failure is published.
+			} else if tc.failed || len(tc.fail) > 0 {
+				if !bytes.Contains(hiddenBody, []byte(hiddenUpstreamErrorMessage)) {
 					t.Fatalf("hidden failure is not the neutral provider error:\n%s", hiddenBody)
 				}
 			} else if !bytes.Contains(hiddenBody, []byte(hiddenOrchModel)) {
@@ -450,16 +561,46 @@ func TestHiddenOrchestrationStepsPublishOnlyPublicIdentity(t *testing.T) {
 			if tc.publicMember != "" && !bytes.Contains(hiddenBody, []byte(tc.publicMember)) {
 				t.Fatalf("public step lost its route %q:\n%s", tc.publicMember, hiddenBody)
 			}
-			if tc.dropSettle {
-				return
+			// A hidden failure publishes no class but the neutral one.
+			for _, match := range hiddenOrchClassField.FindAllSubmatch(hiddenBody, -1) {
+				if string(match[1]) != hiddenUpstreamErrorClass {
+					t.Fatalf("hidden step published error class %q:\n%s", match[1], hiddenBody)
+				}
 			}
-			// Hiding changes only what is published: settlement is identical.
-			hiddenSettles, publicSettles := hiddenGateway.normalizedSettles(t), publicGateway.normalizedSettles(t)
-			if strings.Join(hiddenSettles, "\n") != strings.Join(publicSettles, "\n") {
-				t.Fatalf("settle bodies differ with hiding:\nhidden=%s\npublic=%s", hiddenSettles, publicSettles)
+			if tc.tier {
+				const providerTier = `"service_tier":"standard"`
+				if bytes.Contains(hiddenBody, []byte(providerTier)) || !bytes.Contains(publicBody, []byte(providerTier)) {
+					t.Fatalf("service tier: hidden=%s\npublic=%s", hiddenBody, publicBody)
+				}
 			}
-			if !tc.failed && len(hiddenSettles) == 0 {
-				t.Fatal("no settle bodies recorded")
+			if tc.publicClass != "" {
+				if bytes.Contains(hiddenBody, []byte(tc.publicClass)) || !bytes.Contains(hiddenBody, []byte(`"provider_error_class":"`+hiddenUpstreamErrorClass+`"`)) {
+					t.Fatalf("hidden step's error class is not the neutral %q:\n%s", hiddenUpstreamErrorClass, hiddenBody)
+				}
+				if !bytes.Contains(publicBody, []byte(`"provider_error_class":"`+tc.publicClass+`"`)) {
+					t.Fatalf("public run did not publish class %q, so this case proves nothing for it:\n%s", tc.publicClass, publicBody)
+				}
+			}
+			// Hiding changes only what is published.
+			assertHiddenOrchSameWork(t, tc, hiddenLLM, publicLLM, hiddenGateway, publicGateway)
+		})
+	}
+}
+
+// Without provider usage, settlement estimates input tokens from each prompt,
+// so a prompt that differs with hiding would bill differently.
+func TestHiddenOrchestrationSettlesMatchWithoutProviderUsage(t *testing.T) {
+	for _, tc := range hiddenOrchCases() {
+		if tc.dropSettle {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			_, hiddenLLM, hiddenGateway := runHiddenOrchCase(t, tc, true, true)
+			_, publicLLM, publicGateway := runHiddenOrchCase(t, tc, false, true)
+			assertHiddenOrchSameWork(t, tc, hiddenLLM, publicLLM, hiddenGateway, publicGateway)
+			// Positive control: settlement really estimated from the prompts.
+			if settles := strings.Join(publicGateway.normalizedSettles(t), "\n"); !tc.failed && !strings.Contains(settles, `"usage_estimated":true`) {
+				t.Fatalf("settlement used provider usage, so this case proves nothing:\n%s", settles)
 			}
 		})
 	}
@@ -482,7 +623,7 @@ func TestHiddenOrchestrationCallErrorEventsAreRedacted(t *testing.T) {
 		{"public", public, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, kind := range []string{"transport", "body"} {
+			for _, kind := range []string{"transport", "body", "maple"} {
 				original := hiddenOrchFailure(kind)
 				err := newOrchestrationCallError(original, "advisor.worker", req, tc.authz, nil, nil)
 				var events []map[string]any
@@ -509,12 +650,46 @@ func TestHiddenOrchestrationCallErrorEventsAreRedacted(t *testing.T) {
 				if tc.want && !strings.Contains(published, hiddenOrchModel) {
 					t.Fatalf("hidden error event lost the public model name:\n%s", published)
 				}
-				// Classification and the error chain still see the original error.
-				if !errors.Is(err, original) || err.Error() != original.Error() || errorClass(err) != errorClass(original) {
+				// A class that names the provider is published only for a
+				// public route; a hidden one publishes the neutral class.
+				if kind == "maple" && strings.Contains(published, "maple_response_invalid") == tc.want {
+					t.Fatalf("published maple_response_invalid = %t, want %t:\n%s", tc.want, !tc.want, published)
+				}
+				if tc.want && !strings.Contains(published, `"provider_error_class":"`+hiddenUpstreamErrorClass+`"`) {
+					t.Fatalf("hidden error event lacks the neutral class:\n%s", published)
+				}
+				// Classification, the error chain and the call error itself
+				// still see the original error.
+				var callErr *orchestrationCallError
+				if !errors.Is(err, original) || err.Error() != original.Error() || errorClass(err) != errorClass(original) ||
+					!errors.As(err, &callErr) || callErr.ProviderErrorClass != errorClass(original) || callErr.ProviderErrorDetail != original.Error() {
 					t.Fatalf("error chain or class changed: %v", err)
 				}
 			}
 		})
+	}
+}
+
+// The hidden mark is not part of what failed: an error classified by its Go
+// types keeps its class.
+func TestHiddenUpstreamMarkKeepsErrorClass(t *testing.T) {
+	hidden := &trustedrouter.Authorization{HidePublicMetadata: true, ResponseModel: hiddenOrchModel}
+	original := &net.OpError{Op: "read", Err: errors.New("odd failure")}
+	marked := markHiddenUpstreamError(original, hidden)
+	if !errorHidesUpstream(marked) || errorClass(marked) != errorClass(original) || !strings.HasPrefix(errorClass(original), "other:") {
+		t.Fatalf("class = %q, want %q", errorClass(marked), errorClass(original))
+	}
+	if publicOrchestrationErrorClass(marked) != hiddenUpstreamErrorClass || publicOrchestrationErrorClass(original) != errorClass(original) {
+		t.Fatalf("public class = %q / %q", publicOrchestrationErrorClass(marked), publicOrchestrationErrorClass(original))
+	}
+	// A step that continues or contains a hidden step publishes its own name.
+	outer := &trustedrouter.Authorization{HidePublicMetadata: true, ResponseModel: "trustedrouter/athena"}
+	callErr := &orchestrationCallError{err: marked, AttemptedModel: hiddenOrchBacking}
+	if public := publicOrchestrationCallError(markHiddenUpstreamError(callErr, outer), callErr); public.AttemptedModel != "trustedrouter/athena" {
+		t.Fatalf("published model %q, want the outer step's", public.AttemptedModel)
+	}
+	if again := markHiddenUpstreamError(marked, hidden); again != marked {
+		t.Fatal("marked the same route twice")
 	}
 }
 
@@ -547,5 +722,190 @@ func TestFusionCallDetailsRedactsHiddenSteps(t *testing.T) {
 	public.Authorization = &trustedrouter.Authorization{Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider}
 	if got := fusionCallDetails(public); got["endpoint"] != hiddenOrchEndpoint || got["provider"] != hiddenOrchProvider || got["overthinking_model"] != hiddenOrchBacking {
 		t.Fatalf("public detail changed: %#v", got)
+	}
+}
+
+// A preset that hides its composition (trustedrouter/athena) nested as the
+// advisor of a public trustedrouter:advisor run publishes only its own name.
+// trustedrouter/openpatcher-g1 has the same workers and publishes them, so it
+// is the positive control.
+func TestNestedHiddenAdvisorPresetPublishesOnlyItsName(t *testing.T) {
+	run := func(t *testing.T, preset string, stream bool) []byte {
+		t.Helper()
+		t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+		resetProviderCircuitsForTest(t, time.Now)
+		gateway, _, closeGateway := newHiddenOrchGateway(t, false)
+		t.Cleanup(closeGateway)
+		provider := &fusionEchoLLM{
+			failModels:  map[string]bool{"model/failer": true},
+			textByModel: map[string]string{"z-ai/glm-5.3-fast": "nested preset answer"},
+		}
+		req := &types.OpenAIChatRequest{
+			Model:    "model/caller",
+			Stream:   stream,
+			Messages: []types.OpenAIChatMessage{{Role: "user", Content: "review this"}},
+			Tools: []any{map[string]any{"type": trustedRouterAdvisorTool, "parameters": map[string]any{
+				"worker_models": []any{"model/failer"}, "advisor_models": []any{preset},
+			}}},
+		}
+		_, body := serveHiddenOrchDirect(t, func(w io.Writer) error {
+			_, err := maybeServeAdvisor(context.Background(), w, provider, req, gateway, nil, "bearer", nil, "log_nested_preset")
+			return err
+		})
+		return body
+	}
+	composition := []string{"z-ai/glm-5.3-fast", "z-ai/glm-5.3-fast@public-provider/prepaid"}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			hidden := run(t, trustedRouterAthenaModel, stream)
+			public := run(t, trustedRouterOpenPatcherG1Model, stream)
+			for _, name := range composition {
+				if bytes.Contains(hidden, []byte(name)) {
+					t.Fatalf("hidden preset published %q:\n%s", name, hidden)
+				}
+				if !bytes.Contains(public, []byte(name)) {
+					t.Fatalf("public preset did not publish %q, so this proves nothing for it:\n%s", name, public)
+				}
+			}
+			if !bytes.Contains(hidden, []byte(trustedRouterAthenaModel)) || !bytes.Contains(hidden, []byte("nested preset answer")) {
+				t.Fatalf("hidden preset lost its name or answer:\n%s", hidden)
+			}
+		})
+	}
+}
+
+// writeHiddenOrchTierStream answers with "standard", the provider's word for
+// the ordinary service tier, which tells which provider served.
+func writeHiddenOrchTierStream(out io.Writer, model, text string) error {
+	_, err := fmt.Fprintf(out, `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","content":[],"model":%q,"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0,"service_tier":"standard"}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4,"service_tier":"standard"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`, model, text)
+	return err
+}
+
+// hiddenOrchTierLLM answers with the provider's tier, or fails with an error
+// naming the route: after a ping and before any output, or ("first") before
+// writing anything.
+type hiddenOrchTierLLM struct{ fail string }
+
+func (l hiddenOrchTierLLM) InvokeStreaming(_ context.Context, req *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+	switch l.fail {
+	case "first":
+		return hiddenOrchFailure("transport")
+	case "stream":
+		if _, err := io.WriteString(out, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
+			return err
+		}
+		return hiddenOrchFailure("body")
+	}
+	return writeHiddenOrchTierStream(out, req.Model, "final answer")
+}
+
+// serveFusionFinalStreaming streams a final step itself; a hidden route's
+// stream names only its public model, with a neutral tier and error.
+func TestHiddenFusionFinalStreamPublishesOnlyPublicIdentity(t *testing.T) {
+	for _, fail := range []string{"", "stream", "first"} {
+		t.Run("fail="+fail, func(t *testing.T) {
+			run := func(hide bool) string {
+				t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+				resetProviderCircuitsForTest(t, time.Now)
+				gateway, _, closeGateway := newHiddenOrchGateway(t, hide)
+				defer closeGateway()
+				req := &types.OpenAIChatRequest{Model: trustedRouterSynthModel, Stream: true, StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hard problem"}}}
+				var out bytes.Buffer
+				err := serveFusionFinalStreaming(context.Background(), &out, hiddenOrchTierLLM{fail: fail}, req, fusionConfig{MaxCompletionTokens: 64}, []string{hiddenOrchModel}, "analysis", nil, fusionCallResult{}, gateway, nil, "bearer", "req_hidden_final", "log_hidden_final", nil)
+				if fail == "first" {
+					// Nothing is written; the caller publishes the error.
+					if err == nil {
+						t.Fatal("final stream did not fail")
+					}
+					return publicOrchestrationErrorText(err)
+				}
+				return out.String()
+			}
+			hidden, public := run(true), run(false)
+			published := []string{hiddenOrchBacking}
+			if fail != "" {
+				published = hiddenOrchForbidden
+			} else {
+				published = append(published, `"service_tier":"standard"`)
+			}
+			for _, name := range published {
+				if strings.Contains(hidden, name) {
+					t.Fatalf("hidden final stream published %q:\n%s", name, hidden)
+				}
+				if !strings.Contains(public, name) {
+					t.Fatalf("public final stream did not publish %q, so this proves nothing for it:\n%s", name, public)
+				}
+			}
+			want := hiddenOrchModel
+			if fail != "" {
+				want = hiddenUpstreamErrorMessage
+			}
+			if !strings.Contains(hidden, want) {
+				t.Fatalf("hidden final stream lacks %q:\n%s", want, hidden)
+			}
+		})
+	}
+}
+
+// hiddenOrchNamingFailLLM fails every call with an error naming its model.
+type hiddenOrchNamingFailLLM struct{}
+
+func (hiddenOrchNamingFailLLM) InvokeStreaming(_ context.Context, req *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, _ io.Writer, _ ...llm.InvokeOptions) error {
+	return fmt.Errorf("dial upstream: connection reset: %s is unavailable", req.Model)
+}
+
+// A failure inside a preset that hides its composition is a hidden route's
+// failure: its text, which names an inner model, is never published.
+func TestNestedHiddenAdvisorPresetFailureIsHidden(t *testing.T) {
+	run := func(t *testing.T, preset string) error {
+		t.Helper()
+		t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+		resetProviderCircuitsForTest(t, time.Now)
+		gateway, _, closeGateway := newHiddenOrchGateway(t, false)
+		t.Cleanup(closeGateway)
+		req := &types.OpenAIChatRequest{Model: "model/caller", Messages: []types.OpenAIChatMessage{{Role: "user", Content: "review this"}}}
+		_, err := runNestedAdvisor(context.Background(), hiddenOrchNamingFailLLM{}, req, advisorConfig{Depth: 2}, preset, req.Messages, gateway, nil, "bearer", "req_nested_fail", "log_nested_fail", nil, false)
+		if err == nil {
+			t.Fatal("nested preset did not fail")
+		}
+		return err
+	}
+	hidden, public := run(t, trustedRouterAthenaModel), run(t, trustedRouterOpenPatcherG1Model)
+	if text := publicOrchestrationErrorText(hidden); text != hiddenUpstreamErrorMessage || strings.Contains(text, "glm") {
+		t.Fatalf("hidden preset failure published %q", text)
+	}
+	if text := publicOrchestrationErrorText(public); !strings.Contains(text, "z-ai/glm-5.") {
+		t.Fatalf("public preset failure %q names no inner model, so this proves nothing", text)
+	}
+	var callErr *orchestrationCallError
+	if errors.As(hidden, &callErr) {
+		if public := publicOrchestrationCallError(hidden, callErr); public.AttemptedModel != trustedRouterAthenaModel || public.Endpoint != "" {
+			t.Fatalf("hidden preset call error published %#v", public)
+		}
+	}
+}
+
+// A nested preset's details that are marked hidden publish only counts.
+func TestProviderUsageNestedHidesHiddenPresetComposition(t *testing.T) {
+	details := advisorResponseDetails(advisorConfig{HidePublicMetadata: true}, []fusionCallResult{{Model: "z-ai/glm-5.3-fast", RouteType: "advisor.worker"}}, nil, trustedRouterAthenaModel, "z-ai/glm-5.3-fast", 0, false)
+	encoded, _ := json.Marshal(providerUsageNested(map[string]any{"advisor": details}))
+	if strings.Contains(string(encoded), "glm-5.3-fast") || !strings.Contains(string(encoded), `"worker_attempt_count":1`) {
+		t.Fatalf("nested usage = %s", encoded)
+	}
+	details["_hide_public_metadata"] = false
+	if encoded, _ := json.Marshal(providerUsageNested(map[string]any{"advisor": details})); !strings.Contains(string(encoded), "glm-5.3-fast") {
+		t.Fatalf("public nested usage lost its composition, so this proves nothing: %s", encoded)
 	}
 }

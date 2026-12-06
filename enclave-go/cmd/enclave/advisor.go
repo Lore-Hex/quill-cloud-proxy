@@ -1732,13 +1732,21 @@ func runNestedAdvisor(
 	}
 	childConfig.BuiltInWorkerPrompt = config.BuiltInWorkerPrompt
 	childConfig.BuiltInAdvisorPrompt = config.BuiltInAdvisorPrompt
+	// A preset that hides its composition (trustedrouter/athena) publishes
+	// as a hidden route named advisorModel: no inner model, provider,
+	// endpoint or nested details, and neutral failures.
+	var presetVisibility *trustedrouter.Authorization
+	if childConfig.HidePublicMetadata {
+		presetVisibility = &trustedrouter.Authorization{HidePublicMetadata: true, ResponseModel: advisorModel, RequestedModel: advisorModel}
+	}
 	final, workers, advisors, adviceCalls, budgetExhausted, err := runAdvisor(ctx, br, advisorReq, childConfig, trGateway, secretCache, bearer, requestID+":advisor", requestLogID, originalInput, nil, 0, nil)
 	if err != nil {
-		return fusionCallResult{}, err
+		return fusionCallResult{}, markHiddenUpstreamError(err, presetVisibility)
 	}
 	final.Orchestration = map[string]any{
-		"advisor": advisorResponseDetails(childConfig, workers, advisors, requestOrchestrationResponseModel(advisorReq, advisorModel), final.Model, adviceCalls, budgetExhausted),
+		"advisor": advisorResponseDetails(childConfig, workers, advisors, requestOrchestrationResponseModel(advisorReq, advisorModel), publicCallModel(final, final.Model), adviceCalls, budgetExhausted),
 	}
+	inheritHiddenVisibility(&final, presetVisibility)
 	totalIn, totalOut := advisorUsageTotals(workers, advisors)
 	final.InputTokens = totalIn
 	final.OutputTokens = totalOut
@@ -1899,7 +1907,7 @@ func runAdvisorFusionOrchestrationRequest(
 		return fusionCallResult{}, err
 	}
 	final.Orchestration = map[string]any{
-		"synth": fusionResponseDetails(fusionConfig, panel, judgeAttempts, finalAttempts, requestOrchestrationResponseModel(orchestrationReq, orchestrationModel), final.Model),
+		"synth": fusionResponseDetails(fusionConfig, panel, judgeAttempts, finalAttempts, requestOrchestrationResponseModel(orchestrationReq, orchestrationModel), publicCallModel(final, final.Model)),
 	}
 	totalIn, totalOut := fusionUsageTotals(panel, judgeAttempts, finalAttempts...)
 	final.InputTokens = totalIn
@@ -2334,6 +2342,7 @@ func advisorStreamErrorEvent(err error, workerAttempts []fusionCallResult, advis
 	}
 	var callErr *orchestrationCallError
 	if errors.As(err, &callErr) && callErr != nil {
+		callErr := publicOrchestrationCallError(err, callErr)
 		event["stage"] = callErr.Stage
 		event["model"] = callErr.AttemptedModel
 		event["attempted_model"] = callErr.AttemptedModel
@@ -2373,14 +2382,14 @@ func advisorStreamErrorEvent(err error, workerAttempts []fusionCallResult, advis
 		if outputTokens, ok := detail["output_tokens"]; ok {
 			event["output_tokens"] = outputTokens
 		}
-		event["provider_error_class"] = errorClass(err)
+		event["provider_error_class"] = publicOrchestrationErrorClass(err)
 		event["provider_error_detail"] = publicOrchestrationErrorText(err)
-		detail["provider_error_class"] = errorClass(err)
+		detail["provider_error_class"] = publicOrchestrationErrorClass(err)
 		detail["provider_error_detail"] = publicOrchestrationErrorText(err)
 		event["detail"] = detail
 		return event
 	}
-	event["provider_error_class"] = errorClass(err)
+	event["provider_error_class"] = publicOrchestrationErrorClass(err)
 	event["provider_error_detail"] = publicOrchestrationErrorText(err)
 	return event
 }
