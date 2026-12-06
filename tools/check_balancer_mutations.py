@@ -1924,14 +1924,18 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:\n'
      '            failed = True',
      f"{T_SYNC}:WithdrawalTests.test_a_source_whose_names_cannot_be_followed_does_not_stop_the_others"),
+    # The copy withdraws outside any handler, so a cancellation there carries
+    # no failure to redact; one while a failure is reported carries it.
     ("a cancelled withdrawal prints the copy's failure", SYNC,
      "    except BaseException as exc:\n        stopped = exc\n",
      "    except Exception as exc:\n        stopped = exc\n",
-     f"{T_ALIASES}:RaisedAgainRedactedTests.test_a_cancellation_during_the_withdrawal_is_raised_redacted"),
+     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
+     "test_a_cancellation_while_a_failure_is_reported_is_raised_redacted"),
     ("a redacted cancellation loses its exit status", SYNC,
      "        replacement = type(exc)(message) if message != text else type(exc)(*exc.args)",
      "        replacement = type(exc)(message)",
-     f"{T_ALIASES}:RaisedAgainRedactedTests.test_a_cancellation_during_the_withdrawal_is_raised_redacted"),
+     f"{T_ALIASES}:OneBackupNameDoesNotStopItsSiblingsTests."
+     "test_a_cancellation_while_a_failure_is_reported_is_raised_redacted"),
     ("an unreadable address re-raises the failure in clear", SYNC,
      "        raised = without_address(stopped, _redaction())\n",
      "        raised = without_address(stopped, _redaction()) if not _VIEW or _VIEW[0].printable else stopped\n",
