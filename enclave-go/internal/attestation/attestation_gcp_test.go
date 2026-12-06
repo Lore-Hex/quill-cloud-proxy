@@ -515,7 +515,7 @@ func TestLiveRequestNoncesAreAlwaysLowercaseHexAndNeverLabelled(t *testing.T) {
 		[]byte("rkv1" + "0123456789abcdef0123456789abcdef0"),
 	}
 
-	rng := rand.New(rand.NewPCG(0x524b5631, 0x20261205))
+	rng := rand.New(rand.NewPCG(0x524b5631, 0x20261205)) // #nosec G404 -- fixed test inputs, not a secret.
 	const randomCount = 3000
 	callerNonces := make([][]byte, 0, len(edgeCases)+randomCount)
 	callerNonces = append(callerNonces, edgeCases...)
