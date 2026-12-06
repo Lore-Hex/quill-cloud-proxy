@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,7 @@ T_ALIASES = "tools/test_sync_route53_api_aliases.py"
 T_AUTOSCALER = "tools/tests/test-gcp-mig-autoscaler.sh"
 T_TRUST = "tools/test_write_trust_artifacts.py"
 T_RECOVER = "tools/test_recover_gcp_region.py"
+T_DNS = "tools/test_reconcile_enclave_dns.py"
 HEALTH = "enclave-go/cmd/enclave/shutdown.go"
 HTTPIO = "enclave-go/cmd/enclave/http_io.go"
 TRUST = "tools/write-trust-artifacts.py"
@@ -55,6 +57,29 @@ STOCKOUT = ".github/workflows/relieve-mig-stockout.yml"
 PAIR = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
         "          python3 tools/sync-route53-api-aliases.py --apply\n")
 GO_ENCLAVE = "go:./cmd/enclave"
+
+# No mutant here changes a cleanup: what is removed (rm, rmtree, unlink, the
+# reconciler's clear_membership, the library's end_pass_handover), when, or
+# which file or folder it acts on (where a handover is made or named). One
+# such mutant once removed a shared temporary folder. Each of those behaviours
+# is asserted by its own test instead:
+#   - a folder of another shape is never removed, and the pass's own always
+#     is: test_sync_route53_balancer.py CallerTests.
+#     test_only_a_folder_new_pass_handover_made_is_removed and
+#     test_each_call_hands_over_in_a_file_new_for_it;
+#   - a recovery's every pass gets a file new for it, removed after it:
+#     test_recover_gcp_region.py RecoverGCPRegionTests.
+#     test_every_pass_hands_its_copy_a_file_new_for_it;
+#   - the stockout finalizer's own file: CallerTests.
+#     test_the_stockout_finalizer_copies_only_what_its_own_pass_handed_over;
+#   - the reconciler clears an earlier file, never on a dry run, after
+#     drains moved, and goes on when it cannot (test_reconcile_balancer.py
+#     MembershipHandoverTests), names no default file and leaves no
+#     temporary one (test_gcp_gateway_balancer.py MembershipTests).
+# check_mutations_touch_no_cleanup below refuses to run a list that has one.
+CLEANUP_PATTERN = re.compile(
+    r"\brm\b|rmtree|unlink|os\.remove|clear_membership|end_pass_handover|new_pass_handover"
+    r"|mktemp|mkdtemp|TemporaryDirectory|QUILL_MEMBERSHIP_FILE|RUNNER_TEMP|TMPDIR")
 
 MUTATIONS = [
     # The setting and the record ------------------------------------------
@@ -333,8 +358,10 @@ MUTATIONS = [
      '        print("  - " + reason)',
      f"{T_RECONCILE}:CommandLineTests.test_status_says_why_without_the_address"),
     ("a failed read quotes gcloud", B,
-     '                last = f"exit status {result.returncode}"\n        if attempt < attempts:\n            _sleep(float(attempt))\n    raise Unreadable(f"{described} failed',
-     '                last = result.stderr\n        if attempt < attempts:\n            _sleep(float(attempt))\n    raise Unreadable(f"{described} failed',
+     '                last = f"exit status {result.returncode}"\n        if attempt < attempts:\n'
+     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
+     '                last = result.stderr\n        if attempt < attempts:\n'
+     '            if deadline is not None and _monotonic() + attempt >= deadline:\n',
      f"{T_MODULE}:ReadTests.test_a_read_is_retried_and_then_gives_up_without_quoting_gcloud"),
     ("the standing probe says what it found", B,
      "    if spoof_handshake(target, host):\n        print(GENERIC_FAILURE)",
@@ -566,22 +593,6 @@ MUTATIONS = [
      '            _hand_over(handed_over, persistent, drains_moved=drains_moved)',
      '            _hand_over(handed_over, {}, drains_moved=drains_moved)',
      f"{T_RECONCILE}:MembershipHandoverTests.test_every_setting_hands_over_what_it_published_under_its_drains"),
-    ("an earlier pass's handover is left in place", R,
-     '        try:\n'
-     '            balancer.clear_membership()\n'
-     '        except OSError as exc:\n'
-     '            _error(f"reconcile: the file an earlier pass',
-     '        try:\n'
-     '            pass\n'
-     '        except OSError as exc:\n'
-     '            _error(f"reconcile: the file an earlier pass',
-     f"{T_RECONCILE}:MembershipHandoverTests.test_a_pass_that_fails_before_it_publishes_anything_hands_nothing_over"),
-    ('a pass whose drains changed hands over what it published under the old ones', R,
-     '        if drains_moved:\n'
-     '            balancer.clear_membership()',
-     '        if False:\n'
-     '            balancer.clear_membership()',
-     f"{T_RECONCILE}:MembershipHandoverTests.test_nothing_is_handed_over_after_the_drains_or_the_setting_changed"),
     ('a record already correct is not handed over', R,
      '        if apply:\n'
      '            _published(zone, record, healthy_ips)\n'
@@ -710,14 +721,6 @@ MUTATIONS = [
      "    os.replace(temporary, path)",
      "    os.replace(temporary, path.with_name(path.name + \".new\"))",
      f"{T_MODULE}:MembershipTests.test_what_is_written_is_read_back"),
-    ('the membership file ignores QUILL_MEMBERSHIP_FILE', B,
-     '    explicit = os.environ.get("QUILL_MEMBERSHIP_FILE", "").strip()',
-     '    explicit = ""',
-     f"{T_MODULE}:MembershipTests.test_where_it_is_kept"),
-    ('with no file named the handover has a default place', B,
-     '    return Path(explicit) if explicit else None',
-     '    return Path(explicit or os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "quill-membership.json"))',
-     f"{T_MODULE}:MembershipTests.test_where_it_is_kept"),
     ('with the setting off the floor leaves the balancer in a record of several', R,
      '        if address is not None and address in ips and not alone:',
      '        if address is not None and address in ips and not alone and mode != "off":',
@@ -1536,51 +1539,109 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '    :\n'
      '  fi\n',
      f"{T_SYNC}:CallerTests.test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure"),
-    ("a copy that fails after a pass that succeeded is not followed", LIB,
-     "    python3 tools/sync-route53-api-aliases.py --apply || status=$?\n"
-     "    if [ \"${status}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n    fi\n",
-     "    python3 tools/sync-route53-api-aliases.py --apply || status=$?\n",
+    ('a copy that fails after a pass that succeeded is not followed', LIB,
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      status="${copied}"\n',
      f"{T_OFF}:FailedPassTests.test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_and_keeps_its_status"),
-    ("a copy that fails is not followed in the workflows", LIB,
-     "    python3 tools/sync-route53-api-aliases.py --apply || status=$?\n"
-     "    if [ \"${status}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n    fi\n",
-     "    python3 tools/sync-route53-api-aliases.py --apply || status=$?\n",
+    ('a copy that fails is not followed in the workflows', LIB,
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      status="${copied}"\n',
      f"{T_SYNC}:CallerTests.test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_by_the_withdrawal"),
-    ('a copy that fails after a pass that succeeded passes', LIB,
-     '    python3 tools/sync-route53-api-aliases.py --apply || status=$?\n'
-     '    if [ "${status}" -ne 0 ]; then',
-     '    python3 tools/sync-route53-api-aliases.py --apply || true\n'
-     '    if [ "${status}" -ne 0 ]; then',
+    ("a copy that fails after a pass that succeeded passes", LIB,
+     "      follow_backup_dns_withdrawal\n      status=\"${copied}\"",
+     "      follow_backup_dns_withdrawal\n      status=0",
      f"{T_OFF}:FailedPassTests.test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_and_keeps_its_status"),
     ("a copy that fails after a pass that succeeded fails with the withdrawal's status", LIB,
-     "    if [ \"${status}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n    fi\n",
-     "    if [ \"${status}\" -ne 0 ]; then\n"
-     "      python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only || status=$?\n    fi\n",
+     "    if [ \"${copied}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n",
+     "    if [ \"${copied}\" -ne 0 ]; then\n"
+     "      python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only || copied=$?\n",
      f"{T_SYNC}:CallerTests.test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_by_the_withdrawal"),
     ("a copy that succeeds is followed by the withdrawal", LIB,
-     "    if [ \"${status}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n    fi\n",
-     "    follow_backup_dns_withdrawal\n",
+     "    if [ \"${copied}\" -ne 0 ]; then\n      follow_backup_dns_withdrawal\n",
+     "    follow_backup_dns_withdrawal\n    if [ \"${copied}\" -ne 0 ]; then\n",
      f"{T_OFF}:OffIsToday.test_every_scenario_issues_the_fixtures_commands_and_only_adds_listed_reads"),
+    ("a membership-only failure copies nothing", LIB,
+     "  if [ \"${status}\" -eq 0 ] || [ \"${status}\" -eq \"${RECONCILE_MEMBERSHIP_FAILED_STATUS}\" ]; then\n",
+     "  if [ \"${status}\" -eq 0 ]; then\n",
+     f"{T_SYNC}:CallerTests.test_entering_only_refuses_a_membership_only_failure"),
+    ('a membership-only failure passes entering only after the copy', LIB,
+     '      status="${copied}"\n'
+     '    fi\n'
+     '  else\n',
+     '      status="${copied}"\n'
+     '    else\n'
+     '      status=0\n'
+     '    fi\n'
+     '  else\n',
+     f"{T_SYNC}:CallerTests.test_entering_only_refuses_a_membership_only_failure"),
+    ('a membership-only failure stops a rollout step', LIB,
+     '    echo "::warning::the gateway membership records were not all reconciled (the reconciler\'s ERROR lines say why); every name customers resolve was, so this goes on" >&2\n'
+     '    return 0\n',
+     '    echo "::warning::the gateway membership records were not all reconciled (the reconciler\'s ERROR lines say why); every name customers resolve was, so this goes on" >&2\n'
+     '    return "${status}"\n',
+     f"{T_OFF}:MembershipFailureTests.test_a_rollout_step_copies_and_goes_on"),
+    ("every failed pass is a warning", LIB,
+     "  if [ \"${status}\" -eq \"${RECONCILE_MEMBERSHIP_FAILED_STATUS}\" ] && \\\n",
+     "  if [ \"${status}\" -ne 0 ] && \\\n",
+     f"{T_OFF}:MembershipFailureTests.test_a_rollout_step_copies_and_goes_on"),
+    ("the flag that refuses a membership-only failure is ignored", LIB,
+     "      [ -z \"${strict}\" ]; then\n",
+     "      true; then\n",
+     f"{T_SYNC}:CallerTests.test_entering_only_refuses_a_membership_only_failure"),
+    ("the strict pass never reaches the reconciler", LIB,
+     " --apply ${strict:+\"${strict}\"} || status=$?\n",
+     " --apply || status=$?\n",
+     f"{T_SYNC}:CallerTests.test_entering_only_refuses_a_membership_only_failure"),
+    ("every pass is strict", LIB,
+     "  if [ \"${1-}\" = \"--fail-on-membership\" ]; then\n    strict=",
+     "  if true; then\n    strict=",
+     f"{T_SYNC}:CallerTests.test_an_operators_change_goes_on_after_a_membership_only_failure"),
+    ("entering only goes on after a membership-only failure", MODE,
+     "            reconcile_and_copy_backup_dns --fail-on-membership\n",
+     "            reconcile_and_copy_backup_dns\n",
+     f"{T_SYNC}:CallerTests.test_entering_only_refuses_a_membership_only_failure"),
+    ("every setting refuses a membership-only failure", MODE,
+     "          if [ \"${MODE}\" = \"only\" ]; then\n            reconcile_and_copy_backup_dns --fail-on-membership\n",
+     "          if true; then\n            reconcile_and_copy_backup_dns --fail-on-membership\n",
+     f"{T_SYNC}:CallerTests.test_an_operators_change_goes_on_after_a_membership_only_failure"),
+    ("the five-minute workflow fails on a membership-only failure", SCHEDULED,
+     "          reconcile_and_copy_backup_dns\n",
+     "          reconcile_and_copy_backup_dns --fail-on-membership\n",
+     f"{T_SYNC}:CallerTests.test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure"),
+    ("a recovery stops at a membership-only failure", RECOVER,
+     "    reconcile_dns_pass\n}",
+     "    uv run --script tools/reconcile-enclave-dns.py --apply\n}",
+     f"{T_OFF}:MembershipFailureTests.test_a_recovery_restores_and_clears_its_drain"),
+    ("the drain cleanup fails on a membership-only failure", CLEANUP,
+     "      reconcile_dns_pass; then\n",
+     "      uv run --script tools/reconcile-enclave-dns.py --apply; then\n",
+     f"{T_OFF}:MembershipFailureTests.test_the_drain_cleanup_clears_and_passes"),
+    ("the rollout's canary pass stops at a membership-only failure", ROLLOUT,
+     "          reconcile_dns_pass\n\n      - name: Wait for us-central1 synthetic up\n",
+     "          uv run --script tools/reconcile-enclave-dns.py --apply\n\n      - name: Wait for us-central1 synthetic up\n",
+     f"{T_OFF}:MembershipFailureTests.test_the_rollouts_passes_that_copy_nothing_go_on"),
+    ("the rollout's stable wait stops at a membership-only failure", ROLLOUT,
+     "              reconcile_dns_pass\n              exit 0\n",
+     "              uv run --script tools/reconcile-enclave-dns.py --apply\n              exit 0\n",
+     f"{T_OFF}:MembershipFailureTests.test_the_rollouts_passes_that_copy_nothing_go_on"),
     ('a failed pass passes', LIB,
-     '  end_pass_handover\n'
-     '  return "${status}"',
-     '  end_pass_handover\n'
-     '  return 0',
+     '  return "${status}"\n'
+     '}\n'
+     '\n'
+     '# The one caller that has always gone on',
+     '  return 0\n'
+     '}\n'
+     '\n'
+     '# The one caller that has always gone on',
      f"{T_OFF}:FailedPassTests.test_the_primary_steps_follow_and_keep_the_passes_status"),
-    ("a pass's handover is a fixed file", LIB,
-     '  directory="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/quill-handover-XXXXXX")" || return 1',
-     '  directory="${RUNNER_TEMP:?}/quill-handover-shared"; mkdir -p "${directory}" || return 1',
-     f"{T_SYNC}:CallerTests.test_each_call_hands_over_in_a_file_new_for_it"),
-    ('the cleanup removes a folder new_pass_handover did not make', LIB,
-     '    quill-handover-??????/handover.json) rm -rf "${directory}" ;;',
-     '    quill-handover-*) rm -rf "${directory}" ;;',
-     f"{T_SYNC}:CallerTests.test_only_a_folder_new_pass_handover_made_is_removed"),
-    ("the cleanup leaves the pass's folder behind", LIB,
-     '    quill-handover-??????/handover.json) rm -rf "${directory}" ;;',
-     '    quill-handover-??????/handover.json) : ;;',
-     f"{T_SYNC}:CallerTests.test_only_a_folder_new_pass_handover_made_is_removed"),
     ('a missing membership after the drain lets the roll go on', LIB,
-     '  if [ "${status}" -eq 4 ] && [ "${1-}" = draining ]; then',
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ] && [ "${1-}" = draining ]; then',
      '  if false; then',
      f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
     ("the roll's drain step is not the draining one", SECONDARY,
@@ -1641,14 +1702,6 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "                    sys.exit(BALANCER_EMERGENCY_STATUS)\n",
      "                    return BALANCER_EMERGENCY_STATUS\n",
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_the_emergency_takes_the_address_out_too"),
-    ("a dry run removes the handed-over membership", R,
-     "    if args.apply:\n        try:\n            balancer.clear_membership()\n",
-     "    if True:\n        try:\n            balancer.clear_membership()\n",
-     f"{T_RECONCILE}:MembershipHandoverTests.test_a_dry_run_leaves_the_file_as_it_is"),
-    ("a membership that cannot be removed stops the pass", R,
-     "            balancer.clear_membership()\n        except OSError as exc:\n",
-     "            balancer.clear_membership()\n        except ZeroDivisionError as exc:\n",
-     f"{T_RECONCILE}:MembershipHandoverTests.test_a_file_that_cannot_be_removed_is_an_error_and_the_pass_goes_on"),
     ('a membership of the version before is read', B,
      '    if isinstance(version, bool) or version != MEMBERSHIP_VERSION:',
      '    if isinstance(version, bool) or version not in (1, MEMBERSHIP_VERSION):',
@@ -1662,10 +1715,6 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "        if len(raw) > MEMBERSHIP_MAX_BYTES:\n            raise",
      "        if False:\n            raise",
      f"{T_MODULE}:MembershipTests.test_every_other_file_is_refused"),
-    ("a failed membership write leaves its temporary file", B,
-     "        Path(temporary).unlink(missing_ok=True)\n        raise\n",
-     "        raise\n",
-     f"{T_MODULE}:MembershipTests.test_a_write_leaves_nothing_behind_and_follows_no_name_left_for_it"),
     ("a membership is written through a name left for it", B,
      "    descriptor, temporary = tempfile.mkstemp(prefix=f\".{path.name}.\", suffix=\".tmp\", dir=path.parent)\n",
      "    temporary = str(path.with_name(f\"{path.name}.{os.getpid()}.tmp\"))\n"
@@ -1703,18 +1752,77 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '        if True:\n'
      '            # Only sources',
      f"{T_SYNC}:WithdrawalTests.test_a_copy_that_refuses_its_source_still_follows_the_withdrawal"),
-    ("a going-on pass fails on a missing membership", LIB,
-     "  if [ \"${status}\" -eq 4 ]; then\n",
-     "  if false; then\n",
+    ('a going-on pass fails on a missing membership', LIB,
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ]; then\n',
+     '  if false; then\n',
      f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
-    ("a going-on pass ignores every failed copy", LIB,
-     "    return 0\n  fi\n  return \"${status}\"\n}",
-     "    return 0\n  fi\n  return 0\n}",
+    ('a going-on pass ignores every failed copy', LIB,
+     'and the roll goes on" >&2\n'
+     '    return 0\n'
+     '  fi\n'
+     '  return "${status}"\n'
+     '}',
+     'and the roll goes on" >&2\n'
+     '    return 0\n'
+     '  fi\n'
+     '  return 0\n'
+     '}',
      f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
-    ("the stockout finalizer copies the drain step's membership", STOCKOUT,
-     "          QUILL_MEMBERSHIP_FILE: ${{ runner.temp }}/final-pass-membership.json\n",
-     "",
-     f"{T_SYNC}:CallerTests.test_the_stockout_finalizer_copies_only_what_its_own_pass_handed_over"),
+    ("a going-on roll takes the reconciler's membership status for the copy's", LIB,
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ]; then\n',
+     '  if [ "${status}" -eq "${RECONCILE_MEMBERSHIP_FAILED_STATUS}" ]; then\n',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("the draining step takes the reconciler's membership status for the copy's", LIB,
+     '  if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ] && [ "${1-}" = draining ]; then',
+     '  if [ "${status}" -eq "${RECONCILE_MEMBERSHIP_FAILED_STATUS}" ] && [ "${1-}" = draining ]; then',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("the copy's own status is the reconciler's membership status", LIB,
+     '\n'
+     'COPY_NOTHING_HANDED_OVER_STATUS=5\n',
+     '\n'
+     'COPY_NOTHING_HANDED_OVER_STATUS=4\n',
+     f"{T_SYNC}:CallerTests.test_a_secondary_roll_goes_on_when_only_the_membership_was_missing"),
+    ("the copy exits with the reconciler's membership status", SYNC,
+     'NOTHING_HANDED_OVER_STATUS = 5\n',
+     'NOTHING_HANDED_OVER_STATUS = 4\n',
+     f"{T_SYNC}:CallerTests.test_the_copys_own_status_is_never_a_reconcile_passs"),
+    ('a copy that found nothing handed over passes the step', LIB,
+     '    if [ "${copied}" -ne 0 ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     '    if [ "${copied}" -ne 0 ] && [ "${copied}" -ne "${COPY_NOTHING_HANDED_OVER_STATUS}" ]; then\n'
+     '      follow_backup_dns_withdrawal\n'
+     '      status="${copied}"\n',
+     f"{T_SYNC}:CallerTests.test_the_five_minute_workflow_copies_after_success_and_follows_a_withdrawal_after_failure"),
+    ('the membership takes a partial read of the groups for a whole one', R,
+     '        if not listing.unread:\n'
+     '            leaving_read = leaving\n',
+     '        if True:\n'
+     '            leaving_read = leaving\n',
+     f"{T_RECONCILE}:MembershipTests.test_a_region_without_canonical_traffic_never_keeps_the_membership_from_being_written"),
+    ('the membership reads the groups again after a whole read', R,
+     '        if not listing.unread:\n'
+     '            leaving_read = leaving\n',
+     '        if False:\n'
+     '            leaving_read = leaving\n',
+     f"{T_RECONCILE}:MembershipTests.test_after_a_whole_read_of_the_groups_the_membership_reads_none_again"),
+    ('a group that could not be read is not counted as unread', R,
+     '            unread.add(region)\n',
+     '            pass\n',
+     f"{T_RECONCILE}:MembershipTests.test_a_region_without_canonical_traffic_never_keeps_the_membership_from_being_written"),
+    ("the leaving read is not bounded by the membership's deadline", B,
+     '        members = group_members(region, group, deadline=deadline)\n',
+     '        members = group_members(region, group)\n',
+     f"{T_MODULE}:ReadTests.test_a_read_with_a_deadline_never_runs_past_it"),
+    ("a group's read is not bounded by its deadline", B,
+     '        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],\n'
+     '        deadline=deadline,\n'
+     '    )\n'
+     '    if not isinstance(listed, list):\n',
+     '        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],\n'
+     '    )\n'
+     '    if not isinstance(listed, list):\n',
+     f"{T_MODULE}:ReadTests.test_a_read_with_a_deadline_never_runs_past_it"),
     ("a recovery's pass and its copy take the wave's lock apart", RECOVER,
      "  with_wave_dns_lock reconcile_gcp_dns_and_sync_backup_dns_unlocked \"$@\"\n",
      "  reconcile_gcp_dns || return $?\n"
@@ -1724,20 +1832,6 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "    with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true\n",
      "    reconcile_gcp_dns >/dev/null 2>&1 || true\n    with_wave_dns_lock follow_backup_dns_withdrawal || true\n",
      f"{T_RECOVER}:RecoverGCPRegionTests.test_in_a_wave_a_pass_and_the_copy_after_it_hold_the_lock_together"),
-    ("a recovery's passes share one handover file", RECOVER,
-     '  QUILL_MEMBERSHIP_FILE="$(new_pass_handover)" || return 1\n'
-     '  reconcile_gcp_dns_unlocked || status=$?',
-     '  QUILL_MEMBERSHIP_FILE="${QUILL_SHARED_HANDOVER:=$(new_pass_handover)}" || return 1\n'
-     '  reconcile_gcp_dns_unlocked || status=$?',
-     f"{T_RECOVER}:RecoverGCPRegionTests.test_every_pass_hands_its_copy_a_file_new_for_it"),
-    ('a recovery leaves its handover behind', RECOVER,
-     '  fi\n'
-     '  end_pass_handover\n'
-     '  return "${status}"',
-     '  fi\n'
-     '  :\n'
-     '  return "${status}"',
-     f"{T_RECOVER}:RecoverGCPRegionTests.test_every_pass_hands_its_copy_a_file_new_for_it"),
     ("a recovery's failed pass is copied after anyway", RECOVER,
      '  reconcile_gcp_dns_unlocked || status=$?\n'
      '  if [ "${status}" -eq 0 ]; then',
@@ -1786,14 +1880,64 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "        <p>An API name may resolve to Google Cloud&rsquo;s TCP proxy load balancer.",
      "        <p>An API name resolves to Google Cloud&rsquo;s TCP proxy load balancer.",
      f"{T_TRUST}:TrustArtifactTests.test_both_static_pages_say_an_api_name_may_resolve_to_the_tcp_proxy"),
+    # The membership records: the phase's deadline, what pages, the retries ------
+    ("the membership change request waits past the deadline for its answer", R,
+     "        ok, value = outcome.get(timeout=left)\n",
+     "        ok, value = outcome.get()\n",
+     f"{T_DNS}:MembershipRecordTests.test_a_change_request_whose_answer_trickles_in_ends_at_the_deadline"),
+    ("the membership change request's worker reads a body past the deadline", R,
+     '            if balancer._monotonic() >= deadline:\n'
+     '                raise DeadlineExceeded("the membership phase reached its deadline")\n'
+     '            chunk = response.read1(',
+     '            chunk = response.read1(',
+     f"{T_DNS}:MembershipRecordTests.test_a_change_request_answer_past_the_deadline_fails_the_membership_by_it"),
+    ("the membership change request takes a body cut short for a whole one", R,
+     "        if response.length:\n            raise http.client.IncompleteRead(bytes(body), response.length)\n",
+     "",
+     f"{T_DNS}:MembershipRecordTests.test_a_change_request_under_the_deadline_reads_its_whole_answer"),
+    ("a groups read the deadline cut short may wait", R,
+     "    except balancer.DeadlineReached as exc:\n",
+     "    except ZeroDivisionError as exc:\n",
+     f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
+    ("a backoff the deadline cuts off is a read that failed", B,
+     'raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")',
+     'raise Unreadable(f"{described} reached its deadline after {attempt} attempts ({last})")',
+     f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
+    ("an attempt the deadline forbids is a read that failed", B,
+     'raise DeadlineReached(f"{described} reached its deadline after {attempt - 1} attempts ({last})")',
+     'raise Unreadable(f"{described} reached its deadline after {attempt - 1} attempts ({last})")',
+     f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
+    ("an unreadable membership record's marker is not checked against the set", R,
+     "may_wait=may_wait,\n                                                         ips=ips)\n                continue\n",
+     "may_wait=may_wait)\n                continue\n",
+     f"{T_DNS}:MembershipRecordTests.test_an_unreadable_record_whose_marker_names_another_set_fails_the_pass"),
+    ("a membership conflict is also retried inside each attempt", R,
+     "replace_dns_record(zone, desired, conflict_rereads=0)",
+     "replace_dns_record(zone, desired)",
+     f"{T_DNS}:MembershipRecordTests.test_a_conflict_on_a_membership_write_is_one_change_request_an_attempt"),
 ]
 
 
+def check_mutations_touch_no_cleanup() -> list[str]:
+    """The mutations whose anchor or change touches a cleanup (CLEANUP_PATTERN)."""
+    return [name for name, _relative, old, new, _test in MUTATIONS
+            if CLEANUP_PATTERN.search(old) or CLEANUP_PATTERN.search(new)]
+
+
 def main(names: set[str]) -> int:
+    touching = check_mutations_touch_no_cleanup()
+    if touching:
+        print(f"refused: these mutations touch a cleanup: {touching}", file=sys.stderr)
+        return 2
     results = []
     with tempfile.TemporaryDirectory(prefix="balancer-mutations-") as directory:
         copy = Path(directory) / "repo"
         copy.mkdir()
+        # Every test runs with its temporary folders inside this one, never
+        # the caller's.
+        scratch = {"TMPDIR": Path(directory) / "tmp", "RUNNER_TEMP": Path(directory) / "runner-temp"}
+        for folder in scratch.values():
+            folder.mkdir()
         shutil.copytree(ROOT / "tools", copy / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / ".github", copy / ".github")
         # The trust page tests read the published page; the readiness answer
@@ -1816,7 +1960,9 @@ def main(names: set[str]) -> int:
                 command = [sys.executable, suite, *([case] if case else [])]
             try:
                 completed = subprocess.run(  # noqa: S603 - fixed test command on the copy
-                    command, cwd=cwd, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    command, cwd=cwd,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                         **{key: str(value) for key, value in scratch.items()}},
                     capture_output=True, text=True, timeout=600, check=False,
                 )
             except subprocess.TimeoutExpired:

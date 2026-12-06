@@ -209,6 +209,52 @@ class ReadTests(ModuleTest):
         self.assertNotIn(ADDRESS, str(failure.exception))
         self.assertIn("3 attempts", str(failure.exception))
 
+    def test_a_read_with_a_deadline_never_runs_past_it(self) -> None:
+        # Every attempt hangs to its timeout; the backoff is a second, then two.
+        clock = [100.0]
+        timeouts: list[float] = []
+
+        def hang(command, timeout):
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        self.assertEqual((balancer.READ_ATTEMPTS, balancer.READ_TIMEOUT_SECONDS), (3, 15))
+        cases = {
+            # Unbounded: three full attempts and both backoffs.
+            None: ([15, 15, 15], 48.0, "failed after 3 attempts"),
+            # The second attempt is cut to what is left.
+            125.0: ([15, 9], 25.0, "reached its deadline after 2 attempts"),
+            # The backoff would pass it: no second attempt.
+            115.5: ([15], 15.0, "reached its deadline after 1 attempts"),
+            # Already passed: no attempt at all.
+            100.0: ([], 0.0, "reached its deadline after 0 attempts"),
+        }
+        for deadline, (expected, elapsed, said) in cases.items():
+            with (
+                self.subTest(deadline=deadline),
+                mock.patch.object(balancer, "_run", side_effect=hang),
+                mock.patch.object(balancer, "_sleep", side_effect=sleep),
+                mock.patch.object(balancer, "_monotonic", side_effect=lambda: clock[0]),
+            ):
+                clock[0] = 100.0
+                timeouts.clear()
+                with self.assertRaises(balancer.Unreadable) as failure:
+                    balancer.gcloud_json(["compute", "instance-groups", "managed", "list-instances", "g"],
+                                         deadline=deadline)
+                self.assertEqual(timeouts, expected)
+                self.assertEqual(clock[0] - 100.0, elapsed)
+                if deadline is not None:
+                    self.assertLessEqual(clock[0], deadline)
+                self.assertIn(said, str(failure.exception))
+        # The groups' read passes its deadline to every read.
+        with mock.patch.object(balancer, "gcloud_json", return_value=[]) as read:
+            balancer.instances_leaving({"us-east4": "g4", "us-central1": "g1"}, deadline=150.0)
+        self.assertEqual([call.kwargs for call in read.call_args_list], [{"deadline": 150.0}] * 2)
+
     def test_the_address_must_be_an_ipv4_address(self) -> None:
         for value in (None, "", "2001:db8::1", "not-an-address", 7):
             with self.subTest(value=value), mock.patch.object(
@@ -738,6 +784,55 @@ def managed(name: str, action: str, zone: str = "us-east4-a") -> dict:
             "version": {"instanceTemplate": f"{COMPUTE}/global/instanceTemplates/quill-enclave-tpl-useast4-009"}}
 
 
+class LeavingTests(unittest.TestCase):
+    def test_deleting_and_abandoning_are_leaving_and_nothing_else_is(self) -> None:
+        answers = {
+            "quill-enclave-mig-useast4": [managed("e-1", "DELETING"), managed("e-2", "NONE"),
+                                          managed("e-3", "ABANDONING"), managed("e-4", "CREATING")],
+            "quill-enclave-mig-us": [managed("c-1", "RECREATING", "us-central1-b"),
+                                     managed("c-2", "VERIFYING", "us-central1-b")],
+            "quill-enclave-mig-eu": [],  # gcloud lists an empty group as []
+        }
+        asked: list[list[str]] = []
+
+        def read(args: list[str], *, deadline: float | None = None) -> object:
+            asked.append(args)
+            self.assertIsNone(deadline)
+            return answers[args[4]]
+
+        with mock.patch.object(balancer, "gcloud_json", side_effect=read):
+            leaving = balancer.instances_leaving({
+                "us-east4": "quill-enclave-mig-useast4", "us-central1": "quill-enclave-mig-us",
+                "europe-west4": "quill-enclave-mig-eu"})
+        self.assertEqual(leaving, {"e-1", "e-3"})
+        self.assertEqual(balancer.LEAVING_ACTIONS, frozenset({"DELETING", "ABANDONING"}))
+        self.assertEqual(asked, [
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-eu",
+             "--region", "europe-west4"],
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-us",
+             "--region", "us-central1"],
+            ["compute", "instance-groups", "managed", "list-instances", "quill-enclave-mig-useast4",
+             "--region", "us-east4"],
+        ])
+        with mock.patch.object(balancer, "gcloud_json", side_effect=AssertionError("read")):
+            self.assertEqual(balancer.instances_leaving({}), set())
+
+    def test_an_answer_that_cannot_be_understood_is_never_nothing_leaving(self) -> None:
+        # An empty answer (exit 0, nothing printed) included (group_members):
+        # it would keep an instance its group is deleting in the membership
+        # records.
+        for answer in (None, {}, "x", [{"currentAction": "DELETING"}],
+                       [{"instance": "nowhere", "currentAction": "NONE"}],
+                       [dict(managed("e-1", "DELETING"), currentAction=None)],
+                       [dict(managed("e-1", "DELETING"), currentAction="")], [7]):
+            with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", return_value=answer):
+                balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+        with self.assertRaises(balancer.Unreadable), mock.patch.object(
+                balancer, "gcloud_json", side_effect=balancer.Unreadable("failed after 3 attempts")):
+            balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+
+
 class GroupMembersTests(unittest.TestCase):
     def test_each_instance_with_the_action_its_group_names(self) -> None:
         listing = [managed("e-1", "DELETING"), managed("e-2", "NONE"), managed("e-3", "ABANDONING"),
@@ -747,7 +842,7 @@ class GroupMembersTests(unittest.TestCase):
         self.assertEqual(members, {"e-1": "DELETING", "e-2": "NONE", "e-3": "ABANDONING",
                                    "e-4": "CREATING", "e-5": "VERIFYING", "e-6": "RECREATING"})
         read.assert_called_once_with(["compute", "instance-groups", "managed", "list-instances",
-                                      "quill-enclave-mig-useast4", "--region", "us-east4"])
+                                      "quill-enclave-mig-useast4", "--region", "us-east4"], deadline=None)
         self.assertEqual(balancer.LEAVING_ACTIONS, frozenset({"DELETING", "ABANDONING"}))
         self.assertEqual(balancer.STAYING_ACTIONS, frozenset({"NONE", "VERIFYING", "REFRESHING"}))
         self.assertFalse(balancer.LEAVING_ACTIONS & balancer.STAYING_ACTIONS)

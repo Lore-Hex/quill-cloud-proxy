@@ -7,8 +7,10 @@ quill-router docs/design/gateway-load-balancer.md). It relays TCP: TLS still
 ends inside the measured workload and the balancer holds no key. Whether any
 API name resolves to it is the DNS reconciler's setting
 (tools/reconcile-enclave-dns.py), which is `off` unless an operator changes
-it. With `off` no name points at the balancer and nothing here is called by a
-reconcile pass.
+it. With `off` no name points at the balancer, and a reconcile pass calls
+nothing here but the handover file's functions, instances_leaving for its
+membership records, and below the floor the reads that finish the way back
+(the reconciler's canonical_below_the_floor).
 
 This module holds every read of the balancer (its health check included), the
 one read of the gateway groups a pass needs beside it (what each group is
@@ -132,6 +134,10 @@ class Unreadable(Exception):
     """A fact about the balancer could not be read. Never taken as good news."""
 
 
+class DeadlineReached(Unreadable):
+    """A read given a deadline (gcloud_json) could not finish before it."""
+
+
 class Refused(Exception):
     """A fact about the balancer was read and does not allow what was asked."""
 
@@ -165,18 +171,29 @@ def _run(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]
     )
 
 
-def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
+def gcloud_json(
+    args: list[str], *, attempts: int = READ_ATTEMPTS, deadline: float | None = None
+) -> object:
     """One read-only gcloud command, with bounded retries, as parsed JSON.
 
     The error never carries gcloud's output: an answer about the address
-    resource would carry the address.
+    resource would carry the address. With `deadline` (_monotonic), no
+    attempt starts after it, and neither an attempt nor a backoff runs past
+    it: the read then fails with DeadlineReached, an Unreadable that says
+    the deadline cut it short.
     """
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     described = "gcloud " + " ".join(args[:3])
     last = "no attempt was made"
     for attempt in range(1, attempts + 1):
+        timeout = READ_TIMEOUT_SECONDS
+        if deadline is not None:
+            left = deadline - _monotonic()
+            if left <= 0:
+                raise DeadlineReached(f"{described} reached its deadline after {attempt - 1} attempts ({last})")
+            timeout = min(timeout, left)
         try:
-            result = _run(command, READ_TIMEOUT_SECONDS)
+            result = _run(command, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             last = type(exc).__name__
         else:
@@ -188,6 +205,8 @@ def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
             else:
                 last = f"exit status {result.returncode}"
         if attempt < attempts:
+            if deadline is not None and _monotonic() + attempt >= deadline:
+                raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")
             _sleep(float(attempt))
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
@@ -564,13 +583,15 @@ def health_check_requires_readiness(service: dict) -> bool:
     )
 
 
-def group_members(region: str, group: str) -> dict[str, str]:
+def group_members(region: str, group: str, *, deadline: float | None = None) -> dict[str, str]:
     """name -> current action of every instance the regional group `group`
     lists. Raises Unreadable if it cannot be read, or names an instance or
     an action it cannot be understood to: an empty answer is not an empty
-    group (gcloud lists one as [])."""
+    group (gcloud lists one as []). With `deadline`, the read is bounded by
+    it (gcloud_json), and one it cuts short raises DeadlineReached."""
     listed = gcloud_json(
-        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region]
+        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],
+        deadline=deadline,
     )
     if not isinstance(listed, list):
         raise Unreadable(f"the instances of {group} could not be listed")
@@ -583,6 +604,24 @@ def group_members(region: str, group: str) -> dict[str, str]:
             raise Unreadable(f"an instance of {group} names no instance or action")
         members[named.group("name")] = action
     return members
+
+
+def instances_leaving(groups: dict[str, str], *, deadline: float | None = None) -> set[str]:
+    """Names of the instances that these groups are deleting or abandoning.
+
+    `groups` is region -> managed instance group. One read per group
+    (group_members). An instance under one of LEAVING_ACTIONS takes no new
+    balancer connection and is about to stop answering on its own address.
+    Raises Unreadable if a group cannot be read, or names an instance or an
+    action it cannot be understood to: no answer, an empty one included, is
+    taken as "nothing is leaving". With `deadline`, every read is bounded by
+    it, and one it cuts short raises DeadlineReached.
+    """
+    leaving: set[str] = set()
+    for region, group in sorted(groups.items()):
+        members = group_members(region, group, deadline=deadline)
+        leaving.update(name for name, action in members.items() if action in LEAVING_ACTIONS)
+    return leaving
 
 
 def require_proxies_write_the_line() -> None:

@@ -406,6 +406,8 @@ def primary_step(harness: Harness, name: str, **extra: str):
 
 DRAIN_STEP = "Drain us-central1 from canonical API DNS"
 RESTORE_STEP = "Restore us-central1 canonical drain state"
+STABLE_STEP = "Wait for us-central1 MIG to be stable"
+CANARY_STEP = "Reconcile DNS before us-central1 canary"
 SCENARIOS = {
     "secondary-promoted": lambda h: roll_secondary(h),
     "secondary-first-deployment": lambda h: roll_secondary(h, previous=""),
@@ -576,10 +578,18 @@ class OffIsToday(unittest.TestCase):
         pair = ("uv run --script tools/reconcile-enclave-dns.py --apply\n"
                 "python3 tools/sync-route53-api-aliases.py --apply\n")
         sourced = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns\n"
+        # And two passes that copy nothing became the shared pass
+        # (reconcile_dns_pass): the same command, with a pass whose one
+        # failure is the membership records a warning (MembershipFailureTests).
+        alone = "uv run --script tools/reconcile-enclave-dns.py --apply\n"
         replaced = {
             "Reconcile enclave DNS": (sourced, pair),
             DRAIN_STEP: (sourced, pair),
             RESTORE_STEP: ("reconcile_and_copy_backup_dns\n", pair),
+            STABLE_STEP: ("    source tools/enclave-rollout-drain-lib.sh\n    reconcile_dns_pass\n    exit 0\n",
+                          "    " + alone + "    exit 0\n"),
+            # A one-line step before, so with no newline at its end.
+            CANARY_STEP: ("source tools/enclave-rollout-drain-lib.sh\nreconcile_dns_pass\n", alone.rstrip("\n")),
         }
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
@@ -714,6 +724,128 @@ class FailedPassTests(unittest.TestCase):
         harness = Harness(self)
         self.assertEqual(recover(harness).returncode, 0)
         self.assertNotIn(WITHDRAW, harness.commands())
+
+
+MEMBERSHIP_WARNING = (
+    "::warning::the gateway membership records were not all reconciled (the reconciler's ERROR lines "
+    "say why); every name customers resolve was, so this goes on")
+
+
+class MembershipFailureTests(unittest.TestCase):
+    """Status 4 (reconcile-enclave-dns.py, MEMBERSHIP_FAILED_STATUS): every name
+    customers resolve was reconciled, and only the gateway membership records
+    were not. In a rollout, a recovery and the drain cleanup that ends a
+    rollout it is a warning, and everything after the pass runs, the full
+    backup copy included. Every other failed pass, and every failed copy,
+    still fails them. (So it is in the five-minute workflow and an
+    operator's change; only the mode workflow entering `only` fails on it,
+    with a strict pass: tools/test_sync_route53_balancer.py, CallerTests,
+    and tools/test_reconcile_enclave_dns.py, StrictMembershipEndToEndTests.
+    What pages on it is the scheduled job's `[FAIL]` line.)"""
+
+    PRIMARY = {"mig": "quill-enclave-mig-us", "region": "us-central1"}
+    STEPS = ((DRAIN_STEP, {}), ("Reconcile enclave DNS", {}),
+             (RESTORE_STEP, {"PREV_DRAIN_STATE": "active", "PREV_DRAIN_ORIGIN": "none"}))
+
+    def test_a_rollout_step_copies_and_goes_on(self) -> None:
+        for step, extra in self.STEPS:
+            with self.subTest(step=step):
+                harness = Harness(self, **self.PRIMARY)
+                result = primary_step(harness, step, RECONCILE_STATUS="4", **extra)
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+                self.assertIn(MEMBERSHIP_WARNING, result.stderr)
+                commands = harness.commands()
+                # Exactly what a pass that succeeded runs, from the pass on.
+                ok = Harness(self, **self.PRIMARY)
+                self.assertEqual(primary_step(ok, step, **extra).returncode, 0)
+                self.assertEqual(commands, ok.commands())
+                self.assertEqual(commands[commands.index(RECONCILE) + 1], COPY)
+                self.assertNotIn(WITHDRAW, commands)
+            with self.subTest(step=step, copy="fails"):
+                # A copy that fails after it still fails the step, followed.
+                harness = Harness(self, **self.PRIMARY)
+                result = primary_step(harness, step, RECONCILE_STATUS="4", COPY_STATUS="2", **extra)
+                self.assertEqual(result.returncode, 2, result.stderr[-2000:])
+                commands = harness.commands()
+                self.assertEqual(commands[commands.index(RECONCILE):], [RECONCILE, COPY, WITHDRAW])
+            for status in ("1", "3", "5"):
+                with self.subTest(step=step, status=status):
+                    harness = Harness(self, **self.PRIMARY)
+                    result = primary_step(harness, step, RECONCILE_STATUS=status, **extra)
+                    self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                    self.assertNotIn(MEMBERSHIP_WARNING, result.stderr)
+                    commands = harness.commands()
+                    self.assertEqual(commands[commands.index(RECONCILE):], [RECONCILE, WITHDRAW])
+
+    def test_the_rollouts_passes_that_copy_nothing_go_on(self) -> None:
+        for step in (STABLE_STEP, CANARY_STEP):
+            with self.subTest(step=step):
+                harness = Harness(self, **self.PRIMARY)
+                result = primary_step(harness, step, RECONCILE_STATUS="4")
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+                self.assertIn(MEMBERSHIP_WARNING, result.stderr)
+                self.assertEqual(harness.commands().count(RECONCILE), 1)
+            for status in ("1", "5"):
+                with self.subTest(step=step, status=status):
+                    harness = Harness(self, **self.PRIMARY)
+                    result = primary_step(harness, step, RECONCILE_STATUS=status)
+                    self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                    self.assertNotIn(MEMBERSHIP_WARNING, result.stderr)
+
+    def test_a_recovery_restores_and_clears_its_drain(self) -> None:
+        # Every pass of the recovery fails only on the membership. Before,
+        # the first one stopped it before the template was restored, and its
+        # exit path drained the region again.
+        harness = Harness(self)
+        result = recover(harness, RECONCILE_STATUS="4")
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(result.stderr.count(MEMBERSHIP_WARNING), 3)
+        commands = harness.commands()
+        ok = Harness(self)
+        self.assertEqual(recover(ok).returncode, 0)
+        self.assertEqual(commands, ok.commands())
+        self.assertTrue(any("set-instance-template" in line for line in changes(commands)))
+        cleared = f"uv run --script tools/reconcile-enclave-dns.py --clear-drain-region {REGION}"
+        self.assertIn(cleared, commands)
+        drained = f"uv run --script tools/reconcile-enclave-dns.py --set-drain-region {REGION} "
+        self.assertEqual(len([line for line in commands if line.startswith(drained)]), 1)
+        # The full copy after the drain is cleared.
+        self.assertGreater(len(commands) - 1 - commands[::-1].index(COPY), commands.index(cleared))
+        self.assertEqual(harness.state()["template"], f"quill-enclave-tpl-{SHORT}-040")
+        # Any other failed pass still stops it and re-drains on the way out.
+        for status in ("1", "5"):
+            with self.subTest(status=status):
+                harness = Harness(self)
+                result = recover(harness, RECONCILE_STATUS=status)
+                self.assertEqual(result.returncode, int(status), result.stderr[-2000:])
+                commands = harness.commands()
+                self.assertNotIn(cleared, commands)
+                self.assertEqual(len([line for line in commands if line.startswith(drained)]), 2)
+                self.assertEqual(harness.state()["template"], f"quill-enclave-tpl-{SHORT}-041")
+
+    def test_the_drain_cleanup_clears_and_passes(self) -> None:
+        # The finalizer's last pass fails only on the membership: the drains
+        # it cleared stay cleared, and it passes.
+        ok = Harness(self, **self.PRIMARY)
+        self.assertEqual(cleanup(ok).returncode, 0)
+        harness = Harness(self, **self.PRIMARY)
+        result = cleanup(harness, RECONCILE_STATUS="4")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output[-2000:])
+        self.assertIn(MEMBERSHIP_WARNING, result.stderr)
+        self.assertNotIn("failed to apply canonical DNS", output)
+        self.assertEqual(harness.commands(), ok.commands())
+        self.assertIn("uv run --script tools/reconcile-enclave-dns.py --clear-drain-region us-central1",
+                      harness.commands())
+        self.assertEqual(harness.commands()[-1], RECONCILE)
+        for status in ("1", "5"):
+            with self.subTest(status=status):
+                harness = Harness(self, **self.PRIMARY)
+                result = cleanup(harness, RECONCILE_STATUS=status)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output[-2000:])
+                self.assertIn("::error::failed to apply canonical DNS after rollout-drain cleanup", output)
+                self.assertNotIn(MEMBERSHIP_WARNING, output)
 
 
 class AutoscaledGroups(unittest.TestCase):

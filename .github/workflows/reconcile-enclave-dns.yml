@@ -73,7 +73,10 @@ jobs:
         # balancer's address still follows the canonical record out of them:
         # below the floor, or after the B7 emergency, the pass takes it out
         # of the canonical record and then fails (docs/runbooks/
-        # gateway-balancer.md, "Below the floor"). The step still fails.
+        # gateway-balancer.md, "Below the floor"). The step still fails. A
+        # pass whose one failure is the gateway membership records is a
+        # warning after the full copy, so the checks below still run; the
+        # scheduled Cloud Run reconciler's `[FAIL] ` line is what pages on it.
         run: |
           source tools/enclave-rollout-drain-lib.sh
           reconcile_and_copy_backup_dns

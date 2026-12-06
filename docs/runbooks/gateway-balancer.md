@@ -84,9 +84,11 @@ refused or fails does not keep the others from being copied, the policy
 names above all. When the only sources not copied are ones the pass
 published nothing current in, or handed over no membership for, every other
 source was copied, the withdrawal (below) reached every backup name and no
-certificate delegation failed, the copy exits 4 (`nothing more is copied:
+certificate delegation failed, the copy exits 5 (`nothing more is copied:
 every backup name copied from a source above keeps what it holds, less the
-balancer's address`). Any other failure fails it as before.
+balancer's address`): its own status, not the reconciler's 4 for the
+membership record ("The membership record", below). Any other failure
+fails it as before.
 
 Every copy carries the drains its source was published under: those the
 pass pinned while it published that record (a policy name's included), or
@@ -251,7 +253,8 @@ Before it:
   from one target per address of the canonical name. With the balancer's
   address alone, a per-address collection reaches one instance per run. That
   was one of the two reasons `only` was refused here; it is quill-router's to
-  confirm.
+  confirm. The membership record ("The membership record", below) is what a
+  collector can read for the instances.
 
 After it:
 
@@ -505,7 +508,7 @@ lease is released as failed. Two more records to know about:
   in every setting, does the same withdrawal when any source was not
   copied or any name not updated, for any reason, or the run was cancelled
   part way (the names it did not reach would otherwise keep the address),
-  then fails as before, or exits 4 (above). The error the copy fails with
+  then fails as before, or exits 5 (above). The error the copy fails with
   is printed with the balancer's address redacted, and so is a cancellation during the
   withdrawal of either. Both try every backup name of every source on its
   own. A name that cannot be read or changed, for any reason (`<name>
@@ -552,13 +555,18 @@ lease is released as failed. Two more records to know about:
     (`reconcile_and_copy_backup_dns`) fail with the pass's own status, as
     they always did, after the withdrawal. After a pass that succeeded and
     a full copy that failed, they run the withdrawal too and still fail
-    with the copy's status. The copy withdraws on its own only with the
-    address read, and only when it stops inside its loop over the names;
-    with the address unreadable, when it
-    fails before that loop (a cancellation in the certificate delegations,
-    say), or when the copy's own process is killed and the step goes on,
-    the names it did not reach would keep the address. A kill of the whole
-    step or job runs nothing after it, the withdrawal included.
+    with the copy's status. A pass whose one failure is the membership
+    record (status 4, "The membership record") reconciled every name
+    customers resolve: it gets the full copy, and the step then goes on
+    with a warning (or fails with the copy's status, after the withdrawal,
+    if the copy failed). The mode workflow entering `only` alone fails with
+    4 after the copy (`--fail-on-membership`). The copy withdraws on its own
+    only with the address read, and only when it stops inside its loop over
+    the names; with the address unreadable, when it fails before that loop
+    (a cancellation in the certificate delegations, say), or when the copy's
+    own process is killed and the step goes on, the names it did not reach
+    would keep the address. A kill of the whole step or job runs nothing
+    after it, the withdrawal included.
   - **A secondary roll goes on after a failed pass, as it always has**
     (`reconcile_and_copy_backup_dns_going_on` in
     `tools/roll-secondary-region.sh`). Failing the roll would send a healthy
@@ -574,19 +582,21 @@ lease is released as failed. Two more records to know about:
     reconcile step (which fails the roll if its copy fails, and a recovery
     that then fails runs the withdrawal on its way out), or the five-minute
     workflow, which runs the withdrawal after a failed copy. One copy that
-    fails does not fail the roll there either: one that exits 4 (above:
+    fails does not fail the roll there either: one that exits 5 (above:
     only sources the pass published nothing current in, or no membership
-    for, were not copied), and the roll warns and goes on. Their backup
+    for, were not copied; the copy's own status, never the reconciler's 4
+    for the membership record), and the roll warns and goes on. Their backup
     names keep what they hold, less the balancer's address, as after a pass
     that failed before the copy was bound to what passes publish, when that
     copy succeeded. Except at the step right after the roll drains its
     region (`rollout_step reconcile_dns draining`): there such a copy may
     have left the region's instances in a backup name, and the roll's wait
     for the drain (`tools/wait-canonical-drained.sh`) reads no backup name,
-    so status 4 fails the roll there (`::error::the backup domains were not
+    so status 5 fails the roll there (`::error::the backup domains were not
     all copied from the pass that drained this region ...`), before the
-    region is touched. Everywhere else status 4 fails the step as any
-    failed copy does.
+    region is touched. Everywhere else status 5 fails the step as any
+    failed copy does. A pass whose one failure is the membership record is
+    a failed pass like any other in a secondary roll: the roll goes on.
   - A recovery runs each pass and the copy after it under one hold of the
     wave's lock (each pass hands its copy a file new for it, and a peer's
     drain change in between would stop the copy). A failed recovery runs a pass and the
@@ -800,15 +810,215 @@ judged by attestation like any other.
   used on its own.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
-- With the setting `off` no group is read and every name is what it was,
-  except below the floor for a canonical record that is the balancer's
-  address alone or the floor fallback ("Below the floor", above).
+- With the setting `off` no name is read from the groups, and every name is
+  what it was, except below the floor for a canonical record that is the
+  balancer's address alone or the floor fallback ("Below the floor",
+  above). The groups are read for the membership record alone (below).
 - The attested membership handed to the Route 53 copy holds only instances
   that their own group lists as staying (`NONE`, `VERIFYING` or
   `REFRESHING`), each confirmed by name: one whose region's group could not
   be read, that its group does not list, or that it lists as doing anything
   else (`RECREATING` and `RESTARTING` included) is left out of it, and with
   fewer than two left none is handed over ("The setting", above).
+
+## The membership record
+
+Every pass that writes the canonical name first writes the attested
+membership beside it, in every setting, as an A record of its own:
+`_gateway-vms.api.trustedrouter.com` (zone `trustedrouter-com`) and, for the
+mirror, `_gateway-vms.api.quillrouter.com` (zone `quillrouter-com`). It holds
+the instances the canonical name would get with `off` (attested this pass, in
+a region that gets canonical traffic: not drained, pending or excluded), less
+any instance its group is deleting or abandoning, in every setting. It never
+holds the balancer's address. Its lifetime is the canonical record's (`TTL`,
+60 s). quill-router's receipt-key collector reads it, so that under `only`,
+when the canonical name is the balancer's address alone, it still reaches
+every instance once.
+
+The record is compared whole: a flat A record of exactly those addresses
+with the 60 s TTL. One with the right addresses but another TTL, a routing
+policy, or a CNAME in its place is replaced in one atomic change before its
+marker is touched (`reconcile: membership ... (replacing TTL 3600)`), so no
+resolver keeps an instance that left for longer than a minute. The canonical
+names' own writer still compares addresses only.
+
+Beside each A record is a freshness marker, one TXT value at the same name:
+`v2 at=<unix seconds> set=<digest>`, the time a pass last verified the record
+(wrote it, or read it back as right) and which addresses it verified. The
+digest is the first 16 hex digits of the SHA-256 of those addresses, each as
+its dotted quad, without duplicates, sorted as strings (so `203.0.113.10`
+before `203.0.113.9`) and joined by newlines, with no newline at the end:
+
+```bash
+printf '%s' "$(dig +short _gateway-vms.api.trustedrouter.com A | LC_ALL=C sort -u)" | shasum -a 256 | cut -c1-16
+```
+
+The marker is written only after the A record is verified, for the set
+verified. A pass rewrites it when it is missing, malformed, more than 30
+seconds ahead of the pass's clock (`MEMBERSHIP_MARKER_SKEW_SECONDS`; up to
+that it counts as written now), for another set, or five minutes old
+(`MEMBERSHIP_MARKER_REFRESH_SECONDS`), so about one Cloud DNS write per name
+every six minutes, and while passes succeed it is at most about seven
+minutes old. One rewrite is tried three times, two and then four seconds
+apart, with the same verb; it switches between update and create only when
+a read shows the marker appeared or disappeared meanwhile. The collector
+refuses a membership whose marker is missing, malformed (`v1 at=<seconds>`,
+from before the digest, included: no reader ever accepted it), more than 15
+minutes old, more than five minutes ahead of its clock, or for another set
+than the A record it reads beside it, and refuses either answer if it came
+through a CNAME or under another name. That run is incomplete (503, no
+heartbeat), so a record that stopped being reconciled, or that anything but
+a verifying pass changed, is refused rather than trusted.
+
+- Below the floor the pass writes neither the canonical name nor this record:
+  both keep their last-good value, and the marker ages. Fifteen minutes on,
+  receipt-key collection stops succeeding; the `[FAIL] only N healthy` alert
+  will have fired long before.
+- It is written just before the canonical record, so an instance joins it no
+  later than the name, and leaves it no later either.
+- The groups read for it are those of its members' regions alone, so a
+  drained, pending or excluded region's group, which may be the one that
+  cannot be read, never keeps it from being written. With `off` they are
+  read for this record alone, after the floor, so every other name is what
+  it always was: after `only` and then `off`, an instance being deleted or
+  abandoned is back in the canonical name, as it always was with `off`, and
+  not in this record. With the setting on, the pass has read every group
+  with an instance already, each region's on its own; if one of those
+  reads failed, the members' groups are read again for this record. If they cannot be read, this record is not
+  written.
+- An A record write is tried three times, two and then four seconds apart,
+  on a server error, a conflict, a rate limit, a transport failure (refused,
+  reset, timed out or truncated) or a token failure; each attempt reads the
+  record again, re-checks the drains and sends one change request. One that
+  still fails, or fails otherwise (a 403, say), fails the pass at once.
+- The whole phase, the groups' read included, has a deadline
+  (`MEMBERSHIP_PHASE_SECONDS`, 45 s, and no later than a minute before the
+  job's 180 s timeout, counted from when the run began), so that its retries
+  never keep the pass from the canonical names, the mirror and the regional
+  names after it. Every read, write and backoff in it is bounded by the
+  deadline, a change request's answer included: one that is still arriving
+  at the deadline, however steadily, is abandoned there (it may still land,
+  and the next pass reads the record again). A phase the deadline cuts
+  short, the groups' read included, fails the pass.
+- Only two failures may wait for the next pass: a read that failed (the
+  groups', or the record's own before any write), and a marker that alone
+  could not be rewritten. Each is a warning while the record's marker is
+  younger than eight minutes (`MEMBERSHIP_MARKER_ALERT_SECONDS`, 480 s) and,
+  unless the groups could not be read, names the set the pass would publish
+  (for a record it could not read, a marker for another set says the record
+  holds a set the pass would not publish):
+  `reconcile: WARNING: membership <name> not reconciled (<why>); its marker
+  is N s old, and the next pass tries again`. The next pass does try again,
+  and the collector still trusts the last-good record for at least seven
+  minutes, three passes.
+- Everything else is an error
+  (`reconcile: ERROR: membership <name> not reconciled: <why>`): one of
+  those two with a marker eight minutes old or one it cannot trust
+  (missing, malformed, too far ahead of the clock, unreadable, or for
+  another set), an A record not written after its retries, no instance left
+  to publish, the phase's deadline, any failure on a strict pass (below),
+  and any on a dry run. The canonical record is still reconciled, and the
+  pass ends with the line
+  `[FAIL] the gateway membership records were not all reconciled ...`, at
+  the start of a stderr line as every fatal guard's is, and exits 4
+  (`MEMBERSHIP_FAILED_STATUS`) when nothing else failed. With passes two
+  minutes apart, a read failure that lasts pages on the first pass that sees
+  the marker eight minutes old: under ten minutes after the record was last
+  verified, and at least five before the collector refuses it. One that the
+  next pass heals pages never.
+- What pages on that line is quill-router's
+  `infra/dns_reconciler_alerts.tf` (quill-router#3203): the log metric
+  `dns_reconciler_fatal` (`textPayload=~"^\[FAIL\] "` on the job's log) and
+  the policy "TR Gateway: the DNS reconciler stopped a pass on a [FAIL]
+  guard". A pass that ends with 4 still releases the lease as a pass that
+  succeeded, so the same file's stall policy ("no DNS reconciler pass has
+  finished in ten minutes") does not fire on it. The order is: #3203 merged
+  and applied, then this change live, then the collector
+  (Lore-Hex/quill-router#3214), so that nothing reads the record before it
+  is written and nothing fails on it before something pages.
+- That alert's own text describes the guards that stop a pass before the
+  canonical names. When it fires on this line instead, the canonical names
+  were reconciled, the `reconcile: ERROR: membership` lines above it say what
+  failed, and the collector refuses the record once its marker is 15 minutes
+  old, or at once if the record was changed without its marker.
+- A dry run reads each marker and says what it would write
+  (`reconcile: DRY-RUN membership marker <name> -> <value>`) or that it is
+  current; a marker it cannot read is an error.
+- A membership failure never stops or fails a rollout or a recovery. Every
+  step and script that runs a pass goes through
+  `tools/enclave-rollout-drain-lib.sh` (`reconcile_dns_pass`, or
+  `reconcile_and_copy_backup_dns` before the Route 53 copy), which logs
+  status 4 as a warning and goes on as after a pass that succeeded: the
+  primary region's rollout steps, a recovery (`tools/recover-gcp-region.sh`,
+  which restores the template and the drain state over it), the drain
+  cleanup that ends a rollout, the five-minute workflow (so its later checks
+  still run), the stockout drain, and the mode workflow. Every other failed
+  pass, and every failed copy, still fails them; a copy that found nothing
+  current handed over exits 5, its own status, never 4 ("The setting",
+  above). A secondary roll goes on after it, as after any failed pass. The one exception is the mode workflow
+  entering `only` (`--fail-on-membership`): its pass is strict
+  (`--strict-membership`), so any membership record it could not reconcile
+  fails it whatever the record's marker's age, and it runs the full copy and
+  then fails with 4, since under `only` the collector has nothing but this
+  record. The scheduled reconciler's `[FAIL]` line is what pages. A drain or
+  setting that changed meanwhile stops the pass like any other write.
+- No client connects to it and no certificate names it.
+
+Rolling back. A reconciler from before this record does not write it, and
+quill-router's receipt-key collector reads it in every setting. So before
+rolling the reconciler back:
+
+1. Leave `only` (**Set gateway balancer mode** with `mixed` or `off`).
+2. Revert the collector change in quill-router (Lore-Hex/quill-router#3214)
+   and deploy it. Otherwise collection stops succeeding within 15 minutes of
+   the rollback, when the markers age out.
+3. Roll back both writers: the workflows that run the reconciler from `main`
+   (the five-minute workflow `.github/workflows/reconcile-enclave-dns.yml`,
+   the rollouts and the recovery), by reverting this change on `main`, and
+   the scheduled reconciler job, by **Deploy enclave DNS reconciler** from
+   the reverted `main`. Then wait: for that deploy run to finish, and for
+   every run of the five-minute workflow, a rollout or a recovery that
+   started from a commit before the revert to finish or be cancelled. Any of
+   them writes the record again on its next pass.
+4. Then wait for, or cancel, every execution of the scheduled job that is
+   still running the image from before the revert. The deploy changes the
+   image of the executions that start after it, not of one already
+   running, and its own check can finish while one is: the execution it
+   starts finds the lease held and exits at once, as it should. The image
+   the deploy set, and the executions that have not finished, with theirs:
+
+   ```bash
+   gcloud run jobs describe enclave-dns-reconciler --region=us-east4 --project=quill-cloud-proxy --format='value(spec.template.spec.template.spec.containers[0].image)'
+   gcloud run jobs executions list --job=enclave-dns-reconciler --region=us-east4 --project=quill-cloud-proxy --filter='NOT status.completionTime:*' --format='table(metadata.name,status.startTime,spec.template.spec.containers[0].image)'
+   ```
+
+   An execution with any other image may still write the record. Wait
+   until none is listed, or cancel each:
+
+   ```bash
+   gcloud run jobs executions cancel <execution> --region=us-east4 --project=quill-cloud-proxy
+   ```
+
+5. Only then delete the record and its marker at both names:
+
+```bash
+gcloud dns record-sets delete _gateway-vms.api.trustedrouter.com. --type=A --zone=trustedrouter-com --project=quill-cloud-proxy
+gcloud dns record-sets delete _gateway-vms.api.trustedrouter.com. --type=TXT --zone=trustedrouter-com --project=quill-cloud-proxy
+gcloud dns record-sets delete _gateway-vms.api.quillrouter.com. --type=A --zone=quillrouter-com --project=quill-cloud-proxy
+gcloud dns record-sets delete _gateway-vms.api.quillrouter.com. --type=TXT --zone=quillrouter-com --project=quill-cloud-proxy
+```
+
+Rolling forward puts them back on the first pass.
+
+Read it:
+
+```bash
+dig +short _gateway-vms.api.trustedrouter.com A | wc -l   # the instance count
+dig +short _gateway-vms.api.trustedrouter.com TXT         # "v2 at=<unix seconds> set=<digest>"
+```
+
+Count the A answers; there is no need to paste them. Compare the marker's
+time with `date +%s`, and its digest with the one computed above.
 
 ## Open interleavings
 

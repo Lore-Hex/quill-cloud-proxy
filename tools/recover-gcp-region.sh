@@ -68,6 +68,9 @@ reconcile_gcp_dns() {
   with_wave_dns_lock reconcile_gcp_dns_unlocked
 }
 
+# A pass whose one failure is the gateway membership records is a warning
+# (enclave-rollout-drain-lib.sh, reconcile_dns_pass): the recovery restores
+# the template and the drain state over it. Every other failure stops it.
 reconcile_gcp_dns_unlocked() {
   QUILL_RECONCILE_APPLY=1 \
   QUILL_API_HOST="${primary_host}" \
@@ -75,7 +78,7 @@ reconcile_gcp_dns_unlocked() {
   QUILL_PUBLISH_REGIONAL=1 \
   QUILL_REGIONAL_ZONE=quillrouter-com \
   QUILL_REGIONAL_SUFFIX=quillrouter.com \
-    uv run --script tools/reconcile-enclave-dns.py --apply
+    reconcile_dns_pass
 }
 
 # A pass and the copy after it, under one hold of the wave's lock: the copy

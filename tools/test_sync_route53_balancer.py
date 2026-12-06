@@ -725,7 +725,7 @@ class WithdrawalTests(NoHandover):
         copied = fresh()
         self.world_published(copied)
         result = run(SYNC, copied, "--apply")
-        self.assertEqual(result["outcome"], SYNC.NO_MEMBERSHIP_STATUS, result["stderr"])
+        self.assertEqual(result["outcome"], SYNC.NOTHING_HANDED_OVER_STATUS, result["stderr"])
         expected = {name: [VM_ONE, VM_TWO] for name in CONFIDENTIAL}
         expected.update({name: [VM_ONE, VM_TWO, VM_THREE] for name in TRUSTED})
         self.assertEqual(copied.changes, expected)
@@ -737,7 +737,7 @@ class WithdrawalTests(NoHandover):
         nothing = fresh()
         self.nothing_handed_over()
         result = run(SYNC, nothing, "--apply")
-        self.assertEqual((result["outcome"], nothing.changes), (SYNC.NO_MEMBERSHIP_STATUS, {}))
+        self.assertEqual((result["outcome"], nothing.changes), (SYNC.NOTHING_HANDED_OVER_STATUS, {}))
         # Not 4 when anything else failed as well: a later source refused,
         refused = fresh()
         refused.sources[SYNC.TRUSTED_SOURCE_RECORD] = ["10.0.0.5"]
@@ -857,7 +857,7 @@ class WithdrawalTests(NoHandover):
         # canonical record, which may still hold the balancer's address
         # beside the instances, as `mixed` wrote it. Nothing is copied from
         # it, every other source is, and the address leaves every backup name
-        # that holds it: status 4.
+        # that holds it: NOTHING_HANDED_OVER_STATUS.
         for held in ([VM_ONE, VM_TWO, BALANCER], [VM_ONE], [VM_ONE, VM_TWO]):
             with self.subTest(held=held):
                 world = World('"v2"', sources={SYNC.SOURCE_RECORD: [VM_ONE, VM_TWO, BALANCER]},
@@ -865,7 +865,7 @@ class WithdrawalTests(NoHandover):
                 self.pass_published({record: value for record, value in world.sources.items()
                                      if record != SYNC.SOURCE_RECORD})
                 result = run(SYNC, world, "--apply")
-                self.assertEqual(result["outcome"], SYNC.NO_MEMBERSHIP_STATUS, result["stderr"])
+                self.assertEqual(result["outcome"], SYNC.NOTHING_HANDED_OVER_STATUS, result["stderr"])
                 self.assertIn(f"{SYNC.SOURCE_RECORD} is not copied: the reconcile pass in this job did not "
                               "publish", result["stderr"])
                 self.assertEqual({name: world.backups[name] for name in ORDINARY},
@@ -1158,7 +1158,7 @@ class TodaysCopyTests(NoHandover):
                 after = run(SYNC, World(**self.CHANGED[name]), "--apply")
                 if name.startswith("only"):
                     # Refused only because nothing could stand in: its own status.
-                    self.assertEqual(after["outcome"], SYNC.NO_MEMBERSHIP_STATUS, after)
+                    self.assertEqual(after["outcome"], SYNC.NOTHING_HANDED_OVER_STATUS, after)
                     self.assertIn("nothing more is copied: every backup name copied from a source above keeps "
                                   "what it holds", after["stderr"])
                 else:
@@ -1230,6 +1230,7 @@ def run_step(script: str, **env: str) -> tuple[int, list[str], str]:
 RECONCILE = "uv run --script tools/reconcile-enclave-dns.py --apply"
 COPY = "python3 tools/sync-route53-api-aliases.py --apply"
 WITHDRAW = "python3 tools/sync-route53-api-aliases.py --apply --withdrawal-only"
+MEMBERSHIP_WARNING = "::warning::the gateway membership records were not all reconciled"
 
 
 class CallerTests(unittest.TestCase):
@@ -1245,6 +1246,18 @@ class CallerTests(unittest.TestCase):
         code, commands, output = run_step(script, RECONCILE_STATUS="1", WITHDRAWAL_STATUS="1")
         self.assertEqual((code, commands), (1, [RECONCILE, WITHDRAW]))
         self.assertIn("::warning::the backup domains could not be checked for the balancer's address", output)
+        # A pass whose one failure is the membership records gets the full
+        # copy and is a warning, so the checks after this step still run.
+        code, commands, output = run_step(script, RECONCILE_STATUS="4")
+        self.assertEqual((code, commands), (0, [RECONCILE, COPY]))
+        self.assertIn(MEMBERSHIP_WARNING, output)
+        self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2")[:2], (2, [RECONCILE, COPY, WITHDRAW]))
+        # A copy that found nothing current handed over fails the step with
+        # its own status, which is not the pass's membership status.
+        for reconcile in ("0", "4"):
+            with self.subTest(reconcile=reconcile):
+                code, commands, output = run_step(script, RECONCILE_STATUS=reconcile, COPY_STATUS="5")
+                self.assertEqual((code, commands), (5, [RECONCILE, COPY, WITHDRAW]))
 
     def test_a_copy_that_fails_after_a_pass_that_succeeded_is_followed_by_the_withdrawal(self) -> None:
         # Today's step stopped at the failed copy. The copy withdraws the
@@ -1292,10 +1305,12 @@ class CallerTests(unittest.TestCase):
         for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
             with self.subTest(path=path.name):
                 self.assertIsNone(pair.search(path.read_text()))
-        callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 2,
+        callers = {".github/workflows/reconcile-enclave-dns.yml": 1, ".github/workflows/set-gateway-balancer-mode.yml": 3,
                    ".github/workflows/deploy-enclave-gcp.yml": 3, ".github/workflows/relieve-mig-stockout.yml": 1}
         for name, count in callers.items():
-            self.assertEqual((ROOT / name).read_text().count("reconcile_and_copy_backup_dns\n"), count, name)
+            text = (ROOT / name).read_text()
+            calls = text.count("reconcile_and_copy_backup_dns\n") + text.count("reconcile_and_copy_backup_dns --")
+            self.assertEqual(calls, count, name)
         # The secondary rolls go on after a failed pass with the copy, as they
         # always have (tools/test_balancer_off_is_today.py, FailedPassTests).
         secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
@@ -1306,34 +1321,67 @@ class CallerTests(unittest.TestCase):
         self.assertIn("  reconcile_gcp_dns_unlocked >/dev/null 2>&1 || true\n  follow_backup_dns_withdrawal\n",
                       recover)
 
+    def test_the_copys_own_status_is_never_a_reconcile_passs(self) -> None:
+        # The library returns a pass's status and a copy's from the same
+        # functions, and gives the reconciler's 4 (a pass whose one failure
+        # is its gateway membership records) a meaning of its own: the
+        # copy's status for "nothing current handed over" is another
+        # number, the same in the copy and in the library, and no status the
+        # reconciler exits with.
+        lib = (ROOT / "tools/enclave-rollout-drain-lib.sh").read_text()
+        reconciler = (ROOT / "tools/reconcile-enclave-dns.py").read_text()
+
+        def assigned(text: str, name: str, separator: str) -> int:
+            found = re.findall(rf"^{name}{separator}(\d+)$", text, re.MULTILINE)
+            self.assertEqual(len(found), 1, name)
+            return int(found[0])
+
+        copy = assigned(lib, "COPY_NOTHING_HANDED_OVER_STATUS", "=")
+        self.assertEqual(copy, SYNC.NOTHING_HANDED_OVER_STATUS)
+        membership = assigned(reconciler, "MEMBERSHIP_FAILED_STATUS", " = ")
+        self.assertEqual(assigned(lib, "RECONCILE_MEMBERSHIP_FAILED_STATUS", "="), membership)
+        passes = {0, 1, 2, membership, assigned(reconciler, "BALANCER_EMERGENCY_STATUS", " = ")}
+        self.assertNotIn(SYNC.NOTHING_HANDED_OVER_STATUS, passes)
+
     def test_a_secondary_roll_goes_on_when_only_the_membership_was_missing(self) -> None:
         # A pass that failed hands nothing over, and the copy after it stops
-        # with its own status (4); before the copy was bound to what the pass
-        # published, that copy succeeded.
+        # with its own status (NOTHING_HANDED_OVER_STATUS); before the copy
+        # was bound to what the pass published, that copy succeeded. A pass
+        # whose one failure is the gateway membership records (the
+        # reconciler's 4) is a failed pass like any other here.
+        self.assertEqual(SYNC.NOTHING_HANDED_OVER_STATUS, 5)
+        lib = (ROOT / "tools/enclave-rollout-drain-lib.sh").read_text()
+        self.assertIn("\nRECONCILE_MEMBERSHIP_FAILED_STATUS=4\n", lib)
+        self.assertIn("\nCOPY_NOTHING_HANDED_OVER_STATUS=5\n", lib)
         script = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns_going_on\n"
-        for reconcile in ("0", "1"):
+        for reconcile in ("0", "1", "4"):
             with self.subTest(reconcile=reconcile):
-                code, commands, output = run_step(script, RECONCILE_STATUS=reconcile, COPY_STATUS="4")
+                code, commands, output = run_step(script, RECONCILE_STATUS=reconcile, COPY_STATUS="5")
                 self.assertEqual((code, commands), (0, [RECONCILE, COPY]))
                 self.assertIn("::warning::the pass published nothing current for some backup names; they keep "
                               "what they hold, and the roll goes on", output)
-        # Every other failed copy still fails the roll, as it always has.
-        for status in ("1", "2", "3"):
+                self.assertEqual(run_step(script, RECONCILE_STATUS=reconcile)[:2], (0, [RECONCILE, COPY]))
+        # Every other failed copy still fails the roll, as it always has: a
+        # copy's 4 is not the reconciler's membership status, and is no
+        # warning.
+        for status in ("1", "2", "3", "4"):
             with self.subTest(copy=status):
-                self.assertEqual(run_step(script, RECONCILE_STATUS="1", COPY_STATUS=status)[:2],
-                                 (int(status), [RECONCILE, COPY]))
-        self.assertEqual(run_step(script, RECONCILE_STATUS="1")[:2], (0, [RECONCILE, COPY]))
-        # Except right after the roll drained its region: there status 4
+                code, commands, output = run_step(script, RECONCILE_STATUS="1", COPY_STATUS=status)
+                self.assertEqual((code, commands), (int(status), [RECONCILE, COPY]))
+                self.assertNotIn("::warning::the pass published nothing current", output)
+                self.assertNotIn("::warning::the gateway membership records", output)
+        # Except right after the roll drained its region: there that status
         # may leave the region's instances in the backup names, and fails
         # the roll before the region is touched.
         draining = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns_going_on draining\n"
-        for reconcile in ("0", "1"):
+        for reconcile in ("0", "1", "4"):
             with self.subTest(draining=reconcile):
-                code, commands, output = run_step(draining, RECONCILE_STATUS=reconcile, COPY_STATUS="4")
-                self.assertEqual((code, commands), (4, [RECONCILE, COPY]))
+                code, commands, output = run_step(draining, RECONCILE_STATUS=reconcile, COPY_STATUS="5")
+                self.assertEqual((code, commands), (5, [RECONCILE, COPY]))
                 self.assertIn("::error::the backup domains were not all copied from the pass that drained "
                               "this region", output)
-        self.assertEqual(run_step(draining)[:2], (0, [RECONCILE, COPY]))
+                self.assertEqual(run_step(draining, RECONCILE_STATUS=reconcile)[:2], (0, [RECONCILE, COPY]))
+        self.assertEqual(run_step(draining, COPY_STATUS="4")[:2], (4, [RECONCILE, COPY]))
         secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
         self.assertEqual(secondary.count("rollout_step reconcile_dns draining\n"), 1)
         self.assertIn('reconcile_and_copy_backup_dns_going_on "${mode}"\n', secondary)
@@ -1350,7 +1398,7 @@ class CallerTests(unittest.TestCase):
         python = ('#!/bin/bash\nif [ -f "${QUILL_MEMBERSHIP_FILE:-/nonexistent}" ]; then found=handed; '
                   'else found=nothing; fi\n'
                   'echo "python3 ${QUILL_MEMBERSHIP_FILE:-<unset>} ${found} $*" >> "${COMMAND_LOG}"\n'
-                  '[ "${found}" = handed ] || [[ "$*" == *--withdrawal-only* ]] || exit 4\n')
+                  '[ "${found}" = handed ] || [[ "$*" == *--withdrawal-only* ]] || exit 5\n')
         script = ("source tools/enclave-rollout-drain-lib.sh\n"
                   "reconcile_and_copy_backup_dns_going_on\n"
                   "RECONCILE_STATUS=1 reconcile_and_copy_backup_dns_going_on\n"
@@ -1430,6 +1478,74 @@ class CallerTests(unittest.TestCase):
         drain = lines.index("      - name: Drain the region from canonical API DNS")
         drain_end = next(i for i in range(drain + 1, len(lines)) if lines[i].startswith("      - name: "))
         self.assertFalse([line for line in lines[drain:drain_end] if "QUILL_MEMBERSHIP_FILE" in line])
+
+    def test_an_operators_change_goes_on_after_a_membership_only_failure(self) -> None:
+        # Status 4: every name customers resolve was reconciled. The mode
+        # change, its way back and the stockout drain copy and go on, with a
+        # warning, as after a pass that succeeded; a copy that fails still
+        # fails them.
+        off = "uv run --script tools/reconcile-enclave-dns.py --set-balancer-mode off"
+        drain = ("uv run --script tools/reconcile-enclave-dns.py --set-drain-region us-east4 "
+                 "--drain-origin rollout --github-run-id 7")
+        for workflow, step, before, after, mode in (
+                ("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting", [], [], "mixed"),
+                ("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting", [], [], "off"),
+                ("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation", [off], [], "only"),
+                ("relieve-mig-stockout.yml", "Drain the region from canonical API DNS", [drain],
+                 ["bash tools/wait-canonical-drained.sh us-east4"], ""),
+                ("reconcile-enclave-dns.yml", "Reconcile canonical and regional DNS", [], [], "")):
+            script = step_script(workflow, step)
+            with self.subTest(workflow=workflow, step=step, mode=mode):
+                code, commands, output = run_step(script, RECONCILE_STATUS="4", MODE=mode)
+                self.assertEqual((code, commands), (0, [*before, RECONCILE, COPY, *after]))
+                self.assertIn(MEMBERSHIP_WARNING, output)
+                self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2", MODE=mode)[:2],
+                                 (2, [*before, RECONCILE, COPY, WITHDRAW]))
+                self.assertEqual(run_step(script, RECONCILE_STATUS="5", MODE=mode)[:2],
+                                 (5, [*before, RECONCILE, WITHDRAW]))
+
+    def test_entering_only_refuses_a_membership_only_failure(self) -> None:
+        # Under `only` the membership records are the one place the attested
+        # gateways are published together: the pass is strict, so that any
+        # membership record it could not reconcile fails it whatever the
+        # record's marker's age (tools/test_reconcile_enclave_dns.py,
+        # StrictMembershipEndToEndTests, runs it against the real reconciler),
+        # the step fails after the full copy, and the workflow's next step
+        # sets `off` again.
+        strict = f"{RECONCILE} --strict-membership"
+        script = step_script("set-gateway-balancer-mode.yml", "Reconcile DNS under the new setting")
+        code, commands, output = run_step(script, RECONCILE_STATUS="4", MODE="only")
+        self.assertEqual((code, commands), (4, [strict, COPY]))
+        self.assertNotIn(MEMBERSHIP_WARNING, output)
+        self.assertEqual(run_step(script, MODE="only")[:2], (0, [strict, COPY]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="1", MODE="only")[:2], (1, [strict, WITHDRAW]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="4", COPY_STATUS="2", MODE="only")[:2],
+                         (2, [strict, COPY, WITHDRAW]))
+
+    def test_only_entering_only_fails_on_a_membership_only_failure(self) -> None:
+        # Every other pass in a workflow or a script goes through the shared
+        # library's pass, which makes it a warning, or ignores its status.
+        flag = "--fail-on-membership"
+        lib = ROOT / "tools/enclave-rollout-drain-lib.sh"
+        for path in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "tools").glob("*.sh")]:
+            text = path.read_text()
+            with self.subTest(path=path.name):
+                if path.name == "set-gateway-balancer-mode.yml":
+                    self.assertEqual(text.count(flag), 1)
+                    self.assertIn(f'if [ "${{MODE}}" = "only" ]; then\n'
+                                  f"            reconcile_and_copy_backup_dns {flag}\n", text)
+                elif path != lib:
+                    self.assertNotIn(flag, text)
+                # The strict pass is the library's, for that flag alone.
+                code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+                self.assertEqual(sum(line.count("--strict-membership") for line in code), 1 if path == lib else 0)
+                for line in text.splitlines():
+                    if "reconcile-enclave-dns.py --apply" not in line:
+                        continue
+                    if path == lib and line.strip() == (
+                            'uv run --script tools/reconcile-enclave-dns.py --apply ${strict:+"${strict}"} || status=$?'):
+                        continue
+                    self.assertTrue(line.rstrip().endswith("|| true"), line)
 
     def test_the_mode_workflows_way_back_does_the_same(self) -> None:
         script = step_script("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation")

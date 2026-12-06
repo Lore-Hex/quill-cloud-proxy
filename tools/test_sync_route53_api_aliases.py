@@ -833,7 +833,7 @@ class OffLeavesTheBalancerOutTests(unittest.TestCase):
                 # Only what was published was missing, and the withdrawal
                 # reached every name: the run says so in its status (the
                 # secondary rolls go on).
-                self.assertEqual(outcome, SYNC.NO_MEMBERSHIP_STATUS)
+                self.assertEqual(outcome, SYNC.NOTHING_HANDED_OVER_STATUS)
                 self.assertIn(f"{SYNC.SOURCE_RECORD} is not copied: {reason}", err)
                 self.assertEqual(fleet.reads("addresses describe"), 1)
                 self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})

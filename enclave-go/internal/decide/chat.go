@@ -42,6 +42,7 @@ var zeroTemperature = 0.0
 var HostedModels = map[string]bool{
 	"cloudflare/clef-flash":          true,
 	"microsoft/microsoft-decision-1": true,
+	"google/gemini-decision-1":       true,
 	"typesafe-ai/jev":                true,
 	"tinfoil/decision-small":         true,
 	"tinfoil/decision-medium":        true,

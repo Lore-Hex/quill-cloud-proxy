@@ -86,7 +86,8 @@ library; a secondary roll goes on with the copy after a failed pass, as it
 always has, and the copy follows the withdrawal itself. A copy whose only
 sources not copied were ones the pass published nothing current in, or no
 membership for, with every other source copied, the withdrawal through
-every backup name and no certificate delegation failed, exits 4: a
+every backup name and no certificate delegation failed, exits 5 (never 4,
+the reconciler's status for its gateway membership records): a
 secondary roll warns and goes on, except right after it drains its region,
 where it stops before the region is touched, and every other caller fails
 as for any failed copy. See [gateway-balancer.md](./gateway-balancer.md),

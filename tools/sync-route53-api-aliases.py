@@ -50,7 +50,7 @@ Every caller that runs this after a reconcile pass runs `--withdrawal-only`
 after one that failed, and after a full copy that failed
 (tools/enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns).
 
-Exit status: 0 when every source was copied; NO_MEMBERSHIP_STATUS when the
+Exit status: 0 when every source was copied; NOTHING_HANDED_OVER_STATUS when the
 only sources not copied are ones the pass published nothing current in, and
 everything else (every other copy, the withdrawal, the certificate
 delegations) succeeded; 1 or a raised failure for anything else, a handover
@@ -166,8 +166,11 @@ class NoMembership(ValueError):
 # withdrawal succeeded: those names keep what they held, less the
 # balancer's address. The secondary rolls go on after it, except at the
 # step that drains the region they roll (enclave-rollout-drain-lib.sh,
-# reconcile_and_copy_backup_dns_going_on).
-NO_MEMBERSHIP_STATUS = 4
+# reconcile_and_copy_backup_dns_going_on). Not 4: that is the reconciler's
+# status for a pass whose one failure is its gateway membership records
+# (reconcile-enclave-dns.py, MEMBERSHIP_FAILED_STATUS), and the library
+# returns a pass's status and a copy's from the same functions.
+NOTHING_HANDED_OVER_STATUS = 5
 
 
 class DrainsMoved(ValueError):
@@ -857,7 +860,7 @@ def main() -> int:
             if withdrawn and not delegation_failed:
                 print("nothing more is copied: every backup name copied from a source above keeps "
                       "what it holds, less the balancer's address", file=sys.stderr)
-                return NO_MEMBERSHIP_STATUS
+                return NOTHING_HANDED_OVER_STATUS
             return 1
         raise_without_address(first, view.address)
     elif not view.printable:
