@@ -89,6 +89,69 @@ func TestCacheHintsReadNativeMessagesAndTypedParts(t *testing.T) {
 	}
 }
 
+// Anthropic promotes a marker on the last block of a tool_result's content or
+// of a content-type document source to the parent block, so those count as
+// breakpoints; a marker on an earlier nested block does not.
+func TestCacheHintsReadNestedBreakpoints(t *testing.T) {
+	marker := func(ttl string) map[string]any {
+		if ttl == "" {
+			return map[string]any{"type": "ephemeral"}
+		}
+		return map[string]any{"type": "ephemeral", "ttl": ttl}
+	}
+	text := func(control map[string]any) map[string]any {
+		block := map[string]any{"type": "text", "text": "x"}
+		if control != nil {
+			block["cache_control"] = control
+		}
+		return block
+	}
+	toolResult := func(content any) map[string]any {
+		return map[string]any{"type": "tool_result", "tool_use_id": "call_1", "content": content}
+	}
+	document := func(sourceType string, content []any) map[string]any {
+		return map[string]any{"type": "document", "source": map[string]any{"type": sourceType, "content": content}}
+	}
+	oneHourSystem := []any{map[string]any{"type": "text", "text": "s", "cache_control": marker("1h")}}
+	cases := []struct {
+		name           string
+		system         any
+		content        any
+		hasBreakpoints bool
+		ttl            int
+	}{
+		{"tool_result last block", nil, []any{toolResult([]any{text(nil), text(marker(""))})}, true, cacheTTL5m},
+		{"tool_result last block 1h", nil, []any{toolResult([]any{text(marker("1h"))})}, true, cacheTTL1h},
+		{"tool_result earlier block", nil, []any{toolResult([]any{text(marker("1h")), text(nil)})}, false, cacheTTLNone},
+		{"tool_result string content", nil, []any{toolResult("plain")}, false, cacheTTLNone},
+		{"document source last block", nil, []any{document("content", []any{text(nil), text(marker("1h"))})}, true, cacheTTL1h},
+		{"document source earlier block", nil, []any{document("content", []any{text(marker("")), text(nil)})}, false, cacheTTLNone},
+		{"non-content document source", nil, []any{document("text", []any{text(marker(""))})}, false, cacheTTLNone},
+		{"document inside tool_result", nil, []any{toolResult([]any{document("content", []any{text(marker(""))})})}, true, cacheTTL5m},
+		// A one-hour system prefix with a five-minute nested write is mixed,
+		// so no lifetime is guessed from the system prompt alone.
+		{"1h system + nested 5m tool_result", oneHourSystem, []any{toolResult([]any{text(marker(""))})}, true, cacheTTLUnknown},
+		{"1h system + nested 5m document", oneHourSystem, []any{document("content", []any{text(marker("5m"))})}, true, cacheTTLUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			native := &types.AnthropicMessagesRequest{SystemRaw: tc.system, Messages: []types.AnthropicMessage{{Role: "user", Content: tc.content}}}
+			if hints := cacheHintsForRequest(nil, native, nil, cacheInfoNow); hints.HasBreakpoints != tc.hasBreakpoints || hints.TTLSeconds != tc.ttl {
+				t.Fatalf("hints = %+v, want breakpoints=%t ttl=%d", hints, tc.hasBreakpoints, tc.ttl)
+			}
+		})
+	}
+	// The chat translation carries a tool message's typed parts verbatim as
+	// tool_result content in []map[string]any blocks.
+	translated := &types.AnthropicMessagesRequest{Messages: []types.AnthropicMessage{{Role: "user", Content: []map[string]any{{
+		"type": "tool_result", "tool_use_id": "call_1",
+		"content": []types.ChatContentPart{{Type: "text", Text: "a"}, {Type: "text", Text: "b", CacheControl: marker("1h")}},
+	}}}}}
+	if hints := cacheHintsForRequest(nil, translated, nil, cacheInfoNow); !hints.HasBreakpoints || hints.TTLSeconds != cacheTTL1h {
+		t.Fatalf("translated tool_result hints = %+v", hints)
+	}
+}
+
 // The same rule that redacts route metadata (inference_location.go,
 // chat_stream_usage.go) hides the cache detail: private-proxy models and
 // custom models alike.
@@ -817,5 +880,76 @@ func TestAdvisorProviderUsageHidesCacheWritesOnHiddenRoutes(t *testing.T) {
 	hidden := advisorPublicProviderUsage(details(true))
 	if _, leaked := hidden["cache_creation_input_tokens"]; leaked || hidden["cache_read_input_tokens"] != 900 {
 		t.Fatalf("hidden provider_usage = %v", hidden)
+	}
+}
+
+// A native Messages request that reads a one-hour system prefix and marks a
+// five-minute breakpoint on the last block of a tool_result's content or of a
+// document source writes a five-minute entry. The provider reports no
+// one-hour split, so the request's breakpoints are all that tell the
+// lifetime; they are mixed, so no lifetime or expiry is stated, as JSON and
+// as a stream. A request with only the one-hour system breakpoint is the
+// control: it states one hour.
+func TestUsageCacheNestedBreakpointsEndToEnd(t *testing.T) {
+	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	originalQueue := settlementRetries
+	t.Cleanup(func() { settlementRetries = originalQueue })
+	const model = "anthropic/claude-sonnet-test"
+	const system = `[{"type":"text","text":"policy","cache_control":{"type":"ephemeral","ttl":"1h"}}]`
+	turns := map[string]string{
+		"tool_result": `[{"role":"user","content":"look it up"},` +
+			`{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{}}]},` +
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"first"},{"type":"text","text":"result","cache_control":{"type":"ephemeral"}}]}]}]`,
+		"document": `[{"role":"user","content":[{"type":"document","source":{"type":"content","content":[{"type":"text","text":"a"},{"type":"text","text":"b","cache_control":{"type":"ephemeral","ttl":"5m"}}]}},{"type":"text","text":"summarize"}]}]`,
+		"control":  `[{"role":"user","content":"hi"}]`,
+	}
+	for _, placement := range []string{"tool_result", "document", "control"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", placement, stream), func(t *testing.T) {
+				settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 100)}
+				auth := costReportingAuthorization()
+				auth.AuthorizationID, auth.Model, auth.Provider, auth.CapMicro = "cache-nested-auth", model, "anthropic", 1_000_000
+				gateway := trustedrouter.New("http://127.0.0.1:18080", "test", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					body := ""
+					switch r.URL.Path {
+					case "/internal/gateway/authorize":
+						encoded, _ := json.Marshal(map[string]any{"data": auth})
+						body = string(encoded)
+					case "/internal/gateway/settle":
+						body = `{"data":{"cost_microdollars":3147,"disposition":"finalized"}}`
+					default:
+						t.Errorf("unexpected path %s", r.URL.Path)
+						return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+					}
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})})
+				ingress := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+				request := fmt.Sprintf(`{"model":%q,"max_tokens":32,"stream":%t,"system":%s,"messages":%s}`, model, stream, system, turns[placement])
+				var out bytes.Buffer
+				serveMessages(withCacheIngress(context.Background(), ingress), &out, &cacheInfoLLM{explicit: true}, []byte(request), gateway, nil, "test-key", "", "cache-nested", requestAttributionHeaders{})
+				response, err := http.ReadResponse(bufio.NewReader(&out), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(response.Body)
+				response.Body.Close()
+				if err != nil || response.StatusCode != 200 {
+					t.Fatalf("status = %d, err = %v: %s", response.StatusCode, err, body)
+				}
+				cache, _ := oneHourFinalUsage(t, body, "messages", stream)["cache"].(map[string]any)
+				want := map[string]any{
+					"status": "hit_and_write", "cached_tokens": float64(6081), "cache_write_tokens": float64(2000),
+					"mode": "explicit", "best_effort": false, "ttl_seconds": nil, "estimated_expires_at": nil,
+				}
+				if placement == "control" {
+					want["ttl_seconds"], want["ttl_source"] = float64(cacheTTL1h), "request"
+					want["estimated_expires_at"] = ingress.Add(time.Hour).UTC().Format(time.RFC3339)
+				}
+				if !reflect.DeepEqual(cache, want) {
+					t.Fatalf("usage.cache = %v, want %v: %s", cache, want, body)
+				}
+			})
+		}
 	}
 }

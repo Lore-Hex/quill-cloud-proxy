@@ -154,18 +154,56 @@ func visitContentCacheControls(content any, visit func(any)) {
 	case []any:
 		for _, block := range blocks {
 			if m, ok := block.(map[string]any); ok {
-				if control, ok := m["cache_control"]; ok {
-					visit(control)
-				}
+				visitBlockCacheControls(m, visit)
 			}
 		}
 	case []map[string]any:
 		for _, m := range blocks {
-			if control, ok := m["cache_control"]; ok {
-				visit(control)
+			visitBlockCacheControls(m, visit)
+		}
+	}
+}
+
+// visitBlockCacheControls visits a block's own cache_control and the nested
+// placements Anthropic promotes to the block: a marker on the last block of a
+// tool_result's content or of a content-type document source
+// (document.source.content).
+func visitBlockCacheControls(block map[string]any, visit func(any)) {
+	if control, ok := block["cache_control"]; ok {
+		visit(control)
+	}
+	var nested any
+	switch kind, _ := block["type"].(string); kind {
+	case "tool_result":
+		nested = block["content"]
+	case "document":
+		if source, ok := block["source"].(map[string]any); ok {
+			if sourceType, _ := source["type"].(string); sourceType == "content" {
+				nested = source["content"]
 			}
 		}
 	}
+	visitContentCacheControls(lastContentBlock(nested), visit)
+}
+
+// lastContentBlock returns a block list holding only the last block of
+// content, or nil when content is not a non-empty block list.
+func lastContentBlock(content any) any {
+	switch blocks := content.(type) {
+	case []types.ChatContentPart:
+		if len(blocks) > 0 {
+			return blocks[len(blocks)-1:]
+		}
+	case []any:
+		if len(blocks) > 0 {
+			return blocks[len(blocks)-1:]
+		}
+	case []map[string]any:
+		if len(blocks) > 0 {
+			return blocks[len(blocks)-1:]
+		}
+	}
+	return nil
 }
 
 // cacheControlTTL reads an Anthropic cache_control marker. Anything that is
