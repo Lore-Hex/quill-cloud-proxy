@@ -138,8 +138,10 @@ class Balancer:
             "spoof_handshake": lambda address, host: self._value("spoof", self.spoof),
             "control_handshake": lambda address, host: self._value("control", self.control),
             "set_capacity": self._set_capacity,
-            "instances_leaving": lambda groups: (self.leaving_asked.append(dict(groups)),
-                                                 self._value("leaving", self.leaving))[1],
+            # `leaving` may be a function of the groups asked about: a group
+            # that cannot be read fails only the reads that include it.
+            "instances_leaving": lambda groups, **kwargs: (self.leaving_asked.append(dict(groups)), self._value(
+                "leaving", self.leaving(groups) if callable(self.leaving) else self.leaving))[1],
             "health_check_requires_readiness": lambda service: self._value("readiness", self.readiness),
         }
         with contextlib.ExitStack() as stack:
@@ -149,16 +151,24 @@ class Balancer:
             yield self
 
 
-def untouched() -> contextlib.ExitStack:
-    """Every balancer function fails the test if a pass so much as calls it."""
+def untouched(allow: tuple[str, ...] = ()) -> contextlib.ExitStack:
+    """Every balancer function but `allow` fails the test if a pass so much as calls it."""
     stack = contextlib.ExitStack()
     for name in ("address", "backend_service", "backends", "health", "capable_digests",
                  "require_proxies_write_the_line", "spoof_handshake", "control_handshake",
                  "set_capacity", "current_mode", "gcloud_json", "_run", "instances_leaving",
                  "health_check_requires_readiness"):
+        if name in allow:
+            continue
         stack.enter_context(mock.patch.object(
             balancer, name, side_effect=AssertionError(f"off touched balancer.{name}")))
     return stack
+
+
+def is_subsequence(short: list, long: list) -> bool:
+    """Whether every item of `short` is in `long`, in the same order."""
+    rest = iter(long)
+    return all(any(item == other for other in rest) for item in short)
 
 
 def run_pass(mode: str, fake: Balancer | None = None, *, later_mode: str | None = None, **kwargs):
@@ -318,15 +328,124 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
         return values
 
     def test_every_scenario_is_identical_and_touches_no_balancer(self) -> None:
+        # The membership records (reconcile_membership) are the one thing
+        # `off` adds, in every setting; they are left out here and compared
+        # on their own below. Their read of the groups is real here, and
+        # untouched() fails on it: without the membership step, nothing reads
+        # a group.
         for name, kwargs in self.SCENARIOS.items():
             with self.subTest(scenario=name):
                 with mock.patch.object(base, "reconciler", self.old):
                     before = self.comparable(base.run_reconcile(**kwargs))
                 with untouched():
-                    after = self.comparable(base.run_reconcile(**kwargs))
+                    after = self.comparable(base.run_reconcile(
+                        **kwargs, membership=False, real_membership_leaving=True))
                 self.assertEqual(json.dumps(after["commands"]).encode(), json.dumps(before["commands"]).encode())
                 self.assertEqual(after["log"].encode(), before["log"].encode())
                 self.assertEqual(after, before)
+
+    def test_the_membership_records_are_all_that_off_adds(self) -> None:
+        # Every scenario again, the membership step real, its read of the
+        # groups included: with its two records, their markers, their reads
+        # and their log lines taken out, the pass is the one from before the
+        # balancer. Each record holds what the canonical name got, and only
+        # where the canonical name was written. The one balancer function it
+        # may call is instances_leaving, for the members' regions alone, and
+        # not at all where nothing is published.
+        for name, kwargs in self.SCENARIOS.items():
+            with self.subTest(scenario=name):
+                self.assert_the_membership_is_all_that_off_adds(kwargs)
+
+    def test_the_differential_sees_a_canonical_deletion_inside_a_membership_change(self) -> None:
+        # The harness classifies a change by every name it adds or deletes,
+        # and applies its deletions: a membership change that also deleted
+        # the canonical record would otherwise pass for a membership change,
+        # and its deletion would never be seen. Inject one, and the
+        # differential must fail.
+        real = reconciler.replace_dns_record
+
+        def replace_and_delete_the_canonical(zone: str, desired: dict, **kwargs: int) -> None:
+            if desired["name"] in base.MEMBERSHIP_NAMES:
+                canonical = reconciler.current_dns_record(zone, desired["name"][len("_gateway-vms."):], "A")
+                if canonical is not None:
+                    reconciler.submit_dns_change(zone, {
+                        "additions": [desired], "deletions": [reconciler._dns_record_data(canonical)]})
+                    return
+            real(zone, desired, **kwargs)
+
+        kwargs = self.SCENARIOS["records that already match"]
+        self.assert_the_membership_is_all_that_off_adds(kwargs)
+        with mock.patch.object(reconciler, "replace_dns_record", side_effect=replace_and_delete_the_canonical):
+            with self.assertRaises(self.failureException):
+                self.assert_the_membership_is_all_that_off_adds(kwargs)
+            result = base.run_reconcile(**kwargs)
+        # Seen as a change of the canonical record, which it deleted: the
+        # canonical writer then reads it gone, and writes it again.
+        self.assertEqual(result.membership_changes, [])
+        self.assertTrue(any(old["name"] == CANONICAL for _, change in result.changes for old in change["deletions"]))
+        self.assertEqual(result.writes[CANONICAL], [CENTRAL, EAST])
+
+    def assert_the_membership_is_all_that_off_adds(self, kwargs: dict) -> None:
+        """test_the_membership_records_are_all_that_off_adds for one scenario."""
+        names = {reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)}
+        self.assertEqual(names, base.MEMBERSHIP_NAMES)
+        groups = reconciler.gcp_enclave_groups()
+        region_of = {CENTRAL: "us-central1", EAST: "us-east4", WEST: "us-west1"}
+
+        def about_membership(line: str) -> bool:
+            return any(name in line for name in names)
+
+        with mock.patch.object(base, "reconciler", self.old):
+            before = self.comparable(base.run_reconcile(**kwargs))
+        asked: list[dict] = []
+        with untouched(allow=("instances_leaving",)), mock.patch.object(
+                balancer, "instances_leaving",
+                side_effect=lambda read, **_: (asked.append(dict(read)), set())[1]):
+            result = base.run_reconcile(**kwargs, real_membership_leaving=True)
+        after = self.comparable(result)
+        lines = after["log"].splitlines(keepends=True)
+        # The markers are gcloud commands; the records, atomic changes
+        # (base.run_reconcile keeps those apart from `changes`).
+        changes = [argv for argv in after["commands"] if argv[4] in names]
+        changes += result.membership_changes
+        after["commands"] = [argv for argv in after["commands"] if argv[4] not in names]
+        after["log"] = "".join(line for line in lines if not about_membership(line))
+        for field in ("writes", "dns", "a_reads"):
+            after[field] = {key: value for key, value in after[field].items() if key not in names}
+        # A membership change re-reads the drains first, as every
+        # change does: every read the old pass made is still there, in
+        # order, with one more for each membership change.
+        self.assertTrue(is_subsequence(before["drain_reads"], after["drain_reads"]),
+                        (before["drain_reads"], after["drain_reads"]))
+        self.assertEqual(len(after["drain_reads"]), len(before["drain_reads"]) + len(changes))
+        after["drain_reads"] = before["drain_reads"]
+        self.assertEqual(after, before)
+        membership = {key: value for key, value in result.writes.items() if key in names}
+        # What the canonical name holds after the pass: written by it,
+        # or already right before it.
+        published = before["writes"].get(CANONICAL) or (
+            sorted(base.record_ips(result.dns[CANONICAL])) if kwargs.get("initial_dns") else None)
+        for read in asked:
+            self.assertEqual(read, {region: groups[region] for region in read})
+        asked_regions = [sorted(read) for read in asked]
+        if published is not None and kwargs.get("apply", True):
+            self.assertEqual(membership, {record: published for record in names})
+            # Each record verified, then its freshness marker written.
+            self.assertEqual(result.txt_writes, {record: [base.marker(base.NOW, tuple(published))]
+                                                 for record in names})
+            self.assertEqual(asked_regions, [sorted({region_of[ip] for ip in published} & set(groups))])
+        elif not kwargs.get("apply", True):
+            # A dry run reads and says what it would write, and writes nothing.
+            self.assertEqual(changes, [])
+            self.assertEqual(result.txt_writes, {})
+            self.assertTrue([line for line in lines if about_membership(line)])
+            self.assertEqual(asked_regions, [["us-central1", "us-east4"]])
+        else:
+            self.assertEqual(changes, [], "no canonical write, no membership write")
+            self.assertEqual(result.txt_writes, {})
+            self.assertEqual([line for line in lines if about_membership(line)], [])
+            self.assertEqual([key for key in result.a_reads if key in names], [])
+            self.assertEqual(asked, [], "nothing published, no group read")
 
     def test_the_scenarios_cover_both_outcomes_and_real_writes(self) -> None:
         # A differential that compared nothing would pass too.
@@ -365,6 +484,143 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
             self.assertEqual({n: i for n, i in result.writes.items() if n.startswith("api-")}, regional)
 
 
+class MembershipTests(unittest.TestCase):
+    """The membership records (reconcile_membership) hold the instances the
+    canonical name would get with `off`, in every setting: never the
+    balancer's address, never an instance its group is removing."""
+
+    MEMBERSHIP = tuple(reconciler.membership_record(record) for record in (CANONICAL, MIRROR))
+
+    def test_the_membership_is_the_attested_instances_in_every_setting(self) -> None:
+        off = base.run_reconcile(pending=frozenset())
+        withdrawn = Balancer()
+        withdrawn.spoof = False
+        withdrawn.control = False
+        for mode, fake, canonical in (
+            ("mixed", Balancer(), sorted([CENTRAL, EAST, ADDRESS])),
+            ("only", Balancer(), [ADDRESS]),
+            ("only", withdrawn, [CENTRAL, EAST]),
+        ):
+            with self.subTest(mode=mode, canonical=canonical):
+                result = run_pass(mode, fake)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual(result.writes[CANONICAL], canonical)
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], [CENTRAL, EAST])
+                    self.assertEqual(result.writes[record], off.writes[record])
+                self.assertNotIn(ADDRESS, result.log)
+
+    def test_an_instance_its_group_is_removing_is_no_member(self) -> None:
+        fake = four_regions()
+        fake.leaving = {"east"}
+        result = run_pass("only", fake, serving=FOUR_REGIONS)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+        for record in self.MEMBERSHIP:
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+
+    def test_after_only_then_off_an_instance_its_group_is_removing_stays_out(self) -> None:
+        # The way back from `only` while a group is deleting an instance that
+        # still attests: with `off` the canonical name has it again, as it
+        # always did, and the membership does not.
+        fake = four_regions()
+        fake.leaving = {"east"}
+        only = run_pass("only", fake, serving=FOUR_REGIONS)
+        self.assertEqual(only.code, 0, only.log)
+        for record in self.MEMBERSHIP:
+            self.assertEqual(only.writes[record], sorted([CENTRAL, WEST]))
+        published = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": ips}
+                     for name, ips in only.writes.items()}
+        with untouched():
+            off = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS, initial_dns=published,
+                                     initial_txt=only.txt, off_leaving=frozenset({"east"}))
+        self.assertEqual(off.code, 0, off.log)
+        self.assertEqual(off.writes[CANONICAL], sorted([CENTRAL, EAST, WEST]))
+        self.assertEqual([argv for argv in off.commands
+                          if argv[4].startswith(reconciler.MEMBERSHIP_PREFIX)], [])
+        for record in self.MEMBERSHIP:
+            self.assertIn(f"reconcile: membership {record} already correct (2 A)", off.log)
+        # Without the groups' read the instance would have come back.
+        with untouched():
+            unread = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS, initial_dns=published,
+                                        initial_txt=only.txt, off_leaving=frozenset())
+        for record in self.MEMBERSHIP:
+            self.assertEqual(unread.writes[record], sorted([CENTRAL, EAST, WEST]))
+
+    def test_the_membership_reads_the_groups_of_its_members_regions_alone(self) -> None:
+        groups = dict(GROUPS)
+        members = [{"name": "central", "region": "us-central1"},
+                   {"name": "east", "region": "us-east4"},
+                   {"name": "retired", "region": "southamerica-east1"}]
+        asked: list[dict] = []
+
+        def instances_leaving(read: dict, **kwargs: object) -> set[str]:
+            asked.append(dict(read))
+            return {"east"}
+
+        with mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups), \
+                mock.patch.object(balancer, "instances_leaving", side_effect=instances_leaving):
+            self.assertEqual(reconciler.membership_leaving(members), frozenset({"east"}))
+        self.assertEqual(asked, [{"us-central1": GROUPS["us-central1"], "us-east4": GROUPS["us-east4"]}])
+        for error in (balancer.Unreadable("an instance names no action"), RuntimeError("gcloud failed"),
+                      ValueError("bad inventory"), OSError("no gcloud")):
+            with self.subTest(error=error):
+                with mock.patch.object(reconciler, "gcp_enclave_groups", return_value=groups), \
+                        mock.patch.object(balancer, "instances_leaving", side_effect=error), \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.assertIsNone(reconciler.membership_leaving(members))
+                self.assertIn("could not read which instances their groups are deleting", log.getvalue())
+
+    def test_a_region_without_canonical_traffic_never_keeps_the_membership_from_being_written(self) -> None:
+        # Its group may be the one that cannot be read: a drained region in a
+        # regional outage, or a pending one whose group does not exist yet.
+        def leaving(read: dict) -> set[str]:
+            if "us-east4" in read:
+                raise balancer.Unreadable("us-east4: gcloud compute instance-groups managed failed")
+            return set()
+
+        cases = {
+            "drained": {"drains": {"us-east4": "operator"}},
+            "not attesting": {"unhealthy": (EAST,)},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(case=name, mode="off"):
+                asked: list[dict] = []
+                with untouched(allow=("instances_leaving",)), mock.patch.object(
+                        balancer, "instances_leaving",
+                        side_effect=lambda read, **kwargs: (asked.append(dict(read)), leaving(read))[1]):
+                    result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS,
+                                                real_membership_leaving=True, **kwargs)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual([sorted(read) for read in asked], [["us-central1", "us-west1"]])
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+            with self.subTest(case=name, mode="mixed"):
+                # The pass's own read covers every region with an instance and
+                # fails; the membership then reads its members' groups alone.
+                fake = four_regions()
+                fake.capacities["us-east4"] = 0.0
+                fake.leaving = leaving
+                result = run_pass("mixed", fake, serving=FOUR_REGIONS, real_membership_leaving=True, **kwargs)
+                self.assertNotEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+                self.assertNotIn("membership", "".join(
+                    line for line in result.log.splitlines() if "ERROR" in line or "WARNING" in line))
+                self.assertEqual([sorted(read) for read in fake.leaving_asked], [
+                    ["us-central1", "us-east4", "us-west1"], ["us-central1", "us-west1"]])
+                for record in self.MEMBERSHIP:
+                    self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+
+    def test_below_the_floor_under_only_the_membership_keeps_its_last_good_value(self) -> None:
+        last_good = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, EAST]}
+                     for name in self.MEMBERSHIP}
+        last_good[CANONICAL] = {"name": CANONICAL, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]}
+        result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=last_good)
+        self.assertIn("refusing to shrink DNS", str(result.code))
+        self.assertEqual([argv for argv in result.commands
+                          if argv[4].startswith(reconciler.MEMBERSHIP_PREFIX)], [])
+        self.assertEqual(result.dns, last_good)
+
+
 class PublishedTests(unittest.TestCase):
     def test_mixed_publishes_the_balancer_beside_the_attested_instances(self) -> None:
         result = run_pass("mixed", Balancer())
@@ -379,6 +635,20 @@ class PublishedTests(unittest.TestCase):
         self.assertEqual(result.code, 0)
         self.assertEqual(result.writes[CANONICAL], [ADDRESS])
         self.assertEqual(result.writes[MIRROR], [ADDRESS])
+
+    def test_the_way_back_from_only_republishes_the_attested_instances(self) -> None:
+        # After `--set-balancer-mode off`, the next pass above the floor
+        # replaces the record `only` left (the balancer's address alone) with
+        # the attested instances' addresses, reading no balancer at all.
+        only = run_pass("only", Balancer())
+        self.assertEqual(only.writes[CANONICAL], [ADDRESS])
+        left = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [ADDRESS]} for name in (CANONICAL, MIRROR)}
+        with untouched():
+            back = run_pass("off", initial_dns=left)
+        self.assertEqual(back.code, 0, back.log)
+        self.assertEqual(back.writes[CANONICAL], [CENTRAL, EAST])
+        self.assertEqual(back.writes[MIRROR], [CENTRAL, EAST])
+        self.assertIn(f"canonical {CANONICAL} ['{ADDRESS}'] -> ['{CENTRAL}', '{EAST}']", back.log)
 
     def test_the_address_is_never_printed(self) -> None:
         for mode in ("mixed", "only"):
@@ -647,8 +917,8 @@ class WithdrawnTests(unittest.TestCase):
             self.assertNotIn("reconcile: floor:", result.log)
 
     def test_below_the_floor_a_record_that_is_the_balancer_alone_is_left(self) -> None:
-        # `only`, which cannot be set yet: nothing attested can replace the
-        # address, and what a pass should do then is still to be decided.
+        # `only` below the floor: nothing attested can replace the address,
+        # and keeping it is the decision (the way back is `off`).
         result = run_pass("only", Balancer(), unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
         self.assertIn("refusing to shrink DNS", str(result.code))
         self.assertNotIn(CANONICAL, result.writes)
@@ -979,11 +1249,25 @@ class LeavingTests(unittest.TestCase):
     def test_groups_that_cannot_be_read_leave_nothing_out(self) -> None:
         fake = four_regions()
         fake.leaving = balancer.Unreadable("gcloud compute instance-groups managed failed after 3 attempts")
-        result = run_pass("mixed", fake, serving=FOUR_REGIONS)
+        # The membership then reads its members' own groups (faked here:
+        # MembershipTests runs the real read), which say east is leaving.
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=frozenset({"east"}))
+        # Every name a customer resolves is published as before, east
+        # included; the membership records leave east out.
         self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
         self.assertIn("could not read which instances their groups are deleting", result.log)
+        for record in (reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)):
+            self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
+        # Those cannot be read either: the membership records alone wait for
+        # groups that can be, and with no marker the pass says so.
+        fake = four_regions()
+        fake.leaving = balancer.Unreadable("unreadable")
+        result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=None)
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
+        self.assertFalse([name for name in result.writes if name.startswith(reconciler.MEMBERSHIP_PREFIX)])
         # And every listed instance must attest, as it always had to.
         fake = four_regions()
         fake.leaving = balancer.Unreadable("unreadable")
@@ -991,10 +1275,16 @@ class LeavingTests(unittest.TestCase):
         self.assertIn("balancer target east in us-east4 does not attest", result.log)
 
     def test_with_the_setting_off_no_group_is_read_and_nothing_is_left_out(self) -> None:
+        # No name is read from the groups with `off` but the membership
+        # records (membership_leaving, faked by the harness and tested in
+        # MembershipTests): every other name keeps an instance that is leaving.
         with untouched():
-            result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS)
+            result = base.run_reconcile(pending=frozenset(), serving=FOUR_REGIONS,
+                                        off_leaving=frozenset({"east"}))
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST]))
-        self.assertNotIn("leaving", result.log)
+        self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
+        self.assertEqual([line for line in result.log.splitlines() if "leav" in line],
+                         ["reconcile: membership leaves out ['east']: their group is deleting or abandoning them"])
 
 
 # The policy names: every record whose instances must pass a policy probe.
@@ -1651,25 +1941,25 @@ class SetModeTests(unittest.TestCase):
             set_dns_txt.assert_called_once_with(
                 reconciler.DNS_ZONE, reconciler.DRAIN_RECORD, ['"v2;us-east4=rollout:7"'])
 
-    def test_only_is_refused_naming_its_two_blockers(self) -> None:
-        with untouched():
-            code, events, log = self.set_mode("only")
-        self.assertEqual((code, events), (1, []))
-        self.assertIn("receipt keys from one target per address", log)
-        self.assertIn("no region can be tested through the balancer before it takes balancer traffic", log)
-
-    def test_only_with_the_explicit_override_is_held_to_everything_mixed_is(self) -> None:
-        code, events, _ = self.set_mode("only", override_only=True)
+    def test_only_is_held_to_everything_mixed_is_and_needs_no_override(self) -> None:
+        # The refusal of `only` (and the flag that overrode it) is gone: `only`
+        # earns the setting by the checks `mixed` does, and nothing more.
+        fake = Balancer()
+        fake.capacities.update({"us-central1": 0.0, "us-east4": 1.0})
+        code, events, _ = self.set_mode("only", fake=fake, drains={"us-east4": "operator"})
         self.assertEqual(code, 0)
-        self.assertEqual(events[-1], ("txt", ['"v3;balancer=only"']))
-        code, events, _ = self.set_mode("only", override_only=True, eligible=False)
+        self.assertEqual(events, [
+            ("assess", "only", {"us-central1": 1.0, "us-east4": 0.0, "europe-west4": 1.0}),
+            ("txt", ['"v3;balancer=only;us-east4=operator"']),
+        ])
+        code, events, log = self.set_mode("only", eligible=False)
+        self.assertEqual(code, 1)
+        self.assertEqual([event[0] for event in events], ["assess"])
+        self.assertIn("balancer setting unchanged (off)", log)
+        code, events, log = self.set_mode("only", later_drains={"us-east4": "rollout:7"})
         self.assertEqual(code, 1)
         self.assertFalse([event for event in events if event[0] == "txt"])
-        liveness = Balancer()
-        liveness.readiness = False
-        code, events, log = self.set_mode("only", override_only=True, fake=liveness)
-        self.assertEqual((code, events), (1, []))
-        self.assertIn("not the gateway's readiness answer", log)
+        self.assertIn("persistent drains changed", log)
 
     def test_mixed_normalizes_capacities_verifies_and_then_writes(self) -> None:
         fake = Balancer()
@@ -1707,13 +1997,14 @@ class SetModeTests(unittest.TestCase):
                 "templates": unpinned},
             "us-east4: no instance template was found": {"templates": {"us-east4": []}},
         }
-        for message, kwargs in cases.items():
-            with self.subTest(message=message):
-                code, events, log = self.set_mode("mixed", **kwargs)
-                self.assertEqual((code, events), (1, []))
-                self.assertIn(message, log)
-                self.assertIn("nothing was changed", log)
-                self.assertFalse([call for call in self.fake.calls if call[0] == "set_capacity"])
+        for target in ("mixed", "only"):
+            for message, kwargs in cases.items():
+                with self.subTest(target=target, message=message):
+                    code, events, log = self.set_mode(target, **kwargs)
+                    self.assertEqual((code, events), (1, []))
+                    self.assertIn(message, log)
+                    self.assertIn("nothing was changed", log)
+                    self.assertFalse([call for call in self.fake.calls if call[0] == "set_capacity"])
 
     def test_a_balancer_that_is_not_publishable_now_leaves_the_setting_alone(self) -> None:
         code, events, log = self.set_mode("mixed", eligible=False)
@@ -1785,19 +2076,20 @@ class CommandLineTests(unittest.TestCase):
             "--set-balancer-mode", "off", reconcile_singleflight=lease,
             set_balancer_mode={"return_value": 0})
         self.assertEqual(code, 0)
-        mocks["set_balancer_mode"].assert_called_once_with("off", override_only=False)
+        mocks["set_balancer_mode"].assert_called_once_with("off")
         code, _, _, mocks = self.run_main(
-            "--set-balancer-mode=only", "--override-only-blockers", reconcile_singleflight=lease,
+            "--set-balancer-mode=only", reconcile_singleflight=lease,
             set_balancer_mode={"return_value": 1})
         self.assertEqual(code, 1)
-        mocks["set_balancer_mode"].assert_called_once_with("only", override_only=True)
+        mocks["set_balancer_mode"].assert_called_once_with("only")
         code, _, _, _ = self.run_main("--balancer-status", reconcile_singleflight=lease,
                                       report_balancer_status={"return_value": 1})
         self.assertEqual(code, 1)
 
-    def test_the_override_belongs_to_only_and_the_setting_to_the_three_values(self) -> None:
-        for arguments in (("--set-balancer-mode", "mixed", "--override-only-blockers"),
-                          ("--override-only-blockers",), ("--set-balancer-mode", "on"),
+    def test_the_setting_takes_the_three_values_and_the_old_override_is_gone(self) -> None:
+        override = "--override-" + "only-blockers"  # spelled in two parts: see WiringTests
+        for arguments in (("--set-balancer-mode", "only", override),
+                          (override,), ("--set-balancer-mode", "on"),
                           ("--set-balancer-mode", "mixed", "--apply"),
                           ("--balancer-mode", "--balancer-status")):
             with mock.patch.object(sys, "argv", [str(base.SCRIPT), *arguments]), \
@@ -2053,19 +2345,16 @@ class WiringTests(unittest.TestCase):
                       scheduled)
         self.assertNotIn("continue-on-error", scheduled)
 
-    def test_the_mode_workflow_cannot_set_only_and_cannot_run_beside_a_rollout(self) -> None:
+    def test_the_mode_workflow_sets_every_value_alike_and_cannot_run_beside_a_rollout(self) -> None:
         mode = self.workflow("set-gateway-balancer-mode.yml")
         self.assertIn("concurrency:\n  group: deploy-enclave-gcp\n  cancel-in-progress: false\n", mode)
         self.assertIn('        options: ["off", "mixed", "only"]\n', mode)
-        refuse = mode.index("      - name: Refuse only\n        if: ${{ inputs.mode == 'only' }}\n")
-        block = mode[refuse:mode.index("\n\n", refuse)]
-        self.assertIn("          exit 1", block)
-        self.assertIn("receipt keys from one target per address", block)
-        self.assertIn("no region can be tested through the balancer", block)
-        # Before any identity is taken, and nothing can skip or soften it.
-        self.assertLess(refuse, mode.index("Authenticate to GCP via WIF"))
+        # `only` takes the path `mixed` does: no step of its own, no condition
+        # on it but the revert's (which skips `off`), and no override.
+        self.assertNotIn("Refuse only", mode)
+        self.assertNotIn("inputs.mode == 'only'", mode)
+        self.assertNotIn("inputs.mode == 'mixed'", mode)
         self.assertNotIn("continue-on-error", mode)
-        # The override that the flag would need is never passed.
         self.assertNotIn("override", mode)
         self.assertEqual(mode.count('--set-balancer-mode "${MODE}"'), 1)
         self.assertEqual(mode.count("reconcile-enclave-dns.py --set-balancer-mode off"), 1)
@@ -2081,10 +2370,10 @@ class WiringTests(unittest.TestCase):
         # the job's limit cannot end the run before that last step has run.
         steps = re.findall(r"^      - (?:name|uses): .*\n(?:(?!      - )(?:.*\n))*", mode, re.MULTILINE)
         limits = [re.findall(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE) for step in steps]
-        self.assertEqual(len(steps), 10)
+        self.assertEqual(len(steps), 9)
         self.assertTrue(all(len(limit) == 1 for limit in limits), limits)
         total = sum(int(limit[0]) for limit in limits)
-        self.assertEqual(total, 41)
+        self.assertEqual(total, 40)
         job_limit = re.findall(r"^    timeout-minutes: (\d+)$", mode, re.MULTILINE)
         self.assertEqual(len(job_limit), 1)
         self.assertGreater(int(job_limit[0]), total)
@@ -2093,14 +2382,18 @@ class WiringTests(unittest.TestCase):
                      "QUILL_API_HOST: api.trustedrouter.com", "QUILL_DNS_ZONE: trustedrouter-com"):
             self.assertIn(line, mode)
 
-    def test_no_workflow_or_tool_spells_the_override_but_the_reconciler_and_its_docs(self) -> None:
+    def test_no_workflow_or_tool_spells_the_old_override(self) -> None:
+        # The flag that overrode the refusal of `only` went with it. Nothing
+        # may pass it, and nothing may bring the refusal back by its name.
+        override = "--override-" + "only-blockers"
         spelled = sorted(
             str(path.relative_to(ROOT))
-            for folder in (".github", "tools") for path in (ROOT / folder).rglob("*")
-            if path.is_file() and path.suffix in {".yml", ".sh", ".py"}
-            and "testdata" not in path.parts and "--override-only-blockers" in path.read_text(errors="replace"))
-        self.assertEqual(spelled, ["tools/check_balancer_mutations.py", "tools/reconcile-enclave-dns.py",
-                                   "tools/test_reconcile_balancer.py"])
+            for folder in (".github", "tools", "docs") for path in (ROOT / folder).rglob("*")
+            if path.is_file() and path.suffix in {".yml", ".sh", ".py", ".md"}
+            and "testdata" not in path.parts
+            and (override in path.read_text(errors="replace")
+                 or "ONLY_" + "BLOCKERS" in path.read_text(errors="replace")))
+        self.assertEqual(spelled, [])
 
 
 if __name__ == "__main__":

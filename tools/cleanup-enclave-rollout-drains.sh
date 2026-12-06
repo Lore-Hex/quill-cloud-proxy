@@ -141,13 +141,17 @@ done <<<"${drains}"
 
 # Reconcile even when no rollout drain was clearable: this makes the finalizer
 # a last fail-closed check that persisted drain state and canonical DNS agree.
+# A pass whose one failure is the gateway membership records is a warning
+# (enclave-rollout-drain-lib.sh, reconcile_dns_pass); any other fails this.
+# shellcheck source=tools/enclave-rollout-drain-lib.sh
+source tools/enclave-rollout-drain-lib.sh
 if ! QUILL_RECONCILE_APPLY=1 \
     QUILL_API_HOST="${QUILL_API_HOST:-api.trustedrouter.com}" \
     QUILL_DNS_ZONE="${QUILL_DNS_ZONE:-trustedrouter-com}" \
     QUILL_PUBLISH_REGIONAL=1 \
     QUILL_REGIONAL_ZONE="${QUILL_REGIONAL_ZONE:-quillrouter-com}" \
     QUILL_REGIONAL_SUFFIX="${QUILL_REGIONAL_SUFFIX:-quillrouter.com}" \
-      uv run --script tools/reconcile-enclave-dns.py --apply; then
+      reconcile_dns_pass; then
   echo "::error::failed to apply canonical DNS after rollout-drain cleanup"
   cleanup_failed=1
 fi

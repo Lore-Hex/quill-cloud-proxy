@@ -5,7 +5,13 @@
 #          always have. Never refused.
 #   mixed  the balancer's address beside them. Refused unless the reconciler's
 #          own preflight passes (below).
-#   only   REFUSED here. See the first step.
+#   only   the balancer's address alone, for the canonical name and the names
+#          derived from it. Held to exactly what `mixed` is held to. The
+#          policy names (confidential, trusted, NYTE confidential) keep
+#          instance addresses in every setting. Until a follow-up change, the
+#          Route 53 backup names copy the canonical record, so under `only`
+#          they hold the balancer's address too (docs/runbooks/
+#          gateway-balancer.md, "Interim, until the follow-up change").
 #
 # The way BACK does not need this workflow, and must not wait for it: it shares
 # the deploy's concurrency group, so behind a rollout it queues for hours.
@@ -16,8 +22,9 @@
 # stockout relief or the scheduled DNS workflow is touching the same groups
 # and records.
 #
-# What `mixed` needs before the reconciler will write it (it checks all of
-# this itself, and leaves the setting as it was if any of it fails):
+# What `mixed` and `only` need before the reconciler will write either (it
+# checks all of this itself, and leaves the setting as it was if any of it
+# fails):
 #   - no rollout drain is set;
 #   - quill-router's Terraform leaves the balancer's backends alone (the
 #     backend service's description carries the marker that change adds);
@@ -43,7 +50,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "off (instance addresses), mixed (the balancer beside them), only (refused)"
+        description: "off (instance addresses), mixed (the balancer beside them), only (the balancer alone)"
         required: true
         type: choice
         options: ["off", "mixed", "only"]
@@ -68,20 +75,11 @@ env:
 jobs:
   set-mode:
     runs-on: ubuntu-latest
-    # More than the steps' own limits added up (41), so that this limit can
+    # More than the steps' own limits added up (40), so that this limit can
     # never cut the run before the last step, which is the one that sets `off`
     # again, has had its turn. tools/test_reconcile_balancer.py adds them up.
     timeout-minutes: 45
     steps:
-      # Before anything authenticates. Nothing in this repository may set
-      # `only` yet; lifting this is a reviewed change, not an input.
-      - name: Refuse only
-        if: ${{ inputs.mode == 'only' }}
-        timeout-minutes: 1
-        run: |
-          echo "::error::only is refused. Two things have to change first: (1) the control plane collects receipt keys from one target per address of the canonical name, so with the balancer's address alone it would collect one instance's key per run; (2) no region can be tested through the balancer before it takes balancer traffic. See docs/runbooks/gateway-balancer.md."
-          exit 1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 2
       - name: Authenticate to GCP via WIF
@@ -116,9 +114,21 @@ jobs:
           QUILL_PUBLISH_REGIONAL: "1"
           QUILL_REGIONAL_ZONE: quillrouter-com
           QUILL_REGIONAL_SUFFIX: quillrouter.com
+        # A pass whose one failure is the gateway membership records is a
+        # warning, except when entering `only`: the canonical name is then
+        # the balancer's address alone, and those records are the one place
+        # the attested gateways are published together. So that pass is
+        # strict (--strict-membership, from the shared library): any
+        # membership record it could not reconcile fails it, whatever the
+        # record's marker's age, and the step fails after the copy and the
+        # step below sets `off` again.
         run: |
           source tools/enclave-rollout-drain-lib.sh
-          reconcile_and_copy_backup_dns
+          if [ "${MODE}" = "only" ]; then
+            reconcile_and_copy_backup_dns --fail-on-membership
+          else
+            reconcile_and_copy_backup_dns
+          fi
 
       # The scheduled job is the writer that runs every two minutes from its
       # own image. It must be reading the new setting, or the two writers
