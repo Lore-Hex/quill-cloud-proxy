@@ -207,7 +207,6 @@ UV_STUB = r'''#!/bin/bash
 echo "uv $*" >> "${COMMAND_LOG}"
 case "$*" in
   *--list-drain-regions*) [ -z "${DRAIN_LIST_FIXTURE:-}" ] || cat "${DRAIN_LIST_FIXTURE}" ;;
-  *" --check-dark-path "*) exit "${DARK_PATH_STATUS:-0}" ;;
   *" --apply") exit "${RECONCILE_STATUS:-0}" ;;
 esac
 exit 0
@@ -428,23 +427,18 @@ STATE_FOR = {
 # intended change to a rollout command sequence, and only on creation.
 SUSPEND = DESCRIBE_GROUP.format(mig=MIG, region=REGION)
 PRIMARY = DESCRIBE_GROUP.format(mig="quill-enclave-mig-us", region="us-central1")
-# The rollout gate before every clear of a drain: the region through its own
-# test listener (tools/reconcile-enclave-dns.py --check-dark-path), which with
-# the setting off reads the drain record and checks nothing.
-DARK_PATH = "uv run --script tools/reconcile-enclave-dns.py --check-dark-path {region}"
 ADDED_READS = {
-    "secondary-promoted": [SUSPEND, SUSPEND, DARK_PATH.format(region=REGION)],
-    "secondary-first-deployment": [SUSPEND, DARK_PATH.format(region=REGION)],
+    "secondary-promoted": [SUSPEND, SUSPEND],
+    "secondary-first-deployment": [SUSPEND],
     "secondary-gate-fails-and-recovers": [SUSPEND],
-    "recovery-to-active": [SUSPEND, SUSPEND, DARK_PATH.format(region=REGION)],
+    "recovery-to-active": [SUSPEND, SUSPEND],
     "recovery-to-operator-drain": [SUSPEND, SUSPEND],
-    "drain-cleanup": [PRIMARY, SUSPEND, DARK_PATH.format(region="us-central1"),
-                      DARK_PATH.format(region=REGION)],
+    "drain-cleanup": [PRIMARY, SUSPEND],
     "deploy-update": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR],
     "deploy-update-and-resize": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR],
     "deploy-create": [LIST_GROUP],
     "primary-drain-step": [PRIMARY],
-    "primary-restore-step": [PRIMARY, DARK_PATH.format(region="us-central1")],
+    "primary-restore-step": [PRIMARY],
     "primary-restore-step-operator-drain": [PRIMARY],
 }
 NAMED_PORT_ON_CREATE = [
@@ -567,8 +561,6 @@ class OffIsToday(unittest.TestCase):
                 'bash tools/gcp-mig-autoscaler.sh resume us-central1 quill-enclave-mig-us || echo "::warning::'
                 'us-central1: promoted, but the autoscaler of quill-enclave-mig-us could not be resumed"\n'),
         }
-        # The rollout gate before the clear, in the clear's branch only.
-        gate = "  check_dark_path_before_clear us-central1\n"
         # The reconcile pass and the Route 53 copy, two lines in each of these
         # steps, became one call of the shared function
         # (tools/enclave-rollout-drain-lib.sh): the same two commands after a
@@ -589,11 +581,6 @@ class OffIsToday(unittest.TestCase):
             if line is not None:
                 self.assertEqual(step["run"].count(line), 1, step["name"])
                 step["run"] = step["run"].replace(line, "")
-            if step.get("name") == RESTORE_STEP:
-                self.assertEqual(step["run"].count(gate), 1)
-                self.assertIn(gate + "  uv run --script tools/reconcile-enclave-dns.py \\\n"
-                              "    --clear-drain-region us-central1\n", step["run"])
-                step["run"] = step["run"].replace(gate, "")
             swap = replaced.pop(step.get("name"), None)
             if swap is not None:
                 self.assertEqual(step["run"].count(swap[0]), 1, step["name"])
@@ -940,64 +927,6 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
                            if line.startswith("prune-") or line in changes(commands))
         self.assertLess(commands.index(LIST_GROUP), first_effect)
         self.assertLess(commands.index(READ_SETTING), first_effect)
-
-
-class DarkPathGate(unittest.TestCase):
-    """Right before every clear of a drain, the region is checked through its
-    own test listener (tools/reconcile-enclave-dns.py --check-dark-path, whose
-    logic tools/test_reconcile_balancer.py tests in DarkPathTests). A check
-    that fails keeps the drain: no clear, and the step or script fails."""
-
-    CLEARS = {
-        "secondary-promoted": [REGION],
-        "secondary-first-deployment": [REGION],
-        "recovery-to-active": [REGION],
-        "drain-cleanup": ["us-central1", REGION],
-        "primary-restore-step": ["us-central1"],
-    }
-    FAILING = {
-        "secondary-promoted": lambda h: roll_secondary(h, DARK_PATH_STATUS="1"),
-        "secondary-first-deployment": lambda h: roll_secondary(h, previous="", DARK_PATH_STATUS="1"),
-        "recovery-to-active": lambda h: recover(h, DARK_PATH_STATUS="1"),
-        "drain-cleanup": lambda h: cleanup(h, DARK_PATH_STATUS="1"),
-        "primary-restore-step": lambda h: primary_step(
-            h, RESTORE_STEP, PREV_DRAIN_STATE="active", PREV_DRAIN_ORIGIN="none", DARK_PATH_STATUS="1"),
-    }
-
-    def test_the_check_comes_right_before_every_clear(self) -> None:
-        for name, regions in self.CLEARS.items():
-            with self.subTest(scenario=name):
-                harness, result = run_scenario(name, test=self)
-                self.assertEqual(result.returncode, int((FIXTURES / f"{name}.exit").read_text()),
-                                 result.stderr[-2000:])
-                commands = harness.commands()
-                clears = [i for i, line in enumerate(commands) if " --clear-drain-region " in line]
-                self.assertEqual([commands[i].rsplit(" ", 1)[1] for i in clears], regions)
-                for index, region in zip(clears, regions):
-                    self.assertEqual(commands[index - 1], DARK_PATH.format(region=region))
-
-    def test_a_check_that_fails_keeps_the_drain(self) -> None:
-        for name, scenario in self.FAILING.items():
-            with self.subTest(scenario=name):
-                harness = Harness(self, autoscaler="OFF", **STATE_FOR.get(name, {}))
-                result = scenario(harness)
-                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
-                commands = harness.commands()
-                self.assertIn(DARK_PATH.format(region=self.CLEARS[name][0]), commands)
-                self.assertFalse([line for line in commands if " --clear-drain-region " in line], commands)
-                # A region that stays drained keeps its autoscaler suspended.
-                self.assertFalse([line for line in commands if "--mode=only-scale-out" in line], commands)
-        # The cleanup goes on to the next region, and still ends with its pass.
-        harness = Harness(self, **STATE_FOR["drain-cleanup"])
-        result = cleanup(harness, DARK_PATH_STATUS="1")
-        commands = harness.commands()
-        self.assertIn(DARK_PATH.format(region=REGION), commands)
-        self.assertEqual(commands[-1], RECONCILE)
-        self.assertIn("us-central1 failed its check through its test listener; keeping its drain", result.stdout)
-        # A secondary region that fails it is recovered, as for any failed step.
-        harness = Harness(self)
-        roll_secondary(harness, DARK_PATH_STATUS="1")
-        self.assertTrue([line for line in harness.commands() if line.startswith("bash tools/recover-gcp-region.sh")])
 
 
 class InstanceRedistribution(unittest.TestCase):

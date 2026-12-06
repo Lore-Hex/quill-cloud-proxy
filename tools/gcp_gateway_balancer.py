@@ -12,8 +12,7 @@ reconcile pass.
 
 This module holds every read of the balancer (its health check included), the
 one read of the gateway groups a pass needs beside it (which instances a group is removing), the two
-probes of its path, the read of each region's test listener (the rollout's
-dark-path check), and the one change the tooling makes to it (a backend's
+probes of its path, and the one change the tooling makes to it (a backend's
 capacity). Standard library only: the reconciler's image carries it
 (tools/Dockerfile.reconciler).
 
@@ -35,6 +34,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -176,46 +176,6 @@ def gcloud_json(args: list[str], *, attempts: int = READ_ATTEMPTS) -> object:
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
 
-def describe_or_none(args: list[str], resource: str, *, attempts: int = READ_ATTEMPTS) -> dict | None:
-    """One gcloud describe of the global resource `resource` (for example
-    `forwardingRules/<name>`): its JSON, or None when gcloud says it does not
-    exist.
-
-    Only that answer is absence: a failing exit status with gcloud's own
-    not-found line for exactly this resource in this project. Anything else
-    that fails (a permission refusal, a quota, a timeout, an answer that is
-    not a JSON object) raises Unreadable after the retries, as gcloud_json
-    does. A filtered list cannot be used for this: with gcloud's default
-    handling of partial errors it can exit 0 with an empty answer and the
-    refusal only on standard error, which would read as "absent".
-    """
-    command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
-    described = "gcloud " + " ".join(args[:3])
-    not_found = f"The resource 'projects/{PROJECT}/global/{resource}' was not found"
-    last = "no attempt was made"
-    for attempt in range(1, attempts + 1):
-        try:
-            result = _run(command, READ_TIMEOUT_SECONDS)
-        except (OSError, subprocess.SubprocessError) as exc:
-            last = type(exc).__name__
-        else:
-            if result.returncode != 0:
-                if not_found in (result.stderr or ""):
-                    return None
-                last = f"exit status {result.returncode}"
-            else:
-                try:
-                    answer = json.loads(result.stdout or "null")
-                except ValueError:
-                    answer = None
-                if isinstance(answer, dict):
-                    return answer
-                last = "the answer was not a JSON object"
-        if attempt < attempts:
-            _sleep(float(attempt))
-    raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
-
-
 # The setting -------------------------------------------------------------
 
 
@@ -287,6 +247,8 @@ def current_mode() -> str:
 
 MEMBERSHIP_VERSION = 1
 MEMBERSHIP_MAX_AGE_SECONDS = 600.0
+# Some hundreds of addresses at most; anything larger is not one.
+MEMBERSHIP_MAX_BYTES = 65536
 
 
 class Membership(NamedTuple):
@@ -321,11 +283,18 @@ def write_membership(addresses: Iterable[str], drained: Iterable[str], *, now: f
         "drained": sorted(drained),
         "addresses": sorted(addresses),
     }
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
-        json.dump(document, handle)
-    os.replace(temporary, path)
+    # A new file of this process's own (mkstemp: created exclusively, mode
+    # 0600, never through a link someone left), renamed over the old one.
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def read_membership(*, now: float | None = None) -> Membership:
@@ -337,12 +306,22 @@ def read_membership(*, now: float | None = None) -> Membership:
         raise ValueError("no membership file is configured (QUILL_MEMBERSHIP_FILE, or RUNNER_TEMP in a "
                          "workflow run)")
     try:
-        if stat.S_ISLNK(os.lstat(path).st_mode):
+        found = os.lstat(path)
+        if stat.S_ISLNK(found.st_mode):
             raise ValueError("the attested membership file is a link")
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(descriptor, encoding="utf-8") as handle:
+        # Before it is opened: a pipe or a device would block the read or
+        # never end it.
+        if not stat.S_ISREG(found.st_mode):
+            raise ValueError("the attested membership file is not a plain file")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as handle:
             status = os.fstat(handle.fileno())
-            text = handle.read()
+            if not stat.S_ISREG(status.st_mode):
+                raise ValueError("the attested membership file is not a plain file")
+            raw = handle.read(MEMBERSHIP_MAX_BYTES + 1)
+        if len(raw) > MEMBERSHIP_MAX_BYTES:
+            raise ValueError(f"the attested membership is larger than {MEMBERSHIP_MAX_BYTES} bytes")
+        text = raw.decode("utf-8")
     except FileNotFoundError:
         raise ValueError("no reconcile pass in this job handed over its attested membership "
                          "(it failed, stopped below the floor, ran with the setting off, or did "
@@ -356,7 +335,8 @@ def read_membership(*, now: float | None = None) -> Membership:
         document = json.loads(text)
     except ValueError:
         raise ValueError("the attested membership is not JSON") from None
-    if not isinstance(document, dict) or document.get("version") != MEMBERSHIP_VERSION:
+    version = document.get("version") if isinstance(document, dict) else None
+    if isinstance(version, bool) or version != MEMBERSHIP_VERSION:
         raise ValueError("the attested membership is not of a version this reads")
     written = document.get("written_at")
     if isinstance(written, bool) or not isinstance(written, (int, float)):
@@ -558,91 +538,6 @@ def instances_leaving(groups: dict[str, str]) -> set[str]:
             if action in LEAVING_ACTIONS:
                 leaving.add(named.group("name"))
     return leaving
-
-
-# A test listener per gateway region (quill-router): a global forwarding rule
-# and a global address, both named TEST_LISTENER_PREFIX + the region's key,
-# leading through a target TCP proxy to a backend service that holds only
-# that region's group. No API name resolves to it.
-TEST_LISTENER_PREFIX = "tr-gateway-test-"
-GROUP_PREFIX = "quill-enclave-mig-"
-# The port both checks through a test listener connect to (spoof_handshake,
-# and the verifier's default).
-TLS_PORT = 443
-_TCP_PROXY_URL = re.compile(r"/global/targetTcpProxies/(?P<name>" + _NAME + r")$")
-_SERVICE_URL = re.compile(r"/global/backendServices/(?P<name>" + _NAME + r")$")
-
-
-def dark_listener_name(group: str) -> str:
-    """`tr-gateway-test-<key>` for a gateway group `quill-enclave-mig-<key>`."""
-    key = group[len(GROUP_PREFIX):] if group.startswith(GROUP_PREFIX) else ""
-    if not re.fullmatch(_NAME, TEST_LISTENER_PREFIX + key) or not key:
-        raise Refused(f"cannot name the test listener of {group}")
-    return TEST_LISTENER_PREFIX + key
-
-
-def _covers_port(port_range: object, port: int) -> bool:
-    """Does a forwarding rule's `portRange` ("443-443", or "443") include `port`?"""
-    if not isinstance(port_range, str):
-        return False
-    low, _, high = port_range.partition("-")
-    try:
-        return int(low) <= port <= int(high or low)
-    except ValueError:
-        return False
-
-
-def dark_listener(region: str, group: str) -> str | None:
-    """The address of `region`'s test listener, or None if it does not exist yet.
-
-    Read by name, never configured: the forwarding rule `tr-gateway-test-<key>`
-    must be TCP on a port range that includes TLS_PORT (the port both checks
-    use), sit on the global address of the same name, and lead, through a
-    target TCP proxy that writes the PROXY line, to a backend service whose
-    only backend is `group` in `region`. Anything else raises Refused, and
-    what cannot be read raises Unreadable: a check through a listener that may
-    lead elsewhere proves nothing about the region. None only when gcloud
-    says the forwarding rule does not exist (describe_or_none). Never print
-    the result.
-    """
-    name = dark_listener_name(group)
-    rule = describe_or_none(["compute", "forwarding-rules", "describe", name, "--global"],
-                            f"forwardingRules/{name}")
-    if rule is None:
-        return None
-    if rule.get("name") != name:
-        raise Unreadable(f"forwarding rule {name} could not be read")
-    if rule.get("IPProtocol") != "TCP" or not _covers_port(rule.get("portRange"), TLS_PORT):
-        raise Refused(f"forwarding rule {name} does not listen on TCP port {TLS_PORT}")
-    described = gcloud_json(["compute", "addresses", "describe", name, "--global"])
-    address_value = _ipv4(described.get("address") if isinstance(described, dict) else None,
-                          f"address resource {name}")
-    if rule.get("IPAddress") != address_value:
-        raise Refused(f"forwarding rule {name} is not on the address {name}")
-    target = rule.get("target")
-    proxy_match = _TCP_PROXY_URL.search(target) if isinstance(target, str) else None
-    if proxy_match is None:
-        raise Refused(f"forwarding rule {name} does not lead to a target TCP proxy")
-    proxy_name = proxy_match.group("name")
-    proxy = gcloud_json(["compute", "target-tcp-proxies", "describe", proxy_name, "--global"])
-    if not isinstance(proxy, dict) or proxy.get("name") != proxy_name:
-        raise Unreadable(f"target TCP proxy {proxy_name} could not be read")
-    if proxy.get("proxyHeader") != WRITES_THE_LINE:
-        raise Refused(f"target TCP proxy {proxy_name} does not write the PROXY line")
-    service_url = proxy.get("service")
-    service_match = _SERVICE_URL.search(service_url) if isinstance(service_url, str) else None
-    if service_match is None:
-        raise Refused(f"target TCP proxy {proxy_name} does not front a global backend service")
-    service_name = service_match.group("name")
-    if service_name == BACKEND_SERVICE:
-        raise Refused(f"test listener {name} leads to the balancer's own backend service")
-    service = gcloud_json(["compute", "backend-services", "describe", service_name, "--global"])
-    if not isinstance(service, dict) or service.get("name") != service_name:
-        raise Unreadable(f"backend service {service_name} could not be read")
-    held = [(backend.region, backend.group) for backend in backends(service)]
-    if held != [(region, group)]:
-        raise Refused(f"backend service {service_name} does not hold {group} in {region} alone")
-    return address_value
 
 
 def require_proxies_write_the_line() -> None:

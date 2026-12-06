@@ -584,9 +584,15 @@ class RecoveryLockTests(unittest.TestCase):
         recovery = (ROOT / "tools/recover-gcp-region.sh").read_text()
         self.assertIn("with_wave_dns_lock update_drain_unlocked", recovery)
         self.assertIn("with_wave_dns_lock reconcile_gcp_dns_unlocked", recovery)
-        self.assertIn("with_wave_dns_lock python3 tools/sync-route53-api-aliases.py --apply", recovery)
+        # A pass and the copy after it hold the lock together (one handover
+        # file serves the whole wave), and so do the pass and the withdrawal
+        # on the way out of a failed recovery.
+        self.assertIn('with_wave_dns_lock reconcile_gcp_dns_and_sync_backup_dns_unlocked "$@"', recovery)
+        self.assertIn("with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true", recovery)
         body = recovery[recovery.index("trap on_exit EXIT"):]
-        for unlocked in ("update_drain_unlocked", "reconcile_gcp_dns_unlocked"):
+        for unlocked in ("update_drain_unlocked", "reconcile_gcp_dns_unlocked",
+                         "reconcile_gcp_dns_and_sync_backup_dns_unlocked",
+                         "python3 tools/sync-route53-api-aliases.py"):
             self.assertNotIn(unlocked, body)
 
 

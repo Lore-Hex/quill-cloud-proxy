@@ -660,14 +660,35 @@ class WithdrawnTests(unittest.TestCase):
         self.assertNotIn(ADDRESS, result.log)
 
     def test_below_the_floor_the_emergency_takes_the_address_out_too(self) -> None:
+        # The pass still fails (the floor), with the emergency's own status,
+        # and its lease is released as failed (into the failure cooldown).
+        for mode in ("mixed", "only"):
+            with self.subTest(mode=mode):
+                fake = Balancer()
+                fake.spoof = True
+                result = run_pass(mode, fake, unhealthy=(EAST,), lease=True,
+                                  initial_dns=self.published(CENTRAL, EAST, ADDRESS))
+                self.assertEqual(result.code, reconciler.BALANCER_EMERGENCY_STATUS)
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertIn("reconcile: EMERGENCY gateway path check failed (B7)", result.log)
+                self.assertIn("[FAIL] only 1 healthy (< MIN_HEALTHY=2); the last-good record is left in "
+                              "place, and the B7 emergency stands", result.log)
+                self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST]))
+                self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, EAST]))
+
+    def test_below_the_floor_only_in_the_emergency_reports_the_balancer_alone(self) -> None:
+        # `only` keeps the balancer alone below the floor as a decision, but
+        # not in the B7 emergency: then it is kept as `mixed` keeps it, and
+        # that is an error.
         fake = Balancer()
         fake.spoof = True
-        result = run_pass("mixed", fake, unhealthy=(EAST,),
-                          initial_dns=self.published(CENTRAL, EAST, ADDRESS))
-        self.assertIn("refusing to shrink DNS", str(result.code))
-        self.assertIn("reconcile: EMERGENCY gateway path check failed (B7)", result.log)
-        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST]))
-        self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, EAST]))
+        result = run_pass("only", fake, unhealthy=(EAST,), initial_dns=self.published(ADDRESS))
+        self.assertEqual(result.code, reconciler.BALANCER_EMERGENCY_STATUS)
+        self.assertEqual(result.writes, {})
+        self.assertNotIn("setting only: the canonical records are left as they are", result.log)
+        self.assertIn(f"ERROR: reconcile: floor: canonical {CANONICAL} is the balancer's address alone "
+                      "(setting only), and fewer than 2 instances attest", result.log)
+        self.assertNotIn(ADDRESS, result.log)
 
     def test_below_the_floor_records_without_the_address_are_left_alone(self) -> None:
         for initial in (self.published(CENTRAL, EAST), {}):
@@ -902,7 +923,6 @@ class MembershipHandoverTests(unittest.TestCase):
             # `off` never publishes the balancer alone, and knows no leaving instance.
             "off": lambda: base.run_reconcile(pending=frozenset(), handed_over=self.STALE),
             "below the floor": lambda: run_pass("only", Balancer(), unhealthy=(EAST,), handed_over=self.STALE),
-            "a dry run": lambda: run_pass("only", Balancer(), apply=False, handed_over=self.STALE),
             "a setting changed during the pass": lambda: run_pass(
                 "mixed", Balancer(), later_mode="off", lease=True, handed_over=self.STALE),
             "a drain set before the canonical write": lambda: run_pass(
@@ -918,6 +938,22 @@ class MembershipHandoverTests(unittest.TestCase):
                     # Nor does it say anything of one: `off` is the pass
                     # from before the balancer, not one that held it back.
                     self.assertNotIn("attested membership", result.log)
+
+    def test_a_dry_run_leaves_the_file_as_it_is(self) -> None:
+        # A dry run changes nothing: it neither writes a membership nor
+        # removes one.
+        result = run_pass("only", Balancer(), apply=False, handed_over=self.STALE)
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(result.membership, json.loads(self.STALE))
+
+    def test_a_file_that_cannot_be_removed_is_an_error_and_the_pass_goes_on(self) -> None:
+        with mock.patch.object(balancer, "clear_membership", side_effect=IsADirectoryError(21, "a directory")):
+            result = run_pass("only", Balancer())
+        self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+        self.assertIn("ERROR: reconcile: the attested membership an earlier pass handed over could not be "
+                      "removed (IsADirectoryError)", result.log)
+        # The write that follows still replaces it.
+        self.assert_handed_over(result, sorted([CENTRAL, EAST]), [])
 
     def test_nothing_is_handed_over_unless_no_instance_in_it_can_be_leaving(self) -> None:
         # A group that cannot be read leaves nothing out of the names, as
@@ -2057,124 +2093,6 @@ class SetModeTests(unittest.TestCase):
                 [balancer.Backend("us-east4", "some-group", 1.0)])[0])
 
 
-class DarkPathTests(unittest.TestCase):
-    """--check-dark-path: the rollout gate right before a region's drain is
-    cleared. Through the region's own test listener (quill-router's
-    `tr-gateway-test-<key>`), the caller's-line probe and attestation for the
-    canonical name with the exporter binding required. A missing listener
-    warns and passes; any check that fails, or a listener that cannot be
-    used, fails. Everything outside the reconciler is a fake."""
-
-    TEST_IP = "198.51.100.77"
-    DIGEST = "sha256:" + "c" * 64
-
-    def check(self, region: str = "us-east4", *, mode: str = "only", listener: object = TEST_IP,
-              spoof: bool = False, attests: bool = True, capable: object = None,
-              excluded: frozenset[str] = frozenset(), attest_log: str | None = None, held: object = ()):
-        calls: list[tuple] = []
-
-        def dark_listener(region_: str, group: str) -> str | None:
-            calls.append(("listener", region_, group))
-            if isinstance(listener, Exception):
-                raise listener
-            return listener  # type: ignore[return-value]
-
-        def spoof_handshake(target: str, host: str) -> bool:
-            calls.append(("spoof", target, host))
-            return spoof
-
-        def attest(target: str, digests: str, **kwargs: object) -> bool:
-            calls.append(("attest", target, digests, kwargs))
-            if attest_log:
-                reconciler.log(attest_log)
-            return attests
-
-        with mock.patch.object(reconciler, "persistent_drains", return_value={}), \
-                mock.patch.object(reconciler, "observed_balancer_mode", return_value=mode), \
-                mock.patch.object(reconciler, "canonical_excluded_regions", return_value=set(excluded)), \
-                mock.patch.object(reconciler, "trust_digests", return_value=[self.DIGEST]), \
-                mock.patch.object(reconciler, "recent_release_digests", return_value=[]), \
-                mock.patch.object(reconciler, "attest", side_effect=attest), \
-                mock.patch.object(reconciler, "_TEST_LISTENER_ADDRESS", None), \
-                mock.patch.object(balancer, "dark_listener", side_effect=dark_listener), \
-                mock.patch.object(balancer, "spoof_handshake", side_effect=spoof_handshake), \
-                mock.patch.object(balancer, "capable_digests",
-                                  return_value={self.DIGEST} if capable is None else capable), \
-                mock.patch.object(reconciler, "records_holding_the_balancer",
-                                  return_value=None if isinstance(held, Exception) else list(held),
-                                  side_effect=held if isinstance(held, Exception) else None), \
-                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), \
-                contextlib.redirect_stderr(io.StringIO()) as log:
-            code = reconciler.check_dark_path(region)
-        return code, calls, log.getvalue()
-
-    def test_a_region_that_passes_both_checks_through_its_listener_passes(self) -> None:
-        for mode in ("mixed", "only"):
-            with self.subTest(mode=mode):
-                code, calls, log = self.check(mode=mode)
-                self.assertEqual(code, 0, log)
-                host = reconciler.API_HOST.rstrip(".")
-                self.assertEqual(calls, [
-                    ("listener", "us-east4", "quill-enclave-mig-useast4"),
-                    ("spoof", self.TEST_IP, host),
-                    ("attest", self.TEST_IP, self.DIGEST, {"api_host": host, "require_exporter": True}),
-                ])
-                self.assertIn("dark path: us-east4 passed through tr-gateway-test-useast4", log)
-                self.assertNotIn(self.TEST_IP, log)
-
-    def test_a_check_that_fails_fails_the_gate(self) -> None:
-        code, calls, log = self.check(spoof=True)
-        self.assertEqual(code, 1)
-        self.assertIn("the gateway path check failed through tr-gateway-test-useast4 (B7)", log)
-        self.assertFalse([call for call in calls if call[0] == "attest"])
-        code, _, log = self.check(attests=False)
-        self.assertEqual(code, 1)
-        self.assertIn("with the exporter binding required, failed", log)
-
-    def test_a_listener_that_cannot_be_used_fails_the_gate(self) -> None:
-        for failure in (balancer.Unreadable("forwarding rules could not be listed"),
-                        balancer.Refused("backend service x does not hold quill-enclave-mig-useast4 alone")):
-            with self.subTest(failure=type(failure).__name__):
-                code, calls, log = self.check(listener=failure)
-                self.assertEqual(code, 1)
-                self.assertIn("its test listener could not be used", log)
-                self.assertEqual([call[0] for call in calls], ["listener"])
-
-    def test_a_missing_listener_warns_and_passes(self) -> None:
-        code, calls, log = self.check(listener=None)
-        self.assertEqual(code, 0)
-        self.assertIn("WARNING: dark path: us-east4 has no test listener (tr-gateway-test-useast4) yet", log)
-        self.assertEqual([call[0] for call in calls], ["listener"])
-
-    def test_nothing_is_checked_with_the_setting_off_or_for_a_region_without_canonical_traffic(self) -> None:
-        for kwargs in ({"mode": "off"}, {"excluded": frozenset({"us-east4"})}, {"region": "us-south9"}):
-            with self.subTest(**{key: str(value) for key, value in kwargs.items()}):
-                code, calls, _ = self.check(**kwargs)
-                self.assertEqual((code, calls), (0, []))
-
-    def test_with_the_setting_off_a_region_is_checked_while_a_record_holds_the_balancer(self) -> None:
-        # The clear would put the region back into a balancer callers still reach.
-        for held in ([CANONICAL], balancer.Unreadable("the balancer's address could not be read")):
-            with self.subTest(held=str(held)):
-                code, calls, log = self.check(mode="off", held=held)
-                self.assertEqual(code, 0, log)
-                self.assertEqual([call[0] for call in calls], ["listener", "spoof", "attest"])
-                code, _, _ = self.check(mode="off", held=held, spoof=True)
-                self.assertEqual(code, 1)
-
-    def test_no_capable_image_leaves_the_region_out_and_is_said(self) -> None:
-        code, calls, log = self.check(capable=set())
-        self.assertEqual(code, 0)
-        self.assertIn("no accepted image is marked as reading the balancer's PROXY line", log)
-        self.assertEqual([call[0] for call in calls], ["listener"])
-
-    def test_the_listeners_address_is_never_printed(self) -> None:
-        code, _, log = self.check(attests=False, attest_log=f"verify: could not reach {self.TEST_IP}:443")
-        self.assertEqual(code, 1)
-        self.assertNotIn(self.TEST_IP, log)
-        self.assertIn("could not reach <test listener>:443", log)
-
-
 class CommandLineTests(unittest.TestCase):
     def run_main(self, *arguments: str, **patches: object):
         with contextlib.ExitStack() as stack:
@@ -2209,19 +2127,6 @@ class CommandLineTests(unittest.TestCase):
         code, _, _, _ = self.run_main("--balancer-status", reconcile_singleflight=lease,
                                       report_balancer_status={"return_value": 1})
         self.assertEqual(code, 1)
-
-    def test_the_dark_path_check_takes_no_lease_and_a_region_name(self) -> None:
-        lease = {"side_effect": AssertionError("took the lease")}
-        code, _, _, mocks = self.run_main("--check-dark-path", "us-east4", reconcile_singleflight=lease,
-                                          check_dark_path={"return_value": 1})
-        self.assertEqual(code, 1)
-        mocks["check_dark_path"].assert_called_once_with("us-east4")
-        for arguments in (("--check-dark-path", "US_EAST4"), ("--check-dark-path", "us-east4", "--apply"),
-                          ("--check-dark-path", "us-east4", "--set-balancer-mode", "off")):
-            with self.subTest(arguments=arguments):
-                code, _, _, _ = self.run_main(*arguments, reconcile_singleflight=lease,
-                                              check_dark_path={"side_effect": AssertionError("ran")})
-                self.assertEqual(code, 2)
 
     def test_the_setting_takes_the_three_values_and_the_old_override_is_gone(self) -> None:
         override = "--override-" + "only-blockers"  # spelled in two parts: see WiringTests

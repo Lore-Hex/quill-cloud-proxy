@@ -1061,7 +1061,6 @@ jobs:
             uv run --script tools/reconcile-enclave-dns.py \
               --set-drain-region us-central1 --drain-origin operator
           else
-            check_dark_path_before_clear us-central1
             uv run --script tools/reconcile-enclave-dns.py \
               --clear-drain-region us-central1
           fi

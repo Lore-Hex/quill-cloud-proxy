@@ -765,10 +765,30 @@ class OffLeavesTheBalancerOutTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/nonexistent/membership.json"}):
             fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]})
             outcome, out, err = copy(fleet, "--apply")
-        self.assertIsInstance(outcome, SYNC.NoMembership)
+        # Only the membership was missing, and the withdrawal reached every
+        # name: the run says so in its status (the secondary rolls go on).
+        self.assertEqual(outcome, SYNC.NO_MEMBERSHIP_STATUS)
+        self.assertIn("no reconcile pass in this job handed over its attested membership", err)
         self.assertEqual(fleet.reads("addresses describe"), 1)
         self.assertEqual(fleet.backups, {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES})
         self.assertNotIn(LB, out + err)
+
+    def test_only_a_missing_membership_alone_has_its_own_status(self) -> None:
+        # Anything else that failed as well (a backup name the withdrawal
+        # could not change, the certificate delegations) fails the run as
+        # every failure does.
+        for name, always in (("a backup name cannot be changed", {"change-resource-record-sets": RuntimeError("throttled")}),
+                             ("the delegations failed", {"_acme-challenge": RuntimeError("throttled")})):
+            with self.subTest(name), \
+                    mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/nonexistent/membership.json"}):
+                # The other sources' names already match: the canonical
+                # source is the first refusal, and the withdrawal follows it.
+                backups = {alias.name: [VM_A, VM_B] for alias in SYNC.ALIASES
+                           if alias.source != SYNC.SOURCE_RECORD}
+                fleet = Fleet(OFF, sources={SYNC.SOURCE_RECORD: [LB]}, backups=backups, always=always)
+                outcome, out, err = copy(fleet, "--apply")
+                self.assertIsInstance(outcome, SYNC.NoMembership)
+                self.assertNotIn(LB, out + err)
 
 
 class FailedCommandTracebackTests(unittest.TestCase):

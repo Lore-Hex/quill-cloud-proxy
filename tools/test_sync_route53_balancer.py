@@ -165,6 +165,21 @@ class BalancerInTheSourceTests(NoHandover):
                         self.copied(cloud, record)
                     self.assertEqual(cloud.reads(f"--name {record}"), 0)
 
+    def test_a_drain_record_listing_that_says_nothing_is_not_no_drains(self) -> None:
+        # gcloud lists an absent record as []; an empty answer reads as {}.
+        for name, answer in (("an empty answer", {}), ("an object", {"name": STATE_RECORD}),
+                             ("values that are not a list", [{"name": STATE_RECORD, "type": "TXT", "rrdatas": None}])):
+            with self.subTest(name), mock.patch.object(SYNC, "run_json", return_value=answer), \
+                    self.assertRaises(ValueError):
+                SYNC.current_drains()
+        drained = '"v2;us-east4=operator"'
+        for answer, expected in (([], frozenset()),
+                                 ([{"name": STATE_RECORD, "type": "A", "rrdatas": [drained]}], frozenset()),
+                                 ([{"name": STATE_RECORD, "type": "TXT", "rrdatas": [drained]}],
+                                  frozenset({"us-east4"}))):
+            with self.subTest(answer=answer), mock.patch.object(SYNC, "run_json", return_value=answer):
+                self.assertEqual(SYNC.current_drains(), expected)
+
     def test_one_address_is_still_too_few(self) -> None:
         for source in ([VM_ONE], [VM_ONE, BALANCER]):
             for state in ('"v2"', '"v3;balancer=mixed"'):
@@ -860,7 +875,13 @@ class TodaysCopyTests(NoHandover):
                      "off, an address that cannot be read"):
             with self.subTest(scenario=name):
                 after = run(SYNC, World(**self.CHANGED[name]), "--apply")
-                self.assertTrue(str(after["outcome"]).startswith(("ValueError", "NoMembership")), after)
+                if name.startswith("only"):
+                    # Refused only because nothing could stand in: its own status.
+                    self.assertEqual(after["outcome"], SYNC.NO_MEMBERSHIP_STATUS, after)
+                    self.assertIn("nothing more is copied, and every backup name keeps what it holds",
+                                  after["stderr"])
+                else:
+                    self.assertTrue(str(after["outcome"]).startswith("ValueError"), after)
                 self.assertFalse(set(ORDINARY) & set(after["changes"]))
                 self.assertNotIn(BALANCER, after["stdout"] + after["stderr"])
 
@@ -996,8 +1017,44 @@ class CallerTests(unittest.TestCase):
         secondary = (ROOT / "tools/roll-secondary-region.sh").read_text()
         self.assertEqual(secondary.count("reconcile_and_copy_backup_dns_going_on\n"), 1)
         self.assertNotIn("reconcile_and_copy_backup_dns\n", secondary)
-        self.assertIn("with_wave_dns_lock follow_backup_dns_withdrawal || true",
-                      (ROOT / "tools/recover-gcp-region.sh").read_text())
+        recover = (ROOT / "tools/recover-gcp-region.sh").read_text()
+        self.assertIn("with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true", recover)
+        self.assertIn("  reconcile_gcp_dns_unlocked >/dev/null 2>&1 || true\n  follow_backup_dns_withdrawal\n",
+                      recover)
+
+    def test_a_secondary_roll_goes_on_when_only_the_membership_was_missing(self) -> None:
+        # Under `only` a pass that failed hands over no membership, and the
+        # copy after it stops with its own status (4); before the backup
+        # names stopped taking the balancer's address that copy succeeded.
+        script = "source tools/enclave-rollout-drain-lib.sh\nreconcile_and_copy_backup_dns_going_on\n"
+        for reconcile in ("0", "1"):
+            with self.subTest(reconcile=reconcile):
+                code, commands, output = run_step(script, RECONCILE_STATUS=reconcile, COPY_STATUS="4")
+                self.assertEqual((code, commands), (0, [RECONCILE, COPY]))
+                self.assertIn("::warning::no attested membership could take the balancer's place in the "
+                              "backup domains", output)
+        # Every other failed copy still fails the roll, as it always has.
+        for status in ("1", "2", "3"):
+            with self.subTest(copy=status):
+                self.assertEqual(run_step(script, RECONCILE_STATUS="1", COPY_STATUS=status)[:2],
+                                 (int(status), [RECONCILE, COPY]))
+        self.assertEqual(run_step(script, RECONCILE_STATUS="1")[:2], (0, [RECONCILE, COPY]))
+
+    def test_the_stockout_finalizer_copies_only_what_its_own_pass_handed_over(self) -> None:
+        # The drain step's pass wrote the job's default file minutes before;
+        # a cleanup that fails before its own pass must not leave the copy
+        # that file (gcp_gateway_balancer.membership_file).
+        lines = (ROOT / ".github/workflows/relieve-mig-stockout.yml").read_text().splitlines()
+        start = lines.index("      - name: Clear the drain if the region is healthy, and reconcile DNS")
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("      - name: "))
+        step = [line.strip() for line in lines[start:end]]
+        self.assertIn("QUILL_MEMBERSHIP_FILE: ${{ runner.temp }}/final-pass-membership.json", step)
+        self.assertNotEqual("final-pass-membership.json", "quill-canonical-membership.json")
+        with mock.patch.dict(os.environ, {"RUNNER_TEMP": "/runner", "QUILL_MEMBERSHIP_FILE": ""}):
+            self.assertEqual(SYNC.balancer.membership_file().name, "quill-canonical-membership.json")
+        drain = lines.index("      - name: Drain the region from canonical API DNS")
+        drain_end = next(i for i in range(drain + 1, len(lines)) if lines[i].startswith("      - name: "))
+        self.assertFalse([line for line in lines[drain:drain_end] if "QUILL_MEMBERSHIP_FILE" in line])
 
     def test_the_mode_workflows_way_back_does_the_same(self) -> None:
         script = step_script("set-gateway-balancer-mode.yml", "Set off again after a failure or a cancellation")

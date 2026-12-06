@@ -39,7 +39,8 @@ instance in a group of the inventory), to
 `QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`; it removes it
 first thing, so a pass that fails or stops below the floor hands over
 nothing. The copy takes it only if it is a plain file of the runner's own
-that no one else can write, at most ten minutes old, holding at least two
+that no one else can write, not a link and at most 64 KiB, at most ten
+minutes old, holding at least two
 addresses, and computed under the drains that are still the drains.
 Otherwise the source is refused: the backup names keep their
 last-good set and the run fails. No older list of addresses stands in (the
@@ -71,7 +72,10 @@ does the same, for every backup name, when it refuses any source or stops
 part way. Every rollout step, recovery and stockout step that copies after a
 pass does the same through one shared library; a secondary roll goes on with
 the copy after a failed pass, as it always has, and the copy follows the
-withdrawal itself. See [gateway-balancer.md](./gateway-balancer.md), "Below
+withdrawal itself. A copy that stopped only because no current attested
+membership could take the balancer's place, after the withdrawal reached
+every backup name, exits 4: a secondary roll warns and goes on, and every
+other caller fails as for any failed copy. See [gateway-balancer.md](./gateway-balancer.md), "Below
 the floor".
 
 Each GCP enclave has both API aliases in `QUILL_API_HOST`, so ACME certificates

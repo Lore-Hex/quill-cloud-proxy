@@ -14,6 +14,7 @@ api_hosts="$4"
 previous_template="$5"
 final_drain_state="${6-active}"
 final_drain_origin="${7-none}"
+membership_dir=""
 project="${QUILL_GCP_PROJECT_ID:-quill-cloud-proxy}"
 primary_host="${QUILL_API_HOST:-api.trustedrouter.com}"
 dns_zone="${QUILL_DNS_ZONE:-trustedrouter-com}"
@@ -78,8 +79,24 @@ reconcile_gcp_dns_unlocked() {
     uv run --script tools/reconcile-enclave-dns.py --apply
 }
 
-sync_backup_dns() {
-  with_wave_dns_lock python3 tools/sync-route53-api-aliases.py --apply
+# A pass and the copy after it, under one hold of the wave's lock: the copy
+# takes the attested membership that very pass handed over (one file for the
+# whole wave), and a peer's pass or drain change in between would replace it
+# or stop the copy. A failed pass fails the caller; a failed copy only warns
+# with "$1": backup-domain reconciliation must not prevent restoration.
+reconcile_gcp_dns_and_sync_backup_dns() {
+  with_wave_dns_lock reconcile_gcp_dns_and_sync_backup_dns_unlocked "$@"
+}
+
+reconcile_gcp_dns_and_sync_backup_dns_unlocked() {
+  reconcile_gcp_dns_unlocked || return $?
+  python3 tools/sync-route53-api-aliases.py --apply || echo "$1" >&2
+}
+
+# After a failure: the same hold, for the pass and the withdrawal after it.
+reconcile_gcp_dns_and_follow_withdrawal_unlocked() {
+  reconcile_gcp_dns_unlocked >/dev/null 2>&1 || true
+  follow_backup_dns_withdrawal
 }
 
 resolve_template_digest() {
@@ -113,17 +130,28 @@ on_exit() {
       echo "${region}: the restored template's request-path check failed (exit 65), which a control-plane fault causes as readily as a gateway one; the region stays drained until a re-run of this recovery verifies it" >&2
     fi
     update_drain set rollout >/dev/null 2>&1 || true
-    reconcile_gcp_dns >/dev/null 2>&1 || true
     # Whatever failed, a pass may have taken the balancer's address out of
     # the canonical record, and no copy follows a failure here: the backup
     # domains are only checked for that address.
-    with_wave_dns_lock follow_backup_dns_withdrawal || true
+    with_wave_dns_lock reconcile_gcp_dns_and_follow_withdrawal_unlocked || true
+  fi
+  if [ -n "${membership_dir}" ]; then
+    rm -rf "${membership_dir}"
   fi
   exit "${status}"
 }
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Run by hand, with neither a workflow's RUNNER_TEMP nor QUILL_MEMBERSHIP_FILE,
+# a pass would hand the copy after it no attested membership, and under
+# `only` the copy would refuse the canonical record. A private directory of
+# this run's own, removed on the way out.
+if [ -z "${QUILL_MEMBERSHIP_FILE:-}" ] && [ -z "${RUNNER_TEMP:-}" ]; then
+  membership_dir="$(mktemp -d "${TMPDIR:-/tmp}/quill-membership-XXXXXX")"
+  export QUILL_MEMBERSHIP_FILE="${membership_dir}/membership.json"
+fi
 
 # Hold the group's size still through the rollback and its gates. Failing to
 # do so must not stop the rollback; a group with no autoscaler is read once.
@@ -133,9 +161,8 @@ fi
 
 echo "${region}: enforcing canonical drain before rollback"
 update_drain set rollout
-reconcile_gcp_dns
 # Backup-domain reconciliation must not prevent restoration of the enclave.
-sync_backup_dns || echo "${region}: backup DNS drain sync failed; continuing rollback" >&2
+reconcile_gcp_dns_and_sync_backup_dns "${region}: backup DNS drain sync failed; continuing rollback"
 bash tools/wait-canonical-drained.sh "${region}"
 
 current_template="$(gcloud compute instance-groups managed describe "${mig}" \
@@ -182,10 +209,8 @@ if [ "${restore_drain_operation}" = "set" ]; then
   update_drain set operator
 else
   echo "${region}: rollback verified; clearing rollout drain"
-  check_dark_path_before_clear "${region}"
   update_drain clear
 fi
-reconcile_gcp_dns
 # A wave's recovery can outlive the one-hour AWS session refreshed before the
 # wave. Backup domains were synced when the region was drained, so a failed
 # sync here leaves them still excluding this region: less capacity on the
@@ -193,7 +218,7 @@ reconcile_gcp_dns
 # (.github/workflows/reconcile-enclave-dns.yml, every five minutes, which runs
 # sync-route53-api-aliases.py) or the next rollout's sync re-adds it; the
 # rollout's drain finalizer does not touch Route 53.
-sync_backup_dns || echo "::warning::${region}: backup-domain DNS sync failed after recovery; backup names keep excluding ${region} until the next sync" >&2
+reconcile_gcp_dns_and_sync_backup_dns "::warning::${region}: backup-domain DNS sync failed after recovery; backup names keep excluding ${region} until the next sync"
 recovery_complete=1
 # Only after the rollback is verified and the drain state restored.
 if ! PROJECT_ID="${project}" bash tools/gcp-mig-autoscaler.sh resume "${region}" "${mig}"; then

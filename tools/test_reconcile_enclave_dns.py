@@ -2214,7 +2214,7 @@ class GeoReaderTests(unittest.TestCase):
             # out of the copy; here it is in no record.
             sync._VIEW.clear()
             with mock.patch.object(sync, "run_json", side_effect=lambda command: (
-                    {"address": "34.9.9.9"} if "addresses" in command else [row])):
+                    {"address": "100.64.0.9"} if "addresses" in command else [row])):
                 self.assertEqual(sync.source_ips(), ["34.1.1.1", "34.2.2.2"])
 
     def test_unknown_or_malformed_policies_fail_closed(self):

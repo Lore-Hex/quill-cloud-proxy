@@ -29,19 +29,6 @@ rollout_restore_drain_operation() {
   esac
 }
 
-# The rollout gate right before a region's drain is cleared: the region is
-# tested through its own test listener (`tr-gateway-test-<key>`, quill-router),
-# with attestation for the canonical name (the exporter binding required) and
-# the caller's-line probe, before the clear gives its backend capacity and the
-# balancer sends it callers (tools/reconcile-enclave-dns.py, check_dark_path).
-# Fails if either check fails; warns and passes while the region has no test
-# listener yet. Checks nothing with the setting `off`. Changes nothing.
-check_dark_path_before_clear() {
-  QUILL_API_HOST="${QUILL_API_HOST:-api.trustedrouter.com}" \
-  QUILL_DNS_ZONE="${QUILL_DNS_ZONE:-trustedrouter-com}" \
-    uv run --script tools/reconcile-enclave-dns.py --check-dark-path "$1"
-}
-
 # After a reconcile pass that failed, nothing is copied to the backup domains,
 # but the gateway load balancer's address still follows the canonical record
 # out of them: below the floor, or after the B7 emergency, the pass takes it
@@ -88,6 +75,12 @@ reconcile_and_copy_backup_dns() {
 # record that lost it, or refuses a source that is too small and takes the
 # address out of the backup names (sync-route53-api-aliases.py,
 # follow_withdrawal), in every setting.
+# One copy that fails does not fail the roll either: one that stopped only
+# because no current attested membership could take the balancer's place
+# (status 4, sync-route53-api-aliases.py NO_MEMBERSHIP_STATUS). Under `only`
+# a pass that failed hands over none, and before the backup names stopped
+# taking the balancer's address that copy succeeded; the names keep what
+# they hold, less that address, as after a pass that failed under `off`.
 # No withdrawal follows a copy that fails here. Not every failed copy fails
 # the roll: wait_region_stable_with_dns_refresh ignores it, as it always has.
 # What covers the names such a copy did not reach is the next copy: the
@@ -96,6 +89,12 @@ reconcile_and_copy_backup_dns() {
 # way out), or the five-minute workflow, which runs the withdrawal after a
 # failed copy (reconcile_and_copy_backup_dns).
 reconcile_and_copy_backup_dns_going_on() {
+  local status=0
   uv run --script tools/reconcile-enclave-dns.py --apply || true
-  python3 tools/sync-route53-api-aliases.py --apply
+  python3 tools/sync-route53-api-aliases.py --apply || status=$?
+  if [ "${status}" -eq 4 ]; then
+    echo "::warning::no attested membership could take the balancer's place in the backup domains; they keep what they hold, and the roll goes on" >&2
+    return 0
+  fi
+  return "${status}"
 }

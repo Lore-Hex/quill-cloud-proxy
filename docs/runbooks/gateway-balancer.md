@@ -12,7 +12,7 @@ instance and publishes the instances' own addresses. `mixed` publishes the
 balancer beside them, and `only` publishes the balancer alone, which keeps
 every client in its nearest region. `mixed` and `only` are earned by the same
 checks; neither is ever published under a policy name. Read "Entering
-`only`" and "The dark-path gate" before setting `only`.
+`only`" and "Before a clear" before setting `only`.
 
 The public trust page says that an API name may resolve to the balancer, and
 what it can and cannot see (`tools/write-trust-artifacts.py`, "DNS
@@ -49,13 +49,22 @@ the drains that are still the drains; otherwise the backup name keeps what it ha
 copy fails. The pass writes it only with the setting on, to
 `QUILL_MEMBERSHIP_FILE` or, in a workflow job, `$RUNNER_TEMP`, and removes
 it at the start of every pass, so a pass that fails, or stops below the
-floor, hands over nothing. It hands over nothing either when it cannot
+floor, hands over nothing. A dry run neither writes it nor removes it; a
+file that cannot be removed is an error, and the pass goes on (its own
+write replaces it). It is written as a new file of the pass's own (created
+exclusively, mode 0600) and renamed into place, and read only if it is a
+plain file of this user's that no one else can write, not a link, and at
+most 64 KiB. It hands over nothing either when it cannot
 confirm that no instance in it is being removed: a group that could not be
 read (`reconcile: the attested membership is not handed to the Route 53
 copy: which instances their groups are removing could not be read ...`), or
 an instance in a region with no group of the inventory. By hand, put the same
 `QUILL_MEMBERSHIP_FILE=<a file of your own>` in front of the pass and the
-copy, and run the copy within ten minutes.
+copy, and run the copy within ten minutes. `tools/recover-gcp-region.sh` run
+by hand, with neither `RUNNER_TEMP` nor `QUILL_MEMBERSHIP_FILE`, makes a
+private one of its own and removes it on the way out. The stockout
+workflow's last step names a file of its own, so its copy takes only what
+that step's pass handed over, never what the drain step's pass left.
 
 Every copy carries the drains it was made under: those the pass computed
 the attested membership under, or, for a copy of a source record (a policy
@@ -119,8 +128,7 @@ behind a rollout.
 Until a pass has taken the address out of the canonical record and its
 mirror, callers still reach the balancer, so drains still follow it: a drain
 flag still takes the region's backend to capacity 0 (and a clear puts it
-back), the dark-path gate still checks a region before its drain is cleared,
-and a roll still refuses a region whose backend is not at capacity 0. Each
+back), and a roll still refuses a region whose backend is not at capacity 0. Each
 reads the canonical record and its mirror to tell (`balancer: the setting is
 off, but [...] still hold the balancer's address; drains still follow the
 balancer until a pass takes it out`), and a record that cannot be read
@@ -157,61 +165,42 @@ With no checkout at hand, edit the record directly: keep every
 `<region>=<origin>` entry and replace the leading `v3;balancer=<mode>` with
 `v2`.
 
-### The dark-path gate
+### Before a clear
 
-Right before every clear of a region's drain (the primary region's restore
-step, `tools/roll-secondary-region.sh`, `tools/recover-gcp-region.sh` and
-`tools/cleanup-enclave-rollout-drains.sh`), the rollout tests the region
-through its own test listener:
+A clear puts a region's backend back to capacity 1, and the balancer then
+sends it callers. Before that the region is checked only by each instance's
+own address: by the rollout's gates, and by the clear itself
+(`--clear-drain-region`), which leaves the backend at capacity 0 unless every
+instance the balancer lists there was reached by address and attests an
+accepted image marked as reading the PROXY line ("The image floor", below).
 
-```bash
-QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
-  uv run --script tools/reconcile-enclave-dns.py --check-dark-path <region>
-```
+Nothing tests a region through the balancer's own path before it takes
+balancer traffic. So the first region restored after a release (its drain
+cleared, its backend back at capacity 1) is the canary for that release on
+that path, and under `only` that path is every client's. Watch that region's
+first minutes after its clear (the `reconcile:` lines of the next pass,
+which attests through the balancer and runs the caller's-line probe, "B7",
+below; `--balancer-status`; the regional monitors) before the next region
+rolls, and set `off` (above) at the first doubt.
 
-The test listener is quill-router's: a global forwarding rule and a global
-address, both named `tr-gateway-test-<key>` (the key is the group's name after
-`quill-enclave-mig-`, so `tr-gateway-test-useast4`), leading through a target
-TCP proxy that writes the PROXY line to a backend service that holds that
-region's group alone. No API name resolves to it, so the region's instances
-answer there while its drain still keeps the balancer from sending them
-callers. The check reads it by name (never a configured address, and never
-prints it) with `gcloud compute forwarding-rules describe`: only gcloud's
-own not-found answer for that rule means there is no listener, and any other
-failure (a permission refusal, a timeout, an answer that cannot be read)
-fails the step. It refuses a rule that is not TCP on a port range that
-includes 443, or that leads anywhere else, and then, through it:
+Two designs for a check before the clear do not work. Do not try them again:
 
-- attestation for the canonical name, with the exporter binding required,
-  against the accepted images marked as reading the PROXY line;
-- the caller's-line probe: a handshake after a PROXY line of the probe's own
-  must fail, as for the balancer itself (B7).
+- **A test path per region through a second backend service.** A test
+  listener per region (a forwarding rule and a backend service of its own
+  over the region's group) was tried and removed (quill-router#3217): while
+  another backend service names a group, GCP refuses to set that group's
+  capacity on `tr-gateway-backend` to 0 (`400 INCOMPATIBLE_BACKEND_SERVICES`),
+  so every drain failed. Any design that puts a second backend service over
+  the gateway groups breaks drains the same way.
+- **A PROXY line sent to an instance's own address.** The gateway reads a
+  PROXY line only from Google's proxy ranges (`35.191.0.0/16`,
+  `130.211.0.0/22`; `enclave-go/cmd/enclave/proxy_line_gcp.go`) and from no
+  other peer, so a runner cannot exercise the line-reading path directly.
+  That is deliberate: otherwise a caller that connects directly could name
+  any address to the failed sign-in limiter.
 
-Either failing fails the step, and the drain stays: the rollout's own failure
-handling takes it from there (a secondary region is recovered; the cleanup
-reports the region as left drained and goes on to the next). It passes with a
-warning, and checks nothing, while the region has no test listener yet
-(`... has no test listener (tr-gateway-test-<key>) yet`) or no accepted image
-is marked as reading the line (the clear then leaves the region out of the
-balancer anyway). With the setting `off` once no canonical record holds the
-balancer's address, or for a region excluded from canonical traffic, it
-checks nothing: the clear puts nothing into the balancer. With `off` while
-the canonical record or its mirror still holds the address, or while that
-cannot be read ("The way back", above), it checks as it does with the
-setting on.
-
-Until quill-router creates the test listeners, the warning is what every
-clear logs, and the first region restored after a release (its drain cleared,
-its backend back at capacity 1) is still the canary for that release on the
-balancer's path. Under `only` that path is every client's: watch that
-region's first minutes after its clear (the `reconcile:` lines of the next
-pass, `--balancer-status`, the regional monitors) before the next region
-rolls, and set `off` (above) at the first doubt. Check which listeners exist:
-
-```bash
-gcloud compute forwarding-rules list --global --project=quill-cloud-proxy \
-  --filter='name~^tr-gateway-test-' --format='value(name)'
-```
+Open item: a check of a region through the balancer's path before its
+clear that puts no second backend service over the gateway groups.
 
 ### Entering `only`
 
@@ -282,9 +271,10 @@ the setting as it was.
 
 `only` is held to the same checks and to nothing more; there is no override
 and no separate step. The two reasons it was refused before are in "Entering
-`only`" (receipt keys, quill-router's) and "The dark-path gate" (a region is
-tested through the balancer's path before it takes its traffic, once
-quill-router has its test listener).
+`only`" (receipt keys, quill-router's) and "Before a clear" (nothing tests a
+region through the balancer's path before it takes its traffic; that is
+still an open item, and the first region restored after a release is the
+canary).
 
 Before `mixed`, these had to be measured or seen. Measured on 2026-12-04:
 
@@ -451,7 +441,7 @@ record and its mirror (`canonical_below_the_floor`):
 
 | Setting | A record that holds the balancer's address beside instances | A record that is the balancer's address alone |
 |---|---|---|
-| `only` | not looked at | kept |
+| `only` | not looked at | kept; in the B7 emergency, as under `mixed` |
 | `mixed` | rewritten without it, the instance addresses kept | kept, and reported as an error |
 | `off` | rewritten without it, the instance addresses kept | replaced by the instances that attest in this pass, even one; kept, and reported as an error, if there are none |
 
@@ -464,7 +454,10 @@ so nothing current can take its place; left in place` and `reconcile: floor:
 ... is the balancer's address alone and the setting is off, but nothing can
 take its place (<why>); left in place, so callers still reach the balancer`
 say what was not. The pass still fails, and hands the Route 53 copy no
-attested membership. Two more records to know about:
+attested membership. If the B7 emergency stands as well, it fails with the
+emergency's status, 3 (`[FAIL] only N healthy (< MIN_HEALTHY=2); the
+last-good record is left in place, and the B7 emergency stands`), and its
+lease is released as failed. Two more records to know about:
 
 - **The backup domains follow the withdrawal.** The full Route 53 copy runs
   only after a pass that succeeds. After a pass that fails, or a full copy
@@ -546,8 +539,20 @@ attested membership. Two more records to know about:
     did not reach is the next copy: the wait's next round, the roll's next
     reconcile step (which fails the roll if its copy fails, and a recovery
     that then fails runs the withdrawal on its way out), or the five-minute
-    workflow, which runs the withdrawal after a failed copy.
-  - A failed recovery runs the withdrawal on its way out and still fails.
+    workflow, which runs the withdrawal after a failed copy. One copy that
+    fails does not fail the roll there either: a copy that stopped only
+    because no current attested membership could take the balancer's place,
+    after the withdrawal reached every backup name and with no certificate
+    delegation failed, exits 4 (`... nothing more is copied, and every
+    backup name keeps what it holds, less the balancer's address`), and the
+    roll warns and goes on. Under `only` a pass that failed hands over no
+    membership, and before the backup names stopped taking the balancer's
+    address that copy succeeded. Everywhere else status 4 fails the step as
+    any failed copy does.
+  - A recovery runs each pass and the copy after it under one hold of the
+    wave's lock (one handover file serves the whole wave, and a peer's pass
+    in between would replace it). A failed recovery runs a pass and the
+    withdrawal on its way out, under one hold too, and still fails.
   - The stockout workflow's last step copies after a failed pass as it
     always did; the copy then follows the withdrawal itself.
 - **A record that is the balancer's address alone.** Under `only` it is
@@ -555,7 +560,9 @@ attested membership. Two more records to know about:
   address's place, and the balancer itself still sends connections only to
   instances its readiness check passes (`reconcile: floor: setting only: the
   canonical records are left as they are ...`). The way back is `off`
-  (above). Under `mixed` it is kept too, and that is logged as an error:
+  (above). In the B7 emergency `only` does what `mixed` does: the balancer
+  may then be what is broken, so keeping it is not a decision but an error.
+  Under `mixed` it is kept too, and that is logged as an error:
   fewer than two instances attest in this pass, so nothing current can take
   its place. Under `off` it is replaced by the instances that attest in this
   pass, even one: `off` is the way away from a balancer that may be what is
@@ -631,9 +638,11 @@ gcloud compute instances list --filter='tags.items=quill-enclave AND status=RUNN
   --format='table(name,zone.basename(),networkInterfaces[0].accessConfigs[0].natIP)'
 gcloud compute instance-groups managed list-instances <group> --region=<region> \
   --format='table(instance.basename(),currentAction)'
-# 3. Each one left, by its own address: it must attest for the canonical name.
+# 3. Each one left, by its own address: it must attest for the canonical name,
+#    against the accepted set a pass reads (a rolling deploy spans two images).
 uv run --script tools/verify-attestation.py --api-host api.trustedrouter.com \
-  --connect-ip <address> --expect-digest "$(cat trust-page/image-digest-gcp.txt)"
+  --connect-ip <address> \
+  --expect-digest "$(curl -fsS https://trust.trustedrouter.com/accepted-image-digests-gcp.txt)"
 # 4. At least one that attests, or stop and do not publish (one is what a
 #    pass under `off` publishes below the floor too).
 ips=<address>,<address>
@@ -830,10 +839,10 @@ and the clear after its gates puts it back.
   its reconciler refuses the `v3` record, so it stops before its first drain.
   Do not re-run such a run. Cancel one that is queued before turning the
   setting on.
-- The gates verify each instance by its own address. Right before the clear
-  restores a region's capacity, the dark-path gate tests it through its own
-  test listener ("The dark-path gate", above); a region with no test listener
-  yet is still the canary for a release on the balancer's path.
+- The gates verify each instance by its own address. Nothing tests a region
+  through the balancer's path before its clear restores its capacity, so the
+  first region restored after a release is the canary for it ("Before a
+  clear", above, which also says which designs for such a test do not work).
 
 ### Manual rollback
 

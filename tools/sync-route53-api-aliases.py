@@ -147,6 +147,14 @@ class NoMembership(ValueError):
     """No current attested membership can take the place of the balancer's address."""
 
 
+# The status of a copy that stopped only because no current attested
+# membership could take the balancer's place in a source (NoMembership),
+# after the withdrawal reached every backup name: they keep what they held,
+# less the balancer's address. The secondary rolls go on after it
+# (enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns_going_on).
+NO_MEMBERSHIP_STATUS = 4
+
+
 class DrainsMoved(ValueError):
     """The drains are not, or cannot be shown to be, the ones a copy was made under."""
 
@@ -181,12 +189,17 @@ def current_drains() -> frozenset[str]:
          "--zone", SOURCE_ZONE, "--name", balancer.STATE_RECORD,
          "--type", "TXT", "--format=json"]
     )
-    values = [
-        str(value)
-        for row in (rows if isinstance(rows, list) else [])
-        if isinstance(row, dict) and row.get("name") == balancer.STATE_RECORD
-        for value in row.get("rrdatas", [])
-    ]
+    # gcloud lists an absent record as []; anything that is not a list (an
+    # empty answer reads as {}) says nothing about the drains.
+    if not isinstance(rows, list):
+        raise ValueError("the drain record listing was not a list")
+    values: list[str] = []
+    for row in rows:
+        if isinstance(row, dict) and row.get("name") == balancer.STATE_RECORD and row.get("type") == "TXT":
+            rrdatas = row.get("rrdatas")
+            if not isinstance(rrdatas, list):
+                raise ValueError("the drain record has no list of values")
+            values += [str(value) for value in rrdatas]
     if len(values) > 1:
         raise ValueError("the drain record holds more than one value")
     if not values:
@@ -760,10 +773,14 @@ def main() -> int:
             address = view.address
             union = _once(lambda: attested_membership(address))
             try:
-                follow_withdrawal_everywhere(view.address, apply=args.apply, union=union)
+                withdrawn = follow_withdrawal_everywhere(view.address, apply=args.apply, union=union)
             except BaseException as during:
                 raise_without_address(during, view.address)
                 raise
+            if isinstance(exc, NoMembership) and withdrawn and not delegation_failed:
+                print(f"{balancer.redact(_text(exc), view.address)}; nothing more is copied, and every "
+                      "backup name keeps what it holds, less the balancer's address", file=sys.stderr)
+                return NO_MEMBERSHIP_STATUS
             raise_without_address(exc, view.address)
         elif not view.printable:
             print(ADDRESS_UNREAD, file=sys.stderr)
