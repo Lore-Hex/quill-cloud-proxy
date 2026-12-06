@@ -37,6 +37,9 @@ func annotateSettledResponseMetadata(
 	if len(billedUsage) > 0 {
 		annotateEstimatedTokenUsage(usage, billedUsage[0])
 	}
+	// Fail closed: a hidden authorization hides the cache detail whatever
+	// hints the caller built, so every cache write below keys on HideRoute.
+	cacheHints = cacheHints.hiddenFor(authorization)
 
 	routeUsage := selectedRouteUsage(authorization, settlement, selectedRoute, invokeOptions)
 	cacheRead := 0
@@ -49,7 +52,7 @@ func annotateSettledResponseMetadata(
 		}
 		// Only Anthropic-shaped backends report cache writes, so a route
 		// that hides its model family shows none (cache_info.go).
-		if cacheCreated > 0 && !cacheHints.HideRoute && !hidesServingModelFamily(authorization) {
+		if cacheCreated > 0 && !cacheHints.HideRoute {
 			usage["cache_creation_input_tokens"] = cacheCreated
 			routeUsage["cache_creation_input_tokens"] = cacheCreated
 		}

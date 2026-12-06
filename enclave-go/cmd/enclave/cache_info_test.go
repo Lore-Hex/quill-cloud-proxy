@@ -150,6 +150,34 @@ func TestCacheHintsReadNestedBreakpoints(t *testing.T) {
 	if hints := cacheHintsForRequest(nil, translated, nil, cacheInfoNow); !hints.HasBreakpoints || hints.TTLSeconds != cacheTTL1h {
 		t.Fatalf("translated tool_result hints = %+v", hints)
 	}
+	// A chat role:"tool" message is that tool_result's content, so the same
+	// rule holds when the chat request is read next to its translation.
+	for _, tc := range []struct {
+		name           string
+		parts          string
+		hasBreakpoints bool
+		ttl            int
+	}{
+		{"last part", `[{"type":"text","text":"a"},{"type":"text","text":"b","cache_control":{"type":"ephemeral","ttl":"1h"}}]`, true, cacheTTL1h},
+		{"earlier part", `[{"type":"text","text":"a","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"b"}]`, false, cacheTTLNone},
+		{"string content", `"plain"`, false, cacheTTLNone},
+	} {
+		t.Run("chat tool message "+tc.name, func(t *testing.T) {
+			req := chatRequestFromJSON(t, `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":`+tc.parts+`}]}`)
+			anthropicReq, err := adapter.ToAnthropic(req, "anthropic/claude-sonnet-test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, hints := range map[string]cacheRequestHints{
+				"chat alone":       cacheHintsForRequest(req, nil, nil, cacheInfoNow),
+				"with translation": cacheHintsForRequest(req, anthropicReq, nil, cacheInfoNow),
+			} {
+				if hints.HasBreakpoints != tc.hasBreakpoints || hints.TTLSeconds != tc.ttl {
+					t.Fatalf("%s: hints = %+v, want breakpoints=%t ttl=%d", name, hints, tc.hasBreakpoints, tc.ttl)
+				}
+			}
+		})
+	}
 }
 
 // The same rule that redacts route metadata (inference_location.go,
@@ -382,6 +410,52 @@ func TestSettledResponseMetadataAddsUsageCache(t *testing.T) {
 	}
 }
 
+// A hidden authorization always hides, whatever hints the caller passed:
+// zero-value hints, or hints built without the authorization, must not put
+// cache writes, a mode or a lifetime back into the reply.
+func TestSettledResponseMetadataHiddenAuthorizationOverridesHints(t *testing.T) {
+	billed := trustedrouter.Usage{CacheReadInputTokens: 900, CacheCreationInputTokens: 100, CacheCreation1hInputTokens: 100, SelectedModel: "anthropic/claude-haiku-4.5"}
+	result := adapter.StreamResult{Usage: &adapter.StreamUsage{CacheReadInputTokens: 900, CacheCreationInputTokens: 100, CacheCreation1hInputTokens: 100}}
+	bodies := map[string]string{
+		"chat":      `{"object":"chat.completion","choices":[],"usage":{"prompt_tokens":1100,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":900}}}`,
+		"responses": `{"object":"response","output":[],"usage":{"input_tokens":1100,"output_tokens":3}}`,
+	}
+	auths := map[string]*trustedrouter.Authorization{
+		"private proxy": {Model: "anthropic/claude-haiku-4.5", HidePublicMetadata: true},
+		"custom model":  {Model: "anthropic/claude-haiku-4.5", CustomModel: &trustedrouter.CustomModel{ID: "custom/legal-review"}},
+	}
+	hints := map[string]cacheRequestHints{
+		"zero value":       {},
+		"built without it": {HasBreakpoints: true, TTLSeconds: cacheTTL1h, Started: cacheInfoNow},
+	}
+	for shape, body := range bodies {
+		for authName, auth := range auths {
+			for hintName, hint := range hints {
+				t.Run(shape+"/"+authName+"/"+hintName, func(t *testing.T) {
+					out, err := annotateSettledResponseMetadata([]byte(body), auth, &trustedrouter.SettleResult{CostMicrodollars: 9}, nil, nil, result, false, hint, billed)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, leak := range []string{"cache_write", "cache_creation", "ttl_seconds", "estimated_expires_at", `"mode"`, "best_effort"} {
+						if bytes.Contains(out, []byte(leak)) {
+							t.Fatalf("hidden reply carries %s: %s", leak, out)
+						}
+					}
+					var payload struct {
+						Usage map[string]any `json:"usage"`
+					}
+					if err := json.Unmarshal(out, &payload); err != nil {
+						t.Fatal(err)
+					}
+					if cache, _ := payload.Usage["cache"].(map[string]any); !reflect.DeepEqual(cache, map[string]any{"status": "hit", "cached_tokens": float64(900)}) {
+						t.Fatalf("hidden usage.cache = %v", cache)
+					}
+				})
+			}
+		}
+	}
+}
+
 // usage.cache rides on the usage chunk, so the client's usage opt-out (the
 // adapter's emitUsageChunk) drops it with the chunk: annotating the terminal's
 // fields never creates a frame. The display hook needs no settlement.
@@ -436,6 +510,68 @@ data: {"type":"message_stop"}
 			}
 			if usageChunks != 1 || cache["status"] != "hit" || cache["mode"] != "implicit" || cache["cached_tokens"] != float64(8) {
 				t.Fatalf("usage chunks = %d, cache = %v: %s", usageChunks, cache, out.String())
+			}
+		})
+	}
+}
+
+// A native Messages terminal hands the hook the message_delta's own usage
+// object. When the provider reported usage on message_start only and nothing
+// else annotated the terminal, usage.cache must not create a usage object the
+// message_delta never had; once a settlement hook has added fields, it joins
+// them.
+func TestMessagesTerminalUsageCacheCreatesNoUsageObject(t *testing.T) {
+	const stream = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":14,"cache_read_input_tokens":6081,"output_tokens":1}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}%s}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	settled := func(terminal adapter.StreamTerminal) error {
+		terminal.UsageFields["cost_microdollars"] = 7
+		return terminal.Emit()
+	}
+	for _, tc := range []struct {
+		name      string
+		usage     string
+		before    func(adapter.StreamTerminal) error
+		wantUsage bool
+	}{
+		{"no usage, no settlement", "", nil, false},
+		{"no usage, settled", "", settled, true},
+		{"provider usage", `,"usage":{"output_tokens":6}`, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			hook := messagesCacheInfoTerminalHook(tc.before, cacheRequestHints{}, func() string { return "anthropic/claude-sonnet-test" })
+			result, err := adapter.RelayAnthropicStreamWithOptions(strings.NewReader(fmt.Sprintf(stream, tc.usage)), &out, "msg_x", "m", adapter.AnthropicRelayOptions{BeforeTerminal: hook})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Usage == nil || result.Usage.CacheReadInputTokens != 6081 {
+				t.Fatalf("settlement usage = %+v", result.Usage)
+			}
+			var delta map[string]any
+			for _, line := range strings.Split(out.String(), "\n") {
+				if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"message_delta"`) {
+					if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &delta); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			usage, present := delta["usage"].(map[string]any)
+			if present != tc.wantUsage {
+				t.Fatalf("message_delta usage present = %t, want %t: %v", present, tc.wantUsage, delta)
+			}
+			if cache, _ := usage["cache"].(map[string]any); tc.wantUsage && (cache["status"] != "hit" || cache["cached_tokens"] != float64(6081)) {
+				t.Fatalf("usage.cache = %v: %v", cache, delta)
 			}
 		})
 	}

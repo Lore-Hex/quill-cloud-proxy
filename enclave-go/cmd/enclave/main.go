@@ -3046,7 +3046,7 @@ func serveMessages(
 		}
 	}
 	// Display-only, after settlement: streams without a gateway report it too.
-	beforeTerminal = cacheInfoTerminalHook(beforeTerminal, cacheHints, func() string { return selectedRoute.Model(req.Model, authorization) })
+	beforeTerminal = messagesCacheInfoTerminalHook(beforeTerminal, cacheHints, func() string { return selectedRoute.Model(req.Model, authorization) })
 	// Private-proxy and custom-model routes hide what serves them, as their
 	// chat, Responses and JSON Messages replies already do: a native
 	// message_start carries the gateway's message ID and public model name.

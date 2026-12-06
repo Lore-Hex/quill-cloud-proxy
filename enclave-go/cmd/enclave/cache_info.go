@@ -97,8 +97,17 @@ func hidesServingModelFamily(authorization *trustedrouter.Authorization) bool {
 	return hidesUpstreamIdentity(authorization)
 }
 
+// hiddenFor returns the hints with HideRoute also set when authorization
+// hides its serving model family. Hints can only add hiding, never lift it:
+// a caller that holds an authorization applies this, so zero-value hints or
+// hints built from another authorization still hide a hidden route.
+func (hints cacheRequestHints) hiddenFor(authorization *trustedrouter.Authorization) cacheRequestHints {
+	hints.HideRoute = hints.HideRoute || hidesServingModelFamily(authorization)
+	return hints
+}
+
 func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, authorization *trustedrouter.Authorization, started time.Time) cacheRequestHints {
-	hints := cacheRequestHints{HideRoute: hidesServingModelFamily(authorization), Started: started}
+	hints := cacheRequestHints{Started: started}.hiddenFor(authorization)
 	seen5m, seen1h, seenUnknown := false, false, false
 	visit := func(control any) {
 		ttl, ok := cacheControlTTL(control)
@@ -117,7 +126,14 @@ func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.Anth
 	}
 	if req != nil {
 		for _, message := range req.Messages {
-			visitContentCacheControls(message.Content, visit)
+			content := message.Content
+			if message.Role == "tool" {
+				// A tool message is sent as a tool_result block's content,
+				// where only the last block's marker counts
+				// (visitBlockCacheControls).
+				content = lastContentBlock(content)
+			}
+			visitContentCacheControls(content, visit)
 		}
 	}
 	if anthropicReq != nil {
@@ -361,17 +377,31 @@ func streamCacheUsage(result adapter.StreamResult, selectedModel string) trusted
 	return usage
 }
 
-// cacheInfoTerminalHook adds usage.cache to a stream's terminal usage when the
-// terminal is emitted, after any settlement hook has run. It is display-only
-// and needs no settlement, so streams without a gateway report it too. It
-// annotates only usage the frame already carries (provider-reported usage, or
-// fields a settlement hook added): it never creates a usage frame or a usage
-// object, and the client's usage opt-out still drops it.
+// cacheInfoTerminalHook adds usage.cache to a chat or Responses stream's
+// terminal usage when the terminal is emitted, after any settlement hook has
+// run. It is display-only and needs no settlement, so streams without a
+// gateway report it too. There UsageFields is laid over the usage the adapter
+// builds from the provider's report, so it annotates when the provider
+// reported usage or a settlement hook added fields: it never creates a usage
+// frame, and the client's usage opt-out still drops it.
 func cacheInfoTerminalHook(before func(adapter.StreamTerminal) error, hints cacheRequestHints, selectedModel func() string) func(adapter.StreamTerminal) error {
+	return cacheInfoHook(before, hints, selectedModel, false)
+}
+
+// messagesCacheInfoTerminalHook is cacheInfoTerminalHook for a native
+// Messages stream, where UsageFields is the terminal message_delta's own
+// usage object. It annotates only an object that already has fields (the
+// provider's, or a settlement hook's): usage reported on message_start alone
+// never creates a usage object on a message_delta that had none.
+func messagesCacheInfoTerminalHook(before func(adapter.StreamTerminal) error, hints cacheRequestHints, selectedModel func() string) func(adapter.StreamTerminal) error {
+	return cacheInfoHook(before, hints, selectedModel, true)
+}
+
+func cacheInfoHook(before func(adapter.StreamTerminal) error, hints cacheRequestHints, selectedModel func() string, fieldsAreFrameUsage bool) func(adapter.StreamTerminal) error {
 	return func(terminal adapter.StreamTerminal) error {
 		emit, fields, result := terminal.Emit, terminal.UsageFields, terminal.Result
 		terminal.Emit = func() error {
-			if result.Usage != nil || len(fields) > 0 {
+			if len(fields) > 0 || (result.Usage != nil && !fieldsAreFrameUsage) {
 				annotateCacheInfo(fields, streamCacheUsage(result, selectedModel()), hints)
 			}
 			return emit()
