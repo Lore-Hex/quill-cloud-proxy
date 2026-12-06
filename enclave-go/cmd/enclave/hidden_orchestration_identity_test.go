@@ -1,0 +1,551 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
+)
+
+// A private-proxy model serving one step of an orchestration. The gateway
+// routes it to an internal backing model, provider and endpoint; none of the
+// three may reach the client when the step's authorization hides them.
+const (
+	hiddenOrchModel    = "private/orchestration-proxy"
+	hiddenOrchBacking  = "upstream/orchestration-backing-2099"
+	hiddenOrchProvider = "orchestration-hidden-provider"
+	hiddenOrchEndpoint = "orchestration-hidden-endpoint-7f3a"
+	hiddenOrchAnswer   = "hidden step answer"
+)
+
+var hiddenOrchForbidden = []string{hiddenOrchBacking, hiddenOrchProvider, hiddenOrchEndpoint}
+
+type hiddenOrchGateway struct {
+	mu        sync.Mutex
+	authorize []map[string]any
+	settle    []map[string]any
+	// dropSettle fails the hidden step's settlement by closing the connection.
+	dropSettle bool
+}
+
+// newHiddenOrchGateway authorizes hiddenOrchModel (and its backing model,
+// which web search pins its continuation to) onto the internal route. With
+// hide it marks that route hidden, as the control plane does for a private
+// proxy; without, the same route is returned public, so the internal names
+// show up and the test's forbidden-string checks are proven able to fail.
+func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hiddenOrchGateway, func()) {
+	t.Helper()
+	recorder := &hiddenOrchGateway{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		_ = json.Unmarshal(body, &payload)
+		switch r.URL.Path {
+		case "/internal/gateway/authorize":
+			model, _ := payload["model"].(string)
+			recorder.mu.Lock()
+			recorder.authorize = append(recorder.authorize, payload)
+			authID := len(recorder.authorize)
+			recorder.mu.Unlock()
+			data := map[string]any{
+				"authorization_id":       fmt.Sprintf("auth_hidden_orch_%d", authID),
+				"workspace_id":           "ws_1",
+				"api_key_hash":           "key_1",
+				"model":                  model,
+				"requested_model":        model,
+				"endpoint_id":            model + "@public-provider/prepaid",
+				"provider":               "public-provider",
+				"usage_type":             "Credits",
+				"limit_usage_type":       "Credits",
+				"route_candidates":       []any{},
+				"broadcast_destinations": []any{},
+				"additional_cost_reservation_microdollars": payload["additional_cost_reservation_microdollars"],
+			}
+			if model == hiddenOrchModel || model == hiddenOrchBacking {
+				data["model"], data["endpoint_id"], data["provider"] = hiddenOrchBacking, hiddenOrchEndpoint, hiddenOrchProvider
+				if hide {
+					data["hide_public_metadata"] = true
+					data["response_model"] = hiddenOrchModel
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		case "/internal/gateway/settle":
+			model, _ := payload["selected_model"].(string)
+			recorder.mu.Lock()
+			recorder.settle = append(recorder.settle, payload)
+			settleID := len(recorder.settle)
+			drop := recorder.dropSettle && model == hiddenOrchBacking
+			recorder.mu.Unlock()
+			if drop {
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			provider := "public-provider"
+			if model == hiddenOrchBacking {
+				provider = hiddenOrchProvider
+			}
+			cost := 1
+			if additional, ok := payload["additional_cost_microdollars"].(float64); ok {
+				cost += int(additional)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"settled": true, "generation_id": fmt.Sprintf("gen_hidden_orch_%d", settleID),
+				"cost_microdollars": cost, "model": model, "provider": provider,
+			}})
+		case "/internal/gateway/refund":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"refunded": true}})
+		case "/internal/gateway/validate":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"workspace_id": "ws_1", "api_key_hash": "key_1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return trustedrouter.New(server.URL, "internal-token", server.Client()), recorder, server.Close
+}
+
+// normalizedSettles drops per-run values (IDs, timing) and sorts, so two runs
+// that differ only in visibility compare equal byte for byte.
+func (g *hiddenOrchGateway) normalizedSettles(t *testing.T) []string {
+	t.Helper()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]string, 0, len(g.settle))
+	for _, payload := range g.settle {
+		clone := map[string]any{}
+		for key, value := range payload {
+			switch key {
+			case "request_id", "gateway_request_id", "authorization_id", "elapsed_seconds", "first_token_seconds", "idempotency_key":
+				continue
+			}
+			clone[key] = value
+		}
+		encoded, err := json.Marshal(clone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, string(encoded))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// hiddenOrchFailure is a provider failure that names the route that served
+// it. "body" is an HTTP error whose provider body names it, as upstream error
+// replies often do; "transport" (and "partial", after some output) is a
+// connection failure whose text names it.
+func hiddenOrchFailure(kind string) error {
+	identity := fmt.Sprintf("%s endpoint %s could not serve %s", hiddenOrchProvider, hiddenOrchEndpoint, hiddenOrchBacking)
+	if kind == "transport" {
+		return fmt.Errorf("dial upstream: connection reset: %s", identity)
+	}
+	body, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "api_error", "message": identity}})
+	return &upstreamerror.Error{Status: 502, Body: string(body)}
+}
+
+type hiddenOrchLLM struct {
+	*fusionEchoLLM
+	// fail maps a backing model to the hiddenOrchFailure kind its final (or
+	// only) call fails with.
+	fail map[string]string
+	// webSearch plans one search, then answers once the result is in.
+	webSearch bool
+	// subagentController delegates one task, then answers once it returns.
+	subagentController string
+}
+
+func (l *hiddenOrchLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
+	hasToolResult := false
+	for _, message := range req.Messages {
+		hasToolResult = hasToolResult || message.Role == "tool"
+	}
+	final := !l.webSearch || hasToolResult
+	if kind := l.fail[req.Model]; final && kind != "" {
+		if kind == "partial" {
+			// Metered output, then a failure: the step is billed.
+			if _, err := fmt.Fprintf(out, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_partial\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"msg-model\",\"stop_reason\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"); err != nil {
+				return err
+			}
+			kind = "transport"
+		}
+		return hiddenOrchFailure(kind)
+	}
+	if req.Model == l.subagentController && l.subagentController != "" {
+		l.fusionEchoLLM.mu.Lock()
+		l.fusionEchoLLM.calls = append(l.fusionEchoLLM.calls, fusionEchoCall{Model: req.Model, LastMessage: lastChatMessageText(req.Messages), SystemMessage: firstSystemMessageText(req.Messages)})
+		l.fusionEchoLLM.mu.Unlock()
+		if hasToolResult {
+			return writeAnthropicTextTestStream(out, "msg-model", "final after subagent")
+		}
+		return writeAnthropicToolUseArgsTestStream(out, subagentPrivateToolName, `{"task_name":"risk","task_description":"Summarize the risk."}`)
+	}
+	if l.webSearch {
+		if !final {
+			return writeAnthropicToolUseArgsTestStream(out, adapter.TrustedRouterWebSearchFunction, `{"query":"trusted router release"}`)
+		}
+		return writeAnthropicTextTestStream(out, "msg-model", "The release is live at https://example.com/release")
+	}
+	return l.fusionEchoLLM.InvokeStreaming(ctx, req, anthropicReq, out, options...)
+}
+
+func newHiddenOrchLLM(fail map[string]string) *hiddenOrchLLM {
+	return &hiddenOrchLLM{
+		fusionEchoLLM: &fusionEchoLLM{textByModel: map[string]string{
+			hiddenOrchBacking: hiddenOrchAnswer,
+			"model/selector":  `{"selected_index":2,"rationale":"hidden member answered"}`,
+			"model/mapper":    `{"parts":[{"title":"Part A","prompt":"answer part A"},{"title":"Part B","prompt":"answer part B"}]}`,
+			// model/refuser declines, so an advisor fallback recorded as an
+			// attempt still leaves the run failed.
+			"model/refuser": "I can't help with that.",
+		}},
+		fail: fail,
+	}
+}
+
+// serveHiddenOrchHTTP sends one request through serveOne and returns the
+// decoded HTTP body.
+func serveHiddenOrchHTTP(t *testing.T, gateway *trustedrouter.Client, provider llm.Client, path, body string) (int, []byte) {
+	t.Helper()
+	server, client := net.Pipe()
+	defer client.Close()
+	go serveOne(context.Background(), server, auth.New(nil), provider, nil, nil, gateway, nil)
+	if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nAuthorization: Bearer bearer\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", path, len(body), body); err != nil {
+		t.Fatal(err)
+	}
+	return readHiddenOrchResponse(t, bufio.NewReader(client))
+}
+
+func readHiddenOrchResponse(t *testing.T, reader *bufio.Reader) (int, []byte) {
+	t.Helper()
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, body
+}
+
+// serveHiddenOrchDirect runs an orchestration entry point that writes the
+// whole HTTP response to a buffer.
+func serveHiddenOrchDirect(t *testing.T, run func(io.Writer) error) (int, []byte) {
+	t.Helper()
+	var out bytes.Buffer
+	if err := run(&out); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	return readHiddenOrchResponse(t, bufio.NewReader(&out))
+}
+
+type hiddenOrchCase struct {
+	name string
+	fail map[string]string
+	// webSearch selects the scripted search loop and a fake search engine.
+	webSearch bool
+	// subagentController is the subagent controller model to script.
+	subagentController string
+	// dropSettle fails the hidden step's settlement; the enclave then retries
+	// it in the background, so settle bodies are not compared.
+	dropSettle bool
+	serve      func(t *testing.T, gateway *trustedrouter.Client, provider llm.Client) (int, []byte)
+	// publicMember is published unchanged next to the hidden step.
+	publicMember string
+	// failed runs end in a provider error rather than an answer.
+	failed bool
+}
+
+func chatOrchestrationBody(model, tool string, params string, stream bool) string {
+	return fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"compare options"}],"tools":[{"type":%q,"parameters":%s}],"max_tokens":64}`, model, stream, tool, params)
+}
+
+func hiddenOrchCases() []hiddenOrchCase {
+	httpCase := func(path, body string) func(*testing.T, *trustedrouter.Client, llm.Client) (int, []byte) {
+		return func(t *testing.T, gateway *trustedrouter.Client, provider llm.Client) (int, []byte) {
+			return serveHiddenOrchHTTP(t, gateway, provider, path, body)
+		}
+	}
+	// A caller model that is not an orchestration model gets the selected
+	// step's model as the response model.
+	const caller = "model/caller"
+	selectorParams := `{"analysis_models":["model/b",` + fmt.Sprintf("%q", hiddenOrchModel) + `],"selector_models":["model/selector"],"max_completion_tokens":64}`
+	selector := chatOrchestrationBody(trustedRouterSelectorModel, "trustedrouter:selector", selectorParams, false)
+	synthParams := `{"analysis_models":[` + fmt.Sprintf("%q", hiddenOrchModel) + `,"model/b"],"judge_models":["model/judge"],"final_models":[` + fmt.Sprintf("%q", hiddenOrchModel) + `],"max_completion_tokens":64}`
+	mapReduceParams := `{"mapper_models":["model/mapper"],"parallel_models":[` + fmt.Sprintf("%q", hiddenOrchModel) + `],"reducer_models":[` + fmt.Sprintf("%q", hiddenOrchModel) + `],"max_parts":2,"max_completion_tokens":64}`
+	mapReduce := chatOrchestrationBody(trustedRouterMapReduceModel, "trustedrouter:mapreduce", mapReduceParams, false)
+	firstSuccess := `{"analysis_models":[` + fmt.Sprintf("%q", hiddenOrchModel) + `,"model/b"],"selection_strategy":"first_success","max_completion_tokens":64}`
+	panelFails := `{"analysis_models":[` + fmt.Sprintf("%q", hiddenOrchModel) + `,"model/b"],"judge_models":["model/judge"],"final_models":["model/b"],"max_completion_tokens":64}`
+	judgeFails := `{"analysis_models":["model/b"],"judge_models":[` + fmt.Sprintf("%q", hiddenOrchModel) + `],"final_models":["model/b"],"max_completion_tokens":64}`
+	chatSearch := func(stream bool) string {
+		return fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"What changed?"}],"tools":[{"type":"web_search"}],"max_tool_calls":1,"stream":%t,"stream_options":{"include_usage":true}}`, hiddenOrchModel, stream)
+	}
+	responsesSearch := func(stream bool) string {
+		return fmt.Sprintf(`{"model":%q,"input":"What changed?","tools":[{"type":"web_search","search_context_size":"low"}],"tool_choice":"required","store":false,"stream":%t}`, hiddenOrchModel, stream)
+	}
+	advisorWith := func(stream bool, worker, adviser string, autoAdvice bool) func(*testing.T, *trustedrouter.Client, llm.Client) (int, []byte) {
+		return func(t *testing.T, gateway *trustedrouter.Client, provider llm.Client) (int, []byte) {
+			req := &types.OpenAIChatRequest{
+				Model:    caller,
+				Stream:   stream,
+				Messages: []types.OpenAIChatMessage{{Role: "user", Content: "review this"}},
+				Tools: []any{map[string]any{"type": trustedRouterAdvisorTool, "parameters": map[string]any{
+					"worker_models": []any{worker}, "advisor_models": []any{adviser}, "auto_initial_advice": autoAdvice,
+				}}},
+			}
+			return serveHiddenOrchDirect(t, func(w io.Writer) error {
+				_, err := maybeServeAdvisor(context.Background(), w, provider, req, gateway, nil, "bearer", nil, "log_hidden_advisor")
+				return err
+			})
+		}
+	}
+	advisor := func(stream bool) func(*testing.T, *trustedrouter.Client, llm.Client) (int, []byte) {
+		return advisorWith(stream, hiddenOrchModel, "model/b", false)
+	}
+	subagentWith := func(stream bool, controller, worker string) func(*testing.T, *trustedrouter.Client, llm.Client) (int, []byte) {
+		return func(t *testing.T, gateway *trustedrouter.Client, provider llm.Client) (int, []byte) {
+			req := &types.OpenAIChatRequest{
+				Model:    controller,
+				Stream:   stream,
+				Messages: []types.OpenAIChatMessage{{Role: "user", Content: "check the risk"}},
+				Tools: []any{map[string]any{"type": openRouterSubagentTool, "parameters": map[string]any{
+					"model": worker, "max_tool_calls": 1, "max_completion_tokens": 64,
+				}}},
+			}
+			return serveHiddenOrchDirect(t, func(w io.Writer) error {
+				_, err := maybeServeSubagent(context.Background(), w, provider, req, gateway, nil, "bearer", nil, "log_hidden_subagent")
+				return err
+			})
+		}
+	}
+	subagent := func(stream bool) func(*testing.T, *trustedrouter.Client, llm.Client) (int, []byte) {
+		return subagentWith(stream, hiddenOrchModel, "model/b")
+	}
+
+	return []hiddenOrchCase{
+		{name: "selector/json", serve: httpCase("/v1/chat/completions", selector), publicMember: "model/b@public-provider/prepaid"},
+		{name: "selector/caller-json", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:selector", selectorParams, false)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "selector/caller-stream", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:selector", selectorParams, true)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "synth/caller-json", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:synth", synthParams, false)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "synth/caller-first-success-json", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:synth", firstSuccess, false)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "mapreduce/caller-json", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:mapreduce", mapReduceParams, false)), publicMember: "model/mapper@public-provider/prepaid"},
+		{name: "mapreduce/caller-stream", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:mapreduce", mapReduceParams, true)), publicMember: "model/mapper@public-provider/prepaid"},
+		{name: "synth/json", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", synthParams, false)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "synth/stream", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", synthParams, true)), publicMember: "model/b@public-provider/prepaid"},
+		{name: "mapreduce/json", serve: httpCase("/v1/chat/completions", mapReduce), publicMember: "model/mapper@public-provider/prepaid"},
+		{name: "advisor/json", serve: advisor(false)},
+		{name: "advisor/stream", serve: advisor(true)},
+		{name: "subagent/json", serve: subagent(false)},
+		{name: "subagent/stream", serve: subagent(true)},
+		{name: "chat-web-search/json", webSearch: true, serve: httpCase("/v1/chat/completions", chatSearch(false))},
+		{name: "chat-web-search/stream", webSearch: true, serve: httpCase("/v1/chat/completions", chatSearch(true))},
+		{name: "responses-web-search/json", webSearch: true, serve: httpCase("/v1/responses", responsesSearch(false))},
+		{name: "responses-web-search/stream", webSearch: true, serve: httpCase("/v1/responses", responsesSearch(true))},
+		// Provider failures that name the route.
+		{name: "selector/panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", selector), failed: true},
+		{name: "synth/stream-final-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", `{"analysis_models":["model/b"],"judge_models":["model/judge"],"final_models":[`+fmt.Sprintf("%q", hiddenOrchModel)+`],"max_completion_tokens":64}`, true)), failed: true},
+		{name: "advisor/stream-worker-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: advisor(true), failed: true},
+		{name: "advisor/stream-adviser-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: advisorWith(true, "model/b", hiddenOrchModel, true)},
+		{name: "advisor/stream-worker-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisor(true), failed: true},
+		{name: "advisor/stream-worker-settle-failure-after-refusal", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisorWith(true, hiddenOrchModel, "model/refuser", false), failed: true},
+		{name: "advisor/stream-worker-and-final-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisorWith(true, hiddenOrchModel, hiddenOrchModel, false), failed: true},
+		{name: "synth/stream-panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", panelFails, true))},
+		{name: "synth/stream-judge-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", judgeFails, true)), failed: true},
+		{name: "selector/panel-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: httpCase("/v1/chat/completions", selector), failed: true},
+		{name: "subagent/stream-worker-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, subagentController: "model/b", serve: subagentWith(true, "model/b", hiddenOrchModel)},
+		{name: "subagent/stream-controller-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: subagent(true), failed: true},
+		{name: "chat-web-search/stream-final-body-error", webSearch: true, fail: map[string]string{hiddenOrchBacking: "body"}, serve: httpCase("/v1/chat/completions", chatSearch(true)), failed: true},
+		{name: "responses-web-search/stream-final-body-error", webSearch: true, fail: map[string]string{hiddenOrchBacking: "body"}, serve: httpCase("/v1/responses", responsesSearch(true)), failed: true},
+	}
+}
+
+func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide bool) ([]byte, *hiddenOrchLLM, *hiddenOrchGateway) {
+	t.Helper()
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	// Each run starts with closed circuits, so one case's failures never
+	// turn the next into a breaker refusal.
+	resetProviderCircuitsForTest(t, time.Now)
+	if tc.webSearch {
+		previous := enclaveWebSearchClient
+		enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{
+			CostMicrodollars: 7_000,
+			Sources:          []websearch.Source{{Title: "Release", URL: "https://example.com/release", Snippet: "The release is live."}},
+		}}}
+		t.Cleanup(func() { enclaveWebSearchClient = previous })
+	}
+	gateway, recorder, closeGateway := newHiddenOrchGateway(t, hide)
+	recorder.dropSettle = tc.dropSettle
+	t.Cleanup(closeGateway)
+	provider := newHiddenOrchLLM(tc.fail)
+	provider.webSearch = tc.webSearch
+	provider.subagentController = tc.subagentController
+	status, body := tc.serve(t, gateway, provider)
+	if !tc.failed && status != http.StatusOK {
+		t.Fatalf("hide=%t status=%d body=%s", hide, status, body)
+	}
+	return body, provider, recorder
+}
+
+func hiddenOrchPrompts(provider *hiddenOrchLLM) string {
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	var b strings.Builder
+	for _, call := range provider.calls {
+		b.WriteString(call.SystemMessage + "\n" + call.LastMessage + "\n")
+	}
+	return b.String()
+}
+
+func TestHiddenOrchestrationStepsPublishOnlyPublicIdentity(t *testing.T) {
+	for _, tc := range hiddenOrchCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			hiddenBody, hiddenLLM, hiddenGateway := runHiddenOrchCase(t, tc, true)
+			publicBody, publicLLM, publicGateway := runHiddenOrchCase(t, tc, false)
+
+			for _, forbidden := range hiddenOrchForbidden {
+				if bytes.Contains(hiddenBody, []byte(forbidden)) {
+					t.Fatalf("hidden step published %q:\n%s", forbidden, hiddenBody)
+				}
+				if prompts := hiddenOrchPrompts(hiddenLLM); strings.Contains(prompts, forbidden) {
+					t.Fatalf("hidden step's %q reached another model's prompt:\n%s", forbidden, prompts)
+				}
+			}
+			// Positive control: the same route left public does publish what
+			// served it, so the checks above can fail.
+			leaked := false
+			for _, forbidden := range hiddenOrchForbidden {
+				leaked = leaked || bytes.Contains(publicBody, []byte(forbidden)) || strings.Contains(hiddenOrchPrompts(publicLLM), forbidden)
+			}
+			if !leaked {
+				t.Fatalf("public run named no internal route, so this case proves nothing:\n%s", publicBody)
+			}
+			if tc.failed || len(tc.fail) > 0 {
+				if !bytes.Contains(hiddenBody, []byte(hiddenUpstreamErrorMessage)) && !strings.Contains(hiddenOrchPrompts(hiddenLLM), hiddenUpstreamErrorMessage) {
+					t.Fatalf("hidden failure is not the neutral provider error:\n%s", hiddenBody)
+				}
+			} else if !bytes.Contains(hiddenBody, []byte(hiddenOrchModel)) {
+				t.Fatalf("hidden step does not appear under its public name:\n%s", hiddenBody)
+			}
+			if tc.publicMember != "" && !bytes.Contains(hiddenBody, []byte(tc.publicMember)) {
+				t.Fatalf("public step lost its route %q:\n%s", tc.publicMember, hiddenBody)
+			}
+			if tc.dropSettle {
+				return
+			}
+			// Hiding changes only what is published: settlement is identical.
+			hiddenSettles, publicSettles := hiddenGateway.normalizedSettles(t), publicGateway.normalizedSettles(t)
+			if strings.Join(hiddenSettles, "\n") != strings.Join(publicSettles, "\n") {
+				t.Fatalf("settle bodies differ with hiding:\nhidden=%s\npublic=%s", hiddenSettles, publicSettles)
+			}
+			if !tc.failed && len(hiddenSettles) == 0 {
+				t.Fatal("no settle bodies recorded")
+			}
+		})
+	}
+}
+
+func TestHiddenOrchestrationCallErrorEventsAreRedacted(t *testing.T) {
+	hidden := &trustedrouter.Authorization{
+		Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider,
+		HidePublicMetadata: true, ResponseModel: hiddenOrchModel, RequestedModel: hiddenOrchModel,
+	}
+	public := &trustedrouter.Authorization{Model: "model/b", EndpointID: "model/b@public-provider/prepaid", Provider: "public-provider"}
+	req := &types.OpenAIChatRequest{Model: hiddenOrchModel}
+	for _, tc := range []struct {
+		name  string
+		authz *trustedrouter.Authorization
+		want  bool
+	}{
+		{"hidden", hidden, true},
+		{"custom", &trustedrouter.Authorization{Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider, CustomModel: &trustedrouter.CustomModel{ID: hiddenOrchModel}}, true},
+		{"public", public, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, kind := range []string{"transport", "body"} {
+				original := hiddenOrchFailure(kind)
+				err := newOrchestrationCallError(original, "advisor.worker", req, tc.authz, nil, nil)
+				var events []map[string]any
+				events = append(events, advisorStreamErrorEvent(err, nil, nil))
+				var stream bytes.Buffer
+				if writeErr := writeSubagentStreamError(&stream, "req", trustedRouterSubagentModel, 1, err, nil, nil); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				var fusionStream bytes.Buffer
+				if writeErr := writeFusionStreamError(&fusionStream, "req", trustedRouterSynthModel, 1, &fusionRefundedProviderError{err: err}); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				encoded, _ := json.Marshal(events)
+				published := string(encoded) + stream.String() + fusionStream.String()
+				_, body := providerErrorBody(err, nil)
+				encodedBody, _ := json.Marshal(body)
+				_, message := upstreamErrorResponse(err)
+				published += string(encodedBody) + publicProviderErrorMessage(message, err, nil)
+				for _, forbidden := range hiddenOrchForbidden {
+					if strings.Contains(published, forbidden) == tc.want {
+						t.Fatalf("published %q = %t, want %t:\n%s", forbidden, !tc.want, tc.want, published)
+					}
+				}
+				if tc.want && !strings.Contains(published, hiddenOrchModel) {
+					t.Fatalf("hidden error event lost the public model name:\n%s", published)
+				}
+				// Classification and the error chain still see the original error.
+				if !errors.Is(err, original) || err.Error() != original.Error() || errorClass(err) != errorClass(original) {
+					t.Fatalf("error chain or class changed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestFusionCallDetailsRedactsHiddenSteps(t *testing.T) {
+	hidden := &trustedrouter.Authorization{
+		Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider,
+		HidePublicMetadata: true, ResponseModel: hiddenOrchModel,
+	}
+	item := fusionCallResult{
+		Model: hiddenOrchBacking, Endpoint: hiddenOrchEndpoint, Provider: hiddenOrchProvider, Authorization: hidden,
+		Rescue:        &fusionOverthinkingRescue{RouteType: "fusion.analysis", Model: hiddenOrchBacking},
+		Orchestration: map[string]any{"selected_model": hiddenOrchBacking},
+		Result:        adapter.StreamResult{Text: "answer"},
+	}
+	detail := fusionCallDetails(item)
+	encoded, _ := json.Marshal([]any{detail, providerUsageCall(detail, "synth")})
+	for _, forbidden := range hiddenOrchForbidden {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("detail published %q: %s", forbidden, encoded)
+		}
+	}
+	if detail["model"] != hiddenOrchModel || detail["provider"] != "trustedrouter" || detail["overthinking_rescue"] != true {
+		t.Fatalf("detail = %#v", detail)
+	}
+	// The call result itself, which settlement reads, is untouched.
+	if item.Model != hiddenOrchBacking || item.Endpoint != hiddenOrchEndpoint || item.Authorization.Provider != hiddenOrchProvider || item.Rescue.Model != hiddenOrchBacking {
+		t.Fatalf("call result was mutated: %#v", item)
+	}
+	public := item
+	public.Authorization = &trustedrouter.Authorization{Model: hiddenOrchBacking, EndpointID: hiddenOrchEndpoint, Provider: hiddenOrchProvider}
+	if got := fusionCallDetails(public); got["endpoint"] != hiddenOrchEndpoint || got["provider"] != hiddenOrchProvider || got["overthinking_model"] != hiddenOrchBacking {
+		t.Fatalf("public detail changed: %#v", got)
+	}
+}
