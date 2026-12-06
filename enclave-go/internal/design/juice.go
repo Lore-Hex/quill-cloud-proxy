@@ -14,11 +14,17 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/asyncjob"
 )
 
 const juiceURL = "https://api.tryjuice.ai/v1/generations"
 const JuiceModel = "juice-1"
 const maxReceiptBytes = 8 << 20
+
+type upstreamStatus int
+
+func (s upstreamStatus) Error() string { return fmt.Sprintf("juice: HTTP %d", int(s)) }
 
 var jobID = regexp.MustCompile(`^gen_[a-zA-Z0-9_-]{1,128}$`)
 var operationID = regexp.MustCompile(`^[a-zA-Z0-9_-]{16,128}$`)
@@ -92,7 +98,7 @@ func (j *Juice) request(ctx context.Context, method, url, reference string, body
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("juice: HTTP %d", resp.StatusCode)
+		return nil, upstreamStatus(resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReceiptBytes+1))
 	if err != nil || len(raw) > maxReceiptBytes {
@@ -162,7 +168,10 @@ func (j *Juice) Create(ctx context.Context, reference, prompt string) (*Job, err
 	if err != nil {
 		return nil, err
 	}
-	return j.do(ctx, http.MethodPost, juiceURL, reference, body)
+	job, err := j.do(ctx, http.MethodPost, juiceURL, reference, body)
+	var status upstreamStatus
+	errors.As(err, &status)
+	return job, asyncjob.SubmissionError(err, int(status))
 }
 
 // Retrieve accepts only the reference and upstream ID from the caller's

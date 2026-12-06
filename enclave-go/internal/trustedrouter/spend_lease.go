@@ -302,8 +302,12 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		out = &wire
 		policy.retryable = retryableAdmissionAuthorizationError
 	}
-	controlPlaneEndpoint, err := c.postJSONBytesWithRetryAtEndpoint(
-		ctx, spendlease.AuthorizePath, bodyBytes, out, policy, bootAuthHeader,
+	authority := -1
+	if body["route_type"] == "designs" {
+		authority = 0
+	}
+	controlPlaneEndpoint, err := c.postJSONBytesWithRetryFromEndpoint(
+		ctx, spendlease.AuthorizePath, bodyBytes, out, policy, authority, bootAuthHeader,
 	)
 	if err != nil {
 		return nil, controlPlaneEndpoint, err
@@ -352,6 +356,9 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		idempotencyKey = plan.key
 	}
 	if !marked && decoded.Data.IdempotentReplay && decoded.Data.InvocationNonce != invocationNonce {
+		if body["route_type"] == "designs" && decoded.Data.AuthorizationID != "" && controlPlaneEndpoint >= 0 {
+			return nil, controlPlaneEndpoint, &designReplay{auth: decoded.Data, authority: controlPlaneEndpoint}
+		}
 		return nil, controlPlaneEndpoint, videoReplayConflict(body, &decoded.Data, controlPlaneEndpoint)
 	}
 	// Transport retries precede this single claim; validation failures cannot
