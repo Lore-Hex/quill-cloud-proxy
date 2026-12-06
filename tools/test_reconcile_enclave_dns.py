@@ -839,6 +839,8 @@ def run_reconcile(
             code: object = reconciler.main()
         except SystemExit as exc:
             code = exc.code
+        except KeyboardInterrupt:
+            code = KeyboardInterrupt
     return SimpleNamespace(
         code=code,
         writes=writes,
@@ -5244,27 +5246,96 @@ class VerifierProcessGroupTests(unittest.TestCase):
             self.assertIs(reconciler.attest("203.0.113.1", "sha256:release"), False)
         self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
 
-    def test_a_ctrl_c_while_the_verifier_starts_leaves_nothing_running(self) -> None:
-        # SIGINT reaches the main thread alone, where the balancer's checks
-        # through its address run the verifier. Here it lands once the
-        # verifier runs and before Popen() has returned.
-        made: list[subprocess.Popen] = []
+    # Like `uv run`, a verifier that answers: its child runs for a moment,
+    # and it waits for it.
+    ANSWERS = "#!/bin/sh\nsleep 0.6 &\necho $! > \"$VERIFIER_PID_FILE\"\nwait\necho checked\n"
+    INSTANCE = located(("203.0.113.1", "us-east4"))[0]
+
+    @staticmethod
+    def ctrl_c(count: int) -> None:
+        for _ in range(count):
+            os.kill(os.getpid(), signal.SIGINT)
+            # Its handler has run by the end of this.
+            time.sleep(0.05)
+
+    def in_a_run(self, step):
+        """step()'s answer, run as main() runs a run (_ctrl_c_deferred): the
+        Ctrl-C it was sent is raised once, after it."""
+        answered = []
+        with self.assertRaises(KeyboardInterrupt):
+            with reconciler._ctrl_c_deferred():
+                answered.append(step())
+        self.assertEqual(len(answered), 1, "a Ctrl-C cut the step short")
+        return answered[0]
+
+    def test_in_a_run_a_ctrl_c_at_any_stage_of_a_probe_lets_it_end_first(self) -> None:
+        # One Ctrl-C or two, at the verifier's start (it runs, and Popen() has
+        # not returned), while it is waited for, before its kill or during
+        # the drain after it: the probe ends as it would have, with nothing
+        # of it left running, and the Ctrl-C is raised after.
         test = self
+        for stage in ("start", "wait", "kill", "drain"):
+            for count in (1, 2):
+                with self.subTest(stage=stage, count=count):
+                    made: list[subprocess.Popen] = []
 
-        class InterruptedWhileStarting(REAL_POPEN):
-            def __init__(self, *args, **kwargs) -> None:
-                super().__init__(*args, **kwargs)
-                made.append(self)
-                test.verifier()
-                os.kill(os.getpid(), signal.SIGINT)
-                # Its handler has run by the end of this.
-                time.sleep(0.2)
+                    class Interrupted(REAL_POPEN):
+                        def __init__(self, *args, **kwargs) -> None:
+                            super().__init__(*args, **kwargs)
+                            self.calls = 0
+                            made.append(self)
+                            if stage == "start":
+                                test.verifier()
+                                test.ctrl_c(count)
 
-        with mock.patch.object(subprocess, "Popen", InterruptedWhileStarting), \
-                self.assertRaises(KeyboardInterrupt):
-            reconciler.attest("203.0.113.1", "sha256:release")
-        self.assert_ended(made[0])
-        self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
+                        def communicate(self, *args, **kwargs):
+                            self.calls += 1
+                            if stage == "wait" and self.calls == 1:
+                                threading.Timer(0.2, test.ctrl_c, (count,)).start()
+                            if stage == "drain" and self.calls == 2:
+                                test.ctrl_c(count)
+                            return super().communicate(*args, **kwargs)
+
+                    real_end = reconciler._end_verifier
+
+                    def end(process: subprocess.Popen) -> None:
+                        if stage == "kill":
+                            test.ctrl_c(count)
+                        real_end(process)
+
+                    cut = stage in ("kill", "drain")
+                    (self.bin / "uv").write_text(self.WRAPPER if cut else self.ANSWERS)
+                    self.pid_file.unlink(missing_ok=True)
+                    with mock.patch.object(subprocess, "Popen", Interrupted), \
+                            mock.patch.object(reconciler, "_end_verifier", end), \
+                            mock.patch.object(reconciler, "ATTESTATION_TIMEOUT_SECONDS",
+                                              self.CUT if cut else reconciler.ATTESTATION_TIMEOUT_SECONDS):
+                        healthy = self.in_a_run(lambda: reconciler.attest("203.0.113.1", "sha256:release"))
+                    # As without the Ctrl-C: it answered, or ran to its own timeout.
+                    self.assertIs(healthy, not cut)
+                    self.assert_ended(made[0])
+                    self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
+
+    def test_in_a_run_a_ctrl_c_lets_the_first_rounds_pool_end_first(self) -> None:
+        # The first round's pool is the round's own (_attest_instances), not
+        # one the run's end joins: one Ctrl-C or two while it is waited for
+        # and joined cut neither short.
+        (self.bin / "uv").write_text(self.ANSWERS)
+        for count in (1, 2):
+            with self.subTest(count=count):
+                self.pid_file.unlink(missing_ok=True)
+
+                def round_(count: int = count) -> list:
+                    # While the round's verifier runs (0.6 s): the first Ctrl-C
+                    # lands in the wait for it, a second in the pool's join.
+                    for n in range(count):
+                        threading.Timer(0.2 + 0.15 * n, os.kill, (os.getpid(), signal.SIGINT)).start()
+                    return reconciler._attest_instances([self.INSTANCE], "sha256:release")
+
+                results = self.in_a_run(round_)
+                self.assertEqual(results, [(self.INSTANCE, True)])
+                self.assertEqual((self.limiter._running, self.limiter._busy), (0, set()))
+                self.assertTrue(self.gone(self.verifier()), "the verifier outlived its round")
 
     def test_a_verifier_reaped_before_a_ctrl_c_is_sent_no_signal(self) -> None:
         # communicate() waits a moment for the process after a Ctrl-C, and
@@ -5346,9 +5417,10 @@ class VerifierProcessGroupTests(unittest.TestCase):
                 self.assertTrue(self.gone(self.verifier()), "the verifier outlived its probe")
 
     def test_a_ctrl_c_interrupts_the_main_thread_alone(self) -> None:
-        # Why only the main thread's verifiers need a Ctrl-C held: Python runs
-        # a signal's handler on the main thread alone, so a verifier run on a
-        # pool thread (every instance probe's) is never interrupted.
+        # Why the run's deferral (_ctrl_c_deferred) is the main thread's
+        # alone: Python runs a signal's handler on the main thread alone, so
+        # a verifier run on a pool thread (every instance probe's) is never
+        # interrupted.
         uv = self.bin / "uv"
         uv.write_text("#!/bin/sh\nsleep 0.5\necho checked\n")
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
@@ -6673,8 +6745,8 @@ class BenchClockTests(unittest.TestCase):
                     with self.subTest(path=path.name, counted=ast.unparse(node)):
                         if isinstance(duration, ast.Name) and not names:
                             continue  # a parameter: its callers are counted
-                        if isinstance(duration, ast.Constant):
-                            # An hour stands for no deadline.
+                        if isinstance(node, ast.BinOp) and isinstance(duration, ast.Constant):
+                            # An hour stands for no deadline (never for a sleep).
                             self.assertGreaterEqual(duration.value, 3600)
                             continue
                         self.assertTrue(names and names <= scaled, names)
@@ -6733,34 +6805,163 @@ class RunEndTests(unittest.TestCase):
                 self.assertIs(at_release["closed"], True)
                 self.assertEqual(reconciler._RUN_EXECUTORS, [])
 
-    def test_a_ctrl_c_while_the_run_ends_cuts_no_wait_short_and_the_lease_is_released_after(self) -> None:
-        # An operator's Ctrl-C reaches the main thread alone; here it lands
-        # while that thread waits for the run's background work.
+    def test_a_ctrl_c_while_the_run_ends_cuts_no_wait_short_and_is_raised_after_the_lease(self) -> None:
+        # One Ctrl-C or two while the main thread waits for the run's
+        # background work, or while it releases the lease: the work ends,
+        # the lease is released (the pass itself had ended, and well), and
+        # main() raises KeyboardInterrupt once, after.
         ctrl_c_raises(self)
-        events: list[object] = []
+        for where in ("join", "release"):
+            for count in (1, 2):
+                with self.subTest(where=where, count=count):
+                    events: list[object] = []
 
-        def background() -> None:
-            time.sleep(0.2)
-            os.kill(os.getpid(), signal.SIGINT)
-            time.sleep(0.3)
-            events.append("background finished")
+                    def background() -> None:
+                        time.sleep(0.2)
+                        if where == "join":
+                            VerifierProcessGroupTests.ctrl_c(count)
+                        time.sleep(0.3)
+                        events.append("background finished")
 
-        def unlocked() -> int:
-            reconciler._background("test").submit(background)
-            return 0
+                    def unlocked() -> int:
+                        reconciler._background("test").submit(background)
+                        return 0
 
-        def finish(lease, *, succeeded: bool) -> None:
-            events.append(("lease finished", succeeded))
+                    def finish(lease, *, succeeded: bool) -> None:
+                        if where == "release":
+                            VerifierProcessGroupTests.ctrl_c(count)
+                        events.append(("lease finished", succeeded))
 
-        with mock.patch.object(sys, "argv", [str(SCRIPT), "--apply"]), \
-                mock.patch.object(reconciler, "acquire_reconcile_lease",
-                                  return_value=reconciler.ReconcileLease("execution-one", 7, 100.0)), \
-                mock.patch.object(reconciler, "finish_reconcile_lease", side_effect=finish), \
-                mock.patch.object(reconciler, "_main_unlocked", side_effect=unlocked), \
-                self.assertRaises(KeyboardInterrupt):
-            reconciler.main()
-        self.assertEqual(events, ["background finished", ("lease finished", False)])
-        self.assertEqual(reconciler._RUN_EXECUTORS, [])
+                    with mock.patch.object(sys, "argv", [str(SCRIPT), "--apply"]), \
+                            mock.patch.object(reconciler, "acquire_reconcile_lease",
+                                              return_value=reconciler.ReconcileLease("execution-one", 7, 100.0)), \
+                            mock.patch.object(reconciler, "finish_reconcile_lease", side_effect=finish), \
+                            mock.patch.object(reconciler, "_main_unlocked", side_effect=unlocked), \
+                            self.assertRaises(KeyboardInterrupt):
+                        reconciler.main()
+                    self.assertEqual(events, ["background finished", ("lease finished", True)])
+                    self.assertEqual(reconciler._RUN_EXECUTORS, [])
+                    self.assertIs(reconciler._INTERRUPTED, False)
+
+
+class CtrlCDeferralTests(unittest.TestCase):
+    """main() records an operator's Ctrl-C and raises it once the run is
+    over (_ctrl_c_deferred); the run stops at its next safe point, before a
+    step that writes (_stop_if_interrupted)."""
+
+    STEPS = ("delegations", "membership", "nyte", "confidential", "trusted", "canonical", "regional")
+
+    def setUp(self) -> None:
+        ctrl_c_raises(self)
+
+    @classmethod
+    def step(cls, name: str) -> str:
+        """The step of the pass that writes the record `name`."""
+        if name.startswith("_acme-challenge."):
+            return "delegations"
+        if name in MEMBERSHIP_NAMES:
+            return "membership"
+        bare = name.rstrip(".")
+        for step, hosts in (("nyte", reconciler.NYTE_API_HOSTS), ("confidential", reconciler.CONFIDENTIAL_HOSTS),
+                            ("trusted", reconciler.TRUSTED_HOSTS)):
+            if bare in hosts:
+                return step
+        if name in {"api.trustedrouter.com.", "api.quillrouter.com."}:
+            return "canonical"
+        if name.startswith("api-") and name.endswith(".quillrouter.com."):
+            return "regional"
+        raise AssertionError(f"a record of no step: {name}")
+
+    def run_pass(self, hooks: dict[str, object] | None = None) -> SimpleNamespace:
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True))
+            stack.enter_context(mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED))
+            for name, hook in (hooks or {}).items():
+                stack.enter_context(mock.patch.object(reconciler, name, side_effect=hook))
+            return run_reconcile(pending=frozenset(), real_confidential=True, lease=True)
+
+    def test_a_ctrl_c_in_a_step_lets_it_end_and_nothing_after_it_is_written(self) -> None:
+        baseline = self.run_pass()
+        self.assertEqual(baseline.code, 0, baseline.log)
+        self.assertEqual({self.step(name) for name, _type in baseline.order}, set(self.STEPS))
+        # Where each step ends, and which steps it has written by then. The
+        # derived names' probes start between the first round and the first
+        # step that writes (the membership), and write nothing themselves.
+        ends = {
+            "the first round": ("attest_fleet_with_release_fallback", "delegations"),
+            "the derived probes' start": ("start_derived_probes", "delegations"),
+            "membership": ("reconcile_membership", "membership"),
+            "nyte": ("reconcile_nyte", "nyte"),
+            "confidential": ("reconcile_confidential", "confidential"),
+            "trusted": ("reconcile_trusted", "trusted"),
+            "canonical": ("reconcile_canonical_record", "canonical"),
+            "regional": ("reconcile_regional", "regional"),
+        }
+        for at, (function, last) in ends.items():
+            real = REAL_RECONCILE_TRUSTED if function == "reconcile_trusted" else getattr(reconciler, function)
+            for count in (1, 2):
+                with self.subTest(at=at, count=count):
+                    def ended(*args, real=real, count=count, **kwargs):
+                        answer = real(*args, **kwargs)
+                        VerifierProcessGroupTests.ctrl_c(count)
+                        return answer
+
+                    result = self.run_pass({function: ended})
+                    self.assertIs(result.code, KeyboardInterrupt, result.log)
+                    written = self.STEPS[:self.STEPS.index(last) + 1]
+                    self.assertEqual(result.order,
+                                     [entry for entry in baseline.order if self.step(entry[0]) in written])
+                    # A pass that ended in the middle is released as failed;
+                    # one that got to its end, as it ended.
+                    self.assertEqual(result.finished, [("execution-one", last == "regional")])
+                    self.assertEqual(result.log.count("interrupted (Ctrl-C)"), int(last != "regional"))
+                    self.assertIs(reconciler._INTERRUPTED, False)
+
+    def test_after_a_ctrl_c_in_the_first_round_no_probe_starts(self) -> None:
+        real = reconciler.attest_fleet_with_release_fallback
+        for count in (1, 2):
+            with self.subTest(count=count):
+                def ended(*args, count=count, **kwargs):
+                    answer = real(*args, **kwargs)
+                    VerifierProcessGroupTests.ctrl_c(count)
+                    return answer
+
+                with mock.patch.object(reconciler, "start_derived_probes",
+                                       wraps=reconciler.start_derived_probes) as start:
+                    result = self.run_pass({"attest_fleet_with_release_fallback": ended})
+                self.assertIs(result.code, KeyboardInterrupt, result.log)
+                start.assert_not_called()
+
+    def test_a_run_that_ignores_ctrl_c_keeps_ignoring_it(self) -> None:
+        # A process started in the background ignores SIGINT; the run sets no
+        # handler of its own then, and a Ctrl-C changes nothing.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        with reconciler._ctrl_c_deferred():
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+            VerifierProcessGroupTests.ctrl_c(1)
+        self.assertIs(reconciler._INTERRUPTED, False)
+
+    def test_off_the_main_thread_no_handler_is_set(self) -> None:
+        def seen() -> object:
+            with reconciler._ctrl_c_deferred():
+                return signal.getsignal(signal.SIGINT)
+
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            self.assertIs(pool.submit(seen).result(timeout=10), signal.default_int_handler)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_the_handler_is_put_back_however_the_run_ends(self) -> None:
+        for raised in (None, SystemExit(1), KeyboardInterrupt()):
+            with self.subTest(raised=raised):
+                try:
+                    with reconciler._ctrl_c_deferred():
+                        self.assertIsNot(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+                        if raised is not None:
+                            raise raised
+                except (SystemExit, KeyboardInterrupt) as exc:
+                    self.assertIs(exc, raised)
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+                self.assertIs(reconciler._INTERRUPTED, False)
 
 
 if __name__ == "__main__":

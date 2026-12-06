@@ -1113,32 +1113,66 @@ def attestations_per_probe(*, require_exporter: bool) -> int:
     return max(1, ATTESTATION_SAMPLES) * (2 if require_exporter else 1)
 
 
-@contextlib.contextmanager
-def _interrupts_held() -> Iterator[None]:
-    """Hold a Ctrl-C until the block is over, then raise it.
+# A Ctrl-C during a run, recorded by _ctrl_c_deferred and read at the run's
+# safe points (_stop_if_interrupted). The main thread alone sets and reads it.
+_INTERRUPTED = False
 
-    For a step that must not be cut in half. Python runs a signal's handler
-    on the main thread alone, so only the main thread is ever interrupted
-    (KeyboardInterrupt); on any other thread this does nothing. Nothing in
-    production sends SIGINT: a Cloud Run job is stopped with SIGTERM, then
-    SIGKILL, and SIGTERM's default action (no handler is set here) ends the
-    process at once, with no finally block run; a cancelled GitHub Actions
-    step's SIGINT and SIGTERM go to its shell alone, not to this process. An
-    operator's Ctrl-C reaches it, and this is for that.
+
+@contextlib.contextmanager
+def _ctrl_c_deferred() -> Iterator[None]:
+    """A Ctrl-C during the block (main(): the whole run) is recorded, not raised
+    where it lands; it is raised once, after the block.
+
+    Python runs a signal's handler on the main thread alone, between two of
+    its steps, so a KeyboardInterrupt could land anywhere the main thread
+    is: between a verifier's start and the code that would kill it, in the
+    middle of that kill, or in a pool's join, and the lease could then be
+    released while something of the run still ran. Here no KeyboardInterrupt
+    lands anywhere. The run stops at its next safe point instead
+    (_stop_if_interrupted, between the steps that write), and each step
+    ends as it would have: its verifiers finish or are killed and reaped,
+    its pools are joined. If the run gets to its end, KeyboardInterrupt is
+    raised then, once, after the lease is released; a second Ctrl-C changes
+    nothing. Nothing in production sends SIGINT: a Cloud Run job is stopped
+    with SIGTERM, then SIGKILL, and SIGTERM's default action (no handler is
+    set) ends the process at once; a cancelled GitHub Actions step signals
+    its shell alone. This is for an operator's Ctrl-C. A process that
+    ignores SIGINT (one started in the background) keeps ignoring it, and
+    off the main thread (where no handler can be set) this does nothing.
     """
-    if threading.current_thread() is not threading.main_thread():
+    global _INTERRUPTED
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGINT) is signal.SIG_IGN):
         yield
         return
-    held: list[int] = []
-    previous = signal.signal(signal.SIGINT, lambda signum, _frame: held.append(signum))
+
+    def record(_signum: int, _frame: object) -> None:
+        # Only this: a handler runs in the middle of whatever the main
+        # thread was doing, so it takes no lock and writes nothing.
+        global _INTERRUPTED
+        _INTERRUPTED = True
+
+    _INTERRUPTED = False
+    previous = signal.signal(signal.SIGINT, record)
     try:
         yield
     finally:
         signal.signal(signal.SIGINT, previous)
-        if held:
-            # As it would have been handled: KeyboardInterrupt, unless the
-            # process ignores SIGINT.
-            signal.raise_signal(signal.SIGINT)
+        interrupted, _INTERRUPTED = _INTERRUPTED, False
+    # Reached only if the block ended without raising: one that raised
+    # (at a safe point, KeyboardInterrupt itself) already ends the run.
+    if interrupted:
+        raise KeyboardInterrupt
+
+
+def _stop_if_interrupted() -> None:
+    """A safe point of the run, before a step that writes: after a Ctrl-C the
+    run writes nothing more and ends here (KeyboardInterrupt), and main()
+    leaves nothing of it behind before it releases the lease."""
+    if _INTERRUPTED:
+        log("reconcile: interrupted (Ctrl-C): nothing more is written; the run ends once "
+            "what it started has ended")
+        raise KeyboardInterrupt
 
 
 # How long a killed verifier's process group has to close its output.
@@ -1159,23 +1193,20 @@ def _run_verifier(argv: list[str], *, timeout: float) -> subprocess.CompletedPro
     attest() gives back its slot only once nothing of the probe can run
     (_end_verifier).
 
-    A Ctrl-C (it reaches the main thread alone, where the balancer's checks
-    through its address run the verifier) is held while the group starts
-    and while it is killed: there is no moment at which the verifier runs
-    and nothing is left to kill it. Output is decoded with errors="replace":
-    a character the kill cut in half is no reason to lose the timeout.
+    During a run no Ctrl-C lands here (_ctrl_c_deferred): the verifier's
+    start, its wait and its kill are never cut in half. Output is decoded
+    with errors="replace": a character the kill cut in half is no reason to
+    lose the timeout.
     """
     process = None
     try:
-        with _interrupts_held():
-            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, text=True, errors="replace",
-                                       start_new_session=True)
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, errors="replace",
+                                   start_new_session=True)
         stdout, stderr = process.communicate(timeout=timeout)
     except BaseException:
         if process is not None:
-            with _interrupts_held():
-                _end_verifier(process)
+            _end_verifier(process)
         raise
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
@@ -1186,8 +1217,8 @@ def _end_verifier(process: subprocess.Popen) -> None:
     The group is signalled only while `uv` is unreaped: until it is reaped
     its pid, the group's id, cannot be another process's, and nothing but
     this call reaps it. communicate() reaps it itself if it ends while a
-    Ctrl-C is raised (it waits a moment for it): then nothing is sent, as
-    `uv` has ended, and the verifier it waits for before it ends.
+    Ctrl-C is raised outside a run (it waits a moment for it): then nothing
+    is sent, as `uv` has ended, and the verifier it waits for before it ends.
     """
     try:
         if process.returncode is None:
@@ -1202,7 +1233,9 @@ def _end_verifier(process: subprocess.Popen) -> None:
     finally:
         for pipe in (process.stdout, process.stderr):
             if pipe is not None:
-                pipe.close()
+                # One that cannot be closed keeps neither the other open nor `uv` unreaped.
+                with contextlib.suppress(OSError):
+                    pipe.close()
         if process.returncode is None:
             process.wait()
 
@@ -4163,6 +4196,9 @@ def _main_unlocked() -> int:
             healthy.append(inst)
             by_region.setdefault(inst["region"], []).append(inst["ip"])
 
+    # After a Ctrl-C (here and before each step below) nothing more starts
+    # or is written (_stop_if_interrupted).
+    _stop_if_interrupted()
     # One snapshot of the drains feeds every write below. The attestation
     # rounds between here and those writes take tens of seconds, and a deploy
     # can set a drain meanwhile, so every write re-reads and compares first
@@ -4268,6 +4304,7 @@ def _main_unlocked() -> int:
 
     try:
         with pinned_drains(persistent, mode=balancer_mode):
+            _stop_if_interrupted()
             # Above the floor, and with flat records, the membership records
             # come first: they need nothing the derived names find, and the
             # derived names wait on probes that can take most of a minute at
@@ -4282,11 +4319,13 @@ def _main_unlocked() -> int:
                 publisher.require_canonical(API_HOST.rstrip("."))
                 log_balancer_verdict(publisher)
             with_publisher = {} if publisher is None else {"publisher": publisher}
+            _stop_if_interrupted()
             try:
                 reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher, **probed("nyte"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 confidential_failed = True
                 log(f"reconcile: NYTE membership update failed: {exc}")
+            _stop_if_interrupted()
             try:
                 reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher,
                                        **probed("confidential"))
@@ -4294,6 +4333,7 @@ def _main_unlocked() -> int:
                 confidential_failed = True
                 log(f"reconcile: confidential membership update failed: {exc}")
 
+            _stop_if_interrupted()
             try:
                 reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher,
                                   **probed("trusted"))
@@ -4317,6 +4357,7 @@ def _main_unlocked() -> int:
                 healthy_ips = sorted({inst["ip"] for inst in canonical_healthy})
                 below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)
 
+            _stop_if_interrupted()
             if below_the_floor:
                 if publisher is not None:
                     withdraw_balancer_below_the_floor(publisher, apply=args.apply)
@@ -4393,6 +4434,7 @@ def _main_unlocked() -> int:
                 unanswered = {inst["region"] for inst, _host, ok in regional_results if ok is None}
                 written = known_enclave_regions() - unanswered
                 passing = [inst for inst, _host, ok in regional_results if ok and inst["region"] in written]
+                _stop_if_interrupted()
                 ends = regional_end(run_started)
                 regional_late = not reconcile_regional(
                     regional_attested(regional_results),
@@ -4544,6 +4586,13 @@ _RUN_STARTED: float | None = None
 
 
 def main() -> int:
+    # A Ctrl-C anywhere in the run, its end and the lease's release included,
+    # is raised once they are over (_ctrl_c_deferred).
+    with _ctrl_c_deferred():
+        return _run()
+
+
+def _run() -> int:
     global _RUN_STARTED, _PROBES, _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     _RUN_STARTED = balancer._monotonic()
     _PROBES = run_probes = ProbeLimiter()
@@ -4573,17 +4622,16 @@ def _end_run(run_probes: ProbeLimiter) -> None:
     at once instead of running after the run ended; one already running
     finishes within its own timeout and is waited for, as is background
     work that has begun; the rest is cancelled. An executor stays listed
-    until it has been joined, and a Ctrl-C meanwhile is held until every
-    join is over (_interrupts_held): the lease is released after this, and
-    must not be while anything of the run still runs.
+    until it has been joined. No Ctrl-C cuts a join short (_ctrl_c_deferred):
+    the lease is released after this, and must not be while anything of the
+    run still runs.
     """
     global _PROBES
-    with _interrupts_held():
-        run_probes.close()
-        while _RUN_EXECUTORS:
-            _RUN_EXECUTORS[-1].shutdown(wait=True, cancel_futures=True)
-            _RUN_EXECUTORS.pop()
-        _PROBES = ProbeLimiter()
+    run_probes.close()
+    while _RUN_EXECUTORS:
+        _RUN_EXECUTORS[-1].shutdown(wait=True, cancel_futures=True)
+        _RUN_EXECUTORS.pop()
+    _PROBES = ProbeLimiter()
 
 
 def _main_once() -> int:
