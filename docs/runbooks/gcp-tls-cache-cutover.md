@@ -63,10 +63,18 @@ not restrict access.
    A principal that can change policy remains an administrator; do not market
    this as protection against that principal changing the rules.
 3. Use the reference digest from the normal independently reproduced build.
-   An authorized TLS administrator approves the exact digest selected for
-   release. The same person may author or merge the release and approve the
-   digest; a second human sign-off is not required. Approval does not carry
-   over to a different digest.
+   The release operator (human or automation acting on the administrator's
+   behalf) performs the checks and follows the rollout. The requester does
+   not need to inspect the image, run the canary, or repeat the verification.
+   Record the selected workflow run/attempt, full source SHA, both successful
+   build jobs and their comparison, and the published registry digest. Read
+   the manifest and config by digest, not by tag. A build match is not proof
+   of runtime custody or a successful customer request.
+   For routine GCP gateway releases the operator may act under the
+   [standing authorization](#standing-authorization) below. Record a new
+   admission decision for **each exact digest**; never copy the evidence or
+   decision from a previous release. No repeat approval from the requester
+   or second human sign-off is required within that scope.
    Authorize only that measured identity on the separate ciphertext bucket and
    wrapping key. Do not grant the whole pool, the VM account, object-storage
    service agents, or an older image just to get a deployment through startup.
@@ -84,10 +92,16 @@ not restrict access.
    service-account operation, or a standalone log line is not that proof.
    Before taking the GCP rollout lease, the release runs
    `python3 tools/check_gcp_tls_admission.py <image-digest>`. This only reads
-   the two resource policies. A miss stops before drain; it is not a request
-   to authorize a superseded image. Once the key administrator has approved
-   the selected digest and the bindings are effective, retry the failed gate.
-   This check does not prove effective IAM, custody or attestation.
+   the two resource policies; it does not prove effective IAM, custody or
+   attestation. A miss stops before drain; it is not a request
+   to authorize a superseded image. After qualifying custody and confirming
+   the selected digest is still current, apply only its authorized bindings
+   and read them back. If admission failed before rollout, the operator retries
+   the failed jobs on that same run through the normal gates, then follows
+   regional rollout, final trust publication and closure. Do not dispatch a
+   fresh workflow to bypass CI. If the selected image changes, start its
+   verification separately. For a paid route, verify delivery and settlement
+   with an authorized end-to-end purchase before announcing availability.
 4. In an isolated rehearsal, prove DNS-01 issuance into an empty cache, cold
    restart, a second replica reading the issued certificate, and renewal.
    Include the primary hostname as well as shared aliases. Legacy replicas
@@ -111,6 +125,35 @@ not restrict access.
 Ordinary browsers still rely on the site's JavaScript, Web PKI and DNS.
 Changing server key custody does not turn a separate attestation request
 into proof about the connection carrying a prompt.
+
+### Standing authorization
+
+The TLS administrator delegates routine verification, exact-image admission
+and gated rollout to the release operator for this GCP gateway only. This is
+an operating instruction, not a new IAM role. It applies only to a selected
+protected-main release from the normal workflow with passing CI, matching
+independent builds and the unchanged custody design above.
+
+For each selected digest:
+
+1. Use one private, non-debug, auto-deleting custody VM with no inbound
+   traffic. Limit temporary access to the measured identity, synthetic object
+   prefix and existing wrapping key. If KMS data-read logging is needed,
+   preserve existing settings, enable only the missing KMS logging for at
+   most ten minutes, and arm rollback before changing it.
+2. Require the direct human encrypt/decrypt denials, a successful custody
+   task and independent KMS Encrypt **and** Decrypt records for the exact
+   instance subject and key. Verify VM and temporary-grant cleanup and audit
+   restoration. Recheck the selected source and digest before serving access.
+3. Only then bind that digest to the existing sealed cache and wrapping key.
+   Read back both policies, run the admission preflight, and continue the
+   normal rollout. Keep the decision and evidence with the release record.
+
+Stop rather than widening access if any check fails or the release is
+superseded. A change of issuer, pool, project, resources, launch or custody
+policy, broader IAM, or a second canary after failure needs separate
+authorization. This delegation does not authorize paid tests, certificate
+orders, or changes to another cloud.
 
 ### Single issuer before serving
 
