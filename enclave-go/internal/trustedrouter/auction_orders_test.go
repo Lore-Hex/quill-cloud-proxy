@@ -590,6 +590,10 @@ func TestAuctionOrdersRejectsInvalidInputsAndMissingData(t *testing.T) {
 	if _, err := client.AuctionOrderRegister(context.Background(), AuctionOrderRegisterRequest{}); err == nil {
 		t.Fatal("expected error for empty register requests")
 	}
+	tooMany := AuctionOrderRegisterRequest{Requests: make([]AuctionRequestBound, auctionMaxRegisterRequests+1)}
+	if _, err := client.AuctionOrderRegister(context.Background(), tooMany); err == nil || !strings.Contains(err.Error(), "requires 1 to") {
+		t.Fatalf("register of one request too many: err = %v, want the count refused", err)
+	}
 	if _, err := client.AuctionOrdersReady(context.Background(), AuctionOrdersReadyRequest{Limit: 0}); err == nil {
 		t.Fatal("expected error for ready limit 0")
 	}

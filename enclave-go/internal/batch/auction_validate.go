@@ -48,6 +48,13 @@ var auctionForbiddenTopLevelKeys = []string{
 	"previous_response_id",
 	"conversation",
 	"prompt",
+	// Binding a caller's safety identifier takes a call to the control
+	// plane, which a granted request never makes: the stored request could
+	// not be run.
+	"safety_identifier",
+	// Routing is the grant's, and at the deadline the grade's.
+	"route",
+	"allow_fallbacks",
 }
 
 var allAuctionOutputCapFields = []string{
@@ -539,6 +546,13 @@ func validateAuctionGenerationParams(body map[string]json.RawMessage) *APIError 
 		n, ok := parseStrictJSONInt64(rawN)
 		if !ok || n != 1 {
 			return badRequest("n must be 1 in pool batches", ".n", "unsupported_parameter")
+		}
+	}
+	// A stored or background response outlives the one call a grant pays
+	// for. Client libraries send false; anything else is refused.
+	for _, key := range []string{"store", "background"} {
+		if raw, exists := body[key]; exists && string(bytes.TrimSpace(raw)) != "false" {
+			return badRequest(fmt.Sprintf("%s must be false in pool batches", key), "."+key, "unsupported_parameter")
 		}
 	}
 	if rawMods, exists := body["modalities"]; exists {

@@ -855,6 +855,16 @@ func TestAuctionAdditionalForbiddenTopLevelKeys(t *testing.T) {
 		{"conversation null", "/v1/responses", `{"input":"hi","conversation":null}`, "requests[0].body.conversation"},
 		{"prompt object", "/v1/responses", `{"input":"hi","prompt":{"id":"pmpt_1"}}`, "requests[0].body.prompt"},
 		{"prompt null", "/v1/responses", `{"input":"hi","prompt":null}`, "requests[0].body.prompt"},
+		{"safety_identifier chat", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"safety_identifier":"buyer-user"}`, "requests[0].body.safety_identifier"},
+		{"safety_identifier responses", "/v1/responses", `{"input":"hi","safety_identifier":"buyer-user"}`, "requests[0].body.safety_identifier"},
+		{"safety_identifier messages", "/v1/messages", `{"messages":[{"role":"user","content":"hi"}],"safety_identifier":"buyer-user"}`, "requests[0].body.safety_identifier"},
+		{"safety_identifier null", "/v1/responses", `{"input":"hi","safety_identifier":null}`, "requests[0].body.safety_identifier"},
+		{"route", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"route":"fallback"}`, "requests[0].body.route"},
+		{"allow_fallbacks false", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"allow_fallbacks":false}`, "requests[0].body.allow_fallbacks"},
+		{"store true", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"store":true}`, "requests[0].body.store"},
+		{"store null", "/v1/responses", `{"input":"hi","store":null}`, "requests[0].body.store"},
+		{"store as text", "/v1/responses", `{"input":"hi","store":"false"}`, "requests[0].body.store"},
+		{"background true", "/v1/responses", `{"input":"hi","background":true}`, "requests[0].body.background"},
 	}
 
 	for _, tc := range tests {

@@ -227,6 +227,22 @@ func parseAuctionExpiresAt(raw string) (time.Time, bool) {
 	return parsed.UTC(), true
 }
 
+// auctionCleanupTimeout bounds the removal of a refused pool batch's stored
+// objects.
+const auctionCleanupTimeout = 10 * time.Second
+
+// removeAuctionObjects deletes the stored objects of a pool batch that was
+// refused. It runs apart from the request's context and within its own time
+// limit: a caller that has gone away, or whose time ran out, does not leave
+// the objects behind.
+func (s *Service) removeAuctionObjects(ctx context.Context, objects ...StoredObject) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auctionCleanupTimeout)
+	defer cancel()
+	for _, object := range objects {
+		_ = s.store.Delete(cleanupCtx, object.Name, object.Generation)
+	}
+}
+
 func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRequest) (*Batch, *APIError) {
 	id := randomID("batch_pool_", 16)
 	orderID := auctionOrderIDForBatch(id)
@@ -268,20 +284,19 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 
 	jobData, err := json.Marshal(aj)
 	if err != nil {
-		_ = s.store.Delete(ctx, inputObject.Name, inputObject.Generation)
+		s.removeAuctionObjects(ctx, inputObject)
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "encode_job")
 		return nil, internalAPIError("could not encode batch")
 	}
 	activeObject, err := s.store.Put(ctx, auctionActiveJobName(id), jobData, PutCondition{Generation: 0})
 	if err != nil {
-		_ = s.store.Delete(ctx, inputObject.Name, inputObject.Generation)
+		s.removeAuctionObjects(ctx, inputObject)
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "storage_unavailable")
 		return nil, internalAPIError("batch storage unavailable")
 	}
 
 	cleanup := func() {
-		_ = s.store.Delete(ctx, activeObject.Name, activeObject.Generation)
-		_ = s.store.Delete(ctx, inputObject.Name, inputObject.Generation)
+		s.removeAuctionObjects(ctx, activeObject, inputObject)
 	}
 	unknownOutcome := func(reason string) (*Batch, *APIError) {
 		_, _ = s.auction.Orders.AuctionOrderCancel(context.WithoutCancel(ctx), trustedrouter.AuctionOrderCancelRequest{
@@ -400,6 +415,9 @@ func (s *Service) pollAuctionPendingOrder(
 			merged.Status = "rejected"
 			return merged, true
 		case "new", "partially_filled", "filled":
+			if statusRes.HoldMicrodollars < 0 {
+				return trustedrouter.AuctionOrderRegisterResult{}, false
+			}
 			merged := initial
 			merged.Status = statusRes.Status
 			if statusRes.ExpiresAt != "" {
@@ -492,10 +510,12 @@ func classifyAuctionRegisterError(err error) (*APIError, bool) {
 		}
 		return nil, false
 	case http.StatusConflict, http.StatusUnprocessableEntity:
-		code := errType
-		if code == "" {
-			code = "bad_request"
+		// Without the control plane's error type the answer is not known to
+		// be its own refusal, as for 400 and 429.
+		if errType == "" {
+			return nil, false
 		}
+		code := errType
 		if message == "" {
 			message = "invalid pool batch"
 		}
