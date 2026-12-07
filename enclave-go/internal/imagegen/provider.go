@@ -512,7 +512,7 @@ func (r *Registry) generateBFL(
 			return r.downloadBFLResult(ctx, poll.Result.Sample, resolved)
 		case "error", "failed", "request moderated", "content moderated":
 			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: "BFL generation failed"}
-		case "pending", "processing", "task not started":
+		case "pending", "processing", "task not started", "reasoning", "generating":
 			pollDelay = nextImagePollDelay(pollDelay)
 			continue
 		default:
