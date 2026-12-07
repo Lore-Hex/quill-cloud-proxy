@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 const batchInternalMaxResponseBytes = 64 * 1024 * 1024
@@ -41,6 +43,70 @@ type batchEnclaveExecutor struct {
 }
 
 func (e *batchEnclaveExecutor) Execute(
+	ctx context.Context,
+	apiKeyLookupHash string,
+	endpoint string,
+	body []byte,
+	idempotencyKey string,
+) (int, string, []byte, error) {
+	return e.execute(ctx, apiKeyLookupHash, endpoint, body, idempotencyKey)
+}
+
+// ExecuteGranted runs one auction-granted batch item through serveOne on the
+// grant's confidential route with zero per-item control-plane calls and returns
+// the HTTP response together with the recorded execution outcome.
+func (e *batchEnclaveExecutor) ExecuteGranted(
+	ctx context.Context,
+	apiKeyLookupHash string,
+	endpoint string,
+	body []byte,
+	idempotencyKey string,
+	grant trustedrouter.AuctionGrant,
+) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+	switch endpoint {
+	case "/v1/chat/completions", "/v1/responses", "/v1/messages":
+	default:
+		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, fmt.Errorf("pool grant: unsupported endpoint %q", endpoint)
+	}
+	ctx, run, err := trustedrouter.WithAuctionGrant(ctx, grant)
+	if err != nil {
+		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
+	}
+	validated := run.Grant()
+	rewrittenBody, err := replaceTopLevelModel(body, validated.Model)
+	if err != nil {
+		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
+	}
+	ctx = trustedrouter.WithRequestPrivacy(ctx, validated.Model, nil, &types.ProviderRouting{
+		MinPrivacy: "confidential",
+		Only:       []string{validated.Provider},
+	})
+	status, requestID, responseBody, err := e.execute(ctx, apiKeyLookupHash, endpoint, rewrittenBody, idempotencyKey)
+	return status, requestID, responseBody, run.Outcome(), err
+}
+
+func replaceTopLevelModel(body []byte, model string) ([]byte, error) {
+	var raw map[string]json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if err := decoder.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("pool grant: request body must be a JSON object: %w", err)
+	}
+	if raw == nil {
+		return nil, fmt.Errorf("pool grant: request body must be a JSON object")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("pool grant: request body must be a single JSON object")
+	}
+	encodedModel, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	raw["model"] = encodedModel
+	return json.Marshal(raw)
+}
+
+func (e *batchEnclaveExecutor) execute(
 	ctx context.Context,
 	apiKeyLookupHash string,
 	endpoint string,

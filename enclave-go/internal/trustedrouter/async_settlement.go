@@ -81,7 +81,7 @@ func (c *Client) asyncNow() time.Time {
 // AsyncSettlementNegotiated is enclave-local provenance; parsed wire fields
 // alone cannot activate settlement or change streaming behavior.
 func (c *Client) AsyncSettlementNegotiated(a *Authorization) bool {
-	return c != nil && !c.asyncShadow && c.asyncNegotiate && a != nil && a.async != nil
+	return c != nil && !c.asyncShadow && c.asyncNegotiate && a != nil && a.async != nil && a.auctionRun == nil
 }
 
 func (c *Client) bindAsyncAuthorization(a *Authorization, req *qtypes.OpenAIChatRequest, route string) {

@@ -109,14 +109,15 @@ func ClientContextFromContext(ctx context.Context) *qtypes.ClientContext {
 }
 
 type Client struct {
-	openAISafety    bool
-	asyncShadow     bool
-	asyncNegotiate  bool
-	asyncTicketKeys map[string]asyncTicketKey
-	asyncClock      func() time.Time
-	shadow          shadowobserve.Observer
-	shadowBoundary  shadowobserve.Boundary
-	shadowSigner    spendlease.DigestSigner
+	openAISafety         bool
+	auctionGrantsEnabled bool
+	asyncShadow          bool
+	asyncNegotiate       bool
+	asyncTicketKeys      map[string]asyncTicketKey
+	asyncClock           func() time.Time
+	shadow               shadowobserve.Observer
+	shadowBoundary       shadowobserve.Boundary
+	shadowSigner         spendlease.DigestSigner
 	// baseURLs is ordered: index 0 is the configured billing authority, and
 	// later entries are fallbacks used only when an earlier one cannot be
 	// dialled. Observer/status services are never valid entries. See
@@ -561,6 +562,9 @@ func (c *Client) fetchPublicCatalog(
 	label string,
 	valid func([]byte) bool,
 ) ([]byte, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return nil, auctionGrantControlPlaneForbiddenError(path)
+	}
 	if c != nil && c.configurationError != nil {
 		return nil, c.configurationError
 	}
@@ -635,6 +639,7 @@ type Authorization struct {
 	// after enclave opt-in; preserve raw snapshot bytes for canonical hashing.
 	async                                 *asyncAuthorization
 	hold                                  *holdState
+	auctionRun                            *AuctionGrantRun
 	shadowSettlement                      *shadowAuthorization
 	shadowBindingPresent                  bool
 	BillingShadowPolicy                   json.RawMessage       `json:"-"`
@@ -721,7 +726,7 @@ func (a *Authorization) pinControlPlaneEndpoint(endpoint int) {
 // authorization. Never replay the paid request or move the report across ledgers.
 func (c *Client) ReportFALPrimary402(ctx context.Context, auth *Authorization, endpointID, decision string) {
 	gen, ok := strings.CutPrefix(decision, "primary:")
-	if c == nil || !ok || len(gen) != 64 || auth.pinnedControlPlaneEndpoint() < 0 ||
+	if c == nil || auth == nil || auth.auctionRun != nil || !ok || len(gen) != 64 || auth.pinnedControlPlaneEndpoint() < 0 ||
 		auth.AuthorizationID == "" || endpointID == "" || auth.ManagedKeyGeneration("fal", "Credits") != decision {
 		return
 	}
@@ -1012,6 +1017,9 @@ func (c *Client) ValidateKey(ctx context.Context, bearer string, routeType strin
 // the enclave use this after writing the client response so requests rejected
 // before billing authorization remain attributable without creating a hold.
 func (c *Client) ValidateKeyInfo(ctx context.Context, bearer string, routeType string) (*KeyIdentity, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return nil, auctionGrantControlPlaneForbiddenError("/internal/gateway/validate")
+	}
 	lookupHash, err := c.beforeCredentialCheck(ctx, bearer)
 	if err != nil {
 		return nil, err
@@ -1052,6 +1060,9 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 		if err := ValidateHostRouting(ctx, req.Provider); err != nil {
 			return nil, err
 		}
+	}
+	if run := auctionGrantRunFromContext(ctx); run != nil {
+		return c.authorizeAuctionGrant(ctx, req, routeType, run)
 	}
 	idempotencyKey, minted, err := authorizationIdempotencyKey(req.IdempotencyKey)
 	if err != nil {
@@ -1187,6 +1198,9 @@ func (c *Client) AuthorizeEmbeddingsWithRouteSync(ctx context.Context, bearer st
 }
 
 func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string, req *qtypes.EmbeddingRequest, inputTokens int, routeType string, allowAsync bool) (*Authorization, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return nil, auctionGrantUnsupportedRouteError("/internal/gateway/authorize")
+	}
 	if routeType == "rerank" {
 		ctx = context.WithValue(ctx, rerankSyncKey{}, true)
 	}
@@ -1340,6 +1354,10 @@ func (c *Client) Settle(ctx context.Context, auth *Authorization, usage Usage) (
 		return nil, fmt.Errorf("trustedrouter: nil authorization")
 	}
 	auth.noteTerminalAttempt()
+	if auth.auctionRun != nil {
+		auth.auctionRun.recordSettled(usage)
+		return &SettleResult{Model: auth.Model, Provider: auth.Provider}, nil
+	}
 	if c.AsyncSettlementNegotiated(auth) {
 		// Async, snapshot sync and any final legacy recovery share one budget.
 		var cancel context.CancelFunc
@@ -1524,6 +1542,10 @@ func (c *Client) refundDetailed(
 		return &SettleResult{}, nil
 	}
 	auth.noteTerminalAttempt()
+	if auth.auctionRun != nil {
+		auth.auctionRun.recordFailed(status, errorType)
+		return &SettleResult{}, nil
+	}
 	ctx = c.withShadowHeader(ctx, auth, Usage{}, "refund")
 	if ctx == nil {
 		ctx = context.Background()
@@ -1629,6 +1651,9 @@ func (c *Client) postRefund(ctx context.Context, endpoint int, body []byte, boot
 // not used. Both paths share the same Anthropic image-source shape
 // downstream of llm.normalizeImageBytes.
 func (c *Client) FetchImage(ctx context.Context, url string) (string, []byte, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return "", nil, auctionGrantControlPlaneForbiddenError("/internal/gateway/fetch-image")
+	}
 	if !c.Enabled() {
 		return "", nil, fmt.Errorf("trustedrouter: control plane not configured")
 	}
@@ -1678,6 +1703,9 @@ func (c *Client) postToControlPlaneWithBootAuth(
 	pinnedEndpoint int,
 	bootAuthHeader string,
 ) (*http.Response, int, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return nil, -1, auctionGrantControlPlaneForbiddenError(path)
+	}
 	if c != nil && c.configurationError != nil {
 		return nil, -1, c.configurationError
 	}
@@ -1862,6 +1890,9 @@ func (c *Client) postJSONBytesWithBootAuthAtEndpoint(
 // key's lookup hash + the internal gateway token. Returns the control-plane
 // status + JSON body verbatim (the caller allowlists statuses).
 func (c *Client) KeyInfo(ctx context.Context, bearer string) (int, []byte, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return 0, nil, auctionGrantControlPlaneForbiddenError("/internal/gateway/key")
+	}
 	lookupHash, err := c.beforeCredentialCheck(ctx, bearer)
 	if err != nil {
 		return 0, nil, err

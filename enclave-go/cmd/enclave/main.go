@@ -312,6 +312,7 @@ func main() {
 	}, llm.TinfoilAttestedHTTPClient).WithPrivatemodeAttestation(llm.PrivatemodeAttestedHTTPClient)
 	trGateway := trustedrouter.NewFromBootstrap(boot)
 	trGateway.EnableOpenAISafetyIdentifiers()
+	trGateway.ConfigureAuctionGrants(auctionGrantsEnabled)
 	if configurationErr := trGateway.ProductionConfigurationError(); configurationErr != nil {
 		fmt.Fprintf(os.Stderr, "enclave.control_plane_configuration_rejected err=%q\n", configurationErr.Error())
 		os.Exit(1)
@@ -799,12 +800,16 @@ func serveOneRequest(
 		}
 		logAccept()
 		status, responseBytes := statsConn.Snapshot()
-		requestIdentity.resolveFailure(ctx, trGateway, requestBearer, requestRoute, status)
+		if !trustedrouter.HasAuctionGrant(ctx) {
+			requestIdentity.resolveFailure(ctx, trGateway, requestBearer, requestRoute, status)
+		}
 		if billingRemembered {
 			trGateway.BillingBackoff().SetCredentialID(billingKey, requestLogID, requestIdentity.credentialID)
 		}
 		elapsed := phases.End()
-		recordGrowthAttempt(ctx, "end", requestMethod, requestRoute, requestLogID, requestIdentity, status, elapsed)
+		if !trustedrouter.HasAuctionGrant(ctx) {
+			recordGrowthAttempt(ctx, "end", requestMethod, requestRoute, requestLogID, requestIdentity, status, elapsed)
+		}
 		writeRequestEndLog(
 			os.Stderr,
 			requestLogID,
@@ -960,7 +965,7 @@ func serveOneRequest(
 	confidential := trustedrouter.ConfidentialOnly(ctx)
 	var credentialErr error
 	credentialChecked := false
-	if trGateway.Enabled() && bearer != "" && billingBackoffRoute(method, routePath) &&
+	if trGateway.Enabled() && bearer != "" && !trustedrouter.HasAuctionGrant(ctx) && billingBackoffRoute(method, routePath) &&
 		(!confidential || validatePrivacyHostRequest(ctx, method, routePath, body, trGateway) == nil) {
 		credentialErr = trGateway.CheckCredential(ctx, bearer)
 		credentialChecked = true
@@ -992,7 +997,9 @@ func serveOneRequest(
 	}
 	logAccept()
 	phases.Start()
-	recordGrowthAttempt(ctx, "start", method, routePath, requestLogID, requestIdentity, 0, 0)
+	if !trustedrouter.HasAuctionGrant(ctx) {
+		recordGrowthAttempt(ctx, "start", method, routePath, requestLogID, requestIdentity, 0, 0)
+	}
 	writeRequestStartLog(
 		os.Stderr,
 		requestLogID,
@@ -1473,6 +1480,10 @@ func serveOneRequest(
 			return
 		}
 	}
+	if trustedrouter.HasAuctionGrant(ctx) && req.Response != nil && req.Response.WebSearch != nil {
+		writeOpenAIError(conn, 400, "web_search is not available for this privacy tier", "invalid_request_error", "bad_request", "tools")
+		return
+	}
 	if routeType == "responses" && maybeServeResponsesWebSearch(
 		ctx, conn, &req, br, trGateway, byokSecrets, bearer, requestLogID,
 	) {
@@ -1564,7 +1575,7 @@ func serveOneRequest(
 		// routing policy was last authorized for has an open circuit.
 		routeMemoryKey = providerRouteMemoryKey(ctx, bearer, routeType, &req)
 		routeDemand = providerRouteDemandFor(&req)
-		if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, routeType, req.Model, requestLogID) {
+		if !trustedrouter.HasAuctionGrant(ctx) && providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, routeType, req.Model, requestLogID) {
 			return
 		}
 		if !strictRequest {
@@ -1579,7 +1590,7 @@ func serveOneRequest(
 			spendLeaseReserveRequest = &reserveRequest
 			authorization = spendLeasePlan.Local
 		} else {
-			if !strictRequest {
+			if !strictRequest && !trustedrouter.HasAuctionGrant(ctx) {
 				ctx = predecideSpeculation(ctx, trGateway, bearer, body, attribution.IdempotencyPresent, routeType, confidential, &req, false)
 			}
 			if execution := shadowobserve.FromContext(ctx); execution != nil {
@@ -1634,7 +1645,9 @@ func serveOneRequest(
 			writeError(conn, 502, "BYOK provider key unavailable")
 			return
 		}
-		providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
+		if !trustedrouter.HasAuctionGrant(ctx) {
+			providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
+		}
 		if len(invokeOptions) > 0 && invokeOptions[0].Model != "" {
 			req.Model = invokeOptions[0].Model
 		} else {
@@ -2759,6 +2772,10 @@ func serveMessages(
 		return
 	}
 	rampartApplied := bool(native.Deidentify)
+	if rampartApplied && trustedrouter.HasAuctionGrant(ctx) {
+		writeAnthropicError(conn, 400, "No verified private path for this operation.")
+		return
+	}
 	if rampartApplied {
 		var privacyErr error
 		body, br, privacyErr = prepareDeidentified(ctx, true, body, "messages", br)
@@ -2855,7 +2872,7 @@ func serveMessages(
 	if trEnabled {
 		routeMemoryKey := providerRouteMemoryKey(ctx, bearer, "messages", req)
 		routeDemand := providerRouteDemandFor(req)
-		if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, "messages", req.Model, requestLogID) {
+		if !trustedrouter.HasAuctionGrant(ctx) && providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, "messages", req.Model, requestLogID) {
 			return
 		}
 		authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
@@ -2869,7 +2886,9 @@ func serveMessages(
 			writeAnthropicError(conn, 502, "BYOK provider key unavailable")
 			return
 		}
-		providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
+		if !trustedrouter.HasAuctionGrant(ctx) {
+			providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
+		}
 		if len(invokeOptions) > 0 && invokeOptions[0].Model != "" {
 			req.Model = invokeOptions[0].Model
 		} else {
