@@ -183,6 +183,14 @@ func (m *multiClient) InvokeStreaming(
 		return fmt.Errorf("llm: private dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	if provider == "perceptron-inc" {
+		client := m.direct[provider]
+		if client == nil || req == nil || option.UpstreamModel != "perceptron-mk1.5" ||
+			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" {
+			return fmt.Errorf("llm/perceptron-inc: reviewed managed Mk1.5 route required")
+		}
+		return client.InvokeStreaming(ctx, req, body, out, options...)
+	}
 	// A cloud provider's BYOK route carries the workspace's own credential;
 	// it must never reach a managed client built on TrustedRouter's.
 	if strings.TrimSpace(option.ProviderAPIKey) != "" && (provider == "amazon-bedrock" || provider == "google-vertex" || provider == "azure") {
@@ -369,17 +377,28 @@ func (m *multiClient) standardChatAdapter(provider string) *openAICompatibleClie
 	}
 }
 
+var compiledDirectChatSpecs = func() map[string]directproviders.Spec {
+	specs := make(map[string]directproviders.Spec)
+	for _, spec := range compiledEgressSpecs() {
+		if !spec.MediaOnly {
+			specs[spec.Provider] = spec
+		}
+	}
+	return specs
+}()
+
 func newBootstrapDirectClients(keys map[string]string) map[string]*openAICompatibleClient {
 	clients := make(map[string]*openAICompatibleClient)
 	for rawProvider, apiKey := range keys {
 		provider := strings.TrimSpace(rawProvider)
-		if !bootstrapDirectProviderAllowed(provider) || strings.TrimSpace(apiKey) == "" {
+		spec, ok := compiledDirectChatSpecs[provider]
+		if !ok || strings.TrimSpace(apiKey) == "" {
 			continue
 		}
-		if spec, ok := directproviders.Lookup(provider); ok && spec.MediaOnly {
+		if provider == "perceptron-inc" && strings.HasPrefix(strings.TrimSpace(apiKey), "pct-") {
 			continue
 		}
-		clients[provider] = newOpenAICompatible(provider, apiKey)
+		clients[provider] = newOpenAICompatibleAt(provider, spec.BaseURL, apiKey)
 	}
 	return clients
 }
