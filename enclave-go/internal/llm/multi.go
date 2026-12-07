@@ -279,7 +279,6 @@ func (m *multiClient) InvokeStreaming(
 	case "azure":
 		return m.azure.InvokeStreaming(ctx, req, body, out, options...)
 	case "cohere":
-		// Embeddings-only; returns a clear "chat not supported" error.
 		return m.cohere.InvokeStreaming(ctx, req, body, out, options...)
 	default:
 		return fmt.Errorf("llm/multi: unsupported provider %q (provider is not compiled or its prepaid credential is unavailable)", provider)
