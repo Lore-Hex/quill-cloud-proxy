@@ -207,11 +207,17 @@ jobs:
           QUILL_PUBLISH_REGIONAL: "1"
           QUILL_REGIONAL_ZONE: quillrouter-com
           QUILL_REGIONAL_SUFFIX: quillrouter.com
+          # This step's own handover file, which nothing else in the job
+          # names: the copy takes only what the cleanup's pass in this step
+          # published (gcp_gateway_balancer.membership_file). Every other
+          # pass and copy in the job uses a file new for that pass
+          # (enclave-rollout-drain-lib.sh, new_pass_handover).
+          QUILL_MEMBERSHIP_FILE: ${{ runner.temp }}/final-pass-membership.json
         # The copy runs after a cleanup that failed too, and so follows a
-        # withdrawal of the balancer's address: it copies a canonical record
-        # that lost it, or refuses one that is too small and takes the
-        # address out of the backup names (sync-route53-api-aliases.py,
-        # follow_withdrawal).
+        # withdrawal of the balancer's address: it copies what the cleanup's
+        # pass published, or refuses a source that pass published nothing
+        # current in, or one that is too small, and takes the address out of
+        # the backup names (sync-route53-api-aliases.py, follow_withdrawal).
         run: |
           status=0
           bash tools/cleanup-enclave-rollout-drains.sh || status=$?

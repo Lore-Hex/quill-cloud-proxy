@@ -50,9 +50,11 @@ class DnsReconcilerSchedulerTests(unittest.TestCase):
             )
             self.assertIn('"${retry_flags[@]}"', command)
 
-    def test_the_job_has_the_cpu_its_probes_need(self) -> None:
-        # Set on every deploy, so that a pass's verifier processes do not
-        # queue for one CPU (reconcile-enclave-dns.py, ProbeLimiter).
+    def test_the_job_has_the_cpu_and_memory_its_processes_need(self) -> None:
+        # Set on every deploy, with the image, so that a pass's verifier
+        # processes do not queue for one CPU (reconcile-enclave-dns.py,
+        # ProbeLimiter), and none reads the groups all at once (read_groups)
+        # in less.
         command = self._continued_command(
             WORKFLOW.read_text(), 'gcloud run jobs update "${JOB_NAME}"'
         )

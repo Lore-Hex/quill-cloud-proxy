@@ -125,11 +125,13 @@ jobs:
       - name: Update the reconciler job and scheduler
         run: |
           set -euo pipefail
-          # Four CPUs and 2 GiB: a pass runs a verifier process per probe,
-          # 13 probes an instance, and at eight instances a group several
-          # hundred processes of about a quarter CPU-second each, a dozen or
-          # more at once. One CPU would spend most of the pass's deadline on
-          # them. 2 GiB is the least Cloud Run allows with four CPUs.
+          # Four CPUs and 2 GiB: a pass reads the gateway groups all at once,
+          # four gcloud processes of over 100 MB each, every one with 15 s to
+          # answer, and runs a verifier process per probe, 13 probes an
+          # instance: at eight instances a group several hundred processes of
+          # about a quarter CPU-second each, a dozen or more at once. One CPU
+          # would spend most of the pass's deadline on them, and 512 MiB would
+          # be too little. 2 GiB is the least Cloud Run allows with four CPUs.
           gcloud run jobs update "${JOB_NAME}" \
             --project="${PROJECT_ID}" \
             --region="${JOB_REGION}" \
