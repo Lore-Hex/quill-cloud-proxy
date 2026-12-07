@@ -19,7 +19,9 @@
 // the leaf fingerprint and RFC 9266 tls-exporter channel binding in the
 // Confidential Space nonce list, alongside the device-key blob hash, optional
 // receipt-key fingerprint, and caller-supplied freshness nonce. Server-derived
-// commitments precede the caller-controlled slot. Clients verify the JWT
+// commitments precede the caller-controlled slot, with one exception: a
+// receipt-key request ends with the labelled receipt-key entry (see
+// receiptKeyNoncePrefix), after that slot. Clients verify the JWT
 // against Google's public keys, check `image_digest` matches the published
 // digest, and check the live TLS cert's SHA-256 and SAME-session exporter
 // appear in `nonces[]`.
@@ -60,6 +62,17 @@ const teeserverSocketPath = "/run/container_launcher/teeserver.sock"
 const attestationTokenURL = "http://teeserver/v1/token" // #nosec G101 -- URL, not a secret.
 // Kind names the receipt wire format of documents minted by this backend.
 const Kind = "gcp-cs-jwt"
+
+// receiptKeyNoncePrefix labels the Confidential Space eat_nonce entry that
+// carries the gateway's own receipt-key commitment ("rkv1" + lowercase hex(C)).
+// On GCP both receipt-key tokens and live GET /attestation?nonce=... tokens
+// share the same "quill-cloud" audience and eat_nonce list, so plain hex
+// membership cannot distinguish a gateway-placed receipt key from a caller's
+// nonce. Every other entry buildTokenRequest produces — including the caller
+// nonce, which is hex-encoded here — consists solely of lowercase hex digits
+// ([0-9a-f]), and 'r', 'k', and 'v' are not hex digits, so no caller-supplied
+// value can ever equal or begin with this prefix.
+const receiptKeyNoncePrefix = "rkv1"
 
 var requestToken = requestTokenFromLauncher
 var launcherTokens = newTokenQueue(4, launcherQueueWait, 30*time.Second)
@@ -154,7 +167,10 @@ func Get(leafDER []byte, deviceBlob []byte, nonce []byte, channelBinding []byte,
 }
 
 func GetContext(ctx context.Context, leafDER, deviceBlob, nonce, channelBinding, receiptKeyFP []byte) ([]byte, error) {
-	reqBody := buildTokenRequest(leafDER, deviceBlob, nonce, channelBinding, receiptKeyFP)
+	reqBody, err := buildTokenRequest(leafDER, deviceBlob, nonce, channelBinding, receiptKeyFP)
+	if err != nil {
+		return nil, err
+	}
 
 	body, err := json.Marshal(reqBody)
 	if err != nil {
@@ -180,7 +196,10 @@ func MintOIDCToken(ctx context.Context, audience string) ([]byte, error) {
 	return launcherTokens.mint(ctx, body)
 }
 
-func buildTokenRequest(leafDER []byte, deviceBlob []byte, nonce []byte, channelBinding []byte, receiptKeyFP []byte) tokenRequest {
+func buildTokenRequest(leafDER []byte, deviceBlob []byte, nonce []byte, channelBinding []byte, receiptKeyFP []byte) (tokenRequest, error) {
+	if receiptKeyFP != nil && len(receiptKeyFP) != sha256.Size {
+		return tokenRequest{}, fmt.Errorf("attestation/gcp: receipt key fingerprint must be %d bytes", sha256.Size)
+	}
 	leafFP := sha256.Sum256(leafDER)
 	deviceHash := sha256.Sum256(deviceBlob)
 
@@ -195,13 +214,18 @@ func buildTokenRequest(leafDER []byte, deviceBlob []byte, nonce []byte, channelB
 	if len(channelBinding) > 0 {
 		reqBody.Nonces = append(reqBody.Nonces, hex.EncodeToString(channelBinding))
 	}
+	var receiptKeyHex string
 	if receiptKeyFP != nil {
-		reqBody.Nonces = append(reqBody.Nonces, hex.EncodeToString(receiptKeyFP))
+		receiptKeyHex = hex.EncodeToString(receiptKeyFP)
+		reqBody.Nonces = append(reqBody.Nonces, receiptKeyHex)
 	}
 	if len(nonce) > 0 {
 		reqBody.Nonces = append(reqBody.Nonces, hex.EncodeToString(nonce))
 	}
-	return reqBody
+	if receiptKeyFP != nil {
+		reqBody.Nonces = append(reqBody.Nonces, receiptKeyNoncePrefix+receiptKeyHex)
+	}
+	return reqBody, nil
 }
 
 var launcherHTTP = &http.Client{
@@ -251,5 +275,5 @@ func requestTokenFromLauncher(ctx context.Context, body []byte) ([]byte, error) 
 type tokenRequest struct {
 	Audience  string   `json:"audience"`
 	TokenType string   `json:"token_type"`       // "OIDC" | "PKI" | "AWS_PRINCIPALTAGS" | "AZURE_TOKEN_EXCHANGE"
-	Nonces    []string `json:"nonces,omitempty"` // hex; we pack TLS-fp and device-blob-hash here
+	Nonces    []string `json:"nonces,omitempty"` // lowercase hex, except the last entry of a receipt-key request ("rkv1" + hex); we pack TLS-fp and device-blob-hash here
 }

@@ -318,14 +318,14 @@ func TestAuthorizePostsPassThroughSpendLeaseDecodeSeam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bypass := regexp.MustCompile(`(?s)postJSONWithRetryAtEndpoint\([^)]*"/internal/gateway/authorize"`)
+	bypass := regexp.MustCompile(`(?s)postJSON(?:Bytes)?WithRetry(?:At|From)Endpoint\([^)]*(?:"/internal/gateway/authorize"|spendlease\.AuthorizePath)`)
 	if bypass.Match(clientSource) {
 		t.Fatal("client.go contains an authorize POST that bypasses the spend-lease seam")
 	}
 	if got := strings.Count(string(clientSource), "authorizeAtDecodeSeam("); got != 2 {
 		t.Fatalf("authorize entry points using decode seam = %d, want chat + embeddings", got)
 	}
-	if !strings.Contains(string(seamSource), "postJSONBytesWithRetryAtEndpoint(") || !strings.Contains(string(seamSource), "HandleResponse(") {
+	if !strings.Contains(string(seamSource), "postJSONBytesWithRetryFromEndpoint(") || !strings.Contains(string(seamSource), "HandleResponse(") {
 		t.Fatal("decode seam no longer owns both authorize POST and lease verification")
 	}
 }

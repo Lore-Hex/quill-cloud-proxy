@@ -221,13 +221,26 @@ func TestVideoCreateQuotesThenAuthorizesBeforeSendingPromptToProvider(t *testing
 }
 
 func TestVideoCreateFallsBackAfterRetryableDirectProviderFailure(t *testing.T) {
+	testVideoQueueDisposition(t, http.StatusTooManyRequests, true)
+}
+
+func TestVideoCreateKeepsOriginalJobOnUnknownSubmission(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusRequestTimeout, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			testVideoQueueDisposition(t, status, false)
+		})
+	}
+}
+
+func testVideoQueueDisposition(t *testing.T, status int, fallback bool) {
+	t.Helper()
 	events := make([]string, 0, 8)
 	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		events = append(events, "minimax-queue")
 		if r.URL.Path != "/v2/video_generation" {
 			t.Fatalf("unexpected MiniMax path %q", r.URL.Path)
 		}
-		w.WriteHeader(http.StatusServiceUnavailable)
+		w.WriteHeader(status)
 		_, _ = io.WriteString(w, `{"error":"temporary"}`)
 	}))
 	defer direct.Close()
@@ -295,6 +308,16 @@ func TestVideoCreateFallsBackAfterRetryableDirectProviderFailure(t *testing.T) {
 	}
 	if prepareBody["provider"] != "minimax" || prepareBody["quoted_microdollars"] != float64(780_000) {
 		t.Fatalf("prepare did not record the initially selected direct route: %#v", prepareBody)
+	}
+	if !fallback {
+		if got := strings.Join(events, ","); got != "venice-quote,authorize,prepare,minimax-queue" {
+			t.Fatalf("ambiguous paid submission triggered extra action: %s", got)
+		}
+		got := videoHTTPBody(t, response.String())
+		if got["id"] != "job-fallback" || got["polling_url"] != "/v1/videos/job-fallback" || got["status"] != "pending" {
+			t.Fatalf("lost the original tracking handle: %#v", got)
+		}
+		return
 	}
 	if queuedBody["provider"] != "venice" ||
 		queuedBody["endpoint_id"] != "minimax/hailuo-3@venice/prepaid" ||
