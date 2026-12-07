@@ -11,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 const providerStreamTestResponse = `event: message_start
@@ -405,15 +405,15 @@ func captureProviderStreamStderr(t *testing.T, fn func() *providerInvocation) st
 	}
 	defer file.Close()
 	stderrFD := int(os.Stderr.Fd())
-	originalFD, err := syscall.Dup(stderrFD)
+	originalFD, err := unix.Dup(stderrFD)
 	if err != nil {
 		t.Fatalf("duplicate stderr: %v", err)
 	}
-	defer syscall.Close(originalFD)
+	defer unix.Close(originalFD)
 	restored := false
 	restore := func() {
 		if !restored {
-			if err := syscall.Dup2(originalFD, stderrFD); err != nil {
+			if err := unix.Dup2(originalFD, stderrFD); err != nil {
 				t.Errorf("restore stderr: %v", err)
 			}
 			restored = true
@@ -422,7 +422,7 @@ func captureProviderStreamStderr(t *testing.T, fn func() *providerInvocation) st
 	defer restore()
 	// Other requests can finish logging after their tests return. Redirect the
 	// descriptor, never the shared os.Stderr pointer those goroutines read.
-	if err := syscall.Dup2(int(file.Fd()), stderrFD); err != nil {
+	if err := unix.Dup2(int(file.Fd()), stderrFD); err != nil {
 		t.Fatalf("redirect stderr: %v", err)
 	}
 
