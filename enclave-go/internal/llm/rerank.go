@@ -24,8 +24,19 @@ var ErrRerankInputLimit = errors.New("rerank input is too large; reduce query or
 // Rerank additionally bounds successful responses because it never needs vectors.
 const maxRerankResponseBytes = 10 << 20
 
+// The native model is a URL path component. Only reviewed concrete targets
+// may receive the managed key; never construct a URL from a customer model.
+func DeepInfraRerankModel(model, upstream string) bool {
+	switch upstream {
+	case "Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-8B":
+		return model == strings.ToLower(upstream)
+	default:
+		return false
+	}
+}
+
 func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, apiKey string, req *qtypes.RerankRequest, option InvokeOptions) (*qtypes.RerankResponse, error) {
-	if provider != "voyage" && provider != "cohere" {
+	if provider != "voyage" && provider != "cohere" && provider != "deepinfra" {
 		return nil, ErrRerankUnsupported
 	}
 	if option.ProviderAPIKey != "" || strings.EqualFold(option.UsageType, "BYOK") {
@@ -38,6 +49,14 @@ func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, ap
 		return nil, errors.New("rerank upstream model unavailable")
 	}
 	payload := map[string]any{"model": option.UpstreamModel, "query": req.Query, "documents": req.Documents}
+	url := baseURL + "/rerank"
+	if provider == "deepinfra" {
+		if baseURL != "https://api.deepinfra.com/v1/openai" || !DeepInfraRerankModel(option.Model, option.UpstreamModel) || option.UsageType != "Credits" {
+			return nil, ErrRerankUnsupported
+		}
+		url = "https://api.deepinfra.com/v1/inference/" + option.UpstreamModel
+		payload = map[string]any{"queries": []string{req.Query}, "documents": req.Documents}
+	}
 	// Fetch all ranks so a top_n boundary can be resolved by index on tied scores.
 	if provider == "voyage" {
 		payload["return_documents"] = false
@@ -46,7 +65,7 @@ func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, ap
 	if err != nil {
 		return nil, errors.New("rerank request encoding failed")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/rerank", bytes.NewReader(raw))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
 		return nil, errors.New("rerank request creation failed")
 	}
@@ -55,6 +74,11 @@ func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, ap
 	request.Header.Set("User-Agent", "TrustedRouter/1.0")
 	if httpc == nil {
 		httpc = defaultHTTPClient()
+	}
+	if provider == "deepinfra" {
+		fixedOrigin := *httpc
+		fixedOrigin.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpc = &fixedOrigin
 	}
 	resp, err := httpc.Do(request)
 	if err != nil {
@@ -78,6 +102,26 @@ func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, ap
 
 func parseRerankResponse(provider string, raw []byte, count int) (*qtypes.RerankResponse, error) {
 	invalid := errors.New("invalid rerank provider response")
+	if provider == "deepinfra" {
+		var wire struct {
+			Scores []*float64 `json:"scores"`
+			Input  int        `json:"input_tokens"`
+			Status struct {
+				Tokens int `json:"tokens_input"`
+			} `json:"inference_status"`
+		}
+		if json.Unmarshal(raw, &wire) != nil || count < 1 || len(wire.Scores) != count || wire.Input <= 0 || wire.Status.Tokens != wire.Input {
+			return nil, invalid
+		}
+		r := &qtypes.RerankResponse{Results: make([]qtypes.RerankResult, count), InputTokens: &wire.Input}
+		for i, score := range wire.Scores {
+			if score == nil || *score < 0 || *score > 1 {
+				return nil, invalid
+			}
+			r.Results[i] = qtypes.RerankResult{Index: i, RelevanceScore: *score}
+		}
+		return r, nil
+	}
 	type row struct {
 		Index *int     `json:"index"`
 		Score *float64 `json:"relevance_score"`

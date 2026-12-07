@@ -23,6 +23,9 @@ const MaxOutputTokens = 4096
 type Spec struct{ Provider, Upstream, URL string }
 
 var Models = map[string]Spec{
+	"qwen/qwen3-asr-0.6b":                  {"deepinfra", "Qwen/Qwen3-ASR-0.6B", "https://api.deepinfra.com/v1/inference/Qwen/Qwen3-ASR-0.6B"},
+	"qwen/qwen3-asr-1.7b":                  {"deepinfra", "Qwen/Qwen3-ASR-1.7B", "https://api.deepinfra.com/v1/inference/Qwen/Qwen3-ASR-1.7B"},
+	"nvidia/nemotron-3.5-transcribe":       {"deepinfra", "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", "https://api.deepinfra.com/v1/inference/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"},
 	"mistralai/voxtral-small-24b":          {"tinfoil", "voxtral-small-24b", "https://inference.tinfoil.sh/v1/chat/completions"},
 	"openai/whisper-large-v3-turbo":        {"tinfoil", "whisper-large-v3-turbo", "https://inference.tinfoil.sh/v1/audio/transcriptions"},
 	"openai/whisper-1":                     {"openai", "whisper-1", "https://api.openai.com/v1/audio/transcriptions"},
@@ -38,7 +41,7 @@ func (s Spec) Confidential() bool { return s.Provider == "tinfoil" || s.Provider
 func (s Spec) TokenBilled() bool { return s.Provider == "tinfoil" && s.Upstream == "voxtral-small-24b" }
 
 func (s Spec) JSONOnly() bool {
-	return s.TokenBilled() || (s.Provider == "privatemode" && s.Upstream == "voxtral-mini-3b")
+	return s.Provider == "deepinfra" || s.TokenBilled() || (s.Provider == "privatemode" && s.Upstream == "voxtral-mini-3b")
 }
 
 type Request struct {
@@ -213,6 +216,9 @@ func Parse(raw []byte, contentType string) (*Request, error) {
 		}
 	}
 	spec := Models[req.Model]
+	if spec.Provider == "deepinfra" && (req.Language != "" || req.Prompt != "" || req.Temperature != nil) {
+		return nil, invalid("body", "This model does not accept language, prompt, or temperature")
+	}
 	if spec.JSONOnly() && (req.Format != "json" || len(req.Timestamps) > 0) {
 		return nil, invalid("response_format", "This model supports json without timestamps")
 	}

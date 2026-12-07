@@ -193,7 +193,7 @@ func serveRerank(ctx context.Context, conn io.Writer, br llm.Client, rawBody []b
 
 // Rerank selects only the first authorized candidate and never resolves keys.
 func rerankAuthorizedOption(a *trustedrouter.Authorization) (llm.InvokeOptions, error) {
-	invalid := errors.New("rerank requires a prepaid Voyage or Cohere route")
+	invalid := errors.New("rerank requires a supported prepaid route")
 	if a == nil || !strings.EqualFold(a.UsageType, "Credits") || a.BYOKSecretRef != "" || a.BYOKEncryptedSecret != nil || a.BYOKCacheKey != "" || a.BYOKProvider != "" {
 		return llm.InvokeOptions{}, invalid
 	}
@@ -219,7 +219,8 @@ func rerankAuthorizedOption(a *trustedrouter.Authorization) (llm.InvokeOptions, 
 	if !strings.EqualFold(candidate.UsageType, "Credits") || candidate.BYOKSecretRef != "" || candidate.BYOKEncryptedSecret != nil || candidate.BYOKCacheKey != "" || candidate.BYOKProvider != "" {
 		return llm.InvokeOptions{}, invalid
 	}
-	if candidate.Provider != "voyage" && candidate.Provider != "cohere" {
+	if candidate.Provider != "voyage" && candidate.Provider != "cohere" &&
+		!(candidate.Provider == "deepinfra" && llm.DeepInfraRerankModel(candidate.Model, candidate.UpstreamModel)) {
 		return llm.InvokeOptions{}, llm.ErrRerankUnsupported
 	}
 	if candidate.UpstreamModel == "" || candidate.EndpointID == "" || candidate.Model == "" {
