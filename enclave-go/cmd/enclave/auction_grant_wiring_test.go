@@ -172,8 +172,10 @@ func TestAuctionGrantSwitchIsOneFalseConstantHandedToTheClientOnce(t *testing.T)
 		// The method: its declaration and main's one call.
 		{name: "ConfigureAuctionGrants", file: grantFile, function: "ConfigureAuctionGrants"},
 		{name: "ConfigureAuctionGrants", file: mainFile, function: "main"},
-		// The constant in package main: its declaration and main's one use.
+		// The constant in package main: its declaration and main's two uses
+		// (ConfigureAuctionGrants and gating batch.Options.Auction).
 		{name: "auctionGrantsEnabled", file: configFile, function: "package level"},
+		{name: "auctionGrantsEnabled", file: mainFile, function: "main"},
 		{name: "auctionGrantsEnabled", file: mainFile, function: "main"},
 		// The client's field of the same name: its declaration, the one
 		// write and the one read.

@@ -59,6 +59,7 @@ type Options struct {
 	LeaseDuration         time.Duration
 	Now                   func() time.Time
 	Logf                  func(string, ...any)
+	Auction               *AuctionOptions
 }
 
 type Service struct {
@@ -69,6 +70,8 @@ type Service struct {
 	nativeAuthorizer      NativeAuthorizer
 	nativeProviders       map[string]NativeProvider
 	nativeSubmitProviders map[string]struct{}
+	auction               *AuctionOptions
+	auctionSleep          func(context.Context, time.Duration) error
 	workerID              string
 	concurrency           int
 	jobWorkers            int
@@ -230,6 +233,14 @@ func New(options Options) (*Service, error) {
 			nativeSubmitProviders[name] = struct{}{}
 		}
 	}
+	var auction *AuctionOptions
+	if options.Auction != nil {
+		if options.Auction.Orders == nil {
+			return nil, fmt.Errorf("batch service: auction orders client is required")
+		}
+		copied := *options.Auction
+		auction = &copied
+	}
 	return &Service{
 		store:                 options.Store,
 		protector:             options.Protector,
@@ -238,6 +249,8 @@ func New(options Options) (*Service, error) {
 		nativeAuthorizer:      options.NativeAuthorizer,
 		nativeProviders:       nativeProviders,
 		nativeSubmitProviders: nativeSubmitProviders,
+		auction:               auction,
+		auctionSleep:          auctionSleepDefault,
 		workerID:              options.WorkerID,
 		concurrency:           options.Concurrency,
 		jobWorkers:            options.JobWorkers,
@@ -257,9 +270,12 @@ func (s *Service) Create(ctx context.Context, bearer string, raw []byte) (*Batch
 	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
 		return nil, controlPlaneAPIError(err)
 	}
-	req, apiErr := ParseCreate(raw)
+	req, apiErr := parseCreate(raw, s.auction != nil)
 	if apiErr != nil {
 		return nil, apiErr
+	}
+	if req.pool != nil {
+		return s.createAuction(ctx, bearer, req)
 	}
 
 	id := randomID("batch_", 16)
@@ -314,6 +330,9 @@ func batchPlaintextTooLarge(size int) bool {
 func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedBatch, *APIError) {
 	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
 		return nil, controlPlaneAPIError(err)
+	}
+	if s.auction != nil && validAuctionBatchID(id) {
+		return s.prepareGetAuction(ctx, bearer, id)
 	}
 	if !validBatchID(id) {
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
@@ -1026,6 +1045,7 @@ func decodeJob(data []byte) (job, error) {
 		return job, err
 	}
 	if !validBatchID(job.ID) || !validLookupHash(job.OwnerLookupHash) ||
+		job.Pool != nil ||
 		job.Object != ObjectType || job.CompletionWindow != CompletionWindow ||
 		job.InputObject != inputObjectName(job.ID) ||
 		(job.ResultsObject != "" && job.ResultsObject != finalResultsName(job.ID)) ||
@@ -1076,8 +1096,17 @@ func (s *Service) listItemResultPresence(
 	batchID string,
 	total int,
 ) ([]bool, error) {
+	return s.listItemResultPresenceAt(ctx, batchID, total, itemResultPrefix(batchID), itemResultName)
+}
+
+func (s *Service) listItemResultPresenceAt(
+	ctx context.Context,
+	batchID string,
+	total int,
+	prefix string,
+	nameForIndex func(string, int) string,
+) ([]bool, error) {
 	present := make([]bool, total)
-	prefix := itemResultPrefix(batchID)
 	pageToken := ""
 	for {
 		objects, nextPageToken, err := s.store.List(
@@ -1093,7 +1122,7 @@ func (s *Service) listItemResultPresence(
 			}
 			rawIndex := strings.TrimSuffix(base, ".enc")
 			index, parseErr := strconv.Atoi(rawIndex)
-			if parseErr != nil || index < 0 || index >= total || object.Name != itemResultName(batchID, index) {
+			if parseErr != nil || index < 0 || index >= total || object.Name != nameForIndex(batchID, index) {
 				return nil, fmt.Errorf("batch item result object index is invalid")
 			}
 			if present[index] {
