@@ -523,11 +523,11 @@ func runDNS01Order(ctx context.Context, cfg DNS01Config, ca DNS01CA) error {
 	}
 
 	// 4. Generate cert key + CSR. The cert private key is freshly
-	// generated for every issuance — autocert does the same. The key
+	// generated for every issuance, on leafCurve (P-384; see leafkey.go). The key
 	// only lives outside the enclave inside the CMEK-encrypted Cache
 	// entry (the trust property we already accept for TLS-ALPN-01
 	// renewals).
-	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certKey, err := newLeafKey()
 	if err != nil {
 		return fmt.Errorf("gen cert key: %w", err)
 	}
