@@ -63,10 +63,19 @@ not restrict access.
    A principal that can change policy remains an administrator; do not market
    this as protection against that principal changing the rules.
 3. Use the reference digest from the normal independently reproduced build.
+   The release operator (human or automation acting on the administrator's
+   behalf) performs the checks and follows the rollout. The requester does
+   not need to inspect the image, run the canary, or repeat the verification.
+   Record the selected workflow run/attempt, full source SHA, both successful
+   build jobs and their comparison, and the published registry digest. Read
+   the manifest and config by digest, not by tag. A build match is not proof
+   of runtime custody or a successful customer request.
    An authorized TLS administrator approves the exact digest selected for
    release. The same person may author or merge the release and approve the
    digest; a second human sign-off is not required. Approval does not carry
-   over to a different digest.
+   over to a different digest. Delegating verification does not grant IAM
+   authority. If a required permission is missing, report the exact digest,
+   resources and operation; do not ask the requester to redo the checks.
    Authorize only that measured identity on the separate ciphertext bucket and
    wrapping key. Do not grant the whole pool, the VM account, object-storage
    service agents, or an older image just to get a deployment through startup.
@@ -85,8 +94,14 @@ not restrict access.
    Before taking the GCP rollout lease, the release runs
    `python3 tools/check_gcp_tls_admission.py <image-digest>`. This only reads
    the two resource policies. A miss stops before drain; it is not a request
-   to authorize a superseded image. Once the key administrator has approved
-   the selected digest and the bindings are effective, retry the failed gate.
+   to authorize a superseded image. After qualifying custody and confirming
+   the selected digest is still current, apply only its authorized bindings
+   and read them back. If admission failed before rollout, the operator retries
+   the failed jobs on that same run through the normal gates, then follows
+   regional rollout, final trust publication and closure. Do not dispatch a
+   fresh workflow to bypass CI. If the selected image changes, start its
+   verification separately. For a paid route, verify delivery and settlement
+   with an authorized end-to-end purchase before announcing availability.
    This check does not prove effective IAM, custody or attestation.
 4. In an isolated rehearsal, prove DNS-01 issuance into an empty cache, cold
    restart, a second replica reading the issued certificate, and renewal.
