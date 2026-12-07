@@ -204,6 +204,7 @@ def gcloud_json(
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     described = "gcloud " + " ".join(args[:3])
     last = "no attempt was made"
+    cut = False
     for attempt in range(1, attempts + 1):
         timeout = READ_TIMEOUT_SECONDS
         if deadline is not None:
@@ -215,6 +216,8 @@ def gcloud_json(
             result = _run(command, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             last = type(exc).__name__
+            # Ended by the deadline, not by the attempt's own timeout.
+            cut = isinstance(exc, subprocess.TimeoutExpired) and timeout < READ_TIMEOUT_SECONDS
         else:
             if result.returncode != 0:
                 last = f"exit status {result.returncode}"
@@ -229,6 +232,9 @@ def gcloud_json(
             if deadline is not None and _monotonic() + attempt >= deadline:
                 raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")
             _sleep(float(attempt))
+    if cut:
+        # The last attempt: there is no backoff after it to say so.
+        raise DeadlineReached(f"{described} reached its deadline after {attempts} attempts ({last})")
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
 

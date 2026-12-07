@@ -236,7 +236,11 @@ class ReadTests(ModuleTest):
         cases = {
             # Unbounded: three full attempts and both backoffs.
             None: ([15, 15, 15], 48.0, "failed after 3 attempts"),
-            # The second attempt is cut to what is left.
+            # Time enough for all of it.
+            148.0: ([15, 15, 15], 48.0, "failed after 3 attempts"),
+            # The last attempt, with no backoff after it, is cut to what is left.
+            140.0: ([15, 15, 7], 40.0, "reached its deadline after 3 attempts"),
+            # The second is.
             125.0: ([15, 9], 25.0, "reached its deadline after 2 attempts"),
             # The backoff would pass it: no second attempt.
             115.5: ([15], 15.0, "reached its deadline after 1 attempts"),
@@ -260,6 +264,8 @@ class ReadTests(ModuleTest):
                 if deadline is not None:
                     self.assertLessEqual(clock[0], deadline)
                 self.assertIn(said, str(failure.exception))
+                self.assertIs(type(failure.exception),
+                              balancer.DeadlineReached if "deadline" in said else balancer.Unreadable)
         # The groups' read passes its deadline to every read.
         with mock.patch.object(balancer, "gcloud_json", return_value=[]) as read:
             balancer.instances_leaving({"us-east4": "g4", "us-central1": "g1"}, deadline=150.0)
@@ -1634,6 +1640,16 @@ class StrictReaderTests(unittest.TestCase):
         patch = mock.patch.object(balancer, "_sleep")
         patch.start()
         self.addCleanup(patch.stop)
+
+    def test_a_read_that_fails_by_itself_near_a_deadline_is_not_one_the_deadline_cut(self) -> None:
+        # Every attempt gets less than its own timeout, and none is cut: the
+        # command does not start.
+        with mock.patch.object(balancer, "_monotonic", return_value=1000.0), \
+                mock.patch.object(balancer, "_run", side_effect=FileNotFoundError("gcloud")) as run, \
+                self.assertRaises(balancer.Unreadable) as raised:
+            balancer.gcloud_json(["compute", "addresses", "describe"], deadline=1009.0)
+        self.assertEqual([call.args[1] for call in run.call_args_list], [9.0] * 3)
+        self.assertIs(type(raised.exception), balancer.Unreadable)
 
     def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
         """call(), with gcloud printing `answer_for(command)`: what it

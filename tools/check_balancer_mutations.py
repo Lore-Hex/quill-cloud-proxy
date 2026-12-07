@@ -971,10 +971,10 @@ MUTATIONS = [
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_a_dry_run_and_a_changed_setting_write_nothing"),
     ('below the floor a failed write passes for a failed pass no longer', R,
      '                    sys.exit(BALANCER_EMERGENCY_STATUS)\n'
-     '                if replaced:',
+     '                if floor_cut:',
      '                    sys.exit(BALANCER_EMERGENCY_STATUS)\n'
      '                return 0\n'
-     '                if replaced:',
+     '                if floor_cut:',
      f"{T_RECONCILE}:WithdrawnTests.test_below_the_floor_a_write_that_fails_still_fails_the_pass"),
     # The attested membership handed to the Route 53 copy ---------------------
     ('the pass hands over no membership', R,
@@ -2481,8 +2481,8 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "",
      f"{T_DNS}:MembershipRecordTests.test_a_change_request_under_the_deadline_reads_its_whole_answer"),
     ("a groups read the deadline cut short may wait", R,
-     "    except balancer.DeadlineReached as exc:\n",
-     "    except ZeroDivisionError as exc:\n",
+     "    except balancer.DeadlineReached as exc:\n        raise DeadlineExceeded(f\"the membership phase",
+     "    except ZeroDivisionError as exc:\n        raise DeadlineExceeded(f\"the membership phase",
      f"{T_DNS}:MembershipRecordTests.test_a_groups_read_the_deadline_cuts_short_fails_the_pass_whatever_the_marker"),
     ("a backoff the deadline cuts off is a read that failed", B,
      'raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")',
@@ -2660,9 +2660,17 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '',
      f"{T_CHECKER}:MutantsThatCannotRun.test_an_interpreter_without_sys_monitoring_is_watched_by_settrace"),
     ("a builtin called with arguments that do not fit is a kill", CHECKER,
-     '    r"takes (?:no|exactly (?:one|\\d+)|at (?:least|most) \\d+) (?:positional )?arguments? \\(\\d+ given\\)",\n',
+     '    r"takes (?:no|exactly (?:one|\\d+)|at (?:least|most) \\d+) (?:positional |keyword )?arguments? \\(\\d+ given\\)",\n',
      '',
      f"{T_CHECKER}:MutantsThatCannotRun.test_a_builtin_called_with_arguments_that_do_not_fit_is_build_broken"),
+    ("a call that does not fit (a keyword too many) is a kill", CHECKER,
+     '    r"takes (?:no|exactly (?:one|\\d+)|at (?:least|most) \\d+) (?:positional |keyword )?arguments? \\(\\d+ given\\)",\n',
+     '    r"takes (?:no|exactly (?:one|\\d+)|at (?:least|most) \\d+) (?:positional )?arguments? \\(\\d+ given\\)",\n',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_an_argument_given_twice_or_a_keyword_too_many_says_so_too"),
+    ("a call that does not fit (an argument by name and by position) is a kill", CHECKER,
+     '    r"argument for \\S+ given by name \\([^)]+\\) and position \\(\\d+\\)",\n',
+     '',
+     f"{T_CHECKER}:CallsThatDoNotFit.test_an_argument_given_twice_or_a_keyword_too_many_says_so_too"),
     ("a module not found where no watch runs is a kill", CHECKER,
      '    if any(kind in output for kind in ("SyntaxError", "ImportError", "ModuleNotFoundError", "IndentationError")):\n',
      '    if any(kind in output for kind in ("SyntaxError", "ImportError", "IndentationError")):\n',
@@ -3046,6 +3054,146 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '                 "--type", "TXT", "--ttl", str(TTL), "--rrdatas", value],\n'
      "                capture_output=True, text=True, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS))\n",
      f"{T_DNS}:PhaseDeadlineCallTests.test_a_marker_write_whose_last_attempt_the_deadline_cuts_short_raises_deadline_exceeded"),
+    # Where the pass's deadlines meet the balancer (DeadlineTests) ------------
+    ("the floor phase has no deadline in the job", R,
+     '                    with _calls_until(canonical_deadline(started), phase="the floor phase"):\n',
+     '                    with _calls_until(None, phase="the floor phase"):\n',
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_job_has_until_the_canonical_names_deadline_and_no_other_pass_has_one"),
+    ("the floor phase has a deadline in every pass", R,
+     '                    with _calls_until(canonical_deadline(started), phase="the floor phase"):\n',
+     '                    with _calls_until(canonical_deadline(run_started), phase="the floor phase"):\n',
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_job_has_until_the_canonical_names_deadline_and_no_other_pass_has_one"),
+    ("the floor phase ends with the derived names", R,
+     '                    with _calls_until(canonical_deadline(started), phase="the floor phase"):\n',
+     '                    with _calls_until(derived_deadline(started), phase="the floor phase"):\n',
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_after_derived_names_cut_short_the_fallback_is_still_published"),
+    ("below the floor a read the deadline cuts short is a record that could not be read", R,
+     "            ips = record_ips(current)\n        except DeadlineExceeded:\n            raise\n",
+     "            ips = record_ips(current)\n",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_what_the_deadline_cuts_short_says_nothing"),
+    ("below the floor a write the deadline cuts short is one that failed", R,
+     '(pass --apply to change DNS)")\n        except DeadlineExceeded:\n            raise\n'
+     "        except (OSError,",
+     '(pass --apply to change DNS)")\n        except (OSError,',
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_what_the_deadline_cuts_short_says_nothing"),
+    ("below the floor a group the deadline cuts short is one that could not be read", R,
+     "            if phase_ends and isinstance(exc, balancer.DeadlineReached):\n",
+     "            if False:\n",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_a_group_read_cut_short_takes_no_instance_out_of_the_fallback"),
+    ("a group that could not be read ends its phase", R,
+     "            if phase_ends and isinstance(exc, balancer.DeadlineReached):\n",
+     "            if phase_ends:\n",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_a_group_read_cut_short_takes_no_instance_out_of_the_fallback"),
+    ("the groups' minute ends the phase they are read in", R,
+     "            if phase_ends and isinstance(exc, balancer.DeadlineReached):\n",
+     "            if isinstance(exc, balancer.DeadlineReached):\n",
+     f"{T_RECONCILE}:DeadlineTests.test_groups_that_do_not_answer_have_a_minute_between_them"),
+    ("the groups' reads outlive the phase they are read in", R,
+     "    if _CALL_DEADLINE is not None and _CALL_DEADLINE <= deadline:\n        deadline, phase_ends",
+     "    if False:\n        deadline, phase_ends",
+     f"{T_RECONCILE}:DeadlineTests.test_groups_that_do_not_answer_have_a_minute_between_them"),
+    ("the groups' reads are bounded by the phase alone", R,
+     "    if _CALL_DEADLINE is not None and _CALL_DEADLINE <= deadline:\n        deadline, phase_ends",
+     "    if _CALL_DEADLINE is not None:\n        deadline, phase_ends",
+     f"{T_RECONCILE}:DeadlineTests.test_groups_that_do_not_answer_have_a_minute_between_them"),
+    ("groups that do not answer take as long as they like", R,
+     "            members = balancer.group_members(region, groups[region], deadline=deadline)\n",
+     "            members = balancer.group_members(region, groups[region], deadline=_CALL_DEADLINE)\n",
+     f"{T_RECONCILE}:DeadlineTests.test_groups_that_do_not_answer_have_a_minute_between_them"),
+    ("each group has a minute of its own", R,
+     "            members = balancer.group_members(region, groups[region], deadline=deadline)\n",
+     "            members = balancer.group_members(region, groups[region], deadline=(\n"
+     "                deadline if phase_ends else balancer._monotonic() + GROUPS_READ_SECONDS))\n",
+     f"{T_RECONCILE}:DeadlineTests.test_groups_that_do_not_answer_have_a_minute_between_them"),
+    ("a floor phase cut short is said to keep the last-good record", R,
+     "                if floor_cut:\n                    sys.exit(",
+     "                if False:\n                    sys.exit(",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_what_the_deadline_cuts_short_says_nothing"),
+    ("a floor phase cut short stops the pass with no line of its own", R,
+     "                    floor_cut = True\n",
+     "                    raise\n",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_emergency_keeps_its_status_when_it_is_cut_short"),
+    ("a floor phase cut short hides the B7 emergency", R,
+     "                if publisher is not None and publisher.verdict.emergency:\n"
+     "                    # The floor fails the pass as it always has; the B7\n",
+     "                if not floor_cut and publisher is not None and publisher.verdict.emergency:\n"
+     "                    # The floor fails the pass as it always has; the B7\n",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_emergency_keeps_its_status_when_it_is_cut_short"),
+    ("the B7 emergency says what a floor phase cut short left in place", R,
+     '(the ERROR line above)" if floor_cut\n',
+     '(the ERROR line above)" if False\n',
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_emergency_keeps_its_status_when_it_is_cut_short"),
+    ("a policy name is handed over as removed before its record is", R,
+     '            log(f"reconcile: {tier}-only {record} has no qualified instances; removing A record")\n',
+     '            log(f"reconcile: {tier}-only {record} has no qualified instances; removing A record")\n'
+     "            _published(zone, record, [])\n",
+     f"{T_RECONCILE}:DeadlineTests.test_a_policy_name_the_deadline_cuts_short_is_no_removal_handed_over"),
+    ("a policy name is handed over as removed before its record is read", R,
+     '    for zone, name in zones:\n        record = name + "."\n        if ips:\n',
+     '    for zone, name in zones:\n        record = name + "."\n'
+     "        if apply and not ips:\n            _published(zone, record, [])\n        if ips:\n",
+     f"{T_RECONCILE}:DeadlineTests.test_a_policy_name_the_deadline_cuts_short_is_no_removal_handed_over"),
+    ("policy names cut short are handed over as removed", R,
+     "    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:\n"
+     "        eligible = [",
+     "    if apply:\n        for zone, name in zones:\n            _published(zone, name + \".\", [])\n"
+     "    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:\n"
+     "        eligible = [",
+     f"{T_RECONCILE}:DeadlineTests.test_a_policy_name_the_deadline_cuts_short_is_no_removal_handed_over"),
+    ("a check through the balancer cut short is one that failed", R,
+     "            self._through[host] = attest(\n"
+     "                self.verdict.address,\n"
+     "                self.verdict.capable,\n"
+     "                api_host=host,\n"
+     "                require_exporter=True,\n"
+     "            )\n",
+     "            try:\n"
+     "                self._through[host] = attest(\n"
+     "                    self.verdict.address,\n"
+     "                    self.verdict.capable,\n"
+     "                    api_host=host,\n"
+     "                    require_exporter=True,\n"
+     "                )\n"
+     "            except DeadlineExceeded:\n"
+     "                return False\n",
+     f"{T_RECONCILE}:DeadlineTests.test_nytes_check_through_the_balancer_cut_short_is_not_one_that_failed"),
+    ("a membership phase cut short hands nothing over", R,
+     "                    if args.apply and publisher is not None:\n"
+     "                        staying, unconfirmed = staying_instances(listing, canonical_healthy)",
+     "                    if args.apply and publisher is not None and not membership_failed:\n"
+     "                        staying, unconfirmed = staying_instances(listing, canonical_healthy)",
+     f"{T_RECONCILE}:DeadlineTests.test_a_membership_phase_cut_short_changes_nothing_handed_over_in_either_order"),
+    ("a canonical phase cut short hands a membership over", R,
+     "                canonical_cut = True\n",
+     "                canonical_cut = True\n                handed_over = healthy_ips\n",
+     f"{T_RECONCILE}:DeadlineTests.test_a_canonical_phase_cut_short_hands_over_what_it_had_published"),
+    ("a canonical phase cut short hands no membership over", R,
+     "                canonical_cut = True\n",
+     "                canonical_cut = True\n                handed_over = None\n",
+     f"{T_RECONCILE}:DeadlineTests.test_a_canonical_phase_cut_short_hands_over_what_it_had_published"),
+    ("a drain re-check cut short is a drain that changed", R,
+     "    current = persistent_drains()\n    if current != snapshot:\n",
+     "    try:\n        current = persistent_drains()\n    except DeadlineExceeded as exc:\n"
+     '        raise DrainsChangedError("the drains could not be read") from exc\n    if current != snapshot:\n',
+     f"{T_RECONCILE}:DeadlineTests.test_a_canonical_phase_cut_short_hands_over_what_it_had_published"),
+    ("what a pass published is handed over before what failed is said", R,
+     "        # Surface failures to monitoring, but only after ordinary DNS is reconciled,\n",
+     "        if args.apply:\n"
+     "            _hand_over(handed_over, persistent, mode=balancer_mode, drains_moved=drains_moved)\n"
+     "        # Surface failures to monitoring, but only after ordinary DNS is reconciled,\n",
+     f"{T_RECONCILE}:DeadlineTests.test_what_failed_is_said_before_anything_is_handed_over"),
+    ("a release that fails takes a failed pass's exit", R,
+     '            log(f"reconcile: failed to close failed lease: {exc}")\n',
+     '            log(f"reconcile: failed to close failed lease: {exc}")\n            raise\n',
+     f"{T_RECONCILE}:DeadlineTests.test_a_release_cut_short_leaves_the_floor_and_the_emergency_their_exits"),
+    ("the last attempt a deadline cuts short is a read that failed", B,
+     "    if cut:\n        # The last attempt: there is no backoff after it to say so.\n",
+     "    if False:\n        # The last attempt: there is no backoff after it to say so.\n",
+     f"{T_MODULE}:ReadTests.test_a_read_with_a_deadline_never_runs_past_it"),
+    ("a last attempt of its whole length is one the deadline cut short", B,
+     "            cut = isinstance(exc, subprocess.TimeoutExpired) and timeout < READ_TIMEOUT_SECONDS\n",
+     "            cut = isinstance(exc, subprocess.TimeoutExpired)\n",
+     f"{T_MODULE}:ReadTests.test_a_read_with_a_deadline_never_runs_past_it"),
 ]
 
 
@@ -4039,14 +4187,15 @@ del _watch, _next_sitecustomize
 # gives for a call its signature refuses, of every builtin and every
 # method of the builtin types, is one of these
 # (test_check_balancer_mutations), and none it gives for a value of the
-# wrong kind is (review, rounds 12 and 13).
+# wrong kind is (review, rounds 12 to 14).
 _UNFIT_CALL = "|".join((
     r"missing \d+ required (?:positional|keyword-only) arguments?",
     r"takes (?:from \d+ to )?\d+ positional arguments? but \d+ (?:was|were) given",
     r"got an unexpected keyword argument",
     r"got multiple values for argument",
     r"positional-only arguments? passed as keyword",
-    r"takes (?:no|exactly (?:one|\d+)|at (?:least|most) \d+) (?:positional )?arguments? \(\d+ given\)",
+    r"takes (?:no|exactly (?:one|\d+)|at (?:least|most) \d+) (?:positional |keyword )?arguments? \(\d+ given\)",
+    r"argument for \S+ given by name \([^)]+\) and position \(\d+\)",
     r"takes no (?:positional |keyword )?arguments",
     r"takes \d+ or \d+ arguments",
     r"expected (?:at (?:least|most) )?\d+ arguments?, got \d+",

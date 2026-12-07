@@ -459,6 +459,10 @@ def marker(at: int, ips: tuple[str, ...] = (CENTRAL, EAST)) -> str:
     joined = "\n".join(sorted(set(ips)))
     return f'"v2 at={at} set={hashlib.sha256(joined.encode()).hexdigest()[:16]}"'
 WEST_RECORD = "api-us-west1.quillrouter.com."
+# Whether a pass is an execution of the scheduled job (run_reconcile's `job`)
+# when its test does not say. Tests of what must hold in both orders are run
+# again with it set (test_reconcile_balancer.InTheJob).
+PASS_IN_THE_JOB = False
 
 
 def run_reconcile(
@@ -495,8 +499,9 @@ def run_reconcile(
     extra_args: tuple[str, ...] = (),
     membership_change_errors: list[BaseException] | None = None,
     failing: dict[tuple[str, ...], str] | None = None,
-    job: bool = False,
+    job: bool | None = None,
     real_release: bool = False,
+    during_attestation: Callable[[str, str], None] | None = None,
 ) -> SimpleNamespace:
     """Drive the real main() over FLEET_ROWS with --apply. Only gcloud reads,
     attestation and the gcloud subprocesses that change DNS are faked: the
@@ -557,9 +562,11 @@ def run_reconcile(
     while one is set, as the real ones are (_bounded). `job` makes the run an
     execution of the scheduled Cloud Run job, the only one that writes the
     membership first and has deadlines for the whole pass; without it the run
-    is a workflow's or an operator's.
+    is a workflow's or an operator's (by default, PASS_IN_THE_JOB).
     `real_release` runs the real release of the lease, and `code` is then what
-    it raised if its deadline cut it short."""
+    it raised if its deadline cut it short. `during_attestation` is called in
+    every attestation with its address and its host, and may raise."""
+    job = PASS_IN_THE_JOB if job is None else job
     scripted = list(drain_reads) if drain_reads is not None else [dict(drains or {})]
     reads: list[dict[str, str]] = []
     flipped: list[dict[str, str]] = []
@@ -604,6 +611,7 @@ def run_reconcile(
         return []
 
     def persistent_drains() -> dict[str, str]:
+        bounded(10)
         if flipped:
             value = dict(flipped[-1])
         else:
@@ -617,6 +625,8 @@ def run_reconcile(
         host = kwargs.get("api_host") or (args[0] if args else reconciler.API_HOST)
         if drain_during_attestation is not None and drain_during_attestation[0] in str(host):
             flipped.append(dict(drain_during_attestation[1]))
+        if during_attestation is not None:
+            during_attestation(ip, str(host))
         if kwargs.get("confidential_host") and ip in refuses_policy:
             return False
         return ip not in unhealthy
@@ -5040,6 +5050,19 @@ class StrictReaderTests(unittest.TestCase):
                       mock.patch.object(reconciler, "_BALANCER_ADDRESS", None)):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def test_a_read_that_fails_by_itself_near_a_deadline_is_not_one_the_deadline_cut(self) -> None:
+        # Every attempt gets less than its own timeout, and none is cut: the
+        # command does not start.
+        with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=FileNotFoundError("gcloud")) as run, \
+                contextlib.redirect_stderr(io.StringIO()), \
+                reconciler._calls_until(1009.0, phase="the canonical phase"), \
+                self.assertRaises(RuntimeError) as raised:
+            reconciler.gcloud_json(["dns", "record-sets", "list"])
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [9.0] * 3)
+        self.assertIs(type(raised.exception), RuntimeError)
+        self.assertIn("failed after 3 attempts", str(raised.exception))
 
     def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
         """call(), with gcloud answering `answer_for(command)`: what it

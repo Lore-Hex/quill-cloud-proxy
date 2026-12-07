@@ -1333,7 +1333,8 @@ def _builtin_calls():
 class CallsThatDoNotFit(unittest.TestCase):
     """_UNFIT_CALL, on what this interpreter says of every builtin and every
     method of a builtin type called with too many arguments, too few, a
-    keyword it has none of, or values of the wrong kind (round 13)."""
+    keyword it has none of, an argument given twice, or values of the wrong
+    kind (rounds 13 and 14)."""
 
     def test_every_builtin_call_that_does_not_fit_says_so(self) -> None:
         # A call its own signature refuses is one that does not fit; one its
@@ -1367,11 +1368,47 @@ class CallsThatDoNotFit(unittest.TestCase):
         self.assertGreaterEqual(fits_not, 900, "builtins' calls that do not fit")
         self.assertGreaterEqual(fits, 100, "builtins' calls handed a value of the wrong kind")
 
+    def test_an_argument_given_twice_or_a_keyword_too_many_says_so_too(self) -> None:
+        # Each argument that can be named, by name and by position; and every
+        # one by name, beside one there is none of. Called only if the
+        # signature refuses it, so nothing runs.
+        twice = many = 0
+        for name, call, lead in _builtin_calls():
+            try:
+                parameters = list(inspect.signature(call).parameters.values())
+            except (TypeError, ValueError):
+                continue
+            rest = parameters[len(lead):]
+            by_name = {p.name: None for p in rest if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+            needed = tuple([] for p in rest if p.kind is p.POSITIONAL_ONLY and p.default is p.empty)
+            shapes = [(lead + (None,) * (at + 1), {p.name: None}) for at, p in enumerate(rest)
+                      if p.kind is p.POSITIONAL_OR_KEYWORD]
+            shapes.append((lead + needed, {**by_name, "zzz": 1}))
+            for args, keywords in shapes:
+                try:
+                    inspect.signature(call).bind(*args, **keywords)
+                    continue
+                except TypeError:
+                    pass
+                with self.subTest(call=name, arguments=len(args), keywords=sorted(keywords)), \
+                        self.assertRaises(TypeError) as raised:
+                    call(*args, **keywords)
+                message = str(raised.exception)
+                with self.subTest(call=name, arguments=len(args), keywords=sorted(keywords), message=message):
+                    self.assertRegex(message, checker._UNFIT_CALL)
+                twice += "and position" in message
+                many += "takes at most" in message and "keyword argument" in message
+        # The two messages this sweep is for, each found.
+        self.assertGreaterEqual(twice, 10, "arguments given twice")
+        self.assertGreaterEqual(many, 10, "keywords too many")
+
     def test_a_builtin_whose_signature_is_not_told_says_so_too(self) -> None:
         # Some builtins have no signature to ask: each said as it says it.
         for call in (lambda: object(1), lambda: str.join(), lambda: str.split(), lambda: map(), lambda: map(str),
                      lambda: type(), lambda: enumerate(zzz=1), lambda: [].sort(None), lambda: dict.fromkeys(),
-                     lambda: int.from_bytes(), lambda: "".maketrans()):
+                     lambda: int.from_bytes(), lambda: "".maketrans(), lambda: "a".split(",", sep=","),
+                     lambda: zip(strict=True, zzz=1), lambda: sorted([], key=None, reverse=False, zzz=1),
+                     lambda: max([1], default=1, key=None, zzz=1)):
             try:
                 call()
             except TypeError as exc:

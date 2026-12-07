@@ -536,7 +536,20 @@ did publish (the NYTE and policy names), never the canonical record or its
 mirror, and no attested membership. If the B7 emergency stands as well, it fails with the
 emergency's status, 3 (`[FAIL] only N healthy (< MIN_HEALTHY=2); the
 last-good record is left in place, and the B7 emergency stands`), and its
-lease is released as failed. Two more records to know about:
+lease is released as failed.
+
+In the scheduled job all of this ends 155 s into the pass at the latest, as
+the canonical names would ("The membership record", below). A read, a group's
+read or a write that this deadline cuts short says nothing: it is not a
+record that could not be read, nor an instance not confirmed as staying.
+Nothing more is written (`reconcile: ERROR: the floor phase reached its
+deadline ...; the canonical and mirror records it had not finished with are
+as they were, unless a write it cut short landed`), and the pass ends with
+`[FAIL] only N healthy (< MIN_HEALTHY=2); the floor phase reached its
+deadline (the ERROR line above)`, followed by `, and the B7 emergency
+stands` and with status 3 if it does. The next pass reads the records again.
+
+Two more records to know about:
 
 - **The backup domains follow the withdrawal.** The full Route 53 copy runs
   only after a pass that succeeds. After a pass that fails, or a full copy
@@ -857,7 +870,9 @@ judged by attestation like any other.
   is what every pass did before (`reconcile: the instances of <group> could
   not be read (...); none of <region> is left out as leaving, or confirmed
   as staying, this pass`). Every other region's group is still read and
-  used on its own.
+  used on its own, within a minute for all of them (`GROUPS_READ_SECONDS`):
+  one not read by then is one that cannot be read, so that groups that do
+  not answer cannot use up the job's 180 s.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no name is read from the groups, and every name is
@@ -957,14 +972,16 @@ a verifying pass changed, is refused rather than trusted.
   have deadlines of their own, counted from when the run began: the derived
   names (NYTE, confidential and Trusted) 140 s in (`DERIVED_RESERVED_SECONDS`,
   40 s before the timeout), and the canonical phase (the canonical name, its
-  mirrors and the regional names) 155 s in (`CANONICAL_RESERVED_SECONDS`, 25 s
+  mirrors and the regional names; below the floor, what "Below the floor"
+  says is done there instead) 155 s in (`CANONICAL_RESERVED_SECONDS`, 25 s
   before it). Every probe, read, write and delete in them is bounded the same
   way, and one that a deadline cuts short raises rather than answering: a
   derived name whose probes were cut short is not a name with no qualified
   instance, so it keeps its last-good record, as does every name its phase
   did not reach. The pass then ends with `[FAIL] the derived names (NYTE,
   confidential, Trusted) were not all reconciled: ...` or `[FAIL] the
-  canonical phase reached its deadline ...`, releases its lease and exits 1.
+  canonical phase reached its deadline ...` (below the floor, `[FAIL] only N
+  healthy ...`, as any pass there does), releases its lease and exits 1.
   The release comes after those lines and must be over 165 s in
   (`CLEANUP_RESERVED_SECONDS`), or 2 s after it begins if that is later
   (`CLEANUP_MINIMUM_SECONDS`); one that is cut short leaves the lease to

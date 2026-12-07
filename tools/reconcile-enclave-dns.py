@@ -730,9 +730,10 @@ def reconcile_singleflight() -> Iterator[bool]:
 # the phase it ends, which a DeadlineExceeded names. The membership records'
 # phase always has one (reconcile_membership, membership_deadline), so that
 # no retry of theirs can keep a pass from reaching the canonical names. In the
-# scheduled job (job_started) the derived names and the canonical phase have
-# one each too (derived_deadline, canonical_deadline), so that the pass ends,
-# its lease released, before the job's timeout. It is None otherwise, and
+# scheduled job (job_started) the derived names and the canonical phase, or
+# below the floor the floor phase in its place, have one each too
+# (derived_deadline, canonical_deadline), so that the pass ends, its lease
+# released, before the job's timeout. It is None otherwise, and
 # then every call is bounded by its own timeout alone, as it always was.
 _CALL_DEADLINE: float | None = None
 _CALL_PHASE = "the membership phase"
@@ -1586,23 +1587,40 @@ class GroupListing(NamedTuple):
     unread: frozenset[str] = frozenset()
 
 
+# How long the reads of one read_groups may take together. A group that never
+# answers takes 48 s (three attempts of 15 s and the backoffs between them),
+# and each group is read whatever became of the one before: four such groups
+# would outlast the scheduled job's 180 s before any name was written. This
+# leaves the groups that do answer, in a second or two each, time for theirs
+# after one that does not.
+GROUPS_READ_SECONDS = 60.0
+
+
 def read_groups(instances: Iterable[dict]) -> GroupListing:
     """The groups of the inventory's regions that hold one of `instances`,
-    each read on its own.
+    each read on its own, in GROUPS_READ_SECONDS at most.
 
     A group that cannot be read is logged and left out of `read`: what it
     says of its own instances is then unknown, and every other region's
     instances are still judged by their own group. An instance in a region
-    with no group of the inventory is in none.
+    with no group of the inventory is in none. Inside a phase that ends
+    sooner (_CALL_DEADLINE), the reads end with it, and one that its deadline
+    cuts short is no group that cannot be read: it raises DeadlineExceeded,
+    so that no listing is returned without it.
     """
     groups = gcp_enclave_groups()
+    deadline, phase_ends = balancer._monotonic() + GROUPS_READ_SECONDS, False
+    if _CALL_DEADLINE is not None and _CALL_DEADLINE <= deadline:
+        deadline, phase_ends = _CALL_DEADLINE, True
     actions: dict[tuple[str, str], str] = {}
     read: set[str] = set()
     unread: set[str] = set()
     for region in sorted({inst["region"] for inst in instances if inst["region"] in groups}):
         try:
-            members = balancer.group_members(region, groups[region])
+            members = balancer.group_members(region, groups[region], deadline=deadline)
         except (balancer.Unreadable, ValueError) as exc:
+            if phase_ends and isinstance(exc, balancer.DeadlineReached):
+                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc
             log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); none of "
                 f"{region} is left out as leaving, or confirmed as staying, this pass")
             unread.add(region)
@@ -1999,7 +2017,11 @@ def canonical_below_the_floor(
     left as it was because it already held the survivors). A failed read or
     write is an error and is not raised: the caller exits non-zero either
     way. A drain set or a setting that changed meanwhile still stops the
-    pass (DrainsChangedError, from the write's own re-check).
+    pass (DrainsChangedError, from the write's own re-check). So does the
+    deadline this runs under in the scheduled job (canonical_deadline): a
+    read, a group's read or a write that it cuts short is none of those
+    failures, says nothing of what a record or a group holds, and raises
+    DeadlineExceeded; nothing more is read or written.
     """
     if mode == "only" and not (verdict is not None and verdict.emergency):
         log(
@@ -2021,6 +2043,8 @@ def canonical_below_the_floor(
             if current is None or "routingPolicy" in current:
                 continue
             ips = record_ips(current)
+        except DeadlineExceeded:
+            raise
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             _error(f"reconcile: floor: {label} {record} could not be read: {exc}")
             continue
@@ -2100,6 +2124,8 @@ def canonical_below_the_floor(
                 log(f"reconcile: floor: APPLIED {label} {record}")
             else:
                 log(f"reconcile: floor: DRY-RUN {label} {record} (pass --apply to change DNS)")
+        except DeadlineExceeded:
+            raise
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             what = ("publish the floor fallback in" if ttl is not None
                     else "withdraw the balancer's address from")
@@ -2561,7 +2587,9 @@ MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
 #   80.4 s), and the run began a little before the lease.
 #
 #   The canonical phase, the canonical name, its mirrors and the regional
-#   names (canonical_deadline), ends CANONICAL_RESERVED_SECONDS before it.
+#   names (canonical_deadline), ends CANONICAL_RESERVED_SECONDS before it. So
+#   does the floor phase, which takes its place below the floor
+#   (canonical_below_the_floor).
 #
 #   The lease's release (cleanup_deadline), after the [FAIL] lines, ends
 #   CLEANUP_RESERVED_SECONDS before it. What is left is for the task's
@@ -2906,7 +2934,8 @@ def derived_deadline(started: float | None) -> float | None:
 
 def canonical_deadline(started: float | None) -> float | None:
     """When the canonical phase (the canonical name, its mirrors and the
-    regional names) must be over (balancer._monotonic):
+    regional names), or below the floor the floor phase in its place
+    (canonical_below_the_floor), must be over (balancer._monotonic):
     CANONICAL_RESERVED_SECONDS before the timeout of the scheduled job, which
     `started` (job_started). None in any other pass, which has no timeout."""
     return None if started is None else started + RECONCILE_JOB_SECONDS - CANONICAL_RESERVED_SECONDS
@@ -3891,19 +3920,35 @@ def _main_unlocked() -> int:
                         return [], "no instance that attests is confirmed as staying in its group"
                     return survivors, None
 
-                replaced = canonical_below_the_floor(
-                    balancer_mode,
-                    None if publisher is None else publisher.verdict,
-                    apply=args.apply,
-                    survivors=floor_survivors,
-                )
+                # The floor phase, in the canonical phase's place, and in the
+                # job until the same deadline. Cut short, it has answered for
+                # no record it had not finished with, so the line the pass
+                # ends with does not say what those hold.
+                replaced = floor_cut = False
+                try:
+                    with _calls_until(canonical_deadline(started), phase="the floor phase"):
+                        replaced = canonical_below_the_floor(
+                            balancer_mode,
+                            None if publisher is None else publisher.verdict,
+                            apply=args.apply,
+                            survivors=floor_survivors,
+                        )
+                except DeadlineExceeded as exc:
+                    floor_cut = True
+                    log(f"reconcile: ERROR: {exc}; the canonical and mirror records it had not "
+                        "finished with are as they were, unless a write it cut short landed")
                 if publisher is not None and publisher.verdict.emergency:
                     # The floor fails the pass as it always has; the B7
                     # emergency keeps its own status (BALANCER_EMERGENCY_STATUS),
                     # raised so the lease is still released as failed.
                     log(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
-                        "the last-good record is left in place, and the B7 emergency stands")
+                        + ("the floor phase reached its deadline (the ERROR line above)" if floor_cut
+                           else "the last-good record is left in place")
+                        + ", and the B7 emergency stands")
                     sys.exit(BALANCER_EMERGENCY_STATUS)
+                if floor_cut:
+                    sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
+                             "the floor phase reached its deadline (the ERROR line above)")
                 if replaced:
                     sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                              "the canonical record is the floor fallback of the setting off (the "

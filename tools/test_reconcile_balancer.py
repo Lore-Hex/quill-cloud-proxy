@@ -138,6 +138,8 @@ class Balancer:
         # (group_members), {region: group} for the membership's
         # (instances_leaving).
         self.leaving_asked: list[tuple[str, str] | dict[str, str]] = []
+        # The deadline each group's own read was given.
+        self.group_deadlines: list[object] = []
         self.calls: list[tuple] = []
         # How each read of the address was bounded (attempts, deadline).
         self.address_bounds: list[dict] = []
@@ -172,6 +174,7 @@ class Balancer:
 
     def _group_members(self, region: str, group: str, **kwargs: object) -> dict[str, str]:
         self.leaving_asked.append((region, group))
+        self.group_deadlines.append(kwargs["deadline"])
         self.calls.append(("leaving",))
         leaving = self.leaving({region: group}) if callable(self.leaving) else self.leaving
         if isinstance(leaving, Exception):
@@ -1720,6 +1723,418 @@ class MembershipHandoverTests(unittest.TestCase):
                       "backup name keeps what it has", result.log)
         # The pass still published what it publishes after the canonical record.
         self.assertIn("api-us-central1.quillrouter.com.", result.writes)
+
+
+class DeadlineTests(unittest.TestCase):
+    """Where a pass's deadlines (the scheduled job's, and the membership
+    phase's, which every pass has) meet the balancer: below the floor, NYTE's
+    check through it, what is handed to the Route 53 copy, the exit statuses
+    and what is printed. What a deadline cuts short is not known, and is
+    taken for nothing: not for a record or a group that could not be read, a
+    check that failed, a removal, or a record published."""
+
+    START = 1000.0
+    CONFIDENTIAL = (("trustedrouter-com", "api.confidential.trustedrouter.com."),
+                    ("quillrouter-com", "api.confidential.quillrouter.com."))
+    FLOOR_CUT = ("[FAIL] only 1 healthy (< MIN_HEALTHY=2); the floor phase reached its deadline "
+                 "(the ERROR line above)")
+
+    def setUp(self) -> None:
+        self.clock = [self.START]
+        patch = mock.patch.object(balancer, "_monotonic", side_effect=lambda: self.clock[0])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def reach(self, seconds: float) -> None:
+        """The clock, `seconds` into the run, unless it is later already."""
+        self.clock[0] = max(self.clock[0], self.START + seconds)
+
+    def late(self, name: str, seconds: float, when=lambda *args: True, *, after: bool = False):
+        """reconciler.<name>, each call of which that `when` picks begins (or,
+        `after`, ends) at least `seconds` into the run."""
+        real = getattr(reconciler, name)
+
+        def call(*args: object, **kwargs: object) -> object:
+            if when(*args) and not after:
+                self.reach(seconds)
+            outcome = real(*args, **kwargs)
+            if when(*args) and after:
+                self.reach(seconds)
+            return outcome
+
+        return mock.patch.object(reconciler, name, side_effect=call)
+
+    @staticmethod
+    def published(*addresses: str, ttl: int = 60) -> dict:
+        return {name: {"name": name, "type": "A", "ttl": ttl, "rrdatas": list(addresses)}
+                for name in (CANONICAL, MIRROR)}
+
+    # Below the floor. --------------------------------------------------------
+
+    def test_below_the_floor_the_job_has_until_the_canonical_names_deadline_and_no_other_pass_has_one(self) -> None:
+        real = reconciler.canonical_below_the_floor
+        for job, derived, deadline, groups in (
+            # The groups' reads have a minute, or what is left of the phase.
+            (True, 30.0, 155.0, 90.0), (True, 130.0, 155.0, 155.0),
+            (False, 30.0, None, 90.0), (False, 400.0, None, 460.0),
+        ):
+            seen: list[tuple[object, str]] = []
+
+            def below(*args: object, **kwargs: object) -> bool:
+                seen.append((reconciler._CALL_DEADLINE, reconciler._CALL_PHASE))
+                return real(*args, **kwargs)
+
+            with self.subTest(job=job, derived=derived), self.late("reconcile_nyte", derived), \
+                    mock.patch.object(reconciler, "canonical_below_the_floor", side_effect=below):
+                self.clock[0] = self.START
+                fake = Balancer()
+                result = run_pass("off", fake, unhealthy=(EAST,), job=job, initial_dns=self.published(ADDRESS))
+                self.assertEqual(seen, [(None if deadline is None else self.START + deadline, "the floor phase")])
+                self.assertIsNone(reconciler._CALL_DEADLINE)
+                self.assertEqual(fake.group_deadlines, [self.START + groups])
+                # In time, it does what it does in any pass.
+                self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([CENTRAL], [CENTRAL]))
+                self.assertIn("the canonical record is the floor fallback of the setting off", str(result.code))
+                self.assertNotIn("deadline", result.log)
+
+    def test_below_the_floor_what_the_deadline_cuts_short_says_nothing(self) -> None:
+        # The record is the balancer's address alone and the setting is off:
+        # its read, the read of the group of the instance that would take its
+        # place, or the write of that instance is cut short. None is a read
+        # or a write that failed, and no instance is taken for one that is
+        # not confirmed as staying.
+        def group(_groups: object) -> balancer.DeadlineReached:
+            self.reach(154.5)
+            return balancer.DeadlineReached("gcloud compute instance-groups managed reached its deadline")
+
+        of_the_canonical = lambda _zone, record, *_rest: record == CANONICAL  # noqa: E731
+        cases = {
+            "the record's read": (lambda: self.late("current_dns_record", 155.0, of_the_canonical), None),
+            "the group's read": (contextlib.nullcontext, group),
+            "the write": (lambda: self.late("set_dns_ips", 155.0, of_the_canonical), None),
+        }
+        for name, (patched, leaving) in cases.items():
+            fake = Balancer()
+            fake.leaving = leaving or set()
+            # The derived names leave the floor phase 35 s.
+            with self.subTest(name), self.late("reconcile_nyte", 120.0), patched():
+                self.clock[0] = self.START
+                result = run_pass("off", fake, unhealthy=(EAST,), lease=True, job=True, real_confidential=True,
+                                  initial_dns=self.published(ADDRESS))
+                self.assertEqual(result.code, self.FLOOR_CUT)
+                self.assertRegex(result.log, r"(?m)^reconcile: ERROR: the floor phase reached its deadline.*; the "
+                                             r"canonical and mirror records it had not finished with are as they "
+                                             r"were, unless a write it cut short landed$")
+                for taken_for in ("could not be read", "nothing can take its place", "not confirmed as staying",
+                                  "could not publish", "APPLIED canonical", "last-good"):
+                    self.assertNotIn(taken_for, result.log)
+                self.assertFalse({CANONICAL, MIRROR} & set(result.writes), result.writes)
+                # The lease is released as failed, in time.
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertLess(self.clock[0], self.START + 165.0)
+                # What was published before is handed over, and nothing else.
+                self.assertIsNone(result.handover["addresses"])
+                self.assertFalse({record for _zone, record in handed(result)} & {CANONICAL, MIRROR})
+                self.assertEqual(handed(result)[self.CONFIDENTIAL[0]], [CENTRAL])
+                self.assertNotIn(ADDRESS, result.log)
+
+    def test_below_the_floor_a_group_read_cut_short_takes_no_instance_out_of_the_fallback(self) -> None:
+        # Three instances are the floor here, and two attest. The fallback
+        # holds both; the second one's group does not answer, and there is
+        # still time for a write.
+        def east(answer: object):
+            def leaving(groups: dict[str, str]) -> object:
+                if "us-east4" in groups:
+                    self.reach(154.5)
+                    return answer
+                return set()
+            return leaving
+
+        fallback = self.published(CENTRAL, EAST, ttl=reconciler.FLOOR_FALLBACK_TTL)
+        for answer, written, said in (
+            (balancer.DeadlineReached("gcloud compute instance-groups managed reached its deadline"), None,
+             "the floor phase reached its deadline (the ERROR line above)"),
+            # Positive control: a group that could not be read does take its
+            # instance out, so the test sees a shorter list written.
+            (balancer.Unreadable("gcloud compute instance-groups managed failed after 3 attempts"), [CENTRAL],
+             "the canonical record is the floor fallback of the setting off"),
+        ):
+            fake = Balancer()
+            fake.leaving = east(answer)
+            with self.subTest(answer=answer), self.late("reconcile_nyte", 120.0):
+                self.clock[0] = self.START
+                result = run_pass("off", fake, minimum=3, job=True, initial_dns=fallback)
+                self.assertEqual(result.writes.get(CANONICAL), written)
+                self.assertEqual(result.writes.get(MIRROR), written)
+                self.assertIn(said, str(result.code))
+
+    def test_below_the_floor_one_record_written_and_the_next_cut_short(self) -> None:
+        # The canonical record is the fallback and its mirror is as it was:
+        # the pass says neither that the one is last-good nor that the other
+        # is the fallback.
+        with self.late("set_dns_ips", 155.0, lambda _zone, record, _ips: record == MIRROR):
+            result = run_pass("off", Balancer(), unhealthy=(EAST,), job=True, initial_dns=self.published(ADDRESS))
+        self.assertEqual(result.code, self.FLOOR_CUT)
+        self.assertEqual(result.writes[CANONICAL], [CENTRAL])
+        self.assertNotIn(MIRROR, result.writes)
+        self.assertIn(f"reconcile: floor: APPLIED canonical {CANONICAL}", result.log)
+
+    def test_below_the_floor_the_emergency_keeps_its_status_when_it_is_cut_short(self) -> None:
+        for mode in ("mixed", "only"):
+            fake = Balancer()
+            fake.spoof = True
+            with self.subTest(mode=mode), \
+                    self.late("current_dns_record", 155.0, lambda _zone, record, _kind: record == CANONICAL):
+                self.clock[0] = self.START
+                result = run_pass(mode, fake, unhealthy=(EAST,), lease=True, job=True,
+                                  initial_dns=self.published(CENTRAL, EAST, ADDRESS))
+                self.assertEqual(result.code, reconciler.BALANCER_EMERGENCY_STATUS)
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertIn(f"\n{self.FLOOR_CUT}, and the B7 emergency stands\n", result.log)
+                self.assertNotIn("last-good", result.log)
+                self.assertNotIn(CANONICAL, result.writes)
+
+    def test_below_the_floor_after_derived_names_cut_short_the_fallback_is_still_published(self) -> None:
+        # 14 s are left of the pass when the floor phase begins.
+        with self.late("reconcile_confidential", 141.0):
+            result = run_pass("off", Balancer(), unhealthy=(EAST,), job=True, lease=True, real_confidential=True,
+                              initial_dns=self.published(ADDRESS))
+        self.assertIn("\n[FAIL] the derived names (NYTE, confidential, Trusted) were not all reconciled", result.log)
+        self.assertEqual((result.writes.get(CANONICAL), result.writes.get(MIRROR)), ([CENTRAL], [CENTRAL]))
+        self.assertIn("the canonical record is the floor fallback of the setting off", str(result.code))
+        self.assertFalse(handed(result), "nothing of the derived names was published")
+
+    def test_groups_that_do_not_answer_have_a_minute_between_them(self) -> None:
+        # Read one by one, four groups that never answer would take 48 s
+        # each, more than the job has.
+        fleet = [{"name": f"vm-{region}", "region": region, "ip": CENTRAL} for region in sorted(GROUPS)]
+        self.assertEqual([inst["region"] for inst in fleet], ["europe-west4", "us-central1", "us-east4", "us-west1"])
+        self.assertEqual(reconciler.gcp_enclave_groups(), GROUPS)
+
+        def run(hung: set[str]):
+            def call(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+                region = command[command.index("--region") + 1]
+                if region in hung:
+                    self.clock[0] += timeout
+                    raise subprocess.TimeoutExpired(command, timeout)
+                self.clock[0] += 1.0
+                return subprocess.CompletedProcess(command, 0, json.dumps([
+                    {"instance": f"zones/z/instances/vm-{region}", "currentAction": "NONE"}]), "")
+            return call
+
+        everywhere = frozenset(GROUPS)
+        for phase, hung, read, took in (
+            # None answers; only the first does not; all do.
+            (None, everywhere, frozenset(), 60.0),
+            (None, {"europe-west4"}, everywhere - {"europe-west4"}, 51.0),
+            (None, set(), everywhere, 4.0),
+            # A phase that ends later leaves them their minute, and one that
+            # ends sooner ends them: no listing is returned.
+            (61.0, everywhere, frozenset(), 60.0),
+            (59.0, everywhere, None, 59.0),
+            (2.5, {"us-east4"}, None, 2.5),
+            (10.0, set(), everywhere, 4.0),
+        ):
+            with self.subTest(phase=phase, hung=sorted(hung)), \
+                    mock.patch.object(balancer, "_run", side_effect=run(set(hung))), \
+                    mock.patch.object(balancer, "_sleep", side_effect=lambda seconds: self.reach(
+                        self.clock[0] - self.START + seconds)), \
+                    contextlib.redirect_stderr(io.StringIO()) as log, \
+                    reconciler._calls_until(None if phase is None else self.START + phase, phase="the floor phase"):
+                self.clock[0] = self.START
+                if read is None:
+                    with self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the floor phase reached its deadline: "
+                                                "gcloud compute instance-groups managed reached its deadline"):
+                        reconciler.read_groups(fleet)
+                else:
+                    listing = reconciler.read_groups(fleet)
+                    self.assertEqual((listing.read, listing.unread), (read, everywhere - read))
+                    self.assertEqual(set(listing.actions), {(region, f"vm-{region}") for region in read})
+                    self.assertEqual(log.getvalue().count("could not be read"), len(everywhere - read))
+                # A backoff that would pass the deadline is not slept.
+                self.assertLessEqual(self.clock[0] - self.START, took)
+                self.assertGreater(self.clock[0] - self.START, took - 3.0)
+
+    # The derived names. ------------------------------------------------------
+
+    def test_a_policy_name_the_deadline_cuts_short_is_no_removal_handed_over(self) -> None:
+        # No instance passes the confidential probe. A name with no record is
+        # handed over as empty, and so is one whose record is deleted: the
+        # copy deletes its backup names. A probe, a read or a delete that the
+        # derived names' deadline cuts short is neither.
+        first, second = self.CONFIDENTIAL
+
+        def probe(_ip: str, host: str) -> None:
+            if host == first[1].rstrip("."):
+                self.reach(140.0)
+                reconciler._bounded(30.0)
+
+        def of(record: str):
+            return lambda _zone, name: name == record
+
+        holds = {record: {"name": record, "type": "A", "ttl": 60, "rrdatas": [CENTRAL]}
+                 for _zone, record in self.CONFIDENTIAL}
+        cases = {
+            "nothing is cut": (contextlib.nullcontext, {}, {first: [], second: []}, []),
+            "nothing is cut, and there are records": (
+                contextlib.nullcontext, {"initial_dns": holds}, {first: [], second: []}, [first[1], second[1]]),
+            "a probe": (contextlib.nullcontext, {"during_attestation": probe}, {}, []),
+            "the first name's read": (lambda: self.late("current_dns_ips", 140.0, of(first[1])), {}, {}, []),
+            "the second name's read": (
+                lambda: self.late("current_dns_ips", 140.0, of(second[1])), {}, {first: []}, []),
+            "the first name's delete": (lambda: self.late("current_dns_ips", 140.0, of(first[1]), after=True),
+                                        {"initial_dns": holds}, {}, []),
+            "the second name's delete": (lambda: self.late("current_dns_ips", 140.0, of(second[1]), after=True),
+                                         {"initial_dns": holds}, {first: []}, [first[1]]),
+        }
+        for name, (patched, kwargs, removed, deleted) in cases.items():
+            cut = not name.startswith("nothing")
+            with self.subTest(name), patched():
+                self.clock[0] = self.START
+                result = run_pass("only", Balancer(), job=True, real_confidential=True,
+                                  refuses_policy=(CENTRAL, EAST), **kwargs)
+                self.assertEqual({key: value for key, value in handed(result).items() if key in self.CONFIDENTIAL},
+                                 removed)
+                self.assertEqual([argv[4] for argv in result.commands if argv[3] == "delete"], deleted)
+                self.assertEqual(result.code, 1 if cut else 0, result.log)
+                self.assertEqual("[FAIL] the derived names" in result.log, cut)
+                # The canonical phase after it is whole, and so is what it hands over.
+                self.assertEqual(result.handover["addresses"], sorted([CENTRAL, EAST]))
+                self.assertEqual(handed(result)[("trustedrouter-com", CANONICAL)], [ADDRESS])
+
+    def test_nytes_check_through_the_balancer_cut_short_is_not_one_that_failed(self) -> None:
+        # Failed, it publishes instance addresses under NYTE's plain name.
+        for cut in (False, True):
+            def probe(ip: str, host: str) -> None:
+                if cut and ip == ADDRESS and host == NYTE.rstrip("."):
+                    self.reach(140.0)
+                    reconciler._bounded(30.0)
+
+            with self.subTest(cut=cut), mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True):
+                self.clock[0] = self.START
+                result = run_pass("only", Balancer(), job=True, during_attestation=probe)
+                self.assertEqual(result.writes.get(NYTE), None if cut else [ADDRESS], result.log)
+                self.assertNotIn("not published under NYTE", result.log)
+                self.assertEqual("reconcile: NYTE membership update failed: the derived phase reached its deadline"
+                                 in result.log, cut)
+                self.assertEqual(result.code, 1 if cut else 0)
+                self.assertEqual(result.writes[CANONICAL], [ADDRESS])
+
+    # The membership and canonical phases, and the handover. ------------------
+
+    def test_a_membership_phase_cut_short_changes_nothing_handed_over_in_either_order(self) -> None:
+        # One group could not be read, so the membership records' phase reads
+        # the members' groups again, and is cut short there. The pass's own
+        # reading still says which instances are staying.
+        def leaving(groups: dict[str, str]) -> object:
+            if len(groups) > 1:
+                self.reach(45.0)
+                return balancer.DeadlineReached("gcloud compute instance-groups managed reached its deadline")
+            return set()
+
+        for job in (True, False):
+            fake = four_regions()
+            fake.unreadable = {"us-west1"}
+            fake.leaving = leaving
+            with self.subTest(job=job):
+                self.clock[0] = self.START
+                result = run_pass("only", fake, serving=FOUR_REGIONS, job=job, real_confidential=True,
+                                  real_membership_leaving=True)
+                self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+                self.assertIn("reconcile: ERROR: membership _gateway-vms.api.trustedrouter.com. not reconciled: "
+                              "the membership phase reached its deadline", result.log)
+                self.assertFalse(set(result.writes) & base.MEMBERSHIP_NAMES)
+                self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([ADDRESS], [ADDRESS]))
+                self.assertEqual(result.handover["addresses"], sorted([CENTRAL, EAST]))
+                self.assertEqual(handed(result)[("trustedrouter-com", CANONICAL)], [ADDRESS])
+                # All three in the policy names: a group that could not be
+                # read takes none out.
+                self.assertEqual(handed(result)[self.CONFIDENTIAL[0]], sorted([CENTRAL, EAST, WEST]))
+
+    def test_a_canonical_phase_cut_short_hands_over_what_it_had_published(self) -> None:
+        # The attested membership goes with a canonical record and a mirror
+        # that were published; a drain re-check cut short is not a drain that
+        # changed, after which nothing at all is handed over.
+        both = {("trustedrouter-com", CANONICAL): [ADDRESS], ("quillrouter-com", MIRROR): [ADDRESS]}
+
+        def of(record: str):
+            return lambda _zone, name, *_rest, **_kwargs: name == record
+
+        cases = {
+            "the canonical record": (self.late("reconcile_canonical_record", 155.0, of(CANONICAL)), None, {}),
+            "its mirror": (self.late("reconcile_canonical_record", 155.0, of(MIRROR)), None,
+                           {("trustedrouter-com", CANONICAL): [ADDRESS]}),
+            "a regional name": (self.late("reconcile_regional", 155.0), sorted([CENTRAL, EAST]), both),
+            "a drain re-check": (
+                self.late("_check_pinned_drains", 155.0, lambda: reconciler._CALL_PHASE == "the canonical phase"),
+                None, {}),
+        }
+        for name, (patched, addresses, published) in cases.items():
+            with self.subTest(name), patched:
+                self.clock[0] = self.START
+                result = run_pass("only", Balancer(), job=True, lease=True, real_confidential=True)
+                self.assertEqual(result.code, 1, result.log)
+                self.assertIn("\n[FAIL] the canonical phase reached its deadline", result.log)
+                self.assertNotIn("REFUSED", result.log)
+                self.assertEqual(result.finished, [("execution-one", True)])
+                self.assertEqual(result.handover["addresses"], addresses)
+                self.assertEqual({key: value for key, value in handed(result).items() if key in both}, published)
+                self.assertEqual(handed(result)[self.CONFIDENTIAL[0]], sorted([CENTRAL, EAST]))
+
+    def test_what_failed_is_said_before_anything_is_handed_over(self) -> None:
+        # The alert reads the [FAIL] lines, so no handover comes first.
+        def failed(*_args: object, failed: list[str], **_kwargs: object) -> bool:
+            failed.append("_gateway-vms.api.trustedrouter.com.")
+            return False
+
+        with mock.patch.object(reconciler, "reconcile_membership", side_effect=failed), \
+                mock.patch.object(balancer, "write_membership", side_effect=PermissionError(13, "denied")):
+            for job in (True, False):
+                with self.subTest(job=job):
+                    result = run_pass("only", Balancer(), job=job)
+                    self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS)
+                    self.assertLess(result.log.index("[FAIL] the gateway membership records were not all reconciled"),
+                                    result.log.index("ERROR: reconcile: nothing was handed to the Route 53 copy"))
+
+    # The release of the job's lease. -----------------------------------------
+
+    def test_a_release_cut_short_leaves_the_floor_and_the_emergency_their_exits(self) -> None:
+        def token() -> str:
+            self.reach(200.0)
+            return "synthetic"
+
+        emergency = Balancer()
+        emergency.spoof = True
+        for mode, fake, code in (("off", Balancer(), "[FAIL] only 1 healthy (< MIN_HEALTHY=2); the canonical record "
+                                                     "is the floor fallback of the setting off (the instances that "
+                                                     "attest now, in the balancer's place), not a last-good record"),
+                                 ("mixed", emergency, reconciler.BALANCER_EMERGENCY_STATUS)):
+            with self.subTest(mode=mode), mock.patch.object(reconciler, "_storage_access_token", side_effect=token), \
+                    mock.patch.object(reconciler, "_write_reconcile_lock",
+                                      side_effect=AssertionError("no write is begun after the deadline")), \
+                    base.worker_joined("lease-release"):
+                self.clock[0] = self.START
+                result = run_pass(mode, fake, unhealthy=(EAST,), lease=True, real_release=True, job=True,
+                                  initial_dns=self.published(ADDRESS))
+                self.assertEqual(result.code, code)
+                self.assertIn("reconcile: failed to close failed lease: the lease's release reached its deadline",
+                              result.log)
+
+    def test_nothing_the_release_says_names_the_address(self) -> None:
+        # It runs on a thread of its own in the job, whose error is the run's.
+        for job in (True, False):
+            with self.subTest(job=job), base.worker_joined("lease-release"), mock.patch.object(
+                    reconciler, "_storage_access_token", side_effect=RuntimeError(f"no token from {ADDRESS}")):
+                with self.assertRaises(RuntimeError) as raised:
+                    run_pass("only", Balancer(), lease=True, real_release=True, job=job)
+                printed = "".join(traceback.format_exception(raised.exception))
+                self.assertIn("no token from", printed)
+                self.assertNotIn(ADDRESS, printed)
+                # A pass that failed says it, and keeps its own exit.
+                result = run_pass("only", Balancer(), unhealthy=(EAST,), lease=True, real_release=True, job=job)
+                self.assertIn("refusing to shrink DNS", str(result.code))
+                self.assertIn("reconcile: failed to close failed lease: no token from", result.log)
+                self.assertNotIn(ADDRESS, result.log)
 
 
 class PublisherTests(unittest.TestCase):
@@ -3943,6 +4358,68 @@ class ValueRuleReproTests(unittest.TestCase):
         with (mock.patch.object(balancer, "group_members", side_effect=REAL_GROUP_MEMBERS),
               mock.patch.object(balancer, "gcloud_json", return_value=[entry("NONE")])):
             self.assertEqual(reconciler.staying_instances(reconciler.read_groups(east), east), (east, []))
+
+
+class InTheJob:
+    """The tests of another class, each pass an execution of the scheduled
+    job: the membership records before the derived names, every phase and the
+    lease's release under a deadline. What the balancer does holds there too."""
+
+    def setUp(self) -> None:
+        super().setUp()  # type: ignore[misc]
+        patch = mock.patch.object(base, "PASS_IN_THE_JOB", True)
+        patch.start()
+        self.addCleanup(patch.stop)  # type: ignore[attr-defined]
+
+
+class OffInTheJobTests(InTheJob, OffIsTheReconcilerFromBeforeTheBalancer):
+    pass
+
+
+class MembershipInTheJobTests(InTheJob, MembershipTests):
+    pass
+
+
+class PublishedInTheJobTests(InTheJob, PublishedTests):
+    pass
+
+
+class WithdrawnInTheJobTests(InTheJob, WithdrawnTests):
+    pass
+
+
+class MembershipHandoverInTheJobTests(InTheJob, MembershipHandoverTests):
+    def test_these_passes_are_the_jobs(self) -> None:
+        # The order of the job, which no other pass has.
+        for job, first in ((None, True), (False, False)):
+            result = run_pass("only", Balancer(), real_confidential=True, job=job)
+            written = [name for name, _kind in result.order]
+            self.assertEqual(written.index("_gateway-vms.api.trustedrouter.com.")
+                             < written.index("api.confidential.trustedrouter.com."), first)
+
+
+class LeavingInTheJobTests(InTheJob, LeavingTests):
+    pass
+
+
+class PolicyNameInTheJobTests(InTheJob, PolicyNameTests):
+    pass
+
+
+class SentToInTheJobTests(InTheJob, SentToTests):
+    pass
+
+
+class NoAddressPrintedInTheJobTests(InTheJob, TheWayBackPrintsNoAddressTests):
+    pass
+
+
+class BeforeTheReadInTheJobTests(InTheJob, BeforeTheReadNothingIsKnownTests):
+    pass
+
+
+class TheAddressReadInTheJobTests(InTheJob, TheAddressIsReadOnceABoundedReadTests):
+    pass
 
 
 class WiringTests(unittest.TestCase):
