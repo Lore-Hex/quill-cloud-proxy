@@ -9638,6 +9638,8 @@ class StrictReaderTests(unittest.TestCase):
 
         def assert_unknown(outcome: object, printed: str) -> None:
             self.assert_unreadable(outcome, printed, kinds=(reconciler.StayingUnknown,))
+            # One that failed, not one that ran out of time.
+            self.assertRegex(str(outcome), r"\Acould not read again which instances are still running and staying \(")
 
         for label, answer in self.unreadable_listings(first):
             with self.subTest(answer=label):
