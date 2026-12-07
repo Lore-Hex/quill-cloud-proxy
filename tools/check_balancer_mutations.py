@@ -1868,6 +1868,12 @@ MUTATIONS = [
      '                except DeadlineExceeded as exc:\n                    log("reconcile: floor:',
      '                except ZeroDivisionError as exc:\n                    log("reconcile: floor:',
      f"{T_RECONCILE}:CheckDeadlineTests.test_below_the_floor_a_check_that_hangs_takes_the_address_out_of_no_record"),
+    ("below the floor the probe through the balancer has no deadline", R,
+     '                    with _calls_until(canonical_deadline(started), phase="the canonical phase"):\n'
+     "                        with_publisher()\n",
+     "                    if True:\n                        with_publisher()\n",
+     f"{T_RECONCILE}:CheckDeadlineTests."
+     "test_below_the_floor_the_probe_through_the_balancer_ends_by_the_canonical_deadline"),
     ("the probes started ahead have no deadline", R,
      '            _call_until(self.deadline, "the derived phase", self._probe_tiers, ip)\n',
      "            self._probe_tiers(ip)\n",

@@ -1694,6 +1694,28 @@ class CheckDeadlineTests(unittest.TestCase):
                 for name in (CANONICAL, MIRROR):
                     self.assertEqual(result.writes.get(name), None if hangs else [CENTRAL], name)
 
+    def test_below_the_floor_the_probe_through_the_balancer_ends_by_the_canonical_deadline(self) -> None:
+        # The check answers once the derived phase is over, so its verdict is
+        # first read below the floor.
+        hung, seen = threading.Event(), []
+        real_stop, real_require = reconciler.stop_derived_probes, reconciler.BalancerPublisher.require_canonical
+
+        def over(derived):
+            hung.set()
+            return real_stop(derived)
+
+        def require(publisher, host):
+            seen.append((reconciler._CALL.phase, reconciler._CALL.deadline))
+            return real_require(publisher, host)
+
+        started = balancer._monotonic()
+        with mock.patch.object(reconciler, "stop_derived_probes", side_effect=over), \
+                mock.patch.object(reconciler.BalancerPublisher, "require_canonical", require):
+            result = self.cut_pass(derived=1.0, canonical=50.0, hung=hung, minimum=4)
+        self.assertIn("[FAIL] only 3 healthy (< MIN_HEALTHY=4)", str(result.code))
+        self.assertEqual([phase for phase, _deadline in seen], ["the canonical phase"])
+        self.assertAlmostEqual(seen[0][1] - started, 50.0, delta=10.0)
+
     def test_a_probe_of_the_check_that_is_cut_short_withdraws_nothing(self) -> None:
         # Two accepted images, one of them marked: the check attests every
         # target again, and one of those probes is cut at its deadline.

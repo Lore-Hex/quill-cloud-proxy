@@ -6977,24 +6977,37 @@ class DelegationOverlapTests(unittest.TestCase):
         # The read that finds the delegation missing answers as the deadline
         # comes: nothing is created after it, when the lease may have been
         # released. A create the deadline cuts short is ended there. Either
-        # way the delegations have failed, and say so.
+        # way the delegations have failed, and say so, as they do for a create
+        # that fails by itself, or that runs to its own timeout with no
+        # deadline set.
         confidential = reconciler.provision_confidential_challenge_delegation
 
         def listed(*, apply):
             reconciler.provision_challenge_delegations([("zone", "api.confidential.example.com")], apply=apply)
 
-        for (late, created), provision in itertools.product(((True, []), (False, [4.0])), (confidential, listed)):
+        out_of_time = "the derived phase reached its deadline"
+        for (deadline, read_takes, refused, gets, why), provision in itertools.product((
+                (1004.0, 4.0, False, None, out_of_time),
+                (1004.0, 0.0, False, 4.0, out_of_time),
+                (1004.0, 0.0, True, 4.0, "returned non-zero exit status 1"),
+                (None, 0.0, False, reconciler.GCLOUD_TIMEOUT_SECONDS, "timed out after")), (confidential, listed)):
             clock = [1000.0]
-            timeouts: list[float] = []
+            ran: list[dict] = []
 
             def read(*args, **kwargs):
-                clock[0] += 4.0 if late else 0.0
+                clock[0] += read_takes
 
             def run(command, **kwargs):
-                timeouts.append(kwargs["timeout"])
-                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                ran.append(kwargs)
+                if not refused:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                # As subprocess.run answers: raised only if it is asked to be.
+                answer = subprocess.CompletedProcess(command, 1, "", "")
+                if kwargs.get("check"):
+                    answer.check_returncode()
+                return answer
 
-            with self.subTest(late=late, provision=provision), \
+            with self.subTest(deadline=deadline, read=read_takes, refused=refused, provision=provision), \
                     mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
                     mock.patch.object(reconciler, "current_dns_record", side_effect=read), \
                     mock.patch.object(reconciler, "provision_nyte_challenge_delegation"), \
@@ -7002,11 +7015,12 @@ class DelegationOverlapTests(unittest.TestCase):
                     mock.patch.object(reconciler, "provision_confidential_challenge_delegation", provision), \
                     mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
                     contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertIs(reconciler._call_until(1004.0, "the derived phase", reconciler.provision_delegations,
+                self.assertIs(reconciler._call_until(deadline, "the derived phase", reconciler.provision_delegations,
                                                      apply=True), True)
-                self.assertEqual(timeouts, created)
-                self.assertIn("reconcile: confidential certificate delegation failed: the derived phase reached "
-                              "its deadline\n", err.getvalue())
+                self.assertEqual(ran, [] if gets is None else [
+                    {"check": True, "capture_output": True, "text": True, "timeout": gets}])
+                self.assertRegex(err.getvalue(),
+                                 f"reconcile: confidential certificate delegation failed: .*{re.escape(why)}")
 
 
 class PhaseThreadTests(unittest.TestCase):
@@ -8215,6 +8229,35 @@ class BenchClockTests(unittest.TestCase):
                         in_the_job = getattr(reconciler, name)(900.0) - 900.0
                         started = 1000.0 - 100.0 * scale
                         self.assertAlmostEqual(getattr(copy, name)(started) - started, in_the_job * scale)
+
+
+class BenchVerdictTests(unittest.TestCase):
+    def test_a_pass_is_ok_only_if_it_meets_everything_the_job_holds_it_to(self) -> None:
+        derived, canonical = (line + " (and the rest)" for line in bench.PHASE_CUT_LINES)
+        # As the reconciler prints them, its string literals joined.
+        source = re.sub(r'"\s*\n\s*"', "", SCRIPT.read_text())
+        for line in bench.PHASE_CUT_LINES:
+            self.assertIn(line, source)
+        good = {"fault": "none", "code": 0, "fail_lines": [], "unexpected": [], "unverified": [],
+                "derived_kept": None, "regional_kept": True, "lease_calls": 2, "lease_state": "cooldown",
+                "membership_end": 120.0, "end": 165.0}
+        fault = {**good, "fault": "hung-vm"}
+        for result, ok in (
+                (good, True), ({**good, "code": None}, True), ({**good, "code": 1}, False),
+                ({**good, "fail_lines": [canonical]}, False), ({**good, "unexpected": ["a call"]}, False),
+                ({**good, "unverified": ["a name"]}, False), ({**good, "derived_kept": False}, False),
+                ({**good, "regional_kept": False}, False), ({**good, "lease_calls": 1}, False),
+                ({**good, "lease_state": "held"}, False), ({**good, "membership_end": None}, False),
+                ({**good, "membership_end": 120.1}, False), ({**good, "end": 165.1}, False),
+                # With a fault a pass may exit 1, with the two phases' lines alone.
+                (fault, True), ({**fault, "code": 1}, True),
+                ({**fault, "code": 1, "fail_lines": [derived, canonical]}, True),
+                ({**fault, "code": 1, "fail_lines": ["[FAIL] only 1 healthy"]}, False),
+                ({**fault, "code": 1, "fail_lines": [derived, "[FAIL] only 1 healthy"]}, False),
+                ({**fault, "code": 4, "fail_lines": [derived]}, False), ({**fault, "code": 4}, False),
+                ({**fault, "end": 165.1}, False)):
+            with self.subTest(**{key: value for key, value in result.items() if value != good[key]}):
+                self.assertIs(bool(bench.passed(result)), ok)
 
 
 class RunEndTests(unittest.TestCase):
