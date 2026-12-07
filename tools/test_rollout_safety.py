@@ -508,6 +508,15 @@ class RolloutSafetyTests(unittest.TestCase):
         )
         self.assertIn("validate-control-plane-endpoints.py", deploy)
 
+    def test_aws_control_plane_certs_request_p384(self) -> None:
+        for name in ("deploy-aws-control-plane.sh", "aws-control-plane-failover.sh"):
+            script = (ROOT / "tools" / name).read_text(encoding="utf-8")
+            requests = script.count("acm request-certificate")
+            self.assertGreater(requests, 0, name)
+            self.assertEqual(
+                script.count("--key-algorithm EC_secp384r1"), requests, name
+            )
+
     def test_aws_observer_hosts_follow_the_configured_regions(self) -> None:
         script_path = ROOT / "tools" / "aws-control-plane-failover.sh"
         script = script_path.read_text(encoding="utf-8")
