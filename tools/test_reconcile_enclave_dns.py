@@ -6272,6 +6272,37 @@ class DerivedProbeTests(unittest.TestCase):
         self.assertEqual(seen.records, [])
         self.assertEqual(len(seen.reads), 1)
 
+    def test_a_failed_read_of_who_is_staying_is_kept_and_asked_for_under_the_lock(self) -> None:
+        # The steps keep it, and the regional probes' thread asks for it too
+        # (check_used).
+        seen: list[tuple[str, bool]] = []
+
+        class Watched(reconciler.DerivedProbes):
+            kept: Exception | None = None
+
+            @property
+            def _unknown(self) -> Exception | None:
+                seen.append(("asked for", self._lock.locked()))
+                return self.kept
+
+            @_unknown.setter
+            def _unknown(self, error: Exception | None) -> None:
+                if error is not None:
+                    seen.append(("kept", self._lock.locked()))
+                self.kept = error
+
+        with mock.patch.object(reconciler, "instances_staying", side_effect=reconciler.StayingUnknown("unknown")):
+            probes = Watched(self.HEALTHY, [("nyte", lambda ip, halted: [ip])], mode="off", deadline=None)
+            probes.start()
+            # No other thread has the lock from here on.
+            self.assertTrue(probes.wait_ended(reconciler.balancer._monotonic() + 10))
+            probes.check_used()
+            self.assertRaises(reconciler.StayingUnknown, probes.read, "nyte", self.HEALTHY)
+            self.assertRaises(reconciler.StayingUnknown, probes.check_used)
+            self.assertRaises(reconciler.StayingUnknown, probes.read, "nyte", self.HEALTHY)
+        self.assertEqual(set(seen), {("asked for", True), ("kept", True)})
+        self.assertEqual([what for what, _held in seen].count("kept"), 1)
+
     def test_outside_the_job_a_failed_read_of_who_is_staying_has_each_step_probe_for_itself(self) -> None:
         # The NYTE step's read fails: no answer of the probes started ahead,
         # which all passed, is used. Each step probes every instance where it
@@ -7452,8 +7483,8 @@ class StayingTests(unittest.TestCase):
                 self.assertEqual(again(remembered), staying)
                 self.assertEqual(sorted(asked), ["us-central1", "us-east4"])
                 self.assertEqual(self.log.getvalue().splitlines(), [
-                    f"reconcile: the instances of {group_of[region]} could not be read (unreadable); none of "
-                    f"{region} is left out as leaving, or confirmed as staying, this pass"
+                    f"reconcile: the instances of {group_of[region]} could not be read (unreadable); "
+                    f"no more of {region} is left out as leaving this pass"
                     for region in sorted(unread)])
                 # The pass remembers it, and does not read it again, or say so again.
                 self.assertEqual(remembered, unread)
@@ -7513,6 +7544,62 @@ class StayingTests(unittest.TestCase):
                                             "in 10 s$"):
                     self.staying(mode, rows=rows, group=group, unread=unread)
                 self.assertEqual(unread, set())
+
+    def test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did(self) -> None:
+        # Both reads are taken, whichever ends first: one that failed, or was
+        # refused, does not hide that the other ran out of time.
+        could_not = "could not read again which instances are still running and staying "
+        lists = {
+            "answers": (lambda: self.rows("central", "east"), None),
+            "fails": (RuntimeError("the list failed"), "the list failed"),
+            "is not a list": (lambda: {"items": []}, "the instance listing could not be understood"),
+            "names none of them": (lambda: [], "the running instances' list names none of them"),
+            "deadline": (reconciler.DeadlineExceeded("the list was cut short"), None),
+        }
+        groups = {
+            "answers": (lambda: {}, None),
+            "cannot be read": (reconciler.balancer.Unreadable("unreadable"), None),
+            "cannot be understood": (ValueError("not understood"), None),
+            "fails": (RuntimeError("the groups failed"), "the groups failed"),
+            "deadline": (reconciler.balancer.DeadlineReached("the group was cut short"), None),
+        }
+        for listed, grouped, first, job in itertools.product(lists, groups, ("list", "group"), (True, False)):
+            ended, unread = threading.Event(), set()
+
+            def read(which: str, answer):
+                if which == first:
+                    ended.set()
+                else:
+                    self.assertTrue(ended.wait(5))
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer()
+
+            def group(region, _name, *, deadline=None):
+                # One group alone: the other is read.
+                return read("group", groups[grouped][0]) if region == "us-east4" else {}
+
+            with self.subTest(list=listed, group=grouped, first=first, job=job):
+                outcome: object
+                try:
+                    outcome = self.staying("only", rows=lambda: read("list", lists[listed][0]), group=group,
+                                           deadline=self.far() if job else None, unread=unread)
+                except (reconciler.DeadlineExceeded, reconciler.StayingUnknown) as exc:
+                    outcome = (type(exc), str(exc))
+                failed = [text for text in (lists[listed][1], groups[grouped][1]) if text is not None]
+                if "deadline" in (listed, grouped):
+                    expected: object = (
+                        (reconciler.DeadlineExceeded, "the derived phase reached its deadline while it read again "
+                         "which instances are still running and staying")
+                        if job else (reconciler.StayingUnknown, f"{could_not}in 10 s"))
+                elif failed:
+                    # Both, when both failed.
+                    expected = (reconciler.StayingUnknown, f"{could_not}({'; '.join(failed)})")
+                else:
+                    expected = frozenset({"central", "east"})
+                self.assertEqual(outcome, expected)
+                # What the group's own read found is remembered, whatever the list did.
+                self.assertEqual(unread, {"us-east4"} if grouped.startswith("cannot") else set())
 
     def test_outside_the_job_the_read_has_ten_seconds_in_all(self) -> None:
         # The list's first attempt fails after 4 s, and the second, half a
@@ -8365,6 +8452,75 @@ class RegionalDeadlineTests(unittest.TestCase):
                 self.assertEqual(calls, [("list", 7.0)] * cut)
                 self.assertEqual(now, [1150.0])
                 self.assertNotIn("APPLIED", err.getvalue())
+
+    def test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised(self) -> None:
+        # The records and who is staying are read beside each other, and any
+        # of them can end first: one that failed does not hide that another
+        # reached the phase's deadline, and nothing is written then.
+        self.regional()
+        cut = reconciler.DeadlineExceeded("the canonical phase reached its deadline")
+        broken = RuntimeError("a record could not be read")
+        unknown = reconciler.StayingUnknown("who is staying could not be read")
+        for central, east, staying, first in itertools.product(
+                (None, broken, cut), (None, broken, cut), (None, unknown, cut), ("records", "staying")):
+            read = {CENTRAL_REGIONAL: threading.Event(), EAST_REGIONAL: threading.Event()}
+            asked = threading.Event()
+
+            def ends(error: Exception | None, before: list[threading.Event], mine: threading.Event) -> None:
+                for event in before:
+                    self.assertTrue(event.wait(5))
+                mine.set()
+                if error is not None:
+                    raise error
+
+            def held(_zone: str, record: str) -> list[str]:
+                ends(central if record == CENTRAL_REGIONAL else east, [asked] if first == "staying" else [],
+                     read[record])
+                return []
+
+            def who() -> frozenset[str]:
+                ends(staying, list(read.values()) if first == "records" else [], asked)
+                return frozenset({CENTRAL, EAST})
+
+            errors = [staying, central, east]
+            expected = cut if cut in errors else next((error for error in errors if error is not None), None)
+            written: list[str] = []
+            with self.subTest(central=central, east=east, staying=staying, first=first), \
+                    mock.patch.object(reconciler, "current_dns_ips", side_effect=held), \
+                    mock.patch.object(reconciler, "set_dns_ips",
+                                      side_effect=lambda _zone, record, _ips: written.append(record)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                raised = None
+                try:
+                    reconciler.reconcile_regional({"us-central1": [CENTRAL], "us-east4": [EAST]}, True, staying=who)
+                except (reconciler.DeadlineExceeded, reconciler.StayingUnknown, RuntimeError) as exc:
+                    raised = exc
+                self.assertIs(raised, expected)
+                # A record that failed alone stops the round where its turn comes.
+                self.assertEqual(written, [CENTRAL_REGIONAL, EAST_REGIONAL] if expected is None
+                                 else [CENTRAL_REGIONAL] if (central, staying) == (None, None) and east is broken
+                                 else [])
+
+    def test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline(self) -> None:
+        real = reconciler.current_dns_ips
+        for cut in (True, False):
+            def held(zone: str, record: str) -> list[str]:
+                if cut and record == EAST_REGIONAL:
+                    raise reconciler._deadline_reached()
+                return real(zone, record)
+
+            with self.subTest(cut=cut), \
+                    mock.patch.object(reconciler, "staying_addresses",
+                                      side_effect=reconciler.StayingUnknown("the list could not be read")), \
+                    mock.patch.object(reconciler, "current_dns_ips", side_effect=held):
+                result = run_reconcile(pending=frozenset(), job=True)
+                self.assertEqual(result.code, 1, result.log)
+                self.assertEqual(self.ALERT.findall(result.log), [self.CUT] if cut else [])
+                self.assertIn("reconcile: ERROR: the canonical phase reached its deadline; " if cut
+                              else "reconcile: ERROR: the list could not be read; ", result.log)
+                for record in (CENTRAL_REGIONAL, EAST_REGIONAL):
+                    self.assertNotIn(record, result.writes)
+                self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
 
     def test_with_no_region_to_write_who_is_staying_is_not_read(self) -> None:
         self.regional()
@@ -9560,8 +9716,7 @@ class StrictReaderTests(unittest.TestCase):
                 outcome, printed = again(answer)
                 self.assertEqual(outcome, {"i-2"})
                 self.assertRegex(printed, r"\Areconcile: the instances of quill-enclave-mig-useast4 could not be read "
-                                          r"\([^\n]*\); none of us-east4 is left out as leaving, or confirmed as "
-                                          r"staying, this pass\n\Z")
+                                          r"\([^\n]*\); no more of us-east4 is left out as leaving this pass\n\Z")
                 self.assertFalse(leaks(printed), printed)
 
     def test_a_managed_zone_that_says_nothing_refuses_geo(self) -> None:

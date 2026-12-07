@@ -2011,7 +2011,7 @@ class GroupListing(NamedTuple):
     unread: frozenset[str] = frozenset()
 
 
-def read_groups(instances: Iterable[dict]) -> GroupListing:
+def read_groups(instances: Iterable[dict], *, again: bool = False) -> GroupListing:
     """The groups of the inventory's regions that hold one of `instances`,
     each read on its own, all at once.
 
@@ -2020,7 +2020,9 @@ def read_groups(instances: Iterable[dict]) -> GroupListing:
     backoffs between them). A group that cannot be read is logged and left out
     of `read`: what it says of its own instances is then unknown, and every
     other region's instances are still judged by their own group. An instance
-    in a region with no group of the inventory is in none.
+    in a region with no group of the inventory is in none. `again` is a read
+    after the pass's first (instances_staying): it leaves instances out and
+    confirms none as staying, and what it logs says so.
 
     Where there is a deadline (_CALL: the scheduled job's floor phase, and
     every read of who is staying, instances_staying) the reads have until
@@ -2045,8 +2047,9 @@ def read_groups(instances: Iterable[dict]) -> GroupListing:
             except balancer.DeadlineReached as exc:
                 raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc
             except (balancer.Unreadable, ValueError) as exc:
-                log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); none of "
-                    f"{region} is left out as leaving, or confirmed as staying, this pass")
+                log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); " + (
+                    f"no more of {region} is left out as leaving this pass" if again else
+                    f"none of {region} is left out as leaving, or confirmed as staying, this pass"))
                 unread.add(region)
                 continue
             actions.update({(region, name): action for name, action in members.items()})
@@ -2124,6 +2127,8 @@ def instances_staying(instances: list[dict], mode: str, unread: set[str] | None 
     short is not one that cannot be read. So does a list of running instances
     that fails, or that names none of `instances`, which this pass found
     running moments ago: an empty answer is not taken as all of them gone.
+    Both reads are waited for, and a deadline that either of them reached is
+    what is raised, whatever the other did.
     """
     phase_ends = _CALL.deadline
     deadline = balancer._monotonic() + STAYING_READ_SECONDS if phase_ends is None else phase_ends
@@ -2131,32 +2136,44 @@ def instances_staying(instances: list[dict], mode: str, unread: set[str] | None 
     asked = [inst for inst in instances if inst["region"] not in failed] if mode != "off" else []
 
     def leaving_now() -> frozenset[str]:
-        listing = read_groups(asked)
+        listing = read_groups(asked, again=True)
         failed.update(listing.unread)
         return leaving_instances(listing)
 
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="staying") as executor:
-            leaving = executor.submit(_call_until, deadline, _CALL.phase, leaving_now) if asked else None
+    # What each read raised: neither is lost because the other failed too.
+    listed: list[dict] = []
+    gone: frozenset[str] = frozenset()
+    errors: list[Exception] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="staying") as executor:
+        leaving = executor.submit(_call_until, deadline, _CALL.phase, leaving_now) if asked else None
+        try:
             with _calls_until(deadline, _CALL.phase):
                 listed = _running_instances()
-            gone = leaving.result() if leaving is not None else frozenset()
-        if instances and not {inst["name"] for inst in instances} & {row["name"] for row in listed}:
-            raise ValueError("the running instances' list names none of them")
-    except DeadlineExceeded as exc:
-        if phase_ends is None:
-            raise StayingUnknown(
-                "could not read again which instances are still running and staying "
-                f"in {STAYING_READ_SECONDS:.0f} s"
+            if instances and not {inst["name"] for inst in instances} & {row["name"] for row in listed}:
+                raise ValueError("the running instances' list names none of them")
+        except _READ_ERRORS as exc:
+            errors.append(exc)
+        if leaving is not None:
+            try:
+                gone = leaving.result()
+            except _READ_ERRORS as exc:
+                errors.append(exc)
+    for exc in errors:
+        if isinstance(exc, DeadlineExceeded):
+            if phase_ends is None:
+                raise StayingUnknown(
+                    "could not read again which instances are still running and staying "
+                    f"in {STAYING_READ_SECONDS:.0f} s"
+                ) from exc
+            raise DeadlineExceeded(
+                f"{_CALL.phase} reached its deadline while it read again which instances "
+                "are still running and staying"
             ) from exc
-        raise DeadlineExceeded(
-            f"{_CALL.phase} reached its deadline while it read again which instances "
-            "are still running and staying"
-        ) from exc
-    except _READ_ERRORS as exc:
+    if errors:
         raise StayingUnknown(
-            f"could not read again which instances are still running and staying ({exc})"
-        ) from exc
+            "could not read again which instances are still running and staying "
+            f"({'; '.join(map(str, errors))})"
+        ) from errors[0]
     running = {(row["name"], row["ip"]) for row in listed}
     return frozenset(inst["name"] for inst in instances
                      if (inst["name"], inst["ip"]) in running and inst["name"] not in gone)
@@ -2246,11 +2263,19 @@ def evaluate_balancer(
         _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
     except balancer.Unreadable as exc:
         reasons.append(str(exc))
-    # The alarm first, so that no other read can keep it from being raised.
+    # The alarm first, so that no other read can keep it from being raised,
+    # and said here: nothing reads the verdict of a pass that is stopped, or
+    # of a check that its deadline cuts short, before the verdict is in.
     if address is not None:
         if balancer.spoof_handshake(address, API_HOST.rstrip(".")):
             emergency = True
             reasons.append("the gateway path check failed (B7)")
+            # Terse on purpose: a rollout's and the five-minute workflow's logs
+            # are public. The runbook says what B7 is.
+            log(
+                "reconcile: EMERGENCY gateway path check failed (B7); see "
+                "docs/runbooks/gateway-balancer.md"
+            )
         elif not balancer.control_handshake(address, API_HOST.rstrip(".")):
             reasons.append("a plain TLS handshake through the balancer did not complete")
     try:
@@ -3954,6 +3979,14 @@ class DerivedProbes:
                     answer.cancel()
         _PROBES.wake()
 
+    def _check_known(self) -> None:
+        """Raise the StayingUnknown or DeadlineExceeded that a read of who is
+        staying ended with, if one has."""
+        with self._lock:
+            unknown = self._unknown
+        if unknown is not None:
+            raise unknown
+
     def _left_in(self, instances: list[dict]) -> list[dict]:
         """Those of `instances` not dropped; raises StayingUnknown once stopped."""
         with self._lock:
@@ -3968,15 +4001,15 @@ class DerivedProbes:
         A read that fails is remembered: the gcloud read behind it has
         already been retried, and each later step would spend as long
         failing again, so none of them uses its answers this pass either."""
-        if self._unknown is not None:
-            raise self._unknown
+        self._check_known()
         left = self._left_in(instances)
         if not left:
             return
         try:
             staying = instances_staying(left, self.mode, self._unread)
         except (StayingUnknown, DeadlineExceeded) as exc:
-            self._unknown = exc
+            with self._lock:
+                self._unknown = exc
             raise
         gone = [inst for inst in left if inst["name"] not in staying]
         if gone:
@@ -3991,8 +4024,8 @@ class DerivedProbes:
     def check_used(self) -> None:
         """Raise the StayingUnknown after which, outside the job, no name is
         written from probes started ahead, if a read has failed so (_probe_results)."""
-        if self.deadline is None and self._unknown is not None:
-            raise self._unknown
+        if self.deadline is None:
+            self._check_known()
 
     def dropped(self) -> frozenset[str]:
         """The addresses of the instances dropped so far."""
@@ -4012,9 +4045,8 @@ class DerivedProbes:
         answer is used then (_probe_results). An answer that raised is
         raised here, as the step's own probe would have raised it.
         """
-        if self._unknown is not None:
-            # What it waited for would not be read.
-            raise self._unknown
+        # What it waited for would not be read.
+        self._check_known()
         wanted = [inst for inst in healthy if inst["ip"] in self._answers[tier]]
         while True:
             out = [answer for answer in (self._answers[tier][inst["ip"]] for inst in self._left_in(wanted))
@@ -4225,7 +4257,8 @@ def reconcile_regional(
     it returns the addresses still running and staying (staying_addresses),
     and a region is published with those alone. What it raises,
     StayingUnknown or the phase's DeadlineExceeded, is raised here, with no
-    region written."""
+    region written; so, before anything else, is a DeadlineExceeded that a
+    record's read raised."""
     drained = drained_regions or set()
     # A pending region is published here like a serving one: same cold-CNAME
     # hold, same promotion override, same floor. Only canonical DNS differs.
@@ -4256,9 +4289,22 @@ def reconcile_regional(
 
     # The records are read on their own threads, each bounded as this one
     # is, while this one reads who is staying.
+    live: frozenset[str] | None = None
+    unknown: StayingUnknown | None = None
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(regions), thread_name_prefix="regional") as executor:
         current = {region: executor.submit(_bounded_as_here(held), region) for region in regions}
-        live = None if staying is None else staying()
+        if staying is not None:
+            try:
+                live = staying()
+            except StayingUnknown as exc:
+                unknown = exc
+    # The phase's deadline, if one of these reads reached it, comes before
+    # anything that another of them raised.
+    for answer in current.values():
+        if isinstance(answer.exception(), DeadlineExceeded):
+            answer.result()
+    if unknown is not None:
+        raise unknown
     for region in regions:
         record = regional_host(region) + "."
         cur = current[region].result()
@@ -4291,15 +4337,9 @@ def reconcile_regional(
 
 
 def log_balancer_verdict(publisher: BalancerPublisher) -> None:
-    """One line per pass for monitoring; alert policies match the two prefixes."""
+    """One line per pass for monitoring. Alert policies match two prefixes:
+    this one's BALANCER WITHDRAWN, and the EMERGENCY that evaluate_balancer logs."""
     verdict = publisher.verdict
-    if verdict.emergency:
-        # Terse on purpose: a rollout's and the five-minute workflow's logs
-        # are public. The runbook says what B7 is.
-        log(
-            "reconcile: EMERGENCY gateway path check failed (B7); see "
-            "docs/runbooks/gateway-balancer.md"
-        )
     if publisher.eligible:
         log(
             f"reconcile: balancer setting is {publisher.mode}; verified with "

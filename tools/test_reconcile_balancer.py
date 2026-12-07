@@ -1874,12 +1874,12 @@ class DeadlineTests(unittest.TestCase):
                 ends.append(self.own.now)
                 del self.own.now
 
-        def read_groups(instances: object) -> object:
+        def read_groups(instances: object, **kwargs: bool) -> object:
             nonlocal together
             instances = list(instances)  # type: ignore[call-overload]
             together = threading.Barrier(len({inst["region"] for inst in instances}))
             try:
-                return real(instances)
+                return real(instances, **kwargs)
             finally:
                 self.clock[0] = max([self.clock[0], *ends])
                 ends.clear()
@@ -3257,6 +3257,37 @@ class CheckDeadlineTests(unittest.TestCase):
             self.assertEqual(result.dns[name], record)
         self.assertNotIn("BALANCER WITHDRAWN", result.log)
 
+    def test_the_b7_alarm_is_raised_whatever_becomes_of_the_rest_of_the_check(self) -> None:
+        # Its own answer is said as soon as it is in: by a pass that a changed
+        # setting stops at its first write, before anything reads the check's
+        # verdict, and by one whose deadline cuts the rest of the check short.
+        # Once, as in the pass that reads the verdict.
+        alarm = "reconcile: EMERGENCY gateway path check failed (B7); see docs/runbooks/gateway-balancer.md"
+
+        def again(fleet, digest):
+            raise reconciler._deadline_reached()
+
+        for ends, later, code, failures in (
+                ("ordinary", None, reconciler.BALANCER_EMERGENCY_STATUS, []), ("stopped", "off", 1, []),
+                ("cut short", None, 1, [self.DERIVED_CUT, self.CANONICAL_CUT])):
+            fake = four_regions()
+            fake.spoof = True
+            with self.subTest(ends=ends), contextlib.ExitStack() as stack:
+                if ends == "cut short":
+                    # As above: two accepted images, so every target is attested again.
+                    fake.capable = {"sha256:new"}
+                    stack.enter_context(mock.patch.object(
+                        reconciler, "attest_fleet_with_release_fallback",
+                        side_effect=lambda fleet, trusted: (
+                            [(inst, True) for inst in fleet], ["sha256:old", "sha256:new"])))
+                    stack.enter_context(mock.patch.object(reconciler, "_attest_instances", side_effect=again))
+                result = run_pass("mixed", fake, later_mode=later, serving=FOUR_REGIONS, job=True, lease=True)
+                self.assertEqual(result.code, code, result.log)
+                self.assertEqual(self.ALERT.findall(result.log), failures)
+                self.assertEqual("REFUSED: the balancer setting changed" in result.log, ends == "stopped")
+                self.assertEqual("BALANCER WITHDRAWN" in result.log, ends == "ordinary")
+                self.assertEqual(result.log.splitlines().count(alarm), 1, result.log)
+
     def test_only_the_jobs_check_has_a_deadline_and_runs_where_it_can_be_left_behind(self) -> None:
         seen: list[tuple] = []
         real_check, real_answer_by = reconciler.evaluate_balancer, reconciler._answer_by
@@ -3378,9 +3409,11 @@ class StayingTests(unittest.TestCase):
     UNREAD = "gcloud compute instance-groups managed failed after 3 attempts"
 
     @staticmethod
-    def not_read(region: str) -> str:
-        return (f"reconcile: the instances of {GROUPS[region]} could not be read ({StayingTests.UNREAD}); none of "
-                f"{region} is left out as leaving, or confirmed as staying, this pass")
+    def not_read(region: str, unread_from: str) -> str:
+        # Who is staying is confirmed by the pass's first read alone.
+        return f"reconcile: the instances of {GROUPS[region]} could not be read ({StayingTests.UNREAD}); " + (
+            f"none of {region} is left out as leaving, or confirmed as staying, this pass"
+            if unread_from == "the start" else f"no more of {region} is left out as leaving this pass")
 
     def test_a_group_that_cannot_be_read_changes_no_name(self) -> None:
         # One region's group, or every one, cannot be read, on any read of
@@ -3426,7 +3459,9 @@ class StayingTests(unittest.TestCase):
                     # Each is logged once, and not read again after that: the
                     # others are, for each of the four steps that ask.
                     for region in regions:
-                        self.assertEqual(result.log.splitlines().count(self.not_read(region)), 1, result.log)
+                        self.assertEqual(result.log.splitlines().count(self.not_read(region, unread_from)), 1,
+                                         result.log)
+                    self.assertEqual(result.log.count("could not be read ("), len(regions), result.log)
                     asked = [read[0] for read in fake.leaving_asked if isinstance(read, tuple)]
                     for region in ("us-central1", "us-east4", "us-west1"):
                         failed = 1 if unread_from == "the start" else 2
@@ -3457,7 +3492,55 @@ class StayingTests(unittest.TestCase):
                 self.assertEqual(result.writes["api-us-west1.quillrouter.com."], [WEST])
                 self.assertNotIn("api-us-east4.quillrouter.com.", result.writes)
                 self.assertIn("reconcile: leaving ['east'] out of the NYTE names and every name after them", result.log)
-                self.assertEqual(result.log.splitlines().count(self.not_read("us-west1")), 1, result.log)
+                self.assertEqual(result.log.splitlines().count(self.not_read("us-west1", unread_from)), 1, result.log)
+
+    def test_a_group_cut_short_beside_a_list_that_fails_ends_its_phase(self) -> None:
+        # Once the derived probes have started, the list of running instances
+        # fails, or answers what cannot be understood, while a group's read
+        # beside it reaches its deadline. In the job that is the phase's
+        # [FAIL], as it is with the list read; a list that fails beside groups
+        # that answer pages nobody. In any other pass it is the read's 10 s,
+        # and every name is written from probes made there.
+        def fails() -> list[dict]:
+            raise RuntimeError("gcloud compute instances list failed after 3 attempts")
+
+        could_not = "could not read again which instances are still running and staying "
+        lists = (("fails", fails, f"{could_not}(gcloud compute instances list failed after 3 attempts)"),
+                 ("is not a list", lambda: {"items": []}, f"{could_not}(the instance listing could not be understood)"),
+                 ("answers", lambda: base.FLEET_ROWS, None))
+        for (listed, rows, failed), cut, job in itertools.product(lists, (True, False), (True, False)):
+            if failed is None and not cut:
+                continue
+            fake = four_regions()
+            with self.subTest(list=listed, cut=cut, job=job), self.every_name() as begun:
+                def leaving(groups: dict[str, str]) -> set[str]:
+                    if cut and begun.is_set() and "us-west1" in groups:
+                        raise balancer.DeadlineReached("gcloud compute instance-groups managed reached its deadline")
+                    return set()
+
+                fake.leaving = leaving
+                with mock.patch.object(reconciler, "_running_enclave_rows",
+                                       side_effect=lambda: rows() if begun.is_set() else base.FLEET_ROWS):
+                    result = run_pass("mixed", fake, serving=FOUR_REGIONS, real_confidential=True, job=job)
+                alerts = CheckDeadlineTests.ALERT.findall(result.log)
+                self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
+                if job:
+                    self.assertEqual(result.code, 1, result.log)
+                    self.assertEqual(alerts, [CheckDeadlineTests.DERIVED_CUT, CheckDeadlineTests.CANONICAL_CUT]
+                                     if cut else [])
+                    for record in (*POLICY_RECORDS, "api-us-central1.quillrouter.com."):
+                        self.assertNotIn(record, result.writes)
+                    self.assertIn("reconcile: NYTE membership update failed: " + (
+                        "the derived phase reached its deadline while it read again which instances are still "
+                        "running and staying" if cut else str(failed)) + "\n", result.log)
+                else:
+                    self.assertEqual(result.code, 0, result.log)
+                    self.assertEqual(alerts, [])
+                    for record in POLICY_RECORDS:
+                        self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
+                    self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+                    self.assertIn(f"reconcile: {could_not}in 10 s; not using the nyte probes" if cut
+                                  else f"reconcile: {failed}; not using the nyte probes", result.log)
 
     def test_with_the_setting_off_no_group_is_read_again(self) -> None:
         with untouched(), mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \

@@ -279,10 +279,19 @@ MUTATIONS = [
      "        if publisher.verdict.emergency:\n            return BALANCER_EMERGENCY_STATUS",
      "        if publisher.verdict.emergency:\n            pass",
      f"{T_RECONCILE}:WithdrawnTests.test_p5_a_completed_spoof_handshake_is_the_emergency"),
-    ("P5 the emergency line is not logged", R,
-     "    if verdict.emergency:\n        # Terse on purpose",
-     "    if False:\n        # Terse on purpose",
-     f"{T_RECONCILE}:WithdrawnTests.test_p5_a_completed_spoof_handshake_is_the_emergency"),
+    *[("P5 the emergency line is not logged", R,
+       '            log(\n                "reconcile: EMERGENCY gateway path check failed',
+       '            str(\n                "reconcile: EMERGENCY gateway path check failed',
+       gate) for gate in (
+        f"{T_RECONCILE}:WithdrawnTests.test_p5_a_completed_spoof_handshake_is_the_emergency",
+        f"{T_RECONCILE}:CheckDeadlineTests.test_the_b7_alarm_is_raised_whatever_becomes_of_the_rest_of_the_check",
+    )],
+    ("P5 the emergency line is logged again where the verdict is read", R,
+     "    verdict = publisher.verdict\n    if publisher.eligible:\n",
+     "    verdict = publisher.verdict\n    if verdict.emergency:\n"
+     '        log("reconcile: EMERGENCY gateway path check failed (B7); see docs/runbooks/gateway-balancer.md")\n'
+     "    if publisher.eligible:\n",
+     f"{T_RECONCILE}:CheckDeadlineTests.test_the_b7_alarm_is_raised_whatever_becomes_of_the_rest_of_the_check"),
     ("what cannot be read is published", R,
      "    except balancer.Unreadable as exc:\n        reasons.append(str(exc))\n        return verdict()",
      "    except balancer.Unreadable as exc:\n        return verdict()",
@@ -3124,12 +3133,12 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "                                   unread=unread_groups, deadline=None)\n",
      f"{T_DNS}:DerivedProbeTests.test_the_derived_steps_have_the_jobs_deadline_and_outside_the_job_none"),
     ("a read of who is staying that the deadline cuts short is one that failed", R,
-     "        if phase_ends is None:\n            raise StayingUnknown(\n",
-     "        if True:\n            raise StayingUnknown(\n",
+     "            if phase_ends is None:\n                raise StayingUnknown(\n",
+     "            if True:\n                raise StayingUnknown(\n",
      f"{T_DNS}:StayingTests.test_a_read_that_fails_or_runs_out_of_time_is_not_an_answer"),
     ("outside the job a slow read of who is staying is a phase that ended", R,
-     "        if phase_ends is None:\n            raise StayingUnknown(\n",
-     "        if False:\n            raise StayingUnknown(\n",
+     "            if phase_ends is None:\n                raise StayingUnknown(\n",
+     "            if False:\n                raise StayingUnknown(\n",
      f"{T_DNS}:StayingTests.test_a_read_that_fails_or_runs_out_of_time_is_not_an_answer"),
     ("outside the job the read of who is staying has all the time it likes", R,
      "    deadline = balancer._monotonic() + STAYING_READ_SECONDS if phase_ends is None else phase_ends\n",
@@ -3194,6 +3203,16 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
         f"{T_DNS}:StayingTests.test_a_group_that_cannot_be_read_leaves_nothing_of_its_own_region_out",
         f"{T_RECONCILE}:StayingTests.test_a_group_that_cannot_be_read_changes_no_name",
     )],
+    *[("a group that cannot be read again is said to confirm nobody", R,
+       "        listing = read_groups(asked, again=True)\n", "        listing = read_groups(asked)\n",
+       gate) for gate in (
+        f"{T_DNS}:StayingTests.test_a_group_that_cannot_be_read_leaves_nothing_of_its_own_region_out",
+        f"{T_RECONCILE}:StayingTests.test_a_group_that_cannot_be_read_changes_no_name",
+    )],
+    ("a group the pass's first read could not is not said to confirm nobody", R,
+     '                    f"no more of {region} is left out as leaving this pass" if again else\n',
+     '                    f"no more of {region} is left out as leaving this pass" if True else\n',
+     f"{T_RECONCILE}:StayingTests.test_a_group_that_cannot_be_read_changes_no_name"),
     *[("a group that cannot be read is read again for every name", R,
        "        failed.update(listing.unread)\n", "",
        gate) for gate in (
@@ -3223,10 +3242,10 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "    names = instances_staying(instances, mode)\n",
      f"{T_RECONCILE}:DeadlineTests.test_a_group_that_never_answers_is_read_once_and_every_name_is_written"),
     ("a group the deadline cuts short is remembered as one that cannot be read", R,
-     "    except DeadlineExceeded as exc:\n        if phase_ends is None:\n            raise StayingUnknown(\n",
-     "    except DeadlineExceeded as exc:\n"
-     '        failed.update(inst["region"] for inst in asked)\n'
-     "        if phase_ends is None:\n            raise StayingUnknown(\n",
+     "        if isinstance(exc, DeadlineExceeded):\n            if phase_ends is None:\n",
+     "        if isinstance(exc, DeadlineExceeded):\n"
+     '            failed.update(inst["region"] for inst in asked)\n'
+     "            if phase_ends is None:\n",
      f"{T_DNS}:StayingTests.test_a_read_that_fails_or_runs_out_of_time_is_not_an_answer"),
     *[("a group the read's deadline cuts short is one that cannot be read", R,
        "            except balancer.DeadlineReached as exc:\n"
@@ -3245,6 +3264,67 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
         "test_outside_the_job_the_read_has_ten_seconds_in_all",
         "test_a_groups_own_retries_end_by_the_reads_deadline",
     )],
+    # Two reads side by side: what one of them raised is not lost with the other's ---
+    *[("a list that fails hides the groups' deadline", R,
+       "        if leaving is not None:\n            try:\n                gone = leaving.result()\n",
+       "        if leaving is not None and not errors:\n            try:\n                gone = leaving.result()\n",
+       gate) for gate in (
+        f"{T_DNS}:StayingTests.test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did",
+        f"{T_RECONCILE}:StayingTests.test_a_group_cut_short_beside_a_list_that_fails_ends_its_phase",
+    )],
+    *[("a list that fails comes before the groups' deadline", R,
+       "    for exc in errors:\n        if isinstance(exc, DeadlineExceeded):\n",
+       "    for exc in errors[:1]:\n        if isinstance(exc, DeadlineExceeded):\n",
+       gate) for gate in (
+        f"{T_DNS}:StayingTests.test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did",
+        f"{T_RECONCILE}:StayingTests.test_a_group_cut_short_beside_a_list_that_fails_ends_its_phase",
+    )],
+    ("the groups' failure comes before the list's deadline", R,
+     "    for exc in errors:\n        if isinstance(exc, DeadlineExceeded):\n",
+     "    for exc in errors[-1:]:\n        if isinstance(exc, DeadlineExceeded):\n",
+     f"{T_DNS}:StayingTests.test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did"),
+    ("a group's deadline alone is no deadline", R,
+     "            try:\n                gone = leaving.result()\n            except _READ_ERRORS as exc:\n"
+     "                errors.append(exc)\n",
+     "            try:\n                gone = leaving.result()\n            except _READ_ERRORS as exc:\n"
+     "                errors.append(ValueError(str(exc)))\n",
+     f"{T_DNS}:StayingTests.test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did"),
+    ("of two reads that failed one is said", R,
+     "            f\"({'; '.join(map(str, errors))})\"\n", '            f"({errors[0]})"\n',
+     f"{T_DNS}:StayingTests.test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did"),
+    *[("a failed read of who is staying hides a regional record's deadline", R,
+       "            except StayingUnknown as exc:\n                unknown = exc\n",
+       "            except StayingUnknown:\n                raise\n",
+       gate) for gate in (
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised",
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline",
+    )],
+    *[("a regional record's deadline waits for its turn", R,
+       "    for answer in current.values():\n        if isinstance(answer.exception(), DeadlineExceeded):\n"
+       "            answer.result()\n",
+       "",
+       gate) for gate in (
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised",
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline",
+    )],
+    ("only the first regional record's deadline is looked for", R,
+     "    for answer in current.values():\n        if isinstance(answer.exception(), DeadlineExceeded):\n",
+     "    for answer in list(current.values())[:1]:\n        if isinstance(answer.exception(), DeadlineExceeded):\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
+    ("a regional record that fails comes before another's deadline", R,
+     "    for answer in current.values():\n        if isinstance(answer.exception(), DeadlineExceeded):\n",
+     "    for answer in current.values():\n        if answer.exception() is not None:\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
+    ("regional names are written when who is staying could not be read", R,
+     "    if unknown is not None:\n        raise unknown\n", "",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
     ("outside the job the read of who is staying has thirty seconds", R,
      "STAYING_READ_SECONDS = 10.0\n", "STAYING_READ_SECONDS = 30.0\n",
      f"{T_DNS}:StayingTests.test_outside_the_job_the_read_has_ten_seconds_in_all"),
@@ -3320,9 +3400,24 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      f"{T_DNS}:StayingTests."
      "test_outside_the_job_a_read_that_failed_for_the_last_derived_name_is_not_made_for_the_regional_ones"),
     ("in the job too a failed derived read is not made again for the regional names", R,
-     "        if self.deadline is None and self._unknown is not None:\n", "        if self._unknown is not None:\n",
+     "        if self.deadline is None:\n            self._check_known()\n", "        self._check_known()\n",
      f"{T_DNS}:StayingTests."
      "test_in_the_job_when_the_list_cannot_be_read_again_the_derived_names_keep_what_they_hold"),
+    ("a failed read of who is staying is made again for every name", R,
+     "            with self._lock:\n                self._unknown = exc\n            raise\n", "            raise\n",
+     f"{T_DNS}:DerivedProbeTests."
+     "test_in_the_job_a_failed_read_of_who_is_staying_ends_every_later_step_without_another"),
+    ("after a failed read of who is staying a later step waits for answers it will not read", R,
+     "        # What it waited for would not be read.\n        self._check_known()\n", "",
+     f"{T_DNS}:DerivedProbeTests.test_in_the_job_after_a_failed_read_a_later_step_waits_for_none_of_its_answers"),
+    ("a failed read of who is staying is kept without the lock", R,
+     "            with self._lock:\n                self._unknown = exc\n            raise\n",
+     "            self._unknown = exc\n            raise\n",
+     f"{T_DNS}:DerivedProbeTests.test_a_failed_read_of_who_is_staying_is_kept_and_asked_for_under_the_lock"),
+    ("a failed read of who is staying is asked for without the lock", R,
+     "        with self._lock:\n            unknown = self._unknown\n",
+     "        unknown = self._unknown\n",
+     f"{T_DNS}:DerivedProbeTests.test_a_failed_read_of_who_is_staying_is_kept_and_asked_for_under_the_lock"),
     ("regional names probed again lose a drained region's cold name", R,
      "                                    args.apply,\n"
      "                                    drained_regions=persistent_excludes,\n                                )\n",

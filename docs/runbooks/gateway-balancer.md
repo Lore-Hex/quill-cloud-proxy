@@ -502,7 +502,7 @@ Log lines (the address is shown as `<balancer>`):
 |---|---|---|
 | `reconcile: balancer setting is mixed; verified with N ...` | published | 0 |
 | `reconcile: BALANCER WITHDRAWN (setting ...): <reasons>` | not published this pass; instance addresses went out | 0, or 1 if a drained region is still a balancer target |
-| `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3 |
+| `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3, or 1 if the pass ended before the rest of the check was in |
 
 A withdrawal that lasts is alerted on. The usual cause is an instance that
 does not attest: the reasons name it. Either drain its region (below), after
@@ -875,7 +875,8 @@ judged by attestation like any other.
   and the waits between them). The pass's later reads of the groups, before
   it writes the derived and the regional names ("The membership record",
   below), go by the same rule, and do not read again a group that could not
-  be read.
+  be read. Their line ends `no more of <region> is left out as leaving this
+  pass`: only the first read confirms who is staying.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no name is read from the groups, and every name is
@@ -1004,7 +1005,8 @@ a verifying pass changed, is refused rather than trusted.
   the groups ("Instances a group is removing", above). When the list of
   running instances cannot be read, or answers what cannot be understood, no
   instance is taken to be gone: the job keeps those names' last-good records
-  and exits 1, with no `[FAIL]` line.
+  and exits 1, with no `[FAIL]` line, unless a read beside that one reached the
+  phase's deadline, which has its own.
   Any other pass, for the same reason as above, does not fail: then, or after
   10 s (`STAYING_READ_SECONDS`) without every answer, it logs `not using the
   ... probes started ahead, probing now`, probes the instances it began with
