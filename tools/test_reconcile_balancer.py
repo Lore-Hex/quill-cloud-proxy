@@ -1320,17 +1320,16 @@ class LeavingTests(unittest.TestCase):
         # The membership then reads its members' own groups (faked here:
         # MembershipTests runs the real read), which say east is leaving.
         result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=frozenset({"east"}))
-        # The canonical name and its mirror are published as before, east
-        # included; the membership records leave east out. The regional
-        # names, which are written only for instances read again as running
-        # and staying right before their writes, keep what they hold when
-        # that read cannot be made, and the pass exits 1.
-        self.assertEqual(result.code, 1, result.log)
+        # Every name a customer resolves is published as before, east
+        # included; the membership records leave east out.
+        self.assertEqual(result.code, 0, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
-        self.assertFalse([name for name in result.writes if name.startswith("api-us-")])
-        self.assertIn("reconcile: ERROR: could not read again which instances are still running and staying "
-                      "(gcloud compute instance-groups managed failed after 3 attempts); the regional names keep "
-                      "their last-good records", result.log)
+        self.assertEqual(result.writes["api-us-east4.quillrouter.com."], [EAST])
+        # The read of who is staying, right before the regional writes, fails
+        # too: this is not the job, so they are probed there instead.
+        self.assertIn("reconcile: could not read again which instances are still running and staying "
+                      "(gcloud compute instance-groups managed failed after 3 attempts); not using the regional "
+                      "probes started ahead, probing now", result.log)
         self.assertIn("could not read which instances their groups are deleting", result.log)
         for record in (reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)):
             self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
@@ -1339,8 +1338,7 @@ class LeavingTests(unittest.TestCase):
         fake = four_regions()
         fake.leaving = balancer.Unreadable("unreadable")
         result = run_pass("mixed", fake, serving=FOUR_REGIONS, off_leaving=None)
-        # With the regional names not written either, the pass exits 1.
-        self.assertEqual(result.code, 1, result.log)
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertFalse([name for name in result.writes if name.startswith(reconciler.MEMBERSHIP_PREFIX)])
         # And every listed instance must attest, as it always had to.
@@ -1754,7 +1752,7 @@ class CheckDeadlineTests(unittest.TestCase):
             return real_answer_by(deadline, call, cut, worker=worker)
 
         for job, bound, expected in (
-                (True, (1145.0, "the balancer's check", True),
+                (True, (1155.0, "the balancer's check", True),
                  [(1155.0, "the balancer's check reached its deadline", "balancer-check")]),
                 (False, (None, "the balancer's check", False), [])):
             seen.clear()
@@ -1838,6 +1836,40 @@ class StayingTests(unittest.TestCase):
         # one that left it out; no step after reads it again.
         self.assertEqual(len([read for read in fake.leaving_asked if "us-east4" in read]),
                          2 if begins == "before the NYTE step" else 3)
+
+    def test_groups_that_cannot_be_read_again_keep_names_in_the_job_alone(self) -> None:
+        # The pass's own read of the groups answers; every read after the
+        # derived probes start fails. The job's derived and regional names
+        # keep what they hold, and it exits 1. Any other pass, which a rollout
+        # may be waiting for, writes every name from the instances it began
+        # with, probed where each name is written, and ends as it always did.
+        for mode, job in (("mixed", True), ("mixed", False), ("only", True), ("only", False)):
+            with self.subTest(mode=mode, job=job):
+                fake = four_regions()
+                begun = threading.Event()
+                real_start = reconciler.start_derived_probes
+
+                def start(*args, **kwargs):
+                    begun.set()
+                    return real_start(*args, **kwargs)
+
+                def leaving(groups):
+                    if begun.is_set():
+                        raise balancer.Unreadable("a group could not be read")
+                    return set()
+
+                fake.leaving = leaving
+                with mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                        mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED), \
+                        mock.patch.object(reconciler, "start_derived_probes", side_effect=start):
+                    result = run_pass(mode, fake, serving=FOUR_REGIONS, real_confidential=True, job=job)
+                self.assertEqual(result.code, 1 if job else 0, result.log)
+                for record in POLICY_RECORDS:
+                    self.assertEqual(result.writes.get(record), None if job else sorted([CENTRAL, EAST, WEST]), record)
+                self.assertEqual(result.writes.get("api-us-east4.quillrouter.com."), None if job else [EAST])
+                self.assertEqual(result.writes[CANONICAL],
+                                 sorted([CENTRAL, EAST, WEST, ADDRESS]) if mode == "mixed" else [ADDRESS])
+                self.assertNotIn("[FAIL]", result.log)
 
     def test_with_the_setting_off_no_group_is_read_again(self) -> None:
         with untouched(), mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \

@@ -1883,7 +1883,13 @@ class StayingUnknown(RuntimeError):
     """Which instances are still running and staying could not be read."""
 
 
-def instances_staying(instances: list[dict], mode: str, *, deadline: float | None) -> frozenset[str]:
+# How long that read may take, its retries included, in a pass with no
+# deadline of its own (any but the scheduled job's): such a pass goes on
+# without it (_probe_results), and the steps it runs in have timeouts.
+STAYING_READ_SECONDS = 10.0
+
+
+def instances_staying(instances: list[dict], mode: str) -> frozenset[str]:
     """The names of `instances` still running at their address and, with the
     setting on, that no group is deleting or abandoning.
 
@@ -1896,12 +1902,15 @@ def instances_staying(instances: list[dict], mode: str, *, deadline: float | Non
     out one its group is deleting or abandoning. The running instances are
     listed in every setting; with the setting on, the groups of the
     instances' regions are read too, beside the list and beside each other
-    (_groups_leaving). Every read is bounded by `deadline`, if there is one
-    (the phase's, in the job), and one it cuts short raises
-    DeadlineExceeded. A read that failed raises StayingUnknown, and so does
-    a list that names none of `instances`, which this pass found running
-    moments ago: an empty answer is not taken as all of them gone.
+    (_groups_leaving). In the job every read is bounded by the phase's
+    deadline (_CALL), and one it cuts short raises DeadlineExceeded. A read
+    that failed raises StayingUnknown, as does one that took
+    STAYING_READ_SECONDS outside the job, and a list that names none of
+    `instances`, which this pass found running moments ago: an empty answer
+    is not taken as all of them gone.
     """
+    phase_ends = _CALL.deadline
+    deadline = balancer._monotonic() + STAYING_READ_SECONDS if phase_ends is None else phase_ends
     try:
         groups = gcp_enclave_groups() if mode != "off" else {}
         read = {inst["region"]: groups[inst["region"]] for inst in instances if inst["region"] in groups}
@@ -1915,6 +1924,11 @@ def instances_staying(instances: list[dict], mode: str, *, deadline: float | Non
         if instances and not {inst["name"] for inst in instances} & {row.get("name") for row in rows}:
             raise ValueError("the running instances' list names none of them")
     except (DeadlineExceeded, balancer.DeadlineReached) as exc:
+        if phase_ends is None:
+            raise StayingUnknown(
+                "could not read again which instances are still running and staying "
+                f"in {STAYING_READ_SECONDS:.0f} s"
+            ) from exc
         raise DeadlineExceeded(
             f"{_CALL.phase} reached its deadline while it read again which instances "
             "are still running and staying"
@@ -1928,13 +1942,12 @@ def instances_staying(instances: list[dict], mode: str, *, deadline: float | Non
                      if (inst["name"], inst["ip"]) in running and inst["name"] not in gone)
 
 
-def staying_addresses(instances: list[dict], mode: str, *, deadline: float | None) -> frozenset[str]:
+def staying_addresses(instances: list[dict], mode: str) -> frozenset[str]:
     """The addresses of those of `instances` still running and staying
-    (instances_staying, which raises StayingUnknown, or DeadlineExceeded at
-    `deadline`); none if there are none."""
+    (instances_staying, and what it raises); none if there are none."""
     if not instances:
         return frozenset()
-    names = instances_staying(instances, mode, deadline=deadline)
+    names = instances_staying(instances, mode)
     return frozenset(inst["ip"] for inst in instances if inst["name"] in names)
 
 
@@ -2738,8 +2751,6 @@ DERIVED_RESERVED_SECONDS = 40.0
 CANONICAL_RESERVED_SECONDS = 25.0
 CLEANUP_RESERVED_SECONDS = 15.0
 CLEANUP_MINIMUM_SECONDS = 2.0
-# What the canonical phase's probes leave of it for its reads and writes (canonical_probes_deadline).
-CANONICAL_WRITES_SECONDS = 10.0
 RECONCILE_JOB_SECONDS = 180.0
 _MEMBERSHIP_MARKER = re.compile(r"v2 at=([0-9]{1,12}) set=([0-9a-f]{16})")
 
@@ -3079,16 +3090,6 @@ def canonical_deadline(started: float | None) -> float | None:
     return None if started is None else started + RECONCILE_JOB_SECONDS - CANONICAL_RESERVED_SECONDS
 
 
-def canonical_probes_deadline(started: float | None) -> float | None:
-    """When the probes of the canonical phase, the regional names' and those
-    of the balancer's check, must have ended (balancer._monotonic):
-    CANONICAL_WRITES_SECONDS before canonical_deadline. A region whose probes
-    are not all in by then keeps its name, and the others have that long to
-    be written. None in any pass but the scheduled job's."""
-    ends = canonical_deadline(started)
-    return None if ends is None else ends - CANONICAL_WRITES_SECONDS
-
-
 def cleanup_deadline(started: float) -> float:
     """When the release of the scheduled job's lease must be over
     (balancer._monotonic): CLEANUP_RESERVED_SECONDS before the timeout of the
@@ -3246,12 +3247,29 @@ def _probe_results(probed: Probed | None, healthy: list[dict], digest: str,
     """`probed`'s answers for those of these instances still running and
     staying (DerivedProbes.read), if it was started for them, this digest
     and these names; otherwise the same probes, run now. `ip_of` is the
-    address a result is for."""
+    address a result is for.
+
+    When who is still running and staying cannot be read, the answers are
+    not used. The job's step then fails (StayingUnknown) and its names keep
+    what they hold until the next pass, minutes later. Any other pass, which
+    a rollout or a recovery may be waiting for, probes now, as every pass
+    did before probes were started ahead: whoever the pass began with, less
+    those that a read which answered has found gone (DerivedProbes.drop).
+    """
     if probed is not None:
         ips = set(_probed_ips(healthy))
-        if (probed.digest, probed.hosts) == (digest, hosts) and ips <= set(probed.ips):
-            return [result for result in probed.probes.read(probed.tier, healthy) if ip_of(result) in ips]
-        log("reconcile: probes started ahead were for other instances, digests or names; probing now")
+        if (probed.digest, probed.hosts) != (digest, hosts) or not ips <= set(probed.ips):
+            log("reconcile: probes started ahead were for other instances, digests or names; probing now")
+        else:
+            try:
+                return [result for result in probed.probes.read(probed.tier, healthy) if ip_of(result) in ips]
+            except StayingUnknown as exc:
+                if probed.probes.deadline is not None:  # the job, which alone gives them one
+                    raise
+                log(f"reconcile: {exc}; not using the {probed.tier} probes started ahead, probing now")
+            probed.probes.stop()
+            gone = probed.probes.dropped()
+            healthy = [inst for inst in healthy if inst["ip"] not in gone]
     return probe(healthy, digest)
 
 
@@ -3485,8 +3503,8 @@ class DerivedProbes:
         self._answers = {name: {ip: concurrent.futures.Future() for ip in self.ips} for name, _probe in tiers}
         self._dropped: set[str] = set()
         self._stopped = False
-        # A read of who is staying that failed, or was cut short: no derived
-        # name is written after it this pass (read()).
+        # A read of who is staying that failed, or was cut short: no answer
+        # is used after it this pass (read()).
         self._unknown: StayingUnknown | DeadlineExceeded | None = None
         self._lock = threading.Lock()
         # The chains not yet ended, and an event set once none is left.
@@ -3574,14 +3592,14 @@ class DerivedProbes:
 
         A read that fails is remembered: the gcloud read behind it has
         already been retried, and each later step would spend as long
-        failing again, so none of them is written this pass either."""
+        failing again, so none of them uses its answers this pass either."""
         if self._unknown is not None:
             raise self._unknown
         left = self._left_in(instances)
         if not left:
             return
         try:
-            staying = instances_staying(left, self.mode, deadline=self.deadline)
+            staying = instances_staying(left, self.mode)
         except (StayingUnknown, DeadlineExceeded) as exc:
             self._unknown = exc
             raise
@@ -3594,6 +3612,12 @@ class DerivedProbes:
                 "began leaving their group"
             )
             self.drop({inst["ip"] for inst in gone})
+
+    def check_used(self) -> None:
+        """Raise the StayingUnknown after which, outside the job, no name is
+        written from probes started ahead, if a read has failed so (_probe_results)."""
+        if self.deadline is None and self._unknown is not None:
+            raise self._unknown
 
     def dropped(self) -> frozenset[str]:
         """The addresses of the instances dropped so far."""
@@ -3609,10 +3633,9 @@ class DerivedProbes:
         for no longer. Once all are in, reads it again, just before the
         step writes, and drops whoever left. Raises DeadlineExceeded if the
         answers or that last read are not in by the deadline, and
-        StayingUnknown if any such read fails (this pass, for any tier): the
-        step then writes nothing, and its names keep what they hold. An
-        answer that raised is raised here, as the step's own probe would
-        have raised it.
+        StayingUnknown if any such read fails (this pass, for any tier): no
+        answer is used then (_probe_results). An answer that raised is
+        raised here, as the step's own probe would have raised it.
         """
         if self._unknown is not None:
             # What it waited for would not be read.
@@ -3675,6 +3698,8 @@ def start_derived_probes(
             signed = ",".join(signed_digests)
             tiers.append(("trusted", signed, TRUSTED_HOSTS,
                           lambda ip, halted: _policy_instance(ip, signed, TRUSTED_HOSTS, halted)))
+    if not tiers:
+        return {}
     probes = DerivedProbes(healthy, [(name, probe) for name, _digest, _hosts, probe in tiers],
                            mode=mode, deadline=deadline)
     probes.start()
@@ -3738,17 +3763,12 @@ def attest_regional_instances(
 def probe_regional_instances(
     healthy: list[dict],
     digest: str,
-    *,
-    deadline: float | None = None,
-) -> list[tuple[dict, str, bool | None]]:
+) -> list[tuple[dict, str, bool]]:
     """attest_regional_instances' probes: (instance, regional name, passed), logging nothing.
 
     main() starts them in the background once the derived names' probes have
     ended (probe_regional_after), and logs them in their place
-    (regional_attested). With a `deadline` (canonical_probes_deadline) every
-    probe ends by it, and one it cut short, or that could not start by then,
-    answers None. Without one a probe is bounded as the caller is, and one
-    that its phase's deadline cuts short is raised.
+    (regional_attested).
     """
     known_regions = known_enclave_regions()
     regional_candidates = [
@@ -3759,14 +3779,9 @@ def probe_regional_instances(
     if not regional_candidates:
         return []
 
-    def probe(item: tuple[dict, str]) -> tuple[dict, str, bool | None]:
+    def probe(item: tuple[dict, str]) -> tuple[dict, str, bool]:
         inst, host = item
-        if deadline is None:
-            return inst, host, attest(inst["ip"], digest, host)
-        try:
-            return inst, host, _call_until(deadline, "the canonical phase", attest, inst["ip"], digest, host)
-        except DeadlineExceeded:
-            return inst, host, None
+        return inst, host, attest(inst["ip"], digest, host)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(regional_candidates))) as ex:
         return list(ex.map(_bounded_as_here(probe), regional_candidates))
@@ -3776,34 +3791,33 @@ def probe_regional_after(
     healthy: list[dict],
     digest: str,
     ahead: DerivedProbes | None,
-    *,
-    deadline: float | None,
-) -> list[tuple[dict, str, bool | None]]:
+) -> list[tuple[dict, str, bool]]:
     """probe_regional_instances, once the probes started ahead have ended.
 
     main() starts this as it starts the derived names' probes, so that the
     regional probes run as soon as no derived probe is left to wait behind
     on its address (one probe per address, ProbeLimiter), and not after the
     trusted names are written: a pass whose derived writes run long still
-    has its regional probes in by `deadline` (canonical_probes_deadline; none
-    outside the job). An instance those probes dropped by then, stopped or
-    leaving its group, is not probed; main() leaves out whoever the derived
-    reads drop later, and the regional writes read again who is staying
-    (reconcile_regional).
+    has its regional probes in by the canonical phase's deadline, which bounds
+    them (_CALL; none outside the job). An instance those probes dropped by
+    then, stopped or leaving its group, is not probed; main() leaves out
+    whoever the derived reads drop later, and the regional writes read again
+    who is staying (reconcile_regional). Raises StayingUnknown, and probes
+    nothing, once those probes are not used (DerivedProbes.check_used).
     """
     gone: frozenset[str] = frozenset()
     if ahead is not None:
-        ahead.wait_ended(deadline)
+        ahead.wait_ended(_CALL.deadline)
+        ahead.check_used()
         gone = ahead.dropped()
-    return probe_regional_instances([inst for inst in healthy if inst["ip"] not in gone], digest,
-                                    deadline=deadline)
+    return probe_regional_instances([inst for inst in healthy if inst["ip"] not in gone], digest)
 
 
-def regional_attested(results: list[tuple[dict, str, bool | None]]) -> dict[str, list[str]]:
+def regional_attested(results: list[tuple[dict, str, bool]]) -> dict[str, list[str]]:
     """Region -> the addresses that passed, from probe_regional_instances; logs each."""
     by_region: dict[str, list[str]] = {}
     for inst, host, ok in results:
-        mark = "late" if ok is None else "ok " if ok else "FAIL"
+        mark = "ok " if ok else "FAIL"
         log(
             f"  [regional {mark}] {inst['region']:14s} "
             f"{inst['ip']:15s} {host}"
@@ -3818,7 +3832,6 @@ def reconcile_regional(
     apply: bool,
     *,
     drained_regions: set[str] | None = None,
-    unanswered: set[str] | frozenset[str] = frozenset(),
     staying: Callable[[], frozenset[str]] | None = None,
 ) -> None:
     """Publish api-<gcp-region>.<suffix> A = that region's healthy IPs.
@@ -3829,16 +3842,12 @@ def reconcile_regional(
     or fewer than the floor when it currently has more, is left at last-good
     rather than blanked/shrunk. Growing a record is always allowed.
 
-    A region in `unanswered`, whose probes were not all in by
-    canonical_probes_deadline, keeps what it holds. `staying`, if given, is
-    called once, after the probes have answered and beside the reads of the
-    regions' current records, just before the writes: it returns the
-    addresses still running and staying (staying_addresses), and a region is
-    published with those alone. What it raises, StayingUnknown or the
-    phase's DeadlineExceeded, is raised here, with no region written."""
-    for region in sorted(unanswered):
-        log(f"  regional {regional_host(region)}.: not reconciled, its probes were not all "
-            "answered in time; leaving last-good")
+    `staying`, if given, is called once, after the probes have answered and
+    beside the reads of the regions' current records, just before the writes:
+    it returns the addresses still running and staying (staying_addresses),
+    and a region is published with those alone. What it raises,
+    StayingUnknown or the phase's DeadlineExceeded, is raised here, with no
+    region written."""
     drained = drained_regions or set()
     # A pending region is published here like a serving one: same cold-CNAME
     # hold, same promotion override, same floor. Only canonical DNS differs.
@@ -3847,8 +3856,7 @@ def reconcile_regional(
     for region in sorted(ignored_regions):
         log(f"  regional {region}: retired/non-inventory region ignored")
     # Never publish, or blank to, an empty record.
-    regions = [region for region in sorted(set(by_region) & known_regions - set(unanswered))
-               if by_region[region]]
+    regions = [region for region in sorted(set(by_region) & known_regions) if by_region[region]]
     if not regions:
         # Nothing to write: who is staying is not read either.
         return
@@ -4328,7 +4336,8 @@ def _main_unlocked() -> int:
     if PUBLISH_REGIONAL:
         ahead = next(iter(derived.values())).probes if derived else None
         regional_probes = _background("regional-probes").submit(
-            probe_regional_after, healthy, digest, ahead, deadline=canonical_probes_deadline(started))
+            _call_until, canonical_deadline(started), "the canonical phase",
+            probe_regional_after, healthy, digest, ahead)
     # With the setting `off` nothing below knows a balancer exists: no read
     # (but of its address, for redaction, at the start of the run), no probe,
     # no extra argument, the records of every pass before it.
@@ -4339,13 +4348,13 @@ def _main_unlocked() -> int:
     # (with_publisher, below). In the job it is waited for until
     # canonical_deadline at most, by the run's end too (_end_run): its reads
     # have their own timeouts alone, so it runs on a thread that can be left
-    # behind (_answer_by), and its probes end before that.
+    # behind (_answer_by), and its probes end then too.
     publisher: BalancerPublisher | None = None
     checked: concurrent.futures.Future | None = None
     if balancer_mode != "off":
-        check = functools.partial(_call_until, canonical_probes_deadline(started), "the balancer's check",
-                                  evaluate_balancer, results, allowed, canonical_excludes, leaving)
         ends = canonical_deadline(started)
+        check = functools.partial(_call_until, ends, "the balancer's check",
+                                  evaluate_balancer, results, allowed, canonical_excludes, leaving)
         if ends is not None:
             check = functools.partial(_answer_by, ends, check, "the balancer's check reached its deadline",
                                       worker="balancer-check")
@@ -4555,38 +4564,39 @@ def _main_unlocked() -> int:
                         if gone:
                             log(f"reconcile: leaving {sorted(i['name'] for i in healthy if i['ip'] in gone)} out "
                                 "of the regional names: they stopped running or began leaving their group")
-                        # An instance the derived names found stopped, replaced or
-                        # leaving its group since the first round is left out, if its
-                        # regional probe ran before the read that found it.
-                        regional_results = [result for result in _answer_of(regional_probes)
-                                            if result[0]["ip"] not in gone]
-                        # Who is still running and staying is read again once the
-                        # probes have answered and the canonical and mirror names are
-                        # written, right before the regional writes. Only for the
-                        # regions to be written: one left as it is (its probes not all
-                        # answered, or not of the inventory) is not read again, so a
-                        # failed read of its group holds up no other region.
-                        unanswered = {inst["region"] for inst, _host, ok in regional_results if ok is None}
-                        written = known_enclave_regions() - unanswered
-                        passing = [inst for inst, _host, ok in regional_results
-                                   if ok and inst["region"] in written]
                         try:
+                            if ahead is not None:
+                                ahead.check_used()
+                            # An instance the derived names found stopped, replaced
+                            # or leaving its group since the first round is left out,
+                            # if its regional probe ran before the read that found it.
+                            regional_results = [result for result in _answer_of(regional_probes)
+                                                if result[0]["ip"] not in gone]
+                            # Who is still running and staying is read again once the
+                            # probes have answered and the canonical and mirror names
+                            # are written, right before the regional writes.
+                            passing = [inst for inst, _host, ok in regional_results if ok]
                             reconcile_regional(
                                 regional_attested(regional_results),
                                 args.apply,
                                 drained_regions=persistent_excludes,
-                                unanswered=unanswered,
-                                staying=lambda: staying_addresses(passing, balancer_mode, deadline=_CALL.deadline),
+                                staying=lambda: staying_addresses(passing, balancer_mode),
                             )
                         except StayingUnknown as exc:
-                            regional_unknown = True
-                            log(f"reconcile: ERROR: {exc}; the regional names keep their last-good records")
-                        if unanswered:
-                            # The job alone cuts a regional probe short
-                            # (canonical_probes_deadline): the other regions' names
-                            # are written by now, and the pass fails for these.
-                            raise DeadlineExceeded("the canonical phase reached its deadline before the regional "
-                                                   f"probes of {', '.join(sorted(unanswered))} answered")
+                            if started is not None:
+                                regional_unknown = True
+                                log(f"reconcile: ERROR: {exc}; the regional names keep their last-good records")
+                            else:
+                                # As the derived names are (_probe_results): probed
+                                # here, where they are written. A read that failed for
+                                # one of those is not tried again (check_used).
+                                log(f"reconcile: {exc}; not using the regional probes started ahead, probing now")
+                                reconcile_regional(
+                                    attest_regional_instances(
+                                        [inst for inst in healthy if inst["ip"] not in gone], digest),
+                                    args.apply,
+                                    drained_regions=persistent_excludes,
+                                )
             except DeadlineExceeded as exc:
                 canonical_cut = True
                 log(f"reconcile: ERROR: {exc}; the canonical, mirror and regional names "

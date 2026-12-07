@@ -89,7 +89,6 @@ import io
 import json
 import os
 import random
-import re
 import socket
 import subprocess
 import sys
@@ -258,8 +257,8 @@ def clock_settings(reconciler: types.ModuleType, scale: float,
         "RECONCILE_JOB_SECONDS": reconciler.RECONCILE_JOB_SECONDS * scale * deadlines,
     }
     # Absent from an older reconciler, each of them.
-    for name in ("DERIVED_RESERVED_SECONDS", "CANONICAL_RESERVED_SECONDS", "CANONICAL_WRITES_SECONDS",
-                 "CLEANUP_RESERVED_SECONDS", "CLEANUP_MINIMUM_SECONDS", "DERIVED_RECHECK_SECONDS",
+    for name in ("DERIVED_RESERVED_SECONDS", "CANONICAL_RESERVED_SECONDS", "CLEANUP_RESERVED_SECONDS",
+                 "CLEANUP_MINIMUM_SECONDS", "DERIVED_RECHECK_SECONDS", "STAYING_READ_SECONDS",
                  "REDACTION_READ_SECONDS"):
         if hasattr(reconciler, name):
             settings[name] = getattr(reconciler, name) * scale
@@ -693,16 +692,11 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         derived_kept = all(list(store.get(key, {}).get("rrdatas", [])) == before.get(key, [])
                            for key in before if key[1] == "A" and any(part in key[0] for part in kept)
                            and not key[0].startswith(reconciler.MEMBERSHIP_PREFIX))
-    # A regional name the pass did not reconcile, its probes out of time,
-    # keeps what it held.
-    late = re.findall(r"regional (\S+): not reconciled", log.getvalue())
     # The model answers every read of the balancer's address, the run's
     # first one included: a pass that could not read it timed less than
     # the job does.
     if "address could not be read" in log.getvalue():
         unexpected.append("the balancer's address could not be read")
-    regional_kept = all(list(store.get((name, "A"), {}).get("rrdatas", [])) == before.get((name, "A"), [])
-                        for name in late)
     return {
         "code": code,
         # What the reconciler's alert reads: a line that starts with the
@@ -718,8 +712,6 @@ def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: 
         "lease_state": lease["payload"].get("state"),
         "unverified": unverified,
         "derived_kept": derived_kept,
-        "late_regional": late,
-        "regional_kept": regional_kept,
         "faulty": faulty,
         # Each A record the pass changed: (when, seconds since the latest
         # listing of the running instances began, the last word on who runs).
@@ -742,7 +734,7 @@ def passed(result: dict) -> bool:
         clean = result["code"] in (0, 1, None) and all(line.startswith(PHASE_CUT_LINES)
                                                        for line in result["fail_lines"])
     return (clean and not result["unexpected"] and not result["unverified"]
-            and result["derived_kept"] is not False and result["regional_kept"]
+            and result["derived_kept"] is not False
             and result["lease_calls"] >= 2
             and result["lease_state"] in {"cooldown", "failed"}
             and end is not None and end <= MEMBERSHIP_ENDS_BY

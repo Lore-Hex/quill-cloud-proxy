@@ -728,10 +728,7 @@ a verifying pass changed, is refused rather than trusted.
   way, and one that a deadline cuts short raises rather than answering: a
   derived name whose probes were cut short is not a name with no qualified
   instance, so it keeps its last-good record, as does every name its phase
-  did not reach. The regional names' probes end ten seconds before the
-  canonical phase does (`CANONICAL_WRITES_SECONDS`): a region whose probes are
-  not all in by then keeps its name, and the others have that long to be
-  written. The pass then ends with `[FAIL] the derived names (NYTE,
+  did not reach. The pass then ends with `[FAIL] the derived names (NYTE,
   confidential, Trusted) were not all reconciled: ...` or `[FAIL] the
   canonical phase reached its deadline ...`, releases its lease and exits 1.
   The release comes after those lines and must be over 165 s in
@@ -743,6 +740,14 @@ a verifying pass changed, is refused rather than trusted.
   its step's own timeout, can stop a rollout or a recovery with a region
   drained. What tells the two apart is `CLOUD_RUN_EXECUTION`, which Cloud Run
   sets in the job and nothing else does.
+- Right before it writes the derived names, and again before the regional
+  names, a pass reads which instances are still running, because the probes
+  it writes them from were started earlier. When that read fails, the job
+  keeps those names' last-good records and exits 1, with no `[FAIL]` line.
+  Any other pass, for the same reason as above, does not fail: after 10 s at
+  most (`STAYING_READ_SECONDS`) it logs `not using the ... probes started
+  ahead, probing now`, probes the instances it began with where it writes
+  each name, and goes on.
 - Only two failures may wait for the next pass: a read that failed (the
   groups', or the record's own before any write), and a marker that alone
   could not be rewritten. Each is a warning while the record's marker is
