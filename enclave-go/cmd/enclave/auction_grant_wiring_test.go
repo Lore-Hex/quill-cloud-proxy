@@ -247,82 +247,7 @@ func TestAuctionGrantRunAndAuthorizationAreEachMadeInOnePlace(t *testing.T) {
 	const grantFile = "internal/trustedrouter/auction_grant.go"
 	var got []string
 	forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
-		for _, declaration := range parsed.Decls {
-			function := "package level"
-			if decl, ok := declaration.(*ast.FuncDecl); ok {
-				function = decl.Name.Name
-			}
-			var stack []ast.Node
-			ast.Inspect(declaration, func(node ast.Node) bool {
-				if node == nil {
-					stack = stack[:len(stack)-1]
-					return true
-				}
-				stack = append(stack, node)
-				parent := func(depth int) ast.Node {
-					if len(stack) <= depth {
-						return nil
-					}
-					return stack[len(stack)-1-depth]
-				}
-				note := func(what string) {
-					got = append(got, what+" in "+relative+" ("+function+")")
-				}
-				switch value := node.(type) {
-				case *ast.KeyValueExpr:
-					if key, ok := value.Key.(*ast.Ident); ok && key.Name == "auctionRun" {
-						note("auctionRun set in a composite literal")
-					}
-				case *ast.CompositeLit:
-					// A literal without field names could set the run by its
-					// position, where no key would show it. Only this package
-					// can write one, the member being unexported.
-					if name, ok := value.Type.(*ast.Ident); ok && name.Name == "Authorization" &&
-						strings.HasPrefix(relative, "internal/trustedrouter/") && len(value.Elts) > 0 {
-						if _, keyed := value.Elts[0].(*ast.KeyValueExpr); !keyed {
-							note("Authorization made without field names")
-						}
-					}
-				case *ast.AssignStmt:
-					for _, target := range value.Lhs {
-						if selector, ok := ast.Unparen(target).(*ast.SelectorExpr); ok && selector.Sel.Name == "auctionRun" {
-							note("auctionRun assigned")
-						}
-					}
-				case *ast.UnaryExpr:
-					if selector, ok := ast.Unparen(value.X).(*ast.SelectorExpr); ok && value.Op == token.AND && selector.Sel.Name == "auctionRun" {
-						note("address of auctionRun taken")
-					}
-				case *ast.Ident:
-					if value.Name != "AuctionGrantRun" {
-						return true
-					}
-					// The mention itself, or the qualified name it is the
-					// last part of in another package.
-					use, depth := ast.Node(value), 1
-					if selector, ok := parent(1).(*ast.SelectorExpr); ok && selector.Sel == value {
-						use, depth = selector, 2
-					}
-					switch around := parent(depth).(type) {
-					case *ast.StarExpr:
-						// The pointer type: a parameter, a result, a member.
-					case *ast.TypeSpec:
-						if around.Name != value {
-							note("AuctionGrantRun used as a value type")
-						}
-					case *ast.CompositeLit:
-						if around.Type == use {
-							note("AuctionGrantRun made")
-						} else {
-							note("AuctionGrantRun used as a value")
-						}
-					default:
-						note("AuctionGrantRun used as a value")
-					}
-				}
-				return true
-			})
-		}
+		got = append(got, auctionRunConstructionNotes(relative, parsed)...)
 	})
 	sort.Strings(got)
 	want := []string{
@@ -331,5 +256,157 @@ func TestAuctionGrantRunAndAuthorizationAreEachMadeInOnePlace(t *testing.T) {
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("where a run and a granted authorization are made:\n got %v\nwant %v", got, want)
+	}
+}
+
+// auctionRunConstructionNotes lists, for one parsed file, every place that
+// sets an authorization's auctionRun member or that makes, or could make, an
+// AuctionGrantRun other than through its pointer type alone.
+func auctionRunConstructionNotes(relative string, parsed *ast.File) []string {
+	var got []string
+	for _, declaration := range parsed.Decls {
+		function := "package level"
+		if decl, ok := declaration.(*ast.FuncDecl); ok {
+			function = decl.Name.Name
+		}
+		var stack []ast.Node
+		ast.Inspect(declaration, func(node ast.Node) bool {
+			if node == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			stack = append(stack, node)
+			parent := func(depth int) ast.Node {
+				if len(stack) <= depth {
+					return nil
+				}
+				return stack[len(stack)-1-depth]
+			}
+			note := func(what string) {
+				got = append(got, what+" in "+relative+" ("+function+")")
+			}
+			switch value := node.(type) {
+			case *ast.KeyValueExpr:
+				if key, ok := value.Key.(*ast.Ident); ok && key.Name == "auctionRun" {
+					note("auctionRun set in a composite literal")
+				}
+			case *ast.CompositeLit:
+				// A literal without field names could set the run by its
+				// position, where no key would show it. Only this package
+				// can write one, the member being unexported.
+				if name, ok := value.Type.(*ast.Ident); ok && name.Name == "Authorization" &&
+					strings.HasPrefix(relative, "internal/trustedrouter/") && len(value.Elts) > 0 {
+					if _, keyed := value.Elts[0].(*ast.KeyValueExpr); !keyed {
+						note("Authorization made without field names")
+					}
+				}
+			case *ast.AssignStmt:
+				for _, target := range value.Lhs {
+					if selector, ok := ast.Unparen(target).(*ast.SelectorExpr); ok && selector.Sel.Name == "auctionRun" {
+						note("auctionRun assigned")
+					}
+				}
+			case *ast.UnaryExpr:
+				if selector, ok := ast.Unparen(value.X).(*ast.SelectorExpr); ok && value.Op == token.AND && selector.Sel.Name == "auctionRun" {
+					note("address of auctionRun taken")
+				}
+			case *ast.Ident:
+				if value.Name != "AuctionGrantRun" {
+					return true
+				}
+				// The mention itself, or the qualified name it is the
+				// last part of in another package.
+				use, depth := ast.Node(value), 1
+				if selector, ok := parent(1).(*ast.SelectorExpr); ok && selector.Sel == value {
+					use, depth = selector, 2
+				}
+				switch around := parent(depth).(type) {
+				case *ast.StarExpr:
+					// The pointer type: a parameter, a result, a member.
+					// It is noted where it could make a run after all:
+					// as a declared type, alone or inside list and map
+					// types, and inside the list or map type of a
+					// literal, whose elements and keys may be written
+					// without their type.
+					inner := ast.Node(around)
+					for up := depth + 1; ; up++ {
+						outer := parent(up)
+						switch typed := outer.(type) {
+						case *ast.ArrayType, *ast.MapType, *ast.ParenExpr:
+							inner = outer
+							continue
+						case *ast.CompositeLit:
+							if typed.Type == inner {
+								note("AuctionGrantRun pointers listed in a literal")
+							}
+						case *ast.TypeSpec:
+							note("AuctionGrantRun pointer type declared")
+						}
+						break
+					}
+				case *ast.TypeSpec:
+					if around.Name != value {
+						note("AuctionGrantRun used as a value type")
+					}
+				case *ast.CompositeLit:
+					if around.Type == use {
+						note("AuctionGrantRun made")
+					} else {
+						note("AuctionGrantRun used as a value")
+					}
+				default:
+					note("AuctionGrantRun used as a value")
+				}
+			}
+			return true
+		})
+	}
+	return got
+}
+
+// The scanner above notes each way a run or a granted authorization could be
+// made outside the two functions that hold the checks, and notes nothing for
+// the uses the source legitimately has.
+func TestAuctionGrantConstructionScannerSeesEachWayToMakeARun(t *testing.T) {
+	const inPackage = "internal/trustedrouter/snippet.go"
+	for _, tc := range []struct{ name, relative, source, want string }{
+		{"a literal", inPackage, `var x = AuctionGrantRun{}`, "AuctionGrantRun made"},
+		{"the address of a literal", inPackage, `var x = &AuctionGrantRun{}`, "AuctionGrantRun made"},
+		{"new", inPackage, `var x = new(AuctionGrantRun)`, "AuctionGrantRun used as a value"},
+		{"a variable of the type", inPackage, `var x AuctionGrantRun`, "AuctionGrantRun used as a value"},
+		{"a list of values", inPackage, `var x [1]AuctionGrantRun`, "AuctionGrantRun used as a value"},
+		{"an element written without its type", inPackage, `var x = []*AuctionGrantRun{{}}`, "AuctionGrantRun pointers listed in a literal"},
+		{"an element two lists deep", inPackage, `var x = map[string][]*AuctionGrantRun{"a": {{}}}`, "AuctionGrantRun pointers listed in a literal"},
+		{"a map key written without its type", inPackage, `var x = map[*AuctionGrantRun]bool{{}: true}`, "AuctionGrantRun pointers listed in a literal"},
+		{"an element in another package", "cmd/enclave/snippet.go", `var x = []*trustedrouter.AuctionGrantRun{{}}`, "AuctionGrantRun pointers listed in a literal"},
+		{"a declared list type", inPackage, `type runs []*AuctionGrantRun`, "AuctionGrantRun pointer type declared"},
+		{"a declared pointer type", inPackage, `type runPointer = *AuctionGrantRun`, "AuctionGrantRun pointer type declared"},
+		{"a second struct type", inPackage, `type other AuctionGrantRun`, "AuctionGrantRun used as a value type"},
+		{"the member assigned", inPackage, `func f(a *Authorization, r *AuctionGrantRun) { a.auctionRun = r }`, "auctionRun assigned"},
+		{"the member's address taken", inPackage, `func f(a *Authorization) { _ = &a.auctionRun }`, "address of auctionRun taken"},
+		{"the member set by name", inPackage, `func f(r *AuctionGrantRun) *Authorization { return &Authorization{auctionRun: r} }`, "auctionRun set in a composite literal"},
+		{"the member set by position", inPackage, `var x = Authorization{nil, nil}`, "Authorization made without field names"},
+		// Controls: what the source legitimately has is not noted.
+		{"the pointer type in a signature", inPackage, `func f(r *AuctionGrantRun) *AuctionGrantRun { return r }`, ""},
+		{"a list of pointers in a signature", inPackage, `func f(r []*AuctionGrantRun, m map[string]*AuctionGrantRun) {}`, ""},
+		{"the pointer type as a member", inPackage, `type holder struct{ run *AuctionGrantRun }`, ""},
+		{"the declaration itself", inPackage, `type AuctionGrantRun struct{ used bool }`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := parser.ParseFile(token.NewFileSet(), "snippet.go", "package snippet\n\n"+tc.source+"\n", parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("the snippet does not parse: %v", err)
+			}
+			got := auctionRunConstructionNotes(tc.relative, parsed)
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("noted %v, want nothing", got)
+				}
+				return
+			}
+			if len(got) != 1 || !strings.HasPrefix(got[0], tc.want+" in "+tc.relative+" (") {
+				t.Fatalf("noted %v, want one note of %q", got, tc.want)
+			}
+		})
 	}
 }

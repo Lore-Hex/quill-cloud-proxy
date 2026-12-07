@@ -107,7 +107,7 @@ func TestAuctionGrantProviderAttemptClassifier(t *testing.T) {
 		{"success", nil, 12, false, true, attempt{Answered: true}},
 		{"success as its context ended", nil, 12, true, true, attempt{Answered: true, Cancelled: true}},
 		{"a clean end without output as its context ended", nil, 0, true, true, attempt{Cancelled: true}},
-		{"provider status as its context ended", auctionProviderStatus(503), 0, true, true, attempt{Cancelled: true}},
+		{"provider status as its context ended", auctionProviderStatus(503), 0, true, true, attempt{RawStatus: 503, Cancelled: true}},
 		{"a clean end without output", nil, 0, false, true, attempt{Failed: true}},
 		{"provider status", auctionProviderStatus(503), 0, false, true, attempt{RawStatus: 503, Failed: true}},
 		{"provider status wrapped", fmt.Errorf("attempt: %w", auctionProviderStatus(404)), 0, false, true, attempt{RawStatus: 404, Failed: true}},

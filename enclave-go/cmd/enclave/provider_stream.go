@@ -259,6 +259,10 @@ func invokeProviderStream(
 			authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
 			err = redactError(br.InvokeStreaming(redactedCtx, req, anthropicReq, candidateWriter, option))
 			if authorization.AuctionGranted() {
+				// ctx and not attemptCtx: the wait for the first output ends
+				// attemptCtx alone, and a provider that sent nothing in that
+				// time has failed. Only the end of the invocation as a whole
+				// is a cancellation.
 				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), ctx.Err() != nil); counted {
 					authorization.RecordAuctionProviderAttempt(attempt)
 				}

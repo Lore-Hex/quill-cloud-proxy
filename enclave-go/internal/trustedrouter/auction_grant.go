@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -32,9 +31,13 @@ type AuctionGrantOutcome struct {
 	Authorized bool
 	Settled    bool
 	Failed     bool
-	// Usage is the usage Settle was given, without its ShadowObservation:
-	// that is bookkeeping for the control plane's shadow comparison, which a
-	// granted item takes no part in.
+	// Usage is the usage Settle was given: every count and plain member,
+	// and a copy of each of its two lists. Three members are left out. The
+	// ShadowObservation is bookkeeping for the control plane's shadow
+	// comparison, which a granted item takes no part in. Trace and Metadata
+	// are free-form objects that nothing reads from a run. Without them the
+	// record holds no memory that the caller of Settle, or the holder of an
+	// earlier snapshot, can still reach.
 	Usage       Usage
 	ErrorStatus int
 	ErrorType   string
@@ -53,7 +56,7 @@ type AuctionGrantOutcome struct {
 	//
 	// ProviderRawStatus is the HTTP status its error carried, and 0 when it
 	// succeeded or failed without one (a connection failure, a time limit,
-	// a response that broke off).
+	// a response that broke off). It is noted whatever the three flags say.
 	// ProviderAnswered says its output had begun: at least one byte of the
 	// answer had arrived. A success status line alone does not count.
 	// ProviderFailed says it ended of its own accord in an error, or without
@@ -62,7 +65,10 @@ type AuctionGrantOutcome struct {
 	// the invocation was cut short: by the gateway closing the stream the
 	// provider was writing to, by the gateway cancelling it once it needed
 	// nothing more or after a failure of its own, or by the end of the
-	// request.
+	// request. One limit of the gateway's is not such a cut: when no output
+	// has begun within the gateway's wait for the first output, the gateway
+	// ends that one try, and the try is noted as failed without a status,
+	// since the provider sent nothing in the time it had.
 	// ProviderInterrupted says it was cut short by the end of the request:
 	// the context the grant was bound to had ended when it returned, so its
 	// end may be a deadline's doing and not the provider's. An invocation
@@ -78,9 +84,13 @@ type AuctionGrantOutcome struct {
 // AuctionProviderAttempt is what is noted about one counted invocation of
 // the provider's adapter for a granted item: a number and three flags,
 // never error text. RawStatus, Answered and Failed become the outcome's
-// fields of those names. Cancelled says the invocation's own context had
-// ended when it returned; the run notes the invocation as interrupted only
-// when the context the grant was bound to had ended as well.
+// fields of those names. Cancelled says the invocation had been cancelled
+// when it returned: the context the gateway cancels at the end of the
+// request, once it has the whole answer, or after a failure of its own had
+// ended. The end of one try's wait for the first output does not cancel
+// that context and is not meant. The run notes the invocation as
+// interrupted only when the context the grant was bound to had ended as
+// well.
 type AuctionProviderAttempt struct {
 	RawStatus int
 	Answered  bool
@@ -437,47 +447,15 @@ func (c *Client) authorizeAuctionGrant(
 	return auth, nil
 }
 
+// cloneAuctionUsage is the usage a run keeps and the usage a snapshot hands
+// out: every plain member, a copy of each list, and none of the three
+// members that could carry memory shared with someone else.
 func cloneAuctionUsage(usage Usage) Usage {
 	cloned := usage
 	cloned.ShadowObservation = ShadowObservation{}
+	cloned.Trace = nil
+	cloned.Metadata = nil
 	cloned.RouteFailures = slices.Clone(usage.RouteFailures)
 	cloned.AppCategories = slices.Clone(usage.AppCategories)
-	cloned.Trace = cloneAuctionJSONObject(usage.Trace)
-	cloned.Metadata = cloneAuctionJSONObject(usage.Metadata)
 	return cloned
-}
-
-// cloneAuctionJSONObject copies a JSON-shaped object through every nested
-// object and array, so the copy shares no mutable value with its source.
-func cloneAuctionJSONObject(object map[string]any) map[string]any {
-	if object == nil {
-		return nil
-	}
-	cloned := make(map[string]any, len(object))
-	for key, value := range object {
-		cloned[key] = cloneAuctionJSONValue(value)
-	}
-	return cloned
-}
-
-func cloneAuctionJSONValue(value any) any {
-	switch typed := value.(type) {
-	case map[string]any:
-		return cloneAuctionJSONObject(typed)
-	case []any:
-		if typed == nil {
-			return typed
-		}
-		cloned := make([]any, len(typed))
-		for i, element := range typed {
-			cloned[i] = cloneAuctionJSONValue(element)
-		}
-		return cloned
-	case map[string]string:
-		return maps.Clone(typed)
-	case []string:
-		return slices.Clone(typed)
-	default:
-		return value
-	}
 }
