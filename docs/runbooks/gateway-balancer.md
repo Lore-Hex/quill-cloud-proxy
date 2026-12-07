@@ -691,11 +691,14 @@ a verifying pass changed, is refused rather than trusted.
   receipt-key collection stops succeeding; the `[FAIL] only N healthy` alert
   will have fired long before.
 - It is written just before the canonical record, so an instance joins it no
-  later than the name, and leaves it no later either.
+  later than the name, and leaves it no later either. The scheduled job, with
+  flat records, writes it earlier: before the NYTE, confidential and Trusted
+  names, whose probes and writes can take most of a pass and would otherwise
+  use up its deadline (below).
 - The groups read for it are those of its members' regions alone, so a
   drained, pending or excluded region's group, which may be the one that
   cannot be read, never keeps it from being written. With `off` they are
-  read for this record alone, after the floor, so every other name is what
+  read for this record alone, only above the floor, so every other name is what
   it always was: after `only` and then `off`, an instance being deleted or
   abandoned is back in the canonical name, as it always was with `off`, and
   not in this record. With the setting on, the pass has read every group
@@ -716,6 +719,27 @@ a verifying pass changed, is refused rather than trusted.
   at the deadline, however steadily, is abandoned there (it may still land,
   and the next pass reads the record again). A phase the deadline cuts
   short, the groups' read included, fails the pass.
+- In the scheduled job, which Cloud Run stops after 180 s, the names after it
+  have deadlines of their own, counted from when the run began: the derived
+  names (NYTE, confidential and Trusted) 140 s in (`DERIVED_RESERVED_SECONDS`,
+  40 s before the timeout), and the canonical phase (the canonical name, its
+  mirrors and the regional names) 155 s in (`CANONICAL_RESERVED_SECONDS`, 25 s
+  before it). Every probe, read, write and delete in them is bounded the same
+  way, and one that a deadline cuts short raises rather than answering: a
+  derived name whose probes were cut short is not a name with no qualified
+  instance, so it keeps its last-good record, as does every name its phase
+  did not reach. The pass then ends with `[FAIL] the derived names (NYTE,
+  confidential, Trusted) were not all reconciled: ...` or `[FAIL] the
+  canonical phase reached its deadline ...`, releases its lease and exits 1.
+  The release comes after those lines and must be over 165 s in
+  (`CLEANUP_RESERVED_SECONDS`), or 2 s after it begins if that is later
+  (`CLEANUP_MINIMUM_SECONDS`); one that is cut short leaves the lease to
+  expire (240 s).
+- A pass that a workflow, a recovery or an operator runs has neither the
+  job's order nor those three deadlines: one that fails there, or outlasts
+  its step's own timeout, can stop a rollout or a recovery with a region
+  drained. What tells the two apart is `CLOUD_RUN_EXECUTION`, which Cloud Run
+  sets in the job and nothing else does.
 - Only two failures may wait for the next pass: a read that failed (the
   groups', or the record's own before any write), and a marker that alone
   could not be rewritten. Each is a warning while the record's marker is
@@ -733,8 +757,9 @@ a verifying pass changed, is refused rather than trusted.
   (missing, malformed, too far ahead of the clock, unreadable, or for
   another set), an A record not written after its retries, no instance left
   to publish, the phase's deadline, any failure on a strict pass (below),
-  and any on a dry run. The canonical record is still reconciled, and the
-  pass ends with the line
+  and any on a dry run. The canonical record is still reconciled (unless
+  the canonical phase's own deadline cuts it short, or a drain that changed
+  stops the pass), and the pass ends with the line
   `[FAIL] the gateway membership records were not all reconciled ...`, at
   the start of a stderr line as every fatal guard's is, and exits 4
   (`MEMBERSHIP_FAILED_STATUS`) when nothing else failed. With passes two
@@ -753,10 +778,16 @@ a verifying pass changed, is refused rather than trusted.
   (Lore-Hex/quill-router#3214), so that nothing reads the record before it
   is written and nothing fails on it before something pages.
 - That alert's own text describes the guards that stop a pass before the
-  canonical names. When it fires on this line instead, the canonical names
-  were reconciled, the `reconcile: ERROR: membership` lines above it say what
-  failed, and the collector refuses the record once its marker is 15 minutes
-  old, or at once if the record was changed without its marker.
+  canonical names. When it fires on this line instead, the
+  `reconcile: ERROR: membership` lines above it say what failed, and the
+  collector refuses the record once its marker is 15 minutes old, or at once
+  if the record was changed without its marker. The canonical names were
+  reconciled if the line ends "and were reconciled as usual"; without that,
+  the canonical phase was cut short or the pass stopped before it, and the
+  lines around it say which. The same alert fires on the two lines of the
+  job's own deadlines (above): for the derived names, the NYTE, confidential
+  and Trusted names that were not reconciled keep their last-good records;
+  for the canonical phase, the canonical, mirror and regional names do.
 - A dry run reads each marker and says what it would write
   (`reconcile: DRY-RUN membership marker <name> -> <value>`) or that it is
   current; a marker it cannot read is an error.
