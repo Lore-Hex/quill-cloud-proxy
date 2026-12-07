@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -181,7 +182,28 @@ func TestAuctionGrantRunProviderFailureAndSwitchDefault(t *testing.T) {
 		t.Fatalf("WithAuctionGrant: %v", err)
 	}
 	run.markAuthorized()
-	run.recordProviderFailure(529, 3)
+	// Every attempt is counted, and the status and the answered flag describe
+	// the last one only: an attempt without a status clears the status of the
+	// attempt before it.
+	for i, step := range []struct {
+		status, wantStatus     int
+		answered, wantAnswered bool
+	}{
+		{529, 529, false, false},
+		{0, 0, false, false},
+		{503, 503, false, false},
+		{0, 0, true, true},
+		{-7, 0, false, false},
+		{529, 529, true, true},
+	} {
+		run.recordProviderAttempt(step.status, step.answered)
+		got := run.Outcome()
+		if got.ProviderAttempts != i+1 || got.ProviderRawStatus != step.wantStatus || got.ProviderAnswered != step.wantAnswered {
+			t.Fatalf("after attempt %d (%d, %t): attempts=%d status=%d answered=%t, want %d, %d, %t",
+				i+1, step.status, step.answered, got.ProviderAttempts, got.ProviderRawStatus, got.ProviderAnswered,
+				i+1, step.wantStatus, step.wantAnswered)
+		}
+	}
 	run.recordFailed(529, "provider_error")
 	run.recordFailed(500, "second_ignored")
 
@@ -192,8 +214,8 @@ func TestAuctionGrantRunProviderFailureAndSwitchDefault(t *testing.T) {
 	if got.ErrorStatus != 529 || got.ErrorType != "provider_error" {
 		t.Fatalf("error = (%d, %q), want (529, provider_error)", got.ErrorStatus, got.ErrorType)
 	}
-	if got.ProviderRawStatus != 529 || got.ProviderAttempts != 3 {
-		t.Fatalf("provider failure = (%d, %d), want (529, 3)", got.ProviderRawStatus, got.ProviderAttempts)
+	if got.ProviderRawStatus != 529 || !got.ProviderAnswered || got.ProviderAttempts != 6 {
+		t.Fatalf("a terminal record changed the attempt record: %#v", got)
 	}
 	if got.DuplicateTerminals != 1 {
 		t.Fatalf("DuplicateTerminals = %d, want 1", got.DuplicateTerminals)
@@ -583,8 +605,15 @@ func TestAuctionGrantT9SpendLeaseOtherAuthorizesAndControlPlaneMethods(t *testin
 		if err != nil {
 			t.Fatalf("AuthorizeWithRoute: %v", err)
 		}
-		if client.AsyncSettlementNegotiated(auth) {
-			t.Fatal("AsyncSettlementNegotiated must be false for a grant authorization")
+		forbidden := func(name string, err error) {
+			t.Helper()
+			if err == nil {
+				t.Fatalf("%s must fail under a grant", name)
+			}
+			var cpErr *ControlPlaneError
+			if !errors.As(err, &cpErr) || cpErr.StatusCode != http.StatusServiceUnavailable || cpErr.Type != "pool_grant_control_plane_forbidden" {
+				t.Fatalf("%s err = %T (%v), want 503 pool_grant_control_plane_forbidden", name, err, err)
+			}
 		}
 		if _, err := client.FreezeSettle(context.Background(), auth, Usage{InputTokens: 1, OutputTokens: 1}); !errors.Is(err, errAuctionGrantNoControlPlane) {
 			t.Fatalf("FreezeSettle err = %v, want %v", err, errAuctionGrantNoControlPlane)
@@ -598,28 +627,32 @@ func TestAuctionGrantT9SpendLeaseOtherAuthorizesAndControlPlaneMethods(t *testin
 		if _, err := client.Disposition(context.Background(), auth); !errors.Is(err, errAuctionGrantNoControlPlane) {
 			t.Fatalf("Disposition err = %v, want %v", err, errAuctionGrantNoControlPlane)
 		}
-		client.ReportFALPrimary402(ctx, auth, auth.EndpointID, "primary:"+string(make([]byte, 64)))
-		if _, err := client.ValidateKeyInfo(ctx, "b", "chat.completions"); err == nil {
-			t.Fatal("ValidateKeyInfo must fail under a grant")
+		// The primary-key report has no guard of its own. It returns before
+		// any call because a local authorization has neither a pinned
+		// control-plane endpoint nor an authorization id; both are pinned here
+		// so that giving a grant authorization either one fails this test.
+		if auth.pinnedControlPlaneEndpoint() != -1 || auth.AuthorizationID != "" {
+			t.Fatalf("a grant authorization must have no pinned endpoint and no authorization id: (%d, %q)",
+				auth.pinnedControlPlaneEndpoint(), auth.AuthorizationID)
 		}
-		if err := client.ValidateKey(ctx, "b", "chat.completions"); err == nil {
-			t.Fatal("ValidateKey must fail under a grant")
-		}
-		if _, err := client.BindCallerSafety(ctx, "b", "chat.completions", "digest", &qtypes.OpenAIChatRequest{Model: grant.Model}); err == nil {
-			t.Fatal("BindCallerSafety must fail under a grant")
-		}
-		if _, _, err := client.KeyInfo(ctx, "b"); err == nil {
-			t.Fatal("KeyInfo must fail under a grant")
-		}
-		if _, _, err := client.FetchImage(ctx, "https://example.com/a.png"); err == nil {
-			t.Fatal("FetchImage must fail under a grant")
-		}
-		if _, err := client.PublicModels(ctx); err == nil {
-			t.Fatal("PublicModels must fail under a grant")
-		}
-		if _, _, err := client.ReserveSpendLeaseAdmission(ctx, &SpendLeaseAdmissionPlan{}, &qtypes.OpenAIChatRequest{Model: grant.Model}); err == nil {
-			t.Fatal("ReserveSpendLeaseAdmission must fail under a grant")
-		}
+		client.ReportFALPrimary402(ctx, auth, auth.EndpointID, "primary:"+strings.Repeat("a", 64))
+		_, err = client.ValidateKeyInfo(ctx, "b", "chat.completions")
+		forbidden("ValidateKeyInfo", err)
+		forbidden("ValidateKey", client.ValidateKey(ctx, "b", "chat.completions"))
+		_, err = client.BindCallerSafety(ctx, "b", "chat.completions", "digest", &qtypes.OpenAIChatRequest{Model: grant.Model})
+		forbidden("BindCallerSafety", err)
+		_, _, err = client.KeyInfo(ctx, "b")
+		forbidden("KeyInfo", err)
+		_, _, err = client.FetchImage(ctx, "https://example.com/a.png")
+		forbidden("FetchImage", err)
+		_, err = client.PublicModels(ctx)
+		forbidden("PublicModels", err)
+		_, err = client.PublicModelsWithEndpoints(ctx)
+		forbidden("PublicModelsWithEndpoints", err)
+		// The plan is empty on purpose: without the guard this call fails for
+		// another reason, which the forbidden check tells apart.
+		_, _, err = client.ReserveSpendLeaseAdmission(ctx, &SpendLeaseAdmissionPlan{}, &qtypes.OpenAIChatRequest{Model: grant.Model})
+		forbidden("ReserveSpendLeaseAdmission", err)
 		cp.assertZeroCalls(t)
 	})
 }

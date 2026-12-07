@@ -29,14 +29,32 @@ type AuctionGrant struct {
 
 // AuctionGrantOutcome is a snapshot of one granted item's execution record.
 type AuctionGrantOutcome struct {
-	Authorized         bool
-	Settled            bool
-	Failed             bool
-	Usage              Usage
-	ErrorStatus        int
-	ErrorType          string
+	Authorized bool
+	Settled    bool
+	Failed     bool
+	// Usage is the usage Settle was given, without its ShadowObservation:
+	// that is bookkeeping for the control plane's shadow comparison, which a
+	// granted item takes no part in.
+	Usage       Usage
+	ErrorStatus int
+	ErrorType   string
+	// ProviderAttempts counts the invocations of the provider's adapter made
+	// for this item, whatever became of the item afterwards. An invocation
+	// that ended in an error the gateway raised itself (marked local, or a
+	// fault in the request's own input) is not counted. An adapter that
+	// refuses a request before sending it without marking the error so is
+	// counted: the gateway cannot tell that from a failed send.
+	ProviderAttempts int
+	// ProviderRawStatus and ProviderAnswered describe the last counted
+	// invocation only. ProviderRawStatus is the HTTP status its error
+	// carried, and 0 when it succeeded or failed without one (a connection
+	// failure, a time limit, a response that broke off). ProviderAnswered
+	// says the provider answered it with a success status line or with
+	// output, whatever became of that response afterwards. Both are kept
+	// apart from ErrorStatus, which is what the buyer was answered, and a
+	// cancellation after the invocation leaves them as they were.
 	ProviderRawStatus  int
-	ProviderAttempts   int
+	ProviderAnswered   bool
 	DuplicateTerminals int
 }
 
@@ -53,6 +71,7 @@ type AuctionGrantRun struct {
 	errorStatus        int
 	errorType          string
 	providerRawStatus  int
+	providerAnswered   bool
 	providerAttempts   int
 	duplicateTerminals int
 }
@@ -137,6 +156,7 @@ func (r *AuctionGrantRun) Outcome() AuctionGrantOutcome {
 		ErrorStatus:        r.errorStatus,
 		ErrorType:          r.errorType,
 		ProviderRawStatus:  r.providerRawStatus,
+		ProviderAnswered:   r.providerAnswered,
 		ProviderAttempts:   r.providerAttempts,
 		DuplicateTerminals: r.duplicateTerminals,
 	}
@@ -197,15 +217,12 @@ func (r *AuctionGrantRun) recordFailed(status int, errorType string) {
 	r.errorType = errorType
 }
 
-func (r *AuctionGrantRun) recordProviderFailure(rawStatus, attempts int) {
+func (r *AuctionGrantRun) recordProviderAttempt(rawStatus int, answered bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if rawStatus > 0 {
-		r.providerRawStatus = rawStatus
-	}
-	if attempts > 0 {
-		r.providerAttempts = attempts
-	}
+	r.providerAttempts++
+	r.providerRawStatus = max(rawStatus, 0)
+	r.providerAnswered = answered
 }
 
 // ConfigureAuctionGrants controls whether this client may issue local
@@ -224,14 +241,17 @@ func (a *Authorization) AuctionGranted() bool {
 	return a != nil && a.auctionRun != nil
 }
 
-// RecordAuctionProviderFailure records numeric-only overload evidence from a
-// failed provider attempt on an auction grant authorization. No error text is
-// accepted or retained. It is a no-op for nil or non-grant authorizations.
-func (a *Authorization) RecordAuctionProviderFailure(rawStatus, attempts int) {
+// RecordAuctionProviderAttempt records one invocation of the provider's
+// adapter on an auction grant authorization: it counts the attempt and
+// replaces what is kept of the one before it with this one's HTTP status (0
+// for none) and whether the provider answered. A number and a flag only: no
+// error text is accepted or retained. It is a no-op for nil or non-grant
+// authorizations.
+func (a *Authorization) RecordAuctionProviderAttempt(rawStatus int, answered bool) {
 	if a == nil || a.auctionRun == nil {
 		return
 	}
-	a.auctionRun.recordProviderFailure(rawStatus, attempts)
+	a.auctionRun.recordProviderAttempt(rawStatus, answered)
 }
 
 var errAuctionGrantNoControlPlane = errors.New("trustedrouter: pool grant authorization cannot be sent to the control plane")

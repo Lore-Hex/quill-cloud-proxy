@@ -34,34 +34,8 @@ func auctionGrantReferences(t *testing.T, names ...string) []auctionGrantReferen
 	for _, name := range names {
 		wanted[name] = true
 	}
-	const moduleRoot = "../.."
 	var found []auctionGrantReference
-	files := 0
-	fset := token.NewFileSet()
-	err := filepath.WalkDir(moduleRoot, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			name := entry.Name()
-			if path != moduleRoot && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		parsed, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
-		files++
-		relative, err := filepath.Rel(moduleRoot, path)
-		if err != nil {
-			return err
-		}
-		relative = filepath.ToSlash(relative)
+	forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
 		record := func(node ast.Node, function string) {
 			ast.Inspect(node, func(inner ast.Node) bool {
 				switch value := inner.(type) {
@@ -94,6 +68,43 @@ func auctionGrantReferences(t *testing.T, names ...string) []auctionGrantReferen
 			}
 			record(function, function.Name.Name)
 		}
+	})
+	sort.Slice(found, func(i, j int) bool { return found[i].String() < found[j].String() })
+	return found
+}
+
+// forEachAuctionSourceFile parses every non-test Go file of the module,
+// whatever its build constraints, and hands each to visit with its path
+// relative to the module root.
+func forEachAuctionSourceFile(t *testing.T, visit func(relative string, parsed *ast.File)) {
+	t.Helper()
+	const moduleRoot = "../.."
+	files := 0
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(moduleRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			name := entry.Name()
+			if path != moduleRoot && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		parsed, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		files++
+		relative, err := filepath.Rel(moduleRoot, path)
+		if err != nil {
+			return err
+		}
+		visit(filepath.ToSlash(relative), parsed)
 		return nil
 	})
 	if err != nil {
@@ -103,8 +114,6 @@ func auctionGrantReferences(t *testing.T, names ...string) []auctionGrantReferen
 	if files < 100 {
 		t.Fatalf("read only %d non-test Go files under %s", files, moduleRoot)
 	}
-	sort.Slice(found, func(i, j int) bool { return found[i].String() < found[j].String() })
-	return found
 }
 
 // With the measured switch off, the binary behaves as it did before auction
@@ -225,5 +234,92 @@ func TestAuctionGrantSwitchIsOneFalseConstantHandedToTheClientOnce(t *testing.T)
 	}
 	if calls != 1 {
 		t.Fatalf("main calls ConfigureAuctionGrants %d times, want once", calls)
+	}
+}
+
+// A granted authorization exists only if authorizeAuctionGrant made it, and a
+// run exists only if WithAuctionGrant made it: those two functions hold every
+// check. This test pins both from the source. The authorization's auctionRun
+// member is set in one place (a composite literal there; no assignment, no
+// address taken anywhere), and an AuctionGrantRun is made in one place (every
+// other mention of the type is the pointer type or the declaration itself).
+func TestAuctionGrantRunAndAuthorizationAreEachMadeInOnePlace(t *testing.T) {
+	const grantFile = "internal/trustedrouter/auction_grant.go"
+	var got []string
+	forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
+		for _, declaration := range parsed.Decls {
+			function := "package level"
+			if decl, ok := declaration.(*ast.FuncDecl); ok {
+				function = decl.Name.Name
+			}
+			var stack []ast.Node
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if node == nil {
+					stack = stack[:len(stack)-1]
+					return true
+				}
+				stack = append(stack, node)
+				parent := func(depth int) ast.Node {
+					if len(stack) <= depth {
+						return nil
+					}
+					return stack[len(stack)-1-depth]
+				}
+				note := func(what string) {
+					got = append(got, what+" in "+relative+" ("+function+")")
+				}
+				switch value := node.(type) {
+				case *ast.KeyValueExpr:
+					if key, ok := value.Key.(*ast.Ident); ok && key.Name == "auctionRun" {
+						note("auctionRun set in a composite literal")
+					}
+				case *ast.AssignStmt:
+					for _, target := range value.Lhs {
+						if selector, ok := target.(*ast.SelectorExpr); ok && selector.Sel.Name == "auctionRun" {
+							note("auctionRun assigned")
+						}
+					}
+				case *ast.UnaryExpr:
+					if selector, ok := value.X.(*ast.SelectorExpr); ok && value.Op == token.AND && selector.Sel.Name == "auctionRun" {
+						note("address of auctionRun taken")
+					}
+				case *ast.Ident:
+					if value.Name != "AuctionGrantRun" {
+						return true
+					}
+					// The mention itself, or the qualified name it is the
+					// last part of in another package.
+					use, depth := ast.Node(value), 1
+					if selector, ok := parent(1).(*ast.SelectorExpr); ok && selector.Sel == value {
+						use, depth = selector, 2
+					}
+					switch around := parent(depth).(type) {
+					case *ast.StarExpr:
+						// The pointer type: a parameter, a result, a member.
+					case *ast.TypeSpec:
+						if around.Name != value {
+							note("AuctionGrantRun used as a value type")
+						}
+					case *ast.CompositeLit:
+						if around.Type == use {
+							note("AuctionGrantRun made")
+						} else {
+							note("AuctionGrantRun used as a value")
+						}
+					default:
+						note("AuctionGrantRun used as a value")
+					}
+				}
+				return true
+			})
+		}
+	})
+	sort.Strings(got)
+	want := []string{
+		"AuctionGrantRun made in " + grantFile + " (WithAuctionGrant)",
+		"auctionRun set in a composite literal in " + grantFile + " (authorizeAuctionGrant)",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("where a run and a granted authorization are made:\n got %v\nwant %v", got, want)
 	}
 }

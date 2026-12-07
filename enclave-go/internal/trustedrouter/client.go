@@ -726,7 +726,7 @@ func (a *Authorization) pinControlPlaneEndpoint(endpoint int) {
 // authorization. Never replay the paid request or move the report across ledgers.
 func (c *Client) ReportFALPrimary402(ctx context.Context, auth *Authorization, endpointID, decision string) {
 	gen, ok := strings.CutPrefix(decision, "primary:")
-	if c == nil || auth == nil || auth.auctionRun != nil || !ok || len(gen) != 64 || auth.pinnedControlPlaneEndpoint() < 0 ||
+	if c == nil || !ok || len(gen) != 64 || auth.pinnedControlPlaneEndpoint() < 0 ||
 		auth.AuthorizationID == "" || endpointID == "" || auth.ManagedKeyGeneration("fal", "Credits") != decision {
 		return
 	}

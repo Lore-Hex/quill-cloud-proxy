@@ -125,17 +125,7 @@ func invokeProviderStream(
 	phases := requesttiming.FromContext(ctx)
 	requestID := authorizationRequestID(authorization)
 	var lastErr error
-	providerAttempts := 0
 	finishFailure := func(err error) {
-		if providerAttempts > 0 && authorization.AuctionGranted() {
-			rawStatus := 0
-			if !upstreamerror.IsLocal(err) {
-				if status, ok := upstreamerror.Status(err); ok {
-					rawStatus = status
-				}
-			}
-			authorization.RecordAuctionProviderFailure(rawStatus, providerAttempts)
-		}
 		selectedRoute.SetFailure(err)
 		_ = pw.CloseWithError(err)
 	}
@@ -267,8 +257,12 @@ func invokeProviderStream(
 			candidateWriter.invocation = phases.InvokeStart()
 			redactedCtx, redactError := upstreamerror.WithCredentialRedaction(attemptCtx, option.ProviderAPIKey)
 			authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
-			providerAttempts++
 			err = redactError(br.InvokeStreaming(redactedCtx, req, anthropicReq, candidateWriter, option))
+			if authorization.AuctionGranted() {
+				if counted, rawStatus := auctionProviderAttempt(err); counted {
+					authorization.RecordAuctionProviderAttempt(rawStatus, candidateWriter.Accepted())
+				}
+			}
 			phases.InvokeComplete(candidateWriter.invocation)
 			if candidateWriter.shadow != nil {
 				candidateWriter.shadow.ProviderEnd(err == nil)
