@@ -1341,12 +1341,13 @@ func directChatCompletionsPath(provider string) string {
 	return "/chat/completions"
 }
 
-func bootstrapDirectProviderAllowed(provider string) bool {
-	_, ok := directproviders.Lookup(provider)
-	return ok
-}
-
 func directModelID(provider, model, upstreamModel string) string {
+	if provider == "perceptron-inc" {
+		if upstreamModel == "perceptron-mk1.5" {
+			return upstreamModel
+		}
+		return ""
+	}
 	if provider == "tencent" {
 		// TokenHub's /models IDs (including namespaced/custom endpoints) are
 		// opaque. Only use the authorized endpoint_model_id, never an alias.

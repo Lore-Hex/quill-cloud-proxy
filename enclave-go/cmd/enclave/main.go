@@ -307,7 +307,8 @@ func main() {
 		"tinfoil": boot.TinfoilAPIKey,
 	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient)
 	transcriptionProviderGateway = transcription.New(llm.NewProviderHTTPClient(), map[string]string{
-		"openai": boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
+		"deepinfra": boot.DeepInfraAPIKey,
+		"openai":    boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
 		"privatemode": boot.ProviderAPIKeys["privatemode"],
 	}, llm.TinfoilAttestedHTTPClient).WithPrivatemodeAttestation(llm.PrivatemodeAttestedHTTPClient)
 	trGateway := trustedrouter.NewFromBootstrap(boot)

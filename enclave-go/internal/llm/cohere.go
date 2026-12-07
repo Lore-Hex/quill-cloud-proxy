@@ -14,13 +14,13 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-// Cohere is NOT OpenAI-shaped. Its embeddings API is POST /v2/embed with
+// Cohere's native embeddings API is POST /v2/embed with
 // {model, texts, input_type, embedding_types} and returns
 // {embeddings:{float:[[...]]}, meta:{billed_units:{input_tokens}}}. We adapt
-// that to the OpenAI embeddings envelope. Cohere chat (command-*) is a
-// different non-OpenAI shape and is not wired. Text rerank is implemented
-// separately in multi_rerank.go.
+// that to the OpenAI embeddings envelope. Chat uses the same origin's
+// compatibility endpoint; text rerank still uses the native API.
 const cohereBaseURL = "https://api.cohere.com/v2"
+const cohereChatBaseURL = "https://api.cohere.com/compatibility/v1"
 
 type cohereClient struct {
 	apiKey  string
@@ -56,8 +56,6 @@ func newCohere(apiKey string) *cohereClient {
 	}
 }
 
-// InvokeStreaming satisfies the Client interface so cohere can sit in the
-// multi dispatcher, but chat is not served.
 func (c *cohereClient) InvokeStreaming(
 	ctx context.Context,
 	req *qtypes.OpenAIChatRequest,
@@ -65,7 +63,16 @@ func (c *cohereClient) InvokeStreaming(
 	out io.Writer,
 	options ...InvokeOptions,
 ) error {
-	return fmt.Errorf("llm/cohere: chat not supported (embeddings only)")
+	option := firstOptions(options)
+	// The ZDR agreement covers the managed organization, not arbitrary keys.
+	if option.ProviderAPIKey != "" || strings.EqualFold(option.UsageType, "BYOK") {
+		return fmt.Errorf("llm/cohere: BYOK chat not supported")
+	}
+	if c == nil || req == nil || !strings.HasPrefix(option.UpstreamModel, "command-") {
+		return fmt.Errorf("llm/cohere: missing authorized Command model")
+	}
+	return invokeOpenAICompatibleStreamingWithClient(ctx, c.httpc, "cohere",
+		cohereChatBaseURL, c.apiKey, req, body, out, option.UpstreamModel, option.ProviderCacheScope)
 }
 
 func (c *cohereClient) InvokeEmbedding(
