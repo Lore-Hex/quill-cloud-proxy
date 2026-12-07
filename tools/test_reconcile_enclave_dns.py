@@ -7318,7 +7318,7 @@ class StayingTests(unittest.TestCase):
         # fail the pass, the line the alert reads, as the next pass's first
         # round would. Nothing after the floor is written.
         result, _attested = self.derived_pass(lambda: self.rows("central", "west", "retired"), listings=4)
-        self.assertEqual(result.code, "[FAIL] only 1 healthy (< MIN_HEALTHY=2); refusing to shrink DNS — "
+        self.assertEqual(result.code, "[FAIL] only 1 healthy (< MIN_HEALTHY=2); refusing to shrink DNS \u2014 "
                                       "leaving last-good record in place", result.log)
         for record in self.DERIVED_RECORDS:
             self.assertEqual(result.writes[record], [CENTRAL], record)
