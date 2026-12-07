@@ -729,9 +729,9 @@ a verifying pass changed, is refused rather than trusted.
   derived name whose probes were cut short is not a name with no qualified
   instance, so it keeps its last-good record, as does every name its phase
   did not reach. The regional names' probes end ten seconds before the
-  canonical phase does (`CANONICAL_WRITES_SECONDS`), so an instance that hangs
-  keeps its own region's name as it was, and the other regions' are written.
-  The pass then ends with `[FAIL] the derived names (NYTE,
+  canonical phase does (`CANONICAL_WRITES_SECONDS`): a region whose probes are
+  not all in by then keeps its name, and the others have that long to be
+  written. The pass then ends with `[FAIL] the derived names (NYTE,
   confidential, Trusted) were not all reconciled: ...` or `[FAIL] the
   canonical phase reached its deadline ...`, releases its lease and exits 1.
   The release comes after those lines and must be over 165 s in

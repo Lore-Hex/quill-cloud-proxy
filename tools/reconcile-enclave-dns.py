@@ -3082,9 +3082,9 @@ def canonical_deadline(started: float | None) -> float | None:
 def canonical_probes_deadline(started: float | None) -> float | None:
     """When the probes of the canonical phase, the regional names' and those
     of the balancer's check, must have ended (balancer._monotonic):
-    CANONICAL_WRITES_SECONDS before canonical_deadline, so that a probe that
-    hangs costs its own region's name, and the other regions' are still
-    written. None in any pass but the scheduled job's."""
+    CANONICAL_WRITES_SECONDS before canonical_deadline. A region whose probes
+    are not all in by then keeps its name, and the others have that long to
+    be written. None in any pass but the scheduled job's."""
     ends = canonical_deadline(started)
     return None if ends is None else ends - CANONICAL_WRITES_SECONDS
 
