@@ -800,9 +800,7 @@ func serveOneRequest(
 		}
 		logAccept()
 		status, responseBytes := statsConn.Snapshot()
-		if !trustedrouter.HasAuctionGrant(ctx) {
-			requestIdentity.resolveFailure(ctx, trGateway, requestBearer, requestRoute, status)
-		}
+		requestIdentity.resolveFailure(ctx, trGateway, requestBearer, requestRoute, status)
 		if billingRemembered {
 			trGateway.BillingBackoff().SetCredentialID(billingKey, requestLogID, requestIdentity.credentialID)
 		}
@@ -965,7 +963,7 @@ func serveOneRequest(
 	confidential := trustedrouter.ConfidentialOnly(ctx)
 	var credentialErr error
 	credentialChecked := false
-	if trGateway.Enabled() && bearer != "" && !trustedrouter.HasAuctionGrant(ctx) && billingBackoffRoute(method, routePath) &&
+	if trGateway.Enabled() && bearer != "" && billingBackoffRoute(method, routePath) &&
 		(!confidential || validatePrivacyHostRequest(ctx, method, routePath, body, trGateway) == nil) {
 		credentialErr = trGateway.CheckCredential(ctx, bearer)
 		credentialChecked = true
@@ -1575,7 +1573,7 @@ func serveOneRequest(
 		// routing policy was last authorized for has an open circuit.
 		routeMemoryKey = providerRouteMemoryKey(ctx, bearer, routeType, &req)
 		routeDemand = providerRouteDemandFor(&req)
-		if !trustedrouter.HasAuctionGrant(ctx) && providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, routeType, req.Model, requestLogID) {
+		if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, routeType, req.Model, requestLogID) {
 			return
 		}
 		if !strictRequest {
@@ -1645,9 +1643,7 @@ func serveOneRequest(
 			writeError(conn, 502, "BYOK provider key unavailable")
 			return
 		}
-		if !trustedrouter.HasAuctionGrant(ctx) {
-			providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
-		}
+		providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
 		if len(invokeOptions) > 0 && invokeOptions[0].Model != "" {
 			req.Model = invokeOptions[0].Model
 		} else {
@@ -2734,7 +2730,7 @@ func serveStreaming(
 		if !trGateway.AsyncSettlementNegotiated(authorization) {
 			terminalSettlement = nil
 		}
-		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesUpstreamIdentity(authorization), terminalSettlement); writeErr == nil {
+		if writeErr := writeStreamingProviderErrorAs(statsW, routeType, requestID, responseModel, err, streamErrorVisibility(authorization), terminalSettlement); writeErr == nil {
 			// An explicit terminal SSE failure is a complete HTTP message,
 			// not a truncated successful stream. Preserve chunk framing only
 			// when the error and terminal event were both delivered.
@@ -2872,7 +2868,7 @@ func serveMessages(
 	if trEnabled {
 		routeMemoryKey := providerRouteMemoryKey(ctx, bearer, "messages", req)
 		routeDemand := providerRouteDemandFor(req)
-		if !trustedrouter.HasAuctionGrant(ctx) && providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, "messages", req.Model, requestLogID) {
+		if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, "messages", req.Model, requestLogID) {
 			return
 		}
 		authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
@@ -2886,9 +2882,7 @@ func serveMessages(
 			writeAnthropicError(conn, 502, "BYOK provider key unavailable")
 			return
 		}
-		if !trustedrouter.HasAuctionGrant(ctx) {
-			providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
-		}
+		providerCircuits.RememberRoutes(routeMemoryKey, routeDemand, invokeOptions, providerCircuitTenant(authorization))
 		if len(invokeOptions) > 0 && invokeOptions[0].Model != "" {
 			req.Model = invokeOptions[0].Model
 		} else {
@@ -3071,7 +3065,7 @@ func serveMessages(
 		if trEnabled && !settledBeforeTerminal {
 			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesUpstreamIdentity(authorization)); writeErr == nil {
+		if writeErr := writeStreamingProviderErrorAs(statsW, "messages", messageID, responseModel, err, streamErrorVisibility(authorization), nil); writeErr == nil {
 			_ = chunkW.Complete()
 		}
 		return

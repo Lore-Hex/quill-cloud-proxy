@@ -1355,6 +1355,10 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 		// code and parameter along with its raw body.
 		d.Type, d.Code, d.Param = "provider_error", nil, nil
 	}
+	if grantHidden {
+		// The provider's own error code and parameter name go too.
+		d.Code, d.Param = nil, nil
+	}
 	body := map[string]any{"message": d.Message, "type": d.Type, "code": d.Code, "param": d.Param, "source": source, "status": d.Status}
 	if !hidden && !funding && !grantHidden && d.Raw != "" {
 		provider := ""

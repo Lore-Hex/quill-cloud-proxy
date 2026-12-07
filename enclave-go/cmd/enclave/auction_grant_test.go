@@ -237,7 +237,8 @@ func TestAuctionGrantT1ExecuteGrantedAllEndpointsAndRevealModes(t *testing.T) {
 
 				if !outcome.Authorized || !outcome.Settled || outcome.Failed ||
 					outcome.DuplicateTerminals != 0 || outcome.ProviderRawStatus != 0 ||
-					outcome.ProviderAttempts != 1 || !outcome.ProviderAnswered {
+					outcome.ProviderAttempts != 1 || !outcome.ProviderAnswered ||
+					outcome.ProviderFailed || outcome.ProviderInterrupted {
 					t.Fatalf("unexpected outcome: %#v", outcome)
 				}
 				if outcome.Usage.InputTokens != 19 || outcome.Usage.OutputTokens != 23 {
@@ -443,7 +444,7 @@ func TestAuctionGrantT6ProviderErrorsOverloadEvidenceAndRedaction(t *testing.T) 
 			if !outcome.Authorized || outcome.Settled || !outcome.Failed ||
 				outcome.ErrorStatus != tc.wantErrStatus || outcome.ErrorType != tc.wantErrType ||
 				outcome.ProviderRawStatus != tc.rawStatus || outcome.ProviderAttempts != tc.wantAttempts ||
-				outcome.ProviderAnswered || outcome.DuplicateTerminals != 0 {
+				outcome.ProviderAnswered || !outcome.ProviderFailed || outcome.ProviderInterrupted || outcome.DuplicateTerminals != 0 {
 				t.Fatalf("unexpected outcome: %#v", outcome)
 			}
 			for _, secret := range []string{grant.Provider, grant.EndpointID, "chutes_req_secret_42", "sensitive prompt text", "out of funds"} {
@@ -478,7 +479,7 @@ func TestAuctionGrantT6ProviderErrorsOverloadEvidenceAndRedaction(t *testing.T) 
 		if !outcome.Authorized || outcome.Settled || !outcome.Failed ||
 			outcome.ErrorStatus != http.StatusBadGateway || outcome.ErrorType != "provider_error" ||
 			outcome.ProviderRawStatus != 0 || outcome.ProviderAttempts != 3 ||
-			outcome.ProviderAnswered || outcome.DuplicateTerminals != 0 {
+			outcome.ProviderAnswered || !outcome.ProviderFailed || outcome.ProviderInterrupted || outcome.DuplicateTerminals != 0 {
 			t.Fatalf("unexpected outcome: %#v", outcome)
 		}
 		for _, secret := range []string{grant.Provider, grant.EndpointID, "10.20.30.40", "connection refused"} {

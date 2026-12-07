@@ -20,12 +20,15 @@ import (
 )
 
 // auctionStep is one scripted invocation of the provider's adapter: whether
-// it first reports the provider's success status line, and what it does then
-// (return err, wait for the context to end, or answer in full).
+// it first reports the provider's success status line, whether it then writes
+// the start of an answer, and what it does after that (return err, wait for
+// the context to end, end without output, or answer in full).
 type auctionStep struct {
-	open  bool
-	err   error
-	block bool
+	open    bool
+	partial bool
+	err     error
+	block   bool
+	empty   bool
 }
 
 // auctionScriptedLLM plays its steps in order and repeats the last one.
@@ -50,12 +53,23 @@ func (f *auctionScriptedLLM) InvokeStreaming(
 	if step.open {
 		upstreamerror.Open(out)
 	}
+	if step.partial {
+		if _, err := io.WriteString(out,
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_upstream_secret\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"upstream-internal\",\"stop_reason\":null,\"usage\":{\"input_tokens\":19,\"output_tokens\":0}}}\n\n"+
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+		); err != nil {
+			return err
+		}
+	}
 	if step.block {
 		<-ctx.Done()
 		return ctx.Err()
 	}
 	if step.err != nil {
 		return step.err
+	}
+	if step.empty {
+		return nil
 	}
 	return f.success.InvokeStreaming(ctx, req, anthropicReq, out, options...)
 }
@@ -81,34 +95,47 @@ func auctionProviderStatus(status int) error {
 const auctionEvidenceChatBody = `{"model":"grade/a","stream":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":32}`
 
 func TestAuctionGrantProviderAttemptClassifier(t *testing.T) {
+	type attempt = trustedrouter.AuctionProviderAttempt
 	for _, tc := range []struct {
 		name        string
 		err         error
+		output      int
+		cancelled   bool
 		wantCounted bool
-		wantStatus  int
+		want        attempt
 	}{
-		{"success", nil, true, 0},
-		{"provider status", auctionProviderStatus(503), true, 503},
-		{"provider status wrapped", fmt.Errorf("attempt: %w", auctionProviderStatus(404)), true, 404},
-		{"status in the text only", errors.New("llm/chutes: http 529: overloaded"), true, 529},
-		{"no status", errors.New("dial tcp: connection refused"), true, 0},
-		{"deadline", context.DeadlineExceeded, true, 0},
-		{"marked local with a status", &upstreamerror.Local{Err: auctionProviderStatus(503)}, false, 0},
-		{"marked local, wrapped", fmt.Errorf("attempt: %w", &upstreamerror.Local{Err: errors.New("no credential")}), false, 0},
-		{"fault in the request with a status", &auctionClientInputError{err: auctionProviderStatus(503)}, false, 0},
-		{"fault in the request, status in the text", &auctionClientInputError{err: errors.New("llm/image: http 503: fetch refused")}, false, 0},
+		{"success", nil, 12, false, true, attempt{Answered: true}},
+		{"success as its context ended", nil, 12, true, true, attempt{Answered: true, Cancelled: true}},
+		{"a clean end without output as its context ended", nil, 0, true, true, attempt{Cancelled: true}},
+		{"provider status as its context ended", auctionProviderStatus(503), 0, true, true, attempt{Cancelled: true}},
+		{"a clean end without output", nil, 0, false, true, attempt{Failed: true}},
+		{"provider status", auctionProviderStatus(503), 0, false, true, attempt{RawStatus: 503, Failed: true}},
+		{"provider status wrapped", fmt.Errorf("attempt: %w", auctionProviderStatus(404)), 0, false, true, attempt{RawStatus: 404, Failed: true}},
+		{"status in the text only", errors.New("llm/chutes: http 529: overloaded"), 0, false, true, attempt{RawStatus: 529, Failed: true}},
+		{"no status", errors.New("dial tcp: connection refused"), 0, false, true, attempt{Failed: true}},
+		{"broke off after output", errors.New("unexpected EOF"), 7, false, true, attempt{Answered: true, Failed: true}},
+		{"cut short during the answer", context.DeadlineExceeded, 7, true, true, attempt{Answered: true, Cancelled: true}},
+		{"cut short before any output", context.Canceled, 0, true, true, attempt{Cancelled: true}},
+		{"its own time limit, context live", context.DeadlineExceeded, 0, false, true, attempt{Failed: true}},
+		{"the gateway closed its own end", io.ErrClosedPipe, 7, false, true, attempt{Answered: true}},
+		{"the gateway closed its own end, wrapped", fmt.Errorf("write: %w", io.ErrClosedPipe), 0, true, true, attempt{Cancelled: true}},
+		{"marked local with a status", &upstreamerror.Local{Err: auctionProviderStatus(503)}, 0, false, false, attempt{}},
+		{"marked local, wrapped", fmt.Errorf("attempt: %w", &upstreamerror.Local{Err: errors.New("no credential")}), 0, false, false, attempt{}},
+		{"fault in the request with a status", &auctionClientInputError{err: auctionProviderStatus(503)}, 0, false, false, attempt{}},
+		{"fault in the request, status in the text", &auctionClientInputError{err: errors.New("llm/image: http 503: fetch refused")}, 5, true, false, attempt{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			counted, status := auctionProviderAttempt(tc.err)
-			if counted != tc.wantCounted || status != tc.wantStatus {
-				t.Fatalf("auctionProviderAttempt = (%t, %d), want (%t, %d)", counted, status, tc.wantCounted, tc.wantStatus)
+			counted, got := auctionProviderAttempt(tc.err, tc.output, tc.cancelled)
+			if counted != tc.wantCounted || got != tc.want {
+				t.Fatalf("auctionProviderAttempt = (%t, %+v), want (%t, %+v)", counted, got, tc.wantCounted, tc.want)
 			}
 		})
 	}
 }
 
 // The record describes the last attempt on the provider: its status when its
-// error carried one, and whether the provider had answered it.
+// error carried one, whether its output had begun, and whether it failed. A
+// success status line without output is not an answer.
 func TestAuctionGrantEvidenceDescribesTheLastAttempt(t *testing.T) {
 	stubTransientRetrySleep(t)
 	lookupHash := trustedrouter.LookupHash("buyer-secret-bearer")
@@ -120,15 +147,18 @@ func TestAuctionGrantEvidenceDescribesTheLastAttempt(t *testing.T) {
 		wantSettled  bool
 		wantStatus   int
 		wantAnswered bool
+		wantFailed   bool
 	}{
-		{"a status, then connection failures", []auctionStep{{err: auctionProviderStatus(503)}, {err: reset}}, 3, false, 0, false},
-		{"a status, then an answer", []auctionStep{{err: auctionProviderStatus(503)}, {}}, 2, true, 0, true},
-		{"a connection failure, then statuses", []auctionStep{{err: reset}, {err: auctionProviderStatus(429)}}, 3, false, 429, false},
-		{"answered, then the response broke off", []auctionStep{{open: true, err: errors.New("unexpected EOF")}}, 3, false, 0, true},
-		{"answered, then a status inside the response", []auctionStep{{open: true, err: auctionProviderStatus(500)}}, 3, false, 500, true},
-		{"refused as invalid", []auctionStep{{err: auctionProviderStatus(400)}}, 1, false, 400, false},
-		{"not found", []auctionStep{{err: auctionProviderStatus(404)}}, 1, false, 404, false},
-		{"one answer", []auctionStep{{}}, 1, true, 0, true},
+		{"a status, then connection failures", []auctionStep{{err: auctionProviderStatus(503)}, {err: reset}}, 3, false, 0, false, true},
+		{"a status, then an answer", []auctionStep{{err: auctionProviderStatus(503)}, {}}, 2, true, 0, true, false},
+		{"a connection failure, then statuses", []auctionStep{{err: reset}, {err: auctionProviderStatus(429)}}, 3, false, 429, false, true},
+		{"a success status line, then the response broke off", []auctionStep{{open: true, err: errors.New("unexpected EOF")}}, 3, false, 0, false, true},
+		{"a success status line, then a status inside the response", []auctionStep{{open: true, err: auctionProviderStatus(500)}}, 3, false, 500, false, true},
+		{"a success status line, then nothing", []auctionStep{{open: true, empty: true}}, 3, false, 0, false, true},
+		{"output began, then the response broke off", []auctionStep{{open: true, partial: true, err: errors.New("unexpected EOF")}}, 1, false, 0, true, true},
+		{"refused as invalid", []auctionStep{{err: auctionProviderStatus(400)}}, 1, false, 400, false, true},
+		{"not found", []auctionStep{{err: auctionProviderStatus(404)}}, 1, false, 404, false, true},
+		{"one answer", []auctionStep{{}}, 1, true, 0, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateProviderCircuits(t)
@@ -151,7 +181,8 @@ func TestAuctionGrantEvidenceDescribesTheLastAttempt(t *testing.T) {
 			}
 			if !outcome.Authorized || outcome.Settled != tc.wantSettled || outcome.Failed == tc.wantSettled ||
 				outcome.ProviderAttempts != tc.wantCalls || outcome.ProviderRawStatus != tc.wantStatus ||
-				outcome.ProviderAnswered != tc.wantAnswered || outcome.DuplicateTerminals != 0 {
+				outcome.ProviderAnswered != tc.wantAnswered || outcome.ProviderFailed != tc.wantFailed ||
+				outcome.ProviderInterrupted || outcome.DuplicateTerminals != 0 {
 				t.Fatalf("unexpected outcome: %#v", outcome)
 			}
 		})
@@ -226,8 +257,10 @@ func TestAuctionGrantEvidenceGatewayRaisedErrorsAreNotAttempts(t *testing.T) {
 }
 
 // A cancellation or a deadline after an attempt leaves the record of that
-// attempt in place: the status of a refusal survives a cancelled backoff, and
-// a deadline tells a provider that had answered from one that had not.
+// attempt in place: a failure of the provider's stays one when the deadline
+// passes during the wait before the next try. A deadline that ends an attempt
+// in progress is noted as an interruption and not as the provider's failure,
+// with whether output had begun.
 func TestAuctionGrantEvidenceSurvivesCancellation(t *testing.T) {
 	lookupHash := trustedrouter.LookupHash("buyer-secret-bearer")
 	newExecutor := func(t *testing.T, steps ...auctionStep) (*batchEnclaveExecutor, *auctionScriptedLLM, *auctionControlPlaneSpy) {
@@ -256,7 +289,42 @@ func TestAuctionGrantEvidenceSurvivesCancellation(t *testing.T) {
 		}
 		if status == http.StatusOK || !outcome.Authorized || outcome.Settled || !outcome.Failed ||
 			outcome.ProviderAttempts != 1 || outcome.ProviderRawStatus != 529 || outcome.ProviderAnswered ||
-			outcome.DuplicateTerminals != 0 {
+			!outcome.ProviderFailed || outcome.ProviderInterrupted || outcome.DuplicateTerminals != 0 {
+			t.Fatalf("status=%d body=%s outcome=%#v", status, respBody, outcome)
+		}
+	})
+
+	// The provider answers with a success status line and then nothing, at
+	// once; the request's deadline passes during the wait before the next
+	// try. That is the provider's failure, and must not read like a deadline
+	// that cut an answer short.
+	t.Run("the deadline passes while backing off after an empty answer", func(t *testing.T) {
+		original := sleepBeforeTransientRetry
+		sleepBeforeTransientRetry = func(ctx context.Context, _ time.Duration) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		t.Cleanup(func() { sleepBeforeTransientRetry = original })
+		executor, provider, cp := newExecutor(t, auctionStep{open: true, empty: true})
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+
+		status, _, respBody, outcome, err := executor.ExecuteGranted(
+			ctx, lookupHash, "/v1/chat/completions", []byte(auctionEvidenceChatBody), "tr-batch:evidence:empty", validAuctionGrant(false),
+		)
+		if err != nil {
+			t.Fatalf("ExecuteGranted: %v", err)
+		}
+		cp.assertZeroCalls(t)
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatal("control: the deadline must have passed")
+		}
+		if calls := provider.callCount(); calls != 1 {
+			t.Fatalf("provider calls = %d, want 1", calls)
+		}
+		if status == http.StatusOK || !outcome.Authorized || outcome.Settled || !outcome.Failed ||
+			outcome.ProviderAttempts != 1 || outcome.ProviderRawStatus != 0 || outcome.ProviderAnswered ||
+			!outcome.ProviderFailed || outcome.ProviderInterrupted || outcome.DuplicateTerminals != 0 {
 			t.Fatalf("status=%d body=%s outcome=%#v", status, respBody, outcome)
 		}
 	})
@@ -266,8 +334,9 @@ func TestAuctionGrantEvidenceSurvivesCancellation(t *testing.T) {
 		step         auctionStep
 		wantAnswered bool
 	}{
-		{"deadline before the provider answered", auctionStep{block: true}, false},
-		{"deadline after the provider answered", auctionStep{open: true, block: true}, true},
+		{"deadline before any output", auctionStep{block: true}, false},
+		{"deadline after a success status line only", auctionStep{open: true, block: true}, false},
+		{"deadline after output began", auctionStep{open: true, partial: true, block: true}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			executor, provider, cp := newExecutor(t, tc.step)
@@ -289,7 +358,8 @@ func TestAuctionGrantEvidenceSurvivesCancellation(t *testing.T) {
 			}
 			if status == http.StatusOK || !outcome.Authorized || outcome.Settled || !outcome.Failed ||
 				outcome.ProviderAttempts != 1 || outcome.ProviderRawStatus != 0 ||
-				outcome.ProviderAnswered != tc.wantAnswered || outcome.DuplicateTerminals != 0 {
+				outcome.ProviderAnswered != tc.wantAnswered || outcome.ProviderFailed ||
+				!outcome.ProviderInterrupted || outcome.DuplicateTerminals != 0 {
 				t.Fatalf("status=%d body=%s outcome=%#v", status, respBody, outcome)
 			}
 		})
@@ -394,7 +464,7 @@ func TestAuctionGrantClientInputErrorBodyHidesTheProvider(t *testing.T) {
 	cp := newAuctionControlPlaneSpy(t)
 	gw := cp.gateway(true)
 	inputErr := &auctionClientInputError{err: &providerRequestIDError{
-		err:       &upstreamerror.Error{Status: 400, Body: `{"error":{"message":"chutes input detail"}}`},
+		err:       &upstreamerror.Error{Status: 400, Body: `{"error":{"message":"chutes input detail","code":"chutes_private_code","param":"chutes_private_param"}}`},
 		requestID: "chutes_req_778",
 	}}
 	for _, reveal := range []bool{false, true} {
@@ -424,11 +494,101 @@ func TestAuctionGrantClientInputErrorBodyHidesTheProvider(t *testing.T) {
 			if present || detail["metadata"] != nil {
 				t.Fatalf("a hidden grant's answer carries metadata: %#v", detail)
 			}
+			if detail["code"] != nil || detail["param"] != nil {
+				t.Fatalf("a hidden grant's answer carries the provider's code or parameter: %#v", detail)
+			}
 			continue
 		}
 		if metadata["provider_request_id"] != "chutes_req_778" || metadata["provider_name"] != grant.Provider {
 			t.Fatalf("a revealed grant's answer lacks the provider's name or request id: %#v", detail)
 		}
+		if detail["code"] != "chutes_private_code" || detail["param"] != "chutes_private_param" {
+			t.Fatalf("a revealed grant's answer lost the provider's code or parameter: %#v", detail)
+		}
 	}
 	cp.assertZeroCalls(t)
+}
+
+// A granted item's stream ends with an error event written under the grant's
+// own authorization, so a provider the grant hides is not named there either.
+func TestAuctionGrantStreamErrorKeepsTheProviderHidden(t *testing.T) {
+	lookupHash := trustedrouter.LookupHash("buyer-secret-bearer")
+	bodies := map[string]string{
+		"/v1/chat/completions": `{"model":"grade/a","stream":true,"messages":[{"role":"user","content":"hi"}],"max_tokens":32}`,
+		"/v1/responses":        `{"model":"grade/a","stream":true,"input":"hi","max_output_tokens":32}`,
+		"/v1/messages":         `{"model":"grade/a","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`,
+	}
+	for endpoint, body := range bodies {
+		for _, reveal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s reveal=%t", endpoint, reveal), func(t *testing.T) {
+				isolateProviderCircuits(t)
+				cp := newAuctionControlPlaneSpy(t)
+				inputErr := &auctionClientInputError{err: &providerRequestIDError{
+					err:       &upstreamerror.Error{Status: 400, Body: `{"error":{"message":"chutes private detail","code":"chutes_private_code","param":"chutes_private_param"}}`},
+					requestID: "chutes_req_779",
+				}}
+				provider := &auctionScriptedLLM{steps: []auctionStep{{open: true, partial: true, err: inputErr}}}
+				executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
+				grant := validAuctionGrant(reveal)
+
+				_, _, respBody, outcome, err := executor.ExecuteGranted(
+					context.Background(), lookupHash, endpoint, []byte(body), "tr-batch:stream-error:0", grant,
+				)
+				if err != nil {
+					t.Fatalf("ExecuteGranted: %v", err)
+				}
+				if provider.callCount() != 1 || !outcome.Failed || outcome.Settled {
+					t.Fatalf("calls = %d, outcome = %#v, want one failed call", provider.callCount(), outcome)
+				}
+				if !bytes.Contains(respBody, []byte("invalid test input")) {
+					t.Fatalf("the stream does not end with the error event: %s", respBody)
+				}
+				cp.assertZeroCalls(t)
+				if reveal {
+					if !bytes.Contains(respBody, []byte(`"provider_name":"chutes"`)) || !bytes.Contains(respBody, []byte("chutes_private_code")) {
+						t.Fatalf("a revealed grant's stream error lacks the provider's name or code: %s", respBody)
+					}
+					return
+				}
+				for _, private := range []string{
+					grant.Provider, grant.EndpointID, grant.UpstreamModel,
+					"chutes_req_779", "chutes_private_code", "chutes_private_param", "chutes private detail",
+				} {
+					if bytes.Contains(respBody, []byte(private)) {
+						t.Fatalf("a hidden grant's stream error carries %q: %s", private, respBody)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A granted item is not recorded as a growth attempt: those frames are sent to
+// the control plane later by a background worker, and a granted item causes no
+// control-plane call of its own.
+func TestAuctionGrantRecordsNoGrowthAttempt(t *testing.T) {
+	isolateProviderCircuits(t)
+	lookupHash := trustedrouter.LookupHash("buyer-secret-bearer")
+	cp := newAuctionControlPlaneSpy(t)
+	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: &auctionScriptedLLM{steps: []auctionStep{{}}}, gateway: cp.gateway(true)}
+	attempts := &attemptStream{instance: "test-instance", source: "test-source", queue: make(chan trustedrouter.GrowthFrame, 8)}
+	ctx := context.WithValue(context.Background(), attemptStreamKey{}, attempts)
+
+	status, _, respBody, outcome, err := executor.ExecuteGranted(
+		ctx, lookupHash, "/v1/chat/completions", []byte(auctionEvidenceChatBody), "tr-batch:growth:0", validAuctionGrant(false),
+	)
+	if err != nil || status != http.StatusOK || !outcome.Settled {
+		t.Fatalf("ExecuteGranted = (%d, %s, %#v, %v), want a settled answer", status, respBody, outcome, err)
+	}
+	if observed := attempts.observed.Load(); observed != 0 || len(attempts.queue) != 0 {
+		t.Fatalf("a granted item recorded %d growth attempt frames (%d queued)", observed, len(attempts.queue))
+	}
+	cp.assertZeroCalls(t)
+
+	// Control: the same context does record a frame for the same route when
+	// the recorder is reached.
+	recordGrowthAttempt(ctx, "start", http.MethodPost, "/v1/chat/completions", "control", requestAuditIdentity{}, 0, 0)
+	if observed := attempts.observed.Load(); observed != 1 || len(attempts.queue) != 1 {
+		t.Fatalf("control: the recorder kept %d frames (%d queued), want 1", observed, len(attempts.queue))
+	}
 }

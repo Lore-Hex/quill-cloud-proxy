@@ -162,8 +162,42 @@ func TestAuctionGrantOutcomeUsageIsACopyWithoutTheShadowObservation(t *testing.T
 		ShadowObservation:    ObserveShadowUsage(true, "default"),
 		RouteFailures:        []string{"failure"},
 		AppCategories:        []string{"category"},
-		Trace:                map[string]any{"trace": "kept"},
-		Metadata:             map[string]any{"meta": "kept"},
+		Trace: map[string]any{
+			"trace":  "kept",
+			"nested": map[string]any{"value": "kept"},
+			"list":   []any{map[string]any{"value": "kept"}, "plain"},
+		},
+		Metadata: map[string]any{
+			"meta":   "kept",
+			"nested": map[string]any{"value": "kept"},
+			"tags":   []string{"kept"},
+			"labels": map[string]string{"value": "kept"},
+		},
+	}
+	// nestedValues reads every nested value of a usage's two objects.
+	nestedValues := func(u Usage) []any {
+		return []any{
+			u.Trace["nested"].(map[string]any)["value"],
+			u.Trace["list"].([]any)[0].(map[string]any)["value"],
+			u.Metadata["nested"].(map[string]any)["value"],
+			u.Metadata["tags"].([]string)[0],
+			u.Metadata["labels"].(map[string]string)["value"],
+		}
+	}
+	changeNested := func(u Usage) {
+		u.Trace["nested"].(map[string]any)["value"] = "changed"
+		u.Trace["list"].([]any)[0].(map[string]any)["value"] = "changed"
+		u.Metadata["nested"].(map[string]any)["value"] = "changed"
+		u.Metadata["tags"].([]string)[0] = "changed"
+		u.Metadata["labels"].(map[string]string)["value"] = "changed"
+	}
+	allKept := func(values []any) bool {
+		for _, value := range values {
+			if value != "kept" {
+				return false
+			}
+		}
+		return len(values) == 5
 	}
 	if usage.ShadowObservation == (ShadowObservation{}) {
 		t.Fatal("control: the observation handed to Settle must not be empty")
@@ -173,6 +207,7 @@ func TestAuctionGrantOutcomeUsageIsACopyWithoutTheShadowObservation(t *testing.T
 	}
 	usage.RouteFailures[0], usage.AppCategories[0] = "changed", "changed"
 	usage.Trace["trace"], usage.Metadata["meta"] = "changed", "changed"
+	changeNested(usage)
 
 	got := run.Outcome().Usage
 	if got.RequestID != "req_copy" || got.InputTokens != 17 || got.OutputTokens != 29 ||
@@ -184,12 +219,13 @@ func TestAuctionGrantOutcomeUsageIsACopyWithoutTheShadowObservation(t *testing.T
 	}
 	if len(got.RouteFailures) != 1 || got.RouteFailures[0] != "failure" ||
 		len(got.AppCategories) != 1 || got.AppCategories[0] != "category" ||
-		got.Trace["trace"] != "kept" || got.Metadata["meta"] != "kept" {
+		got.Trace["trace"] != "kept" || got.Metadata["meta"] != "kept" || !allKept(nestedValues(got)) {
 		t.Fatalf("recorded usage shares memory with the caller's: %#v", got)
 	}
 	got.RouteFailures[0], got.Metadata["meta"] = "changed", "changed"
+	changeNested(got)
 	again := run.Outcome().Usage
-	if again.RouteFailures[0] != "failure" || again.Metadata["meta"] != "kept" {
+	if again.RouteFailures[0] != "failure" || again.Metadata["meta"] != "kept" || !allKept(nestedValues(again)) {
 		t.Fatalf("a snapshot shares memory with the record: %#v", again)
 	}
 	cp.assertZeroCalls(t)
@@ -198,12 +234,17 @@ func TestAuctionGrantOutcomeUsageIsACopyWithoutTheShadowObservation(t *testing.T
 // The exported recorder is a no-op for anything but a grant authorization.
 func TestAuctionGrantProviderAttemptRecorderIgnoresOtherAuthorizations(t *testing.T) {
 	var none *Authorization
-	none.RecordAuctionProviderAttempt(529, true)
-	(&Authorization{}).RecordAuctionProviderAttempt(529, true)
+	none.RecordAuctionProviderAttempt(AuctionProviderAttempt{RawStatus: 529, Answered: true})
+	(&Authorization{}).RecordAuctionProviderAttempt(AuctionProviderAttempt{RawStatus: 529, Answered: true})
 
-	run := &AuctionGrantRun{grant: validTestAuctionGrant()}
-	(&Authorization{auctionRun: run}).RecordAuctionProviderAttempt(503, true)
-	if o := run.Outcome(); o.ProviderAttempts != 1 || o.ProviderRawStatus != 503 || !o.ProviderAnswered {
+	ended, end := context.WithCancel(context.Background())
+	end()
+	_, run, err := WithAuctionGrant(ended, validTestAuctionGrant())
+	if err != nil {
+		t.Fatalf("WithAuctionGrant: %v", err)
+	}
+	(&Authorization{auctionRun: run}).RecordAuctionProviderAttempt(AuctionProviderAttempt{RawStatus: 503, Answered: true, Failed: true, Cancelled: true})
+	if o := run.Outcome(); o.ProviderAttempts != 1 || o.ProviderRawStatus != 503 || !o.ProviderAnswered || !o.ProviderFailed || !o.ProviderInterrupted {
 		t.Fatalf("the recorder did not reach the run: %#v", o)
 	}
 }

@@ -273,14 +273,24 @@ func TestAuctionGrantRunAndAuthorizationAreEachMadeInOnePlace(t *testing.T) {
 					if key, ok := value.Key.(*ast.Ident); ok && key.Name == "auctionRun" {
 						note("auctionRun set in a composite literal")
 					}
+				case *ast.CompositeLit:
+					// A literal without field names could set the run by its
+					// position, where no key would show it. Only this package
+					// can write one, the member being unexported.
+					if name, ok := value.Type.(*ast.Ident); ok && name.Name == "Authorization" &&
+						strings.HasPrefix(relative, "internal/trustedrouter/") && len(value.Elts) > 0 {
+						if _, keyed := value.Elts[0].(*ast.KeyValueExpr); !keyed {
+							note("Authorization made without field names")
+						}
+					}
 				case *ast.AssignStmt:
 					for _, target := range value.Lhs {
-						if selector, ok := target.(*ast.SelectorExpr); ok && selector.Sel.Name == "auctionRun" {
+						if selector, ok := ast.Unparen(target).(*ast.SelectorExpr); ok && selector.Sel.Name == "auctionRun" {
 							note("auctionRun assigned")
 						}
 					}
 				case *ast.UnaryExpr:
-					if selector, ok := value.X.(*ast.SelectorExpr); ok && value.Op == token.AND && selector.Sel.Name == "auctionRun" {
+					if selector, ok := ast.Unparen(value.X).(*ast.SelectorExpr); ok && value.Op == token.AND && selector.Sel.Name == "auctionRun" {
 						note("address of auctionRun taken")
 					}
 				case *ast.Ident:

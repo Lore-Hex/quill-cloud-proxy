@@ -1651,9 +1651,6 @@ func (c *Client) postRefund(ctx context.Context, endpoint int, body []byte, boot
 // not used. Both paths share the same Anthropic image-source shape
 // downstream of llm.normalizeImageBytes.
 func (c *Client) FetchImage(ctx context.Context, url string) (string, []byte, error) {
-	if auctionGrantRunFromContext(ctx) != nil {
-		return "", nil, auctionGrantControlPlaneForbiddenError("/internal/gateway/fetch-image")
-	}
 	if !c.Enabled() {
 		return "", nil, fmt.Errorf("trustedrouter: control plane not configured")
 	}

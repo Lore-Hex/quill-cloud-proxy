@@ -177,31 +177,41 @@ func TestAuctionGrantRunTerminalSemanticsAndConcurrency(t *testing.T) {
 }
 
 func TestAuctionGrantRunProviderFailureAndSwitchDefault(t *testing.T) {
-	_, run, err := WithAuctionGrant(context.Background(), validTestAuctionGrant())
+	request, endRequest := context.WithCancel(context.Background())
+	defer endRequest()
+	_, run, err := WithAuctionGrant(request, validTestAuctionGrant())
 	if err != nil {
 		t.Fatalf("WithAuctionGrant: %v", err)
 	}
 	run.markAuthorized()
-	// Every attempt is counted, and the status and the answered flag describe
+	// Every attempt is counted, and the status and the three flags describe
 	// the last one only: an attempt without a status clears the status of the
-	// attempt before it.
+	// attempt before it. No two flags take the same values down the list, so
+	// each is seen to be kept in its own place. An attempt is interrupted
+	// only when it was cancelled and the request had ended: the second step
+	// is cancelled while the request is live, and the fifth is not cancelled
+	// after the request has ended.
 	for i, step := range []struct {
-		status, wantStatus     int
-		answered, wantAnswered bool
+		attempt         AuctionProviderAttempt
+		endRequestFirst bool
+		wantStatus      int
+		wantInterrupted bool
 	}{
-		{529, 529, false, false},
-		{0, 0, false, false},
-		{503, 503, false, false},
-		{0, 0, true, true},
-		{-7, 0, false, false},
-		{529, 529, true, true},
+		{AuctionProviderAttempt{RawStatus: 529, Failed: true}, false, 529, false},
+		{AuctionProviderAttempt{Answered: true, Cancelled: true}, false, 0, false},
+		{AuctionProviderAttempt{RawStatus: 503, Failed: true}, false, 503, false},
+		{AuctionProviderAttempt{Cancelled: true}, true, 0, true},
+		{AuctionProviderAttempt{RawStatus: -7, Answered: true}, false, 0, false},
+		{AuctionProviderAttempt{RawStatus: 529, Answered: true, Failed: true}, false, 529, false},
 	} {
-		run.recordProviderAttempt(step.status, step.answered)
+		if step.endRequestFirst {
+			endRequest()
+		}
+		run.recordProviderAttempt(step.attempt)
 		got := run.Outcome()
-		if got.ProviderAttempts != i+1 || got.ProviderRawStatus != step.wantStatus || got.ProviderAnswered != step.wantAnswered {
-			t.Fatalf("after attempt %d (%d, %t): attempts=%d status=%d answered=%t, want %d, %d, %t",
-				i+1, step.status, step.answered, got.ProviderAttempts, got.ProviderRawStatus, got.ProviderAnswered,
-				i+1, step.wantStatus, step.wantAnswered)
+		if got.ProviderAttempts != i+1 || got.ProviderRawStatus != step.wantStatus || got.ProviderAnswered != step.attempt.Answered ||
+			got.ProviderFailed != step.attempt.Failed || got.ProviderInterrupted != step.wantInterrupted {
+			t.Fatalf("after attempt %d (%+v): %#v", i+1, step.attempt, got)
 		}
 	}
 	run.recordFailed(529, "provider_error")
@@ -214,7 +224,7 @@ func TestAuctionGrantRunProviderFailureAndSwitchDefault(t *testing.T) {
 	if got.ErrorStatus != 529 || got.ErrorType != "provider_error" {
 		t.Fatalf("error = (%d, %q), want (529, provider_error)", got.ErrorStatus, got.ErrorType)
 	}
-	if got.ProviderRawStatus != 529 || !got.ProviderAnswered || got.ProviderAttempts != 6 {
+	if got.ProviderRawStatus != 529 || !got.ProviderAnswered || !got.ProviderFailed || got.ProviderInterrupted || got.ProviderAttempts != 6 {
 		t.Fatalf("a terminal record changed the attempt record: %#v", got)
 	}
 	if got.DuplicateTerminals != 1 {

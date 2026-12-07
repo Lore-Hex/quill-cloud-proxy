@@ -824,6 +824,12 @@ func providerRouteMemoryKey(ctx context.Context, bearer, routeType string, req *
 	if req == nil {
 		return ""
 	}
+	// A granted request runs on the one route its grant names. It neither
+	// consults nor adds to what ordinary requests remember about routes, and
+	// the empty key is how both are skipped.
+	if trustedrouter.HasAuctionGrant(ctx) {
+		return ""
+	}
 	credential := trustedrouter.RequestLookupHash(ctx, bearer)
 	if strings.TrimSpace(bearer) == "" && credential == trustedrouter.LookupHash("") {
 		return ""

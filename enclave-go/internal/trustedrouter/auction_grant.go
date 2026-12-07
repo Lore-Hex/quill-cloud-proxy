@@ -45,42 +45,77 @@ type AuctionGrantOutcome struct {
 	// refuses a request before sending it without marking the error so is
 	// counted: the gateway cannot tell that from a failed send.
 	ProviderAttempts int
-	// ProviderRawStatus and ProviderAnswered describe the last counted
-	// invocation only. ProviderRawStatus is the HTTP status its error
-	// carried, and 0 when it succeeded or failed without one (a connection
-	// failure, a time limit, a response that broke off). ProviderAnswered
-	// says the provider answered it with a success status line or with
-	// output, whatever became of that response afterwards. Both are kept
-	// apart from ErrorStatus, which is what the buyer was answered, and a
-	// cancellation after the invocation leaves them as they were.
-	ProviderRawStatus  int
-	ProviderAnswered   bool
-	DuplicateTerminals int
+	// The four fields below describe the last counted invocation only, and
+	// are kept apart from ErrorStatus, which is what the buyer was answered.
+	// Nothing that happens after that invocation returned changes them: not
+	// a wait before another try that a deadline cut short, and not a failure
+	// of the gateway's own afterwards.
+	//
+	// ProviderRawStatus is the HTTP status its error carried, and 0 when it
+	// succeeded or failed without one (a connection failure, a time limit,
+	// a response that broke off).
+	// ProviderAnswered says its output had begun: at least one byte of the
+	// answer had arrived. A success status line alone does not count.
+	// ProviderFailed says it ended of its own accord in an error, or without
+	// output. It is false when the invocation completed with output,
+	// whatever the gateway did with that output afterwards, and false when
+	// the invocation was cut short: by the gateway closing the stream the
+	// provider was writing to, by the gateway cancelling it once it needed
+	// nothing more or after a failure of its own, or by the end of the
+	// request.
+	// ProviderInterrupted says it was cut short by the end of the request:
+	// the context the grant was bound to had ended when it returned, so its
+	// end may be a deadline's doing and not the provider's. An invocation
+	// the gateway cancelled while the request was still live is not
+	// interrupted in this sense.
+	ProviderRawStatus   int
+	ProviderAnswered    bool
+	ProviderFailed      bool
+	ProviderInterrupted bool
+	DuplicateTerminals  int
+}
+
+// AuctionProviderAttempt is what is noted about one counted invocation of
+// the provider's adapter for a granted item: a number and three flags,
+// never error text. RawStatus, Answered and Failed become the outcome's
+// fields of those names. Cancelled says the invocation's own context had
+// ended when it returned; the run notes the invocation as interrupted only
+// when the context the grant was bound to had ended as well.
+type AuctionProviderAttempt struct {
+	RawStatus int
+	Answered  bool
+	Failed    bool
+	Cancelled bool
 }
 
 // AuctionGrantRun is the per-item execution record attached to a request
 // context by WithAuctionGrant. All methods are safe for concurrent use.
 type AuctionGrantRun struct {
-	mu                 sync.Mutex
-	grant              AuctionGrant
-	claimed            bool
-	authorized         bool
-	settled            bool
-	failed             bool
-	usage              Usage
-	errorStatus        int
-	errorType          string
-	providerRawStatus  int
-	providerAnswered   bool
-	providerAttempts   int
-	duplicateTerminals int
+	mu                  sync.Mutex
+	grant               AuctionGrant
+	requestDone         <-chan struct{}
+	claimed             bool
+	authorized          bool
+	settled             bool
+	failed              bool
+	usage               Usage
+	errorStatus         int
+	errorType           string
+	providerRawStatus   int
+	providerAnswered    bool
+	providerFailed      bool
+	providerInterrupted bool
+	providerAttempts    int
+	duplicateTerminals  int
 }
 
 type auctionGrantRunContextKey struct{}
 
 // WithAuctionGrant validates the grant's identifying fields and binds one
 // single-use AuctionGrantRun to ctx. A context that already carries a run is
-// refused.
+// refused. The run watches for the end of ctx, which is how it tells an
+// invocation that the request's end cut short from one the gateway ended
+// itself.
 func WithAuctionGrant(ctx context.Context, grant AuctionGrant) (context.Context, *AuctionGrantRun, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -114,7 +149,7 @@ func WithAuctionGrant(ctx context.Context, grant AuctionGrant) (context.Context,
 			return nil, nil, fmt.Errorf("trustedrouter: pool grant %s is required", field.name)
 		}
 	}
-	run := &AuctionGrantRun{grant: normalized}
+	run := &AuctionGrantRun{grant: normalized, requestDone: ctx.Done()}
 	return context.WithValue(ctx, auctionGrantRunContextKey{}, run), run, nil
 }
 
@@ -149,16 +184,18 @@ func (r *AuctionGrantRun) Outcome() AuctionGrantOutcome {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return AuctionGrantOutcome{
-		Authorized:         r.authorized,
-		Settled:            r.settled,
-		Failed:             r.failed,
-		Usage:              cloneAuctionUsage(r.usage),
-		ErrorStatus:        r.errorStatus,
-		ErrorType:          r.errorType,
-		ProviderRawStatus:  r.providerRawStatus,
-		ProviderAnswered:   r.providerAnswered,
-		ProviderAttempts:   r.providerAttempts,
-		DuplicateTerminals: r.duplicateTerminals,
+		Authorized:          r.authorized,
+		Settled:             r.settled,
+		Failed:              r.failed,
+		Usage:               cloneAuctionUsage(r.usage),
+		ErrorStatus:         r.errorStatus,
+		ErrorType:           r.errorType,
+		ProviderRawStatus:   r.providerRawStatus,
+		ProviderAnswered:    r.providerAnswered,
+		ProviderFailed:      r.providerFailed,
+		ProviderInterrupted: r.providerInterrupted,
+		ProviderAttempts:    r.providerAttempts,
+		DuplicateTerminals:  r.duplicateTerminals,
 	}
 }
 
@@ -217,12 +254,24 @@ func (r *AuctionGrantRun) recordFailed(status int, errorType string) {
 	r.errorType = errorType
 }
 
-func (r *AuctionGrantRun) recordProviderAttempt(rawStatus int, answered bool) {
+func (r *AuctionGrantRun) recordProviderAttempt(attempt AuctionProviderAttempt) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.providerAttempts++
-	r.providerRawStatus = max(rawStatus, 0)
-	r.providerAnswered = answered
+	r.providerRawStatus = max(attempt.RawStatus, 0)
+	r.providerAnswered = attempt.Answered
+	r.providerFailed = attempt.Failed
+	r.providerInterrupted = attempt.Cancelled && r.requestEnded()
+}
+
+// requestEnded reports whether the context the grant was bound to has ended.
+func (r *AuctionGrantRun) requestEnded() bool {
+	select {
+	case <-r.requestDone:
+		return true
+	default:
+		return false
+	}
 }
 
 // ConfigureAuctionGrants controls whether this client may issue local
@@ -244,14 +293,13 @@ func (a *Authorization) AuctionGranted() bool {
 // RecordAuctionProviderAttempt records one invocation of the provider's
 // adapter on an auction grant authorization: it counts the attempt and
 // replaces what is kept of the one before it with this one's HTTP status (0
-// for none) and whether the provider answered. A number and a flag only: no
-// error text is accepted or retained. It is a no-op for nil or non-grant
-// authorizations.
-func (a *Authorization) RecordAuctionProviderAttempt(rawStatus int, answered bool) {
+// for none) and three flags. No error text is accepted or retained. It is a
+// no-op for nil or non-grant authorizations.
+func (a *Authorization) RecordAuctionProviderAttempt(attempt AuctionProviderAttempt) {
 	if a == nil || a.auctionRun == nil {
 		return
 	}
-	a.auctionRun.recordProviderAttempt(rawStatus, answered)
+	a.auctionRun.recordProviderAttempt(attempt)
 }
 
 var errAuctionGrantNoControlPlane = errors.New("trustedrouter: pool grant authorization cannot be sent to the control plane")
@@ -366,14 +414,6 @@ func (c *Client) authorizeAuctionGrant(
 		run.recordFailed(err.StatusCode, err.Type)
 		return nil, err
 	}
-	routing := req.Provider
-	if routing != nil && len(req.InternalDecisionHosts) != 0 {
-		generated := *routing
-		generated.Only = nil
-		routing = &generated
-	}
-	ctx = WithRequestPrivacy(ctx, req.Model, req.Models, routing)
-
 	auth := &Authorization{
 		WorkspaceID:        grant.WorkspaceID,
 		Model:              grant.Model,
@@ -402,11 +442,42 @@ func cloneAuctionUsage(usage Usage) Usage {
 	cloned.ShadowObservation = ShadowObservation{}
 	cloned.RouteFailures = slices.Clone(usage.RouteFailures)
 	cloned.AppCategories = slices.Clone(usage.AppCategories)
-	if usage.Trace != nil {
-		cloned.Trace = maps.Clone(usage.Trace)
+	cloned.Trace = cloneAuctionJSONObject(usage.Trace)
+	cloned.Metadata = cloneAuctionJSONObject(usage.Metadata)
+	return cloned
+}
+
+// cloneAuctionJSONObject copies a JSON-shaped object through every nested
+// object and array, so the copy shares no mutable value with its source.
+func cloneAuctionJSONObject(object map[string]any) map[string]any {
+	if object == nil {
+		return nil
 	}
-	if usage.Metadata != nil {
-		cloned.Metadata = maps.Clone(usage.Metadata)
+	cloned := make(map[string]any, len(object))
+	for key, value := range object {
+		cloned[key] = cloneAuctionJSONValue(value)
 	}
 	return cloned
+}
+
+func cloneAuctionJSONValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		return cloneAuctionJSONObject(typed)
+	case []any:
+		if typed == nil {
+			return typed
+		}
+		cloned := make([]any, len(typed))
+		for i, element := range typed {
+			cloned[i] = cloneAuctionJSONValue(element)
+		}
+		return cloned
+	case map[string]string:
+		return maps.Clone(typed)
+	case []string:
+		return slices.Clone(typed)
+	default:
+		return value
+	}
 }
