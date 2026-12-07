@@ -277,6 +277,28 @@ func isBasetenSystemOneModel(model string) bool {
 	return strings.HasPrefix(model, "decision-models/baseten-") && decide.HostedModels[model]
 }
 
+// Baseten's public request slugs and native serving identifiers can differ.
+// The three pairs below were checked against the model cards and paid receipts.
+// Do not normalize sizes or versions across families.
+func basetenDecisionIdentity(requested, returned string) bool {
+	if !isBasetenSystemOneModel(requested) {
+		return false
+	}
+	if returned == requested {
+		return true
+	}
+	switch requested {
+	case "decision-models/baseten-bison-latest":
+		return returned == "decision-models/baseten-bison-31b-latest"
+	case "decision-models/baseten-groundhog-latest":
+		return returned == "decision-models/baseten-groundhog-26b-latest"
+	case "decision-models/baseten-joey-2b-latest":
+		return returned == "decision-models/baseten-joey-latest"
+	default:
+		return false
+	}
+}
+
 // TypeSafe names the yes/no primitive "noul" and returns its probability in a
 // field of the same name. Everything else lines up with the public contract.
 const typeSafeBoolean = "noul"
@@ -331,9 +353,8 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	if provider == "regolo" && (model != "clef-flash" || parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
-	// Baseten echoes the requested System One slug and reports one output
-	// token per question; its published tariff for these models is input-only.
-	if provider == basetenProvider && (parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
+	// Baseten reports output tokens but prices these models on input only.
+	if provider == basetenProvider && (!basetenDecisionIdentity(model, parsed.Model) || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
 	// Azure returns the underlying model identity rather than its deployment
