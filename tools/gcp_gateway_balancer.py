@@ -8,13 +8,17 @@ ends inside the measured workload and the balancer holds no key. Whether any
 API name resolves to it is the DNS reconciler's setting
 (tools/reconcile-enclave-dns.py), which is `off` unless an operator changes
 it. With `off` no name points at the balancer, and a reconcile run calls
-nothing here but address, so that it can redact it, and instances_leaving,
-for its membership records alone.
+nothing here but address, so that it can redact it, the handover file's
+functions, instances_leaving for its membership records, and below the
+floor the reads that finish the way back (the reconciler's
+canonical_below_the_floor).
 
 This module holds every read of the balancer (its health check included), the
-one read of the gateway groups a pass needs beside it (which instances a group is removing), the two
-probes of its path, and the one change the tooling makes to it (a backend's
-capacity). Standard library only: the reconciler's image carries it
+one read of the gateway groups a pass needs beside it (what each group is
+doing to each of its instances), the two probes of its path, the one change
+the tooling makes to it (a backend's capacity), and the file a reconcile pass
+hands the Route 53 copy after it. Standard library only, beside
+cloud_dns_records of this directory: the reconciler's image carries both
 (tools/Dockerfile.reconciler).
 
 THE ADDRESS IS NEVER PRINTED. It is read at run time by resource name and
@@ -27,19 +31,25 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import queue
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import NamedTuple
+from pathlib import Path
+from typing import Iterable, Mapping, NamedTuple
+
+from cloud_dns_records import identity, listed_record, members, one_of, record_ips, unique
 
 PROJECT = os.environ.get("QUILL_PROJECT", "quill-cloud-proxy")
 ADDRESS = "tr-gateway-lb"
@@ -58,6 +68,15 @@ CAPACITY_OWNER_MARKER = "[gateway-rollout-owns-capacity]"
 # no reconciler environment (deploy-gcp-mig.sh, sync-route53-api-aliases.py).
 STATE_ZONE = "trustedrouter-com"
 STATE_RECORD = "_rollout-drain.api.trustedrouter.com."
+# The canonical name and its mirror as production publishes them
+# (reconcile-enclave-dns.py RECORD and CANONICAL_MIRRORS with the same
+# QUILL_API_HOST): where a pass can have left the balancer's address.
+CANONICAL_RECORDS = (("trustedrouter-com", "api.trustedrouter.com."),
+                     ("quillrouter-com", "api.quillrouter.com."),
+                     # The plain NYTE name takes the balancer's address under
+                     # `mixed` and `only` too (reconcile_nyte), and a pass can
+                     # fail to take it out after the way back.
+                     ("exchange-nytokenexchange-com", "api.nytokenexchange.com."))
 MODES = ("off", "mixed", "only")
 PUBLISHED_VERSION = "v3"
 # The gateway requires and reads the balancer's PROXY line from this commit on
@@ -101,6 +120,29 @@ READINESS_RESPONSE = "ready"
 # or with draining 0 removes it at once), and it is about to stop answering
 # on its own address, or to stop being a gateway the group answers for.
 LEAVING_ACTIONS = frozenset({"DELETING", "ABANDONING"})
+# The actions under which an instance stays in its group on its own address:
+# none, the check of a new instance, and a change of its configuration made
+# without stopping it. An instance that attested is a member that stands in
+# for the balancer, or survives below the floor, only if its group lists it
+# under one of these: one the group restarts, recreates, stops or suspends is
+# about to stop answering, and one it no longer lists at all may already be
+# gone.
+STAYING_ACTIONS = frozenset({"NONE", "VERIFYING", "REFRESHING"})
+# Every action the Compute API names for a managed instance
+# (ManagedInstance.currentAction). An action outside these is one this does
+# not know: whether it leaves or stays cannot be said, and the group cannot
+# be read.
+KNOWN_ACTIONS = LEAVING_ACTIONS | STAYING_ACTIONS | frozenset({
+    "CREATING", "CREATING_WITHOUT_RETRIES", "RECREATING", "RESTARTING", "RESUMING", "STARTING",
+    "STOPPING", "SUSPENDING"})
+# Every health state the Compute API names for a backend instance
+# (HealthStatus.healthState).
+HEALTH_STATES = frozenset({"HEALTHY", "UNHEALTHY"})
+# A drained region, and who drained it, as the drain record writes them
+# (state_drains).
+REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+DRAIN_ORIGIN_RE = re.compile(r"^(?:operator|rollout:[1-9][0-9]*)$")
+LEGACY_DRAIN_VERSION = "v1"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REDACTED = "<balancer>"
 
@@ -152,15 +194,19 @@ def gcloud_json(
     """One read-only gcloud command, with bounded retries, as parsed JSON.
 
     The error never carries gcloud's output: an answer about the address
-    resource would carry the address. With `deadline` (_monotonic), no
-    attempt starts after it, and neither an attempt nor a backoff runs past
-    it: the read then fails with DeadlineReached, an Unreadable that says
-    the deadline cut it short.
+    resource would carry the address. gcloud answers a listing of nothing
+    with [] and a describe with an object, never with nothing: an empty
+    answer is a read that failed, and is tried again. With `deadline`
+    (_monotonic), no attempt starts after it, and neither an attempt nor a
+    backoff runs past it: the read then fails with DeadlineReached, an
+    Unreadable that says the deadline cut it short.
     """
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     described = "gcloud " + " ".join(args[:3])
     last = "no attempt was made"
+    cut = False
     for attempt in range(1, attempts + 1):
+        cut = False
         timeout = READ_TIMEOUT_SECONDS
         if deadline is not None:
             left = deadline - _monotonic()
@@ -171,18 +217,25 @@ def gcloud_json(
             result = _run(command, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             last = type(exc).__name__
+            # Ended by the deadline, not by the attempt's own timeout.
+            cut = isinstance(exc, subprocess.TimeoutExpired) and timeout < READ_TIMEOUT_SECONDS
         else:
-            if result.returncode == 0:
+            if result.returncode != 0:
+                last = f"exit status {result.returncode}"
+            elif not (result.stdout and result.stdout.strip()):
+                last = "the answer was empty"
+            else:
                 try:
-                    return json.loads(result.stdout or "null")
+                    return json.loads(result.stdout)
                 except ValueError:
                     last = "the answer was not JSON"
-            else:
-                last = f"exit status {result.returncode}"
         if attempt < attempts:
             if deadline is not None and _monotonic() + attempt >= deadline:
                 raise DeadlineReached(f"{described} reached its deadline after {attempt} attempts ({last})")
             _sleep(float(attempt))
+    if cut:
+        # The last attempt: there is no backoff after it to say so.
+        raise DeadlineReached(f"{described} reached its deadline after {attempts} attempts ({last})")
     raise Unreadable(f"{described} failed after {attempts} attempts ({last})")
 
 
@@ -206,7 +259,44 @@ def split_state_payload(payload: str) -> tuple[str, list[str]]:
         key, separator, mode = parts[1].partition("=")
         if key == "balancer" and separator and mode in {"mixed", "only"}:
             return mode, parts[2:]
-    raise ValueError(f"unsupported drain record payload {payload!r}")
+    # Not said: what a record holds is not echoed (it could be anything).
+    raise ValueError("unsupported drain record payload")
+
+
+def state_drains(payload: str) -> tuple[str, dict[str, str]]:
+    """(balancer mode, region -> origin) of one drain-record payload: the one
+    rule every tool here reads the drain record by.
+
+    Version 1 carried only region names: each is an operator drain, so that
+    reading it can never re-enable one. Later versions carry
+    `<region>=<origin>` entries. A payload of neither kind
+    (split_state_payload), an entry that is not `<region>=<origin>`, a
+    region that is not a region name, an origin that is not `operator` or
+    `rollout:<n>`, and a region listed twice raise ValueError, which never
+    says what the payload held (it could be anything). An empty entry
+    (`v2;`) names nothing and is not read.
+    """
+    mode, entries = split_state_payload(payload)
+    regions: list[str] = []
+    origins: list[str] = []
+    legacy = payload.split(";")[0] == LEGACY_DRAIN_VERSION
+    for entry in entries:
+        if not entry:
+            continue
+        region, separator, origin = (entry, "=", "operator") if legacy else entry.partition("=")
+        if not separator:
+            raise ValueError("invalid drain entry (not shown)")
+        if not REGION_RE.fullmatch(region):
+            raise ValueError("invalid region (not shown)")
+        if not DRAIN_ORIGIN_RE.fullmatch(origin):
+            raise ValueError("invalid drain origin (not shown)")
+        regions.append(region)
+        origins.append(origin)
+    try:
+        unique(regions)
+    except ValueError:
+        raise ValueError("invalid drain entry: a region is drained twice") from None
+    return mode, dict(zip(regions, origins))
 
 
 def state_version(mode: str) -> list[str]:
@@ -218,29 +308,249 @@ def state_version(mode: str) -> list[str]:
     raise ValueError(f"invalid balancer mode: {mode!r}")
 
 
+def listed(zone: str, record: str, record_type: str) -> dict | None:
+    """The record set `record` of `record_type`; None only if gcloud lists none.
+
+    Read by the one rule every tool here reads a record set by
+    (cloud_dns_records.listed_record): an answer that is empty, not a list
+    of record sets, names the record twice, or gives it no values raises
+    Unreadable, never "absent". What it held is not said.
+    """
+    rows = gcloud_json(["dns", "record-sets", "list", "--zone", zone, "--name", record, "--type", record_type])
+    try:
+        return listed_record(rows, record, record_type)
+    except ValueError as exc:
+        raise Unreadable(f"the {record_type} record {record} could not be read: {exc}") from None
+
+
 def current_mode() -> str:
     """The setting, read from the production drain record."""
-    rows = gcloud_json(
-        ["dns", "record-sets", "list", "--zone", STATE_ZONE,
-         "--name", STATE_RECORD, "--type", "TXT"]
-    )
-    if not isinstance(rows, list):
-        raise Unreadable("the drain record listing was not a list")
-    values: list[str] = []
-    for row in rows:
-        if isinstance(row, dict) and row.get("name") == STATE_RECORD and row.get("type") == "TXT":
-            values = [str(value) for value in row.get("rrdatas", [])]
-    if not values:
+    row = listed(STATE_ZONE, STATE_RECORD, "TXT")
+    if row is None:
         return "off"
+    values: list[str] = row["rrdatas"]
     if len(values) != 1:
         raise Unreadable("the drain record holds more than one value")
     try:
-        return split_state_payload(values[0].strip().strip('"'))[0]
+        return state_drains(values[0].strip().strip('"'))[0]
     except ValueError as exc:
         raise Unreadable(str(exc)) from exc
 
 
+# What a pass handed to the Route 53 copy -----------------------------------
+#
+# The copy (tools/sync-route53-api-aliases.py) has no verifier of its own, and
+# reads no drains of its own for what it copies: what it copies is bound to
+# the drains it was published under. The reconcile pass run before the copy,
+# in the same job, writes this file (write_membership): the drains it
+# computed every record under (the snapshot it pinned), what it published,
+# or found already published, in each record it reconciled (`published`), and
+# with the setting on the attested membership (`addresses`) that a backup
+# name copied from a record that is the balancer's address alone gets
+# instead: the canonical instances (running, attested, not in an excluded or
+# drained region) that their group lists as staying (STAYING_ACTIONS). The
+# copy copies from a source record only what this pass published in it, and
+# only while the drains are still the ones it was published under. It also
+# says which setting the pass ran under (`mode`): under `off` a pass publishes
+# only attested instances, never the balancer's address, so a copy of what it
+# published holds none whether the copy could read that address or not.
+#
+# Every caller names a new file for every pass (QUILL_MEMBERSHIP_FILE, made
+# by tools/enclave-rollout-drain-lib.sh, new_pass_handover), so a copy never
+# reads what an earlier pass wrote: not even a file that pass could not
+# remove. A pass also removes the file before it reads anything, and writes
+# it once its records are published, below the floor included; a pass that
+# fails before that, or whose drains changed under it, leaves none.
+
+MEMBERSHIP_VERSION = 3
+MEMBERSHIP_MAX_AGE_SECONDS = 600.0
+# Some hundreds of addresses at most; anything larger is not one.
+MEMBERSHIP_MAX_BYTES = 65536
+
+
+class Membership(NamedTuple):
+    # The attested membership that stands in for the balancer's address, or
+    # None when the pass handed over none (the setting off, or too few
+    # instances confirmed as staying).
+    addresses: list[str] | None
+    drained: frozenset[str]
+    # The setting the pass ran under (MODES). A pass whose setting changed
+    # under it hands nothing over: each of its writes checks the setting
+    # again, as it checks the drains.
+    mode: str
+    # (zone, record, addresses): what the pass published in each record it
+    # reconciled, under `drained`. A record it did not reconcile is absent.
+    published: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+
+    def published_in(self, zone: str, record: str) -> frozenset[str] | None:
+        """What the pass published in `record`, or None if it did not reconcile it."""
+        for found_zone, found_record, addresses in self.published:
+            if (found_zone, found_record) == (zone, record):
+                return frozenset(addresses)
+        return None
+
+
+class MembershipAbsent(ValueError):
+    """No pass in this job handed anything over that is still current: there
+    is no file, or it is older than MEMBERSHIP_MAX_AGE_SECONDS. Every other
+    refusal of a file is a ValueError of its own: something is wrong."""
+
+
+def membership_file() -> Path | None:
+    """QUILL_MEMBERSHIP_FILE: a file of the caller's own, new for each pass.
+    None when it is not set: nothing is handed over then, and a copy has
+    nothing to copy."""
+    explicit = os.environ.get("QUILL_MEMBERSHIP_FILE", "").strip()
+    return Path(explicit) if explicit else None
+
+
+def clear_membership() -> None:
+    path = membership_file()
+    if path is not None:
+        path.unlink(missing_ok=True)
+
+
+def write_membership(
+    addresses: Iterable[str] | None,
+    drained: Iterable[str],
+    *,
+    mode: str,
+    published: Mapping[tuple[str, str], Iterable[str]] | None = None,
+    now: float | None = None,
+) -> None:
+    if mode not in MODES:
+        raise ValueError("a pass runs under one of the settings (MODES)")
+    path = membership_file()
+    if path is None:
+        return
+    document = {
+        "version": MEMBERSHIP_VERSION,
+        "written_at": time.time() if now is None else now,
+        "mode": mode,
+        "drained": sorted(drained),
+        "published": [
+            {"zone": zone, "record": record, "addresses": sorted(set(values))}
+            for (zone, record), values in sorted((published or {}).items())
+        ],
+        "addresses": None if addresses is None else sorted(addresses),
+    }
+    # A new file of this process's own (mkstemp: created exclusively, mode
+    # 0600, never through a link someone left), renamed over the old one.
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _strings(value: object) -> bool:
+    """A list of names or addresses, each text that is not blank, none twice
+    (cloud_dns_records' value rule). It may be empty."""
+    if not isinstance(value, list):
+        return False
+    try:
+        unique(identity(item) for item in value)
+    except ValueError:
+        return False
+    return True
+
+
+def read_membership(*, now: float | None = None) -> Membership:
+    """What a reconcile pass handed over. Raises MembershipAbsent when there is
+    nothing current (no file, or one too old), and ValueError, saying why,
+    for anything else but a fresh, well-formed file of this user's that no
+    other user can write. Says nothing of the addresses it holds."""
+    path = membership_file()
+    if path is None:
+        raise ValueError("no handover file is configured (QUILL_MEMBERSHIP_FILE); a copy runs only "
+                         "after a pass that hands over to it (enclave-rollout-drain-lib.sh)")
+    try:
+        found = os.lstat(path)
+        if stat.S_ISLNK(found.st_mode):
+            raise ValueError("the attested membership file is a link")
+        # Before it is opened: a pipe or a device would block the read or
+        # never end it.
+        if not stat.S_ISREG(found.st_mode):
+            raise ValueError("the attested membership file is not a plain file")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as handle:
+            status = os.fstat(handle.fileno())
+            # Before a byte is read: whose it is, and who else can write it.
+            if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o022:
+                raise ValueError("the attested membership file is not a plain file of this user's that "
+                                 "no one else can write")
+            raw = handle.read(MEMBERSHIP_MAX_BYTES + 1)
+        if len(raw) > MEMBERSHIP_MAX_BYTES:
+            raise ValueError(f"the attested membership is larger than {MEMBERSHIP_MAX_BYTES} bytes")
+        text = raw.decode("utf-8")
+    except FileNotFoundError:
+        raise MembershipAbsent("no reconcile pass in this job handed anything over (it failed before "
+                               "its records were published, its drains changed under it, or it did "
+                               "not run)") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"the attested membership could not be read ({type(exc).__name__})") from None
+    try:
+        document = json.loads(text)
+    except ValueError:
+        raise ValueError("the attested membership is not JSON") from None
+    version = document.get("version") if isinstance(document, dict) else None
+    if isinstance(version, bool) or version != MEMBERSHIP_VERSION:
+        raise ValueError("the attested membership is not of a version this reads")
+    written = document.get("written_at")
+    # json reads NaN and Infinity as numbers; neither is a time, and NaN
+    # would pass both age checks below. Nor is an integer too large for a
+    # float (math.isfinite and float() raise OverflowError on one).
+    try:
+        timed = not isinstance(written, bool) and isinstance(written, (int, float)) and math.isfinite(written)
+    except OverflowError:
+        timed = False
+    if not timed:
+        raise ValueError("the attested membership has no time")
+    age = (time.time() if now is None else now) - float(written)
+    if age < -60.0:
+        raise ValueError(f"the attested membership is {age:.0f} s old: written after now")
+    if age > MEMBERSHIP_MAX_AGE_SECONDS:
+        raise MembershipAbsent(f"the attested membership is {age:.0f} s old (at most "
+                               f"{MEMBERSHIP_MAX_AGE_SECONDS:.0f} s)")
+    addresses, drained, listed = document.get("addresses"), document.get("drained"), document.get("published")
+    mode = document.get("mode")
+    if not ((addresses is None or (_strings(addresses) and addresses)) and _strings(drained)
+            and isinstance(listed, list) and mode in MODES):
+        raise ValueError("the attested membership cannot be understood")
+    published: list[tuple[str, str, tuple[str, ...]]] = []
+    for entry in listed:
+        if not (isinstance(entry, dict) and set(entry) == {"zone", "record", "addresses"}
+                and _strings([entry["zone"]]) and _strings([entry["record"]])
+                and _strings(entry["addresses"])):
+            raise ValueError("the attested membership cannot be understood")
+        # A record published empty (a policy name whose backup names are
+        # deleted) lists no addresses.
+        published.append((entry["zone"], entry["record"], tuple(entry["addresses"])))
+    try:
+        unique((zone, record) for zone, record, _ in published)
+    except ValueError:
+        raise ValueError("the attested membership names a record twice") from None
+    return Membership(None if addresses is None else list(addresses), frozenset(drained), mode, tuple(published))
+
+
 # Reads -------------------------------------------------------------------
+
+
+def _ipv4(value: object, what: str) -> str:
+    if not isinstance(value, str):
+        raise Unreadable(f"{what} has no address")
+    try:
+        socket.inet_aton(value)
+    except OSError as exc:
+        raise Unreadable(f"{what} is not an IPv4 address") from exc
+    if value.count(".") != 3:
+        raise Unreadable(f"{what} is not an IPv4 address")
+    return value
 
 
 def address(*, attempts: int = READ_ATTEMPTS, deadline: float | None = None) -> str:
@@ -251,16 +561,22 @@ def address(*, attempts: int = READ_ATTEMPTS, deadline: float | None = None) -> 
         ["compute", "addresses", "describe", ADDRESS, "--global"],
         attempts=attempts, deadline=deadline,
     )
-    value = described.get("address") if isinstance(described, dict) else None
-    if not isinstance(value, str):
-        raise Unreadable(f"address resource {ADDRESS} has no address")
-    try:
-        socket.inet_aton(value)
-    except OSError as exc:
-        raise Unreadable(f"address resource {ADDRESS} is not an IPv4 address") from exc
-    if value.count(".") != 3:
-        raise Unreadable(f"address resource {ADDRESS} is not an IPv4 address")
-    return value
+    return _ipv4(described.get("address") if isinstance(described, dict) else None,
+                 f"address resource {ADDRESS}")
+
+
+def records_holding(address_value: str, records: tuple[tuple[str, str], ...] = CANONICAL_RECORDS) -> list[str]:
+    """The records of `records` (zone, name) whose A record holds `address_value`.
+
+    Raises Unreadable if one cannot be read or understood: an empty answer
+    is not an absent record. Never print `address_value`.
+    """
+    held: list[str] = []
+    for zone, record in records:
+        row = listed(zone, record, "A")
+        if row is not None and address_value in record_ips(row):
+            held.append(record)
+    return held
 
 
 def backend_service() -> dict:
@@ -274,9 +590,12 @@ def backend_service() -> dict:
 
 def backends(service: dict) -> list[Backend]:
     """The service's backends. Anything not a regional instance group is unreadable."""
-    listed = service.get("backends", [])
-    if not isinstance(listed, list):
-        raise Unreadable("the backend service's backends could not be understood")
+    # The API leaves out a service's backends when it has none; it never
+    # lists them empty.
+    try:
+        listed = members(service["backends"]) if "backends" in service else []
+    except ValueError:
+        raise Unreadable("the backend service's backends could not be understood") from None
     found: list[Backend] = []
     for entry in listed:
         url = entry.get("group") if isinstance(entry, dict) else None
@@ -285,14 +604,20 @@ def backends(service: dict) -> list[Backend]:
             raise Unreadable("a backend is not a regional instance group")
         raw = entry.get("capacityScaler")
         capacity: float | None
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        # A capacity is a share of the group, from 0 to 1. Anything else (not
+        # a number, NaN, an infinity, below 0 or above 1) is no capacity this
+        # can read: never one above 0, and never 0, out of the balancer. The
+        # range alone refuses NaN and the infinities (no comparison with NaN
+        # holds), and an integer too large for a float raises nothing.
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 <= raw <= 1:
             capacity = None
         else:
             capacity = float(raw)
         found.append(Backend(match.group("region"), match.group("group"), capacity))
-    regions = [backend.region for backend in found]
-    if len(regions) != len(set(regions)):
-        raise Unreadable("two backends share a region")
+    try:
+        unique(backend.region for backend in found)
+    except ValueError:
+        raise Unreadable("two backends share a region") from None
     return found
 
 
@@ -311,27 +636,47 @@ def health() -> dict[str, list[tuple[str, str]]]:
     listed = gcloud_json(
         ["compute", "backend-services", "get-health", BACKEND_SERVICE, "--global"]
     )
-    if listed is None:
-        listed = []
     if not isinstance(listed, list):
         raise Unreadable("the health listing was not a list")
-    by_region: dict[str, list[tuple[str, str]]] = {}
+    regions: list[str] = []
+    listings: list[list[tuple[str, str]]] = []
     for entry in listed:
         url = entry.get("backend") if isinstance(entry, dict) else None
         match = _GROUP_URL.search(url) if isinstance(url, str) else None
         if match is None:
             raise Unreadable("a health entry names no regional instance group")
-        status = entry.get("status") or {}
-        members: list[tuple[str, str]] = []
-        for row in status.get("healthStatus", []) or []:
+        # A group with no instances lists no healthStatus; the API never
+        # lists it empty.
+        status = entry.get("status")
+        if not isinstance(status, dict):
+            raise Unreadable("a health entry cannot be understood")
+        try:
+            rows = members(status["healthStatus"]) if "healthStatus" in status else []
+        except ValueError:
+            raise Unreadable("a health entry cannot be understood") from None
+        instances: list[str] = []
+        states: list[str] = []
+        for row in rows:
             instance = row.get("instance") if isinstance(row, dict) else None
             named = _INSTANCE_URL.search(instance) if isinstance(instance, str) else None
-            state = row.get("healthState") if isinstance(row, dict) else None
-            if named is None or not isinstance(state, str):
+            if named is None:
                 raise Unreadable("a health entry names no instance or state")
-            members.append((named.group("name"), state))
-        by_region[match.group("region")] = members
-    return by_region
+            try:
+                states.append(one_of(row.get("healthState"), HEALTH_STATES))
+            except ValueError:
+                raise Unreadable("a health entry names no instance or state") from None
+            instances.append(named.group("name"))
+        try:
+            unique(instances)
+        except ValueError:
+            raise Unreadable("a health entry names an instance twice") from None
+        regions.append(match.group("region"))
+        listings.append(list(zip(instances, states)))
+    try:
+        unique(regions)
+    except ValueError:
+        raise Unreadable("two health entries share a region") from None
+    return dict(zip(regions, listings))
 
 
 def health_check_requires_readiness(service: dict) -> bool:
@@ -366,35 +711,55 @@ def health_check_requires_readiness(service: dict) -> bool:
     )
 
 
+def group_members(region: str, group: str, *, deadline: float | None = None) -> dict[str, str]:
+    """name -> current action of every instance the regional group `group`
+    lists. Raises Unreadable if it cannot be read, or names an instance or
+    an action it cannot be understood to (one not in KNOWN_ACTIONS), or an
+    instance twice: an empty answer is not an empty group (gcloud lists one
+    as []). With `deadline`, the read is bounded by
+    it (gcloud_json), and one it cuts short raises DeadlineReached."""
+    listed = gcloud_json(
+        ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],
+        deadline=deadline,
+    )
+    if not isinstance(listed, list):
+        raise Unreadable(f"the instances of {group} could not be listed")
+    names: list[str] = []
+    actions: list[str] = []
+    for entry in listed:
+        url = entry.get("instance") if isinstance(entry, dict) else None
+        named = _INSTANCE_URL.search(url) if isinstance(url, str) else None
+        if named is None:
+            raise Unreadable(f"an instance of {group} names no instance or action")
+        try:
+            actions.append(one_of(entry.get("currentAction"), KNOWN_ACTIONS))
+        except ValueError:
+            raise Unreadable(f"an instance of {group} names no instance or action") from None
+        names.append(named.group("name"))
+    # One instance listed twice (deleting, then not) is not one instance
+    # under one action.
+    try:
+        unique(names)
+    except ValueError:
+        raise Unreadable(f"{group} lists an instance twice") from None
+    return dict(zip(names, actions))
+
+
 def instances_leaving(groups: dict[str, str], *, deadline: float | None = None) -> set[str]:
     """Names of the instances that these groups are deleting or abandoning.
 
-    `groups` is region -> managed instance group. One read per group. An
-    instance under one of LEAVING_ACTIONS takes no new balancer connection
-    and is about to stop answering on its own address. Raises Unreadable if
-    a group cannot be read, or names an instance or an action it cannot be
-    understood to: no answer is taken as "nothing is leaving". With
-    `deadline`, every read is bounded by it (gcloud_json), and one it cuts
-    short raises DeadlineReached.
+    `groups` is region -> managed instance group. One read per group
+    (group_members). An instance under one of LEAVING_ACTIONS takes no new
+    balancer connection and is about to stop answering on its own address.
+    Raises Unreadable if a group cannot be read, or names an instance or an
+    action it cannot be understood to: no answer, an empty one included, is
+    taken as "nothing is leaving". With `deadline`, every read is bounded by
+    it, and one it cuts short raises DeadlineReached.
     """
     leaving: set[str] = set()
     for region, group in sorted(groups.items()):
-        listed = gcloud_json(
-            ["compute", "instance-groups", "managed", "list-instances", group, "--region", region],
-            deadline=deadline,
-        )
-        if listed is None:
-            listed = []
-        if not isinstance(listed, list):
-            raise Unreadable(f"the instances of {group} could not be listed")
-        for entry in listed:
-            url = entry.get("instance") if isinstance(entry, dict) else None
-            named = _INSTANCE_URL.search(url) if isinstance(url, str) else None
-            action = entry.get("currentAction") if isinstance(entry, dict) else None
-            if named is None or not isinstance(action, str) or not action:
-                raise Unreadable(f"an instance of {group} names no instance or action")
-            if action in LEAVING_ACTIONS:
-                leaving.add(named.group("name"))
+        members = group_members(region, group, deadline=deadline)
+        leaving.update(name for name, action in members.items() if action in LEAVING_ACTIONS)
     return leaving
 
 
@@ -562,26 +927,33 @@ def _capability_tag_digests() -> set[str]:
     token = _access_token()
     deadline = _monotonic() + READ_TIMEOUT_SECONDS
     digests: set[str] = set()
+    names: list[str] = []
     for _page in range(CAPABLE_LISTING_MAX_PAGES):
         url = f"{ARTIFACT_REGISTRY_API}/{tags}?{urllib.parse.urlencode(query)}"
         answer = _get_json(url, token, deadline)
         if not isinstance(answer, dict):
             raise TypeError("the tag listing was not an object")
-        listed = answer.get("tags", [])
-        if not isinstance(listed, list):
-            raise TypeError("the tag listing's tags were not a list")
-        for tag in listed:
-            name = str(tag.get("name", "")) if isinstance(tag, dict) else ""
-            if not name.lower().startswith(prefix.lower()):
+        # A page with no tags lists none: the API leaves the field out, and
+        # never lists it empty.
+        for tag in members(answer["tags"]) if "tags" in answer else []:
+            if not isinstance(tag, dict):
+                raise TypeError("the tag listing holds an entry that is not a tag")
+            name, version = tag.get("name"), identity(tag.get("version"))
+            # Text that starts with the filter's prefix, which no blank name does.
+            if not isinstance(name, str) or not name.lower().startswith(prefix.lower()):
                 raise ValueError("the tag listing named a tag outside the filter")
-            version = str(tag.get("version", ""))
+            names.append(name)
             if (name.startswith(prefix) and version.startswith(versions_of)
                     and _DIGEST.fullmatch(version.removeprefix(versions_of))):
                 digests.add(version.removeprefix(versions_of))
+        # A tag listed twice, on one page or two, is not one tag.
+        unique(names)
+        # The last page names no next one (an empty token is the API's
+        # default); anything else must be a token.
         page_token = answer.get("nextPageToken")
-        if not page_token:
+        if page_token is None or page_token == "":
             return digests
-        query["pageToken"] = str(page_token)
+        query["pageToken"] = identity(page_token)
     raise ValueError(f"the tag listing ran past {CAPABLE_LISTING_MAX_PAGES} pages")
 
 
@@ -740,12 +1112,20 @@ def standing_probe(host: str) -> int:
 def preroll(region: str) -> int:
     """Refuse to roll a region the balancer is still sending callers to.
 
-    With the setting `off` this reads the setting and nothing else.
+    With the setting `off` this reads the setting, the balancer's address and
+    the canonical records, and nothing else once no record holds the
+    address: until then (the way back is not finished, reconcile-enclave-dns.py
+    canonical_below_the_floor) callers still reach the balancer, and the
+    drains still follow it (balancer_engaged there).
     """
     try:
         mode = current_mode()
+        published = mode
         if mode == "off":
-            return 0
+            held = records_holding(address())
+            if not held:
+                return 0
+            published = f"off, but {', '.join(held)} still hold its address"
         found = [backend for backend in backends(backend_service()) if backend.region == region]
     except Unreadable as exc:
         print(f"balancer preroll check could not read production: {exc}", file=sys.stderr)
@@ -754,7 +1134,7 @@ def preroll(region: str) -> int:
         return 0
     if found[0].capacity is None or found[0].capacity != 0:
         print(
-            f"the balancer is published ({mode}) and {region}'s backend is not at capacity 0: "
+            f"the balancer is published ({published}) and {region}'s backend is not at capacity 0: "
             "a new instance would take callers before any gate. Drain the region first "
             "(tools/reconcile-enclave-dns.py --set-drain-region); see "
             "docs/runbooks/gateway-balancer.md",
