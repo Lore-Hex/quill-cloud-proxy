@@ -9,10 +9,10 @@ import (
 )
 
 func (c *openAICompatibleClient) InvokeRerank(ctx context.Context, req *qtypes.RerankRequest, options ...InvokeOptions) (*qtypes.RerankResponse, error) {
-	if c.provider != "voyage" {
+	if c.provider != "voyage" && c.provider != "deepinfra" {
 		return nil, ErrRerankUnsupported
 	}
-	return invokeRerank(ctx, c.httpc, "voyage", c.baseURL, c.apiKey, req, firstOptions(options))
+	return invokeRerank(ctx, c.httpc, c.provider, c.baseURL, c.apiKey, req, firstOptions(options))
 }
 
 func (c *cohereClient) InvokeRerank(ctx context.Context, req *qtypes.RerankRequest, options ...InvokeOptions) (*qtypes.RerankResponse, error) {
@@ -28,6 +28,11 @@ func (m *multiClient) InvokeRerank(ctx context.Context, req *qtypes.RerankReques
 		return nil, ErrRerankUnsupported
 	}
 	switch normalizeDirectProvider(option.Provider) {
+	case "deepinfra":
+		if m.deepinfra == nil {
+			return nil, ErrRerankUnsupported
+		}
+		return m.deepinfra.InvokeRerank(ctx, req, options...)
 	case "voyage":
 		if m.voyage == nil {
 			return nil, ErrRerankUnsupported

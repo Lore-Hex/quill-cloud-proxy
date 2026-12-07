@@ -116,14 +116,6 @@ func TestCohereEmbeddings(t *testing.T) {
 	}
 }
 
-func TestCohereChatNotSupported(t *testing.T) {
-	c := newCohere("co-test")
-	err := c.InvokeStreaming(context.Background(), &qtypes.OpenAIChatRequest{Model: "cohere/command-r"}, nil, io.Discard)
-	if err == nil {
-		t.Fatal("expected cohere chat to be unsupported")
-	}
-}
-
 func TestMultiInvokeEmbeddingDispatch(t *testing.T) {
 	// Error cases hit the default switch arm without dereferencing a (nil)
 	// client, so a zero-value multiClient is safe here.

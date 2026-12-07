@@ -45,7 +45,11 @@ func TestProviderContracts(t *testing.T) {
 					b, _ := io.ReadAll(p)
 					fields[p.FormName()] = string(b)
 				}
-				if fields["model"] != spec.Upstream || fields["file"] != "audio-bytes" {
+				if spec.Provider == "deepinfra" {
+					if !strings.HasPrefix(spec.URL, "https://api.deepinfra.com/v1/inference/") || !strings.HasSuffix(spec.URL, "/"+spec.Upstream) || len(fields) != 1 || fields["audio"] != "audio-bytes" {
+						t.Fatal("wrong native transcription target or form")
+					}
+				} else if fields["model"] != spec.Upstream || fields["file"] != "audio-bytes" {
 					t.Fatal("lost audio or native model")
 				}
 				if fields["user"] != "" || fields["trace"] != "" {
@@ -55,6 +59,8 @@ func TestProviderContracts(t *testing.T) {
 					if fields["timestamp_granularities"] != "segment" || fields["response_format"] != "" {
 						t.Fatal(fields)
 					}
+				} else if spec.Provider == "deepinfra" {
+					// The exact one-field native request was checked above.
 				} else if spec.JSONOnly() {
 					if fields["timestamp_granularities[]"] != "" || fields["response_format"] != "json" {
 						t.Fatal(fields)
