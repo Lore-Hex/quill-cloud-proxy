@@ -52,6 +52,8 @@ var HostedModels = map[string]bool{
 	"decision-models/baseten-elephant-9b-latest": true,
 	"decision-models/baseten-mammoth-27b-latest": true,
 	"decision-models/baseten-joey-2b-latest":     true,
+	"decision-models/baseten-bison-latest":       true,
+	"decision-models/baseten-groundhog-latest":   true,
 }
 
 // ModelAliases are other routers' names for a hosted decision model. The

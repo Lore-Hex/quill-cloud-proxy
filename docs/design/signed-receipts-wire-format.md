@@ -188,23 +188,52 @@ authoritative for parsing — never guess by shape.
 C = SHA-256("inference-receipt-key-v1" ‖ 0x00 ‖ raw 32-byte public key)
 ```
 
-- GCP: `hex(C)` as an additional Confidential Space nonce entry, positioned
-  after the server-derived entries and before the caller nonce. The document
-  that commits to the receipt key also carries, as its last nonce entry,
-  `"rkv1"` followed by the same lowercase `hex(C)` (68 characters). The
-  gateway hex-encodes every nonce a caller supplies, so no entry a caller
-  supplies can equal or begin with that label.
+- GCP: the labelled entry `"rkv1" + lowercase hex(C)` (4 + 64 = 68 ASCII
+  characters) is appended as the **last** entry of the Confidential Space
+  top-level `eat_nonce` list, giving 4 entries without a launch-config
+  commitment (`[hex(sha256(TLS leaf)), hex(sha256(device blob)), hex(C),
+  "rkv1" + hex(C)]`) or 5 with one (`[hex(sha256(TLS leaf)),
+  hex(sha256(device blob)), hex(C), hex(launch-config), "rkv1" + hex(C)]`).
+  The plain `hex(C)` entry at index 2 is still emitted for older verifiers
+  during rollout and MUST NOT be relied on.
 - AWS: UserData is 128 bytes when a receipt key exists:
   `certFP(32) ‖ deviceHash(32) ‖ exporter-or-zeros(32) ‖ C(32)`.
 - Azure: `runtime_data.receipt_key_fp = hex(C)` (alphabetically last).
 
-Verifier rule: recompute C from the header `jwk` and check **set membership**
-among the document's committed values. The domain-separated pre-image cannot
-collide with cert, device, or exporter hashes, so position is irrelevant.
+Verifier rule: recompute `C` from the header `jwk` and verify the commitment
+according to `att_kind`:
 
-The key-binding attestation is minted at boot with no caller nonce and no
-exporter: it certifies a durable key, not a live channel. Session binding
-remains the `/attestation` + RFC 9266 + fresh-nonce flow.
+- **GCP (`gcp-cs-jwt`):** read ONLY the JWT's top-level `eat_nonce` claim,
+  which MUST be a list (a receipt-key document always carries at least four
+  entries; a lone string or any other shape is rejected). Do NOT walk nested
+  claims, do NOT read a `nonces` claim, and compare only the list's direct
+  string elements (a string inside a nested list or object is not one): one
+  of them must equal `"rkv1" + lowercase hex(C)` exactly, with
+  no trimming, no case folding and no prefix or substring match. Position is
+  not part of the rule: the labelled entry counts wherever it sits in the
+  list, the plain `hex(C)` entry need not be beside it, and elements that are
+  not strings are skipped. Plain `hex(C)` on its own MUST NOT be accepted,
+  wherever it appears, and the verifier MUST also pin the Confidential Space
+  `image_digest` (without an image pin, any Confidential Space workload could
+  mint a Google-signed token containing the labelled entry). Why: on GCP a
+  caller's nonce from `GET /attestation?nonce=...` is placed in the same
+  `eat_nonce` list under the same `quill-cloud` audience, so plain `hex(C)`
+  membership does not show that the gateway placed the value as its receipt
+  key. Every other entry any gateway code path produces is lowercase hex
+  (`[0-9a-f]+`), and `r`, `k`, and `v` are not hex digits, so only an entry
+  prefixed with `"rkv1"` — which no caller can ever produce — proves the
+  gateway emitted it as a receipt key. GCP documents minted by gateway images
+  older than this change do not carry the `"rkv1"` entry and no longer verify.
+- **AWS (`aws-nitro-cose`):** require a `user_data` of exactly 128 bytes whose
+  last 32 bytes equal `C` (the layout above; `C` in any other 32-byte slot
+  does not count), and pin `PCR0` (§8 step 4).
+- **Azure (`azure-maa-jwt`):** require `runtime_data.receipt_key_fp` to equal
+  `lowercase hex(C)`, and pin `HOST_DATA` and the MAA issuer (§8 step 4).
+
+The key-binding attestation is minted at boot, and minted again at each
+re-mint (§2.2), each time with no caller nonce and no exporter: it certifies
+a durable key, not a live channel. Session binding remains the
+`/attestation` + RFC 9266 + fresh-nonce flow.
 
 ## 8. Verification procedure (offline)
 
@@ -213,9 +242,64 @@ remains the `/attestation` + RFC 9266 + fresh-nonce flow.
    document from `/receipt-attestation?sha256=<att_sha256>` or the key log;
    verify its raw bytes hash to `att_sha256`, then verify its signature chain
    to the cloud root (issuer-routed, never shape-routed).
-3. Check `C ∈` committed slots (§7).
-4. Extract the measurement and require membership in the published release
-   history (`/trust/*-release.json` and the accepted-measurement files).
+   For a `gcp-cs-jwt` document that chain is all of the following, and no
+   claim of the token is trusted before the signature has verified:
+   - the token is exactly three dot-separated parts;
+   - the header's `alg` MUST be the exact string `RS256`: no other algorithm,
+     and no other spelling of this one;
+   - the header's `kid` MUST be a non-empty string, and the verifying key is
+     the entry of the issuer's published key set whose `kid` is that exact
+     string (no trimming, no case folding, no prefix or substring match; an
+     entry whose `kid` is not a string never matches). When more than one
+     entry has that `kid`, the first of them in the set's order is the
+     verifying key: a verifier MUST NOT go on to another entry when that one
+     cannot be used or its signature check fails. The entry's `kty` MUST be
+     the exact string `RSA`; otherwise the token is rejected.
+     The key set is the `jwks_uri` named by
+     `https://confidentialcomputing.googleapis.com/.well-known/openid-configuration`,
+     and that `jwks_uri` MUST itself begin with `https://`. The issuer
+     origin in that address is fixed in the verifier and is never taken from
+     the token or from the receipt;
+   - the RSASSA-PKCS1-v1_5 SHA-256 signature MUST verify over the token's
+     first two parts exactly as received (every byte before the last `.`),
+     never over a re-encoding of the decoded header or claims. The signature
+     is the third part read as unpadded base64url. That part is not covered
+     by the signature, so a third part that holds any other character
+     (whitespace, `=`, `+`, `/`) MUST be rejected, not decoded with those
+     characters passed over. A verifier SHOULD also reject a third part that
+     is another spelling of the same bytes (its last character sets bits
+     that stand for nothing), by checking that the decoded signature,
+     encoded again, equals the third part;
+   - then `iss` MUST equal `https://confidentialcomputing.googleapis.com`
+     exactly, and `aud` MUST be the string `quill-cloud` or a list that has
+     that exact string among its elements;
+   - a token whose `dbgstat` claim reports debugging enabled MUST be
+     rejected (a production Confidential Space workload reports
+     `disabled-since-boot`): on a debug image the operator can enter the
+     workload, so the image pin of step 4 no longer says who holds the key.
+   The token's `exp` is not part of this check. The document is the one the
+   receipt pins: the one that was current when the receipt was signed, of
+   those the gateway mints for its receipt key at boot and at each re-mint
+   (§2.2). A receipt outlives it (see "Durability of pinned documents").
+3. Verify the key commitment per §7:
+   - for `gcp-cs-jwt`, read ONLY top-level `eat_nonce` (it must be a list;
+     never nested claims and never `nonces`) and require a string element
+     exactly equal to `"rkv1" + lowercase hex(C)` (plain `hex(C)` and GCP
+     documents minted before the labelled entry MUST be rejected);
+   - for `aws-nitro-cose`, require the last 32 bytes of the 128-byte
+     `user_data` to equal `C`;
+   - for `azure-maa-jwt`, require `runtime_data.receipt_key_fp == lowercase hex(C)`.
+4. Extract the workload measurement (`image_digest` on GCP, `PCR0` on AWS,
+   `HOST_DATA` + MAA issuer on Azure) and require membership in the caller's
+   pinned expected measurement set from the published release history
+   (`/trust/*-release.json` and the accepted-measurement files). On GCP this
+   image pin is mandatory by default: without it, any Confidential Space
+   workload could mint a valid token carrying the `"rkv1"` entry. A
+   Confidential Space token carries the digest in its container claims, at
+   `submods.container.image_digest`. The reference tool takes a top-level
+   `image_digest` claim whenever the token has that key at all, whatever its
+   value, and reads the container path only when the key is absent: an
+   unusable top-level value is refused, not skipped.
 5. Check `iat` skew; if a `nonce` was sent, require the echo.
 6. Recompute `req.hash` and `resp.hash` from held bytes per §4.
 
@@ -224,8 +308,8 @@ material, the same dependency all attestation verification already has.
 
 ### 8.1 Verifier requirements (fail-closed)
 
-Two rules found the hard way by third-party integration; conforming
-verifier APIs MUST enforce both by default:
+Three rules found the hard way by third-party integration; conforming
+verifier APIs MUST enforce all three by default:
 
 - **Bind or refuse.** A verification that is given neither the request
   bytes nor any response bytes proves only that some key signed some
@@ -240,6 +324,27 @@ verifier APIs MUST enforce both by default:
   bytes — NEVER from an endpoint derived from the receipt's own `iss`,
   which is circular: a forgery simply names a host serving its matching
   forged key.
+- **Pin the workload image / measurement.** On GCP, verifying Google's
+  signature, issuer, audience, and the `"rkv1"` entry without pinning
+  `image_digest` proves only that *some* Confidential Space workload minted
+  the token. Verifiers MUST fail closed when no expected `image_digest` pin
+  is supplied, allowing unpinned verification only behind an explicit opt-out
+  (for example `--allow-unpinned-image` in `tools/verify-attestation.py`,
+  which warns loudly when used). The opt-out only covers the case where no
+  pin was given: a pin that WAS supplied MUST be enforced whether or not the
+  opt-out is set. A pin that names no digest MUST be refused, and so MUST a
+  token whose `image_digest` claim is missing, empty, only whitespace or not
+  a string, with or without the opt-out: the comparison is between strings, never between the
+  text forms of other JSON values, and a token that names no image is not a
+  workload document at all. The comparison is whole-string equality that
+  ignores letter case and nothing else. A verifier MAY normalise its OWN pin
+  (the reference tool takes a comma-separated list of digests and trims each
+  entry); it MUST NOT trim or split the token's value, or match it as a
+  prefix, suffix or substring.
+  The same reasoning holds for `PCR0` on AWS and for `HOST_DATA` on
+  Azure (step 4). The reference tool fails closed without a pin for GCP
+  (`image_digest`) and Azure (`HOST_DATA`) documents; for AWS documents it
+  compares `PCR0` only when a pin is supplied, so supply one.
 
 ## 9. What a receipt does NOT prove
 
@@ -288,6 +393,13 @@ jitter. Two conditions bound what the permanent log can miss:
   the next scheduled start to under five minutes; dispatch, fetch, validation and
   persistence add latency. Receipts signed in that gap verify only while the
   instance lives.
+
+Retention is not the same as verifying. GCP key-binding documents minted by
+gateway images older than the `"rkv1"` labelled-entry change (§7) do not carry
+the labelled entry in top-level `eat_nonce`. The log, `/receipt-key`'s
+`att_history` and `/receipt-attestation?sha256=` may still hold them, but they
+do not satisfy §7–§8 and cannot be used to verify receipts.
+
 # Provider evidence (opt-in receipt extension)
 
 Send both `X-Inference-Receipt: <fresh caller nonce>` and
