@@ -14,12 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/directproviders"
 )
 
 func TestProviderEgressCoversCompiledEndpoints(t *testing.T) {
-	for _, spec := range directproviders.All() {
+	for _, spec := range compiledEgressSpecs() {
 		u, _ := url.Parse(spec.BaseURL)
 		want := spec.Provider != "privatemode" && spec.Provider != "maple"
 		if approvedProviderURL(u) != want {
@@ -97,6 +95,8 @@ func TestProviderEgressIncludesNativeMediaAndSearchEndpoints(t *testing.T) {
 
 func TestProviderEgressRejectsBeforeTransport(t *testing.T) {
 	for _, raw := range []string{
+		"http://api.tryjuice.ai/v1", "https://api.tryjuice.ai:8443/v1",
+		"https://cdn.tryjuice.ai/v1", "https://api.tryjuice.ai.attacker.example/v1",
 		"https://attacker.example/v1?secret=do-not-log", "http://api.openai.com/v1",
 		"https://api.openai.com.attacker.example/v1", "https://attacker.api.openai.com/v1",
 		"https://api.openai.com:8443/v1", "https://api.openai.com./v1",
