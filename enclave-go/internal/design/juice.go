@@ -16,9 +16,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/asyncjob"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/directproviders"
 )
 
-const juiceURL = "https://api.tryjuice.ai/v1/generations"
+const juiceURL = directproviders.JuiceBaseURL + "/generations"
 const JuiceModel = "juice-1"
 const MaxPromptCharacters = 32000
 const maxReceiptBytes = 8 << 20
