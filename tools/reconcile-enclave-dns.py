@@ -2022,10 +2022,10 @@ def read_groups(instances: Iterable[dict]) -> GroupListing:
     other region's instances are still judged by their own group. An instance
     in a region with no group of the inventory is in none.
 
-    Inside a phase with a deadline (_CALL: the floor phase of the
-    scheduled job) the reads have until then, and one that it cuts short is no
-    group that cannot be read: it raises DeadlineExceeded, so that no listing
-    is returned without it.
+    Where there is a deadline (_CALL: the scheduled job's floor phase, and
+    every read of who is staying, instances_staying) the reads have until
+    then, and one that it cuts short is no group that cannot be read: it raises
+    DeadlineExceeded, so that no listing is returned without it.
     """
     groups = gcp_enclave_groups()
     regions = sorted({inst["region"] for inst in instances if inst["region"] in groups})
@@ -2086,18 +2086,6 @@ def staying_instances(listing: GroupListing, instances: list[dict]) -> tuple[lis
     return staying, unconfirmed
 
 
-def _groups_leaving(groups: dict[str, str], *, deadline: float | None = None) -> set[str]:
-    """balancer.instances_leaving over `groups`, each group read on its own
-    thread: the same reads, side by side. A read that fails raises as it
-    would have, the first region's in their order."""
-    if len(groups) < 2:
-        return set(balancer.instances_leaving(groups, deadline=deadline))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups), thread_name_prefix="groups") as executor:
-        reads = [executor.submit(balancer.instances_leaving, {region: group}, deadline=deadline)
-                 for region, group in sorted(groups.items())]
-        return set().union(*(read.result() for read in reads))
-
-
 class StayingUnknown(RuntimeError):
     """Which instances are still running and staying could not be read."""
 
@@ -2108,7 +2096,7 @@ class StayingUnknown(RuntimeError):
 STAYING_READ_SECONDS = 10.0
 
 
-def instances_staying(instances: list[dict], mode: str) -> frozenset[str]:
+def instances_staying(instances: list[dict], mode: str, unread: set[str] | None = None) -> frozenset[str]:
     """The names of `instances` still running at their address and, with the
     setting on, that no group is deleting or abandoning.
 
@@ -2119,30 +2107,43 @@ def instances_staying(instances: list[dict], mode: str) -> frozenset[str]:
     left out of that name: its own probes, run when the step was reached,
     left out an instance that had stopped answering, and the pass leaves
     out one its group is deleting or abandoning. The running instances are
-    listed in every setting; with the setting on, the groups of the
-    instances' regions are read too, beside the list and beside each other
-    (_groups_leaving). Both are read by the rule the pass's first reads are
-    (_running_instances, balancer.group_members): an answer those refuse is
-    a read that failed, never an instance that is gone. In the job every read is bounded by the phase's
-    deadline (_CALL), and one it cuts short raises DeadlineExceeded. A read
-    that failed raises StayingUnknown, as does one that took
-    STAYING_READ_SECONDS outside the job, and a list that names none of
-    `instances`, which this pass found running moments ago: an empty answer
-    is not taken as all of them gone.
+    listed in every setting (_running_instances, as the pass's fleet was);
+    with the setting on, the groups of the instances' regions are read too,
+    beside that list, by the rule of the pass's first read of them
+    (read_groups): one that cannot be read leaves nothing of its own region
+    out, and every other region is judged by its own group.
+
+    `unread` holds the regions whose group the pass has already failed to
+    read, and gains those this read fails on. Their groups are not read again
+    here: one that never answers takes 48 s to fail (read_groups), and read
+    again for each name it would use up the phases that write them.
+
+    In the job every read is bounded by the phase's deadline (_CALL), and one
+    it cuts short raises DeadlineExceeded. Outside it, reads that are not all
+    in after STAYING_READ_SECONDS raise StayingUnknown: a group they cut
+    short is not one that cannot be read. So does a list of running instances
+    that fails, or that names none of `instances`, which this pass found
+    running moments ago: an empty answer is not taken as all of them gone.
     """
     phase_ends = _CALL.deadline
     deadline = balancer._monotonic() + STAYING_READ_SECONDS if phase_ends is None else phase_ends
+    failed = set() if unread is None else unread
+    asked = [inst for inst in instances if inst["region"] not in failed] if mode != "off" else []
+
+    def leaving_now() -> frozenset[str]:
+        listing = read_groups(asked)
+        failed.update(listing.unread)
+        return leaving_instances(listing)
+
     try:
-        groups = gcp_enclave_groups() if mode != "off" else {}
-        read = {inst["region"]: groups[inst["region"]] for inst in instances if inst["region"] in groups}
         with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="staying") as executor:
-            leaving = executor.submit(_groups_leaving, read, deadline=deadline) if read else None
+            leaving = executor.submit(_call_until, deadline, _CALL.phase, leaving_now) if asked else None
             with _calls_until(deadline, _CALL.phase):
                 listed = _running_instances()
-            gone = leaving.result() if leaving is not None else set()
+            gone = leaving.result() if leaving is not None else frozenset()
         if instances and not {inst["name"] for inst in instances} & {row["name"] for row in listed}:
             raise ValueError("the running instances' list names none of them")
-    except (DeadlineExceeded, balancer.DeadlineReached) as exc:
+    except DeadlineExceeded as exc:
         if phase_ends is None:
             raise StayingUnknown(
                 "could not read again which instances are still running and staying "
@@ -2152,7 +2153,7 @@ def instances_staying(instances: list[dict], mode: str) -> frozenset[str]:
             f"{_CALL.phase} reached its deadline while it read again which instances "
             "are still running and staying"
         ) from exc
-    except (balancer.Unreadable, *_READ_ERRORS) as exc:
+    except _READ_ERRORS as exc:
         raise StayingUnknown(
             f"could not read again which instances are still running and staying ({exc})"
         ) from exc
@@ -2161,12 +2162,12 @@ def instances_staying(instances: list[dict], mode: str) -> frozenset[str]:
                      if (inst["name"], inst["ip"]) in running and inst["name"] not in gone)
 
 
-def staying_addresses(instances: list[dict], mode: str) -> frozenset[str]:
+def staying_addresses(instances: list[dict], mode: str, unread: set[str] | None = None) -> frozenset[str]:
     """The addresses of those of `instances` still running and staying
     (instances_staying, and what it raises); none if there are none."""
     if not instances:
         return frozenset()
-    names = instances_staying(instances, mode)
+    names = instances_staying(instances, mode, unread)
     return frozenset(inst["ip"] for inst in instances if inst["name"] in names)
 
 
@@ -3868,9 +3869,10 @@ class DerivedProbes:
     """
 
     def __init__(self, healthy: list[dict], tiers: list[tuple[str, Callable]], *,
-                 mode: str, deadline: float | None) -> None:
+                 mode: str, unread: set[str] | None = None, deadline: float | None) -> None:
         self.ips = _probed_ips(healthy)
         self.mode = mode
+        self._unread = set() if unread is None else unread
         self.deadline = deadline
         self._tiers = tiers
         self._answers = {name: {ip: concurrent.futures.Future() for ip in self.ips} for name, _probe in tiers}
@@ -3972,7 +3974,7 @@ class DerivedProbes:
         if not left:
             return
         try:
-            staying = instances_staying(left, self.mode)
+            staying = instances_staying(left, self.mode, self._unread)
         except (StayingUnknown, DeadlineExceeded) as exc:
             self._unknown = exc
             raise
@@ -4044,6 +4046,7 @@ def start_derived_probes(
     signed_digests: list[str],
     *,
     mode: str = "off",
+    unread: set[str] | None = None,
     deadline: float | None = None,
 ) -> dict[str, Probed]:
     """Start the NYTE, confidential and trusted probes now, in the background.
@@ -4056,9 +4059,11 @@ def start_derived_probes(
     Started once the pass knows `healthy` (after the drain snapshot and the
     leaving read), they run while the pass checks the balancer and writes
     the records before them, instead of after. Only the tiers the pass will
-    reach are started. `mode` is the balancer setting (which instances are
-    staying), `deadline` when every answer must be in (derived_deadline;
-    None outside the job, where each probe has its own timeout alone).
+    reach are started. `mode` is the balancer setting and `unread` the regions
+    whose group could not be read this pass (which instances are staying:
+    instances_staying), `deadline` when every answer must be in
+    (derived_deadline; None outside the job, where each probe has its own
+    timeout alone).
     """
     tiers: list[tuple[str, str, tuple[str, ...], Callable]] = []
     if nyte_published():
@@ -4074,7 +4079,7 @@ def start_derived_probes(
     if not tiers:
         return {}
     probes = DerivedProbes(healthy, [(name, probe) for name, _digest, _hosts, probe in tiers],
-                           mode=mode, deadline=deadline)
+                           mode=mode, unread=unread, deadline=deadline)
     probes.start()
     return {name: Probed(probes.ips, tier_digest, hosts, probes, name)
             for name, tier_digest, hosts, _probe in tiers}
@@ -4727,7 +4732,8 @@ def _main_unlocked() -> int:
     # always was. Each region's group is read on its own (read_groups): one
     # that cannot be read leaves nothing of its own region out, and none of
     # its instances is in the attested membership handed to the Route 53
-    # copy (staying_instances).
+    # copy (staying_instances). Nor is it read again for the derived and
+    # regional names (unread_groups, instances_staying).
     leaving: frozenset[str] = frozenset()
     listing = GroupListing({}, frozenset())
     # What the groups said, kept for the membership records: None if one
@@ -4760,8 +4766,9 @@ def _main_unlocked() -> int:
     # records before them are written (start_derived_probes). Each step
     # then writes for the instances still running and staying once its
     # probes have answered, and has until derived_deadline to get there.
+    unread_groups = set(listing.unread)
     derived = start_derived_probes(canonical_healthy, digest, trusted, mode=balancer_mode,
-                                   deadline=derived_deadline(started))
+                                   unread=unread_groups, deadline=derived_deadline(started))
     # The regional probes start once the derived ones have ended, and run as
     # the derived names, the canonical name and its mirrors are written; they
     # are read, and logged, where they always were (probe_regional_after).
@@ -5084,7 +5091,7 @@ def _main_unlocked() -> int:
                                 regional_attested(regional_results),
                                 args.apply,
                                 drained_regions=persistent_excludes,
-                                staying=lambda: staying_addresses(passing, balancer_mode),
+                                staying=lambda: staying_addresses(passing, balancer_mode, unread_groups),
                             )
                         except StayingUnknown as exc:
                             if started is not None:

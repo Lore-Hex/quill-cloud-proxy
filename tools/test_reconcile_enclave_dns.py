@@ -5786,7 +5786,7 @@ class DerivedProbeTests(unittest.TestCase):
                 seen.ahead.append((callable(halted), reconciler._CALL.deadline))
             return not (kwargs.get("confidential_host") and ip in refuses)
 
-        def instances_staying(instances, mode):
+        def instances_staying(instances, mode, unread):
             with lock:
                 seen.reads.append(sorted(inst["name"] for inst in instances))
             if staying is None:
@@ -7042,7 +7042,7 @@ class ProbesAheadThroughTheLimiterTests(unittest.TestCase):
     def test_a_probe_the_deadline_cuts_short_is_no_answer_and_its_step_writes_nothing(self) -> None:
         with self.verifier(hang="203.0.113.3"), \
                 mock.patch.object(reconciler, "instances_staying",
-                                  side_effect=lambda instances, mode: frozenset(
+                                  side_effect=lambda instances, mode, unread: frozenset(
                                       inst["name"] for inst in instances)), \
                 mock.patch.object(reconciler, "current_dns_ips", return_value=[]), \
                 mock.patch.object(reconciler, "reconcile_dns_record") as written:
@@ -7363,13 +7363,15 @@ class StayingTests(unittest.TestCase):
     def far() -> float:
         return reconciler.balancer._monotonic() + 60
 
-    def staying(self, mode: str, *, rows, leaving=None, deadline: float | None = None):
+    def staying(self, mode: str, *, rows, group=None, deadline: float | None = None, unread: set[str] | None = None):
+        """instances_staying, the running instances listed by rows() and each group's by group(region)."""
         with mock.patch.object(reconciler, "_running_enclave_rows", side_effect=rows), \
-                mock.patch.object(reconciler.balancer, "instances_leaving",
-                                  side_effect=leaving or AssertionError(f"{mode} read a group")), \
+                mock.patch.object(reconciler.balancer, "group_members",
+                                  side_effect=group or AssertionError(f"{mode} read a group")), \
                 reconciler._calls_until(deadline, "the derived phase"), \
-                contextlib.redirect_stderr(io.StringIO()):
-            return reconciler.instances_staying(self.INSTANCES, mode)
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            self.log = log
+            return reconciler.instances_staying(self.INSTANCES, mode, unread)
 
     def test_with_the_setting_off_the_running_instances_are_listed_and_no_group_is_read(self) -> None:
         self.assertEqual(self.staying("off", rows=lambda: self.rows("central", "west")), frozenset({"central"}))
@@ -7390,89 +7392,127 @@ class StayingTests(unittest.TestCase):
             staying.assert_not_called()
 
     def test_with_the_setting_on_an_instance_its_group_is_deleting_is_not_staying(self) -> None:
-        asked: list[tuple[dict, object]] = []
+        asked: list[tuple[str, str, object]] = []
         lock = threading.Lock()
 
-        def leaving(groups, *, deadline=None):
+        def group(region, name, *, deadline=None):
             with lock:
-                asked.append((dict(groups), deadline))
-            return {"east"}
+                asked.append((region, name, deadline))
+            return {"us-central1": {"central": "NONE"}, "us-east4": {"east": "DELETING"}}[region]
 
         deadline = self.far()
         groups = reconciler.gcp_enclave_groups()
         for mode in ("mixed", "only"):
             with self.subTest(mode=mode):
                 asked.clear()
-                staying = self.staying(mode, rows=lambda: self.rows("central", "east"),
-                                       leaving=leaving, deadline=deadline)
+                staying = self.staying(mode, rows=lambda: self.rows("central", "east"), group=group, deadline=deadline)
                 self.assertEqual(staying, frozenset({"central"}))
                 # Each region's group on its own, under the same deadline.
-                self.assertEqual(sorted(asked, key=lambda item: sorted(item[0])), [
-                    ({"us-central1": groups["us-central1"]}, deadline),
-                    ({"us-east4": groups["us-east4"]}, deadline)])
+                self.assertEqual(sorted(asked), [("us-central1", groups["us-central1"], deadline),
+                                                 ("us-east4", groups["us-east4"], deadline)])
 
-    def test_each_regions_group_is_read_beside_the_others_and_any_failure_is_raised(self) -> None:
-        groups = {"us-central1": "group-central", "us-east4": "group-east", "us-west1": "group-west"}
-        both = threading.Barrier(len(groups), timeout=5)
+    def test_the_running_instances_and_every_group_are_read_beside_each_other(self) -> None:
+        # Each read waits here for the others: read one at a time, they would
+        # never all arrive.
+        together = threading.Barrier(1 + len(self.INSTANCES), timeout=5)
 
-        def side_by_side(read, *, deadline=None):
-            # Every region's read waits here for the others: read one at a
-            # time, they would never all arrive.
-            both.wait()
-            return {f"{region}-leaving" for region in read}
+        def rows():
+            together.wait()
+            return self.rows("central", "east")
 
-        with mock.patch.object(reconciler.balancer, "instances_leaving", side_effect=side_by_side):
-            self.assertEqual(reconciler._groups_leaving(groups, deadline=1.0),
-                             {"us-central1-leaving", "us-east4-leaving", "us-west1-leaving"})
+        def group(region, _name, *, deadline=None):
+            together.wait()
+            return {}
 
-        def one_fails(read, *, deadline=None):
-            if "us-east4" in read:
-                raise reconciler.balancer.Unreadable("us-east4: gcloud compute instance-groups managed failed")
-            return set()
+        self.assertEqual(self.staying("only", rows=rows, group=group), frozenset({"central", "east"}))
 
-        with mock.patch.object(reconciler.balancer, "instances_leaving", side_effect=one_fails):
-            with self.assertRaisesRegex(reconciler.balancer.Unreadable, "us-east4"):
-                reconciler._groups_leaving(groups, deadline=1.0)
-        with mock.patch.object(reconciler.balancer, "instances_leaving", return_value={"east"}) as single:
-            self.assertEqual(reconciler._groups_leaving({"us-east4": "group-east"}, deadline=1.0), {"east"})
-        single.assert_called_once_with({"us-east4": "group-east"}, deadline=1.0)
+    def test_a_group_that_cannot_be_read_leaves_nothing_of_its_own_region_out(self) -> None:
+        # By the rule of the pass's first read of the groups: every other
+        # region is still judged by its own group, and it is logged.
+        group_of = reconciler.gcp_enclave_groups()
+        lists = {"us-central1": {"central": "DELETING"}, "us-east4": {"east": "DELETING"}}
+        for job, error, (unread, staying) in itertools.product(
+                (True, False), (reconciler.balancer.Unreadable("unreadable"), ValueError("unreadable")),
+                (({"us-east4"}, {"east"}), ({"us-central1", "us-east4"}, {"central", "east"}))):
+            asked: list[str] = []
+
+            def group(region, _name, *, deadline=None):
+                asked.append(region)
+                if region in unread:
+                    raise error
+                return lists[region]
+
+            def again(remembered: set[str] | None) -> frozenset[str]:
+                asked.clear()
+                return self.staying("only", rows=lambda: self.rows("central", "east"), group=group,
+                                    deadline=self.far() if job else None, unread=remembered)
+
+            with self.subTest(job=job, error=error, unread=unread):
+                remembered: set[str] = set()
+                self.assertEqual(again(remembered), staying)
+                self.assertEqual(sorted(asked), ["us-central1", "us-east4"])
+                self.assertEqual(self.log.getvalue().splitlines(), [
+                    f"reconcile: the instances of {group_of[region]} could not be read (unreadable); none of "
+                    f"{region} is left out as leaving, or confirmed as staying, this pass"
+                    for region in sorted(unread)])
+                # The pass remembers it, and does not read it again, or say so again.
+                self.assertEqual(remembered, unread)
+                self.assertEqual(again(remembered), staying)
+                self.assertEqual(sorted(asked), sorted({"us-central1", "us-east4"} - unread))
+                self.assertEqual(self.log.getvalue(), "")
+                self.assertEqual(remembered, unread)
+                # A read that is told of none asks every group.
+                self.assertEqual(again(None), staying)
+                self.assertEqual(sorted(asked), ["us-central1", "us-east4"])
+        # Which are running is still the list's to say.
+        self.assertEqual(self.staying("only", rows=lambda: self.rows("central"), group=lambda *args, **kwargs: {},
+                                      unread={"us-east4"}), frozenset({"central"}))
 
     def test_a_read_that_fails_or_runs_out_of_time_is_not_an_answer(self) -> None:
         def broken():
             raise RuntimeError("gcloud compute instances list failed after 3 attempts")
 
-        def unreadable(groups, *, deadline=None):
+        def readable(region, _name, *, deadline=None):
+            return {}
+
+        def unreadable(region, _name, *, deadline=None):
             raise reconciler.balancer.Unreadable("a group could not be read")
 
-        def late(groups, *, deadline=None):
-            raise reconciler.balancer.DeadlineReached("a group read reached its deadline")
+        def late(region, name, *, deadline=None):
+            # One group alone: the other is read.
+            if region == "us-east4":
+                raise reconciler.balancer.DeadlineReached("a group read reached its deadline")
+            return readable(region, name)
 
         def list_late():
             raise reconciler._deadline_reached()
 
         could_not = r"^could not read again which instances are still running and staying \("
-        for job, (name, mode, rows, leaving) in itertools.product((True, False), (
+        for job, (name, mode, rows, group) in itertools.product((True, False), (
                 ("list fails", "off", broken, None),
                 ("list is not a list", "off", lambda: {"items": []}, None),
                 ("list names none of them", "off", lambda: self.rows("west", "retired"), None),
-                ("list is empty", "mixed", lambda: [], lambda groups, *, deadline=None: set()),
-                ("group read fails", "mixed", lambda: self.rows("central", "east"), unreadable))):
+                ("list is empty", "mixed", lambda: [], readable),
+                ("list and groups fail", "mixed", broken, unreadable))):
             with self.subTest(case=name, job=job), self.assertRaisesRegex(reconciler.StayingUnknown, could_not):
-                self.staying(mode, rows=rows, leaving=leaving, deadline=self.far() if job else None)
+                self.staying(mode, rows=rows, group=group, deadline=self.far() if job else None)
         # One its deadline cuts short: in the job the phase's, which ends the
-        # phase; in any other pass its own, which ends the read alone.
-        for name, mode, rows, leaving in (
+        # phase; in any other pass its own, which ends the read alone. A group
+        # cut short is not one that cannot be read.
+        for name, mode, rows, group in (
                 ("list runs out of time", "off", list_late, None),
                 ("group read runs out of time", "mixed", lambda: self.rows("central", "east"), late)):
             with self.subTest(case=name):
+                unread: set[str] = set()
                 with self.assertRaisesRegex(reconciler.DeadlineExceeded,
                                             "^the derived phase reached its deadline while it read again which "
                                             "instances are still running and staying$"):
-                    self.staying(mode, rows=rows, leaving=leaving, deadline=self.far())
+                    self.staying(mode, rows=rows, group=group, deadline=self.far(), unread=unread)
                 with self.assertRaisesRegex(reconciler.StayingUnknown,
                                             "^could not read again which instances are still running and staying "
                                             "in 10 s$"):
-                    self.staying(mode, rows=rows, leaving=leaving)
+                    self.staying(mode, rows=rows, group=group, unread=unread)
+                self.assertEqual(unread, set())
 
     def test_outside_the_job_the_read_has_ten_seconds_in_all(self) -> None:
         # The list's first attempt fails after 4 s, and the second, half a
@@ -7490,13 +7530,13 @@ class StayingTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 1, "", "unavailable")
                 raise subprocess.TimeoutExpired(argv, timeout)
 
-            def leaving(groups, *, deadline=None):
+            def group(_region, _name, *, deadline=None):
                 asked.append(deadline)
-                return set()
+                return {}
 
             with self.subTest(job=job), \
                     mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
-                    mock.patch.object(reconciler.balancer, "instances_leaving", side_effect=leaving), \
+                    mock.patch.object(reconciler.balancer, "group_members", side_effect=group), \
                     mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
                     mock.patch.object(reconciler, "GCLOUD_RETRY_SECONDS", 0.5), \
                     mock.patch.object(reconciler.time, "sleep", side_effect=lambda seconds: clock.__setitem__(
@@ -7509,6 +7549,51 @@ class StayingTests(unittest.TestCase):
             self.assertEqual(attempts, [(1000.0, 10.0), (1004.5, 10.0), (1015.5, 10.0)] if job
                              else [(1000.0, 10.0), (1004.5, 5.5)])
             self.assertEqual(set(asked), {ends})
+
+    def test_a_groups_own_retries_end_by_the_reads_deadline(self) -> None:
+        # One group, read for real (group_members, balancer.gcloud_json: three
+        # attempts of 15 s at most, 1 s and 2 s apart): each attempt fails
+        # after `fails` seconds, or hangs. What fails three times in time is
+        # a group that cannot be read; one the deadline cuts short, or leaves
+        # no time for its next attempt, is no group that cannot be read.
+        hangs = float("inf")
+        unread, cut, unknown = "unread", reconciler.DeadlineExceeded, reconciler.StayingUnknown
+        for phase, fails, outcome, took in (
+            # Outside the job: 10 s.
+            (None, 0.5, unread, 4.5), (None, 2.0, unread, 9.0), (None, 2.4, unknown, 10.0), (None, 4.0, unknown, 9.0),
+            (None, hangs, unknown, 10.0),
+            # In it, what is left of the phase.
+            (60.0, hangs, unread, 48.0), (48.0, hangs, unread, 48.0), (47.0, hangs, cut, 47.0),
+            (40.0, 4.0, unread, 15.0), (14.0, 4.0, cut, 14.0), (3.0, hangs, cut, 3.0), (0.0, hangs, cut, 0.0),
+        ):
+            clock = [1000.0]
+
+            def spend(seconds: float) -> None:
+                clock[0] += seconds
+
+            def run(command, timeout):
+                spend(min(fails, timeout))
+                if fails > timeout:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                return subprocess.CompletedProcess(command, 1, "", "")
+
+            remembered: set[str] = set()
+            with self.subTest(phase=phase, fails=fails), \
+                    mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(reconciler.balancer, "_sleep", side_effect=spend), \
+                    mock.patch.object(reconciler.balancer, "_run", side_effect=run), \
+                    mock.patch.object(reconciler, "_running_enclave_rows", return_value=self.rows("central")), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    reconciler._calls_until(None if phase is None else 1000.0 + phase, "the derived phase"):
+                def again() -> frozenset[str]:
+                    return reconciler.instances_staying(self.INSTANCES[:1], "only", remembered)
+
+                if outcome == unread:
+                    self.assertEqual(again(), frozenset({"central"}))
+                else:
+                    self.assertRaises(outcome, again)
+                self.assertEqual(remembered, {"us-central1"} if outcome == unread else set())
+                self.assertEqual(clock[0] - 1000.0, took)
 
     def test_in_the_job_each_read_is_bounded_by_the_phase_that_makes_it(self) -> None:
         bounds: list[tuple[str, float | None]] = []
@@ -9431,10 +9516,12 @@ class StrictReaderTests(unittest.TestCase):
         self.assertEqual(self.read(lambda command: "[]", reconciler.discover_instances)[0], [])
         assert_unknown(*again("[]"))
 
-    def test_a_group_listing_that_says_nothing_finds_no_instance_leaving(self) -> None:
+    def test_a_group_listing_that_says_nothing_judges_none_of_its_own_region_and_every_other(self) -> None:
         # With the setting on, the groups are read again beside that listing,
-        # by the reader every other read of a group is made with: an answer
-        # it refuses is a read that failed, never nothing leaving.
+        # by the reader every other read of a group is made with. An answer
+        # it refuses is a group that cannot be read: nothing of its region is
+        # left out, and another region's instance that its own group is
+        # deleting still is.
         fleet = [{"name": "i-1", "region": "us-central1", "ip": self.A},
                  {"name": "i-2", "region": "us-east4", "ip": "203.0.113.6"}]
         running = json.dumps([self.instance(
@@ -9446,19 +9533,21 @@ class StrictReaderTests(unittest.TestCase):
                     "currentAction": action, **fields}
 
         def again(answer: str) -> tuple[object, str]:
-            # us-east4's group answers `answer`, us-central1's that i-1 stays.
+            # us-east4's group answers `answer`, us-central1's that i-1 is leaving.
             def answers(command: list[str]) -> str:
                 if "instance-groups" not in command:
                     return running
                 return answer if command[command.index("--region") + 1] == "us-east4" \
-                    else json.dumps([managed("i-1", "NONE")])
+                    else json.dumps([managed("i-1", "DELETING")])
 
             return self.read(answers, lambda: reconciler.instances_staying(fleet, "mixed"))
 
         good = [managed("i-2", "DELETING"), managed("i-4", "NONE")]
-        for rows, staying in ((good, {"i-1"}), ([managed("i-2", "NONE")], {"i-1", "i-2"}), ([], {"i-1", "i-2"})):
+        for rows, staying in ((good, set()), ([managed("i-2", "NONE")], {"i-2"}), ([], {"i-2"})):
             with self.subTest(well_formed=rows):
-                self.assertEqual(again(json.dumps(rows))[0], staying)
+                outcome, printed = again(json.dumps(rows))
+                self.assertEqual(outcome, staying)
+                self.assertEqual(printed, "")
         shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("[null]", "[null]"), ("[1]", "[1]"),
                   ("[{}]", "[{}]"), ("no action", json.dumps([dict(good[0], currentAction=None)])),
                   ("an action that is a list", json.dumps([dict(good[0], currentAction=["NONE"])])),
@@ -9468,7 +9557,12 @@ class StrictReaderTests(unittest.TestCase):
             may_be_empty=frozenset({""}))]
         for label, answer in shapes:
             with self.subTest(answer=label):
-                self.assert_unreadable(*again(answer), kinds=(reconciler.StayingUnknown,))
+                outcome, printed = again(answer)
+                self.assertEqual(outcome, {"i-2"})
+                self.assertRegex(printed, r"\Areconcile: the instances of quill-enclave-mig-useast4 could not be read "
+                                          r"\([^\n]*\); none of us-east4 is left out as leaving, or confirmed as "
+                                          r"staying, this pass\n\Z")
+                self.assertFalse(leaks(printed), printed)
 
     def test_a_managed_zone_that_says_nothing_refuses_geo(self) -> None:
         shapes = [*NOT_AN_OBJECT, ("an object without visibility", "{}")]

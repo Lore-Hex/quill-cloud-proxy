@@ -3120,8 +3120,8 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      "            self._probe_tiers(ip)\n",
      f"{T_DNS}:DerivedProbeTests.test_the_derived_steps_have_the_jobs_deadline_and_outside_the_job_none"),
     ("the derived steps wait past their deadline", R,
-     "                                   deadline=derived_deadline(started))\n",
-     "                                   deadline=None)\n",
+     "                                   unread=unread_groups, deadline=derived_deadline(started))\n",
+     "                                   unread=unread_groups, deadline=None)\n",
      f"{T_DNS}:DerivedProbeTests.test_the_derived_steps_have_the_jobs_deadline_and_outside_the_job_none"),
     ("a read of who is staying that the deadline cuts short is one that failed", R,
      "        if phase_ends is None:\n            raise StayingUnknown(\n",
@@ -3152,17 +3152,99 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
         f"{T_DNS}:StayingTests.test_a_list_read_again_that_cannot_be_understood_takes_nobody_out",
         f"{T_DNS}:StrictReaderTests.test_an_instance_listing_that_says_nothing_finds_no_instance_gone",
     )],
-    ("a group read again that cannot be understood has nothing leaving", R,
-     "            gone = leaving.result() if leaving is not None else set()\n",
-     "            try:\n"
-     "                gone = leaving.result() if leaving is not None else set()\n"
-     "            except balancer.Unreadable:\n"
-     "                gone = set()\n",
-     f"{T_DNS}:StrictReaderTests.test_a_group_listing_that_says_nothing_finds_no_instance_leaving"),
-    ("outside the job the groups alone have all the time they like", R,
-     "executor.submit(_groups_leaving, read, deadline=deadline) if read else None",
-     "executor.submit(_groups_leaving, read, deadline=phase_ends) if read else None",
-     f"{T_DNS}:StayingTests.test_outside_the_job_the_read_has_ten_seconds_in_all"),
+    ("a list read again waits for the groups", R,
+     "            with _calls_until(deadline, _CALL.phase):\n                listed = _running_instances()\n",
+     "            if leaving is not None:\n"
+     "                leaving.exception()\n"
+     "            with _calls_until(deadline, _CALL.phase):\n                listed = _running_instances()\n",
+     f"{T_DNS}:StayingTests.test_the_running_instances_and_every_group_are_read_beside_each_other"),
+    ("with the setting on no group is read again", R,
+     "    asked = [inst for inst in instances if inst[\"region\"] not in failed] if mode != \"off\" else []\n",
+     "    asked: list[dict] = []\n",
+     f"{T_DNS}:StayingTests.test_with_the_setting_on_an_instance_its_group_is_deleting_is_not_staying"),
+    ("with the setting off the groups are read again", R,
+     "    asked = [inst for inst in instances if inst[\"region\"] not in failed] if mode != \"off\" else []\n",
+     "    asked = [inst for inst in instances if inst[\"region\"] not in failed]\n",
+     f"{T_DNS}:StayingTests.test_with_the_setting_off_the_running_instances_are_listed_and_no_group_is_read"),
+    *[("a group that cannot be read again is a read that failed", R,
+       "        failed.update(listing.unread)\n",
+       "        failed.update(listing.unread)\n"
+       "        if listing.unread:\n"
+       "            raise RuntimeError(\"a group could not be read\")\n",
+       gate) for gate in (
+        f"{T_DNS}:StayingTests.test_a_group_that_cannot_be_read_leaves_nothing_of_its_own_region_out",
+        f"{T_DNS}:StrictReaderTests."
+        "test_a_group_listing_that_says_nothing_judges_none_of_its_own_region_and_every_other",
+        f"{T_RECONCILE}:StayingTests.test_a_group_that_cannot_be_read_changes_no_name",
+    )],
+    *[("beside a group that cannot be read again no other region is judged", R,
+       "        return leaving_instances(listing)\n",
+       "        return leaving_instances(listing) if not failed else frozenset()\n",
+       gate) for gate in (
+        f"{T_DNS}:StrictReaderTests."
+        "test_a_group_listing_that_says_nothing_judges_none_of_its_own_region_and_every_other",
+        f"{T_RECONCILE}:StayingTests."
+        "test_beside_a_group_that_cannot_be_read_an_instance_leaving_another_is_left_out",
+    )],
+    *[("a group that cannot be read again leaves its whole region out", R,
+       'if (inst["name"], inst["ip"]) in running and inst["name"] not in gone)\n',
+       'if (inst["name"], inst["ip"]) in running and inst["name"] not in gone\n'
+       '                     and inst["region"] not in failed)\n',
+       gate) for gate in (
+        f"{T_DNS}:StayingTests.test_a_group_that_cannot_be_read_leaves_nothing_of_its_own_region_out",
+        f"{T_RECONCILE}:StayingTests.test_a_group_that_cannot_be_read_changes_no_name",
+    )],
+    *[("a group that cannot be read is read again for every name", R,
+       "        failed.update(listing.unread)\n", "",
+       gate) for gate in (
+        f"{T_DNS}:StayingTests.test_a_group_that_cannot_be_read_leaves_nothing_of_its_own_region_out",
+        f"{T_RECONCILE}:DeadlineTests.test_a_group_that_never_answers_is_read_once_and_every_name_is_written",
+    )],
+    *[("a group the pass's first read could not is read again", R,
+       "    unread_groups = set(listing.unread)\n", "    unread_groups: set[str] = set()\n",
+       gate) for gate in (
+        f"{T_RECONCILE}:StayingTests.test_a_group_that_cannot_be_read_changes_no_name",
+        f"{T_RECONCILE}:DeadlineTests.test_a_group_that_never_answers_is_read_once_and_every_name_is_written",
+    )],
+    ("the derived names read again a group the pass could not", R,
+     "                                   unread=unread_groups, deadline=derived_deadline(started))\n",
+     "                                   deadline=derived_deadline(started))\n",
+     f"{T_RECONCILE}:DeadlineTests.test_a_group_that_never_answers_is_read_once_and_every_name_is_written"),
+    ("each derived name reads again a group the last could not", R,
+     "            staying = instances_staying(left, self.mode, self._unread)\n",
+     "            staying = instances_staying(left, self.mode)\n",
+     f"{T_RECONCILE}:DeadlineTests.test_a_group_that_never_answers_is_read_once_and_every_name_is_written"),
+    ("the regional names read again a group the pass could not", R,
+     "staying=lambda: staying_addresses(passing, balancer_mode, unread_groups),",
+     "staying=lambda: staying_addresses(passing, balancer_mode),",
+     f"{T_RECONCILE}:DeadlineTests.test_a_group_that_never_answers_is_read_once_and_every_name_is_written"),
+    ("the regional names' read forgets the groups the pass could not read", R,
+     "    names = instances_staying(instances, mode, unread)\n",
+     "    names = instances_staying(instances, mode)\n",
+     f"{T_RECONCILE}:DeadlineTests.test_a_group_that_never_answers_is_read_once_and_every_name_is_written"),
+    ("a group the deadline cuts short is remembered as one that cannot be read", R,
+     "    except DeadlineExceeded as exc:\n        if phase_ends is None:\n            raise StayingUnknown(\n",
+     "    except DeadlineExceeded as exc:\n"
+     '        failed.update(inst["region"] for inst in asked)\n'
+     "        if phase_ends is None:\n            raise StayingUnknown(\n",
+     f"{T_DNS}:StayingTests.test_a_read_that_fails_or_runs_out_of_time_is_not_an_answer"),
+    *[("a group the read's deadline cuts short is one that cannot be read", R,
+       "            except balancer.DeadlineReached as exc:\n"
+       '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n',
+       "",
+       gate) for gate in (
+        f"{T_DNS}:StayingTests.test_a_read_that_fails_or_runs_out_of_time_is_not_an_answer",
+        f"{T_DNS}:StayingTests.test_a_groups_own_retries_end_by_the_reads_deadline",
+    )],
+    *[(name, R, "executor.submit(_call_until, deadline, _CALL.phase, leaving_now) if asked else None",
+       f"executor.submit(_call_until, {given}, _CALL.phase, leaving_now) if asked else None",
+       f"{T_DNS}:StayingTests.{gate}") for name, given in (
+        ("outside the job the groups alone have all the time they like", "phase_ends"),
+        ("the groups read again have all the time they like", "None"),
+    ) for gate in (
+        "test_outside_the_job_the_read_has_ten_seconds_in_all",
+        "test_a_groups_own_retries_end_by_the_reads_deadline",
+    )],
     ("outside the job the read of who is staying has thirty seconds", R,
      "STAYING_READ_SECONDS = 10.0\n", "STAYING_READ_SECONDS = 30.0\n",
      f"{T_DNS}:StayingTests.test_outside_the_job_the_read_has_ten_seconds_in_all"),

@@ -872,10 +872,10 @@ judged by attestation like any other.
   as staying, this pass`). Every other region's group is still read and
   used on its own. The groups are read all at once, so any number that do not
   answer cost a pass what one does: 48 s at most (three attempts of 15 s each
-  and the waits between them). This is the pass's first read of them; the
-  derived and the regional names need a later one as well ("The membership
-  record", below), which a group that still cannot be read fails for all of
-  them.
+  and the waits between them). The pass's later reads of the groups, before
+  it writes the derived and the regional names ("The membership record",
+  below), go by the same rule, and do not read again a group that could not
+  be read.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no name is read from the groups, and every name is
@@ -999,14 +999,16 @@ a verifying pass changed, is refused rather than trusted.
 - Right before it writes the derived names, and again before the regional
   names, a pass reads which instances are still running and, with the setting
   on, which of them their groups are deleting or abandoning, because the
-  probes it writes those names from were started earlier. When that read
-  fails, or answers what cannot be understood, no instance is taken to be
-  gone: the job keeps those names' last-good records and exits 1, with no
-  `[FAIL]` line.
-  Any other pass, for the same reason as above, does not fail: after 10 s at
-  most (`STAYING_READ_SECONDS`) it logs `not using the ... probes started
-  ahead, probing now`, probes the instances it began with where it writes
-  each name, and goes on.
+  probes it writes those names from were started earlier. A group that cannot
+  be read leaves nothing of its own region out, as in the pass's first read of
+  the groups ("Instances a group is removing", above). When the list of
+  running instances cannot be read, or answers what cannot be understood, no
+  instance is taken to be gone: the job keeps those names' last-good records
+  and exits 1, with no `[FAIL]` line.
+  Any other pass, for the same reason as above, does not fail: then, or after
+  10 s (`STAYING_READ_SECONDS`) without every answer, it logs `not using the
+  ... probes started ahead, probing now`, probes the instances it began with
+  where it writes each name, and goes on.
 - Only two failures may wait for the next pass: a read that failed (the
   groups', or the record's own before any write), and a marker that alone
   could not be rewritten. Each is a warning while the record's marker is
