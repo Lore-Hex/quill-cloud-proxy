@@ -137,7 +137,7 @@ func TestRerankAuthorizedOptionGuards(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if option, err := rerankAuthorizedOption(&a); err == nil || err.Error() != "rerank requires a prepaid Voyage or Cohere route" || option != (llm.InvokeOptions{}) {
+				if option, err := rerankAuthorizedOption(&a); err == nil || err.Error() != "rerank requires a supported prepaid route" || option != (llm.InvokeOptions{}) {
 					t.Fatalf("option=%+v error=%v", option, err)
 				}
 			})
