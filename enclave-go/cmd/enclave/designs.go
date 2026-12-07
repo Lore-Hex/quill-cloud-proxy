@@ -15,10 +15,20 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/asyncjob"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/design"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/directproviders"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 var juiceGateway *design.Juice
+
+func newProductionJuice(key string) (*design.Juice, error) {
+	client, err := llm.NewProviderHTTPClientFor(directproviders.JuiceBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return design.NewJuice(key, client.Transport)
+}
 
 type designRequest struct {
 	Model  string `json:"model"`
