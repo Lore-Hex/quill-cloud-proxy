@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,12 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too, and writes no bytecode where none is to be written
+# (check_fresh_environments). Empty outside a run that asks for neither.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 FIXTURES = ROOT / "tools/testdata/balancer-off"
 BEFORE = "2e4f4d10d236c92e495a78475bf3d9d0f2a4a17c"
 TEST_BASH = os.environ.get("TR_TEST_BASH", "/bin/bash")
@@ -43,10 +50,28 @@ DESCRIBE_GROUP = (
 )
 # Every read the balancer and autoscaler tooling adds to a roll. Nothing else
 # may differ from the fixtures, and none of these changes anything.
-LIST_GROUP = f"gcloud --project quill-cloud-proxy compute instance-groups managed list --filter=name={MIG} --format=json"
+LIST_GROUP = (f"gcloud --project quill-cloud-proxy compute instance-groups managed list --regions={REGION} "
+              f"--filter=name={MIG} --format=json")
 READ_SETTING = (
     "gcloud dns record-sets list --zone trustedrouter-com --name _rollout-drain.api.trustedrouter.com. "
     "--type TXT --project quill-cloud-proxy --format=json"
+)
+# With the setting off, the roll guard also asks whether the canonical name,
+# its mirror or the NYTE name (which carries what the canonical record does)
+# still holds the balancer's address (the way back from `only` is not
+# finished until none does): its address and the three A records.
+READ_ADDRESS = "gcloud compute addresses describe tr-gateway-lb --global --project quill-cloud-proxy --format=json"
+READ_CANONICAL = (
+    "gcloud dns record-sets list --zone trustedrouter-com --name api.trustedrouter.com. "
+    "--type A --project quill-cloud-proxy --format=json"
+)
+READ_MIRROR = (
+    "gcloud dns record-sets list --zone quillrouter-com --name api.quillrouter.com. "
+    "--type A --project quill-cloud-proxy --format=json"
+)
+READ_NYTE = (
+    "gcloud dns record-sets list --zone exchange-nytokenexchange-com --name api.nytokenexchange.com. "
+    "--type A --project quill-cloud-proxy --format=json"
 )
 READ_ONLY_VERBS = (" describe ", " list ", " get-named-ports ", " get-health ", " wait-until ")
 
@@ -81,10 +106,13 @@ def group():
         "name": state["mig"], "region": f"{API}/regions/{state['region']}",
         "targetSize": state["size"],
         "instanceTemplate": f"{API}/global/instanceTemplates/{state['template']}",
-        "namedPorts": state["named_ports"],
         "distributionPolicy": {"zones": [{"zone": f"{API}/zones/{zone}"} for zone in state["zones"]]},
         "status": {"isStable": True},
     }
+    # The API leaves out a list a group does not have, as gcloud prints it:
+    # a group with no named ports has no namedPorts.
+    if state["named_ports"]:
+        document["namedPorts"] = state["named_ports"]
     # A redistribution of None stands for a group whose describe omits the
     # field, which the deploy reads as the API's default, PROACTIVE.
     if state.get("redistribution", "NONE") is not None:
@@ -102,6 +130,14 @@ for needle in list(failing):
         save()
         print("ERROR: (fake gcloud) transient failure", file=sys.stderr)
         sys.exit(1)
+# A read that exits 0 with nothing but whitespace.
+blanks = state.get("blank") or {}
+for needle in list(blanks):
+    if needle in words and blanks[needle]:
+        blanks[needle] -= 1
+        save()
+        print(" ")
+        sys.exit(0)
 
 if " instance-groups managed describe " in words:
     if not state["exists"]:
@@ -123,7 +159,26 @@ elif " instance-groups managed update " in words:
     if wanted is not None and not state.get("redistribution_is_lost"):
         state["redistribution"] = wanted.upper()
 elif " instance-groups managed list " in words:
-    print(json.dumps([group()] if state["exists"] else []))
+    regions = flag("regions")
+    if state.get("group_listing_hangs"):
+        # A listing still under way when the deploy is interrupted.
+        open(os.environ["FAKE_STATE"] + ".listing", "w").close()
+        import time
+        time.sleep(60)
+    if state.get("group_listing_warning"):
+        # What gcloud says when a listing could not reach some of what it
+        # lists: it still exits 0, with what it did reach.
+        print(state["group_listing_warning"], file=sys.stderr)
+    if regions is None and state.get("zone_elsewhere_unreachable"):
+        # Without --regions gcloud lists every region and zone (an
+        # aggregated list), and one it could not reach anywhere is said so.
+        print("WARNING: Some requests did not succeed:\n - unreachable: zones/asia-south2-c", file=sys.stderr)
+    if "group_listing" in state:
+        # What gcloud printed, as it is (StrictListingTests).
+        sys.stdout.write(state["group_listing"])
+    else:
+        shown = state["exists"] and (regions is None or state["region"] in regions.split(","))
+        print(json.dumps([group()] if shown else []))
 elif " instance-groups get-named-ports " in words:
     for port in state["named_ports"]:
         print(f"{port['name']}\t{port['port']}")
@@ -146,10 +201,16 @@ elif " instance-templates list " in words:
 elif " instance-templates describe " in words:
     print(json.dumps({"name": argv[argv.index("describe") + 1], "properties": {"metadata": {"items": [
         {"key": "tee-image-reference", "value": "registry.example/enclave@sha256:" + "b" * 64}]}}}))
+elif " dns record-sets list " in words and flag("type") == "A":
+    record = flag("name")
+    values = (state.get("a_records") or {}).get(record)
+    print(json.dumps([{"name": record, "type": "A", "rrdatas": values}] if values else []))
 elif " dns record-sets list " in words:
     record = flag("name")
     payload = state.get("setting")
     print(json.dumps([{"name": record, "type": "TXT", "rrdatas": [payload]}] if payload else []))
+elif " compute addresses describe " in words:
+    print(json.dumps({"name": "tr-gateway-lb", "address": "198.51.100.7"}))
 elif " backend-services describe " in words:
     print(json.dumps({"name": "tr-gateway-backend", "backends": [
         {"group": f"{API}/regions/{state['region']}/instanceGroups/{state['mig']}",
@@ -251,7 +312,7 @@ class Harness:
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
-            "PATH": self.path, "TMPDIR": str(self.temp), "HOME": str(self.temp),
+            **WATCH, "PATH": self.path, "TMPDIR": str(self.temp), "HOME": str(self.temp),
             "COMMAND_LOG": str(self.log), "FAKE_STATE": str(self.state_file),
             "REAL_PYTHON": sys.executable, "REAL_BASH": TEST_BASH,
             "LANES_FILE": str(self.temp / "lanes.json"), "STATUS_FILE": str(self.temp / "status.json"),
@@ -342,9 +403,10 @@ gc() { gcloud --project "$PROJECT_ID" "$@"; }
 '''
 
 
-def deploy_mig_block(harness: Harness, **extra: str):
+def deploy_mig_command(harness: Harness, **extra: str) -> tuple[list[str], dict[str, str]]:
     """Everything deploy-gcp-mig.sh does once its configuration is settled:
-    from picking a template name to the end, with the real commands."""
+    from picking a template name to the end, with the real commands. The
+    command that runs it and its environment."""
     source = (harness.root / "tools/deploy-gcp-mig.sh").read_text()
     tail = source[source.index("# Pick the next template suffix"):]
     head, rest = tail.split("requested_metadata() {", 1)
@@ -360,11 +422,19 @@ def deploy_mig_block(harness: Harness, **extra: str):
     module = harness.root / "tools/gcp_gateway_balancer.py"
     if module.exists():
         shutil.copyfile(module, tools / "gcp_gateway_balancer.py")
+        # Which it imports, beside it in the checkout and in the image.
+        shutil.copyfile(harness.root / "tools/cloud_dns_records.py", tools / "cloud_dns_records.py")
     (harness.bin / "python3").unlink()
     (harness.bin / "python3").symlink_to(sys.executable)
     (harness.bin / "bash").unlink()
     (harness.bin / "bash").symlink_to(TEST_BASH)
-    return harness.run([TEST_BASH, str(tools / "deploy-gcp-mig.sh")], HARNESS_TOOLS=str(tools), **extra)
+    return [TEST_BASH, str(tools / "deploy-gcp-mig.sh")], harness.env(HARNESS_TOOLS=str(tools), **extra)
+
+
+def deploy_mig_block(harness: Harness, **extra: str):
+    """deploy_mig_command, run to its end."""
+    argv, env = deploy_mig_command(harness, **extra)
+    return subprocess.run(argv, cwd=harness.root, env=env, capture_output=True, text=True, timeout=180)
 
 
 def workflow_step(root: Path, name: str) -> dict:
@@ -418,8 +488,8 @@ ADDED_READS = {
     "recovery-to-active": [SUSPEND, SUSPEND],
     "recovery-to-operator-drain": [SUSPEND, SUSPEND],
     "drain-cleanup": [PRIMARY, SUSPEND],
-    "deploy-update": [LIST_GROUP, READ_SETTING],
-    "deploy-update-and-resize": [LIST_GROUP, READ_SETTING],
+    "deploy-update": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR, READ_NYTE],
+    "deploy-update-and-resize": [LIST_GROUP, READ_SETTING, READ_ADDRESS, READ_CANONICAL, READ_MIRROR, READ_NYTE],
     "deploy-create": [LIST_GROUP],
     "primary-drain-step": [PRIMARY],
     "primary-restore-step": [PRIMARY],
@@ -964,6 +1034,13 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
         self.assertIn(" managed update ", mutating[2])
         self.assertEqual(harness.state()["named_ports"],
                          [{"name": "tls", "port": 443}, {"name": "http", "port": 8080}])
+        # Ports that share a name are kept, each (both reviewers, round 8).
+        harness = Harness(self, named_ports=[{"name": "app", "port": 8080}, {"name": "app", "port": 8081}])
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(changes(harness.commands())[1], (
+            f"gcloud --project quill-cloud-proxy compute instance-groups set-named-ports {MIG} "
+            f"--region={REGION} --named-ports=tls:443,app:8080,app:8081"))
 
     def test_a_port_that_does_not_read_back_stops_the_roll(self) -> None:
         harness = Harness(self, named_ports=[], named_ports_are_lost=True)
@@ -991,15 +1068,32 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
         self.assertNotIn(READ_SETTING, commands)
 
     def test_reads_are_retried_and_one_that_keeps_failing_refuses_before_any_change(self) -> None:
-        harness = Harness(self, fail={" managed list ": 2})
-        result = deploy_mig_block(harness)
-        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        # The group listing (retry_read_json), a record read (the balancer
+        # module's own retries) and the read-back of a named port it sets
+        # (retry_read).
+        for needle in (" managed list ", " dns record-sets list ", " get-named-ports "):
+            harness = Harness(self, named_ports=[], fail={needle: 2})
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, f"{needle}: {result.stderr[-2000:]}")
+            self.assertIn(" instance-groups set-named-ports ", "\n".join(harness.commands()))
         for needle in (" managed list ", " dns record-sets list "):
             harness = Harness(self, fail={needle: 9})
             result = deploy_mig_block(harness)
             self.assertNotEqual(result.returncode, 0, needle)
             self.assertEqual(changes(harness.commands()), [], needle)
             self.assertFalse([line for line in harness.commands() if line.startswith("prune-")])
+        # An answer of only whitespace is a read that failed too (round 7):
+        # read again, never taken as the answer.
+        for needle in (" managed list ", " get-named-ports "):
+            harness = Harness(self, named_ports=[], blank={needle: 2})
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, f"blank {needle}: {result.stderr[-2000:]}")
+            self.assertEqual(sum(needle in f" {line} " for line in harness.commands()), 3, needle)
+        harness = Harness(self, blank={" managed list ": 9})
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"could not read whether {MIG} exists", result.stderr)
+        self.assertEqual(changes(harness.commands()), [])
 
     def test_a_published_balancer_refuses_a_roll_into_a_region_it_still_serves(self) -> None:
         for setting in ('"v3;balancer=mixed"', '"v3;balancer=only;us-east4=operator"'):
@@ -1012,6 +1106,232 @@ class NamedPortAndBalancerGuard(unittest.TestCase):
             result = deploy_mig_block(harness)
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             self.assertEqual(len(changes(harness.commands())), 3)
+
+    def test_an_off_balancer_still_in_a_canonical_record_refuses_a_roll_into_a_region_it_serves(self) -> None:
+        # The way back from `only` is not finished: callers still reach it.
+        for records in ({"api.trustedrouter.com.": ["198.51.100.7"]},
+                        {"api.quillrouter.com.": ["203.0.113.11", "198.51.100.7"]}):
+            harness = Harness(self, setting='"v2"', capacity=1.0, a_records=records)
+            result = deploy_mig_block(harness)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not at capacity 0", result.stderr)
+            self.assertNotIn("198.51.100.7", result.stderr)
+            self.assertEqual(changes(harness.commands()), [])
+            harness = Harness(self, setting='"v2"', capacity=0.0, a_records=records)
+            result = deploy_mig_block(harness)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            self.assertEqual(len(changes(harness.commands())), 3)
+        # Neither holds it: the roll goes on whatever the capacity.
+        harness = Harness(self, setting='"v2"', capacity=1.0,
+                          a_records={"api.trustedrouter.com.": ["203.0.113.11", "203.0.113.12"]})
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+    def test_a_group_listing_that_says_nothing_refuses_before_any_change(self) -> None:
+        # Read as "no such group", it would skip the balancer check and then
+        # update the group the describe finds: a roll into a region the
+        # balancer still serves.
+        from malformed_answers import NOTHING, SENTINEL, value_shapes
+
+        API_BASE = "https://www.googleapis.com/compute/v1/projects/p"
+        regional = {"name": MIG, "region": f"{API_BASE}/regions/{REGION}",
+                    "targetSize": 2, "namedPorts": [{"name": "tls", "port": 443}]}
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("a number", "5"), ("[null]", "[null]"),
+                  ("[1]", "[1]"), ("[{}]", "[{}]"), ("a list of strings", json.dumps([SENTINEL]))]
+        shapes += [(label, json.dumps(rows)) for label, rows in (
+            ("a group without a name", [{key: value for key, value in regional.items() if key != "name"}]),
+            ("a group without a region or zone", [{key: value for key, value in regional.items() if key != "region"}]),
+            ("a name that is not text", [dict(regional, name=[MIG])]),
+            ("a region that is not text", [dict(regional, region=5)]),
+            ("the group beside an entry that is not one", [regional, 1]),
+            ("named ports that are not a list", [dict(regional, namedPorts=SENTINEL)]),
+            ("named ports null", [dict(regional, namedPorts=None)]),
+            ("named ports a number", [dict(regional, namedPorts=5)]),
+            ("a named port that is not an object", [dict(regional, namedPorts=[1])]),
+            ("a named port without a name", [dict(regional, namedPorts=[{"port": 443}])]),
+            ("a port that is text", [dict(regional, namedPorts=[{"name": "tls", "port": "443"}])]),
+            ("a port that is true", [dict(regional, namedPorts=[{"name": "tls", "port": True}])]),
+            ("the tls port twice", [dict(regional, namedPorts=[{"name": "tls", "port": 443}] * 2)]),
+            # Both reviewers, round 8: a port no connection can be sent to,
+            # and tls naming two ports.
+            ("a port of 0", [dict(regional, namedPorts=[{"name": "tls", "port": 443}, {"name": "app", "port": 0}])]),
+            ("a port above 65535", [dict(regional, namedPorts=[{"name": "tls", "port": 65536}])]),
+            ("a port below 0", [dict(regional, namedPorts=[{"name": "app", "port": -1}])]),
+            ("tls naming two ports", [dict(regional, namedPorts=[{"name": "tls", "port": 443},
+                                                                 {"name": "tls", "port": 8443}])]),
+            ("an app port twice", [dict(regional, namedPorts=[{"name": "tls", "port": 443}, {"name": "app", "port": 8080},
+                                                              {"name": "app", "port": 8080}])]),
+            ("a status that is not an object", [dict(regional, status=SENTINEL)]),
+            ("an autoscaler that is not an object", [dict(regional, autoscaler=SENTINEL)]),
+            ("an autoscaler null", [dict(regional, autoscaler=None)]),
+            ("an autoscaler without a name", [dict(regional, autoscaler={"autoscalingPolicy": {}})]),
+            ("a status autoscaler that is not text", [dict(regional, status={"autoscaler": 5})]),
+            ("a distribution policy that is not an object", [dict(regional, distributionPolicy=SENTINEL)]),
+            ("zones that are not a list", [dict(regional, distributionPolicy={"zones": SENTINEL})]),
+            ("zones null", [dict(regional, distributionPolicy={"zones": None})]),
+            ("zones a number", [dict(regional, distributionPolicy={"zones": 5})]),
+            ("a zone that is not an object", [dict(regional, distributionPolicy={"zones": [SENTINEL]})]),
+            ("a zone without its name", [dict(regional, distributionPolicy={"zones": [{"zone": 5}]})]),
+            ("an update policy that is not an object", [dict(regional, updatePolicy=SENTINEL)]),
+            ("a redistribution type that is not text",
+             [dict(regional, updatePolicy={"instanceRedistributionType": 5})]),
+            ("no target size", [{key: value for key, value in regional.items() if key != "targetSize"}]),
+            ("a target size that is text", [dict(regional, targetSize="2")]),
+            ("a target size that is true", [dict(regional, targetSize=True)]),
+        )]
+        # The value rule (malformed_answers.value_shapes): every listing one
+        # value away from a well-formed one, with every part a group can
+        # have: a name or a region that is blank (the reviewers' repro,
+        # round 7), a list that is there and empty, a port, a zone or the
+        # group itself listed twice, a redistribution type it does not know.
+        full = dict(regional, distributionPolicy={"zones": [{"zone": f"{API_BASE}/zones/{REGION}-a"},
+                                                            {"zone": f"{API_BASE}/zones/{REGION}-b"}]},
+                    updatePolicy={"instanceRedistributionType": "NONE"},
+                    status={"isStable": True, "autoscaler": f"{API_BASE}/regions/{REGION}/autoscalers/a"},
+                    autoscaler={"name": "a", "autoscalingPolicy": {"mode": "ON"}})
+        shapes += [(f"the value rule: {label}", json.dumps(answer)) for label, answer in value_shapes(
+            [full], keys={"": ("name", "region"), "[].namedPorts": ("name", "port"),
+                          "[].distributionPolicy.zones": ("zone",)},
+            enums={"[].updatePolicy.instanceRedistributionType": frozenset({"NONE", "PROACTIVE"})},
+            may_be_empty=frozenset({""}), unread=frozenset({"[].autoscaler.autoscalingPolicy"}))]
+        for label, listing in shapes:
+            with self.subTest(listing=label):
+                harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, group_listing=listing)
+                result = deploy_mig_block(harness)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, "could not (understand the listing|read whether)")
+                # Refused by the reader's own check, not by a crash.
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn(SENTINEL, result.stdout + result.stderr)
+                self.assertEqual(changes(harness.commands()), [])
+                self.assertFalse([line for line in harness.commands() if line.startswith("prune-")])
+                # An empty answer was read again.
+                if not listing.strip():
+                    self.assertEqual(harness.commands().count(LIST_GROUP), 3)
+        # Positive controls: a zonal group of the same name is another
+        # group; the regional one is read, and the balancer check refuses.
+        # The API leaves out what a group does not have (no named ports,
+        # status, zones or update policy): read as none, not as unreadable.
+        zonal = {"name": MIG, "zone": f"https://www.googleapis.com/compute/v1/projects/p/zones/{REGION}-a"}
+        bare = {key: value for key, value in regional.items() if key != "namedPorts"}
+        # Ports may share a name (both reviewers, round 8).
+        shared = dict(regional, namedPorts=[{"name": "tls", "port": 443}, {"name": "app", "port": 8080},
+                                            {"name": "app", "port": 8081}, {"name": "top", "port": 65535}])
+        for listing in ([zonal, regional], [bare], [full], [shared]):
+            harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, group_listing=json.dumps(listing))
+            result = deploy_mig_block(harness)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not at capacity 0", result.stderr)
+        harness = Harness(self, exists=False, named_ports=[], group_listing=json.dumps([zonal]))
+        result = deploy_mig_block(harness, MIG_ZONES="us-west1-a,us-west1-b")
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertTrue([line for line in harness.commands() if " managed create " in line])
+
+    def test_the_round_7_reviewers_repros(self) -> None:
+        """Each as the reviewers ran it: the group is there (the describe
+        finds it), at capacity 1 in a balancer that serves its region, and
+        the listing read before the roll does not show it. Each once
+        skipped the balancer check and rolled the group."""
+        url = f"https://www.googleapis.com/compute/v1/projects/p/regions/{REGION}"
+        warning = f"WARNING: Some requests did not succeed:\n - unreachable: {REGION}"
+        for label, state, refusal in (
+            ("a blank name", {"group_listing": json.dumps([{"name": "", "region": url, "targetSize": 2}])},
+             "could not understand the listing"),
+            ("a blank region", {"group_listing": json.dumps([{"name": MIG, "region": " ", "targetSize": 2}])},
+             "could not understand the listing"),
+            ("an incomplete listing of nothing", {"group_listing": "[]", "group_listing_warning": warning},
+             f"could not read whether {MIG} exists"),
+            # A listing of nothing that says nothing more: the group the
+            # describe then finds was never checked.
+            ("a listing of nothing", {"group_listing": "[]"}, "the balancer check did not run"),
+        ):
+            with self.subTest(label):
+                harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0, **state)
+                result = deploy_mig_block(harness)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(refusal, result.stderr)
+                commands = "\n".join(harness.commands())
+                for change in (" set-instance-template ", " managed resize ", " managed create ",
+                               " rolling-action ", " set-named-ports "):
+                    self.assertNotIn(change, commands)
+        # Positive control: the same listing, complete, is read; the balancer
+        # check runs and refuses the roll.
+        harness = Harness(self, setting='"v3;balancer=mixed"', capacity=1.0)
+        result = deploy_mig_block(harness)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not at capacity 0", result.stderr)
+
+    @staticmethod
+    def _end_group(pgid: int) -> None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def test_the_round_8_reviewers_repros(self) -> None:
+        """A zone in another region that cannot be reached (review, round 8):
+        the group listing asks for this region only, so it neither waits
+        for nor is refused over what it does not read, and the roll goes on."""
+        harness = Harness(self, zone_elsewhere_unreachable=True)
+        result = deploy_mig_block(harness)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(harness.commands().count(LIST_GROUP), 1)
+        self.assertNotIn("did not succeed", result.stderr)
+        # The temporary file a listing's stderr goes to is gone (review, round 8),
+        # also when the deploy is interrupted while it lists.
+        self.assertEqual([path.name for path in harness.temp.iterdir() if path.name.startswith("deploy-gcp-mig.")], [])
+        harness = Harness(self, group_listing_hangs=True)
+        argv, env = deploy_mig_command(harness)
+        started = Path(f"{harness.state_file}.listing")
+        process = subprocess.Popen(argv, cwd=harness.root, env=env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(self._end_group, process.pid)
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            self.assertIsNone(process.poll(), "the deploy ended before it listed the group")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.assertTrue([path.name for path in harness.temp.iterdir() if path.name.startswith("deploy-gcp-mig.")])
+        os.killpg(process.pid, signal.SIGTERM)
+        process.wait(timeout=60)
+        # The subshell that made the files ends after the script does: wait
+        # until nothing of the group is left running (on macOS a process that
+        # has ended and waits for launchd to reap it answers EPERM).
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                os.killpg(process.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.assertEqual([path.name for path in harness.temp.iterdir() if path.name.startswith("deploy-gcp-mig.")], [])
+
+    def test_a_listing_file_that_cannot_be_made_leaves_none_behind(self) -> None:
+        """The group listing's stderr file is made and its answer file
+        cannot be (review, round 9): the roll is refused before any change,
+        and the file that was made is removed."""
+        real = shutil.which("mktemp", path="/usr/bin:/bin")
+        assert real is not None
+        harness = Harness(self)
+        made = harness.temp / "mktemp.made"
+        (harness.bin / "mktemp").write_text(
+            "#!/bin/bash\n"
+            "# A listing's second temporary file cannot be made; every other one is.\n"
+            'case "${!#}" in\n'
+            '  */deploy-gcp-mig.*)\n'
+            '    if [ -s "${MADE}" ]; then echo "mktemp: no space left" >&2; exit 1; fi ;;\n'
+            "esac\n"
+            f'path="$({real} "$@")" || exit 1\n'
+            'case "${!#}" in */deploy-gcp-mig.*) echo "${path}" >> "${MADE}" ;; esac\n'
+            'printf "%s\\n" "${path}"\n')
+        (harness.bin / "mktemp").chmod(0o755)
+        result = deploy_mig_block(harness, MADE=str(made))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"could not read whether {MIG} exists; refusing to roll", result.stderr)
+        self.assertNotIn(LIST_GROUP, harness.commands())
+        self.assertEqual(len(made.read_text().splitlines()), 1, made.read_text())
+        self.assertEqual([path.name for path in harness.temp.iterdir() if path.name.startswith("deploy-gcp-mig.")], [])
 
     def test_the_guard_reads_come_before_anything_is_pruned_or_created(self) -> None:
         harness = Harness(self)
