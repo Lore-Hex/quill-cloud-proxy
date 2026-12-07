@@ -1769,14 +1769,47 @@ class DeadlineTests(unittest.TestCase):
         return {name: {"name": name, "type": "A", "ttl": ttl, "rrdatas": list(addresses)}
                 for name in (CANONICAL, MIRROR)}
 
+    # What a region's group takes to answer, an attempt at a time. A hung
+    # attempt is cut at its timeout (15 s); the backoffs are 1 s and 2 s.
+    HUNG = float("inf")
+    NEVER = (HUNG, HUNG, HUNG)
+
+    @contextlib.contextmanager
+    def groups_take(self, fake: Balancer, seconds: dict[str, tuple[float, ...]]):
+        """`fake`'s groups, read by the real reader (group_members, gcloud_json):
+        each region's attempts take `seconds[region]`, in order, on the clock,
+        and the group then lists its instance as staying."""
+        left = {region: list(attempts) for region, attempts in seconds.items()}
+        names = {"us-central1": "central", "us-east4": "east", "us-west1": "west"}
+
+        def run(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[1:5], ["compute", "instance-groups", "managed", "list-instances"])
+            region = command[command.index("--region") + 1]
+            takes = left[region].pop(0)
+            if takes > timeout:
+                self.clock[0] += timeout
+                raise subprocess.TimeoutExpired(command, timeout)
+            self.clock[0] += takes
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                [{"instance": f"zones/z/instances/{names[region]}", "currentAction": "NONE"}]), "")
+
+        def sleep(wait: float) -> None:
+            self.clock[0] += wait
+
+        fake._group_members = balancer.group_members  # type: ignore[method-assign]
+        with mock.patch.object(balancer, "_run", side_effect=run), \
+                mock.patch.object(balancer, "_sleep", side_effect=sleep):
+            yield left
+
     # Below the floor. --------------------------------------------------------
 
     def test_below_the_floor_the_job_has_until_the_canonical_names_deadline_and_no_other_pass_has_one(self) -> None:
         real = reconciler.canonical_below_the_floor
         for job, derived, deadline, groups in (
-            # The groups' reads have a minute, or what is left of the phase.
-            (True, 30.0, 155.0, 90.0), (True, 130.0, 155.0, 155.0),
-            (False, 30.0, None, 90.0), (False, 400.0, None, 460.0),
+            # The groups' reads have what is left of the phase, and in any
+            # other pass the time they take.
+            (True, 30.0, 155.0, 155.0), (True, 130.0, 155.0, 155.0),
+            (False, 30.0, None, None), (False, 400.0, None, None),
         ):
             seen: list[tuple[object, str]] = []
 
@@ -1791,7 +1824,7 @@ class DeadlineTests(unittest.TestCase):
                 result = run_pass("off", fake, unhealthy=(EAST,), job=job, initial_dns=self.published(ADDRESS))
                 self.assertEqual(seen, [(None if deadline is None else self.START + deadline, "the floor phase")])
                 self.assertIsNone(reconciler._CALL_DEADLINE)
-                self.assertEqual(fake.group_deadlines, [self.START + groups])
+                self.assertEqual(fake.group_deadlines, [None if groups is None else self.START + groups])
                 # In time, it does what it does in any pass.
                 self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([CENTRAL], [CENTRAL]))
                 self.assertIn("the canonical record is the floor fallback of the setting off", str(result.code))
@@ -1868,6 +1901,43 @@ class DeadlineTests(unittest.TestCase):
                 self.assertEqual(result.writes.get(MIRROR), written)
                 self.assertIn(said, str(result.code))
 
+    def test_below_the_floor_the_groups_have_the_whole_phase_and_any_other_pass_waits_for_them(self) -> None:
+        # Three instances are the floor here, and two attest, each in a region
+        # of its own. Their groups' reads end when the floor phase does, in
+        # the job, and never in any other pass: no region whose group would
+        # still have answered is left out of the fallback.
+        slow = {"us-central1": (self.HUNG, self.HUNG, 2.0), "us-east4": (self.HUNG, 10.0)}  # 35 s, then 26 s
+        hung = {"us-central1": self.NEVER, "us-east4": (13.0,)}  # 48 s, then 13 s
+        both, replaced = [CENTRAL, EAST], "the canonical record is the floor fallback of the setting off"
+        fallback = self.published(*both, ttl=reconciler.FLOOR_FALLBACK_TTL)
+        for job, derived, groups, before, written, said, at in (
+            # The balancer's address alone: both instances take its place.
+            (True, 30.0, slow, self.published(ADDRESS), both, replaced, 91.0),
+            (False, 30.0, slow, self.published(ADDRESS), both, replaced, 91.0),
+            (False, 400.0, slow, self.published(ADDRESS), both, replaced, 461.0),
+            # The fallback, which holds both already, is left as it is.
+            (True, 30.0, slow, fallback, None, replaced, 91.0),
+            (False, 30.0, slow, fallback, None, replaced, 91.0),
+            # One group never answers: the other's instance alone.
+            (True, 30.0, hung, self.published(ADDRESS), [EAST], replaced, 91.0),
+            (False, 30.0, hung, self.published(ADDRESS), [EAST], replaced, 91.0),
+            # In the job the second read would end just past the phase's
+            # deadline (155 s): nothing is written, over either record.
+            (True, 94.5, slow, self.published(ADDRESS), None, "the floor phase reached its deadline", 155.0),
+            (True, 94.5, slow, fallback, None, "the floor phase reached its deadline", 155.0),
+            # Or its next attempt would begin past it, and is not made.
+            (True, 104.5, slow, fallback, None, "the floor phase reached its deadline", 154.5),
+        ):
+            fake = Balancer()
+            with self.subTest(job=job, derived=derived, groups=groups, before=before[CANONICAL]["rrdatas"]), \
+                    self.late("reconcile_nyte", derived), self.groups_take(fake, groups):
+                self.clock[0] = self.START
+                result = run_pass("off", fake, minimum=3, job=job, initial_dns=before)
+                self.assertEqual(result.writes.get(CANONICAL), written, result.log)
+                self.assertEqual(result.writes.get(MIRROR), written)
+                self.assertIn(said, str(result.code))
+                self.assertEqual(self.clock[0] - self.START, at)
+
     def test_below_the_floor_one_record_written_and_the_next_cut_short(self) -> None:
         # The canonical record is the fallback and its mirror is as it was:
         # the pass says neither that the one is last-good nor that the other
@@ -1904,7 +1974,29 @@ class DeadlineTests(unittest.TestCase):
         self.assertIn("the canonical record is the floor fallback of the setting off", str(result.code))
         self.assertFalse(handed(result), "nothing of the derived names was published")
 
-    def test_groups_that_do_not_answer_have_a_minute_between_them(self) -> None:
+    def test_above_the_floor_only_the_job_gives_up_on_a_group_that_would_answer(self) -> None:
+        # One group never answers (48 s) and the next takes 13 s. Any pass but
+        # the job's waits for it, and hands over what the other groups
+        # confirm; the job's group reads have a minute between them, from
+        # when they begin (20 s in).
+        for job, east, handed_over in (
+            (False, 13.0, [EAST, WEST]),
+            (True, 13.0, None),
+            # Within the minute, the job does too.
+            (True, 10.0, [EAST, WEST]),
+        ):
+            fake = four_regions()
+            groups = {"us-central1": self.NEVER, "us-east4": (east,), "us-west1": (1.0,)}
+            with self.subTest(job=job, east=east), self.groups_take(fake, groups), \
+                    self.late("discover_instances", 20.0):
+                self.clock[0] = self.START
+                result = run_pass("only", fake, serving=FOUR_REGIONS, job=job)
+                self.assertEqual(result.handover["addresses"], handed_over, result.log)
+                # Either way, the records are the same.
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([ADDRESS], [ADDRESS]))
+
+    def test_the_jobs_groups_that_do_not_answer_have_a_minute_between_them(self) -> None:
         # Read one by one, four groups that never answer would take 48 s
         # each, more than the job has.
         fleet = [{"name": f"vm-{region}", "region": region, "ip": CENTRAL} for region in sorted(GROUPS)]
@@ -1914,7 +2006,7 @@ class DeadlineTests(unittest.TestCase):
         def run(hung: set[str]):
             def call(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
                 region = command[command.index("--region") + 1]
-                if region in hung:
+                if region in hung or timeout < 1.0:
                     self.clock[0] += timeout
                     raise subprocess.TimeoutExpired(command, timeout)
                 self.clock[0] += 1.0
@@ -1923,19 +2015,29 @@ class DeadlineTests(unittest.TestCase):
             return call
 
         everywhere = frozenset(GROUPS)
-        for phase, hung, read, took in (
-            # None answers; only the first does not; all do.
-            (None, everywhere, frozenset(), 60.0),
-            (None, {"europe-west4"}, everywhere - {"europe-west4"}, 51.0),
-            (None, set(), everywhere, 4.0),
-            # A phase that ends later leaves them their minute, and one that
-            # ends sooner ends them: no listing is returned.
-            (61.0, everywhere, frozenset(), 60.0),
-            (59.0, everywhere, None, 59.0),
-            (2.5, {"us-east4"}, None, 2.5),
-            (10.0, set(), everywhere, 4.0),
+        first, two = {"europe-west4"}, {"europe-west4", "us-central1"}
+        for job, phase, hung, read, took in (
+            # None answers; only the first does not, or the first two; all do.
+            (True, None, everywhere, frozenset(), 60.0),
+            (True, None, first, everywhere - first, 51.0),
+            (True, None, two, frozenset(), 60.0),
+            (True, None, set(), everywhere, 4.0),
+            # Any other pass waits for them all.
+            (False, None, everywhere, frozenset(), 192.0),
+            (False, None, first, everywhere - first, 51.0),
+            (False, None, two, everywhere - two, 98.0),
+            (False, None, set(), everywhere, 4.0),
+            # Inside a phase they have what it has, however long or short,
+            # and if it ends first no listing is returned.
+            (True, 61.0, everywhere, None, 61.0),
+            (True, 59.0, everywhere, None, 59.0),
+            (True, 2.5, {"us-east4"}, None, 2.5),
+            (True, 98.5, two, everywhere - two, 98.0),
+            (True, 97.5, two, None, 97.5),
+            (True, 10.0, set(), everywhere, 4.0),
         ):
-            with self.subTest(phase=phase, hung=sorted(hung)), \
+            with self.subTest(job=job, phase=phase, hung=sorted(hung)), \
+                    mock.patch.dict(os.environ, {"CLOUD_RUN_EXECUTION": "execution-one" if job else ""}), \
                     mock.patch.object(balancer, "_run", side_effect=run(set(hung))), \
                     mock.patch.object(balancer, "_sleep", side_effect=lambda seconds: self.reach(
                         self.clock[0] - self.START + seconds)), \
@@ -2119,6 +2221,63 @@ class DeadlineTests(unittest.TestCase):
                 self.assertEqual(result.code, code)
                 self.assertIn("reconcile: failed to close failed lease: the lease's release reached its deadline",
                               result.log)
+
+    def test_above_the_floor_a_release_that_fails_leaves_the_emergency_its_status(self) -> None:
+        def cut() -> str:
+            self.reach(200.0)
+            return "synthetic"
+
+        for mode in ("mixed", "only"):
+            for job, token, said in (
+                (True, cut, "the lease's release reached its deadline"),
+                (True, RuntimeError(f"no token from {ADDRESS}"), "no token from"),
+                (False, RuntimeError(f"no token from {ADDRESS}"), "no token from"),
+            ):
+                fake = Balancer()
+                fake.spoof = True
+                with self.subTest(mode=mode, job=job, said=said), base.worker_joined("lease-release"), \
+                        mock.patch.object(reconciler, "_storage_access_token", side_effect=token), \
+                        mock.patch.object(reconciler, "_write_reconcile_lock",
+                                          side_effect=AssertionError("no write without its token or its time")):
+                    self.clock[0] = self.START
+                    result = run_pass(mode, fake, lease=True, real_release=True, job=job)
+                    self.assertEqual(result.code, reconciler.BALANCER_EMERGENCY_STATUS, result.log)
+                    self.assertRegex(result.log, rf"(?m)^reconcile: failed to release the lease: {re.escape(said)}")
+                    self.assertNotIn(ADDRESS, result.log)
+                    # What a pass that finds it publishes, it has.
+                    self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST]))
+
+    def test_above_the_floor_a_release_cut_short_is_how_any_other_pass_ends(self) -> None:
+        # As #1030 has it: a pass that returned 0, 1 or 4 has no status left.
+        def cut() -> str:
+            self.reach(200.0)
+            return "synthetic"
+
+        def membership_fails(*_args: object, failed: list[str], **_kwargs: object) -> bool:
+            failed.append("_gateway-vms.api.trustedrouter.com.")
+            return False
+
+        for status, patched in (
+            (0, contextlib.nullcontext),
+            (1, lambda: mock.patch.object(reconciler, "reconcile_nyte", side_effect=RuntimeError("NYTE failed"))),
+            (4, lambda: mock.patch.object(reconciler, "reconcile_membership", side_effect=membership_fails)),
+        ):
+            with self.subTest(status=status), patched():
+                self.clock[0] = self.START
+                self.assertEqual(run_pass("only", Balancer(), lease=True, job=True).code, status)
+                with mock.patch.object(reconciler, "_storage_access_token", side_effect=cut), \
+                        base.worker_joined("lease-release"):
+                    result = run_pass("only", Balancer(), lease=True, real_release=True, job=True)
+                self.assertIsInstance(result.code, reconciler.DeadlineExceeded, result.log)
+                self.assertEqual(str(result.code), "the lease's release reached its deadline")
+                self.assertNotIn("failed to release the lease", result.log)
+
+    def test_a_cancellation_during_the_release_is_one_after_the_emergency_too(self) -> None:
+        fake = Balancer()
+        fake.spoof = True
+        with mock.patch.object(reconciler, "_storage_access_token", side_effect=KeyboardInterrupt()), \
+                self.assertRaises(KeyboardInterrupt):
+            run_pass("only", fake, lease=True, real_release=True, job=False)
 
     def test_nothing_the_release_says_names_the_address(self) -> None:
         # It runs on a thread of its own in the job, whose error is the run's.

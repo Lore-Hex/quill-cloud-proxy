@@ -1651,6 +1651,28 @@ class StrictReaderTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in run.call_args_list], [9.0] * 3)
         self.assertIs(type(raised.exception), balancer.Unreadable)
 
+    def test_the_last_attempt_alone_says_whether_the_deadline_cut_the_read_short(self) -> None:
+        # An attempt that the deadline cut short, then two that failed by
+        # themselves, on a clock that does not move: the read failed. In any
+        # other order the last attempt is the one cut short, or none is.
+        cut = subprocess.TimeoutExpired(["gcloud"], 9.0)
+        failed = subprocess.CompletedProcess(["gcloud"], 1, "", "")
+        missing = FileNotFoundError("gcloud")
+        for attempts, kind, said in (
+            ((cut, failed, failed), balancer.Unreadable, "failed after 3 attempts (exit status 1)"),
+            ((cut, cut, failed), balancer.Unreadable, "failed after 3 attempts (exit status 1)"),
+            ((failed, cut, missing), balancer.Unreadable, "failed after 3 attempts (FileNotFoundError)"),
+            ((failed, failed, cut), balancer.DeadlineReached, "reached its deadline after 3 attempts (TimeoutExpired)"),
+            ((cut, failed, cut), balancer.DeadlineReached, "reached its deadline after 3 attempts (TimeoutExpired)"),
+        ):
+            with self.subTest(attempts=attempts), \
+                    mock.patch.object(balancer, "_monotonic", return_value=1000.0), \
+                    mock.patch.object(balancer, "_run", side_effect=attempts):
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.gcloud_json(["compute", "addresses", "describe"], deadline=1009.0)
+                self.assertIs(type(raised.exception), kind)
+                self.assertEqual(str(raised.exception), f"gcloud compute addresses describe {said}")
+
     def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
         """call(), with gcloud printing `answer_for(command)`: what it
         returned or raised, and what it printed."""

@@ -870,9 +870,13 @@ judged by attestation like any other.
   is what every pass did before (`reconcile: the instances of <group> could
   not be read (...); none of <region> is left out as leaving, or confirmed
   as staying, this pass`). Every other region's group is still read and
-  used on its own, within a minute for all of them (`GROUPS_READ_SECONDS`):
-  one not read by then is one that cannot be read, so that groups that do
-  not answer cannot use up the job's 180 s.
+  used on its own. In the scheduled job the groups have a minute together
+  (`GROUPS_READ_SECONDS`; below the floor, what is left of that phase
+  instead): one not read by then is one that cannot be read, so that groups
+  that do not answer cannot use up the job's 180 s. Any other pass waits for
+  each, up to 48 s a group. With two or more that do not answer, such a pass
+  can leave the membership record no time (it must be done 120 s in, in every
+  pass) and end with status 4, and can outlast a deploy step's three minutes.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no name is read from the groups, and every name is
@@ -985,7 +989,9 @@ a verifying pass changed, is refused rather than trusted.
   The release comes after those lines and must be over 165 s in
   (`CLEANUP_RESERVED_SECONDS`), or 2 s after it begins if that is later
   (`CLEANUP_MINIMUM_SECONDS`); one that is cut short leaves the lease to
-  expire (240 s).
+  expire (240 s). The run then ends with status 1, unless something had
+  stopped the pass already, which stands, or it found the B7 emergency, whose
+  status 3 stands (`reconcile: failed to release the lease: ...`).
 - A pass that a workflow, a recovery or an operator runs has neither the
   job's order nor those three deadlines: one that fails there, or outlasts
   its step's own timeout, can stop a rollout or a recovery with a region

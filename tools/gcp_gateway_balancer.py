@@ -206,6 +206,7 @@ def gcloud_json(
     last = "no attempt was made"
     cut = False
     for attempt in range(1, attempts + 1):
+        cut = False
         timeout = READ_TIMEOUT_SECONDS
         if deadline is not None:
             left = deadline - _monotonic()

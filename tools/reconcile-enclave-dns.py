@@ -1587,31 +1587,37 @@ class GroupListing(NamedTuple):
     unread: frozenset[str] = frozenset()
 
 
-# How long the reads of one read_groups may take together. A group that never
-# answers takes 48 s (three attempts of 15 s and the backoffs between them),
-# and each group is read whatever became of the one before: four such groups
-# would outlast the scheduled job's 180 s before any name was written. This
-# leaves the groups that do answer, in a second or two each, time for theirs
-# after one that does not.
+# How long the reads of one read_groups may take together in the scheduled
+# job, when no phase's deadline bounds them. A group that never answers takes
+# 48 s (three attempts of 15 s and the backoffs between them), and each group
+# is read whatever became of the one before: four such groups would outlast
+# the job's 180 s before any name was written. This leaves the groups that do
+# answer, in a second or two each, time for theirs after one that does not.
+# Any other pass waits for every group: a group it gave up on would be one
+# whose instances it cannot confirm, for a timeout it does not have.
 GROUPS_READ_SECONDS = 60.0
 
 
 def read_groups(instances: Iterable[dict]) -> GroupListing:
     """The groups of the inventory's regions that hold one of `instances`,
-    each read on its own, in GROUPS_READ_SECONDS at most.
+    each read on its own.
 
     A group that cannot be read is logged and left out of `read`: what it
     says of its own instances is then unknown, and every other region's
     instances are still judged by their own group. An instance in a region
-    with no group of the inventory is in none. Inside a phase that ends
-    sooner (_CALL_DEADLINE), the reads end with it, and one that its deadline
-    cuts short is no group that cannot be read: it raises DeadlineExceeded,
-    so that no listing is returned without it.
+    with no group of the inventory is in none.
+
+    Inside a phase with a deadline (_CALL_DEADLINE: the floor phase of the
+    scheduled job) the reads have until then and no less, and one that it cuts
+    short is no group that cannot be read: it raises DeadlineExceeded, so that
+    no listing is returned without it. Elsewhere in the job they have
+    GROUPS_READ_SECONDS together, and a group not read by then cannot be read.
+    In any other pass each has the time its own attempts take.
     """
     groups = gcp_enclave_groups()
-    deadline, phase_ends = balancer._monotonic() + GROUPS_READ_SECONDS, False
-    if _CALL_DEADLINE is not None and _CALL_DEADLINE <= deadline:
-        deadline, phase_ends = _CALL_DEADLINE, True
+    deadline = _CALL_DEADLINE
+    if deadline is None and job_started() is not None:
+        deadline = balancer._monotonic() + GROUPS_READ_SECONDS
     actions: dict[tuple[str, str], str] = {}
     read: set[str] = set()
     unread: set[str] = set()
@@ -1619,7 +1625,7 @@ def read_groups(instances: Iterable[dict]) -> GroupListing:
         try:
             members = balancer.group_members(region, groups[region], deadline=deadline)
         except (balancer.Unreadable, ValueError) as exc:
-            if phase_ends and isinstance(exc, balancer.DeadlineReached):
+            if _CALL_DEADLINE is not None and isinstance(exc, balancer.DeadlineReached):
                 raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc
             log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); none of "
                 f"{region} is left out as leaving, or confirmed as staying, this pass")
@@ -4226,16 +4232,26 @@ def _main_once() -> int:
     }
     if any(arg.split("=", 1)[0] in drain_flags for arg in sys.argv[1:]):
         return _without_the_address(_main_unlocked)
+    status = 0
     try:
         with reconcile_singleflight() as acquired:
             if not acquired:
                 return 0
-            return _without_the_address(_main_unlocked)
+            status = _without_the_address(_main_unlocked)
     except DrainsChangedError:
         # The lease was released with succeeded=False on the way out, so the
         # next execution may retry after the failure cooldown, not the
         # success interval.
         return 1
+    except Exception as exc:
+        # A pass that found the B7 emergency keeps its status, as below the
+        # floor (reconcile_singleflight), when the release after it fails or
+        # its deadline cuts it short. After any other status, and in a pass
+        # that had none, what was raised is how the run ends.
+        if status != BALANCER_EMERGENCY_STATUS:
+            raise
+        log(f"reconcile: failed to release the lease: {exc}")
+    return status
 
 
 if __name__ == "__main__":
