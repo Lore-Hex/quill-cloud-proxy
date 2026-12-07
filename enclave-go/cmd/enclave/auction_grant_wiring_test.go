@@ -295,8 +295,10 @@ func auctionRunConstructionNotes(relative string, parsed *ast.File) []string {
 			case *ast.CompositeLit:
 				// A literal without field names could set the run by its
 				// position, where no key would show it. Only this package
-				// can write one, the member being unexported.
-				if name, ok := value.Type.(*ast.Ident); ok && name.Name == "Authorization" &&
+				// can write one, the member being unexported. An element of
+				// a list or map literal may be written without its type,
+				// which is then read from the literal around it.
+				if auctionLiteralMakesAuthorization(value, stack) &&
 					strings.HasPrefix(relative, "internal/trustedrouter/") && len(value.Elts) > 0 {
 					if _, keyed := value.Elts[0].(*ast.KeyValueExpr); !keyed {
 						note("Authorization made without field names")
@@ -366,6 +368,39 @@ func auctionRunConstructionNotes(relative string, parsed *ast.File) []string {
 	return got
 }
 
+// auctionLiteralMakesAuthorization reports whether a literal makes an
+// Authorization: its own type names it, or it is written without a type
+// inside a list or map literal whose elements are Authorizations or
+// pointers to them. The stack ends with the literal itself.
+func auctionLiteralMakesAuthorization(literal *ast.CompositeLit, stack []ast.Node) bool {
+	if literal.Type != nil {
+		name, ok := literal.Type.(*ast.Ident)
+		return ok && name.Name == "Authorization"
+	}
+	for index := len(stack) - 2; index >= 0; index-- {
+		if around, ok := stack[index].(*ast.CompositeLit); ok && around.Type != nil {
+			return auctionTypeHoldsAuthorization(around.Type)
+		}
+	}
+	return false
+}
+
+func auctionTypeHoldsAuthorization(expr ast.Expr) bool {
+	switch typed := expr.(type) {
+	case *ast.Ident:
+		return typed.Name == "Authorization"
+	case *ast.StarExpr:
+		return auctionTypeHoldsAuthorization(typed.X)
+	case *ast.ParenExpr:
+		return auctionTypeHoldsAuthorization(typed.X)
+	case *ast.ArrayType:
+		return auctionTypeHoldsAuthorization(typed.Elt)
+	case *ast.MapType:
+		return auctionTypeHoldsAuthorization(typed.Key) || auctionTypeHoldsAuthorization(typed.Value)
+	}
+	return false
+}
+
 // The scanner above notes each way a run or a granted authorization could be
 // made outside the two functions that hold the checks, and notes nothing for
 // the uses the source legitimately has.
@@ -388,11 +423,17 @@ func TestAuctionGrantConstructionScannerSeesEachWayToMakeARun(t *testing.T) {
 		{"the member's address taken", inPackage, `func f(a *Authorization) { _ = &a.auctionRun }`, "address of auctionRun taken"},
 		{"the member set by name", inPackage, `func f(r *AuctionGrantRun) *Authorization { return &Authorization{auctionRun: r} }`, "auctionRun set in a composite literal"},
 		{"the member set by position", inPackage, `var x = Authorization{nil, nil}`, "Authorization made without field names"},
+		{"the member set by position in a list", inPackage, `var x = []*Authorization{{nil, nil}}`, "Authorization made without field names"},
+		{"the member set by position in a list of values", inPackage, `var x = [2]Authorization{{nil, nil}}`, "Authorization made without field names"},
+		{"the member set by position in a map", inPackage, `var x = map[string]*Authorization{"a": {nil, nil}}`, "Authorization made without field names"},
 		// Controls: what the source legitimately has is not noted.
 		{"the pointer type in a signature", inPackage, `func f(r *AuctionGrantRun) *AuctionGrantRun { return r }`, ""},
 		{"a list of pointers in a signature", inPackage, `func f(r []*AuctionGrantRun, m map[string]*AuctionGrantRun) {}`, ""},
 		{"the pointer type as a member", inPackage, `type holder struct{ run *AuctionGrantRun }`, ""},
 		{"the declaration itself", inPackage, `type AuctionGrantRun struct{ used bool }`, ""},
+		{"a list of authorizations made elsewhere", inPackage, `func f(a, b *Authorization) []*Authorization { return []*Authorization{a, b} }`, ""},
+		{"authorizations listed with field names", inPackage, `var x = []*Authorization{{Model: "m"}, {}}`, ""},
+		{"another type set by position in a list", inPackage, `var x = []pair{{nil, nil}}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parsed, err := parser.ParseFile(token.NewFileSet(), "snippet.go", "package snippet\n\n"+tc.source+"\n", parser.SkipObjectResolution)

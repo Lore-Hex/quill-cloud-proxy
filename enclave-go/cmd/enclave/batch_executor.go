@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
@@ -67,6 +68,12 @@ func (e *batchEnclaveExecutor) ExecuteGranted(
 	case "/v1/chat/completions", "/v1/responses", "/v1/messages":
 	default:
 		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, fmt.Errorf("pool grant: unsupported endpoint %q", endpoint)
+	}
+	// A request without an idempotency key may be answered from the memory
+	// of recent billing refusals that such requests share. A granted item's
+	// answer comes from running its grant and from nowhere else.
+	if strings.TrimSpace(idempotencyKey) == "" {
+		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, fmt.Errorf("pool grant: an idempotency key is required")
 	}
 	ctx, run, err := trustedrouter.WithAuctionGrant(ctx, grant)
 	if err != nil {

@@ -262,8 +262,11 @@ func invokeProviderStream(
 				// ctx and not attemptCtx: the wait for the first output ends
 				// attemptCtx alone, and a provider that sent nothing in that
 				// time has failed. Only the end of the invocation as a whole
-				// is a cancellation.
-				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), ctx.Err() != nil); counted {
+				// is a cancellation. Whether the gateway's own end refused a
+				// write is read from the writer, since an adapter may reword
+				// the error it got.
+				cancelled, refused := ctx.Err() != nil, candidateWriter.WriteRefused()
+				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused); counted {
 					authorization.RecordAuctionProviderAttempt(attempt)
 				}
 			}
@@ -903,6 +906,7 @@ type routeSelectingWriter struct {
 	tracker     *selectedRouteTracker
 	option      llm.InvokeOptions
 	bytes       int
+	refused     bool
 	committed   bool
 	opened      bool
 	onFirstByte func()
@@ -973,6 +977,9 @@ func (w *routeSelectingWriter) Write(p []byte) (int, error) {
 	}
 	n, err := w.w.Write(p)
 	w.bytes += n
+	if err != nil {
+		w.refused = true
+	}
 	return n, err
 }
 
@@ -985,6 +992,12 @@ func (w *routeSelectingWriter) BytesWritten() int {
 		return 0
 	}
 	return w.bytes
+}
+
+// WriteRefused reports whether the gateway's own end of the stream refused
+// a write of the provider's output: the reader had been closed.
+func (w *routeSelectingWriter) WriteRefused() bool {
+	return w != nil && w.refused
 }
 
 // retryableInvokeError reports whether a failed provider attempt should fall

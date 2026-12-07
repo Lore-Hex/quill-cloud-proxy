@@ -96,36 +96,45 @@ const auctionEvidenceChatBody = `{"model":"grade/a","stream":false,"messages":[{
 
 func TestAuctionGrantProviderAttemptClassifier(t *testing.T) {
 	type attempt = trustedrouter.AuctionProviderAttempt
+	reworded := errors.New("llm/maple: stream write failed")
+	closedPipe := fmt.Errorf("write: %w", io.ErrClosedPipe)
 	for _, tc := range []struct {
 		name        string
 		err         error
 		output      int
 		cancelled   bool
+		refused     bool
 		wantCounted bool
 		want        attempt
 	}{
-		{"success", nil, 12, false, true, attempt{Answered: true}},
-		{"success as its context ended", nil, 12, true, true, attempt{Answered: true, Cancelled: true}},
-		{"a clean end without output as its context ended", nil, 0, true, true, attempt{Cancelled: true}},
-		{"provider status as its context ended", auctionProviderStatus(503), 0, true, true, attempt{RawStatus: 503, Cancelled: true}},
-		{"a clean end without output", nil, 0, false, true, attempt{Failed: true}},
-		{"provider status", auctionProviderStatus(503), 0, false, true, attempt{RawStatus: 503, Failed: true}},
-		{"provider status wrapped", fmt.Errorf("attempt: %w", auctionProviderStatus(404)), 0, false, true, attempt{RawStatus: 404, Failed: true}},
-		{"status in the text only", errors.New("llm/chutes: http 529: overloaded"), 0, false, true, attempt{RawStatus: 529, Failed: true}},
-		{"no status", errors.New("dial tcp: connection refused"), 0, false, true, attempt{Failed: true}},
-		{"broke off after output", errors.New("unexpected EOF"), 7, false, true, attempt{Answered: true, Failed: true}},
-		{"cut short during the answer", context.DeadlineExceeded, 7, true, true, attempt{Answered: true, Cancelled: true}},
-		{"cut short before any output", context.Canceled, 0, true, true, attempt{Cancelled: true}},
-		{"its own time limit, context live", context.DeadlineExceeded, 0, false, true, attempt{Failed: true}},
-		{"the gateway closed its own end", io.ErrClosedPipe, 7, false, true, attempt{Answered: true}},
-		{"the gateway closed its own end, wrapped", fmt.Errorf("write: %w", io.ErrClosedPipe), 0, true, true, attempt{Cancelled: true}},
-		{"marked local with a status", &upstreamerror.Local{Err: auctionProviderStatus(503)}, 0, false, false, attempt{}},
-		{"marked local, wrapped", fmt.Errorf("attempt: %w", &upstreamerror.Local{Err: errors.New("no credential")}), 0, false, false, attempt{}},
-		{"fault in the request with a status", &auctionClientInputError{err: auctionProviderStatus(503)}, 0, false, false, attempt{}},
-		{"fault in the request, status in the text", &auctionClientInputError{err: errors.New("llm/image: http 503: fetch refused")}, 5, true, false, attempt{}},
+		{"success", nil, 12, false, false, true, attempt{Answered: true}},
+		{"success as its context ended", nil, 12, true, false, true, attempt{Answered: true, Cancelled: true}},
+		{"a clean end without output as its context ended", nil, 0, true, false, true, attempt{Cancelled: true}},
+		{"provider status as its context ended", auctionProviderStatus(503), 0, true, false, true, attempt{RawStatus: 503, Cancelled: true}},
+		{"a clean end without output", nil, 0, false, false, true, attempt{Failed: true}},
+		{"provider status", auctionProviderStatus(503), 0, false, false, true, attempt{RawStatus: 503, Failed: true}},
+		{"provider status wrapped", fmt.Errorf("attempt: %w", auctionProviderStatus(404)), 0, false, false, true, attempt{RawStatus: 404, Failed: true}},
+		{"status in the text only", errors.New("llm/chutes: http 529: overloaded"), 0, false, false, true, attempt{RawStatus: 529, Failed: true}},
+		{"no status", errors.New("dial tcp: connection refused"), 0, false, false, true, attempt{Failed: true}},
+		{"broke off after output", errors.New("unexpected EOF"), 7, false, false, true, attempt{Answered: true, Failed: true}},
+		{"cut short during the answer", context.DeadlineExceeded, 7, true, false, true, attempt{Answered: true, Cancelled: true}},
+		{"cut short before any output", context.Canceled, 0, true, false, true, attempt{Cancelled: true}},
+		{"its own time limit, context live", context.DeadlineExceeded, 0, false, false, true, attempt{Failed: true}},
+		{"a write the gateway refused, the error kept", closedPipe, 7, false, true, true, attempt{Answered: true}},
+		{"a write the gateway refused, the error reworded", reworded, 7, false, true, true, attempt{Answered: true}},
+		{"the reworded error without a refused write", reworded, 7, false, false, true, attempt{Answered: true, Failed: true}},
+		{"a closed pipe of the adapter's own", closedPipe, 7, false, false, true, attempt{Answered: true, Failed: true}},
+		{"a write the gateway refused, with a provider status", auctionProviderStatus(503), 7, false, true, true, attempt{RawStatus: 503, Answered: true}},
+		{"a write the gateway refused as its context ended", closedPipe, 0, true, true, true, attempt{Cancelled: true}},
+		{"a clean end after a write the gateway refused", nil, 0, false, true, true, attempt{}},
+		{"marked local with a status", &upstreamerror.Local{Err: auctionProviderStatus(503)}, 0, false, false, false, attempt{}},
+		{"marked local, wrapped", fmt.Errorf("attempt: %w", &upstreamerror.Local{Err: errors.New("no credential")}), 0, false, false, false, attempt{}},
+		{"fault in the request with a status", &auctionClientInputError{err: auctionProviderStatus(503)}, 0, false, false, false, attempt{}},
+		{"fault in the request, status in the text", &auctionClientInputError{err: errors.New("llm/image: http 503: fetch refused")}, 5, true, false, false, attempt{}},
+		{"fault in the request, a write refused", &auctionClientInputError{err: errors.New("invalid input")}, 5, false, true, false, attempt{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			counted, got := auctionProviderAttempt(tc.err, tc.output, tc.cancelled)
+			counted, got := auctionProviderAttempt(tc.err, tc.output, tc.cancelled, tc.refused)
 			if counted != tc.wantCounted || got != tc.want {
 				t.Fatalf("auctionProviderAttempt = (%t, %+v), want (%t, %+v)", counted, got, tc.wantCounted, tc.want)
 			}
@@ -505,6 +514,16 @@ func TestAuctionGrantClientInputErrorBodyHidesTheProvider(t *testing.T) {
 		if detail["code"] != "chutes_private_code" || detail["param"] != "chutes_private_param" {
 			t.Fatalf("a revealed grant's answer lost the provider's code or parameter: %#v", detail)
 		}
+	}
+	// Control: an ordinary request on a hidden route keeps all of it, since
+	// a fault in its own input is answered in full. Only a grant drops it.
+	ordinary := &trustedrouter.Authorization{Provider: "chutes", HidePublicMetadata: true}
+	status, detail := providerErrorBody(inputErr, ordinary)
+	metadata, _ := detail["metadata"].(map[string]any)
+	if status != http.StatusBadRequest || detail["source"] != "router" ||
+		detail["code"] != "chutes_private_code" || detail["param"] != "chutes_private_param" ||
+		metadata["provider_request_id"] != "chutes_req_778" || metadata["provider_name"] != "chutes" {
+		t.Fatalf("an ordinary hidden route's answer to a fault in the input changed: (%d, %#v)", status, detail)
 	}
 	cp.assertZeroCalls(t)
 }
