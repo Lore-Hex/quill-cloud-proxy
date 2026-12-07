@@ -1354,6 +1354,14 @@ func directModelID(provider, model, upstreamModel string) string {
 	}
 	model = stripOpenRouterModelVariant(model)
 	upstreamModel = stripOpenRouterModelVariant(strings.TrimSpace(upstreamModel))
+	const phalaQwen4Uncensored = "phala/qwen4-35b-a3b-uncensored"
+	if provider == "phala" && (model == phalaQwen4Uncensored || upstreamModel == phalaQwen4Uncensored) {
+		// This is Phala's own derivative, not an alias for stock Qwen.
+		if model == upstreamModel {
+			return upstreamModel
+		}
+		return ""
+	}
 	if provider == "phala" && model == "z-ai/glm-5.2" && upstreamModel != "" {
 		// The current catalog authorizes the author-prefixed route. Do not
 		// replace it with the historical confidential alias: route-specific
