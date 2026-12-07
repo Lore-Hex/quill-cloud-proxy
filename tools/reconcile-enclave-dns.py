@@ -91,7 +91,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Iterator, NamedTuple, NoReturn, TypeVar
+from typing import Callable, Iterator, NamedTuple, NoReturn, TypeVar
 
 import gcp_gateway_balancer as balancer
 from cloud_dns_records import record_ips
@@ -626,12 +626,28 @@ def finish_reconcile_lease(lease: ReconcileLease, *, succeeded: bool) -> None:
         "completed_at": now,
         "expires_at": expires_at,
     }
-    token = _storage_access_token()
-    generation = _write_reconcile_lock(
-        token,
-        payload,
-        if_generation_match=lease.generation,
-    )
+
+    # In the scheduled job the token and the write together answer by
+    # cleanup_deadline, or the release is abandoned: their own timeouts bound
+    # each socket operation, so an answer sent a little at a time would hold
+    # them past the job's timeout. The pass's own [FAIL] lines are printed by
+    # now; a guard's, that of a run stopped by sys.exit, as the run ends.
+    started = job_started()
+    deadline = None if started is None else cleanup_deadline(started)
+    cut = "the lease's release reached its deadline"
+
+    def release() -> int | None:
+        token = _storage_access_token()
+        if deadline is not None and balancer._monotonic() >= deadline:
+            # Nobody is waiting for it any more: no write is begun.
+            raise DeadlineExceeded(cut)
+        return _write_reconcile_lock(
+            token,
+            payload,
+            if_generation_match=lease.generation,
+        )
+
+    generation = release() if deadline is None else _answer_by(deadline, release, cut, worker="lease-release")
     if generation is None:
         raise RuntimeError("reconcile lease ownership changed before completion")
     log(
@@ -659,12 +675,16 @@ def reconcile_singleflight() -> Iterator[bool]:
         finish_reconcile_lease(lease, succeeded=True)
 
 
-# The deadline that every bounded call below honours while it is set. The
-# membership records' phase sets one (reconcile_membership), so that no retry
-# of theirs can keep a pass from reaching the canonical names. It is None
-# otherwise, and then every call is bounded by its own timeout alone, as it
-# always was.
+# The deadline that every bounded call below honours while it is set, and
+# the phase it ends, which a DeadlineExceeded names. The membership records'
+# phase always has one (reconcile_membership, membership_deadline), so that
+# no retry of theirs can keep a pass from reaching the canonical names. In the
+# scheduled job (job_started) the derived names and the canonical phase have
+# one each too (derived_deadline, canonical_deadline), so that the pass ends,
+# its lease released, before the job's timeout. It is None otherwise, and
+# then every call is bounded by its own timeout alone, as it always was.
 _CALL_DEADLINE: float | None = None
+_CALL_PHASE = "the membership phase"
 
 
 class DeadlineExceeded(RuntimeError):
@@ -672,14 +692,60 @@ class DeadlineExceeded(RuntimeError):
 
 
 @contextlib.contextmanager
-def _calls_until(deadline: float | None) -> Iterator[None]:
-    """Bound every call made inside by `deadline` (balancer._monotonic), if one is given."""
-    global _CALL_DEADLINE
-    previous, _CALL_DEADLINE = _CALL_DEADLINE, deadline
+def _calls_until(deadline: float | None, phase: str = "the membership phase") -> Iterator[None]:
+    """Bound every call made inside by `deadline` (balancer._monotonic), if one is given.
+
+    A call that the deadline cuts short raises DeadlineExceeded, which says
+    that `phase` reached its deadline.
+    """
+    global _CALL_DEADLINE, _CALL_PHASE
+    previous = _CALL_DEADLINE, _CALL_PHASE
+    _CALL_DEADLINE, _CALL_PHASE = deadline, phase
     try:
         yield
     finally:
-        _CALL_DEADLINE = previous
+        _CALL_DEADLINE, _CALL_PHASE = previous
+
+
+def _deadline_reached() -> DeadlineExceeded:
+    return DeadlineExceeded(f"{_CALL_PHASE} reached its deadline")
+
+
+_Answer = TypeVar("_Answer")
+
+
+def _answer_by(deadline: float, call: Callable[[], _Answer], cut: str, *, worker: str) -> _Answer:
+    """call()'s answer, returned, or raised, by `deadline` (balancer._monotonic).
+
+    For HTTP: urlopen's timeout bounds each socket operation, not the
+    request, so an answer sent a little at a time, its status line, its
+    headers or its body, holds it as long as the server likes. So `call`
+    runs on a worker thread (named `worker`), and this waits for it only
+    until the deadline, then raises DeadlineExceeded(`cut`) whatever the call
+    is doing. The worker is left behind, not stopped. It is a daemon thread,
+    so it never keeps the process alive, and its answer is dropped; what it
+    sent may still land.
+    """
+    left = deadline - balancer._monotonic()
+    if left <= 0:
+        raise DeadlineExceeded(cut)
+    outcome: queue.SimpleQueue[tuple[bool, object]] = queue.SimpleQueue()
+
+    def run() -> None:
+        try:
+            outcome.put((True, call()))
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller, which raises it
+            outcome.put((False, exc))
+
+    threading.Thread(target=run, name=worker, daemon=True).start()
+    try:
+        ok, value = outcome.get(timeout=left)
+    except queue.Empty:
+        raise DeadlineExceeded(cut) from None
+    if not ok:
+        assert isinstance(value, BaseException)
+        raise value
+    return value  # type: ignore[return-value]
 
 
 def _bounded(timeout: float) -> float:
@@ -688,15 +754,39 @@ def _bounded(timeout: float) -> float:
         return timeout
     left = _CALL_DEADLINE - balancer._monotonic()
     if left <= 0:
-        raise DeadlineExceeded("the membership phase reached its deadline")
+        raise _deadline_reached()
     return min(timeout, left)
 
 
 def _sleep_bounded(seconds: float) -> None:
     """Sleep `seconds` before a retry; raises instead if that would pass _CALL_DEADLINE."""
     if _CALL_DEADLINE is not None and balancer._monotonic() + seconds >= _CALL_DEADLINE:
-        raise DeadlineExceeded("the membership phase reached its deadline")
+        raise _deadline_reached()
     time.sleep(seconds)
+
+
+def _run_by_the_deadline(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+    """subprocess.run(command, **kwargs), bounded by _CALL_DEADLINE while one is set.
+
+    Outside a phase this is subprocess.run, its own `timeout` (if any)
+    alone, as it always was. Inside one the run gets at most what is left
+    of the phase, a run with no timeout of its own (a DNS write) included,
+    and one that the deadline cuts short raises DeadlineExceeded, not
+    TimeoutExpired: what it would have answered is not known, so no caller
+    may take it for an answer. A probe cut short is not an instance that
+    failed its probe (attest), and a name whose probes were cut short is not
+    a name with no qualified instance: it keeps its last-good record.
+    """
+    if _CALL_DEADLINE is None:
+        return subprocess.run(command, **kwargs)
+    own = kwargs.get("timeout")
+    left = _bounded(float("inf") if own is None else float(own))
+    try:
+        return subprocess.run(command, **{**kwargs, "timeout": left})
+    except subprocess.TimeoutExpired:
+        if own is None or left < own:
+            raise _deadline_reached() from None
+        raise
 
 
 def gcloud_json(args: list[str]) -> object:
@@ -714,17 +804,22 @@ def gcloud_json(args: list[str]) -> object:
 
     command = ["gcloud", *args, "--project", PROJECT, "--format=json"]
     last_error = "unknown gcloud failure"
+    cut = False
     for attempt in range(1, GCLOUD_ATTEMPTS + 1):
+        timeout = _bounded(GCLOUD_TIMEOUT_SECONDS)
+        cut = False
         try:
             result = subprocess.run(
                 command,
                 capture_output=True,
                 text=True,
-                timeout=_bounded(GCLOUD_TIMEOUT_SECONDS),
+                timeout=timeout,
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
+            # Ended by the phase's deadline, not by the read's own timeout.
+            cut = isinstance(exc, subprocess.TimeoutExpired) and timeout < GCLOUD_TIMEOUT_SECONDS
         else:
             if result.returncode == 0:
                 try:
@@ -741,6 +836,10 @@ def gcloud_json(args: list[str]) -> object:
         )
         if attempt < GCLOUD_ATTEMPTS:
             _sleep_bounded(0.5 * (2 ** (attempt - 1)))
+    if cut:
+        # The last attempt was cut short: a read the deadline ended, as the
+        # backoff before another attempt would have said.
+        raise _deadline_reached()
     raise RuntimeError(
         f"gcloud {' '.join(args[:3])} failed after {GCLOUD_ATTEMPTS} attempts: "
         f"{last_error}"
@@ -876,6 +975,11 @@ def attest(
     instance probes waive (below). The balancer path sets it: there the
     question is whether TLS ends in the workload or in something in front of
     it, and a failure only returns the name to instance addresses.
+
+    Inside a phase the probe is bounded by its deadline as well, and one the
+    deadline cuts short raises DeadlineExceeded rather than returning False
+    (_run_by_the_deadline): it says nothing of the instance, and a False
+    here takes the instance out of a name, or empties a policy name.
     """
     try:
         # DNS membership gates on image-digest attestation identity + liveness:
@@ -885,7 +989,7 @@ def attest(
         # against not-yet-upgraded instances before the MIG can roll, recreating
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
-        p = subprocess.run(
+        p = _run_by_the_deadline(
             verifier_command(ip, digest, api_host, confidential_host=confidential_host,
                              require_exporter=require_exporter),
             capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
@@ -1725,7 +1829,7 @@ def replace_cname_with_ips(
         transaction_file = str(Path(temp_dir) / "transaction.yaml")
 
         def _run(args: list[str]) -> None:
-            result = subprocess.run(
+            result = _run_by_the_deadline(
                 [
                     "gcloud", "dns", "record-sets", "transaction", *args,
                     "--zone", zone,
@@ -1779,6 +1883,10 @@ def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
         try:
             replace_cname_with_ips(zone, record, cname, ips)
             return
+        except DeadlineExceeded:
+            # Cut short by the phase's deadline: not a promotion that lost a
+            # race, and no time is left to read the record again.
+            raise
         except RuntimeError:
             # A concurrent reconciler may have completed the promotion. Re-read
             # once; if the CNAME still exists, surface the original failure.
@@ -1794,7 +1902,7 @@ def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
         # exists — the record changed under us — is exactly when a drain may
         # have been set too.
         _check_pinned_drains()
-        return subprocess.run(
+        return _run_by_the_deadline(
             ["gcloud", "dns", "record-sets", verb, record,
              "--zone", zone, "--project", PROJECT,
              "--type", "A", "--ttl", str(TTL), "--rrdatas", ",".join(ips)],
@@ -1906,14 +2014,14 @@ def submit_dns_change(zone: str, change: dict) -> None:
     gcloud's transaction YAML reader (including SDK 575) discards routingPolicy.
     Send the native API shape instead. Never issue a standalone delete. On an
     ambiguous transport failure the next pass re-reads the authoritative set.
-    While a deadline is set (_calls_until, the membership phase), the request
+    While a phase's deadline is set (_calls_until), the request
     answers or raises by it, the reading of its answer included
     (_dns_change_by_the_deadline); otherwise urlopen's timeout bounds each
     socket operation, as it always did.
     """
-    token = subprocess.run(
+    token = _run_by_the_deadline(
         ["gcloud", "auth", "print-access-token", "--project", PROJECT],
-        check=True, capture_output=True, text=True, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS),
+        check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
     ).stdout.strip()
     if not token:
         raise RuntimeError("gcloud returned no DNS access token")
@@ -1941,7 +2049,7 @@ def submit_dns_change(zone: str, change: dict) -> None:
 _DNS_CHANGE_READ_BYTES = 65536
 
 
-def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline: float) -> bytes:
+def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline: float, phase: str) -> bytes:
     """Send one change request and read its answer: the worker thread of
     _dns_change_by_the_deadline.
 
@@ -1955,7 +2063,7 @@ def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline
         body = bytearray()
         while True:
             if balancer._monotonic() >= deadline:
-                raise DeadlineExceeded("the membership phase reached its deadline")
+                raise DeadlineExceeded(f"{phase} reached its deadline")
             chunk = response.read1(_DNS_CHANGE_READ_BYTES)
             if not chunk:
                 break
@@ -1970,43 +2078,30 @@ def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline
 def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float) -> bytes:
     """A change request's answer, returned, or raised, by `deadline` (_CALL_DEADLINE).
 
-    urlopen's timeout bounds each socket operation, not the request: an
-    answer sent a little at a time, its status line, its headers or its
-    body, holds it as long as the server likes, past the phase's deadline
-    and the job's own timeout. So the request runs on a worker thread
-    (_dns_change_answer), and this call waits for it only until the
-    deadline, then raises DeadlineExceeded whatever the request is doing:
-    connecting, sending, or reading the status line, the headers or the
-    body. The worker is left behind, not stopped. It is a daemon thread, so
-    it never keeps the process alive, and its answer is dropped. The change
-    it sent may still land, as after any timeout: the next pass reads the
-    record again. (gcp_gateway_balancer._get_json bounds the capability tag
-    listing the same way.)
+    The request runs on a worker thread (_dns_change_answer), which this
+    waits for only until the deadline (_answer_by), whatever the request is
+    doing then: connecting, sending, or reading the status line, the headers
+    or the body. The change it sent may still land, as after any timeout: the
+    next pass reads the record again. (gcp_gateway_balancer._get_json bounds
+    the capability tag listing the same way.)
+
+    Near the deadline the worker's socket timeout is what is left of the
+    phase, so it ends with the wait, and either may be first. Its timeout is
+    the deadline too, then, and is raised as that.
     """
     timeout = _bounded(GCLOUD_TIMEOUT_SECONDS)
-    left = deadline - balancer._monotonic()
-    if left <= 0:
-        raise DeadlineExceeded("the membership phase reached its deadline")
-    outcome: queue.SimpleQueue[tuple[bool, object]] = queue.SimpleQueue()
-
-    def send() -> None:
-        try:
-            outcome.put((True, _dns_change_answer(request, timeout, deadline)))
-        except BaseException as exc:  # noqa: BLE001 - handed to the caller, which raises it
-            outcome.put((False, exc))
-
-    threading.Thread(target=send, name="dns-change-request", daemon=True).start()
+    phase = _CALL_PHASE
+    cut = f"{phase} reached its deadline before the change request answered"
     try:
-        ok, value = outcome.get(timeout=left)
-    except queue.Empty:
-        raise DeadlineExceeded(
-            "the membership phase reached its deadline before the change request answered"
-        ) from None
-    if not ok:
-        assert isinstance(value, BaseException)
-        raise value
-    assert isinstance(value, bytes)
-    return value
+        return _answer_by(deadline, lambda: _dns_change_answer(request, timeout, deadline, phase),
+                          cut, worker="dns-change-request")
+    except (TimeoutError, urllib.error.URLError) as exc:
+        # urlopen wraps a timeout before the answer's headers; one while the
+        # headers or the body are read is raised bare.
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if timeout < GCLOUD_TIMEOUT_SECONDS and isinstance(reason, TimeoutError):
+            raise DeadlineExceeded(cut) from None
+        raise
 
 
 def replace_dns_record(zone: str, desired: dict, *, conflict_rereads: int = 1) -> None:
@@ -2118,15 +2213,46 @@ MEMBERSHIP_MARKER_RETRY_SECONDS = 2.0
 # One that still fails fails the pass at once.
 MEMBERSHIP_RECORD_WRITE_ATTEMPTS = 3
 MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
-# The membership phase's deadline (membership_deadline): at most this long,
-# and over no later than MEMBERSHIP_RESERVED_SECONDS before the scheduled
-# job's timeout, RECONCILE_JOB_SECONDS after the run began, so that the
-# canonical name, its mirrors and the regional names after it keep the time
-# they had before the membership existed. Every read, write and backoff of
-# the phase, a change request's answer included, is bounded by it
-# (_calls_until); one it cuts short fails the pass.
+# The membership phase's deadline (membership_deadline), in every pass: at
+# most this long, and over no later than MEMBERSHIP_RESERVED_SECONDS before
+# RECONCILE_JOB_SECONDS, the scheduled job's timeout, counted from when the
+# run began, so that the names after it keep the time they had before the
+# membership existed.
+#
+# The rest bind only an execution of the scheduled job (job_started), which
+# has that timeout and a lease to release before it. With flat records it
+# writes the membership first, before the derived names, whose probes and
+# writes took 80 s on 2026-12-06 and left a membership after them no time. A
+# pass that a workflow, a recovery or an operator runs keeps the order it
+# always had, the membership just before the canonical name, and the time:
+# one that fails, or outlasts its step's own timeout, can stop a rollout or a
+# recovery halfway. In the job, counted from when the run began:
+#
+#   The derived names, NYTE, confidential and Trusted (derived_deadline), end
+#   DERIVED_RESERVED_SECONDS before the timeout. With the membership first,
+#   2026-12-06's slowest pass would have finished them 133 s after taking its
+#   lease (40.5 s to the first write, 12.1 s of membership writes, then their
+#   80.4 s), and the run began a little before the lease.
+#
+#   The canonical phase, the canonical name, its mirrors and the regional
+#   names (canonical_deadline), ends CANONICAL_RESERVED_SECONDS before it.
+#
+#   The lease's release (cleanup_deadline), after the [FAIL] lines, ends
+#   CLEANUP_RESERVED_SECONDS before it. What is left is for the task's
+#   start-up, which the timeout counts and the run does not: almost always
+#   under 10 s. A release that starts too late for that still gets
+#   CLEANUP_MINIMUM_SECONDS.
+#
+# Every probe, read, write and backoff of a phase, a change request's answer
+# included, is bounded by its deadline (_calls_until, _run_by_the_deadline).
+# A name that a deadline cuts short keeps its last-good record, and the pass
+# fails, with a `[FAIL]` line after every other name.
 MEMBERSHIP_PHASE_SECONDS = 45.0
 MEMBERSHIP_RESERVED_SECONDS = 60.0
+DERIVED_RESERVED_SECONDS = 40.0
+CANONICAL_RESERVED_SECONDS = 25.0
+CLEANUP_RESERVED_SECONDS = 15.0
+CLEANUP_MINIMUM_SECONDS = 2.0
 RECONCILE_JOB_SECONDS = 180.0
 _MEMBERSHIP_MARKER = re.compile(r"v2 at=([0-9]{1,12}) set=([0-9a-f]{16})")
 
@@ -2193,7 +2319,8 @@ def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -
     again, and the verb changes only if the record appeared or disappeared
     meanwhile (another writer); otherwise the failure was transient, and the
     same verb is tried again. Raises MembershipMarkerNotWritten if every
-    attempt fails.
+    attempt fails, and DeadlineExceeded at the phase's deadline, an attempt
+    it cuts short included.
     """
 
     def _run(verb: str) -> tuple[int, str]:
@@ -2201,11 +2328,11 @@ def set_membership_marker(zone: str, record: str, value: str, *, exists: bool) -
         # drains and the setting this pass read, the retries included.
         _check_pinned_drains()
         try:
-            p = subprocess.run(
+            p = _run_by_the_deadline(
                 ["gcloud", "dns", "record-sets", verb, record,
                  "--zone", zone, "--project", PROJECT,
                  "--type", "TXT", "--ttl", str(TTL), "--rrdatas", value],
-                capture_output=True, text=True, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS))
+                capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired as exc:
             # The write may still have landed: the read before the retry says.
             return 1, f"TimeoutExpired: {exc}"
@@ -2286,10 +2413,12 @@ def _membership_not_reconciled(
     names: list[tuple[str, str]],
     why: str,
     *,
+    failed: list[str],
     may_wait: bool,
     ips: list[str] | None = None,
-) -> bool:
-    """Log that the membership records `names` were not reconciled; True if only a warning.
+) -> None:
+    """Log that the membership records `names` were not reconciled, adding to
+    `failed` each that is more than a warning.
 
     `may_wait` says whether the failure may wait for the next pass: a read
     that failed, or a marker alone not written, on a pass that applies and
@@ -2307,16 +2436,14 @@ def _membership_not_reconciled(
     may not wait (an A record not written after its retries, no instance
     left, the phase's deadline, a strict pass, a dry run).
     """
-    warning_only = True
     for zone, name in names:
         age = membership_marker_age(zone, name, ips) if may_wait else None
         if age is not None and age < MEMBERSHIP_MARKER_ALERT_SECONDS:
             log(f"reconcile: WARNING: membership {name} not reconciled ({why}); "
                 f"its marker is {age} s old, and the next pass tries again")
         else:
-            warning_only = False
+            failed.append(name)
             log(f"reconcile: ERROR: membership {name} not reconciled: {why}")
-    return warning_only
 
 
 def membership_leaving(members: list[dict], *, deadline: float | None = None) -> frozenset[str] | None:
@@ -2324,7 +2451,7 @@ def membership_leaving(members: list[dict], *, deadline: float | None = None) ->
 
     Only the groups of the members' regions are read, so a group the
     membership cannot draw from (a drained, pending or excluded region's)
-    never keeps it from being written. Read after the floor, for the
+    never keeps it from being written. Read only above the floor, for the
     membership records alone: with `off`, so that every other name is what it
     always was and nothing else reads the groups; with the setting on, when
     the pass's own read of every group (leaving_instances) failed. Every read
@@ -2420,6 +2547,19 @@ def reconcile_membership_record(zone: str, record: str, ips: list[str], *, apply
     ) from failure
 
 
+def job_started() -> float | None:
+    """When this run began (balancer._monotonic), if it is an execution of the
+    scheduled Cloud Run job; None if it is not.
+
+    Cloud Run sets CLOUD_RUN_EXECUTION in every task of a job, and nothing
+    else sets it, so there is no setting to deploy with the job and none that
+    could reach a workflow's pass.
+    """
+    if not os.environ.get("CLOUD_RUN_EXECUTION"):
+        return None
+    return _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
+
+
 def membership_deadline(run_started: float) -> float:
     """When the membership phase must be over (balancer._monotonic).
 
@@ -2431,6 +2571,31 @@ def membership_deadline(run_started: float) -> float:
                run_started + RECONCILE_JOB_SECONDS - MEMBERSHIP_RESERVED_SECONDS)
 
 
+def derived_deadline(started: float | None) -> float | None:
+    """When the derived names' phase must be over (balancer._monotonic):
+    DERIVED_RESERVED_SECONDS before the timeout of the scheduled job, which
+    `started` (job_started). None in any other pass, which has no timeout."""
+    return None if started is None else started + RECONCILE_JOB_SECONDS - DERIVED_RESERVED_SECONDS
+
+
+def canonical_deadline(started: float | None) -> float | None:
+    """When the canonical phase (the canonical name, its mirrors and the
+    regional names) must be over (balancer._monotonic):
+    CANONICAL_RESERVED_SECONDS before the timeout of the scheduled job, which
+    `started` (job_started). None in any other pass, which has no timeout."""
+    return None if started is None else started + RECONCILE_JOB_SECONDS - CANONICAL_RESERVED_SECONDS
+
+
+def cleanup_deadline(started: float) -> float:
+    """When the release of the scheduled job's lease must be over
+    (balancer._monotonic): CLEANUP_RESERVED_SECONDS before the timeout of the
+    job, which `started` (job_started). A run that gets here later than that
+    still tries, for CLEANUP_MINIMUM_SECONDS: a lease left held makes the next
+    executions skip until it expires."""
+    return max(started + RECONCILE_JOB_SECONDS - CLEANUP_RESERVED_SECONDS,
+               balancer._monotonic() + CLEANUP_MINIMUM_SECONDS)
+
+
 def reconcile_membership(
     members: list[dict],
     leaving: frozenset[str] | None,
@@ -2438,6 +2603,7 @@ def reconcile_membership(
     apply: bool,
     strict: bool = False,
     deadline: float | None = None,
+    failed: list[str] | None = None,
 ) -> bool:
     """Reconcile the membership records; False if the pass should fail on them.
 
@@ -2453,48 +2619,55 @@ def reconcile_membership(
     would write. Only a production API host has them: an ad hoc run under
     another host writes none, as reconcile_confidential and the others do.
 
-    Called after the floor, so below it the records keep their last-good
-    value, as the canonical name does, and their markers age. Called before
-    the canonical record, so an instance joins the membership no later than
-    the name and leaves it no later either. Every call is bounded by
-    `deadline` (membership_deadline), so that the phase cannot keep the pass
-    from the canonical names; one it cuts short fails the pass. A record that
-    is not reconciled is a warning only if the failure may wait for the next
-    pass and its marker is young (_membership_not_reconciled); with `strict`
+    Called only above the floor, so below it the records keep their
+    last-good value, as the canonical name does, and their markers age.
+    Called before the canonical record, so an instance joins the membership
+    no later than the name and leaves it no later either: just before it, or,
+    in the scheduled job with flat records, before the NYTE, confidential and
+    Trusted names too, whose probes and writes would otherwise use up its
+    deadline. Every call is bounded by `deadline` (membership_deadline), at
+    most MEMBERSHIP_PHASE_SECONDS; one it cuts short fails the pass. A
+    record that is not reconciled is a warning only if the failure
+    may wait for the next pass and its marker is young
+    (_membership_not_reconciled); with `strict`
     (the mode workflow entering `only`), or on a dry run, none may wait.
     Either way the caller reconciles the canonical record as usual, and on a
     failure then ends the pass with a `[FAIL]` line and
     MEMBERSHIP_FAILED_STATUS. A drain or setting that changed meanwhile still
     stops the pass (DrainsChangedError, from replace_dns_record or
-    set_membership_marker).
+    set_membership_marker). The records that fail the pass are added to
+    `failed` as they do, so that the caller has them then, too.
     """
     if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
         log(f"reconcile: membership not published: {API_HOST} is not a production API host")
         return True
     names = [(zone, membership_record(record)) for zone, record in [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]]
     may_wait = apply and not strict
+    failed = [] if failed is None else failed
     with _calls_until(deadline):
         if leaving is None:
             try:
                 leaving = membership_leaving(members, deadline=deadline)
             except DeadlineExceeded as exc:
-                return _membership_not_reconciled(names, str(exc), may_wait=False)
+                _membership_not_reconciled(names, str(exc), failed=failed, may_wait=False)
+                return not failed
         if leaving is None:
-            return _membership_not_reconciled(
+            _membership_not_reconciled(
                 names, "which instances their groups are deleting or abandoning could not be read",
-                may_wait=may_wait)
+                failed=failed, may_wait=may_wait)
+            return not failed
         gone = sorted(inst["name"] for inst in members if inst["name"] in leaving)
         if gone:
             log(f"reconcile: membership leaves out {gone}: their group is deleting or abandoning them")
         ips = sorted({inst["ip"] for inst in members if inst["name"] not in leaving})
         if not ips:
-            return _membership_not_reconciled(names, "no instance is left to publish", may_wait=False)
-        reconciled = True
+            _membership_not_reconciled(names, "no instance is left to publish", failed=failed, may_wait=False)
+            return not failed
         for zone, name in names:
             try:
                 reconcile_membership_record(zone, name, ips, apply=apply)
             except (DeadlineExceeded, MembershipRecordNotWritten) as exc:
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=False)
                 continue
             except _READ_ERRORS as exc:
                 # The record could not be read, so whether it holds `ips` is
@@ -2502,17 +2675,15 @@ def reconcile_membership(
                 # there. One for another set means the record was verified
                 # holding a set this pass would not publish, which its reader
                 # trusts until the marker is old: that may not wait.
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
-                                                         ips=ips)
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=may_wait, ips=ips)
                 continue
             try:
                 refresh_membership_marker(zone, name, ips, apply=apply)
             except DeadlineExceeded as exc:
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=False)
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=False)
             except _READ_ERRORS as exc:
-                reconciled &= _membership_not_reconciled([(zone, name)], str(exc), may_wait=may_wait,
-                                                         ips=ips)
-        return reconciled
+                _membership_not_reconciled([(zone, name)], str(exc), failed=failed, may_wait=may_wait, ips=ips)
+        return not failed
 
 
 CONFIDENTIAL_HOSTS = tuple(
@@ -2591,7 +2762,7 @@ def reconcile_nyte(
             log(f"reconcile: NYTE {record} has no qualified instances; removing A record")
             if apply:
                 _check_pinned_drains()
-                subprocess.run(
+                _run_by_the_deadline(
                     ["gcloud", "dns", "record-sets", "delete", record, "--zone", NYTE_API_ZONE,
                      "--project", PROJECT, "--type", "A", "--quiet"],
                     check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
@@ -2666,7 +2837,7 @@ def reconcile_confidential(
             log(f"reconcile: {tier}-only {record} has no qualified instances; removing A record")
             if apply:
                 _check_pinned_drains()
-                subprocess.run(
+                _run_by_the_deadline(
                     ["gcloud", "dns", "record-sets", "delete", record, "--zone", zone,
                      "--project", PROJECT, "--type", "A", "--quiet"],
                     check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
@@ -3061,6 +3232,9 @@ def _main_unlocked() -> int:
     )
     args = ap.parse_args()
     run_started = _RUN_STARTED if _RUN_STARTED is not None else balancer._monotonic()
+    # When the job started, if this is the scheduled job: only it writes the
+    # membership first, and has deadlines for the names after it.
+    started = job_started()
     # Flags that do not go together are refused before anything is read.
     if args.regions_only and not args.list_drain_regions:
         ap.error("--regions-only requires --list-drain-regions")
@@ -3138,7 +3312,8 @@ def _main_unlocked() -> int:
     # fails the signed set, rather than scanning release history every two
     # minutes during steady state.
     confidential_failed = False
-    membership_failed = False
+    # The membership records that fail the pass, as reconcile_membership finds them.
+    membership_failed: list[str] = []
     try:
         provision_nyte_challenge_delegation(apply=args.apply)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -3242,91 +3417,139 @@ def _main_unlocked() -> int:
             )
         )
 
+    # Nothing below changes healthy_ips before the floor reads it, so the
+    # floor is known here, before the derived names.
+    below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)
+
+    # Where the membership records are written. They need nothing the derived
+    # names find, whose probes and writes can take most of a pass (80 s on
+    # 2026-12-06, when a membership phase after them started 121 s in and was
+    # left no time), so the scheduled job writes them first. Every other pass
+    # writes them where it always did, just before the canonical name, and so
+    # does the job with GEO routing, whose checks come before them. Like the
+    # canonical name, they are written only above the floor.
+    membership_first = started is not None and not CANONICAL_GEO and not below_the_floor
+
+    def membership() -> None:
+        # No setting puts an instance its group is deleting or abandoning
+        # in the membership. With the setting on the pass has read the
+        # groups; with `off`, or if that read failed, the members' own
+        # groups are read there, for the membership alone. Bounded by its
+        # own deadline, so that it leaves the names after it the time they
+        # had before it (membership_deadline).
+        reconcile_membership(
+            canonical_healthy, leaving_read, apply=args.apply,
+            strict=args.strict_membership, deadline=membership_deadline(run_started),
+            failed=membership_failed,
+        )
+
+    # Whether the derived names' or the canonical phase's deadline cut it
+    # short, and whether the canonical phase got to its end.
+    derived_cut = canonical_cut = canonical_reconciled = False
+    geo_degraded = False
     try:
         with pinned_drains(persistent, mode=balancer_mode):
-            try:
-                reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                confidential_failed = True
-                log(f"reconcile: NYTE membership update failed: {exc}")
-            try:
-                reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                confidential_failed = True
-                log(f"reconcile: confidential membership update failed: {exc}")
+            if membership_first:
+                membership()
+            # In the job, the derived names have until derived_deadline. One whose
+            # probes or writes it cuts short keeps its last-good record: a probe cut
+            # short raises (attest), so it never reads as an instance that
+            # failed, nor a name as one with no qualified instance to delete.
+            # Every derived name after the cut fails at its first call.
+            with _calls_until(derived_deadline(started), phase="the derived phase"):
+                try:
+                    reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    confidential_failed = True
+                    derived_cut |= isinstance(exc, DeadlineExceeded)
+                    log(f"reconcile: NYTE membership update failed: {exc}")
+                try:
+                    reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    confidential_failed = True
+                    derived_cut |= isinstance(exc, DeadlineExceeded)
+                    log(f"reconcile: confidential membership update failed: {exc}")
 
-            try:
-                reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                confidential_failed = True
-                log(f"reconcile: Trusted membership update failed: {exc}")
+                try:
+                    reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    confidential_failed = True
+                    derived_cut |= isinstance(exc, DeadlineExceeded)
+                    log(f"reconcile: Trusted membership update failed: {exc}")
 
-            if not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY):
+            if below_the_floor:
                 if publisher is not None:
                     withdraw_balancer_below_the_floor(publisher, apply=args.apply)
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                          "refusing to shrink DNS — leaving last-good record in place")
-            # The floor above counts attested instances, not addresses in the
-            # record, so it holds in every setting: the balancer's address
-            # alone is a record of one, published only with MIN_HEALTHY
-            # attested, healthy instances behind it (evaluate_balancer).
-            canonical_ips = healthy_ips
-            if publisher is not None:
-                canonical_ips = publisher.addresses(
-                    "canonical", [API_HOST.rstrip(".")], healthy_ips,
-                )
+            # The canonical phase: the canonical name, its mirrors and the
+            # regional names, in the job until canonical_deadline. A name it does not
+            # reach keeps its last-good record, and the pass still ends, with
+            # its [FAIL] line and its lease released, before the job's timeout.
+            try:
+                with _calls_until(canonical_deadline(started), phase="the canonical phase"):
+                    # The floor above counts attested instances, not addresses in the
+                    # record, so it holds in every setting: the balancer's address
+                    # alone is a record of one, published only with MIN_HEALTHY
+                    # attested, healthy instances behind it (evaluate_balancer).
+                    canonical_ips = healthy_ips
+                    if publisher is not None:
+                        canonical_ips = publisher.addresses(
+                            "canonical", [API_HOST.rstrip(".")], healthy_ips,
+                        )
 
-            geo_degraded = False
-            if CANONICAL_GEO:
-                try:
-                    verify_health_check(GEO_HEALTH_CHECK, PROJECT, gcloud_json)
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                    geo_degraded = True
-                    log(f"reconcile: ERROR: GEO health check invalid: {exc}; "
-                        "reconciling existing canonical records as flat attested survivors")
-            # Degraded GEO must remove unsafe membership even below the floor.
-            # The guard above still enforces nonempty survivors and OFF's floor.
-            if CANONICAL_GEO and not geo_degraded:
-                verify_geo_zones(canonical_healthy)
+                    if CANONICAL_GEO:
+                        try:
+                            verify_health_check(GEO_HEALTH_CHECK, PROJECT, gcloud_json)
+                        except DeadlineExceeded:
+                            # Cut short by the phase's deadline: it says nothing of
+                            # the check, so no record is made flat for it.
+                            raise
+                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                            geo_degraded = True
+                            log(f"reconcile: ERROR: GEO health check invalid: {exc}; "
+                                "reconciling existing canonical records as flat attested survivors")
+                    # Degraded GEO must remove unsafe membership even below the floor.
+                    # The guard above still enforces nonempty survivors and OFF's floor.
+                    if CANONICAL_GEO and not geo_degraded:
+                        verify_geo_zones(canonical_healthy)
 
-            # No setting puts an instance its group is deleting or abandoning
-            # in the membership. With the setting on the pass has read the
-            # groups; with `off`, or if that read failed, the members' own
-            # groups are read there, after the floor, for the membership alone.
-            # Bounded by its own deadline, so that it leaves the names after
-            # it the time they had before it (membership_deadline).
-            membership_failed = not reconcile_membership(
-                canonical_healthy, leaving_read, apply=args.apply,
-                strict=args.strict_membership, deadline=membership_deadline(run_started),
-            )
+                    if not membership_first:
+                        membership()
 
-            reconcile_canonical_record(
-                DNS_ZONE,
-                RECORD,
-                canonical_ips,
-                canonical_healthy,
-                apply=args.apply,
-                label="canonical",
-                force_flat=geo_degraded,
-            )
-            for mirror_zone, mirror_record in CANONICAL_MIRRORS:
-                reconcile_canonical_record(
-                    mirror_zone,
-                    mirror_record,
-                    canonical_ips,
-                    canonical_healthy,
-                    apply=args.apply,
-                    label="compatibility mirror",
-                    force_flat=geo_degraded,
-                )
+                    reconcile_canonical_record(
+                        DNS_ZONE,
+                        RECORD,
+                        canonical_ips,
+                        canonical_healthy,
+                        apply=args.apply,
+                        label="canonical",
+                        force_flat=geo_degraded,
+                    )
+                    for mirror_zone, mirror_record in CANONICAL_MIRRORS:
+                        reconcile_canonical_record(
+                            mirror_zone,
+                            mirror_record,
+                            canonical_ips,
+                            canonical_healthy,
+                            apply=args.apply,
+                            label="compatibility mirror",
+                            force_flat=geo_degraded,
+                        )
 
-            if PUBLISH_REGIONAL:
-                regional_by_region = attest_regional_instances(healthy, digest)
-                reconcile_regional(
-                    regional_by_region,
-                    args.apply,
-                    drained_regions=persistent_excludes,
-                )
+                    if PUBLISH_REGIONAL:
+                        regional_by_region = attest_regional_instances(healthy, digest)
+                        reconcile_regional(
+                            regional_by_region,
+                            args.apply,
+                            drained_regions=persistent_excludes,
+                        )
+            except DeadlineExceeded as exc:
+                canonical_cut = True
+                log(f"reconcile: ERROR: {exc}; the canonical, mirror and regional names "
+                    "it had not reconciled keep their last-good records")
+            else:
+                canonical_reconciled = True
     except DrainsChangedError as exc:
         if "balancer setting" in str(exc):
             log(
@@ -3342,21 +3565,35 @@ def _main_unlocked() -> int:
         # Raised, not returned: main() turns it into exit 1 after the lease
         # has been released through its failure path.
         raise
-    # Surface failures to monitoring, but only after ordinary DNS is reconciled.
-    if membership_failed:
-        # A line that starts with the marker, at column 0 on stderr, is what
-        # the reconciler's alert reads: quill-router infra/
-        # dns_reconciler_alerts.tf (quill-router#3203), the policy "TR
-        # Gateway: the DNS reconciler stopped a pass on a [FAIL] guard", on
-        # textPayload=~"^\[FAIL\] ". Only an ERROR gets here
-        # (_membership_not_reconciled): a write that failed after its
-        # retries, no instance left, the phase's deadline, a strict pass, or
-        # a failure that could wait but whose marker is
-        # MEMBERSHIP_MARKER_ALERT_SECONDS old or untrustworthy. A failure
-        # that could wait, with a younger marker, was a warning.
-        log("[FAIL] the gateway membership records were not all reconciled (the "
-            "ERROR lines above say why); the canonical names do not depend on them "
-            "and were reconciled as usual")
+    finally:
+        # Surface failures to monitoring, but only after ordinary DNS is reconciled,
+        # or once it is clear that it will not be: a pass that a changed drain, the
+        # floor or any other failure stops says what had already failed, too. The
+        # lease is released after these lines.
+        if membership_failed:
+            # A line that starts with the marker, at column 0 on stderr, is what
+            # the reconciler's alert reads: quill-router infra/
+            # dns_reconciler_alerts.tf (quill-router#3203), the policy "TR
+            # Gateway: the DNS reconciler stopped a pass on a [FAIL] guard", on
+            # textPayload=~"^\[FAIL\] ". Only an ERROR gets here
+            # (_membership_not_reconciled): a write that failed after its
+            # retries, no instance left, the phase's deadline, a strict pass, or
+            # a failure that could wait but whose marker is
+            # MEMBERSHIP_MARKER_ALERT_SECONDS old or untrustworthy. A failure
+            # that could wait, with a younger marker, was a warning.
+            log("[FAIL] the gateway membership records were not all reconciled (the "
+                "ERROR lines above say why); the canonical names do not depend on them"
+                + (" and were reconciled as usual" if canonical_reconciled else ""))
+        # The same alert reads these. A derived name or a canonical-phase name
+        # that its phase's deadline cut short keeps its last-good record.
+        if derived_cut:
+            log("[FAIL] the derived names (NYTE, confidential, Trusted) were not all "
+                "reconciled: the derived phase reached its deadline (the lines above say "
+                "where); a name it cut short keeps its last-good record")
+        if canonical_cut:
+            log("[FAIL] the canonical phase reached its deadline (the ERROR line above): "
+                "the canonical, mirror and regional names it had not reconciled keep their "
+                "last-good records")
     if publisher is not None:
         # A balancer that was not published is not a failed pass: instance
         # addresses went out, as they would with `off`, and the withdrawal
@@ -3367,9 +3604,9 @@ def _main_unlocked() -> int:
             return BALANCER_EMERGENCY_STATUS
         if publisher.verdict.inconsistent:
             return 1
-    if membership_failed and not (confidential_failed or geo_degraded):
+    if membership_failed and not (confidential_failed or geo_degraded or canonical_cut):
         return MEMBERSHIP_FAILED_STATUS
-    return 1 if confidential_failed or geo_degraded else 0
+    return 1 if confidential_failed or geo_degraded or canonical_cut else 0
 
 
 def _printed(exc: BaseException) -> str:
@@ -3461,8 +3698,8 @@ def _value_free(exc: BaseException, failed: BaseException) -> BaseException:
 
 # When main() began this run (balancer._monotonic), the lease's acquisition
 # included: the scheduled job's timeout, RECONCILE_JOB_SECONDS, counts from
-# about then (membership_deadline). None outside main(), where a pass counts
-# from its own start.
+# a little before then (job_started). None outside main(), where a pass
+# counts from its own start.
 _RUN_STARTED: float | None = None
 
 
