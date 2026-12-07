@@ -1587,52 +1587,46 @@ class GroupListing(NamedTuple):
     unread: frozenset[str] = frozenset()
 
 
-# How long the reads of one read_groups may take together in the scheduled
-# job, when no phase's deadline bounds them. A group that never answers takes
-# 48 s (three attempts of 15 s and the backoffs between them), and each group
-# is read whatever became of the one before: four such groups would outlast
-# the job's 180 s before any name was written. This leaves the groups that do
-# answer, in a second or two each, time for theirs after one that does not.
-# Any other pass waits for every group: a group it gave up on would be one
-# whose instances it cannot confirm, for a timeout it does not have.
-GROUPS_READ_SECONDS = 60.0
-
-
 def read_groups(instances: Iterable[dict]) -> GroupListing:
     """The groups of the inventory's regions that hold one of `instances`,
-    each read on its own.
+    each read on its own, all at once.
 
-    A group that cannot be read is logged and left out of `read`: what it
-    says of its own instances is then unknown, and every other region's
-    instances are still judged by their own group. An instance in a region
-    with no group of the inventory is in none.
+    Together they take as long as the slowest of them: 48 s at most, for one
+    that never answers (balancer.gcloud_json: three attempts of 15 s and the
+    backoffs between them). A group that cannot be read is logged and left out
+    of `read`: what it says of its own instances is then unknown, and every
+    other region's instances are still judged by their own group. An instance
+    in a region with no group of the inventory is in none.
 
     Inside a phase with a deadline (_CALL_DEADLINE: the floor phase of the
-    scheduled job) the reads have until then and no less, and one that it cuts
-    short is no group that cannot be read: it raises DeadlineExceeded, so that
-    no listing is returned without it. Elsewhere in the job they have
-    GROUPS_READ_SECONDS together, and a group not read by then cannot be read.
-    In any other pass each has the time its own attempts take.
+    scheduled job) the reads have until then, and one that it cuts short is no
+    group that cannot be read: it raises DeadlineExceeded, so that no listing
+    is returned without it.
     """
     groups = gcp_enclave_groups()
+    regions = sorted({inst["region"] for inst in instances if inst["region"] in groups})
     deadline = _CALL_DEADLINE
-    if deadline is None and job_started() is not None:
-        deadline = balancer._monotonic() + GROUPS_READ_SECONDS
     actions: dict[tuple[str, str], str] = {}
     read: set[str] = set()
     unread: set[str] = set()
-    for region in sorted({inst["region"] for inst in instances if inst["region"] in groups}):
-        try:
-            members = balancer.group_members(region, groups[region], deadline=deadline)
-        except (balancer.Unreadable, ValueError) as exc:
-            if _CALL_DEADLINE is not None and isinstance(exc, balancer.DeadlineReached):
+    # Each read is given the phase's deadline, and what it answered, or raised,
+    # is taken on this thread, in the regions' order. The pool waits for every
+    # read, however it is left.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(regions)), thread_name_prefix="groups") as pool:
+        answers = [pool.submit(balancer.group_members, region, groups[region], deadline=deadline)
+                   for region in regions]
+        for region, answer in zip(regions, answers):
+            try:
+                members = answer.result()
+            except balancer.DeadlineReached as exc:
                 raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc
-            log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); none of "
-                f"{region} is left out as leaving, or confirmed as staying, this pass")
-            unread.add(region)
-            continue
-        actions.update({(region, name): action for name, action in members.items()})
-        read.add(region)
+            except (balancer.Unreadable, ValueError) as exc:
+                log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); none of "
+                    f"{region} is left out as leaving, or confirmed as staying, this pass")
+                unread.add(region)
+                continue
+            actions.update({(region, name): action for name, action in members.items()})
+            read.add(region)
     return GroupListing(actions, frozenset(read), frozenset(unread))
 
 

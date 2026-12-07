@@ -25,13 +25,16 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import types
@@ -134,15 +137,22 @@ class Balancer:
         self.unlisted: set[str] = set()
         self.unreadable: set[str] = set()
         self.readiness: object = True
-        # Each read of the groups: (region, group) for one group's own read
-        # (group_members), {region: group} for the membership's
-        # (instances_leaving).
-        self.leaving_asked: list[tuple[str, str] | dict[str, str]] = []
+        # Each read of the groups, as it was made (leaving_asked).
+        self._asked: list[tuple[str, str] | dict[str, str]] = []
         # The deadline each group's own read was given.
         self.group_deadlines: list[object] = []
         self.calls: list[tuple] = []
         # How each read of the address was bounded (attempts, deadline).
         self.address_bounds: list[dict] = []
+
+    @property
+    def leaving_asked(self) -> list[tuple[str, str] | dict[str, str]]:
+        """Each read of the groups: (region, group) for one group's own read
+        (group_members), {region: group} for the membership's
+        (instances_leaving). The groups' own reads run at once (read_groups)
+        and begin in any order: they are given in the regions'."""
+        return [read for kind, reads in itertools.groupby(self._asked, key=type)
+                for read in (sorted(reads) if kind is tuple else reads)]  # type: ignore[type-var]
 
     def service(self) -> dict:
         backends = []
@@ -173,7 +183,7 @@ class Balancer:
         return "changed"
 
     def _group_members(self, region: str, group: str, **kwargs: object) -> dict[str, str]:
-        self.leaving_asked.append((region, group))
+        self._asked.append((region, group))
         self.group_deadlines.append(kwargs["deadline"])
         self.calls.append(("leaving",))
         leaving = self.leaving({region: group}) if callable(self.leaving) else self.leaving
@@ -205,7 +215,7 @@ class Balancer:
             "group_members": self._group_members,
             # `leaving` may be a function of the groups asked about: a group
             # that cannot be read fails only the reads that include it.
-            "instances_leaving": lambda groups, **kwargs: (self.leaving_asked.append(dict(groups)), self._value(
+            "instances_leaving": lambda groups, **kwargs: (self._asked.append(dict(groups)), self._value(
                 "leaving", self.leaving(groups) if callable(self.leaving) else self.leaving))[1],
             "health_check_requires_readiness": lambda service: self._value("readiness", self.readiness),
         }
@@ -1741,7 +1751,10 @@ class DeadlineTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.clock = [self.START]
-        patch = mock.patch.object(balancer, "_monotonic", side_effect=lambda: self.clock[0])
+        # A thread that reads a group keeps its own time (groups_take).
+        self.own = threading.local()
+        patch = mock.patch.object(balancer, "_monotonic",
+                                  side_effect=lambda: getattr(self.own, "now", self.clock[0]))
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -1772,34 +1785,67 @@ class DeadlineTests(unittest.TestCase):
     # What a region's group takes to answer, an attempt at a time. A hung
     # attempt is cut at its timeout (15 s); the backoffs are 1 s and 2 s.
     HUNG = float("inf")
-    NEVER = (HUNG, HUNG, HUNG)
+    NEVER = (HUNG, HUNG, HUNG)  # 48 s
 
     @contextlib.contextmanager
-    def groups_take(self, fake: Balancer, seconds: dict[str, tuple[float, ...]]):
-        """`fake`'s groups, read by the real reader (group_members, gcloud_json):
-        each region's attempts take `seconds[region]`, in order, on the clock,
-        and the group then lists its instance as staying."""
+    def groups_take(self, seconds: dict[str, tuple[float, ...]], fake: Balancer | None = None):
+        """The groups (a pass's, through `fake`) read by the real reader
+        (group_members, gcloud_json): each region's attempts take
+        `seconds[region]`, in order, on the clock, and the group then lists
+        its instance as staying.
+
+        Reads on threads of their own must all be running at once. Each then
+        takes its own time from when they began, and read_groups as long as
+        the longest. Reads on the thread that asked for them are made one
+        after the other, and take as long as all of them.
+        """
         left = {region: list(attempts) for region, attempts in seconds.items()}
         names = {"us-central1": "central", "us-east4": "east", "us-west1": "west"}
+        together = threading.Barrier(len(seconds))
+        ends: list[float] = []
+        real = reconciler.read_groups
+
+        def spend(wait: float) -> None:
+            if hasattr(self.own, "now"):
+                self.own.now += wait
+            else:
+                self.clock[0] += wait
 
         def run(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
             self.assertEqual(command[1:5], ["compute", "instance-groups", "managed", "list-instances"])
             region = command[command.index("--region") + 1]
             takes = left[region].pop(0)
+            spend(min(takes, timeout))
             if takes > timeout:
-                self.clock[0] += timeout
                 raise subprocess.TimeoutExpired(command, timeout)
-            self.clock[0] += takes
             return subprocess.CompletedProcess(command, 0, json.dumps(
-                [{"instance": f"zones/z/instances/{names[region]}", "currentAction": "NONE"}]), "")
+                [{"instance": f"zones/z/instances/{names.get(region, region)}", "currentAction": "NONE"}]), "")
 
-        def sleep(wait: float) -> None:
-            self.clock[0] += wait
+        def members(region: str, group: str, **kwargs: float | None) -> dict[str, str]:
+            if threading.current_thread() is threading.main_thread():
+                return REAL_GROUP_MEMBERS(region, group, **kwargs)
+            together.wait(timeout=5)
+            self.own.now = self.clock[0]
+            try:
+                return REAL_GROUP_MEMBERS(region, group, **kwargs)
+            finally:
+                ends.append(self.own.now)
+                del self.own.now
 
-        fake._group_members = balancer.group_members  # type: ignore[method-assign]
+        def read_groups(instances: object) -> object:
+            try:
+                return real(instances)
+            finally:
+                self.clock[0] = max([self.clock[0], *ends])
+                ends.clear()
+
         with mock.patch.object(balancer, "_run", side_effect=run), \
-                mock.patch.object(balancer, "_sleep", side_effect=sleep):
-            yield left
+                mock.patch.object(balancer, "_sleep", side_effect=spend), \
+                mock.patch.object(reconciler, "read_groups", side_effect=read_groups), \
+                mock.patch.object(balancer, "group_members", side_effect=members):
+            if fake is not None:
+                fake._group_members = members  # type: ignore[method-assign]
+            yield
 
     # Below the floor. --------------------------------------------------------
 
@@ -1821,12 +1867,12 @@ class DeadlineTests(unittest.TestCase):
                     mock.patch.object(reconciler, "canonical_below_the_floor", side_effect=below):
                 self.clock[0] = self.START
                 fake = Balancer()
-                result = run_pass("off", fake, unhealthy=(EAST,), job=job, initial_dns=self.published(ADDRESS))
+                result = run_pass("off", fake, minimum=3, job=job, initial_dns=self.published(ADDRESS))
                 self.assertEqual(seen, [(None if deadline is None else self.START + deadline, "the floor phase")])
                 self.assertIsNone(reconciler._CALL_DEADLINE)
-                self.assertEqual(fake.group_deadlines, [None if groups is None else self.START + groups])
+                self.assertEqual(fake.group_deadlines, [None if groups is None else self.START + groups] * 2)
                 # In time, it does what it does in any pass.
-                self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([CENTRAL], [CENTRAL]))
+                self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([CENTRAL, EAST],) * 2)
                 self.assertIn("the canonical record is the floor fallback of the setting off", str(result.code))
                 self.assertNotIn("deadline", result.log)
 
@@ -1901,38 +1947,48 @@ class DeadlineTests(unittest.TestCase):
                 self.assertEqual(result.writes.get(MIRROR), written)
                 self.assertIn(said, str(result.code))
 
-    def test_below_the_floor_the_groups_have_the_whole_phase_and_any_other_pass_waits_for_them(self) -> None:
-        # Three instances are the floor here, and two attest, each in a region
-        # of its own. Their groups' reads end when the floor phase does, in
-        # the job, and never in any other pass: no region whose group would
-        # still have answered is left out of the fallback.
-        slow = {"us-central1": (self.HUNG, self.HUNG, 2.0), "us-east4": (self.HUNG, 10.0)}  # 35 s, then 26 s
-        hung = {"us-central1": self.NEVER, "us-east4": (13.0,)}  # 48 s, then 13 s
-        both, replaced = [CENTRAL, EAST], "the canonical record is the floor fallback of the setting off"
-        fallback = self.published(*both, ttl=reconciler.FLOOR_FALLBACK_TTL)
+    def test_below_the_floor_the_groups_take_as_long_as_the_slowest_and_have_the_whole_phase(self) -> None:
+        # Four instances are the floor here, and three attest, each in a
+        # region of its own. Their groups' reads end when the slowest does,
+        # and in the job when the floor phase does: no region whose group
+        # would still have answered is left out of the fallback.
+        central, east, west = "us-central1", "us-east4", "us-west1"
+        slow = {central: (self.HUNG, self.HUNG, 2.0), east: (self.HUNG, 10.0), west: (1.0,)}  # 35, 26 and 1 s
+        last = {central: (1.0,), east: (1.0,), west: (self.HUNG, self.HUNG, 2.0)}
+        hung = {central: self.NEVER, east: self.NEVER, west: (13.0,)}  # 48, 48 and 13 s
+        never = {central: self.NEVER, east: self.NEVER, west: self.NEVER}
+        every, replaced = sorted([CENTRAL, EAST, WEST]), "the canonical record is the floor fallback of the setting off"
+        kept, cut = "leaving last-good record in place", "the floor phase reached its deadline"
+        address, fallback = self.published(ADDRESS), self.published(*every, ttl=reconciler.FLOOR_FALLBACK_TTL)
         for job, derived, groups, before, written, said, at in (
-            # The balancer's address alone: both instances take its place.
-            (True, 30.0, slow, self.published(ADDRESS), both, replaced, 91.0),
-            (False, 30.0, slow, self.published(ADDRESS), both, replaced, 91.0),
-            (False, 400.0, slow, self.published(ADDRESS), both, replaced, 461.0),
-            # The fallback, which holds both already, is left as it is.
-            (True, 30.0, slow, fallback, None, replaced, 91.0),
-            (False, 30.0, slow, fallback, None, replaced, 91.0),
-            # One group never answers: the other's instance alone.
-            (True, 30.0, hung, self.published(ADDRESS), [EAST], replaced, 91.0),
-            (False, 30.0, hung, self.published(ADDRESS), [EAST], replaced, 91.0),
-            # In the job the second read would end just past the phase's
+            # The balancer's address alone: every instance takes its place.
+            (True, 30.0, slow, address, every, replaced, 65.0),
+            (False, 30.0, slow, address, every, replaced, 65.0),
+            (False, 400.0, slow, address, every, replaced, 435.0),
+            # The fallback, which holds them already, is left as it is.
+            (True, 30.0, slow, fallback, None, replaced, 65.0),
+            (False, 30.0, slow, fallback, None, replaced, 65.0),
+            # Two groups never answer: the third's instance alone. One after
+            # the other, they would not have been done in the job's phase.
+            (True, 100.0, hung, address, [WEST], replaced, 148.0),
+            (False, 100.0, hung, address, [WEST], replaced, 148.0),
+            # None answers: no instance takes the address's place.
+            (True, 100.0, never, address, None, kept, 148.0),
+            (False, 100.0, never, address, None, kept, 148.0),
+            # In the job the first read would end just past the phase's
             # deadline (155 s): nothing is written, over either record.
-            (True, 94.5, slow, self.published(ADDRESS), None, "the floor phase reached its deadline", 155.0),
-            (True, 94.5, slow, fallback, None, "the floor phase reached its deadline", 155.0),
-            # Or its next attempt would begin past it, and is not made.
-            (True, 104.5, slow, fallback, None, "the floor phase reached its deadline", 154.5),
+            (True, 120.5, slow, address, None, cut, 155.0),
+            (True, 120.5, slow, fallback, None, cut, 155.0),
+            # Or its next attempt would begin past it, and is not made; and
+            # so for the last read, after the others have answered.
+            (True, 122.5, slow, fallback, None, cut, 153.5),
+            (True, 122.5, last, fallback, None, cut, 153.5),
         ):
-            fake = Balancer()
+            fake = four_regions()
             with self.subTest(job=job, derived=derived, groups=groups, before=before[CANONICAL]["rrdatas"]), \
-                    self.late("reconcile_nyte", derived), self.groups_take(fake, groups):
+                    self.late("reconcile_nyte", derived), self.groups_take(groups, fake):
                 self.clock[0] = self.START
-                result = run_pass("off", fake, minimum=3, job=job, initial_dns=before)
+                result = run_pass("off", fake, serving=FOUR_REGIONS, minimum=4, job=job, initial_dns=before)
                 self.assertEqual(result.writes.get(CANONICAL), written, result.log)
                 self.assertEqual(result.writes.get(MIRROR), written)
                 self.assertIn(said, str(result.code))
@@ -1974,88 +2030,61 @@ class DeadlineTests(unittest.TestCase):
         self.assertIn("the canonical record is the floor fallback of the setting off", str(result.code))
         self.assertFalse(handed(result), "nothing of the derived names was published")
 
-    def test_above_the_floor_only_the_job_gives_up_on_a_group_that_would_answer(self) -> None:
-        # One group never answers (48 s) and the next takes 13 s. Any pass but
-        # the job's waits for it, and hands over what the other groups
-        # confirm; the job's group reads have a minute between them, from
-        # when they begin (20 s in).
-        for job, east, handed_over in (
-            (False, 13.0, [EAST, WEST]),
-            (True, 13.0, None),
-            # Within the minute, the job does too.
-            (True, 10.0, [EAST, WEST]),
-        ):
-            fake = four_regions()
-            groups = {"us-central1": self.NEVER, "us-east4": (east,), "us-west1": (1.0,)}
-            with self.subTest(job=job, east=east), self.groups_take(fake, groups), \
-                    self.late("discover_instances", 20.0):
-                self.clock[0] = self.START
-                result = run_pass("only", fake, serving=FOUR_REGIONS, job=job)
-                self.assertEqual(result.handover["addresses"], handed_over, result.log)
-                # Either way, the records are the same.
-                self.assertEqual(result.code, 0, result.log)
-                self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([ADDRESS], [ADDRESS]))
+    def test_above_the_floor_groups_that_never_answer_take_no_longer_than_one(self) -> None:
+        # Two groups of three never answer, or none does: 48 s, as one takes,
+        # in the job and in any other pass (a deploy's). Read one after the
+        # other, they would leave the membership records, which a pass is to
+        # be done with 120 s in, no time, and the group that answers would be
+        # the last of them.
+        for job in (False, True):
+            for west, handed_over in (((1.0,), [WEST]), (self.NEVER, None)):
+                fake = four_regions()
+                groups = {"us-central1": self.NEVER, "us-east4": self.NEVER, "us-west1": west}
+                with self.subTest(job=job, west=west), self.groups_take(groups, fake), \
+                        self.late("discover_instances", 60.0):
+                    self.clock[0] = self.START
+                    result = run_pass("only", fake, serving=FOUR_REGIONS, minimum=1, job=job)
+                    self.assertEqual(result.code, 0, result.log)
+                    self.assertEqual((result.writes[CANONICAL], result.writes[MIRROR]), ([ADDRESS], [ADDRESS]))
+                    for record in base.MEMBERSHIP_NAMES:
+                        self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]))
+                    self.assertEqual(result.handover["addresses"], handed_over, result.log)
+                    self.assertEqual(self.clock[0] - self.START, 108.0)
 
-    def test_the_jobs_groups_that_do_not_answer_have_a_minute_between_them(self) -> None:
-        # Read one by one, four groups that never answer would take 48 s
-        # each, more than the job has.
-        fleet = [{"name": f"vm-{region}", "region": region, "ip": CENTRAL} for region in sorted(GROUPS)]
-        self.assertEqual([inst["region"] for inst in fleet], ["europe-west4", "us-central1", "us-east4", "us-west1"])
+    def test_the_groups_take_as_long_as_the_slowest_of_them(self) -> None:
         self.assertEqual(reconciler.gcp_enclave_groups(), GROUPS)
-
-        def run(hung: set[str]):
-            def call(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-                region = command[command.index("--region") + 1]
-                if region in hung or timeout < 1.0:
-                    self.clock[0] += timeout
-                    raise subprocess.TimeoutExpired(command, timeout)
-                self.clock[0] += 1.0
-                return subprocess.CompletedProcess(command, 0, json.dumps([
-                    {"instance": f"zones/z/instances/vm-{region}", "currentAction": "NONE"}]), "")
-            return call
-
-        everywhere = frozenset(GROUPS)
-        first, two = {"europe-west4"}, {"europe-west4", "us-central1"}
-        for job, phase, hung, read, took in (
-            # None answers; only the first does not, or the first two; all do.
-            (True, None, everywhere, frozenset(), 60.0),
-            (True, None, first, everywhere - first, 51.0),
-            (True, None, two, frozenset(), 60.0),
-            (True, None, set(), everywhere, 4.0),
-            # Any other pass waits for them all.
-            (False, None, everywhere, frozenset(), 192.0),
-            (False, None, first, everywhere - first, 51.0),
-            (False, None, two, everywhere - two, 98.0),
-            (False, None, set(), everywhere, 4.0),
-            # Inside a phase they have what it has, however long or short,
-            # and if it ends first no listing is returned.
-            (True, 61.0, everywhere, None, 61.0),
-            (True, 59.0, everywhere, None, 59.0),
-            (True, 2.5, {"us-east4"}, None, 2.5),
-            (True, 98.5, two, everywhere - two, 98.0),
-            (True, 97.5, two, None, 97.5),
-            (True, 10.0, set(), everywhere, 4.0),
+        fleet = [{"name": region, "region": region, "ip": CENTRAL} for region in sorted(GROUPS)]
+        everywhere, two = frozenset(GROUPS), frozenset({"us-central1", "us-west1"})
+        for phase, hung, read, took in (
+            # None answers; two do not; all do.
+            (None, everywhere, frozenset(), 48.0),
+            (None, two, everywhere - two, 48.0),
+            (None, frozenset(), everywhere, 1.0),
+            # Inside a phase, the same, and if it ends first no listing is
+            # returned.
+            (48.5, everywhere, frozenset(), 48.0),
+            (47.5, everywhere, None, 47.5),
+            (47.5, {"us-west1"}, None, 47.5),
+            (2.5, {"europe-west4"}, None, 2.5),
+            (2.5, frozenset(), everywhere, 1.0),
         ):
-            with self.subTest(job=job, phase=phase, hung=sorted(hung)), \
-                    mock.patch.dict(os.environ, {"CLOUD_RUN_EXECUTION": "execution-one" if job else ""}), \
-                    mock.patch.object(balancer, "_run", side_effect=run(set(hung))), \
-                    mock.patch.object(balancer, "_sleep", side_effect=lambda seconds: self.reach(
-                        self.clock[0] - self.START + seconds)), \
-                    contextlib.redirect_stderr(io.StringIO()) as log, \
-                    reconciler._calls_until(None if phase is None else self.START + phase, phase="the floor phase"):
-                self.clock[0] = self.START
-                if read is None:
-                    with self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the floor phase reached its deadline: "
-                                                "gcloud compute instance-groups managed reached its deadline"):
-                        reconciler.read_groups(fleet)
-                else:
-                    listing = reconciler.read_groups(fleet)
-                    self.assertEqual((listing.read, listing.unread), (read, everywhere - read))
-                    self.assertEqual(set(listing.actions), {(region, f"vm-{region}") for region in read})
-                    self.assertEqual(log.getvalue().count("could not be read"), len(everywhere - read))
-                # A backoff that would pass the deadline is not slept.
-                self.assertLessEqual(self.clock[0] - self.START, took)
-                self.assertGreater(self.clock[0] - self.START, took - 3.0)
+            for job in (False, True):
+                takes = {region: self.NEVER if region in hung else (1.0,) for region in GROUPS}
+                with self.subTest(job=job, phase=phase, hung=sorted(hung)), self.groups_take(takes), \
+                        mock.patch.dict(os.environ, {"CLOUD_RUN_EXECUTION": "execution-one" if job else ""}), \
+                        contextlib.redirect_stderr(io.StringIO()) as log, \
+                        reconciler._calls_until(None if phase is None else self.START + phase,
+                                                phase="the floor phase"):
+                    self.clock[0] = self.START
+                    if read is None:
+                        with self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the floor phase reached its "
+                                                    "deadline: gcloud compute instance-groups managed reached its"):
+                            reconciler.read_groups(fleet)
+                    else:
+                        listing = reconciler.read_groups(fleet)
+                        self.assertEqual((listing.read, listing.unread), (read, everywhere - read))
+                        self.assertEqual(log.getvalue().count("could not be read"), len(everywhere - read))
+                    self.assertEqual(self.clock[0] - self.START, took)
 
     # The derived names. ------------------------------------------------------
 
@@ -2639,6 +2668,111 @@ def policy_pass(mode: str, fake: Balancer | None = None, **kwargs):
             result = run_pass(mode, fake or four_regions(), serving=FOUR_REGIONS, real_confidential=True,
                               attested=calls, **kwargs)
     return result, calls
+
+
+class GroupReadTests(unittest.TestCase):
+    """One read of the groups (read_groups): every group's read at once, what
+    they answer, or raise, taken in the regions' order, and none of them
+    running once it is over."""
+
+    REGIONS = sorted(GROUPS)
+    FLEET = [{"name": region, "region": region, "ip": CENTRAL} for region in REGIONS]
+
+    def read(self, members):
+        """read_groups over the four groups, each read by members(region), and what it logs."""
+        with mock.patch.object(balancer, "group_members", side_effect=lambda region, _group, **_kw: members(region)), \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            return reconciler.read_groups(self.FLEET), log.getvalue().splitlines()
+
+    def test_whichever_answers_first_they_are_taken_in_the_regions_order(self) -> None:
+        # The last region's read ends first, the first region's last.
+        done = {region: threading.Event() for region in self.REGIONS}
+
+        def members(region: str) -> dict[str, str]:
+            for later in self.REGIONS[self.REGIONS.index(region) + 1:][:1]:
+                self.assertTrue(done[later].wait(timeout=5), f"{later} is not read beside {region}")
+                time.sleep(0.05)
+            done[region].set()
+            if region in ("europe-west4", "us-east4", "us-west1"):
+                raise balancer.Unreadable(f"{region} did not answer")
+            return {"central": "NONE"}
+
+        listing, log = self.read(members)
+        self.assertEqual(listing, reconciler.GroupListing(
+            {("us-central1", "central"): "NONE"}, frozenset({"us-central1"}),
+            frozenset({"europe-west4", "us-east4", "us-west1"})))
+        self.assertEqual(log, [
+            f"reconcile: the instances of {GROUPS[region]} could not be read ({region} did not answer); none of "
+            f"{region} is left out as leaving, or confirmed as staying, this pass"
+            for region in ("europe-west4", "us-east4", "us-west1")])
+
+    def test_what_one_read_raises_is_raised_once_every_other_read_has_ended(self) -> None:
+        for error in (RuntimeError("not what a read raises"), KeyboardInterrupt(), SystemExit(3)):
+            for region in (self.REGIONS[0], self.REGIONS[-1]):
+                ended: list[str] = []
+
+                def members(read: str) -> dict[str, str]:
+                    if read == region:
+                        raise error
+                    time.sleep(0.1)
+                    ended.append(read)
+                    return {}
+
+                with self.subTest(error=error, region=region):
+                    with self.assertRaises(type(error)) as caught:
+                        self.read(members)
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(sorted(ended), [read for read in self.REGIONS if read != region])
+
+    def test_a_ctrl_c_is_raised_once_every_read_has_ended(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        together, ended = threading.Barrier(len(self.REGIONS)), []
+
+        def members(region: str) -> dict[str, str]:
+            together.wait(timeout=5)
+            # The thread that asked is waiting for the reads by now.
+            time.sleep(0.1)
+            if region == self.REGIONS[0]:
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            time.sleep(0.2)
+            ended.append(region)
+            return {}
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.read(members)
+        self.assertEqual(sorted(ended), self.REGIONS)
+
+    def test_real_commands_at_once_each_answer_for_themselves_and_none_is_left_running(self) -> None:
+        real = balancer._run
+        with tempfile.TemporaryDirectory() as folder:
+            gcloud, started = Path(folder) / "gcloud", Path(folder) / "started"
+            # compute instance-groups managed list-instances GROUP --region REGION
+            gcloud.write_text(f'echo "$7 $$" >>"{started}"\n'
+                              'if [ "$7" = "$HANGS" ]; then exec sleep 60; fi\n'
+                              """printf '[{"instance": "zones/z/instances/%s", "currentAction": "NONE"}]' "$5"\n""")
+
+            def read(hangs: str, seconds: float):
+                with mock.patch.dict(os.environ, {"HANGS": hangs}), mock.patch.object(
+                        balancer, "_run", side_effect=lambda command, timeout: real(
+                            ["bash", str(gcloud), *command[1:]], timeout)), \
+                        reconciler._calls_until(time.monotonic() + seconds):
+                    return reconciler.read_groups(self.FLEET)
+
+            self.assertEqual(read("none", 60.0), reconciler.GroupListing(
+                {(region, GROUPS[region]): "NONE" for region in self.REGIONS}, frozenset(GROUPS)))
+            started.unlink()
+            with self.assertRaises(reconciler.DeadlineExceeded):
+                read("us-east4", 2.0)
+            ran = dict(line.split() for line in started.read_text().splitlines())
+            self.assertEqual(sorted(ran), self.REGIONS)
+            for region, process in ran.items():
+                with self.subTest(region), self.assertRaises(ProcessLookupError):
+                    os.kill(int(process), 0)
+
+    def test_with_no_instance_in_a_group_none_is_read(self) -> None:
+        for instances in ([], [{"name": "elsewhere", "region": "southamerica-east1", "ip": CENTRAL}]):
+            with mock.patch.object(balancer, "group_members", side_effect=AssertionError("a group was read")):
+                self.assertEqual(reconciler.read_groups(instances), reconciler.GroupListing({}, frozenset()))
 
 
 class PolicyNameTests(unittest.TestCase):

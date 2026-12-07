@@ -1704,8 +1704,10 @@ MUTATIONS = [
      "            pass",
      f"{T_RECONCILE}:LeavingTests.test_a_leaving_instance_leaves_every_name_the_regional_one_included"),
     ('every inventory group is read', R,
-     '    for region in sorted({inst["region"] for inst in instances if inst["region"] in groups}):',
-     '    for region in sorted(groups):',
+     '    regions = sorted({inst["region"] for inst in instances if inst["region"] in groups})\n'
+     '    deadline = _CALL_DEADLINE\n',
+     '    regions = sorted(groups)\n'
+     '    deadline = _CALL_DEADLINE\n',
      f"{T_RECONCILE}:LeavingTests.test_a_leaving_instance_leaves_every_name_the_regional_one_included"),
     ('the groups are read with the setting off', R,
      '    if balancer_mode != "off":\n'
@@ -3077,59 +3079,101 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      '(pass --apply to change DNS)")\n        except (OSError,',
      f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_what_the_deadline_cuts_short_says_nothing"),
     ("below the floor a group the deadline cuts short is one that could not be read", R,
-     "            if _CALL_DEADLINE is not None and isinstance(exc, balancer.DeadlineReached):\n",
-     "            if False:\n",
+     "            except balancer.DeadlineReached as exc:\n"
+     '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n'
+     "            except (balancer.Unreadable, ValueError) as exc:\n",
+     "            except (balancer.Unreadable, ValueError) as exc:\n",
      f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_a_group_read_cut_short_takes_no_instance_out_of_the_fallback"),
     ("a group that could not be read ends its phase", R,
-     "            if _CALL_DEADLINE is not None and isinstance(exc, balancer.DeadlineReached):\n",
-     "            if _CALL_DEADLINE is not None:\n",
+     "            except balancer.DeadlineReached as exc:\n"
+     '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n',
+     "            except balancer.Unreadable as exc:\n"
+     '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n',
      f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_a_group_read_cut_short_takes_no_instance_out_of_the_fallback"),
     ("a group whose next attempt the phase leaves no time for is one that could not be read", R,
-     "            if _CALL_DEADLINE is not None and isinstance(exc, balancer.DeadlineReached):\n",
-     "            if (_CALL_DEADLINE is not None and balancer._monotonic() >= _CALL_DEADLINE\n"
-     "                    and isinstance(exc, balancer.DeadlineReached)):\n",
-     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_groups_have_the_whole_phase_and_any_other_pass_waits_for_them"),
-    ("the groups' minute ends the pass", R,
-     "            if _CALL_DEADLINE is not None and isinstance(exc, balancer.DeadlineReached):\n",
-     "            if isinstance(exc, balancer.DeadlineReached):\n",
-     f"{T_RECONCILE}:DeadlineTests.test_above_the_floor_only_the_job_gives_up_on_a_group_that_would_answer"),
+     "            except balancer.DeadlineReached as exc:\n"
+     '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n',
+     "            except balancer.DeadlineReached as exc:\n"
+     "                if balancer._monotonic() < _CALL_DEADLINE:\n"
+     "                    unread.add(region)\n"
+     "                    continue\n"
+     '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n',
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_groups_take_as_long_as_the_slowest_and_have_the_whole_phase"),
+    ("a group the deadline cuts short after the others answered is one that could not be read", R,
+     '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n'
+     "            except (balancer.Unreadable, ValueError) as exc:\n",
+     "                if read:\n"
+     "                    unread.add(region)\n"
+     "                    continue\n"
+     '                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc\n'
+     "            except (balancer.Unreadable, ValueError) as exc:\n",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_groups_take_as_long_as_the_slowest_and_have_the_whole_phase"),
     ("the groups' reads outlive the phase they are read in", R,
-     "    deadline = _CALL_DEADLINE\n    if deadline is None and job_started() is not None:\n",
-     "    deadline = None\n    if _CALL_DEADLINE is None and job_started() is not None:\n",
-     f"{T_RECONCILE}:DeadlineTests.test_the_jobs_groups_that_do_not_answer_have_a_minute_between_them"),
-    ("the groups' reads have a minute in the phase they are read in too", R,
-     "    if deadline is None and job_started() is not None:\n"
-     "        deadline = balancer._monotonic() + GROUPS_READ_SECONDS\n",
-     "    if job_started() is not None:\n"
-     '        deadline = min(float("inf") if deadline is None else deadline,\n'
-     "                       balancer._monotonic() + GROUPS_READ_SECONDS)\n",
-     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_groups_have_the_whole_phase_and_any_other_pass_waits_for_them"),
-    ("the groups' reads have a minute in place of the phase they are read in", R,
-     "    if deadline is None and job_started() is not None:\n",
-     "    if job_started() is not None:\n",
-     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_groups_have_the_whole_phase_and_any_other_pass_waits_for_them"),
-    ("the groups' reads have a minute in every pass below the floor", R,
-     "    if deadline is None and job_started() is not None:\n",
-     "    if deadline is None:\n",
-     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_groups_have_the_whole_phase_and_any_other_pass_waits_for_them"),
-    ("the groups' reads have a minute in every pass above the floor", R,
-     "    if deadline is None and job_started() is not None:\n",
-     "    if deadline is None:\n",
-     f"{T_RECONCILE}:DeadlineTests.test_above_the_floor_only_the_job_gives_up_on_a_group_that_would_answer"),
-    ("the job's groups have a minute from when the run began", R,
-     "        deadline = balancer._monotonic() + GROUPS_READ_SECONDS\n",
-     "        deadline = (job_started() or 0.0) + GROUPS_READ_SECONDS\n",
-     f"{T_RECONCILE}:DeadlineTests.test_above_the_floor_only_the_job_gives_up_on_a_group_that_would_answer"),
-    ("the job's groups that do not answer take as long as they like", R,
-     "            members = balancer.group_members(region, groups[region], deadline=deadline)\n",
-     "            members = balancer.group_members(region, groups[region], deadline=_CALL_DEADLINE)\n",
-     f"{T_RECONCILE}:DeadlineTests.test_the_jobs_groups_that_do_not_answer_have_a_minute_between_them"),
-    ("each of the job's groups has a minute of its own", R,
-     "            members = balancer.group_members(region, groups[region], deadline=deadline)\n",
-     "            members = balancer.group_members(region, groups[region], deadline=(\n"
-     "                deadline if _CALL_DEADLINE is not None or deadline is None\n"
-     "                else balancer._monotonic() + GROUPS_READ_SECONDS))\n",
-     f"{T_RECONCILE}:DeadlineTests.test_the_jobs_groups_that_do_not_answer_have_a_minute_between_them"),
+     "    deadline = _CALL_DEADLINE\n    actions: ",
+     "    deadline = None\n    actions: ",
+     f"{T_RECONCILE}:DeadlineTests.test_the_groups_take_as_long_as_the_slowest_of_them"),
+    ("a group's read is not given the phase's deadline", R,
+     "        answers = [pool.submit(balancer.group_members, region, groups[region], deadline=deadline)\n",
+     "        answers = [pool.submit(balancer.group_members, region, groups[region], deadline=None)\n",
+     f"{T_RECONCILE}:DeadlineTests.test_below_the_floor_the_groups_take_as_long_as_the_slowest_and_have_the_whole_phase"),
+    ("the groups are read one after the other", R,
+     'max_workers=max(1, len(regions)), thread_name_prefix="groups"',
+     'max_workers=1, thread_name_prefix="groups"',
+     f"{T_RECONCILE}:DeadlineTests.test_above_the_floor_groups_that_never_answer_take_no_longer_than_one"),
+    ("one group of four waits for another's read", R,
+     'max_workers=max(1, len(regions)), thread_name_prefix="groups"',
+     'max_workers=max(1, min(3, len(regions))), thread_name_prefix="groups"',
+     f"{T_RECONCILE}:GroupReadTests.test_whichever_answers_first_they_are_taken_in_the_regions_order"),
+    ("a pass with no instance in a group fails", R,
+     'max_workers=max(1, len(regions)), thread_name_prefix="groups"',
+     'max_workers=len(regions), thread_name_prefix="groups"',
+     f"{T_RECONCILE}:GroupReadTests.test_with_no_instance_in_a_group_none_is_read"),
+    ("a group's answer is taken as it comes", R,
+     "        for region, answer in zip(regions, answers):\n",
+     "        for answer in concurrent.futures.as_completed(answers):\n"
+     "            region = regions[answers.index(answer)]\n",
+     f"{T_RECONCILE}:GroupReadTests.test_whichever_answers_first_they_are_taken_in_the_regions_order"),
+    ("the groups' answers are taken in another order", R,
+     "        for region, answer in zip(regions, answers):\n",
+     "        for region, answer in reversed(list(zip(regions, answers))):\n",
+     f"{T_RECONCILE}:GroupReadTests.test_whichever_answers_first_they_are_taken_in_the_regions_order"),
+    ("a group answers for another's region", R,
+     "        for region, answer in zip(regions, answers):\n",
+     "        for region, answer in zip(regions, reversed(answers)):\n",
+     f"{T_RECONCILE}:GroupReadTests.test_real_commands_at_once_each_answer_for_themselves_and_none_is_left_running"),
+    ("a failed pass leaves its groups' reads running", R,
+     "    with concurrent.futures.ThreadPoolExecutor("
+     'max_workers=max(1, len(regions)), thread_name_prefix="groups") as pool:\n',
+     "    pool = concurrent.futures.ThreadPoolExecutor("
+     'max_workers=max(1, len(regions)), thread_name_prefix="groups")\n'
+     "    if True:\n",
+     f"{T_RECONCILE}:GroupReadTests.test_what_one_read_raises_is_raised_once_every_other_read_has_ended"),
+    ("a Ctrl-C leaves the groups' reads running", R,
+     "    with concurrent.futures.ThreadPoolExecutor("
+     'max_workers=max(1, len(regions)), thread_name_prefix="groups") as pool:\n',
+     "    pool = concurrent.futures.ThreadPoolExecutor("
+     'max_workers=max(1, len(regions)), thread_name_prefix="groups")\n'
+     "    if True:\n",
+     f"{T_RECONCILE}:GroupReadTests.test_a_ctrl_c_is_raised_once_every_read_has_ended"),
+    ("a Ctrl-C while the pool ends leaves the groups' reads running", R,
+     "                   for region in regions]\n"
+     "        for region, answer in zip(regions, answers):\n",
+     "                   for region in regions]\n"
+     "    if True:\n"
+     "        for region, answer in zip(regions, answers):\n",
+     f"{T_RECONCILE}:GroupReadTests.test_a_ctrl_c_is_raised_once_every_read_has_ended"),
+    ("what a group's read was not to raise is a group that could not be read", R,
+     "            except (balancer.Unreadable, ValueError) as exc:\n"
+     '                log(f"reconcile: the instances of',
+     "            except Exception as exc:\n"
+     '                log(f"reconcile: the instances of',
+     f"{T_RECONCILE}:GroupReadTests.test_what_one_read_raises_is_raised_once_every_other_read_has_ended"),
+    ("a group's read that is stopped is a group that could not be read", R,
+     "            except (balancer.Unreadable, ValueError) as exc:\n"
+     '                log(f"reconcile: the instances of',
+     "            except (balancer.Unreadable, ValueError, KeyboardInterrupt, SystemExit) as exc:\n"
+     '                log(f"reconcile: the instances of',
+     f"{T_RECONCILE}:GroupReadTests.test_what_one_read_raises_is_raised_once_every_other_read_has_ended"),
     ("a floor phase cut short is said to keep the last-good record", R,
      "                if floor_cut:\n                    sys.exit(",
      "                if False:\n                    sys.exit(",

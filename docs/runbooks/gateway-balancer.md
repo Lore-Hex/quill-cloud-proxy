@@ -870,13 +870,9 @@ judged by attestation like any other.
   is what every pass did before (`reconcile: the instances of <group> could
   not be read (...); none of <region> is left out as leaving, or confirmed
   as staying, this pass`). Every other region's group is still read and
-  used on its own. In the scheduled job the groups have a minute together
-  (`GROUPS_READ_SECONDS`; below the floor, what is left of that phase
-  instead): one not read by then is one that cannot be read, so that groups
-  that do not answer cannot use up the job's 180 s. Any other pass waits for
-  each, up to 48 s a group. With two or more that do not answer, such a pass
-  can leave the membership record no time (it must be done 120 s in, in every
-  pass) and end with status 4, and can outlast a deploy step's three minutes.
+  used on its own. The groups are read all at once, so any number that do not
+  answer cost a pass what one does: 48 s at most (three attempts of 15 s each
+  and the waits between them).
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no name is read from the groups, and every name is
