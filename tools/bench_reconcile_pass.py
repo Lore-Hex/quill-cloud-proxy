@@ -44,8 +44,10 @@ production are slow everywhere at once, so this is a pass at about the
     git show origin/main:tools/reconcile-enclave-dns.py > "$TMPDIR/before.py"
     python3 tools/bench_reconcile_pass.py --script "$TMPDIR/before.py" --cpus 1
 
-Times are seconds from the start of main(). The job's 180-second timeout also
-counts the container's start-up before main() (measured p50 7.5, p99 27.7).
+Every pass is an execution of the scheduled Cloud Run job, the only one with
+deadlines for its phases (job_started). Times are seconds from the start of
+main(). The job's 180-second timeout also counts the container's start-up
+before main(): what is left of it when the pass ends is the column "start-up".
 For each size an untimed pass first writes every record; then "steady" is the
 same fleet again and "changing" the fleet with one instance of each region
 replaced. With the balancer setting `only` (the default here) the canonical
@@ -67,16 +69,17 @@ scheduled passes find it: the hung instance hangs its first-round probe too,
 the stopped one is not listed. The records carry over from pass to pass.
 
 A pass is ok when it meets everything the job holds it to: the membership
-step has ended by 120 seconds, the pass ends within the job's timeout less
-the p99 start-up, nothing unexpected was asked, the lease was released, and no
+step has ended by 120 seconds, the pass, its lease released, by 165
+(cleanup_deadline), nothing unexpected was asked, and no
 name the pass wrote holds the address of an instance that could not be verified
 (with a fault: the faulty instance, in a derived or regional name, and in the
 canonical names too once it has stopped or when it failed the first round).
 With list-timeouts every name written from a read of who is running (the
 derived, plain NYTE and regional names) keeps what it held. Without a fault
 it must also exit 0 with no [FAIL] line; with one it may fail the pass (exit
-1), as a name that keeps what it holds does. The bench exits 1 if any pass is
-not ok.
+1), as a name that keeps what it holds does, with the [FAIL] lines of the
+derived and canonical phases' deadlines. The bench exits 1 if any pass is not
+ok.
 """
 from __future__ import annotations
 
@@ -146,8 +149,12 @@ SPREADS = {
     "median": {"probe": 1.0, "read": 1.0, "write": 1.0},
     "p90": {"probe": 1.5, "read": 1.6, "write": 1.35},
 }
-STARTUP_P50, STARTUP_P99 = 7.5, 27.7
-JOB_SECONDS, MEMBERSHIP_ENDS_BY = 180.0, 120.0
+JOB_SECONDS, MEMBERSHIP_ENDS_BY, PASS_ENDS_BY = 180.0, 120.0, 165.0
+# The [FAIL] lines a pass with a fault may end with: a phase's deadline cut
+# short what the fault held up.
+PHASE_CUT_LINES = ("[FAIL] the derived names (NYTE, confidential, Trusted) were not all reconciled: "
+                   "the derived phase reached its deadline",
+                   "[FAIL] the canonical phase reached its deadline")
 FAULTS = ("none", "list-timeouts", "hung-vm", "stopped-vm")
 REAL_SLEEP = time.sleep
 
@@ -250,13 +257,12 @@ def clock_settings(reconciler: types.ModuleType, scale: float,
         "MEMBERSHIP_RESERVED_SECONDS": reconciler.MEMBERSHIP_RESERVED_SECONDS * scale,
         "RECONCILE_JOB_SECONDS": reconciler.RECONCILE_JOB_SECONDS * scale * deadlines,
     }
-    for name in ("DERIVED_RECHECK_SECONDS", "REGIONAL_RESERVED_SECONDS", "REGIONAL_WRITE_RESERVED_SECONDS",
-                 "REGIONAL_END_RESERVED_SECONDS", "REDACTION_READ_SECONDS"):
+    # Absent from an older reconciler, each of them.
+    for name in ("DERIVED_RESERVED_SECONDS", "CANONICAL_RESERVED_SECONDS", "CANONICAL_WRITES_SECONDS",
+                 "CLEANUP_RESERVED_SECONDS", "CLEANUP_MINIMUM_SECONDS", "DERIVED_RECHECK_SECONDS",
+                 "REDACTION_READ_SECONDS"):
         if hasattr(reconciler, name):
             settings[name] = getattr(reconciler, name) * scale
-    if hasattr(reconciler, "STARTUP_RESERVED_SECONDS"):
-        # The bench is the Cloud Run job, whose timeout counts its start-up.
-        settings["STARTUP_RESERVED_SECONDS"] = 28.0 * scale
     if hasattr(reconciler, "ProbeLimiter"):
         settings["PROBE_REGION_PER_MINUTE"] = reconciler.PROBE_REGION_PER_MINUTE / scale
     balancer_settings = {"READ_TIMEOUT_SECONDS": balancer.READ_TIMEOUT_SECONDS * scale,
@@ -296,10 +302,12 @@ class Timeout(Exception):
 def one_pass(source: Path, *, rows: list[dict], cpus: int, scale: float, store: dict,
              seed: int, mode: str, spread: str = "median", fault: str = "none",
              deadlines: float = 1.0, fault_from_start: bool = False) -> dict:
-    """One run of main() over `rows`, with the DNS records in `store`. Its
-    deadlines are the job's, times `deadlines`. With `fault_from_start` the
-    fault is there before the first round (a pass named "again")."""
-    os.environ.update({"QUILL_PUBLISH_REGIONAL": "1", "QUILL_CANONICAL_GEO": "0"})
+    """One run of main() over `rows`, with the DNS records in `store`, as an
+    execution of the scheduled job. Its deadlines are the job's, times
+    `deadlines`. With `fault_from_start` the fault is there before the first
+    round (a pass named "again")."""
+    os.environ.update({"QUILL_PUBLISH_REGIONAL": "1", "QUILL_CANONICAL_GEO": "0",
+                       "CLOUD_RUN_EXECUTION": "enclave-dns-reconciler-bench"})
     reconciler = load(source)
     balancer = reconciler.balancer
     clock = Clock(scale)
@@ -731,13 +739,14 @@ def passed(result: dict) -> bool:
     end = result["membership_end"]
     clean = result["code"] in (0, None) and not result["fail_lines"]
     if result["fault"] != "none":
-        clean = result["code"] in (0, 1, None) and not result["fail_lines"]
+        clean = result["code"] in (0, 1, None) and all(line.startswith(PHASE_CUT_LINES)
+                                                       for line in result["fail_lines"])
     return (clean and not result["unexpected"] and not result["unverified"]
             and result["derived_kept"] is not False and result["regional_kept"]
             and result["lease_calls"] >= 2
             and result["lease_state"] in {"cooldown", "failed"}
             and end is not None and end <= MEMBERSHIP_ENDS_BY
-            and result["end"] + STARTUP_P99 <= JOB_SECONDS)
+            and result["end"] <= PASS_ENDS_BY)
 
 
 def main() -> int:
@@ -760,10 +769,10 @@ def main() -> int:
 
     if not args.json:
         print(f"{args.script.name}  cpus={args.cpus}  balancer={args.mode}  spread={args.spread}  "
-              f"fault={args.fault}  (membership must end by {MEMBERSHIP_ENDS_BY:.0f}; "
-              f"job timeout {JOB_SECONDS:.0f} incl. start-up)")
+              f"fault={args.fault}  (membership must end by {MEMBERSHIP_ENDS_BY:.0f}, the pass by "
+              f"{PASS_ENDS_BY:.0f}; job timeout {JOB_SECONDS:.0f} incl. start-up)")
         print(f"{'VMs':>4} {'pass':<9} {'memb start':>10} {'memb end':>9} {'to 120':>7} {'end':>6} "
-              f"{'+p50 start':>10} {'+p99 start':>10} {'to 180':>7} {'probes':>6} {'attest/min':>10}  result")
+              f"{'to 165':>7} {'start-up':>8} {'probes':>6} {'attest/min':>10}  result")
     failed = False
     for per_region in args.per_region:
         store: dict = {}
@@ -793,11 +802,10 @@ def main() -> int:
                   f"{start if start is not None else nan:>10.1f} "
                   f"{end if end is not None else nan:>9.1f} "
                   f"{MEMBERSHIP_ENDS_BY - end if end is not None else nan:>7.1f} {result['end']:>6.1f} "
-                  f"{result['end'] + STARTUP_P50:>10.1f} {result['end'] + STARTUP_P99:>10.1f} "
-                  f"{JOB_SECONDS - result['end'] - STARTUP_P99:>7.1f} "
+                  f"{PASS_ENDS_BY - result['end']:>7.1f} {JOB_SECONDS - result['end']:>8.1f} "
                   f"{result['probes']:>6} {result['busiest_minute']:>10}  "
                   f"{'ok' if ok else 'FAIL'} (exit {result['code'] if isinstance(result['code'], int) else 'msg'})"
-                  + (f"  {result['fail_lines'][0][:90]}" if result["fail_lines"] else ""))
+                  + "".join(f"  {line[:60]}" for line in result["fail_lines"]))
             if result["unexpected"]:
                 print(f"     unexpected: {result['unexpected']}")
             if result["unverified"]:

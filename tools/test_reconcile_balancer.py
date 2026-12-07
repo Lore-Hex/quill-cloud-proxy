@@ -1328,8 +1328,9 @@ class LeavingTests(unittest.TestCase):
         self.assertEqual(result.code, 1, result.log)
         self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
         self.assertFalse([name for name in result.writes if name.startswith("api-us-")])
-        self.assertIn("regional api-us-east4.quillrouter.com.: not reconciled, could not read again which "
-                      "instances are still running and staying", result.log)
+        self.assertIn("reconcile: ERROR: could not read again which instances are still running and staying "
+                      "(gcloud compute instance-groups managed failed after 3 attempts); the regional names keep "
+                      "their last-good records", result.log)
         self.assertIn("could not read which instances their groups are deleting", result.log)
         for record in (reconciler.membership_record(CANONICAL), reconciler.membership_record(MIRROR)):
             self.assertEqual(result.writes[record], sorted([CENTRAL, WEST]))
@@ -1539,9 +1540,10 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
                 self.assertEqual([call for call in calls if call[0] == ADDRESS and host_of(call) in POLICY_HOSTS], [])
 
-    def test_the_balancer_is_checked_while_the_membership_records_are_written(self) -> None:
+    def test_in_the_job_the_balancer_is_checked_while_the_membership_records_are_written(self) -> None:
         # Each waits until the other has begun: run one after the other, the
-        # first would wait out its five seconds, and the test fail.
+        # first would wait out its five seconds, and the test fail. (Any other
+        # pass writes them after the derived names, which wait for the check.)
         for mode in ("mixed", "only"):
             with self.subTest(mode=mode):
                 writing, checking = threading.Event(), threading.Event()
@@ -1560,12 +1562,189 @@ class PipelineTests(unittest.TestCase):
 
                 with mock.patch.object(reconciler, "reconcile_membership", side_effect=membership), \
                         mock.patch.object(reconciler, "evaluate_balancer", side_effect=check):
-                    result = run_pass(mode, four_regions(), serving=FOUR_REGIONS)
+                    result = run_pass(mode, four_regions(), serving=FOUR_REGIONS, job=True)
                 self.assertEqual(result.code, 0, result.log)
                 self.assertEqual(seen, {"the check began": True, "the membership began": True})
                 self.assertIn(f"reconcile: balancer setting is {mode}", result.log)
                 for record in base.MEMBERSHIP_NAMES:
                     self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
+
+
+class CheckDeadlineTests(unittest.TestCase):
+    """The balancer's check runs beside the writes. In the scheduled job the
+    names that wait for it wait until their phase's deadline and no longer. A
+    check that has not answered by then says nothing of the balancer: those
+    names keep what they hold, none is written as if it had been withdrawn,
+    the pass fails with its [FAIL] lines, and neither the lease's release nor
+    the process waits for it. Outside the job it has no deadline."""
+
+    ALERT = re.compile(r"^\[FAIL\] .*$", re.MULTILINE)
+    DERIVED_CUT = ("[FAIL] the derived names (NYTE, confidential, Trusted) were not all reconciled: the derived "
+                   "phase reached its deadline (the lines above say where); a name it cut short keeps its "
+                   "last-good record")
+    CANONICAL_CUT = ("[FAIL] the canonical phase reached its deadline (the ERROR line above): the canonical, "
+                     "mirror and regional names it had not reconciled keep their last-good records")
+    OUT_OF_TIME = "(?:the canonical phase|the balancer's check) reached its deadline"
+    LAST_GOOD = {name: {"name": name, "type": "A", "ttl": 60, "rrdatas": [CENTRAL, ADDRESS]}
+                 for name in (CANONICAL, MIRROR)}
+
+    def cut_pass(self, *, derived: float, canonical: float, hung: threading.Event, began=None, **kwargs):
+        """A pass of the job under `mixed` whose balancer check waits for
+        `hung`. Its derived phase ends `derived` real seconds after the run
+        began, its canonical phase `canonical`."""
+        real_check, over = reconciler.evaluate_balancer, threading.Event()
+
+        def check(*args, **kwargs):
+            if began is not None:
+                began.append(threading.current_thread())
+            hung.wait(30)
+            # Left behind, it asks nothing: this pass's balancer is gone.
+            return None if over.is_set() else real_check(*args, **kwargs)
+
+        self.addCleanup(hung.set)
+        job = 60.0
+        with mock.patch.multiple(reconciler, RECONCILE_JOB_SECONDS=job, MEMBERSHIP_RESERVED_SECONDS=10.0,
+                                 DERIVED_RESERVED_SECONDS=job - derived,
+                                 CANONICAL_RESERVED_SECONDS=job - canonical), \
+                mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "reconcile_trusted", RECONCILE_TRUSTED), \
+                mock.patch.object(reconciler, "evaluate_balancer", side_effect=check):
+            try:
+                return run_pass("mixed", four_regions(), serving=FOUR_REGIONS, real_confidential=True, job=True,
+                                lease=True, initial_dns={name: dict(record)
+                                                         for name, record in self.LAST_GOOD.items()}, **kwargs)
+            finally:
+                over.set()
+
+    def test_a_check_that_hangs_is_unknown_and_holds_up_neither_the_release_nor_the_process(self) -> None:
+        hung, began = threading.Event(), []
+        started = reconciler.time.monotonic()
+        try:
+            result = self.cut_pass(derived=1.0, canonical=1.5, hung=hung, began=began)
+            took = reconciler.time.monotonic() - started
+            # Still running, left behind: a daemon, which Python does not wait
+            # for as the process exits.
+            self.assertEqual([thread.is_alive() for thread in began], [True])
+            self.assertEqual([thread.daemon for thread in began], [True])
+        finally:
+            hung.set()
+            for thread in began:
+                thread.join(10)
+        self.assertLess(took, 20)
+        self.assertEqual(result.code, 1, result.log)
+        self.assertEqual(result.finished, [("execution-one", True)])
+        self.assertEqual(self.ALERT.findall(result.log), [self.DERIVED_CUT, self.CANONICAL_CUT])
+        # The membership records hold no balancer, and wait for no check of it.
+        self.assertEqual({name for name in result.writes if not name.startswith("_acme-challenge.")},
+                         set(base.MEMBERSHIP_NAMES))
+        for name, record in self.LAST_GOOD.items():
+            self.assertEqual(result.dns[name], record)
+        for step in ("NYTE", "confidential", "Trusted"):
+            self.assertIn(f"reconcile: {step} membership update failed: the derived phase reached its deadline\n",
+                          result.log)
+        # The wait for the check and the phase that waits end together: either
+        # may say so first.
+        self.assertRegex(result.log, f"reconcile: ERROR: {self.OUT_OF_TIME}; ")
+        self.assertNotIn("BALANCER WITHDRAWN", result.log)
+        self.assertNotIn("Publishing instance addresses", result.log)
+
+    def test_a_check_late_for_the_derived_names_still_decides_the_canonical_ones(self) -> None:
+        hung = threading.Event()
+        real_stop = reconciler.stop_derived_probes
+
+        def over(derived):
+            # The derived phase is over; the check answers now.
+            hung.set()
+            return real_stop(derived)
+
+        started = reconciler.time.monotonic()
+        with mock.patch.object(reconciler, "stop_derived_probes", side_effect=over):
+            result = self.cut_pass(derived=1.0, canonical=50.0, hung=hung)
+        # The derived phase did not wait for it, which would have taken 30 s.
+        self.assertLess(reconciler.time.monotonic() - started, 20)
+        self.assertEqual(result.code, 1, result.log)
+        self.assertEqual(result.finished, [("execution-one", True)])
+        self.assertEqual(self.ALERT.findall(result.log), [self.DERIVED_CUT])
+        for record in POLICY_RECORDS:
+            self.assertNotIn(record, result.writes)
+        self.assertEqual(result.writes[CANONICAL], sorted([CENTRAL, EAST, WEST, ADDRESS]))
+        self.assertEqual(result.writes[MIRROR], sorted([CENTRAL, EAST, WEST, ADDRESS]))
+        self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+        self.assertEqual(result.log.count("reconcile: balancer setting is mixed; verified with"), 1)
+
+    def test_below_the_floor_a_check_that_hangs_takes_the_address_out_of_no_record(self) -> None:
+        for hangs in (True, False):
+            hung, began = threading.Event(), []
+            if not hangs:
+                hung.set()
+            with self.subTest(hangs=hangs):
+                try:
+                    result = self.cut_pass(derived=1.0 if hangs else 40.0, canonical=1.5 if hangs else 50.0,
+                                           hung=hung, began=began, minimum=4)
+                finally:
+                    hung.set()
+                    for thread in began:
+                        thread.join(10)
+                self.assertIn("[FAIL] only 3 healthy (< MIN_HEALTHY=4)", str(result.code))
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertEqual(bool(re.search(
+                    "reconcile: floor: the last-good records were not checked for the balancer's address: "
+                    f"{self.OUT_OF_TIME}", result.log)), hangs, result.log)
+                # The positive control: a check that answers takes it out.
+                for name in (CANONICAL, MIRROR):
+                    self.assertEqual(result.writes.get(name), None if hangs else [CENTRAL], name)
+
+    def test_a_probe_of_the_check_that_is_cut_short_withdraws_nothing(self) -> None:
+        # Two accepted images, one of them marked: the check attests every
+        # target again, and one of those probes is cut at its deadline.
+        fake = four_regions()
+        fake.capable = {"sha256:new"}
+
+        def again(fleet, digest):
+            raise reconciler._deadline_reached()
+
+        with mock.patch.object(reconciler, "attest_fleet_with_release_fallback",
+                               side_effect=lambda fleet, trusted: (
+                                   [(inst, True) for inst in fleet], ["sha256:old", "sha256:new"])), \
+                mock.patch.object(reconciler, "_attest_instances", side_effect=again):
+            result = run_pass("mixed", fake, serving=FOUR_REGIONS, job=True, lease=True,
+                              initial_dns={name: dict(record) for name, record in self.LAST_GOOD.items()})
+        self.assertEqual(result.code, 1, result.log)
+        self.assertEqual(result.finished, [("execution-one", True)])
+        self.assertEqual(self.ALERT.findall(result.log), [self.DERIVED_CUT, self.CANONICAL_CUT])
+        self.assertIn("reconcile: ERROR: the balancer's check reached its deadline; ", result.log)
+        for name, record in self.LAST_GOOD.items():
+            self.assertEqual(result.dns[name], record)
+        self.assertNotIn("BALANCER WITHDRAWN", result.log)
+
+    def test_only_the_jobs_check_has_a_deadline_and_runs_where_it_can_be_left_behind(self) -> None:
+        seen: list[tuple] = []
+        real_check, real_answer_by = reconciler.evaluate_balancer, reconciler._answer_by
+        waited: list[tuple] = []
+
+        def check(*args, **kwargs):
+            thread = threading.current_thread()
+            seen.append((reconciler._CALL.deadline, reconciler._CALL.phase, thread.daemon))
+            return real_check(*args, **kwargs)
+
+        def answer_by(deadline, call, cut, *, worker):
+            waited.append((deadline, cut, worker))
+            return real_answer_by(deadline, call, cut, worker=worker)
+
+        for job, bound, expected in (
+                (True, (1145.0, "the balancer's check", True),
+                 [(1155.0, "the balancer's check reached its deadline", "balancer-check")]),
+                (False, (None, "the balancer's check", False), [])):
+            seen.clear()
+            waited.clear()
+            with self.subTest(job=job), \
+                    mock.patch.object(balancer, "_monotonic", return_value=1000.0), \
+                    mock.patch.object(reconciler, "evaluate_balancer", side_effect=check), \
+                    mock.patch.object(reconciler, "_answer_by", side_effect=answer_by):
+                result = run_pass("mixed", four_regions(), serving=FOUR_REGIONS, job=job)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertEqual(seen, [bound])
+                self.assertEqual([call for call in waited if call[2] == "balancer-check"], expected)
 
 
 class StayingTests(unittest.TestCase):
