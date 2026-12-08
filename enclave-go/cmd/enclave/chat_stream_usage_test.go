@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -126,4 +127,29 @@ func (w *chatUsageTestWriter) Write(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 	return w.Buffer.Write(p)
+}
+
+// The prompt is counted whole, as in the usage chunk the adapter writes. Only
+// Anthropic's count leaves out the cached tokens, and an estimate never does.
+func TestChatTerminalUsageCountsTheWholePrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		excludes, estimated bool
+		want                int
+	}{
+		{"cache left out", true, false, 24},
+		{"cache included", false, false, 14},
+		{"estimated", true, true, 14},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]any{}
+			annotateChatTerminalUsage(adapter.StreamTerminal{UsageFields: fields}, &trustedrouter.SettleResult{CostMicrodollars: 7}, trustedrouter.Usage{
+				RouteType: "chat.completions", InputTokens: 14, OutputTokens: 5, CacheReadInputTokens: 6, CacheCreationInputTokens: 4,
+				InputExcludesCache: tc.excludes, UsageEstimated: tc.estimated,
+			})
+			if fields["prompt_tokens"] != tc.want || fields["completion_tokens"] != 5 || fields["total_tokens"] != tc.want+5 {
+				t.Fatalf("usage = %v, want %d prompt tokens", fields, tc.want)
+			}
+		})
+	}
 }
