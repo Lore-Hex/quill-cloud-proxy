@@ -76,6 +76,11 @@ func (c *Client) VerifyBlob(artifact, bundleJSON []byte, identity, issuer string
 		c.trustRoot,
 		verify.WithSignedCertificateTimestamps(1),
 		verify.WithTransparencyLog(1),
+		// The bundle must carry a transparency log entry with a signed entry
+		// timestamp, which is a Rekor v1 entry. A bundle logged only in a log
+		// that gives no integrated time cannot verify here. So the signing
+		// tool's version is pinned in the publish workflow, and a change of it
+		// must ship in the gateway first.
 		verify.WithIntegratedTimestamps(1),
 	)
 	if err != nil {

@@ -47,8 +47,8 @@ diff -ru --exclude=PATCH.md \
 
 ## Blob signature verification for the custody list
 
-Two additions let the embedding sidecar verify a Sigstore signature over a
-blob, the gateway's custody list, with this module's pinned sigstore-go. Both
+Three additions let the embedding sidecar verify a Sigstore signature over a
+blob, the gateway's custody list, with this module's pinned sigstore-go. All
 are new files. No upstream file and no existing function was changed.
 
 1. `sigstore/blob.go` adds `(*Client).VerifyBlob(artifact, bundleJSON,
@@ -64,14 +64,22 @@ are new files. No upstream file and no existing function was changed.
    integrated time, which the log's signed entry timestamp covers. An RFC 3161
    timestamp is not consulted and cannot stand in for it. The function returns
    those integrated times as sigstore-go's verification result reports them.
+   The bundle must therefore carry a Rekor v1 entry with a signed entry
+   timestamp; one logged only in a log without integrated times cannot verify.
 2. `client/trusted_root.go` adds `EmbeddedTrustedRoot()`, which returns a copy
    of the embedded `trusted_root.json`. The sidecar starts from that root and
-   replaces it in memory with the one `sigstore.NewClient()` fetches through
-   TUF. The embedded root is a static fallback, not evidence of the current
-   root.
+   replaces it in memory with the one it fetches through TUF. The embedded
+   root is a static fallback, not evidence of the current root.
+3. `sigstore/context.go` adds `NewClientWithContext(ctx)`. It is `NewClient`
+   with the same TUF options, the same single attempt per file and the same
+   process-wide HTTP client, except that every request of the fetch is sent
+   with `ctx`. `NewClient` puts no time limit on the fetch; with a deadline on
+   `ctx` the fetch returns an error once the deadline has passed. The TUF
+   metadata is verified exactly as before.
 
-Neither addition changes `VerifyBundle`, `VerifyAttestation`, the Tinfoil
-verification path, a trust root, or this module's `go.mod` and `go.sum`.
+None of the additions changes `NewClient`, `VerifyBundle`,
+`VerifyAttestation`, the Tinfoil verification path, a trust root, or this
+module's `go.mod` and `go.sum`.
 
 ## Dependency security updates
 

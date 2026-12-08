@@ -18,7 +18,8 @@
 // from TUF: once at start, then every twelve hours, and once more when a
 // verification fails and no fetch was started in the last ten minutes. The
 // last case exists because a list signed after a Sigstore key rotation cannot
-// verify under a root fetched before it.
+// verify under a root fetched before it. Every fetch has a time limit, so one
+// that hangs cannot keep later ones from starting.
 package main
 
 import (
@@ -69,6 +70,12 @@ const (
 	custodyListRootRefreshInterval = 12 * time.Hour
 	custodyListOnDemandPause       = 10 * time.Minute
 	custodyListOnDemandLimit       = 20 * time.Second
+
+	// One fetch may take this long: its context ends then, and with it every
+	// request the TUF client makes. A fetch that has still not returned after
+	// the grace on top of that is given up.
+	custodyListRootFetchLimit = 2 * time.Minute
+	custodyListRootFetchGrace = 10 * time.Second
 )
 
 type custodyListResponse struct {
@@ -88,7 +95,7 @@ type custodyListVerifier struct {
 
 	// fetch, after and now are the TUF fetch, the timer and the clock. Tests
 	// replace them, so that they need neither the network nor real time.
-	fetch func() (*sigstore.Client, error)
+	fetch func(context.Context) (*sigstore.Client, error)
 	after func(time.Duration) <-chan time.Time
 	now   func() time.Time
 
@@ -96,16 +103,17 @@ type custodyListVerifier struct {
 	// lastAttempt is when the last fetch was started, by the loop or on
 	// demand. It is zero until the first one.
 	lastAttempt time.Time
-	// running is closed when the fetch in progress has ended. It is nil while
-	// no fetch is in progress. At most one fetch runs at a time.
+	// running is closed when the fetch in progress has ended or was given up.
+	// It is nil while no fetch is in progress. A fetch starts only when the
+	// one before it has ended or was given up, so fetches cannot pile up.
 	running chan struct{}
 }
 
 func newCustodyListVerifier() *custodyListVerifier {
-	return newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClient)
+	return newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithContext)
 }
 
-func newCustodyListVerifierFrom(compiledRoot []byte, fetch func() (*sigstore.Client, error)) *custodyListVerifier {
+func newCustodyListVerifierFrom(compiledRoot []byte, fetch func(context.Context) (*sigstore.Client, error)) *custodyListVerifier {
 	v := &custodyListVerifier{
 		slots: make(chan struct{}, custodyListConcurrency),
 		fetch: fetch,
@@ -141,9 +149,9 @@ func (v *custodyListVerifier) refreshLoop(ctx context.Context) {
 }
 
 // startRefresh starts one TUF fetch and returns a channel that is closed when
-// that fetch has ended and its outcome is in place. It starts nothing and
-// returns nil while another fetch is still running, and for a fetch on demand
-// also when the last fetch was started within the pause.
+// that fetch has ended, or was given up, and its outcome is in place. It
+// starts nothing and returns nil while another fetch is still in progress, and
+// for a fetch on demand also when the last fetch was started within the pause.
 func (v *custodyListVerifier) startRefresh(onDemand bool) <-chan struct{} {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -161,33 +169,63 @@ func (v *custodyListVerifier) startRefresh(onDemand bool) <-chan struct{} {
 	return ended
 }
 
-// runRefresh makes the fetch that startRefresh started. Only a fetch that
-// returns a client changes the current root; a failed one keeps it. Either
-// way one line is logged. The fetch has no time limit of its own: until it
-// returns, no other fetch starts and requests use the current root.
+// runRefresh makes the fetch that startRefresh started and puts its outcome in
+// place. Only a fetch that returns a client changes the current root; a failed
+// one keeps it. Either way one line is logged.
+//
+// A fetch cannot hold up later ones for good. Its context ends at the fetch
+// limit, and the TUF client sends every request with that context, so a fetch
+// that cannot finish returns an error by itself. Should a fetch still not have
+// returned after the grace on top of the limit, it is given up here: the
+// current root stays, running is cleared so that a later fetch may start, and
+// whatever the given-up fetch returns in the end is dropped, never stored.
+// One goroutine stays behind for as long as such a fetch is stuck.
 func (v *custodyListVerifier) runRefresh(ended chan struct{}) {
-	client, err := v.fetchRoot()
+	ctx, cancel := context.WithTimeout(context.Background(), custodyListRootFetchLimit)
+	defer cancel()
+	returned := make(chan custodyListRootFetch)
+	givenUp := make(chan struct{})
+	go func() {
+		client, err := v.fetchRoot(ctx)
+		select {
+		case returned <- custodyListRootFetch{client: client, err: err}:
+		case <-givenUp:
+			log.Printf("custody list: a Sigstore trusted root fetch returned after it was given up; its result is dropped")
+		}
+	}()
+	var fetched custodyListRootFetch
+	select {
+	case fetched = <-returned:
+	case <-v.after(custodyListRootFetchLimit + custodyListRootFetchGrace):
+		close(givenUp)
+		fetched.err = fmt.Errorf("no result after %s, given up", custodyListRootFetchLimit+custodyListRootFetchGrace)
+	}
 	v.mu.Lock()
-	if err == nil {
-		v.current.Store(client)
+	if fetched.err == nil {
+		v.current.Store(fetched.client)
 	}
 	v.running = nil
 	v.mu.Unlock()
-	if err != nil {
-		log.Printf("custody list: Sigstore trusted root refresh failed, keeping the current root: %s", custodyListOneLine(err.Error()))
+	if fetched.err != nil {
+		log.Printf("custody list: Sigstore trusted root refresh failed, keeping the current root: %s", custodyListOneLine(fetched.err.Error()))
 	} else {
 		log.Printf("custody list: Sigstore trusted root refreshed through TUF")
 	}
 	close(ended)
 }
 
-func (v *custodyListVerifier) fetchRoot() (client *sigstore.Client, err error) {
+type custodyListRootFetch struct {
+	client *sigstore.Client
+	err    error
+}
+
+func (v *custodyListVerifier) fetchRoot(ctx context.Context) (client *sigstore.Client, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			client, err = nil, fmt.Errorf("panic: %v", recovered)
 		}
 	}()
-	client, err = v.fetch()
+	client, err = v.fetch(ctx)
 	if err == nil && client == nil {
 		err = errors.New("no client returned")
 	}

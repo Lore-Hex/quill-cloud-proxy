@@ -308,6 +308,123 @@ func TestFetchNeverPairsFilesFromDifferentHosts(t *testing.T) {
 	}
 }
 
+func TestFetchAllReturnsEveryHostsPairInHostOrder(t *testing.T) {
+	first, firstServer := startTrustHost(t, files("document one", "bundle one"))
+	second, secondServer := startTrustHost(t, files("document two", "bundle two"))
+	servers := []*httptest.Server{firstServer, secondServer}
+
+	for _, order := range [][]*trustHost{{first, second}, {second, first}} {
+		fetcher := testFetcher(t, requestLimit, servers, order[0].name, order[1].name)
+		pairs, failures, err := fetcher.FetchAll(testContext(t))
+		if err != nil || len(failures) != 0 {
+			t.Fatalf("failures = %v, err = %v", failures, err)
+		}
+		if len(pairs) != 2 {
+			t.Fatalf("%d pairs, want one for each host", len(pairs))
+		}
+		for index, host := range order {
+			want := "one"
+			if host == second {
+				want = "two"
+			}
+			pair := pairs[index]
+			if pair.Host != host.name || string(pair.Document) != "document "+want || string(pair.Bundle) != "bundle "+want {
+				t.Fatalf("pair %d = %q %q from %s, want the pair of host %s", index, pair.Document, pair.Bundle, pair.Host, host.name)
+			}
+		}
+	}
+	// Two runs, and in each every host was asked for its two files, the first
+	// host's answer notwithstanding.
+	for _, host := range []*trustHost{first, second} {
+		want := []string{"GET " + documentPath, "GET " + bundlePath, "GET " + documentPath, "GET " + bundlePath}
+		if got := host.paths(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("host %s saw %v", host.name, got)
+		}
+	}
+}
+
+func TestFetchAllLeavesOutAHostThatFailsAndReportsIt(t *testing.T) {
+	sound, soundServer := startTrustHost(t, files("sound document", "sound bundle"))
+	for _, test := range []struct {
+		name  string
+		serve http.HandlerFunc
+		want  string
+	}{
+		{name: "no document", serve: at(documentPath, status(http.StatusNotFound, ""), "", "other bundle"), want: "document: HTTP status 404"},
+		{name: "no bundle", serve: at(bundlePath, status(http.StatusInternalServerError, ""), "other document", ""), want: "bundle: HTTP status 500"},
+		{name: "bundle over its size limit", serve: files("other document", strings.Repeat("b", maxBundleBytes+1)), want: "bundle: larger than 65536 bytes"},
+	} {
+		for _, failingFirst := range []bool{true, false} {
+			name := test.name + ", failing host last"
+			if failingFirst {
+				name = test.name + ", failing host first"
+			}
+			t.Run(name, func(t *testing.T) {
+				failing, failingServer := startTrustHost(t, test.serve)
+				hosts := []string{sound.name, failing.name}
+				if failingFirst {
+					hosts = []string{failing.name, sound.name}
+				}
+				fetcher := testFetcher(t, requestLimit, []*httptest.Server{soundServer, failingServer}, hosts...)
+				pairs, failures, err := fetcher.FetchAll(testContext(t))
+				if err != nil {
+					t.Fatalf("one host served both files, but: %v", err)
+				}
+				if len(pairs) != 1 || pairs[0].Host != sound.name || string(pairs[0].Document) != "sound document" || string(pairs[0].Bundle) != "sound bundle" {
+					t.Fatalf("pairs = %+v, want only the sound host's own pair", pairs)
+				}
+				if len(failures) != 1 || failures[0].Error() != failing.name+": "+test.want {
+					t.Fatalf("failures = %v, want the failing host and %q", failures, test.want)
+				}
+			})
+		}
+	}
+}
+
+func TestFetchAllNeverPairsFilesFromDifferentHosts(t *testing.T) {
+	// The first host has only the document, the second only the bundle.
+	first, firstServer := startTrustHost(t, at(bundlePath, status(http.StatusNotFound, ""), "document one", ""))
+	second, secondServer := startTrustHost(t, at(documentPath, status(http.StatusNotFound, ""), "", "bundle two"))
+	fetcher := testFetcher(t, requestLimit, []*httptest.Server{firstServer, secondServer}, first.name, second.name)
+
+	pairs, failures, err := fetcher.FetchAll(testContext(t))
+	if len(pairs) != 0 {
+		t.Fatalf("a pair was put together from two hosts: %+v", pairs)
+	}
+	want := "trustfetch: no host served the custody list and its bundle: " +
+		first.name + ": bundle: HTTP status 404; " + second.name + ": document: HTTP status 404"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if len(failures) != 2 || failures[0].Error() != first.name+": bundle: HTTP status 404" || failures[1].Error() != second.name+": document: HTTP status 404" {
+		t.Fatalf("failures = %v", failures)
+	}
+	var joined hostFailures
+	if !errors.As(err, &joined) || len(joined) != 2 {
+		t.Fatalf("err holds %d host failures, want the same 2", len(joined))
+	}
+}
+
+func TestFetchAllWithACallerThatHasStoppedAndWithoutHosts(t *testing.T) {
+	first, firstServer := startTrustHost(t, files("document one", "bundle one"))
+	second, secondServer := startTrustHost(t, files("document two", "bundle two"))
+	fetcher := testFetcher(t, requestLimit, []*httptest.Server{firstServer, secondServer}, first.name, second.name)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pairs, failures, err := fetcher.FetchAll(ctx)
+	if !errors.Is(err, context.Canceled) || len(pairs) != 0 || len(failures) != 2 {
+		t.Fatalf("pairs = %+v, failures = %v, err = %v; want one failure per host and the caller's cancellation", pairs, failures, err)
+	}
+	if len(first.requests())+len(second.requests()) != 0 {
+		t.Fatal("a host was asked after the caller had stopped")
+	}
+
+	pairs, failures, err = newFetcher(nil, newTransport(), requestLimit).FetchAll(testContext(t))
+	if !errors.Is(err, errNoHosts) || pairs != nil || failures != nil {
+		t.Fatalf("pairs = %+v, failures = %v, err = %v", pairs, failures, err)
+	}
+}
+
 func TestFetchSizeLimits(t *testing.T) {
 	if maxDocumentBytes != 16*1024 || maxBundleBytes != 64*1024 {
 		t.Fatalf("limits are %d and %d bytes", maxDocumentBytes, maxBundleBytes)
@@ -586,6 +703,38 @@ func TestNewUsesTheCompiledHostsPathsAndLimits(t *testing.T) {
 				t.Fatalf("requests = %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestFetchAllAsksBothProductionHosts(t *testing.T) {
+	recorder := &recordingTransport{}
+	production := New()
+	production.client.Transport = recorder
+	pairs, failures, err := production.FetchAll(context.Background())
+	if err != nil || len(failures) != 0 || len(pairs) != 2 {
+		t.Fatalf("pairs = %+v, failures = %v, err = %v", pairs, failures, err)
+	}
+	if pairs[0].Host != "trust.trustedrouter.com" || pairs[1].Host != "trust.quill.lorehex.co" {
+		t.Fatalf("hosts = %s, %s", pairs[0].Host, pairs[1].Host)
+	}
+	for _, pair := range pairs {
+		wantDocument := "from https://" + pair.Host + "/gcp/custody-accepted.json"
+		if string(pair.Document) != wantDocument || string(pair.Bundle) != wantDocument+".bundle" {
+			t.Fatalf("pair of %s = %q %q", pair.Host, pair.Document, pair.Bundle)
+		}
+	}
+	var got []string
+	for _, call := range recorder.calls {
+		got = append(got, call.method+" "+call.url)
+	}
+	want := []string{
+		"GET https://trust.trustedrouter.com/gcp/custody-accepted.json",
+		"GET https://trust.trustedrouter.com/gcp/custody-accepted.json.bundle",
+		"GET https://trust.quill.lorehex.co/gcp/custody-accepted.json",
+		"GET https://trust.quill.lorehex.co/gcp/custody-accepted.json.bundle",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("requests = %v, want %v", got, want)
 	}
 }
 

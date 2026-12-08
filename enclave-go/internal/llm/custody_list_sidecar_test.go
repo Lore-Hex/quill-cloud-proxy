@@ -274,7 +274,7 @@ func TestVerifyCustodyListWithSidecarChecksTheAnswer(t *testing.T) {
 		body string
 		want string
 	}{
-		{name: "policy of another check", body: answer(hashOfA, "1796750530", "release-list-gcp-v1"), want: "unexpected verification policy"},
+		{name: "policy of another check", body: answer(hashOfA, "1796750530", "some-other-check-v1"), want: "unexpected verification policy"},
 		{name: "later policy version", body: answer(hashOfA, "1796750530", "custody-list-gcp-v2"), want: "unexpected verification policy"},
 		{name: "policy with a suffix", body: answer(hashOfA, "1796750530", "custody-list-gcp-v1 "), want: "unexpected verification policy"},
 		{name: "empty policy", body: answer(hashOfA, "1796750530", ""), want: "unexpected verification policy"},
@@ -297,7 +297,7 @@ func TestVerifyCustodyListWithSidecarChecksTheAnswer(t *testing.T) {
 		{name: "no hash", body: `{"integrated_time":1796750530,"policy":"custody-list-gcp-v1"}`, want: "missing field"},
 		{name: "unknown field", body: strings.TrimSuffix(valid, "}") + `,"verified":true}`, want: "unknown field"},
 		{name: "field name in another case", body: strings.Replace(valid, `"policy"`, `"Policy"`, 1), want: "unknown field"},
-		{name: "policy twice", body: `{"policy":"release-list-gcp-v1",` + strings.TrimPrefix(valid, "{"), want: "duplicate field"},
+		{name: "policy twice", body: `{"policy":"some-other-check-v1",` + strings.TrimPrefix(valid, "{"), want: "duplicate field"},
 		{name: "hash twice", body: `{"document_sha256":"` + hashOfB + `",` + strings.TrimPrefix(valid, "{"), want: "duplicate field"},
 		{name: "time twice", body: `{"integrated_time":0,` + strings.TrimPrefix(valid, "{"), want: "duplicate field"},
 		{name: "second object after the first", body: valid + `{}`, want: "data after the JSON object"},
@@ -413,7 +413,7 @@ func TestVerifyCustodyListWithSidecarFailsWhenNoSidecarListens(t *testing.T) {
 // The gateway and the sidecar are separate modules that share no code, so the
 // names on the wire are pinned on both sides.
 func TestCustodyListSidecarWireNamesMatchTheSidecar(t *testing.T) {
-	sidecar, err := os.ReadFile("../../sidecar/release_list.go")
+	sidecar, err := os.ReadFile("../../sidecar/custody_list.go")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestCustodyListSidecarWireNamesMatchTheSidecar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := os.ReadFile("release_list_sidecar.go")
+	client, err := os.ReadFile("custody_list_sidecar.go")
 	if err != nil {
 		t.Fatal(err)
 	}

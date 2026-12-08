@@ -582,12 +582,11 @@ func testTimestampResponse(t *testing.T, signature []byte, at time.Time) (respon
 type custodyListHarness struct {
 	t        *testing.T
 	verifier *custodyListVerifier
-	waits    chan time.Duration
 
 	mu      sync.Mutex
 	now     time.Time
 	fetches int
-	script  []func() (*sigstore.Client, error)
+	script  []func(context.Context) (*sigstore.Client, error)
 	timers  []custodyListTimer
 	logged  bytes.Buffer
 }
@@ -601,11 +600,10 @@ type custodyListTimer struct {
 // newCustodyListHarness builds a verifier on the given compiled root. Each
 // fetch runs the next function of the script; a fetch beyond the script fails
 // the test.
-func newCustodyListHarness(t *testing.T, compiledRoot []byte, script ...func() (*sigstore.Client, error)) *custodyListHarness {
+func newCustodyListHarness(t *testing.T, compiledRoot []byte, script ...func(context.Context) (*sigstore.Client, error)) *custodyListHarness {
 	t.Helper()
 	h := &custodyListHarness{
 		t:      t,
-		waits:  make(chan time.Duration, 64),
 		now:    time.Unix(1_800_000_000, 0),
 		script: script,
 	}
@@ -632,7 +630,7 @@ func (h *custodyListHarness) logs() string {
 	return h.logged.String()
 }
 
-func (h *custodyListHarness) fetch() (*sigstore.Client, error) {
+func (h *custodyListHarness) fetch(ctx context.Context) (*sigstore.Client, error) {
 	h.mu.Lock()
 	h.fetches++
 	if len(h.script) == 0 {
@@ -643,7 +641,7 @@ func (h *custodyListHarness) fetch() (*sigstore.Client, error) {
 	next := h.script[0]
 	h.script = h.script[1:]
 	h.mu.Unlock()
-	return next()
+	return next(ctx)
 }
 
 func (h *custodyListHarness) fetchCount() int {
@@ -669,19 +667,44 @@ func (h *custodyListHarness) after(duration time.Duration) <-chan time.Time {
 	defer h.mu.Unlock()
 	fire := make(chan time.Time, 1)
 	h.timers = append(h.timers, custodyListTimer{duration: duration, fire: fire})
-	h.waits <- duration
 	return fire
 }
 
-// nextWait returns the duration of the next timer the verifier asks for.
-func (h *custodyListHarness) nextWait() time.Duration {
+// timerCount tells how many timers of the given duration the verifier has
+// asked for so far.
+func (h *custodyListHarness) timerCount(duration time.Duration) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	count := 0
+	for _, timer := range h.timers {
+		if timer.duration == duration {
+			count++
+		}
+	}
+	return count
+}
+
+// awaitTimers waits until the verifier has asked for count timers of the
+// given duration.
+func (h *custodyListHarness) awaitTimers(duration time.Duration, count int) {
 	h.t.Helper()
-	select {
-	case duration := <-h.waits:
-		return duration
-	case <-time.After(10 * time.Second):
-		h.t.Fatal("the verifier did not start a timer")
-		return 0
+	h.await(func() bool { return h.timerCount(duration) >= count }, "the verifier did not start its timer of "+duration.String())
+}
+
+// awaitLog waits until the verifier has logged the given text.
+func (h *custodyListHarness) awaitLog(text string) {
+	h.t.Helper()
+	h.await(func() bool { return strings.Contains(h.logs(), text) }, "the verifier did not log "+text)
+}
+
+func (h *custodyListHarness) await(reached func() bool, otherwise string) {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !reached() {
+		if time.Now().After(deadline) {
+			h.t.Fatal(otherwise)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -718,13 +741,16 @@ func custodyListRequest(document, bundle []byte) string {
 	return `{"document":"` + base64.StdEncoding.EncodeToString(document) + `","bundle":"` + base64.StdEncoding.EncodeToString(bundle) + `"}`
 }
 
-func fetchFails() (*sigstore.Client, error) {
+func fetchFails(context.Context) (*sigstore.Client, error) {
 	return nil, errors.New("no network in this test")
 }
 
-func fetchReturns(client *sigstore.Client) func() (*sigstore.Client, error) {
-	return func() (*sigstore.Client, error) { return client, nil }
+func fetchReturns(client *sigstore.Client) func(context.Context) (*sigstore.Client, error) {
+	return func(context.Context) (*sigstore.Client, error) { return client, nil }
 }
+
+// The limit after which a fetch that has not returned is given up.
+const custodyListTestGiveUp = 2*time.Minute + 10*time.Second
 
 // requireRefused checks the status and that the answer is no success answer
 // of any kind.
@@ -1096,8 +1122,9 @@ func TestCustodyListRefreshOnDemandAfterAFailedVerification(t *testing.T) {
 	if h.fetchCount() != 1 {
 		t.Fatalf("%d TUF fetches, want 1", h.fetchCount())
 	}
-	if wait := h.nextWait(); wait != 20*time.Second {
-		t.Fatalf("the request would wait %s for the fetch, want 20s", wait)
+	if h.timerCount(20*time.Second) != 1 || h.timerCount(custodyListTestGiveUp) != 1 {
+		t.Fatalf("timers asked for: %d of 20s and %d of %s, want one of each: the request's wait and the fetch's own limit",
+			h.timerCount(20*time.Second), h.timerCount(custodyListTestGiveUp), custodyListTestGiveUp)
 	}
 	if !strings.Contains(h.logs(), "Sigstore trusted root refreshed through TUF") {
 		t.Fatalf("the refresh was not logged: %q", h.logs())
@@ -1159,12 +1186,12 @@ func TestCustodyListFailedRefreshKeepsTheClient(t *testing.T) {
 	other := azureRolloutBlob(t)
 	for _, test := range []struct {
 		name  string
-		fetch func() (*sigstore.Client, error)
+		fetch func(context.Context) (*sigstore.Client, error)
 		log   string
 	}{
 		{name: "fetch fails", fetch: fetchFails, log: "no network in this test"},
-		{name: "fetch panics", fetch: func() (*sigstore.Client, error) { panic("broken fetch") }, log: "panic: broken fetch"},
-		{name: "fetch returns nothing", fetch: func() (*sigstore.Client, error) { return nil, nil }, log: "no client returned"},
+		{name: "fetch panics", fetch: func(context.Context) (*sigstore.Client, error) { panic("broken fetch") }, log: "panic: broken fetch"},
+		{name: "fetch returns nothing", fetch: func(context.Context) (*sigstore.Client, error) { return nil, nil }, log: "no client returned"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), test.fetch)
@@ -1208,7 +1235,7 @@ func TestCustodyListRefreshOnDemandGivesUpAfterItsLimit(t *testing.T) {
 	good := compiledClient(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
-	slowFetch := func() (*sigstore.Client, error) {
+	slowFetch := func(context.Context) (*sigstore.Client, error) {
 		close(started)
 		<-release
 		return good, nil
@@ -1219,9 +1246,7 @@ func TestCustodyListRefreshOnDemandGivesUpAfterItsLimit(t *testing.T) {
 	answered := make(chan *httptest.ResponseRecorder, 1)
 	go func() { answered <- h.postBlob(blob) }()
 	<-started
-	if wait := h.nextWait(); wait != 20*time.Second {
-		t.Fatalf("the request waits %s for the fetch, want 20s", wait)
-	}
+	h.awaitTimers(20*time.Second, 1)
 	select {
 	case recorder := <-answered:
 		t.Fatalf("the request did not wait for the fetch: status %d", recorder.Code)
@@ -1233,18 +1258,19 @@ func TestCustodyListRefreshOnDemandGivesUpAfterItsLimit(t *testing.T) {
 		t.Fatalf("giving up was not logged: %q", h.logs())
 	}
 
-	// While that fetch is still running no other one starts, however long
-	// ago it began.
-	h.advance(time.Hour)
+	// The pause is over, but that fetch is still in progress, inside its own
+	// time limit, so no other one starts.
+	h.advance(11 * time.Minute)
 	requireRefused(t, h.postBlob(blob), http.StatusForbidden)
 	if h.verifier.startRefresh(false) != nil {
-		t.Fatal("a second fetch started while the first was still running")
+		t.Fatal("a second fetch started while the first was still in progress")
 	}
 	if h.fetchCount() != 1 {
 		t.Fatalf("%d TUF fetches, want 1", h.fetchCount())
 	}
 
-	// When it does return, its root is put in place.
+	// When it returns inside its limit, its root is put in place, although
+	// the request that started it has long been answered.
 	close(release)
 	deadline := time.Now().Add(10 * time.Second)
 	for h.verifier.current.Load() == before {
@@ -1260,7 +1286,7 @@ func TestCustodyListRequestStopsWaitingWhenItsCallerLeaves(t *testing.T) {
 	blob := gcpBlob(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
-	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), func() (*sigstore.Client, error) {
+	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), func(context.Context) (*sigstore.Client, error) {
 		close(started)
 		<-release
 		return nil, errors.New("released by the test")
@@ -1288,7 +1314,7 @@ func TestCustodyListRequestStopsWaitingWhenItsCallerLeaves(t *testing.T) {
 func TestCustodyListVerificationDoesNotWaitForARunningFetch(t *testing.T) {
 	blob := gcpBlob(t)
 	release := make(chan struct{})
-	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func() (*sigstore.Client, error) {
+	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(context.Context) (*sigstore.Client, error) {
 		<-release
 		return nil, errors.New("released by the test")
 	})
@@ -1309,6 +1335,216 @@ func TestCustodyListVerificationDoesNotWaitForARunningFetch(t *testing.T) {
 	<-ended
 }
 
+// awaitDone waits for a context to end.
+func awaitDone(t *testing.T, ctx context.Context, otherwise string) {
+	t.Helper()
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal(otherwise)
+	}
+}
+
+// A fetch that never returns must not stop every later one. The first fetch
+// here pays no heed to its context and returns only when the test lets it.
+func TestCustodyListFetchThatNeverReturnsIsGivenUpAndALaterFetchWorks(t *testing.T) {
+	blob := gcpBlob(t)
+	withoutLogs := compiledRootWithout(t, "ctlogs")
+	good := compiledClient(t)
+	late := sigstoreClient(t, withoutLogs)
+	release := make(chan struct{})
+	contexts := make(chan context.Context, 1)
+	stuck := func(ctx context.Context) (*sigstore.Client, error) {
+		contexts <- ctx
+		<-release
+		return late, nil
+	}
+	h := newCustodyListHarness(t, withoutLogs, stuck, fetchReturns(good))
+	compiled := h.verifier.current.Load()
+
+	// A refused request starts the fetch and stops waiting for it after 20 s.
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	go func() { answered <- h.postBlob(blob) }()
+	stuckContext := <-contexts
+	h.awaitTimers(20*time.Second, 1)
+	h.fire(20 * time.Second)
+	requireRefused(t, <-answered, http.StatusForbidden)
+
+	// Until the fetch is given up it is the one in progress. The pause is
+	// over, and still no other fetch starts.
+	h.advance(11 * time.Minute)
+	requireRefused(t, h.postBlob(blob), http.StatusForbidden)
+	if h.fetchCount() != 1 {
+		t.Fatalf("%d TUF fetches while the first is in progress, want 1", h.fetchCount())
+	}
+	if stuckContext.Err() != nil {
+		t.Fatal("the fetch's context ended before the fetch was given up")
+	}
+
+	// At the limit plus the grace it is given up: one line, the root stays,
+	// and the fetch's context is ended so that a fetch which listens stops.
+	h.awaitTimers(custodyListTestGiveUp, 1)
+	h.fire(custodyListTestGiveUp)
+	h.awaitLog("refresh failed, keeping the current root: no result after 2m10s, given up")
+	awaitDone(t, stuckContext, "the context of a given-up fetch was not ended")
+	if h.verifier.current.Load() != compiled {
+		t.Fatal("giving a fetch up changed the root")
+	}
+
+	// A later fetch can start and succeed. The next refused request starts
+	// it and is answered under the root it returns.
+	requireVerified(t, h.postBlob(blob))
+	if h.fetchCount() != 2 || h.verifier.current.Load() != good {
+		t.Fatalf("%d TUF fetches after the first was given up, want a second one whose root is in place", h.fetchCount())
+	}
+
+	// The given-up fetch returns at last, with a root that cannot verify the
+	// blob. That root is dropped; the newer one stays.
+	close(release)
+	h.awaitLog("returned after it was given up")
+	if h.verifier.current.Load() != good {
+		t.Fatal("the late result of a given-up fetch replaced a newer root")
+	}
+	requireVerified(t, h.postBlob(blob))
+	if failures := strings.Count(h.logs(), "Sigstore trusted root refresh failed, keeping the current root"); failures != 1 {
+		t.Fatalf("the given-up fetch was logged as failed %d times: %q", failures, h.logs())
+	}
+	if h.fetchCount() != 2 {
+		t.Fatalf("%d TUF fetches in all, want 2", h.fetchCount())
+	}
+}
+
+func TestCustodyListLoopGoesOnAfterAGivenUpFetch(t *testing.T) {
+	good := compiledClient(t)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	stuck := func(context.Context) (*sigstore.Client, error) {
+		close(started)
+		<-release
+		return nil, errors.New("released by the test")
+	}
+	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), stuck, fetchReturns(good))
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		h.verifier.refreshLoop(ctx)
+		close(stopped)
+	}()
+
+	<-started
+	h.awaitTimers(custodyListTestGiveUp, 1)
+	if h.timerCount(12*time.Hour) != 0 {
+		t.Fatal("the loop went on to its wait while its fetch was still in progress")
+	}
+	h.fire(custodyListTestGiveUp)
+
+	// The loop waits its twelve hours and then fetches again, successfully.
+	h.awaitTimers(12*time.Hour, 1)
+	h.advance(12 * time.Hour)
+	h.fire(12 * time.Hour)
+	h.awaitTimers(12*time.Hour, 2)
+	if h.fetchCount() != 2 || h.verifier.current.Load() != good {
+		t.Fatalf("%d TUF fetches, want a second one whose root is in place", h.fetchCount())
+	}
+
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loop did not stop with its context")
+	}
+	close(release)
+	h.awaitLog("returned after it was given up")
+}
+
+func TestCustodyListFetchGetsAContextThatEndsAtTheLimit(t *testing.T) {
+	contexts := make(chan context.Context, 1)
+	remaining := make(chan time.Duration, 1)
+	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(ctx context.Context) (*sigstore.Client, error) {
+		deadline, limited := ctx.Deadline()
+		if !limited {
+			remaining <- -1
+		} else {
+			remaining <- time.Until(deadline)
+		}
+		contexts <- ctx
+		return nil, errors.New("no network in this test")
+	})
+	ended := h.verifier.startRefresh(false)
+	if ended == nil {
+		t.Fatal("the fetch did not start")
+	}
+	<-ended
+	if left := <-remaining; left <= 2*time.Minute-10*time.Second || left > 2*time.Minute {
+		t.Fatalf("the fetch's context had %s left, want the two minutes of the fetch limit", left)
+	}
+	// A fetch that has ended does not keep its context alive.
+	awaitDone(t, <-contexts, "the context of an ended fetch was not released")
+}
+
+// recordingRoundTripper stands in for the network under http.DefaultClient.
+// It answers no request; it only notes each one.
+type recordingRoundTripper struct {
+	marker any
+
+	mu     sync.Mutex
+	urls   []string
+	marked []bool
+}
+
+func (r *recordingRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	r.urls = append(r.urls, request.URL.String())
+	r.marked = append(r.marked, request.Context().Value(r.marker) != nil)
+	r.mu.Unlock()
+	if err := request.Context().Err(); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("no network in this test")
+}
+
+// The fork's bounded constructor must send every request of the TUF fetch
+// with the caller's context. Without that, a deadline on the context would
+// bound nothing.
+func TestNewClientWithContextSendsEveryRequestWithItsContext(t *testing.T) {
+	type markerKey struct{}
+	transport := &recordingRoundTripper{marker: markerKey{}}
+	previous := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: transport}
+	t.Cleanup(func() { http.DefaultClient = previous })
+
+	ctx := context.WithValue(context.Background(), markerKey{}, "this fetch")
+	client, err := sigstore.NewClientWithContext(ctx)
+	if err == nil || client != nil {
+		t.Fatalf("a fetch whose requests all fail returned a client: %v", err)
+	}
+	if !strings.Contains(err.Error(), "no network in this test") {
+		t.Fatalf("err = %v, want the failure of the request", err)
+	}
+
+	// An ended context ends the fetch at its next request, with that
+	// context's own error.
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := sigstore.NewClientWithContext(ended); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the context's cancellation", err)
+	}
+
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	if len(transport.urls) != 2 {
+		t.Fatalf("requests = %v, want one per fetch: a fetch stops at the first request that fails", transport.urls)
+	}
+	for index, url := range transport.urls {
+		if !strings.HasPrefix(url, "https://tuf-repo-cdn.sigstore.dev/") || !strings.HasSuffix(url, ".root.json") {
+			t.Fatalf("request %d went to %s, want the next root of the Sigstore TUF repository", index, url)
+		}
+		if !transport.marked[index] {
+			t.Fatalf("request %d to %s did not carry the caller's context", index, url)
+		}
+	}
+}
+
 func TestCustodyListLoopFetchesOncePerTwelveHours(t *testing.T) {
 	blob := gcpBlob(t)
 	withoutLogs := compiledRootWithout(t, "ctlogs")
@@ -1327,10 +1563,9 @@ func TestCustodyListLoopFetchesOncePerTwelveHours(t *testing.T) {
 	}()
 
 	for round, want := range []*sigstore.Client{compiled, good, good, unusable} {
-		// The loop asks for its timer only after its fetch has ended.
-		if wait := h.nextWait(); wait != 12*time.Hour {
-			t.Fatalf("round %d: the loop waits %s, want 12h", round, wait)
-		}
+		// The loop asks for its timer of twelve hours only after its fetch
+		// has ended.
+		h.awaitTimers(12*time.Hour, round+1)
 		if h.fetchCount() != round+1 {
 			t.Fatalf("round %d: %d TUF fetches, want %d", round, h.fetchCount(), round+1)
 		}
@@ -1358,17 +1593,23 @@ func TestCustodyListLoopFetchesOncePerTwelveHours(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the loop did not stop with its context")
 	}
-	select {
-	case wait := <-h.waits:
-		t.Fatalf("the loop started another timer of %s", wait)
-	default:
+	// Four fetches, each with its own limit, and four waits of twelve hours:
+	// the loop asked for no other timer and no further one.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	asked := map[time.Duration]int{}
+	for _, timer := range h.timers {
+		asked[timer.duration]++
+	}
+	if len(asked) != 2 || asked[12*time.Hour] != 4 || asked[custodyListTestGiveUp] != 4 {
+		t.Fatalf("timers asked for: %v", asked)
 	}
 }
 
 func TestCustodyListLoopStopsWhileItsFetchIsRunning(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{})
-	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func() (*sigstore.Client, error) {
+	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(context.Context) (*sigstore.Client, error) {
 		close(started)
 		<-release
 		return nil, errors.New("released by the test")
@@ -1438,6 +1679,9 @@ func TestCustodyListCompiledValues(t *testing.T) {
 		"refresh interval": {custodyListRootRefreshInterval, 12 * time.Hour},
 		"on-demand pause":  {custodyListOnDemandPause, 10 * time.Minute},
 		"on-demand limit":  {custodyListOnDemandLimit, 20 * time.Second},
+		"fetch limit":      {custodyListRootFetchLimit, 2 * time.Minute},
+		"fetch grace":      {custodyListRootFetchGrace, 10 * time.Second},
+		"give-up in tests": {custodyListTestGiveUp, custodyListRootFetchLimit + custodyListRootFetchGrace},
 	} {
 		if pair[0] != pair[1] {
 			t.Errorf("%s = %v, want %v", name, pair[0], pair[1])
@@ -1459,24 +1703,25 @@ func TestCustodyListIsWiredIntoTheSidecarAndReadsNoEnvironment(t *testing.T) {
 			t.Errorf("main.go does not hold exactly one %q", strings.TrimSpace(line))
 		}
 	}
-	source, err := os.ReadFile("release_list.go")
+	source, err := os.ReadFile("custody_list.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The production verifier starts from the compiled root, fetches through
-	// the fork's TUF client and runs on the real timer and clock.
+	// the fork's TUF client with a context, and runs on the real timer and
+	// clock.
 	for _, line := range []string{
-		"\treturn newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClient)\n",
+		"\treturn newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithContext)\n",
 		"\t\tafter: time.After,\n",
 		"\t\tnow:   time.Now,\n",
 	} {
 		if strings.Count(string(source), line) != 1 {
-			t.Errorf("release_list.go does not hold exactly one %q", strings.TrimSpace(line))
+			t.Errorf("custody_list.go does not hold exactly one %q", strings.TrimSpace(line))
 		}
 	}
 	for _, forbidden := range []string{`"os"`, `"flag"`, "os.Getenv", "os.LookupEnv", "os.Environ"} {
 		if strings.Contains(string(source), forbidden) {
-			t.Errorf("release_list.go uses %s; the check must not depend on the environment or on flags", forbidden)
+			t.Errorf("custody_list.go uses %s; the check must not depend on the environment or on flags", forbidden)
 		}
 	}
 }

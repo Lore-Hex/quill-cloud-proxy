@@ -6,6 +6,8 @@
 // What this package guarantees is narrower: fixed hosts and paths over HTTPS,
 // GET only, no redirect followed, no proxy, a time limit per request, a size
 // limit per file, and a document and a bundle that came from the same host.
+// Fetch stops at the first host that serves both files; FetchAll asks every
+// host.
 package trustfetch
 
 import (
@@ -106,13 +108,9 @@ func newTransport() *http.Transport {
 func (f *Fetcher) Fetch(ctx context.Context) (Result, error) {
 	var failures hostFailures
 	for _, host := range f.hosts {
-		document, err := f.get(ctx, host, "document", documentPath, maxDocumentBytes)
+		result, err := f.pair(ctx, host)
 		if err == nil {
-			var bundle []byte
-			bundle, err = f.get(ctx, host, "bundle", bundlePath, maxBundleBytes)
-			if err == nil {
-				return Result{Document: document, Bundle: bundle, Host: host}, nil
-			}
+			return result, nil
 		}
 		failures = append(failures, err)
 		if ctx.Err() != nil {
@@ -123,6 +121,48 @@ func (f *Fetcher) Fetch(ctx context.Context) (Result, error) {
 		return Result{}, errNoHosts
 	}
 	return Result{}, failures
+}
+
+// FetchAll asks every host and returns the pair of each host that served both
+// files, in host order. A caller that offers every pair for acceptance is then
+// not kept from a good pair on one host by an outdated or unusable pair on
+// another.
+//
+// failures holds one entry for each host that did not serve both files, with
+// the host and the step in its text; such a host is left out of pairs whole,
+// and its files are never combined with another host's. A host that fails is
+// not an error as long as some host served a pair: err is nil then. When no
+// host served a pair, err is not nil and holds the same failures.
+func (f *Fetcher) FetchAll(ctx context.Context) (pairs []Result, failures []error, err error) {
+	for _, host := range f.hosts {
+		result, hostErr := f.pair(ctx, host)
+		if hostErr != nil {
+			failures = append(failures, hostErr)
+			continue
+		}
+		pairs = append(pairs, result)
+	}
+	if len(pairs) > 0 {
+		return pairs, failures, nil
+	}
+	if len(failures) == 0 {
+		return nil, nil, errNoHosts
+	}
+	return nil, failures, hostFailures(failures)
+}
+
+// pair fetches the document and the bundle from one host. Both files of the
+// Result it returns come from that host.
+func (f *Fetcher) pair(ctx context.Context, host string) (Result, error) {
+	document, err := f.get(ctx, host, "document", documentPath, maxDocumentBytes)
+	if err != nil {
+		return Result{}, err
+	}
+	bundle, err := f.get(ctx, host, "bundle", bundlePath, maxBundleBytes)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{Document: document, Bundle: bundle, Host: host}, nil
 }
 
 // get fetches one file. Its errors never hold any part of a response body.
