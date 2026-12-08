@@ -215,17 +215,23 @@ def probe_token(expect_refusal: bool = False) -> None:
         raise SystemExit(f"the token may not open a pull request on {REPO} (HTTP {code}); "
                          "it needs Pull requests: write there")
     # open-and-merge reads the pull request it opened, and merges only once
-    # the required checks show in that reading. Any merged pull request has them.
+    # the required checks show in that reading. A pull request merged into main
+    # has them; a few are tried because one merged past its checks does not,
+    # and says nothing about the token.
     merged = subprocess.run(
-        ["gh", "pr", "list", "--repo", REPO, "--state", "merged", "--limit", "1", "--json", "number"],
+        ["gh", "pr", "list", "--repo", REPO, "--base", "main", "--state", "merged", "--limit", "5",
+         "--json", "number"],
         check=False, text=True, capture_output=True, timeout=120)
+    state, missing = {}, list(REQUIRED_CHECKS)
     try:
-        number = int(json.loads(merged.stdout)[0]["number"]) if merged.returncode == 0 else 0
-        state = pr_state(number) if number else {}
-    except (ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
-        state = {}
-    names = {check.get("name") or check.get("context") for check in state.get("statusCheckRollup") or []}
-    missing = [name for name in REQUIRED_CHECKS if name not in names]
+        for entry in json.loads(merged.stdout) if merged.returncode == 0 else []:
+            state = pr_state(int(entry["number"]))
+            names = {check.get("name") or check.get("context") for check in state.get("statusCheckRollup") or []}
+            missing = [name for name in REQUIRED_CHECKS if name not in names]
+            if state.get("state") == "MERGED" and not missing:
+                break
+    except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        state, missing = {}, list(REQUIRED_CHECKS)
     if state.get("state") != "MERGED" or missing:
         raise SystemExit(f"the token cannot read a pull request's state with its required checks on {REPO} "
                          f"(not seen: {', '.join(missing) or 'the pull request'}); open-and-merge would wait for "
