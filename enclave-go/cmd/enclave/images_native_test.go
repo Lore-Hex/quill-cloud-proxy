@@ -115,7 +115,7 @@ func TestServeNativeXAIImageUsesFixedQuoteAndSettlesBeforeResponse(t *testing.T)
 	if err := json.Unmarshal([]byte(responseBody), &response); err != nil {
 		t.Fatalf("decode response: %v\n%s", err, responseBody)
 	}
-	if len(response.Data) != 1 || response.Data[0]["media_type"] != "image/jpeg" ||
+	if !strings.Contains(head, "X-Generation-Id: gen_xai_image") || len(response.Data) != 1 || response.Data[0]["media_type"] != "image/jpeg" ||
 		response.Usage["cost"] != 0.0633 {
 		t.Fatalf("response = %#v", response)
 	}
