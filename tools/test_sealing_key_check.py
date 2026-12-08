@@ -176,6 +176,8 @@ EPOCH_2 = "22" * 16
 EPOCH_PENDING = "33" * 16
 EPOCH_OPEN_ONLY = "44" * 16
 
+_OMIT = object()
+
 
 def _make_custody_list_bytes(
     *,
@@ -298,13 +300,20 @@ def _make_claims_payload(
     nbf: int | None = None,
     swname: str = "CONFIDENTIAL_SPACE",
     dbgstat: str = "disabled-since-boot",
+    hwmodel: Any = "GCP_INTEL_TDX",
     support_attributes: list[str] | None = None,
     project_number: Any = skc.PRODUCTION_POLICY.project_number,
     service_accounts: list[str] | None = None,
     image_digest: str = DIGEST_A,
     instance_id: str = "1234567890123456789",
-    zone: str = "us-central1-a",
+    zone: Any = "us-central1-a",
 ) -> dict[str, Any]:
+    gce_submod: dict[str, Any] = {
+        "project_number": project_number,
+        "instance_id": instance_id,
+    }
+    if zone is not _OMIT:
+        gce_submod["zone"] = zone
     payload: dict[str, Any] = {
         "iss": issuer,
         "aud": audience,
@@ -326,16 +335,14 @@ def _make_claims_payload(
                     else support_attributes
                 ),
             },
-            "gce": {
-                "project_number": project_number,
-                "instance_id": instance_id,
-                "zone": zone,
-            },
+            "gce": gce_submod,
             "container": {
                 "image_digest": image_digest,
             },
         },
     }
+    if hwmodel is not _OMIT:
+        payload["hwmodel"] = hwmodel
     if nbf is not None:
         payload["nbf"] = nbf
     return payload
@@ -377,7 +384,7 @@ def _make_envelope_bytes(
     key: _TestRSAKeyPair = _KEY_PRIMARY,
     image_digest: str = DIGEST_A,
     instance_id: str = "1234567890123456789",
-    zone: str = "us-central1-a",
+    zone: Any = "us-central1-a",
     extra: dict[str, Any] | None = None,
 ) -> bytes:
     if token is None:
@@ -825,6 +832,98 @@ class TokenVerificationTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.reason, "missing_stable_attribute")
 
+    def test_accepts_all_allowed_hwmodels(self) -> None:
+        self.assertEqual(
+            skc.ALLOWED_HWMODELS,
+            ("GCP_AMD_SEV", "GCP_AMD_SEV_ES", "GCP_INTEL_TDX"),
+        )
+        for model in skc.ALLOWED_HWMODELS:
+            token = _sign_jwt(_make_claims_payload(hwmodel=model))
+            claims = skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+            self.assertEqual(claims.image_digest, DIGEST_A)
+
+    def test_refuses_hwmodel_shielded_vm(self) -> None:
+        token = _sign_jwt(_make_claims_payload(hwmodel="GCP_SHIELDED_VM"))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_hardware")
+
+    def test_refuses_missing_hwmodel(self) -> None:
+        token = _sign_jwt(_make_claims_payload(hwmodel=_OMIT))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_hardware")
+
+    def test_refuses_numeric_hwmodel(self) -> None:
+        token = _sign_jwt(_make_claims_payload(hwmodel=123))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_hardware")
+
+    def test_refuses_list_hwmodel(self) -> None:
+        token = _sign_jwt(_make_claims_payload(hwmodel=["GCP_INTEL_TDX"]))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_hardware")
+
+    def test_refuses_lowercase_hwmodel(self) -> None:
+        token = _sign_jwt(_make_claims_payload(hwmodel="gcp_intel_tdx"))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_hardware")
+
+    def test_refuses_hwmodel_only_in_submods(self) -> None:
+        payload = _make_claims_payload(hwmodel=_OMIT)
+        payload["submods"]["gce"]["hwmodel"] = "GCP_INTEL_TDX"
+        payload["submods"]["confidential_space"]["hwmodel"] = "GCP_INTEL_TDX"
+        token = _sign_jwt(payload)
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_hardware")
+
+    def test_hwmodel_checked_after_stable_and_before_project_number(self) -> None:
+        token_stable_first = _sign_jwt(
+            _make_claims_payload(
+                support_attributes=["LATEST"], hwmodel="GCP_SHIELDED_VM"
+            )
+        )
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token_stable_first,
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "missing_stable_attribute")
+
+        token_hw_before_project = _sign_jwt(
+            _make_claims_payload(
+                hwmodel="GCP_SHIELDED_VM", project_number="99999999999"
+            )
+        )
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token_hw_before_project,
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_hardware")
+
     def test_refuses_wrong_project_number(self) -> None:
         token = _sign_jwt(_make_claims_payload(project_number="99999999999"))
         with self.assertRaises(skc.CheckError) as ctx:
@@ -872,15 +971,31 @@ class TokenVerificationTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.reason, "invalid_image_digest")
 
-    def test_refuses_missing_vm_zone(self) -> None:
-        payload = _make_claims_payload()
-        del payload["submods"]["gce"]["zone"]
+    def test_accepts_missing_vm_zone(self) -> None:
+        payload = _make_claims_payload(zone=_OMIT)
         token = _sign_jwt(payload)
+        claims = skc.verify_token(
+            token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+        )
+        self.assertEqual(claims.zone, "")
+        self.assertEqual(claims.instance_id, "1234567890123456789")
+
+    def test_refuses_empty_vm_zone(self) -> None:
+        token = _sign_jwt(_make_claims_payload(zone=""))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
                 token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
             )
         self.assertEqual(ctx.exception.reason, "missing_vm_identity")
+
+    def test_refuses_non_string_vm_zone(self) -> None:
+        for bad_zone in (123, None, ["us-central1-a"], True):
+            token = _sign_jwt(_make_claims_payload(zone=bad_zone))
+            with self.assertRaises(skc.CheckError) as ctx:
+                skc.verify_token(
+                    token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                )
+            self.assertEqual(ctx.exception.reason, "missing_vm_identity")
 
     def test_refuses_missing_vm_instance_id(self) -> None:
         payload = _make_claims_payload()
@@ -2076,6 +2191,169 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("answering=0/2 common_epochs=none missing=none", out0)
         code1, _, _ = self._run_cli(args_down + ["--strict"], fetcher=fetcher_all_down)
         self.assertEqual(code1, 1)
+
+    def test_monitor_prints_placeholder_for_empty_zone(self) -> None:
+        doc = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[_make_epoch_dict(epoch_id=EPOCH_1, preferred=True)],
+        )
+        env = _make_envelope_bytes(
+            document_bytes=doc, instance_id="1001", zone=_OMIT
+        )
+
+        def fetcher(ip: str, host: str) -> skc.FetchResponse:
+            del ip, host
+            return skc.FetchResponse(200, env)
+
+        base_args = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+        ]
+        code, stdout, stderr = self._run_cli(base_args, fetcher=fetcher)
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        lines = stdout.strip().splitlines()
+        self.assertIn("203.0.113.1 ok", lines[0])
+        self.assertIn(" zone=- ", lines[0])
+        self.assertIn(" instance=1001 ", lines[0])
+
+        code_j, stdout_j, _ = self._run_cli(base_args + ["--json"], fetcher=fetcher)
+        self.assertEqual(code_j, 0)
+        parsed = json.loads(stdout_j)
+        self.assertEqual(parsed["instances"][0]["zone"], "")
+
+
+# ---------------------------------------------------------------------------
+# Tests: Shared fixed vectors with Go enclave-go/internal/custody
+# ---------------------------------------------------------------------------
+# Copied verbatim from enclave-go/internal/custody/testdata/vectors.json
+# (document.document_b64, document.binding_hex, request.list_document_b64).
+# Both sides must change together so the Go gateway and this Python verifier
+# cannot drift apart silently.
+
+_GO_VECTOR_DOCUMENT_B64 = (
+    "eyJ2IjoxLCJhc19vZiI6MTgwMDYwNjYwMCwiY3VzdG9keV9saXN0Ijp7Imlzc3VlZF9hdCI6"
+    "MTgwMDAwMDAwMCwic2hhMjU2IjoiNTU4ZTZkYzQ5MmI5ZDA5OTVmOTY4ZWJmMTgxZGU2NWI2"
+    "YzllNjhlYjJiODZlMjcxOTIzZjU0OTYxYTEyZWE0NiJ9LCJlcG9jaHMiOlt7ImVwb2NoX2lk"
+    "IjoiZDVmZWEwMTc0YWEwMjNmNDJlMzVhYWI0NDY2YzBmZGEiLCJjcmVhdGVkX2F0IjoxODAw"
+    "NjA0ODAwLCJzZWFsX25vdF9hZnRlciI6MTgwMTIwOTYwMCwib3Blbl9ub3RfYWZ0ZXIiOjE4"
+    "MDQyMzM2MDAsInJ1bGUiOiJyZWxlYXNlLWxpc3QtdjEiLCJnZW5lc2lzX2RpZ2VzdCI6InNo"
+    "YTI1NjoxNmE2MTY0MTU2NTQzY2MzOGRkNGI1ZGMwYzFmMTFiNjcyZjIwMDAwMWRiYWI3YjI5"
+    "YjIzY2FjOWE0MDdhNGQ0IiwiZ2VuZXNpc19saXN0X2lzc3VlZF9hdCI6MTgwMDAwMDAwMCwi"
+    "a2V5cyI6W3sia2V5X2lkIjoiNmE5NzNmNjBjMzU1MjZiNTAyZTlhNTcyOWVkMDc1MmQiLCJz"
+    "dWl0ZSI6IngyNTUxOS1oa2RmLXNoYTI1Ni1hZXMtMjU2LWdjbSIsInB1YmxpY19rZXkiOiJE"
+    "cStSQ1R3dmIwRVFZbjFRbS8xalpiVjRacnZRNDZQbEl1WXhua045SG1rPSJ9LHsia2V5X2lk"
+    "IjoiNWM0MzBmMDg5ZjBlZmMwMzY2MjNkOGVhNzE1ZjVkOTciLCJzdWl0ZSI6Inh3aW5nLWhr"
+    "ZGYtc2hhMjU2LWFlcy0yNTYtZ2NtIiwicHVibGljX2tleSI6ImNDaHRmQWVuZXd5M2RwTU5S"
+    "RUZpakxKTUQxTnBCWHFaMCtsUkpzb2FnY3V4T3hwdkhpeFR0amxMdStVRTdyVmQzUFZiUWFJ"
+    "MXQwRVJ5UGxxZGp0blpaUkJsMkJwc1BNYUNrWXhISklFaXFROEl1REpoMVp2N1pwOVZZTWk0"
+    "TkplOUplZ0FtbkR5Y0NrRXRjTkFyaW9uS1p2Yyt4cDlBU3B0Ym1ZaVdCQ0crYXVhR3FDWkFi"
+    "S3NRTVNBR00waHVFb2VTVXU1MnlYWmRLK0dQRW9ycnFnbnR0MzY3cEQ3OE9FenZzcUdIaFls"
+    "TmNrN2pCaENxS29zWUl5SUJLQk1HQTFtZHl0Y0FrL0ZpaDhZRkVFbkZzM1NJeXNaNkNrQjhs"
+    "WEFmWTZKOEVuWFpaMXZVR2NlV0liczdyTkVqaUxNM3BWS3lrMkNTQWZTZ1l1cUVsUTEwUStF"
+    "WEZVd3ZQR2VXUlpqU29TY0RPdGlVbUs0aVM2SDlrbWRoWllSN2lvSFRKNGViVVlVcHc4Y2RW"
+    "bzkveEIyclZzbEhlL1hKU0JYWUE4Z3RoRTRPRXZkeUxMTDJndlE4Tzg3akNqb0NGTkxQbXZE"
+    "dXkwVkxsZTZVdVp2Y0J2Y1J5UkZuYVVIT0doRFpsUTRDQjBYNGdkemVLaG9pb2lxRkVDV0ZK"
+    "K0pZSlIzUXJKbW5WRjNGdHZ4dWZQRmZSZFZubFNDYkZoalRpZ0NFaVlET1N6QllDV2ZLc0RE"
+    "Um1ydTJ4WHBoQko4RUJLUVBkbitQRTVZNWU5b1hoOXNJS21RTlZsUk5lQit4aGlkQ2pLbjhS"
+    "YmUvRVZkT1U3bDJSMTJaSVJiZ2dCOFFGMS9rcVZEc1BJQUZFMWhJckxJa0szNGRVR25DR2pF"
+    "dlY0RmNpeVlPZS9EelhCT1Z4eTZlaTNyZEFhT3l5ZEtrTzNxMXdYM1VWRkJ2QmM2d1k1V1RL"
+    "bHR1WUN1V3JMYVF5YzFWVTUrU0FCQm5rS2VQUm5Ca0N5aUhlSWhybE5wcmlJT2l6QWVlRmhG"
+    "bkNmUTNoL0xVckxBSHBobHVNT1JWVWd2YlFSWm5lOGNLWTBjYnh3NlRHVlg4cDNEblU4N0dH"
+    "eDBtd1hQTU5hbTVWSWxnRmRXL3BJVWhiTGc2Yk9BVm5DbVVlZlJBTmJWU1lUaVRveFJodTlX"
+    "eFFCSHJvam1raGl3ZXc1cERLUzQ0Rzh1RWlMVGZKTEsrcXRpM0dzamZaOXpjc1dBeXVMT1Vj"
+    "UzZJTExjY3dKZ0JPZkUvdDBaYWlId09sM0xwaFgzeE1kVVdVSmtTTkFtM1ZndlZhNHQ0U1F5"
+    "aEloYVNLVFVSV0dzemxjZlhpNXQ5c2xLUW9PeDJDTHpFeTJVWE1CTlNzNWN3VWRoU1NsRmV6"
+    "Q3R4aXlNWHBBUC9UQnlPeEJaNHRlVWxGalh5SnBtTnRMSjFaTTVQby9mWlJpdWZXeGdFZHVy"
+    "Q1NDWFl0RnJVcFd0Q2hjQ2xMQXFEa0RNU2pPazBlZzBicWFiWU1zR0RFdHNSbW1DUHNKNEt1"
+    "elFzczN0SklDd1hRM0JFVWZ0TkNDOGV4UDh6aWZBTWhJRkZ1ZVhsR2JpYkFHeW1Na3dna2xy"
+    "WUUwd3dLKzlMRnhjSm1Xa1NFNEFlRi96VUVSZTBBMWJRSzk3dXBxRkRSVTJ2b1BLVGZFTTho"
+    "cWpkWmZXZ1VQL211aFM1a3JiRmhRY3NSQnU0WktKVmlDQTVsbkM1VWRYUGRGdkZ0TkIvazY3"
+    "MGUxNkJQTnFZZTFYTkd4MHVlUkFVVllCRlFGQXZRZHRpTy9ISnlmWTRxZFU2dzAxM1diRk5p"
+    "dHlVRngrQW1GYy9sSXB2U2QvcXVxUnJzUVd3V1RPbkY2WlhOcjBQQ0RxUXBidkZBUE9BUW9C"
+    "d1NaZUFNQjAwc1dxaUtJdFB4Y3lYZVc0L0ExZU9jSS9sZ1FsZVVpSXFRQUVVTitlalJmYWpx"
+    "ZzgvZG9udXFtbU9OMVU0eVpLQmkvOXJjWjZsbzNTRndnVVdjNXpjYUtKSFF1Y0trdE8ySTdx"
+    "N2NRUVJwYzQrU3c5K2VGcld4NE4ycmhKc3Bic1ZoTG9jaEJ4eHF1N1pxS3MrUWRsUWc5eGVh"
+    "TUZjWStSMTRMUFFLdFpocVMreW43Rms2WVlvcXY0bXRSMmVMc1pRPT0ifV0sInJlc3VsdF9z"
+    "aWduaW5nX2tleSI6eyJhbGciOiJFZDI1NTE5IiwicHVibGljX2tleSI6InZ2VUIvdE1hZGlT"
+    "WUxQZ3ZuOGdmS3h3amJIekRsUXNWS05zS25MdHdOSkk9In0sInBvc3Nlc3Npb25fa2V5Ijp7"
+    "ImFsZyI6IkVkMjU1MTkiLCJwdWJsaWNfa2V5IjoiNGZtRm1TMmNydWpRdFdKUi84Z1AxQTRv"
+    "cFBxY25sd1lTRjlIV2pWSllNTT0ifSwicHJlZmVycmVkIjp0cnVlfV0sInBlbmRpbmciOlt7"
+    "ImVwb2NoX2lkIjoiOGFmZTg3MWE4ZTk5MWE1NTlhNzEyMmY5ODhjMmVmMmYiLCJvcGVuX25v"
+    "dF9hZnRlciI6MTgwNDIzNTQwMCwicG9zc2Vzc2lvbl9rZXkiOnsiYWxnIjoiRWQyNTUxOSIs"
+    "InB1YmxpY19rZXkiOiJkdkZvZjZ3RndGSVIyd3Uxc3hxSkJ5RkZuMXc1cHNGbnJXaDlMeFlP"
+    "MVA4PSJ9fV0sIm9wZW5fb25seSI6W3siZXBvY2hfaWQiOiI1YTM4MmQwZGUzZDg4OWVlYjVh"
+    "NjdjMDAwY2Y0NWZlZiIsIm9wZW5fbm90X2FmdGVyIjoxODAzNjI4ODAwLCJwb3NzZXNzaW9u"
+    "X2tleSI6eyJhbGciOiJFZDI1NTE5IiwicHVibGljX2tleSI6ImMvOXJGR2dHTGZ6alh1VjdU"
+    "eHBQSlNlY3o4VmV4VDZSSVlVano5dHc4cmM9In19XX0="
+)
+
+_GO_VECTOR_DOCUMENT_BINDING_HEX = (
+    "c8c91d33b10124f9aefe45f68dba1da25ed717d7fb965584b0613723d352acb7"
+)
+
+_GO_VECTOR_LIST_DOCUMENT_B64 = (
+    "ewogICJzY2hlbWEiOiAidHIuY3VzdG9keS1hY2NlcHRlZC8xIiwKICAicGxhbmUiOiAiZ2Nw"
+    "IiwKICAiaXNzdWVkX2F0IjogMTc5OTk5NjQwMCwKICAiZXhwaXJlc19hdCI6IDE4MDEyMDYw"
+    "MDAsCiAgImltYWdlX2RpZ2VzdHMiOiBbCiAgICAic2hhMjU2OjE2YTYxNjQxNTY1NDNjYzM4"
+    "ZGQ0YjVkYzBjMWYxMWI2NzJmMjAwMDAxZGJhYjdiMjliMjNjYWM5YTQwN2E0ZDQiLAogICAg"
+    "InNoYTI1NjoyOWU0OGViNjZmZjNlM2Q2OWJkNjc2YzgzMjg3ZjcxM2Q0YjE0YzRhZWY3MDhh"
+    "NDJmYzQwZGNhZjUzZTczNmUxIgogIF0KfQo="
+)
+
+
+class SharedGoVectorsTests(unittest.TestCase):
+    def test_document_binding_matches_go_vector(self) -> None:
+        doc_bytes = base64.b64decode(_GO_VECTOR_DOCUMENT_B64, validate=True)
+        self.assertEqual(
+            skc.document_binding(doc_bytes).hex(),
+            _GO_VECTOR_DOCUMENT_BINDING_HEX,
+        )
+
+    def test_parse_sealing_key_document_matches_go_vector(self) -> None:
+        doc_bytes = base64.b64decode(_GO_VECTOR_DOCUMENT_B64, validate=True)
+        doc = skc.parse_sealing_key_document(doc_bytes)
+        self.assertEqual(doc.v, 1)
+        self.assertEqual(doc.as_of, 1800606600)
+        self.assertEqual(doc.custody_list.issued_at, 1800000000)
+        self.assertEqual(
+            doc.custody_list.sha256.hex(),
+            "558e6dc492b9d0995f968ebf181de65b6c9e68eb2b86e271923f54961a12ea46",
+        )
+
+        self.assertEqual(len(doc.epochs), 1)
+        ep = doc.epochs[0]
+        self.assertEqual(ep.epoch_id, "d5fea0174aa023f42e35aab4466c0fda")
+        self.assertEqual(ep.created_at, 1800604800)
+        self.assertEqual(ep.seal_not_after, 1801209600)
+        self.assertEqual(ep.open_not_after, 1804233600)
+        self.assertTrue(ep.preferred)
+
+        self.assertEqual(len(doc.pending), 1)
+        self.assertEqual(doc.pending[0].epoch_id, "8afe871a8e991a559a7122f988c2ef2f")
+        self.assertEqual(doc.pending[0].open_not_after, 1804235400)
+
+        self.assertEqual(len(doc.open_only), 1)
+        self.assertEqual(doc.open_only[0].epoch_id, "5a382d0de3d889eeb5a67c000cf45fef")
+        self.assertEqual(doc.open_only[0].open_not_after, 1803628800)
+
+    def test_parse_custody_list_matches_go_vector(self) -> None:
+        list_bytes = base64.b64decode(_GO_VECTOR_LIST_DOCUMENT_B64, validate=True)
+        parsed = skc.parse_custody_list(list_bytes)
+        self.assertEqual(parsed.schema, "tr.custody-accepted/1")
+        self.assertEqual(parsed.plane, "gcp")
+        self.assertEqual(parsed.issued_at, 1799996400)
+        self.assertEqual(parsed.expires_at, 1801206000)
+        self.assertEqual(
+            parsed.image_digests,
+            (
+                "sha256:16a6164156543cc38dd4b5dc0c1f11b672f200001dbab7b29b23cac9a407a4d4",
+                "sha256:29e48eb66ff3e3d69bd676c83287f713d4b14c4aef708a42fc40dcaf53e736e1",
+            ),
+        )
 
 
 if __name__ == "__main__":

@@ -43,6 +43,11 @@ CUSTODY_LIST_SCHEMA = "tr.custody-accepted/1"
 CUSTODY_LIST_PLANE = "gcp"
 EXPECTED_ATT_KIND = "gcp-cs-jwt"
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+ALLOWED_HWMODELS = (
+    "GCP_AMD_SEV",
+    "GCP_AMD_SEV_ES",
+    "GCP_INTEL_TDX",
+)
 
 MAX_CUSTODY_LIST_BYTES = 16 * 1024
 MAX_CUSTODY_BUNDLE_BYTES = 64 * 1024
@@ -921,6 +926,13 @@ def verify_token(
             "submods.confidential_space.support_attributes must contain STABLE",
         )
 
+    hwmodel = payload.get("hwmodel")
+    if not isinstance(hwmodel, str) or hwmodel not in ALLOWED_HWMODELS:
+        raise CheckError(
+            "invalid_hardware",
+            "hwmodel must be one of GCP_AMD_SEV, GCP_AMD_SEV_ES, GCP_INTEL_TDX",
+        )
+
     gce_submod = submods.get("gce")
     if not isinstance(gce_submod, dict):
         raise CheckError("invalid_project_number", "submods.gce must be an object")
@@ -957,11 +969,14 @@ def verify_token(
         field="submods.gce.instance_id",
         reason="missing_vm_identity",
     )
-    zone = _require_nonempty_str(
-        gce_submod.get("zone"),
-        field="submods.gce.zone",
-        reason="missing_vm_identity",
-    )
+    if "zone" in gce_submod:
+        zone = _require_nonempty_str(
+            gce_submod["zone"],
+            field="submods.gce.zone",
+            reason="missing_vm_identity",
+        )
+    else:
+        zone = ""
 
     return Claims(
         image_digest=image_digest,
@@ -1641,7 +1656,7 @@ def _format_epoch_list(
 
 
 def _safe_inline_token(value: str | None) -> str:
-    if value is None:
+    if not value:
         return "-"
     return "".join(
         ch if 0x21 <= ord(ch) <= 0x7E else ch.encode("unicode_escape").decode("ascii")
