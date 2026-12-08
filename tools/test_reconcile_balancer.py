@@ -3691,7 +3691,7 @@ class DrainFlagTests(unittest.TestCase):
     """With the balancer published, a drain takes the region out of it too."""
 
     def flag(self, mode: str, drains: dict, region: str, *, fake: Balancer | None = None,
-             refusal: object = None, held: object = (), **kwargs):
+             refusal: object = None, held: object = (), call=reconciler.update_persistent_drain, **kwargs):
         """`held` is what records_holding_the_balancer answers (asked with `off` only)."""
         fake = fake or Balancer()
         events: list[tuple] = []
@@ -3717,7 +3717,7 @@ class DrainFlagTests(unittest.TestCase):
                                   side_effect=held if isinstance(held, Exception) else None) as asked, \
                 contextlib.redirect_stderr(io.StringIO()) as log:
             try:
-                returned = reconciler.update_persistent_drain(region, **kwargs)
+                returned = call(region, **kwargs)
             except Exception as exc:  # noqa: BLE001 - returned to the test
                 returned = exc
         self.checked = checked
@@ -3746,6 +3746,70 @@ class DrainFlagTests(unittest.TestCase):
         _, events, log = self.flag("mixed", {}, "us-east4", fake=fake, enabled=True)
         self.assertEqual([event[0] for event in events], ["capacity", "txt"])
         self.assertIn("not a backend", log)
+
+    def test_start_takes_the_region_out_and_leaves_the_wait_and_the_record_to_others(self) -> None:
+        settle = reconciler.BALANCER_DRAIN_SETTLE_SECONDS
+        out = [("capacity", "us-east4", 0)]
+        for mode, held in (("mixed", ()), ("only", ()), ("off", [CANONICAL]),
+                           ("off", balancer.Unreadable("the balancer's address could not be read"))):
+            with self.subTest(mode=mode, held=str(held)):
+                returned, events, log = self.flag(mode, {}, "us-east4", held=held, call=reconciler.start_drain)
+                self.assertEqual((returned, events), (settle, out))
+                self.assertIn("us-east4's backend set to capacity 0", log)
+        # Nothing to wait for: it was out, is no backend, or takes no callers.
+        fake = Balancer()
+        fake.capacities["us-east4"] = 0.0
+        self.assertEqual(self.flag("only", {}, "us-east4", fake=fake, call=reconciler.start_drain)[:2], (0.0, out))
+        fake = Balancer()
+        del fake.capacities["us-east4"]
+        self.assertEqual(self.flag("only", {}, "us-east4", fake=fake, call=reconciler.start_drain)[:2], (0.0, out))
+        self.assertEqual(self.flag("off", {}, "us-east4", call=reconciler.start_drain)[:2], (0.0, []))
+        # A region whose name is not one, or that cannot be taken out, is refused.
+        returned, events, _ = self.flag("only", {}, "us-east4;x", call=reconciler.start_drain)
+        self.assertIsInstance(returned, ValueError)
+        self.assertEqual(events, [])
+        fake = Balancer()
+        fake.capacity_error = balancer.Unreadable("could not set the capacity of us-east4's backend to 0")
+        returned, events, _ = self.flag("only", {}, "us-east4", fake=fake, call=reconciler.start_drain)
+        self.assertIs(returned, fake.capacity_error)
+
+    def test_a_set_after_a_start_records_the_drain_at_once(self) -> None:
+        fake = Balancer()
+        self.flag("only", {}, "us-east4", fake=fake, call=reconciler.start_drain)
+        returned, events, _ = self.flag("only", {}, "us-east4", fake=fake, enabled=True, origin="rollout:7")
+        self.assertEqual(returned, {"us-east4": "rollout:7"})
+        self.assertEqual(events, [("capacity", "us-east4", 0),
+                                  ("txt", ['"v3;balancer=only;us-east4=rollout:7"'])])
+
+    def test_the_start_flag_prints_only_the_seconds_to_wait(self) -> None:
+        for capacity, printed in ((1.0, "90\n"), (0.0, "0\n")):
+            fake = Balancer()
+            fake.capacities["us-east4"] = capacity
+            with fake.installed(), \
+                    mock.patch.object(reconciler, "persistent_drains", return_value={}), \
+                    mock.patch.object(reconciler, "observed_balancer_mode", return_value="only"), \
+                    mock.patch.object(reconciler, "set_dns_txt") as set_dns_txt, \
+                    mock.patch.object(reconciler.time, "sleep", side_effect=AssertionError("slept")), \
+                    mock.patch.object(reconciler, "reconcile_singleflight", side_effect=AssertionError("lease")), \
+                    mock.patch.object(sys, "argv", [str(base.SCRIPT), "--start-drain-region", "us-east4"]), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(reconciler.main(), 0)
+            self.assertEqual(output.getvalue(), printed)
+            self.assertEqual(fake.capacities["us-east4"], 0.0)
+            set_dns_txt.assert_not_called()
+        # One that cannot be taken out is a refusal, not a traceback, and prints no time.
+        fake = Balancer()
+        fake.capacity_error = balancer.Unreadable("could not set the capacity of us-east4's backend to 0")
+        with fake.installed(), \
+                mock.patch.object(reconciler, "persistent_drains", return_value={}), \
+                mock.patch.object(reconciler, "observed_balancer_mode", return_value="only"), \
+                mock.patch.object(sys, "argv", [str(base.SCRIPT), "--start-drain-region", "us-east4"]), \
+                contextlib.redirect_stdout(io.StringIO()) as output, \
+                self.assertRaises(SystemExit) as exit_:
+            reconciler._main_unlocked()
+        self.assertIn("[FAIL] us-east4 could not be taken out of the balancer", str(exit_.exception.code))
+        self.assertEqual(output.getvalue(), "")
 
     def test_a_region_that_cannot_be_taken_out_is_not_recorded_as_drained(self) -> None:
         fake = Balancer()
@@ -5164,6 +5228,10 @@ class TheAddressIsReadOnceABoundedReadTests(unittest.TestCase):
                           ("--clear-drain-region", "us-east4", "--github-run-id", "7"),
                           ("--list-drain-regions", "--drain-origin", "rollout"),
                           ("--set-drain-region", "us-east4", "--regions-only"),
+                          ("--start-drain-region", "us-east4", "--drain-origin", "rollout"),
+                          ("--start-drain-region", "us-east4", "--github-run-id", "7"),
+                          ("--start-drain-region", "us-east4", "--regions-only"),
+                          ("--start-drain-region", "us-east4", "--set-drain-region", "us-east4"),
                           ("--clear-drain-region", "us-east4", "--regions-only"),
                           ("--set-balancer-mode", "on")):
             # A read answers an address, so that one made too early is

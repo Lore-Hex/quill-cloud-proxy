@@ -179,7 +179,7 @@ reconcile_and_copy_backup_dns_going_on() {
   python3 tools/sync-route53-api-aliases.py --apply || status=$?
   end_pass_handover
   if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ] && [ "${1-}" = draining ]; then
-    echo "::error::the backup domains were not all copied from the pass that drained this region, so they may still send callers to it; the roll stops before the region is touched" >&2
+    echo "::error::the backup domains were not all copied from the pass that drained this region, so they may still send callers to it; unless a second pass copies them all, the roll stops before the region is touched" >&2
     return "${COPY_NOTHING_HANDED_OVER_STATUS}"
   fi
   if [ "${status}" -eq "${COPY_NOTHING_HANDED_OVER_STATUS}" ]; then

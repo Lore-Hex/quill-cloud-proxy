@@ -37,11 +37,11 @@
 #     answers, before any gate. A drain (--set-drain-region) takes the region
 #     out first.
 #
-# AUTOSCALING. A group may carry an autoscaler (none does today; the policy
-# would be quill-router's). This script never resizes an autoscaled group, and
-# rolls a grown one with a surge that keeps it to two readiness holds per
-# zone. Suspending and resuming the autoscaler around a roll belongs to the
-# callers (tools/gcp-mig-autoscaler.sh).
+# AUTOSCALING. A group may carry an autoscaler (all four do; the policy is
+# quill-router's). This script never resizes an autoscaled group, and rolls
+# one with a surge that replaces a pair in one readiness hold and keeps a
+# grown group to two per zone. Suspending and resuming the autoscaler around a
+# roll belongs to the callers (tools/gcp-mig-autoscaler.sh).
 #
 # Per-region ACME account: each region's template sets
 # QUILL_ACME_EMAIL=acme-${REGION}@trustedrouter.com. Let's Encrypt's
@@ -879,15 +879,22 @@ if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/
       --region="$REGION" --named-ports="$named_ports" >/dev/null
     require_tls_named_port
   fi
-  # A regional group divides a fixed surge evenly among its zones. A group an
-  # autoscaler grew gets enough for every zone to replace half of it at once,
-  # so it still rolls in two readiness holds per zone, which is what the
-  # stable waits and tools/recover-gcp-region.sh budget for. A group with no
-  # autoscaler keeps MAX_SURGE, whatever its size.
+  # A regional group divides a fixed surge evenly among its zones, so MAX_SURGE
+  # alone replaces two VMs that share a zone one after the other, a readiness
+  # hold each. An autoscaled group gets enough for every zone to replace two
+  # at once, or half the group if that is more: a pair rolls in one hold, and
+  # a grown group in two per zone. The stable waits and
+  # tools/recover-gcp-region.sh budget for two: a zone short of capacity still
+  # replaces one VM at a time. A group with no autoscaler keeps MAX_SURGE,
+  # whatever its size.
   ROLLOUT_SURGE="$MAX_SURGE"
+  surge_per_zone=$(((mig_size + 1) / 2))
+  if [ "$surge_per_zone" -lt 2 ]; then
+    surge_per_zone=2
+  fi
   if [ "$mig_autoscaled" = 1 ] && [[ "$MAX_SURGE" =~ ^[1-9][0-9]*$ ]] && \
-      [ $((mig_zone_count * ((mig_size + 1) / 2))) -gt "$MAX_SURGE" ]; then
-    ROLLOUT_SURGE=$((mig_zone_count * ((mig_size + 1) / 2)))
+      [ $((mig_zone_count * surge_per_zone)) -gt "$MAX_SURGE" ]; then
+    ROLLOUT_SURGE=$((mig_zone_count * surge_per_zone))
     log "autoscaled group of $mig_size in $mig_zone_count zones: max surge $ROLLOUT_SURGE"
   fi
   # NO MIG autohealing. No cloud health check can say what a Confidential

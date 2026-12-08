@@ -735,7 +735,10 @@ class FailedPassTests(unittest.TestCase):
         result = roll_secondary(harness, RECONCILE_STATUS="1", COPY_STATUS="1")
         self.assertNotEqual(result.returncode, 0)
         commands = harness.commands()
-        self.assertEqual(commands[commands.index(RECONCILE) + 1], COPY)
+        # After one more pass and copy (tools/test_secondary_wave.py).
+        first = commands.index(RECONCILE)
+        self.assertEqual(commands[first:first + 4], [RECONCILE, COPY] * 2)
+        self.assertEqual(commands.count(COPY), 2)
         self.assertNotIn(WITHDRAW, commands)
         self.assertNotIn(f"bash tools/deploy-gcp-mig.sh {REGION}", commands)
         self.assertTrue(any(line.startswith("bash tools/recover-gcp-region.sh") for line in commands))
@@ -984,8 +987,10 @@ class AutoscaledGroups(unittest.TestCase):
         self.assertEqual(harness.state()["size"], 6)
         self.assertIn("is autoscaled: it keeps its size of 6", result.stderr)
 
-    def test_a_grown_group_rolls_with_a_surge_of_half_of_it_per_zone(self) -> None:
-        for size, zones, surge in ((2, 2, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6)):
+    def test_an_autoscaled_group_rolls_with_a_surge_of_two_or_half_of_it_per_zone(self) -> None:
+        # A pair gets two per zone, so that two VMs in one zone roll together;
+        # never less than MAX_SURGE (one zone of a pair).
+        for size, zones, surge in ((2, 3, 6), (2, 2, 4), (2, 1, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6)):
             harness = Harness(self, autoscaler="OFF", size=size,
                               zones=[f"{REGION}-{letter}" for letter in "abc"[:zones]])
             result = deploy_mig_block(harness)

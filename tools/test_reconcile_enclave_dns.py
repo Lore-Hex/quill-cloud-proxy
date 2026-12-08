@@ -9571,7 +9571,8 @@ class CtrlCTests(unittest.TestCase):
     def test_no_command_sets_a_handler_of_its_own(self) -> None:
         # So a Ctrl-C raises KeyboardInterrupt wherever main() is, in the pass
         # (with its lease) and in every drain and balancer command (without).
-        for arguments in (("--apply",), ("--set-drain-region", "us-east4"), ("--clear-drain-region", "us-east4"),
+        for arguments in (("--apply",), ("--start-drain-region", "us-east4"),
+                          ("--set-drain-region", "us-east4"), ("--clear-drain-region", "us-east4"),
                           ("--list-drain-regions",), ("--balancer-mode",), ("--balancer-status",),
                           ("--set-balancer-mode", "off")):
             with self.subTest(arguments=arguments):

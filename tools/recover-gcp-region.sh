@@ -178,7 +178,8 @@ else
 fi
 
 # Two readiness holds in a row: a group whose VMs share a zone is rolled back
-# one VM at a time (one surge VM per zone), about 23 minutes. 1200 seconds only
+# one VM at a time when the zone has room for only one more, or no deploy has
+# set it a wider surge yet (tools/deploy-gcp-mig.sh): about 23 minutes. 1200 seconds only
 # fit a rollback that could replace both VMs in parallel, so for a same-zone
 # pair (us-east4 since before 2026-09, us-central1 since 2026-09-21) this wait
 # used to give up while the rollback was still on its way to succeeding.
