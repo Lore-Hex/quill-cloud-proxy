@@ -188,6 +188,7 @@ class Harness:
             "CUSTODY_SIGNATURE_WAIT_SLEEP_SECONDS": "0",
             "CUSTODY_PUBLISHED_WAIT_ATTEMPTS": "1",
             "CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS": "0",
+            "CUSTODY_FRESHNESS_LOOKS": "1",
         }
         for name in ("github-output", "github-env", "cosign.jsonl", "curl.log", "sleep.log", "timeout.log"):
             (root / name).touch()
@@ -1265,6 +1266,110 @@ class Freshness(StepCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("serves a signed document that is not a valid custody list", result.stdout)
         self.assertIn("valid for 1 second up to 15 days", result.stdout)
+
+    def test_a_signed_list_a_gateway_would_refuse_does_not_count(self) -> None:
+        # Signed and valid, but issued more than 300 seconds ahead of its
+        # signature's log time.
+        issued = self.started - 60
+        self.serve_list(60, PRIMARY, logged=issued - 301)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::warning::custody list: https://trust.trustedrouter.com serves a signed custody list that a "
+                      "gateway would refuse", result.stdout)
+        self.assertIn("the clock that issued it is wrong", result.stdout)
+        self.assertIn("::error::custody list: no trust host serves a custody list that verifies", result.stdout)
+        # Exactly 300 seconds ahead counts.
+        self.serve_list(60, PRIMARY, logged=issued - 300)
+        self.assert_ok(self.h.run("freshness"))
+        # A bundle above the 64 KiB a gateway reads: the signature is good and
+        # the list still does not count.
+        document = a_list([DIGEST_A], issued)
+        self.h.serve(document, a_bundle(document) + b" " * (64 * 1024), PRIMARY)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a gateway would refuse", result.stdout)
+        self.assertIn("is larger than 65536 bytes", result.stdout)
+        # With a stale list a gateway accepts on the other host, that one is judged.
+        self.serve_list(5 * DAY, MIRROR_HOST)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("more than three days", result.stdout)
+
+    def test_a_young_list_that_has_expired_fails(self) -> None:
+        document = a_list([DIGEST_A], self.started - 7200, lifetime=3600)
+        self.h.serve(document, a_bundle(document), PRIMARY)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stdout, r"::error::custody list: .*the newest custody list expired 36[0-9][0-9] seconds ago")
+
+    # The check as the workflow runs it: neither setting given.
+    def as_the_workflow_runs_it(self, **env: str) -> subprocess.CompletedProcess[str]:
+        environment = {key: value for key, value in {**self.h.env, **env}.items()
+                       if not key.startswith("CUSTODY_FRESHNESS_")}
+        return subprocess.run(["bash", SCRIPT, "freshness"], cwd=self.h.work, env=environment,
+                              capture_output=True, text=True, timeout=120)
+
+    def test_a_failure_that_lasts_fails_after_four_looks_ten_minutes_apart(self) -> None:
+        self.serve_list(5 * DAY, PRIMARY)
+        result = self.as_the_workflow_runs_it()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.h.sleeps(), ["600", "600", "600"])
+        # Every look says what it found; only the last one as a failure.
+        self.assertEqual(result.stdout.count("more than three days"), 4)
+        self.assertEqual(result.stdout.count("::error::"), 1)
+        for look in (1, 2, 3):
+            self.assertRegex(result.stdout,
+                             rf"(?m)^look {look} of 4, not the last: custody list: .*the newest custody list was issued")
+        self.assertLess(result.stdout.index("look 3 of 4"), result.stdout.index("::error::"))
+        # Each look asks both hosts again, and never a URL an earlier look asked for.
+        urls = self.h.urls()
+        self.assertEqual(len(urls), 16)
+        self.assertEqual(len(set(urls)), 16)
+        self.assertEqual(len(self.h.cosign_calls()), 4)
+
+    def test_a_failure_that_is_over_by_the_next_look_is_a_pass_with_one_warning(self) -> None:
+        # A publication under way: the host serves the new list and still the
+        # bundle of the list before.
+        document = a_list([DIGEST_A], self.started - 60)
+        before = a_list([DIGEST_A], self.started - 3600)
+        self.h.serve(document, a_bundle(before), PRIMARY)
+        arrived = self.h.root / "arrived.bundle"
+        arrived.write_bytes(a_bundle(document))
+        target = self.h.served / PRIMARY / "gcp" / "custody-accepted.json.bundle"
+        hook = self.h.hook("the-bundle-arrives", f'cp "{arrived}" "{target}"\n')
+        result = self.as_the_workflow_runs_it(FAKE_SLEEP_HOOK=hook)
+        self.assert_ok(result)
+        self.assertEqual(self.h.sleeps(), ["600"])
+        self.assertNotIn("::error::", result.stdout)
+        self.assertEqual(result.stdout.count("::warning::"), 1)
+        self.assertIn("::warning::custody list: the check passed only on look 2; the earlier looks in this log did not",
+                      result.stdout)
+        self.assertIn("look 1 of 4, not the last: custody list: https://trust.trustedrouter.com serves a custody list "
+                      "that does not verify", result.stdout)
+        self.assertIn("look 1 of 4, not the last: custody list: no trust host serves a custody list that verifies",
+                      result.stdout)
+        self.assertRegex(result.stdout, r"age_seconds=[0-9]+ digests=1\b")
+
+    def test_a_pass_on_the_first_look_looks_once_and_says_nothing_more(self) -> None:
+        self.serve_list(3600, PRIMARY)
+        result = self.as_the_workflow_runs_it()
+        self.assert_ok(result)
+        self.assertEqual(self.h.sleeps(), [])
+        self.assertNotIn("::warning::", result.stdout)
+        self.assertNotIn("look 1", result.stdout)
+        self.assertEqual(len(self.h.urls()), 4)
+
+    def test_the_number_of_looks_is_one_to_nine(self) -> None:
+        self.serve_list(5 * DAY, PRIMARY)
+        for value in ("0", "10", "x", "-1", "4 "):
+            with self.subTest(looks=value):
+                result = self.h.run("freshness", CUSTODY_FRESHNESS_LOOKS=value)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("CUSTODY_FRESHNESS_LOOKS must be 1 to 9", result.stderr)
+        self.assertEqual(self.h.urls(), [])
+        result = self.h.run("freshness", CUSTODY_FRESHNESS_LOOKS="2", CUSTODY_FRESHNESS_SLEEP_SECONDS="7")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.h.sleeps(), ["7"])
 
 
 class WaitScriptForTheCustodyList(StepCase):

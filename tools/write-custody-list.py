@@ -26,16 +26,18 @@ from the cloud project. tools/write-stage-d-policy.py writes that one.)
         Drop abandoned candidates: exactly the kept digests, each of which
         the previous list must name.
     validate FILE
-        Strict parse and schema check; the exit status tells.
+        Strict parse and schema check of a file of at most 16 KiB; the exit
+        status tells.
     check-log-time --bundle BUNDLE FILE
         Refuse a list whose issue time is more than 300 seconds later than
-        the transparency log's integrated time of its signature. Run it only
-        on a bundle tools/check-trust-signatures.py has verified for FILE:
-        this command reads the time and verifies nothing.
+        the transparency log's integrated time of its signature, and a
+        bundle of more than 64 KiB. Run it only on a bundle
+        tools/check-trust-signatures.py has verified for FILE: this command
+        reads the time and verifies nothing.
     check-fresh FILE --now N
-        Refuse a list issued more than three days before N, one that claims
-        an issue time more than 300 seconds after N, or one that names more
-        than 16 digests.
+        Refuse a list issued more than three days before N, one that has
+        expired at N, one that claims an issue time more than 300 seconds
+        after N, or one that names more than 16 digests.
     check-clock --now N --headers FILE
         Refuse when N differs by more than 60 seconds from the Date header
         of the HTTP response headers in FILE (an outside clock, fetched by
@@ -81,8 +83,11 @@ VALIDITY_SECONDS = 14 * 24 * 3600
 MAX_VALIDITY_SECONDS = 15 * 24 * 3600
 # Integers in these documents are whole numbers from 0 to 2^53.
 MAX_TIME = 2**53
-MAX_LIST_BYTES = 64 * 1024
-MAX_BUNDLE_BYTES = 256 * 1024
+# The sizes a gateway accepts (the design's Appendix A). Nothing here passes a
+# list or a bundle that a gateway would refuse for its size; the longest list
+# this tool can write, 64 digests, is about 5 KiB.
+MAX_LIST_BYTES = 16 * 1024
+MAX_BUNDLE_BYTES = 64 * 1024
 BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 # A list may not claim an issue time further ahead of its signature's log time.
 MAX_ISSUE_LEAD_SECONDS = 300
@@ -328,6 +333,13 @@ def freshness_problems(payload: dict[str, Any], now: int) -> list[str]:
     if age < -MAX_ISSUE_LEAD_SECONDS:
         problems.append(
             f"the newest custody list claims an issue time {-age} seconds ahead of the clock"
+        )
+    # The three-day rule fires long before a 14-day list runs out. This is
+    # for a list that was given a shorter life: young, and of no use.
+    if now >= payload["expires_at"]:
+        problems.append(
+            f"the newest custody list expired {now - payload['expires_at']} seconds ago: "
+            "a gateway hands out nothing under it"
         )
     count = len(payload["image_digests"])
     if count > PRUNE_ABOVE:

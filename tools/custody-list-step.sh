@@ -57,8 +57,10 @@
 #   publish prune              (digests to keep in CUSTODY_PRUNE_KEEP): read,
 #                              compute, commit on that exact head, push; a
 #                              rejected push reads the head again.
-#   freshness                  the newest list on the trust hosts is signed,
-#                              younger than three days, and not too long.
+#   freshness                  the newest signed list on the trust hosts that a
+#                              gateway would accept is younger than three
+#                              days, has not expired and is not too long;
+#                              looked at up to four times before it fails.
 #
 # The release workflow calls these so that, while its CUSTODY_LIST_MODE is
 # `report`, no outcome of any of them can fail or change a release; see the
@@ -467,8 +469,12 @@ publish() {
   die "could not publish the custody list after 3 attempts"
 }
 
-freshness() {
+# One look at the trust hosts, for `freshness` below.
+freshness_look() {
   local host index=0 absent=0 newest="" newest_issued=-1 site payload_code bundle_code issued verdict
+  # A look is a process of its own, so no two looks of a run ask a cache for
+  # the same URL.
+  local cache_key="${GITHUB_RUN_ID:-local}-$$"
   command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
   WORK_DIR="$(temporary_directory)"
   for host in "${TRUST_HOSTS[@]}"; do
@@ -476,9 +482,9 @@ freshness() {
     site="${WORK_DIR}/site-${index}"
     mkdir -p "${site}/gcp"
     payload_code="$(curl -sS --connect-timeout 5 --max-time 20 -o "${site}/gcp/custody-accepted.json" \
-      -w '%{http_code}' "${host}/gcp/custody-accepted.json?nocache=${GITHUB_RUN_ID:-local}-payload" || true)"
+      -w '%{http_code}' "${host}/gcp/custody-accepted.json?nocache=${cache_key}-payload" || true)"
     bundle_code="$(curl -sS --connect-timeout 5 --max-time 20 -o "${site}/gcp/custody-accepted.json.bundle" \
-      -w '%{http_code}' "${host}/gcp/custody-accepted.json.bundle?nocache=${GITHUB_RUN_ID:-local}-bundle" || true)"
+      -w '%{http_code}' "${host}/gcp/custody-accepted.json.bundle?nocache=${cache_key}-bundle" || true)"
     if [ "${payload_code}" = 404 ] && [ "${bundle_code}" = 404 ]; then
       absent=$((absent + 1))
       note "${host} serves no custody list"
@@ -494,6 +500,15 @@ freshness() {
     fi
     if ! "${TOOL[@]}" validate "${site}/gcp/custody-accepted.json" 2> "${site}.check"; then
       echo "::warning::custody list: ${host} serves a signed document that is not a valid custody list ($(head -n 1 "${site}.check"))"
+      continue
+    fi
+    # What a gateway refuses although the signature is good does not count
+    # either: a bundle above its size limit or not in the one form it reads,
+    # or a list issued more than 300 seconds ahead of its signature's
+    # transparency log time.
+    if ! "${TOOL[@]}" check-log-time --bundle "${site}/gcp/custody-accepted.json.bundle" \
+      "${site}/gcp/custody-accepted.json" > /dev/null 2> "${site}.check"; then
+      echo "::warning::custody list: ${host} serves a signed custody list that a gateway would refuse ($(head -n 1 "${site}.check"))"
       continue
     fi
     issued="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["issued_at"])' "${site}/gcp/custody-accepted.json")"
@@ -518,6 +533,37 @@ freshness() {
   note "${verdict}"
 }
 
+# The freshness check. A red run of the freshness workflow notifies the
+# operator, so a failure has to be one that lasted. A publication under way (a
+# host does not change a list and its bundle at one instant), a network fault
+# on the runner, or minutes in which the signature checker cannot reach what
+# it needs are over soon, and none of them says anything about the list. So
+# this looks up to four times, ten minutes apart, and fails only when every
+# look failed. A list that is stale stays stale. Only the last look's
+# annotations are printed as such.
+freshness() {
+  local looks="${CUSTODY_FRESHNESS_LOOKS:-4}" pause="${CUSTODY_FRESHNESS_SLEEP_SECONDS:-600}" look=1 log
+  [[ "${looks}" =~ ^[1-9]$ ]] || die "CUSTODY_FRESHNESS_LOOKS must be 1 to 9"
+  command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
+  WORK_DIR="$(temporary_directory)"
+  log="${WORK_DIR}/look.log"
+  while :; do
+    if bash "${BASH_SOURCE[0]}" freshness-look > "${log}" 2>&1; then
+      cat "${log}"
+      [ "${look}" -eq 1 ] ||
+        echo "::warning::custody list: the check passed only on look ${look}; the earlier looks in this log did not"
+      return 0
+    fi
+    if [ "${look}" -ge "${looks}" ]; then
+      cat "${log}"
+      exit 1
+    fi
+    sed -E "s/^::(error|warning|notice)::/look ${look} of ${looks}, not the last: /" "${log}"
+    look=$((look + 1))
+    sleep "${pause}"
+  done
+}
+
 command="${1:-}"
 [ "$#" -gt 0 ] && shift
 case "${command}" in
@@ -528,5 +574,6 @@ case "${command}" in
   wait-published) wait_published "$@" ;;
   publish) publish "$@" ;;
   freshness) freshness ;;
+  freshness-look) freshness_look ;;
   *) die "unknown command '${command}'" ;;
 esac

@@ -1157,6 +1157,13 @@ class TheOtherWorkflows(unittest.TestCase):
         self.assertIn("bash tools/custody-list-step.sh freshness", check["run"])
         self.assertIn("set -o pipefail", check["run"])
         self.assertNotIn("continue-on-error", check)
+        # The script's own four looks ten minutes apart, inside a limit on the
+        # job: a hung job would hold the workflow's concurrency group, and with
+        # it the next run of the job above.
+        self.assertNotIn("CUSTODY_FRESHNESS", text("verify-trust-freshness.yml"))
+        self.assertNotIn("env", check)
+        self.assertGreater(job["timeout-minutes"], 30)
+        self.assertLessEqual(job["timeout-minutes"], 60)
         issue = step("verify-trust-freshness.yml", "custody-list", "Open an issue when the custody list is stale or too long")
         self.assertEqual(issue["if"], "failure()")
         self.assertIn("prune-custody-list.yml", issue["run"])

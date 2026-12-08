@@ -278,6 +278,8 @@ class Refusals(Scratch):
                                   "--out", self.dir / "same.json", "--now", NOW)[0], 0)
         self.assertEqual(self.cli("reissue", "--prior", prior, "--out", self.dir / "again.json", "--now", NOW)[0], 0)
         self.assertEqual(len(json.loads((self.dir / "again.json").read_bytes())["image_digests"]), 64)
+        # The longest list the tool writes is well inside the 16 KiB a gateway reads.
+        self.assertLess((self.dir / "again.json").stat().st_size, 6 * 1024)
 
     def test_prune_only_removes(self) -> None:
         self.assert_refused("prune", "--prior", FIXTURE, "--keep", DIGEST_A, "--keep", DIGEST_C,
@@ -437,13 +439,19 @@ class Validation(Scratch):
                 self.assertEqual(self.cli("validate", path)[0], 1)
         with self.assertRaisesRegex(ValueError, "is not UTF-8"):
             custody.read_list(self.write("latin.json", good.encode().replace(b"gcp", b"gc\xff")))
-        padded = self.write("padded.json", good.encode() + b" " * (64 * 1024))
-        with self.assertRaisesRegex(ValueError, "is larger than 65536 bytes"):
+        # 16 KiB, the most a gateway reads: one byte more is refused.
+        padded = self.write("padded.json", good.encode() + b" " * (16 * 1024 - len(good.encode()) + 1))
+        self.assertEqual(padded.stat().st_size, 16385)
+        with self.assertRaisesRegex(ValueError, "is larger than 16384 bytes"):
             custody.read_list(padded)
+        self.assertEqual(self.cli("validate", padded)[0], 1)
         # Exactly at the limit is read.
-        custody.read_list(self.write("limit.json", good.encode() + b" " * (64 * 1024 - len(good.encode()))))
-        # Deep nesting is refused however far the parser of the day follows it.
-        for deep in (b"[" * 30000, b"[" * 30000 + b"]" * 30000):
+        at_limit = self.write("limit.json", good.encode() + b" " * (16 * 1024 - len(good.encode())))
+        custody.read_list(at_limit)
+        self.assertEqual(self.cli("validate", at_limit)[0], 0)
+        # The deepest nesting that fits in the size limit is refused however
+        # far the parser of the day follows it.
+        for deep in (b"[" * 16384, b"[" * 8192 + b"]" * 8192):
             with self.assertRaisesRegex(ValueError, "nested too deeply|is not one JSON value|must be a JSON object"):
                 custody.read_list(self.write("deep.json", deep))
 
@@ -673,8 +681,19 @@ class LogTime(Scratch):
         for name, bundle in cases.items():
             with self.subTest(bundle=name), self.assertRaises(ValueError):
                 custody.check_log_time(payload, bundle)
-        with self.assertRaisesRegex(ValueError, "larger than"):
-            custody._read_limited(self.write("big.bundle", b" " * (256 * 1024 + 1)), custody.MAX_BUNDLE_BYTES, "bundle")
+
+    def test_a_bundle_is_at_most_64_kib(self) -> None:
+        # The most a gateway reads: a list whose bundle is larger is of no use.
+        document = self.write("list.json", expected_bytes([DIGEST_A], NOW))
+        fine = a_bundle(str(NOW))
+        at_limit = self.write("limit.bundle", fine + b" " * (64 * 1024 - len(fine)))
+        self.assertEqual(at_limit.stat().st_size, 65536)
+        self.assertEqual(self.cli("check-log-time", "--bundle", at_limit, document)[0], 0)
+        over = self.write("over.bundle", fine + b" " * (64 * 1024 - len(fine) + 1))
+        status, stderr = self.cli("check-log-time", "--bundle", over, document)
+        self.assertEqual(status, 1)
+        self.assertIn("is larger than 65536 bytes", stderr)
+        self.assertEqual(self.cli("check-log-time", "--bundle", self.dir / "absent.bundle", document)[0], 1)
 
     def test_a_bundle_the_signer_really_wrote_is_read(self) -> None:
         # The Stage D policy's committed bundle: the same signer, format and
@@ -714,6 +733,19 @@ class Freshness(Scratch):
         problems = custody.freshness_problems(a_list([DIGEST_A], issued_at=NOW), NOW - 301)
         self.assertEqual(len(problems), 1)
         self.assertIn("ahead of the clock", problems[0])
+
+    def test_a_list_that_has_expired_is_reported_however_young(self) -> None:
+        # Not a list this tool writes: one given a life of an hour.
+        short = a_list([DIGEST_A], issued_at=NOW, lifetime=3600)
+        self.assertEqual(custody.freshness_problems(short, NOW + 3599), [])
+        for now in (NOW + 3600, NOW + 7200):
+            with self.subTest(now=now):
+                problems = custody.freshness_problems(short, now)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f"expired {now - NOW - 3600} seconds ago", problems[0])
+        status, stderr = self.cli("check-fresh", self.write("short.json", short), "--now", NOW + 3600)
+        self.assertEqual(status, 1)
+        self.assertIn("the newest custody list expired 0 seconds ago", stderr)
 
 
 class Clock(Scratch):

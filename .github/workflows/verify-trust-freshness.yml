@@ -198,13 +198,19 @@ jobs:
   # may be handed a sealing key; docs/design/sealed-batches.md. It is valid for
   # 14 days, and reissue-custody-list.yml issues it again every day. A job of
   # its own, so that nothing here can change what the job above reports: it
-  # fails when the newest signed list on the trust hosts is older than three
-  # days (the re-issue is not publishing), or names more than 16 digests (failed
-  # releases left candidates behind: prune-custody-list.yml), and it passes with
-  # a notice while no host serves a list at all, which is the state before the
-  # first release that writes one.
+  # fails when the newest signed list on the trust hosts that a gateway would
+  # accept is older than three days (the re-issue is not publishing), has
+  # expired, or names more than 16 digests (failed releases left candidates
+  # behind: prune-custody-list.yml), and it passes with a notice while no host
+  # serves a list at all, which is the state before the first release that
+  # writes one. It looks four times over half an hour before it calls anything
+  # a failure (tools/custody-list-step.sh): a red run of this workflow notifies
+  # the operator, so it has to mean something that lasted.
   custody-list:
     runs-on: ubuntu-latest
+    # Four looks ten minutes apart and the steps around them; the run does not
+    # hold this workflow's concurrency group for longer.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The installer downloads cosign from GitHub Releases once, with no
