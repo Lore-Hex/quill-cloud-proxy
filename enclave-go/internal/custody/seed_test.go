@@ -2,6 +2,9 @@ package custody
 
 import (
 	"bytes"
+	"crypto/cipher"
+	"crypto/ed25519"
+	"crypto/hpke"
 	"encoding"
 	"encoding/base64"
 	"encoding/gob"
@@ -10,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -280,6 +284,15 @@ func TestSecretHoldersCannotBePrinted(t *testing.T) {
 		secrets = append(secrets, private)
 	}
 
+	// An open recipient context, for a message sealed to the epoch's
+	// X-Wing key.
+	sealingKey := instance.keyring.Public()[0].Keys[1]
+	enc, _ := sealTo(t, hpke.MLKEM768X25519(), sealingKey.PublicKey, []byte("info"), []byte("aad"), []byte("message"))
+	recipient, _, err := instance.keyring.NewRecipient(sealingKey.KeyID, enc, []byte("info"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	type holder struct {
 		keyring       *Keyring
 		epoch         *heldEpoch
@@ -314,6 +327,7 @@ func TestSecretHoldersCannotBePrinted(t *testing.T) {
 		"the identity, by value": *instance.identity,
 		"the hand-off":           instance.handoff,
 		"the list state":         instance.lists,
+		"an open recipient":      recipient,
 		"a struct of them":       all,
 		"a pointer to that":      &all,
 		"a slice of them":        []any{instance.keyring, held, held.keys, instance.identity, instance.handoff, all},
@@ -332,4 +346,114 @@ func TestSecretHoldersCannotBePrinted(t *testing.T) {
 	}
 	assertNoLeak(t, "text log", text.String(), secrets...)
 	assertNoLeak(t, "JSON log", structured.String(), secrets...)
+}
+
+// secretTypes are the types that hold secret key material: this package's
+// own, and the library's private keys and contexts.
+func secretTypes() []reflect.Type {
+	return []reflect.Type{
+		reflect.TypeFor[seedBox](),
+		reflect.TypeFor[epochSecrets](),
+		reflect.TypeFor[identitySecrets](),
+		reflect.TypeFor[ed25519.PrivateKey](),
+		reflect.TypeFor[hpke.PrivateKey](),
+		reflect.TypeFor[hpke.Recipient](),
+		reflect.TypeFor[hpke.Sender](),
+		reflect.TypeFor[cipher.AEAD](),
+		reflect.TypeFor[cipher.Block](),
+	}
+}
+
+// reachesSecret walks a type the way a printer or an encoder walks a value:
+// through pointers, slices, arrays, maps and the fields of structs, exported
+// or not. It returns the path to the first secret type it meets, or "". It
+// does not go through a function value, which nothing can walk, nor into an
+// interface, whose content only the running program knows.
+func reachesSecret(t reflect.Type, path string, seen map[reflect.Type]bool) string {
+	if seen[t] {
+		return ""
+	}
+	seen[t] = true
+	for _, secret := range secretTypes() {
+		if t == secret {
+			return path + " is a " + t.String()
+		}
+	}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return reachesSecret(t.Elem(), path, seen)
+	case reflect.Map:
+		if found := reachesSecret(t.Key(), path+"[key]", seen); found != "" {
+			return found
+		}
+		return reachesSecret(t.Elem(), path+"[]", seen)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			field := t.Field(i)
+			if found := reachesSecret(field.Type, path+"."+field.Name, seen); found != "" {
+				return found
+			}
+		}
+	}
+	return ""
+}
+
+// Nothing that holds a secret holds it in a field that can be walked. Seed
+// bytes, private keys and open contexts are reached through function values
+// only, so no printer and no encoder that is handed a keyring, an identity,
+// a hand-off or a recipient can come to them, whatever verb or format it
+// uses. (The bundle's wire struct is no holder: it exists while one bundle
+// is decoded, and is cleared.)
+func TestNoSecretIsReachableByWalkingFields(t *testing.T) {
+	holders := []reflect.Type{
+		reflect.TypeFor[Keyring](), reflect.TypeFor[heldEpoch](), reflect.TypeFor[epochKeys](), reflect.TypeFor[epochHandle](),
+		reflect.TypeFor[Seed](), reflect.TypeFor[Identity](), reflect.TypeFor[Handoff](), reflect.TypeFor[Recipient](),
+		reflect.TypeFor[ListState](), reflect.TypeFor[CustodyList](), reflect.TypeFor[incomingBundle](),
+		reflect.TypeFor[incomingRequest](), reflect.TypeFor[incomingResponse](),
+		reflect.TypeFor[EpochPublic](), reflect.TypeFor[MergeResult](), reflect.TypeFor[PeerCard](), reflect.TypeFor[PeerEvidence](),
+	}
+	for _, holder := range holders {
+		if found := reachesSecret(holder, holder.Name(), map[reflect.Type]bool{}); found != "" {
+			t.Errorf("a secret can be reached by walking fields: %s", found)
+		}
+	}
+
+	// The walk does find a secret where there is one.
+	for name, withSecret := range map[string]reflect.Type{
+		"a library context behind a pointer": reflect.TypeFor[struct{ inner *hpke.Recipient }](),
+		"a private key in a field":           reflect.TypeFor[struct{ key ed25519.PrivateKey }](),
+		"a cipher in a slice":                reflect.TypeFor[struct{ ciphers []cipher.AEAD }](),
+		"seed state in a map":                reflect.TypeFor[map[string]*seedBox](),
+		"epoch secrets in an array":          reflect.TypeFor[[2]*epochSecrets](),
+		"identity secrets, nested": reflect.TypeFor[struct {
+			inner struct{ secrets identitySecrets }
+		}](),
+	} {
+		if reachesSecret(withSecret, "value", map[reflect.Type]bool{}) == "" {
+			t.Errorf("%s: the walk found no secret", name)
+		}
+	}
+	// And what each function value gives is a secret: the function is all
+	// that stands between a holder and its secret.
+	for name, behind := range map[string]reflect.StructField{
+		"Seed.box":         mustField(t, reflect.TypeFor[Seed](), "box"),
+		"epochKeys.secret": mustField(t, reflect.TypeFor[epochKeys](), "secret"),
+		"Identity.secret":  mustField(t, reflect.TypeFor[Identity](), "secret"),
+	} {
+		if behind.Type.Kind() != reflect.Func || behind.Type.NumOut() != 1 {
+			t.Fatalf("%s is not a function with one result", name)
+		}
+		if reachesSecret(behind.Type.Out(0), name+"()", map[reflect.Type]bool{}) == "" {
+			t.Errorf("%s: what the function gives holds no secret; the list of secret types is out of date", name)
+		}
+	}
+}
+
+func mustField(t *testing.T, holder reflect.Type, name string) reflect.StructField {
+	t.Helper()
+	field, ok := holder.FieldByName(name)
+	if !ok {
+		t.Fatalf("%s has no field %s", holder.Name(), name)
+	}
+	return field
 }
