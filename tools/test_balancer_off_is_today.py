@@ -636,9 +636,26 @@ class OffIsToday(unittest.TestCase):
             # A one-line step before, so with no newline at its end.
             CANARY_STEP: ("source tools/enclave-rollout-drain-lib.sh\nreconcile_dns_pass\n", alone.rstrip("\n")),
         }
+        # Time limits changed since: the steps that reconcile DNS got longer ones
+        # for a fleet the autoscalers have grown, out of four that take seconds.
+        # Minutes now, and before.
+        limits = {
+            "Authenticate to GCP via WIF": (1, 2),
+            "setup-gcloud": (2, 3),
+            "setup-uv": (1, 2),
+            "Verify shared cloud reservation before mutations": (2, 3),
+            "Reconcile enclave DNS": (4, 3),
+            CANARY_STEP: (4, 3),
+            RESTORE_STEP: (6, 5),
+        }
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
         for step in after["steps"]:
+            name = step.get("name") or step["uses"].split("@")[0].rsplit("/", 1)[1]
+            limit = limits.pop(name, None)
+            if limit is not None:
+                self.assertEqual(step["timeout-minutes"], limit[0], name)
+                step["timeout-minutes"] = limit[1]
             line = added.get(step.get("name"))
             if line is not None:
                 self.assertEqual(step["run"].count(line), 1, step["name"])
@@ -648,6 +665,7 @@ class OffIsToday(unittest.TestCase):
                 self.assertEqual(step["run"].count(swap[0]), 1, step["name"])
                 step["run"] = step["run"].replace(swap[0], swap[1])
         self.assertEqual(replaced, {})
+        self.assertEqual(limits, {})
         # Every step: name, condition, limit, environment and text. Every gate
         # is a step, so every gate is what it was.
         self.assertEqual(after, before)

@@ -1126,7 +1126,7 @@ class Wiring(unittest.TestCase):
         # A region that passes just before its forward deadline still re-adds
         # itself and reconciles DNS (with re-attestation and the Route 53 sync)
         # after the last deadline check.
-        tail = 3
+        tail = 4
 
         def path(until: str, failing: str | None) -> float:
             """Every step up to `until`; `failing` costs its whole limit, the
@@ -1151,6 +1151,18 @@ class Wiring(unittest.TestCase):
         worst = max(primary_fails, wave_fails, west_fails, all_pass)
         # Keep a margin for what the model cannot see (runner start-up, the gaps).
         self.assertLessEqual(worst + 5, limit, (primary_fails, wave_fails, west_fails, all_pass))
+
+    def test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet(self) -> None:
+        """A pass over 32 VMs can take three minutes (#1023). The restore first
+        waits for the balancer's capacity, up to two minutes more."""
+        steps = yaml.safe_load(WORKFLOW)["jobs"]["rollout"]["steps"]
+        limits = {s["name"]: s["timeout-minutes"] for s in steps
+                  if re.search(r"^\s*reconcile_(dns_pass|and_copy_backup_dns)\b", s.get("run", ""), re.M)}
+        self.assertLessEqual({"Reconcile enclave DNS", "Drain us-central1 from canonical API DNS",
+                              "Reconcile DNS before us-central1 canary",
+                              "Restore us-central1 canonical drain state"}, set(limits))
+        for name, minutes in limits.items():
+            self.assertGreaterEqual(minutes, 6 if name.startswith("Restore") else 4, name)
 
     def test_request_path_failures_carry_the_control_plane_status(self) -> None:
         start = VERIFY.index("verify_streaming_authorization() {")

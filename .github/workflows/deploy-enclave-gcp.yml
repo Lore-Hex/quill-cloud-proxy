@@ -718,7 +718,7 @@ jobs:
     # 5 under GitHub's 360. That is every step's timeout on the path, four
     # capped gate attempts with bounded reads, the wave's 55-minute forward
     # deadline plus its post-promotion tail (re-adding the region and
-    # reconciling DNS, about 3 minutes, which runs after the deadline check),
+    # reconciling DNS, about 4 minutes, which runs after the deadline check),
     # US West's whole step limit (its forward deadline, its hold and recovery),
     # and the job-wide control-plane hold budget (TR_CP_HOLD_BUDGET_SECONDS,
     # 20 minutes) for the holds before it. A region's forward deadline grows
@@ -749,23 +749,23 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Authenticate to GCP via WIF
-        timeout-minutes: 2
+        timeout-minutes: 1
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
-        timeout-minutes: 3
+        timeout-minutes: 2
         with:
           # MIG minReadySec is still exposed through the beta command group.
           # Install it explicitly so a non-interactive runner never pauses to
           # ask whether it may install the component mid-rollout.
           install_components: beta
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
-        timeout-minutes: 2
+        timeout-minutes: 1
 
       - name: Verify shared cloud reservation before mutations
-        timeout-minutes: 3
+        timeout-minutes: 2
         run: python3 tools/cloud-rollout.py assert --cloud gcp
       # Asked again with the lease held: hours can pass between admission and
       # this job. A refusal here fails the job as any check before the first
@@ -784,7 +784,9 @@ jobs:
           aws-region: us-east-1
 
       - name: Reconcile enclave DNS
-        timeout-minutes: 3
+        # A pass over 32 VMs, the most the autoscalers allow, can take three
+        # minutes on its own (#1023's bench), and the backup domains follow it.
+        timeout-minutes: 4
         env:
           QUILL_RECONCILE_APPLY: "1"
           QUILL_API_HOST: api.trustedrouter.com
@@ -982,7 +984,7 @@ jobs:
             "${{ needs.build-and-release.outputs.image_digest }}"
 
       - name: Reconcile DNS before us-central1 canary
-        timeout-minutes: 3
+        timeout-minutes: 4
         env:
           QUILL_RECONCILE_APPLY: "1"
           QUILL_API_HOST: api.trustedrouter.com
@@ -1045,7 +1047,9 @@ jobs:
           aws-region: us-east-1
 
       - name: Restore us-central1 canonical drain state
-        timeout-minutes: 5
+        # The balancer's capacity, then a pass: nearly 4 minutes at 8 VMs when
+        # slow, and up to about a minute more at 32.
+        timeout-minutes: 6
         if: ${{ steps.canary_us.outcome == 'success' }}
         env:
           PREV_DRAIN_STATE: ${{ steps.prev.outputs.us_central1_drain_state }}
