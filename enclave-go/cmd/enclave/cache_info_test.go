@@ -222,7 +222,7 @@ func TestAnnotateCacheFailsClosed(t *testing.T) {
 	}
 	annotateCache(nil, reported, public, request, true) // no usage object: none is made
 	// One count in a stream's frame is enough, whichever it is.
-	for _, count := range []string{"input_tokens", "output_tokens"} {
+	for _, count := range []string{"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"} {
 		fields := map[string]any{count: 5}
 		annotateTerminalCache(adapter.StreamTerminal{UsageFields: fields, Result: adapter.StreamResult{Usage: reported}}, public, request, "responses")
 		if fields["cache"] == nil {
@@ -317,9 +317,12 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 		}
 	}
 	hide()
-	authorized := any(map[string]any{"data": authorization})
+	authorized, provider := any(map[string]any{"data": authorization}), "openai"
 	if async {
-		authorized = asyncAuthorizeResponse(t, c.route, stageD)
+		if strings.Contains(c.wire, "message_start") {
+			provider = "anthropic"
+		}
+		authorized = asyncAuthorizeResponse(t, c.route, provider, stageD)
 	}
 	var mu sync.Mutex
 	heartbeats, settles := 0, 0
@@ -379,7 +382,7 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 	req := chatRequest(t, fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":%t},"messages":[{"role":"user","content":%s}]}`, model, stream, !c.optOut, marked))
 	if async {
 		var err error
-		req.Model, req.IdempotencyKey = "openai/billing-v1", "cache"
+		req.Model, req.IdempotencyKey = provider+"/billing-v1", "cache"
 		if authorization, err = gateway.AuthorizeWithRoute(ctx, "key", req, c.route); err != nil {
 			t.Fatal(err)
 		}
@@ -397,17 +400,17 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 		t.Fatal(err)
 	}
 	var out asyncOutput
-	provider := rawMessagesStream(c.wire)
+	upstream := rawMessagesStream(c.wire)
 	switch {
 	case c.route == "messages":
 		native := fmt.Sprintf(`{"model":%q,"max_tokens":32,"stream":%t,"system":%s,"messages":[{"role":"user","content":"hi"}]}`, model, stream, marked)
-		serveMessages(ctx, &out, provider, []byte(native), gateway, nil, "key", "", "cache", requestAttributionHeaders{})
+		serveMessages(ctx, &out, upstream, []byte(native), gateway, nil, "key", "", "cache", requestAttributionHeaders{})
 	case stream:
-		serveStreaming(ctx, &out, provider, req, sent, options, gateway, authorization, nil, time.Now(), nil, c.route, "cache", req.Model)
+		serveStreaming(ctx, &out, upstream, req, sent, options, gateway, authorization, nil, time.Now(), nil, c.route, "cache", req.Model)
 	case c.route == "responses":
-		serveResponsesNonStreaming(ctx, &out, provider, req, sent, options, gateway, authorization, nil, time.Now(), nil, "cache", req.Model)
+		serveResponsesNonStreaming(ctx, &out, upstream, req, sent, options, gateway, authorization, nil, time.Now(), nil, "cache", req.Model)
 	default:
-		serveChatNonStreaming(ctx, &out, provider, req, sent, options, gateway, authorization, nil, time.Now(), nil, "cache", req.Model)
+		serveChatNonStreaming(ctx, &out, upstream, req, sent, options, gateway, authorization, nil, time.Now(), nil, "cache", req.Model)
 	}
 	response, raw := readRawHTTPResponse(t, []byte(out.String()))
 	mu.Lock()
@@ -424,8 +427,10 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 	return normalizeShadowClocks(string(raw)), cacheClocks.ReplaceAllString(normalizeShadowClocks(settled), "")
 }
 
-// asyncAuthorizeResponse is the fixture's authorization for a stream of route.
-func asyncAuthorizeResponse(t *testing.T, route string, stageD bool) any {
+// asyncAuthorizeResponse is the fixture's authorization for a stream of route
+// by provider. Only Anthropic's input count leaves out the cached tokens, and
+// the price snapshot must agree for a stream to settle async.
+func asyncAuthorizeResponse(t *testing.T, route, provider string, stageD bool) any {
 	t.Helper()
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))+`"}`)
@@ -442,14 +447,30 @@ func asyncAuthorizeResponse(t *testing.T, route string, stageD bool) any {
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
 	}
+	data := fixture.Response.Data
+	model := provider + "/billing-v1"
+	endpoint := model + "@" + provider + "/prepaid"
+	if provider == "anthropic" {
+		candidate := data["billing_snapshot"].(map[string]any)["candidates"].([]any)[0].(map[string]any)
+		candidate["provider"], candidate["model_id"], candidate["endpoint_id"], candidate["prompt_convention"] = provider, model, endpoint, "excludes_cache"
+		raw, _ := json.Marshal(data["billing_snapshot"])
+		snapshot, err := billingv1.ParseSnapshot(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := billingv1.CanonicalHash(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data["billing_snapshot_hash"], fixture.Claims["snapshot_hash"] = hash, hash
+	}
 	fixture.Claims["streamed"], fixture.Claims["route_type"] = true, route
 	fixture.Claims["iat"], fixture.Claims["exp"] = time.Now().Unix()-1, time.Now().Unix()+299
 	claims, _ := json.Marshal(fixture.Claims)
 	signed := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"EdDSA","kid":"test","typ":"tr-async-settle-v1"}`)) + "." + base64.RawURLEncoding.EncodeToString(claims)
-	data := fixture.Response.Data
 	data["settlement_ticket"] = signed + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, []byte(signed)))
 	data["stage_d"] = map[string]any{"eligible": stageD}
-	for field, value := range map[string]string{"credit_reservation_id": "res-v1", "workspace_id": "ws-v1", "api_key_hash": "key-v1", "invocation_nonce": "nonce-v1", "usage_type": "Credits", "model": "openai/billing-v1", "provider": "openai", "endpoint_id": "openai/billing-v1@openai/prepaid"} {
+	for field, value := range map[string]string{"credit_reservation_id": "res-v1", "workspace_id": "ws-v1", "api_key_hash": "key-v1", "invocation_nonce": "nonce-v1", "usage_type": "Credits", "model": model, "provider": provider, "endpoint_id": endpoint} {
 		data[field] = value
 	}
 	return fixture.Response
@@ -509,9 +530,8 @@ func TestUsageCacheIsAllAPublicReplyGains(t *testing.T) {
 	for _, route := range []string{"chat.completions", "responses", "messages"} {
 		for _, mode := range []string{"json", "stream", "stage-d", "async", "async-stage-d"} {
 			for wire, stream := range map[string]string{"anthropic": anthropicCacheWire, "openai": openAICacheWire} {
-				async := strings.HasPrefix(mode, "async")
-				if route == "messages" && (async || mode == "stage-d") || async && wire == "anthropic" {
-					continue // neither is ever so
+				if route == "messages" && mode != "json" && mode != "stream" {
+					continue // it has no other mode
 				}
 				t.Run(route+"/"+mode+"/"+wire, func(t *testing.T) {
 					call := cacheCall{route: route, mode: mode, access: "public", wire: stream}
@@ -522,7 +542,7 @@ func TestUsageCacheIsAllAPublicReplyGains(t *testing.T) {
 					if wire == "anthropic" {
 						want, wantDetails = explicit, map[string]any{"cached_tokens": n(6081), "cache_write_tokens": n(2000)}
 					}
-					if route != "chat.completions" || mode != "json" && wire == "openai" {
+					if route != "chat.completions" {
 						wantDetails = details // main's, as rest shows
 					}
 					if !reflect.DeepEqual(cache, any(want)) || !reflect.DeepEqual(details, wantDetails) {
@@ -553,9 +573,6 @@ func TestUsageCacheElsewhereIsMain(t *testing.T) {
 	for _, route := range []string{"chat.completions", "responses", "messages"} {
 		for _, mode := range []string{"json", "stream", "stage-d", "async", "async-stage-d"} {
 			wire := anthropicCacheWire
-			if strings.HasPrefix(mode, "async") {
-				wire = openAICacheWire
-			}
 			if route == "messages" && mode != "json" && mode != "stream" {
 				continue
 			}
@@ -645,7 +662,9 @@ func TestUsageCacheCountsFromIngress(t *testing.T) {
 					mu.Lock()
 					if called.IsZero() {
 						called = time.Now()
-						time.Sleep(1200 * time.Millisecond)
+						if path != "responses" { // which has no estimate
+							time.Sleep(1200 * time.Millisecond)
+						}
 					}
 					mu.Unlock()
 					var billed struct{ Tags map[string]string }

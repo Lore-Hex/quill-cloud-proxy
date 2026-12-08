@@ -78,7 +78,7 @@ func annotateCache(usage map[string]any, reported *adapter.StreamUsage, authoriz
 // own. A chat stream's fields are laid over the counts the adapter writes.
 func annotateTerminalCache(terminal adapter.StreamTerminal, authorization *trustedrouter.Authorization, request cacheRequest, routeType string) {
 	chat := routeType == "chat.completions"
-	if terminal.TRFinishReason != "" || !chat && tokenCountFromUsage(terminal.UsageFields, "input_tokens", "output_tokens") == 0 {
+	if terminal.TRFinishReason != "" || !chat && tokenCountFromUsage(terminal.UsageFields, "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens") == 0 {
 		return
 	}
 	annotateCache(terminal.UsageFields, terminal.Result.Usage, authorization, request, chat)

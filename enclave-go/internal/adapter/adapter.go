@@ -1594,8 +1594,9 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	cacheCreation := getInt(m, "cache_creation_input_tokens")
 	// The one-hour count only splits the total above, so it does not by itself
 	// make a usage object non-empty. A missing or non-object breakdown reads 0.
-	cacheCreation1h := getInt(getMap(m, "cache_creation"), "ephemeral_1h_input_tokens")
-	cacheCreation5m := getInt(getMap(m, "cache_creation"), "ephemeral_5m_input_tokens")
+	split := getMap(m, "cache_creation")
+	cacheCreation1h := getInt(split, "ephemeral_1h_input_tokens")
+	cacheCreation5m := getInt(split, "ephemeral_5m_input_tokens")
 	serviceTier := getString(m, "service_tier")
 	if in == 0 && out == 0 && reasoning == 0 && priceTierInput == 0 && cacheRead == 0 && cacheCreation == 0 && serviceTier == "" {
 		return

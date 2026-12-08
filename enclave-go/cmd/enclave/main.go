@@ -2670,7 +2670,9 @@ func serveStreaming(
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
-		annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), routeType)
+		if routeType != "chat.completions" || chatIncludeUsage(req) {
+			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), routeType)
+		}
 		if beforeTerminal != nil {
 			return beforeTerminal(terminal)
 		}
