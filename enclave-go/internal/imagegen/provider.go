@@ -44,6 +44,7 @@ const (
 )
 
 type ProviderKeys struct {
+	Alibaba    string
 	FALStandby string
 	OpenAI     string
 	XAI        string
@@ -107,7 +108,8 @@ func NewRegistry(keys ProviderKeys, client *http.Client) *Registry {
 		falStandby: keys.FALStandby,
 		http:       &clone,
 		keys: map[string]string{
-			"openai": keys.OpenAI, "grok": keys.XAI, "decart": keys.Decart,
+			"alibaba": keys.Alibaba,
+			"openai":  keys.OpenAI, "grok": keys.XAI, "decart": keys.Decart,
 			"recraft": keys.Recraft, "bfl": keys.BFL, "nscale": keys.Nscale,
 			"krea":      keys.Krea,
 			"fal":       keys.FAL,
@@ -138,6 +140,9 @@ func (r *Registry) Generate(
 		return nil, fmt.Errorf("gemini image generation uses the multimodal provider path")
 	}
 	key := strings.TrimSpace(providerAPIKey)
+	if resolved.Spec.Provider == "alibaba" && key != "" {
+		return nil, fmt.Errorf("Alibaba image generation requires managed credits")
+	}
 	if key == "" {
 		key = strings.TrimSpace(r.keys[resolved.Spec.Provider])
 		if resolved.Spec.Provider == "fal" {
@@ -153,6 +158,9 @@ func (r *Registry) Generate(
 	}
 	if resolved.Spec.Provider == "bfl" {
 		return r.generateBFL(ctx, resolved, key, idempotencyKey)
+	}
+	if resolved.Spec.Provider == "alibaba" {
+		return r.generateAlibaba(ctx, resolved, key)
 	}
 	if resolved.Spec.Provider == "decart" {
 		return r.generateDecart(ctx, resolved, key, idempotencyKey)
@@ -562,9 +570,14 @@ func (r *Registry) downloadBFLResult(ctx context.Context, rawURL string, resolve
 		!(parsed.Hostname() == "bfl.ai" || strings.HasSuffix(parsed.Hostname(), ".bfl.ai")) {
 		return nil, fmt.Errorf("BFL returned an untrusted result URL")
 	}
+	return r.downloadProviderPNGOrJPEG(ctx, parsed, resolved)
+}
+
+// Caller validates the provider-owned hostname before the credential-free GET.
+func (r *Registry) downloadProviderPNGOrJPEG(ctx context.Context, parsed *url.URL, resolved *ResolvedRequest) (*Result, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("create BFL result request: %w", err)
+		return nil, fmt.Errorf("invalid image result request")
 	}
 	client, err := llm.ProviderArtifactHTTPClient(r.http, parsed.String())
 	if err != nil {
@@ -1029,6 +1042,10 @@ func decodeExactJSON(raw []byte, target any) error {
 
 func validateOutputShape(resolved *ResolvedRequest, generated *GeneratedImage) error {
 	switch resolved.Spec.Provider {
+	case "alibaba":
+		if generated.Width != 1024 || generated.Height != 1024 {
+			return fmt.Errorf("Alibaba image dimensions do not match the quote")
+		}
 	case "openai", "recraft", "riverflow":
 		if resolved.AspectRatio == "" || resolved.AspectRatio == "auto" {
 			return nil

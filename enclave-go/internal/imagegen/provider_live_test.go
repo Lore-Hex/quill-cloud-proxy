@@ -113,6 +113,31 @@ func TestLiveNscaleImageModel(t *testing.T) {
 	}
 }
 
+func TestLiveAlibabaSquareImages(t *testing.T) {
+	key := os.Getenv("ALIBABA_API_KEY")
+	if os.Getenv("TR_LIVE_PROVIDER_WAVE") != "1" || key == "" {
+		t.Skip("requires explicit paid smoke opt-in and Alibaba key")
+	}
+	registry := NewRegistry(ProviderKeys{Alibaba: key}, llm.NewProviderHTTPClient())
+	for _, model := range []string{"qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro"} {
+		t.Run(model, func(t *testing.T) {
+			resolved, err := Parse([]byte(`{"model":"` + model + `","prompt":"A blue circle on white."}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			result, err := registry.Generate(ctx, resolved, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Images) != 1 || result.Images[0].Width != 1024 || result.Images[0].Height != 1024 || result.Images[0].MediaType != "image/png" {
+				t.Fatal("invalid asset")
+			}
+		})
+	}
+}
+
 func TestLiveOpenAI25ImageModels(t *testing.T) {
 	if os.Getenv("TR_LIVE_PROVIDER_WAVE") != "1" || os.Getenv("OPENAI_API_KEY") == "" {
 		t.Skip("requires explicit paid smoke opt-in and OpenAI key")
