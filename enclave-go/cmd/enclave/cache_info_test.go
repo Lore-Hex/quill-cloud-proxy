@@ -498,21 +498,22 @@ func withoutCache(t *testing.T, body string, chat bool) (rest string, cache, det
 			holder = response
 		}
 		usage, _ := holder["usage"].(map[string]any)
-		if chat || usage["cache"] != nil {
-			if seen++; seen > 1 && (!chat || !reflect.DeepEqual(usage["cache"], cache) || !reflect.DeepEqual(usage["prompt_tokens_details"], details)) {
-				t.Fatalf("usage.cache differs, or is there twice: %s", body)
-			}
-			cache, details = usage["cache"], usage["prompt_tokens_details"]
-			delete(usage, "cache")
-			if fields, ok := details.(map[string]any); ok {
-				kept := map[string]any{}
-				for name, value := range fields {
-					if name != "cache_write_tokens" {
-						kept[name] = value
-					}
+		if !chat && usage["cache"] == nil {
+			continue
+		}
+		if seen++; seen > 1 && (!chat || !reflect.DeepEqual(usage["cache"], cache) || !reflect.DeepEqual(usage["prompt_tokens_details"], details)) {
+			t.Fatalf("usage.cache differs, or is there twice: %s", body)
+		}
+		cache, details = usage["cache"], usage["prompt_tokens_details"]
+		delete(usage, "cache")
+		if fields, ok := details.(map[string]any); ok {
+			kept := map[string]any{}
+			for name, value := range fields {
+				if name != "cache_write_tokens" {
+					kept[name] = value
 				}
-				usage["prompt_tokens_details"] = kept
 			}
+			usage["prompt_tokens_details"] = kept
 		}
 		encoded, err := json.Marshal(payload)
 		if err != nil {
@@ -553,13 +554,17 @@ func TestUsageCacheIsAllAPublicReplyGains(t *testing.T) {
 					if !reflect.DeepEqual(cache, any(want)) || !reflect.DeepEqual(details, wantDetails) {
 						t.Fatalf("usage.cache = %v, details = %v: %s", cache, details, body)
 					}
-					if rest != mainRest || mainCache != nil {
+					if rest != mainRest || mainCache != nil || strings.Contains(mainBody, "cache_write_tokens") || strings.Contains(rest, `"cache":`) {
 						t.Fatalf("the rest of the reply changed\ngot  %s\nmain %s", rest, mainRest)
 					}
 					// Every usage of a chat counts the whole prompt.
 					prompt := map[string]string{"anthropic": `"prompt_tokens":8095,`, "openai": `"prompt_tokens":1200,`}[wire]
-					if usages := strings.Count(body, `"usage":{`); chat && (usages == 0 || strings.Count(body, prompt) != usages) {
-						t.Fatalf("%d usages, not all with %s: %s", usages, prompt, body)
+					usages := 1
+					if strings.HasPrefix(mode, "async") {
+						usages = 2
+					}
+					if chat && (strings.Count(body, `"usage":{`) != usages || strings.Count(body, prompt) != usages) {
+						t.Fatalf("want %d usages, all with %s: %s", usages, prompt, body)
 					}
 					if settled != mainSettled {
 						t.Fatalf("settlement changed\ngot  %s\nmain %s", settled, mainSettled)

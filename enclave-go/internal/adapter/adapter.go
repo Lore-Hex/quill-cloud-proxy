@@ -1691,7 +1691,7 @@ func chatCompletionUsage(inputTokens, outputTokens, cachedTokens, cacheCreationT
 }
 
 // writeUsageChunk writes the stream_options.include_usage final chunk:
-// empty choices, populated usage — matching OpenAI's documented shape. It
+// empty choices, populated usage, matching OpenAI's documented shape. It
 // returns the usage it wrote.
 func writeUsageChunk(w io.Writer, id, model string, created int64, usage *StreamUsage, fields map[string]any) (map[string]any, error) {
 	if usage == nil {
