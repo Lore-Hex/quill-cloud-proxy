@@ -115,9 +115,12 @@ phase_cert() {
       continue
     fi
     log "$R: requesting ACM cert for ${HOSTNAME_APEX} (+ per-region SANs)"
+    # P-384 ECDSA, matching the enclave leaves. An existing cert (above) is
+    # kept as-is; only a new request gets this key type.
     run aws acm request-certificate --region "$R" \
       --domain-name "$HOSTNAME_APEX" \
       --subject-alternative-names "$PRIMARY_HOST" "$SECONDARY_HOST" \
+      --key-algorithm EC_secp384r1 \
       --validation-method DNS \
       --tags Key=Project,Value=tr-eu Key=Purpose,Value=control-plane-failover
     note "publish the DNS validation CNAMEs in Cloud DNS, then re-run."
