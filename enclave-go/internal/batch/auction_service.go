@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,8 +19,13 @@ const (
 	auctionTerminalPrefix = "trustedrouter-batches/v1/auction/jobs/"
 	auctionArtifactPrefix = "trustedrouter-batches/v1/auction/artifacts/"
 
-	auctionStateRegistering = "registering"
-	auctionStateRegistered  = "registered"
+	auctionStateRegistering   = "registering"
+	auctionStateRegisteredOld = "registered"
+	auctionStateRegistered    = "registered_2"
+
+	auctionGrantStateOpen       = "open"
+	auctionGrantStateClosing    = "closing"
+	auctionGrantStateUnresolved = "unresolved"
 
 	auctionPendingMaxPolls     = 5
 	auctionPendingPollInterval = time.Second
@@ -129,6 +135,19 @@ type auctionEncryptedPayload struct {
 	Bounds           []trustedrouter.AuctionRequestBound `json:"bounds"`
 }
 
+// auctionKeptResults lists the finished requests whose result was stored by one run.
+type auctionKeptResults struct {
+	Run   string `json:"run"`
+	Items string `json:"items"` // index ranges in rising order: "0-41,43,50-51"
+}
+
+// auctionJobGrant describes a grant of the batch that is not done.
+type auctionJobGrant struct {
+	ID     string                     `json:"id"`
+	State  string                     `json:"state"` // open, closing, unresolved
+	Settle *auctionGrantSettleNumbers `json:"settle,omitempty"`
+}
+
 type auctionJob struct {
 	Batch
 	OwnerLookupHash string `json:"owner_lookup_hash"`
@@ -151,9 +170,17 @@ type auctionJob struct {
 	// CeilingPrice is informational only (orders/status does not carry it, so
 	// it can be 0 after a pending_new registration): nothing may read it for
 	// money or billing decisions.
-	CeilingPrice     int64  `json:"ceiling_price,omitempty"`
-	HoldMicrodollars int64  `json:"hold_microdollars,omitempty"`
-	State            string `json:"state"`
+	CeilingPrice          int64                `json:"ceiling_price,omitempty"`
+	HoldMicrodollars      int64                `json:"hold_microdollars,omitempty"`
+	State                 string               `json:"state"`
+	KeptResults           []auctionKeptResults `json:"kept_results,omitempty"`
+	Grants                []auctionJobGrant    `json:"grants,omitempty"`
+	GrantCostMicrodollars int64                `json:"grant_cost_microdollars,omitempty"`
+	GrantsSettled         bool                 `json:"grants_settled,omitempty"`
+	// SpotStarted is written before the batch's first request at the spot
+	// price. By then the batch's grants are settled, its order is ended and
+	// no more of its work is under a grant.
+	SpotStarted bool `json:"spot_started,omitempty"`
 }
 
 func (j auctionJob) publicBatch() Batch {
@@ -243,17 +270,43 @@ func decodeAuctionJob(data []byte) (auctionJob, error) {
 	if secsErr != nil || parsedSecs != aj.LifetimeSeconds || aj.CompletionWindow != aj.FinishWithin {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
-	if aj.CeilingPrice < 0 || aj.HoldMicrodollars < 0 {
+	if aj.CeilingPrice < 0 || aj.HoldMicrodollars < 0 || aj.GrantCostMicrodollars < 0 {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
 	switch aj.State {
 	case auctionStateRegistering:
-	case auctionStateRegistered:
+	case auctionStateRegistered, auctionStateRegisteredOld:
 		if aj.WorkspaceID == "" {
 			return aj, fmt.Errorf("invalid auction batch metadata")
 		}
 	default:
 		return aj, fmt.Errorf("invalid auction batch metadata")
+	}
+	if _, err := decodeAuctionKeptResults(aj.KeptResults, aj.RequestCounts.Total); err != nil {
+		return aj, fmt.Errorf("invalid auction batch metadata")
+	}
+	seenGrants := make(map[string]struct{}, len(aj.Grants))
+	for _, g := range aj.Grants {
+		if !validAuctionGrantID(g.ID) {
+			return aj, fmt.Errorf("invalid auction batch metadata")
+		}
+		if _, dup := seenGrants[g.ID]; dup {
+			return aj, fmt.Errorf("invalid auction batch metadata")
+		}
+		seenGrants[g.ID] = struct{}{}
+		switch g.State {
+		case auctionGrantStateOpen:
+		case auctionGrantStateClosing, auctionGrantStateUnresolved:
+			if g.Settle == nil ||
+				g.Settle.DeliveredQuantity < 0 ||
+				g.Settle.InputTokens < 0 ||
+				g.Settle.CachedTokens < 0 ||
+				g.Settle.OutputTokens < 0 {
+				return aj, fmt.Errorf("invalid auction batch metadata")
+			}
+		default:
+			return aj, fmt.Errorf("invalid auction batch metadata")
+		}
 	}
 	if aj.Pool != nil {
 		if aj.Pool.MaxPrice != aj.MaxPrice ||
@@ -265,6 +318,127 @@ func decodeAuctionJob(data []byte) (auctionJob, error) {
 		}
 	}
 	return aj, nil
+}
+
+func isASCIIWholeNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validAuctionRunName(run string) bool {
+	left, right, ok := strings.Cut(run, "-")
+	return ok && isASCIIWholeNumber(left) && isASCIIWholeNumber(right)
+}
+
+func parseAuctionIndex(s string) (int, bool) {
+	if !isASCIIWholeNumber(s) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// decodeAuctionKeptResults returns a slice of length total giving the run name
+// of each kept request, or an empty string where a request has no kept result.
+func decodeAuctionKeptResults(kept []auctionKeptResults, total int) ([]string, error) {
+	runs := make([]string, total)
+	for _, entry := range kept {
+		if !validAuctionRunName(entry.Run) || entry.Items == "" {
+			return nil, fmt.Errorf("invalid auction kept results")
+		}
+		rest := entry.Items
+		for {
+			part, after, hasComma := strings.Cut(rest, ",")
+			if part == "" {
+				return nil, fmt.Errorf("invalid auction kept results")
+			}
+			var lo, hi int
+			var ok bool
+			if loStr, hiStr, isRange := strings.Cut(part, "-"); isRange {
+				lo, ok = parseAuctionIndex(loStr)
+				if !ok {
+					return nil, fmt.Errorf("invalid auction kept results")
+				}
+				hi, ok = parseAuctionIndex(hiStr)
+				if !ok || hi < lo {
+					return nil, fmt.Errorf("invalid auction kept results")
+				}
+			} else {
+				lo, ok = parseAuctionIndex(part)
+				if !ok {
+					return nil, fmt.Errorf("invalid auction kept results")
+				}
+				hi = lo
+			}
+			if hi >= total {
+				return nil, fmt.Errorf("invalid auction kept results")
+			}
+			for i := lo; i <= hi; i++ {
+				if runs[i] != "" {
+					return nil, fmt.Errorf("invalid auction kept results")
+				}
+				runs[i] = entry.Run
+			}
+			if !hasComma {
+				break
+			}
+			rest = after
+		}
+	}
+	return runs, nil
+}
+
+// encodeAuctionKeptResults groups finished requests by run name and formats
+// each run's request indexes as rising ranges.
+func encodeAuctionKeptResults(states []auctionItemState) []auctionKeptResults {
+	var order []string
+	byRun := make(map[string][]int)
+	for index, st := range states {
+		if !st.finished || st.run == "" {
+			continue
+		}
+		if _, exists := byRun[st.run]; !exists {
+			order = append(order, st.run)
+		}
+		byRun[st.run] = append(byRun[st.run], index)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	out := make([]auctionKeptResults, 0, len(order))
+	for _, run := range order {
+		idxs := byRun[run]
+		var b strings.Builder
+		for i := 0; i < len(idxs); {
+			lo := idxs[i]
+			hi := lo
+			for i+1 < len(idxs) && idxs[i+1] == hi+1 {
+				i++
+				hi = idxs[i]
+			}
+			if b.Len() > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(lo))
+			if hi > lo {
+				b.WriteByte('-')
+				b.WriteString(strconv.Itoa(hi))
+			}
+			i++
+		}
+		out = append(out, auctionKeptResults{Run: run, Items: b.String()})
+	}
+	return out
 }
 
 func validAuctionBatchID(id string) bool {
@@ -289,14 +463,16 @@ func auctionActiveJobName(id string) string    { return auctionActivePrefix + id
 func auctionTerminalJobName(id string) string  { return auctionTerminalPrefix + id + ".json" }
 func auctionInputObjectName(id string) string  { return auctionArtifactPrefix + id + "/input.enc" }
 func auctionFinalResultsName(id string) string { return auctionArtifactPrefix + id + "/results.enc" }
-func auctionItemResultName(id string, index int) string {
+func auctionItemResultName(id string, index int, run string) string {
+	return fmt.Sprintf("%s%s/items/%08d.%s.enc", auctionArtifactPrefix, id, index, run)
+}
+func auctionItemStateName(id string, index int, run string) string {
+	return fmt.Sprintf("%s%s/states/%08d.%s.enc", auctionArtifactPrefix, id, index, run)
+}
+func auctionOldItemResultName(id string, index int) string {
 	return fmt.Sprintf("%s%s/items/%08d.enc", auctionArtifactPrefix, id, index)
 }
-func auctionItemStateName(id string, index int) string {
-	return fmt.Sprintf("%s%s/states/%08d.enc", auctionArtifactPrefix, id, index)
-}
 func auctionItemResultPrefix(id string) string { return auctionArtifactPrefix + id + "/items/" }
-func auctionGrantPrefix(id string) string      { return auctionArtifactPrefix + id + "/grants/" }
 func auctionGrantRecordName(id, grantID string) string {
 	return auctionArtifactPrefix + id + "/grants/" + grantID + ".enc"
 }
@@ -486,24 +662,28 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 }
 
 // repeatAuctionWrite makes a conditional write again that storage did not
-// answer, until it does: nil says that the write landed now, ErrPrecondition
-// that the object is not (or no longer) as the condition wants it, which the
-// first try may have brought about itself. Any other error says that no try
-// was answered, so the write may have landed and may land later.
-func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []byte, condition PutCondition) error {
-	var err error
+// answer, until it does: nil says that the write landed now and returns the
+// stored object, ErrPrecondition that the object is not (or no longer) as the
+// condition wants it, which the first try may have brought about itself. Any
+// other error says that no try was answered, so the write may have landed and
+// may land later.
+func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	var (
+		stored StoredObject
+		err    error
+	)
 	for range auctionWriteRepeats {
 		if waitErr := s.auctionWait(ctx, auctionWriteRepeatPause); waitErr != nil {
-			return waitErr
+			return StoredObject{}, waitErr
 		}
 		tryCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
-		_, err = s.store.Put(tryCtx, name, data, condition)
+		stored, err = s.store.Put(tryCtx, name, data, condition)
 		cancel()
 		if err == nil || errors.Is(err, ErrPrecondition) {
-			return err
+			return stored, err
 		}
 	}
-	return err
+	return StoredObject{}, err
 }
 
 // confirmAuctionRegistered reports whether a batch is stored as registered
@@ -512,7 +692,7 @@ func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []by
 // earlier try landed.
 func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, data []byte, generation int64) bool {
 	ctx = context.WithoutCancel(ctx)
-	err := s.repeatAuctionWrite(ctx, auctionActiveJobName(id), data, PutCondition{Generation: generation})
+	_, err := s.repeatAuctionWrite(ctx, auctionActiveJobName(id), data, PutCondition{Generation: generation})
 	if err == nil {
 		return true
 	}
@@ -751,9 +931,9 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 				return nil, internalAPIError("batch results unavailable")
 			}
 			clear(plaintext)
-		} else {
+		} else if aj.State == auctionStateRegisteredOld {
 			prepared.present, err = s.listItemResultPresenceAt(
-				ctx, id, prepared.Batch.RequestCounts.Total, auctionItemResultPrefix(id), auctionItemResultName,
+				ctx, id, prepared.Batch.RequestCounts.Total, auctionItemResultPrefix(id), auctionOldItemResultName,
 			)
 			if err != nil {
 				return nil, internalAPIError("batch results unavailable")
@@ -765,6 +945,19 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 					}
 				}
 			}
+		} else {
+			runs, err := decodeAuctionKeptResults(aj.KeptResults, prepared.Batch.RequestCounts.Total)
+			if err != nil {
+				return nil, internalAPIError("batch results unavailable")
+			}
+			if prepared.Batch.Status == StatusCompleted {
+				for _, run := range runs {
+					if run == "" {
+						return nil, internalAPIError("batch results unavailable")
+					}
+				}
+			}
+			prepared.auctionRuns = runs
 		}
 	}
 	return prepared, nil

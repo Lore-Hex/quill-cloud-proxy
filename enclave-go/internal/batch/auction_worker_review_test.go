@@ -647,8 +647,9 @@ func TestAuctionWorkerProviderAccountFailureIsReportedWhateverItsStatus(t *testi
 			if got := len(h.grantExec.calls); got != tc.wantRuns {
 				t.Fatalf("requests run = %d, want %d", got, tc.wantRuns)
 			}
-			if _, stored := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; stored != tc.wantStored {
-				t.Fatalf("request 0 has a final result = %t, want %t", stored, tc.wantStored)
+			_, kept := keptAuctionItemResult(t, h, created.ID, 0)
+			if kept != tc.wantStored || (!tc.wantStored && hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0)) {
+				t.Fatalf("request 0 has a final result = %t, want %t", kept, tc.wantStored)
 			}
 			if !tc.wantReport {
 				if len(h.grants.overloadReqs) != 0 {
@@ -711,8 +712,8 @@ func TestAuctionWorkerNothingStartsOrIsKeptPastTheLeaseEnd(t *testing.T) {
 			if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != tc.wantDelivered {
 				t.Fatalf("settle requests = %#v, want one with delivered_quantity %d", h.grants.settleReqs, tc.wantDelivered)
 			}
-			_, kept := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]
-			if kept != (tc.wantDelivered > 0) {
+			_, kept := keptAuctionItemResult(t, h, created.ID, 0)
+			if kept != (tc.wantDelivered > 0) || (tc.wantDelivered == 0 && hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0)) {
 				t.Fatalf("request 0's result kept = %t, want %t", kept, tc.wantDelivered > 0)
 			}
 		})
@@ -775,13 +776,10 @@ func TestAuctionWorkerResumedGrantWhoseRenewalOutlastedTheLeaseRunsNothing(t *te
 			created := h.createPoolBatch(t, validPoolCreateBody())
 			orderID := created.Pool.OrderID
 			grant := routableClaimedGrant("grant_resumed", orderID, 2)
-			upstream, ok := trustedrouter.ConfidentialAuctionRoute(grant.Provider, grant.Model)
-			if !ok {
+			if _, ok := trustedrouter.ConfidentialAuctionRoute(grant.Provider, grant.Model); !ok {
 				t.Fatal("the test's pair is not on the compiled route list")
 			}
-			if _, _, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, grant, upstream); err != nil {
-				t.Fatal(err)
-			}
+			seedAuctionGrantRecord(t, h, created.ID, grant, auctionGrantStateOpen, nil)
 			h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
 			h.grants.renewFn = func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
 				h.clock.Advance(tc.renewTook)
@@ -926,10 +924,7 @@ func TestAuctionJobLeaseKeepsWhatStorageTookAndNothingElse(t *testing.T) {
 		t.Fatalf("control: status %q counts %#v after an update storage took, want not finalizing and one failed", before.Status, before.RequestCounts)
 	}
 
-	h.store.mu.Lock()
-	h.store.failPutAt = h.store.putCount + 1
-	h.store.putErr = errors.New("storage write failed")
-	h.store.mu.Unlock()
+	failNextJobWrite(h, errors.New("storage write failed"))
 	err = lease.update(t.Context(), func(meta *auctionJob) {
 		meta.Status = StatusFinalizing
 		meta.RequestCounts.Completed = 2
@@ -962,9 +957,7 @@ func TestAuctionJobLeaseKeepsWhatStorageTookAndNothingElse(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("second claimAuctionJob = (%t, %v)", ok, err)
 	}
-	h.store.mu.Lock()
-	h.store.failPutAt = h.store.putCount + 1
-	h.store.mu.Unlock()
+	failNextJobWrite(h, errors.New("storage write failed"))
 	if err := lease2.releaseAt(t.Context(), 12345); err == nil {
 		t.Fatal("releaseAt reported no error for a write that failed")
 	}
@@ -994,14 +987,12 @@ func TestAuctionWorkerGrantQuantityCannotWrap(t *testing.T) {
 			created := h.createPoolBatch(t, validPoolCreateBody())
 			orderID := created.Pool.OrderID
 			// Request 0 was delivered under the same grant before a restart.
-			if _, _, err := h.service.storeAuctionItemCheckpoint(
-				t.Context(), created.ID, 0,
+			seedAuctionKeptItem(
+				t, h, created.ID, 0, "1-1",
 				Result{ID: resultID(created.ID, "secret-custom-0"), CustomID: "secret-custom-0", Response: &ResultResponse{StatusCode: 200, RequestID: "r0", Body: map[string]any{"ok": 0}}},
 				"grant_quantity",
 				auctionCappedTokens{Input: 5, Output: 5},
-			); err != nil {
-				t.Fatal(err)
-			}
+			)
 			h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
 			h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_quantity", orderID, tc.quantity), nil)
 
@@ -1032,14 +1023,12 @@ func TestAuctionWorkerScanFinishesABatchInterruptedWhileFinishing(t *testing.T) 
 			h := newWorkerHarness(t)
 			created := h.createPoolBatch(t, validPoolCreateBody())
 			for i, cid := range []string{"secret-custom-0", "secret-custom-1"} {
-				if _, _, err := h.service.storeAuctionItemCheckpoint(
-					t.Context(), created.ID, i,
+				seedAuctionKeptItem(
+					t, h, created.ID, i, "1-1",
 					Result{ID: resultID(created.ID, cid), CustomID: cid, Response: &ResultResponse{StatusCode: 200, RequestID: "r", Body: map[string]any{"ok": i}}},
 					"grant_earlier",
 					auctionCappedTokens{Input: 5, Output: 5},
-				); err != nil {
-					t.Fatal(err)
-				}
+				)
 			}
 			markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
 				aj.Status = StatusFinalizing
@@ -1102,11 +1091,9 @@ func TestAuctionWorkerNothingStartsUnderAGrantWhoseLeaseEndedBeforeItsFirstReque
 			h = newWorkerHarness(t, longJobLease, func(opts *Options, a *AuctionOptions) {
 				opts.Concurrency = 1
 				a.Route = func(provider, model string) (string, bool) {
-					// After the claim the route is read once to record the
-					// grant and once more when the grant is about to run: the
-					// time passes at the second reading, with the renewer
-					// asleep.
-					if armed.Load() && routeCalls.Add(1) == 2 {
+					// After the claim the route is read when the grant is about
+					// to run: the time passes then, with the renewer asleep.
+					if armed.Load() && routeCalls.Add(1) == 1 {
 						<-asleep
 						h.clock.Advance(tc.delay)
 					}
@@ -1121,8 +1108,8 @@ func TestAuctionWorkerNothingStartsUnderAGrantWhoseLeaseEndedBeforeItsFirstReque
 
 			runAuctionTickAndWait(t.Context(), h.service)
 
-			if routeCalls.Load() < 2 {
-				t.Fatalf("control: the route was read %d times after the claim, want at least 2", routeCalls.Load())
+			if routeCalls.Load() < 1 {
+				t.Fatalf("control: the route was read %d times after the claim, want at least 1", routeCalls.Load())
 			}
 			if got := len(h.grantExec.calls); got != tc.wantRuns {
 				t.Fatalf("requests started = %d, want %d", got, tc.wantRuns)
@@ -1185,11 +1172,10 @@ func TestAuctionWorkerNothingStartsOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
 			h = newWorkerHarness(t, func(opts *Options, a *AuctionOptions) {
 				opts.Concurrency = 1
 				a.Route = func(provider, model string) (string, bool) {
-					// After the claim the route is read once to record the
-					// grant and once more when the grant is about to run: the
-					// time passes at the second reading, after the last write
-					// of the job's lease and before the first request.
-					if armed.Load() && routeCalls.Add(1) == 2 {
+					// After the claim the route is read when the grant is about
+					// to run: the time passes then, after the last write of the
+					// job's lease and before the first request.
+					if armed.Load() && routeCalls.Add(1) == 1 {
 						h.clock.Advance(tc.delay)
 					}
 					return trustedrouter.ConfidentialAuctionRoute(provider, model)
@@ -1264,11 +1250,21 @@ func TestAuctionWorkerClaimsNoGrantOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
 			h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 				return deliveredOutcome(grant.Model)
 			}
+			var settledOnce atomic.Bool
+			base := h.service.store
+			activeName := auctionActiveJobName(created.ID)
+			var advanced atomic.Bool
+			h.service.store = &hookPutObjectStore{ObjectStore: base, onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+				stored, err := base.Put(ctx, name, data, cond)
+				// Advance the clock right after the job write that records
+				// settlement, before the next round of claims begins.
+				if err == nil && name == activeName && settledOnce.Load() && advanced.CompareAndSwap(false, true) {
+					h.clock.Advance(tc.delay)
+				}
+				return stored, err
+			}}
 			h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-				// The settlement comes after the last write of the job's
-				// lease (the count of the finished request) and is the last
-				// thing before the next claim.
-				h.clock.Advance(tc.delay)
+				settledOnce.Store(true)
 				return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 5000}, nil
 			}
 
@@ -1357,7 +1353,7 @@ func TestAuctionWorkerKeepsAResultThatWasReadyBeforeTheGrantWasLost(t *testing.T
 	if got := len(h.grantExec.calls); got != 1 {
 		t.Fatalf("requests started = %d, want only the one that began before the grant was lost", got)
 	}
-	if _, kept := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; !kept {
+	if _, kept := keptAuctionItemResult(t, h, created.ID, 0); !kept {
 		t.Fatal("the result that was ready before the grant was lost was not kept")
 	}
 	if got := countLogLines(h, "batch.auction_result_discarded "); got != 0 {
@@ -1455,12 +1451,13 @@ func TestAuctionWorkerReadyOrdersGoOnWhereThePassStopped(t *testing.T) {
 		a.ScanInterval = 24 * time.Hour
 	})
 	one, two := h.createPoolBatch(t, validPoolCreateBody()), h.createPoolBatch(t, validPoolCreateBody())
-	h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-		return &trustedrouter.AuctionOrdersReadyResult{Orders: []trustedrouter.AuctionReadyOrder{
-			{OrderID: one.Pool.OrderID, BatchID: one.ID},
-			{OrderID: two.Pool.OrderID, BatchID: two.ID},
-		}}, nil
+	if one.Pool.OrderID > two.Pool.OrderID {
+		one, two = two, one
 	}
+	h.grants.readyFn = readyListForTest([]trustedrouter.AuctionReadyOrder{
+		{OrderID: one.Pool.OrderID, BatchID: one.ID},
+		{OrderID: two.Pool.OrderID, BatchID: two.ID},
+	})
 	claim, started, letGo := blockingClaims()
 	h.grants.claimFn = claim
 
@@ -1578,11 +1575,8 @@ func TestAuctionWorkerWritesNothingToTheJobOnceItsLeaseContextEnded(t *testing.T
 	h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 		if settles.Add(1) == 1 {
 			// While the grant is being settled the heartbeat runs, and
-			// storage refuses its write once.
-			h.store.mu.Lock()
-			h.store.failPutAt = h.store.putCount + 1
-			h.store.putErr = errors.New("storage unavailable")
-			h.store.mu.Unlock()
+			// storage refuses its writes.
+			failNextJobWrite(h, errors.New("storage unavailable"))
 			close(wake)
 			select {
 			case <-heartbeatFailed:

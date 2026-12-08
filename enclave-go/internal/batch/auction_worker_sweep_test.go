@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -318,23 +319,40 @@ func TestAuctionJobLeaseStopsWritingAfterGenerationLoss(t *testing.T) {
 	})
 }
 
-func seedAuctionGrantRecord(t *testing.T, h *workerHarness, batchID string, record auctionGrantRecord) {
+func seedAuctionGrantRecord(
+	t *testing.T,
+	h *workerHarness,
+	batchID string,
+	grant trustedrouter.AuctionClaimedGrant,
+	state string,
+	settle *auctionGrantSettleNumbers,
+) {
 	t.Helper()
-	encoded, err := json.Marshal(record)
+	encoded, err := json.Marshal(auctionGrantRecord{Grant: grant})
 	if err != nil {
 		t.Fatalf("marshal grant record: %v", err)
 	}
-	sealed, err := h.protector.Seal(t.Context(), batchID, auctionGrantKind(record.Grant.GrantID), encoded)
+	sealed, err := h.protector.Seal(t.Context(), batchID, auctionGrantKind(grant.GrantID), encoded)
 	if err != nil {
 		t.Fatalf("seal grant record: %v", err)
 	}
 	if _, err := h.store.inner.Put(
 		t.Context(),
-		auctionGrantRecordName(batchID, record.Grant.GrantID),
+		auctionGrantRecordName(batchID, grant.GrantID),
 		sealed,
 		PutCondition{Generation: 0},
 	); err != nil {
 		t.Fatalf("put grant record: %v", err)
+	}
+	if state == auctionGrantStateOpen || state == auctionGrantStateClosing || state == auctionGrantStateUnresolved {
+		markAuctionJob(t, h, batchID, func(aj *auctionJob) {
+			entry := auctionJobGrant{ID: grant.GrantID, State: state}
+			if settle != nil {
+				copied := *settle
+				entry.Settle = &copied
+			}
+			aj.Grants = append(append([]auctionJobGrant(nil), aj.Grants...), entry)
+		})
 	}
 }
 
@@ -368,10 +386,7 @@ func TestAuctionClaimLoopStopsOnEndedLeaseOrDeadline(t *testing.T) {
 			return deliveredOutcome(grant.Model)
 		}
 		h.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-			h.store.mu.Lock()
-			h.store.failPutAt = h.store.putCount + 1
-			h.store.putErr = errors.New("storage unavailable")
-			h.store.mu.Unlock()
+			failNextJobWrite(h, errors.New("storage unavailable"))
 			wakeOnce.Do(func() { close(wake) })
 			select {
 			case <-ctx.Done():
@@ -450,10 +465,7 @@ func TestAuctionClaimRecordingStopsWhenLeaseContextEnds(t *testing.T) {
 		if claims.Add(1) > 1 {
 			return &trustedrouter.AuctionGrantsClaimResult{}, nil
 		}
-		h.store.mu.Lock()
-		h.store.failPutAt = h.store.putCount + 1
-		h.store.putErr = errors.New("storage unavailable")
-		h.store.mu.Unlock()
+		failNextJobWrite(h, errors.New("storage unavailable"))
 		wakeOnce.Do(func() { close(wake) })
 		select {
 		case <-ctx.Done():
@@ -545,14 +557,14 @@ func TestAuctionClaimedGrantOrderIDCheck(t *testing.T) {
 	}
 }
 
-// When grants/claim returns a grant ID whose sealed record already exists,
-// settled and refused records are skipped without re-running items, while a
-// closing record is settled with its recorded numbers (continuing on success or
-// aborting with a retry on settlement failure).
+// Claimed grants already known to storage follow the job's list: unlisted
+// grants whose sealed object already exists are skipped with a log line, while
+// a closing grant listed in the job is settled with its recorded numbers
+// (continuing on success or aborting with a retry on settlement failure).
 func TestAuctionReclaimedExistingGrantRecords(t *testing.T) {
 	t.Parallel()
 
-	t.Run("settled_and_refused_records_are_skipped", func(t *testing.T) {
+	t.Run("known_unlisted_grants_are_skipped_with_log", func(t *testing.T) {
 		t.Parallel()
 		h := newWorkerHarness(t)
 		created := h.createPoolBatch(t, validPoolCreateBody())
@@ -560,21 +572,8 @@ func TestAuctionReclaimedExistingGrantRecords(t *testing.T) {
 
 		gSettled := routableClaimedGrant("grant_already_settled", orderID, 1)
 		gRefused := routableClaimedGrant("grant_already_refused", orderID, 1)
-		seedAuctionGrantRecord(t, h, created.ID, auctionGrantRecord{
-			Grant: gSettled,
-			State: auctionGrantStateSettled,
-			Settle: &auctionGrantSettleNumbers{
-				DeliveredQuantity: 0,
-			},
-			Outcome: &auctionGrantSettleOutcome{},
-		})
-		seedAuctionGrantRecord(t, h, created.ID, auctionGrantRecord{
-			Grant: gRefused,
-			State: auctionGrantStateRefused,
-			Settle: &auctionGrantSettleNumbers{
-				DeliveredQuantity: 0,
-			},
-		})
+		seedAuctionGrantRecord(t, h, created.ID, gSettled, auctionGrantStateDone, nil)
+		seedAuctionGrantRecord(t, h, created.ID, gRefused, auctionGrantStateDone, nil)
 
 		h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
 		var claims atomic.Int32
@@ -590,128 +589,65 @@ func TestAuctionReclaimedExistingGrantRecords(t *testing.T) {
 		runAuctionTickAndWait(t.Context(), h.service)
 
 		if len(h.grantExec.calls) != 0 {
-			t.Fatalf("ExecuteGranted calls = %d, want 0 for already settled/refused grants", len(h.grantExec.calls))
+			t.Fatalf("ExecuteGranted calls = %d, want 0 for already known unlisted grants", len(h.grantExec.calls))
 		}
 		if len(h.grants.settleReqs) != 0 {
 			t.Fatalf("settle calls = %d, want 0", len(h.grants.settleReqs))
 		}
+		if got := countLogLines(h, "batch.auction_grant_known "); got != 2 {
+			t.Fatalf("batch.auction_grant_known lines = %d, want 2; logs = %v", got, h.logLines())
+		}
 	})
 
-	t.Run("closing_record_settles_and_continues_to_next_grant", func(t *testing.T) {
+	t.Run("a_listed_grant_is_left_as_listed", func(t *testing.T) {
 		t.Parallel()
 		h := newWorkerHarness(t)
 		created := h.createPoolBatch(t, validPoolCreateBody())
 		orderID := created.Pool.OrderID
-
-		gClosing := routableClaimedGrant("grant_reclaimed_closing", orderID, 2)
-		gFresh := routableClaimedGrant("grant_reclaimed_fresh", orderID, 2)
-		wantNumbers := auctionGrantSettleNumbers{
-			DeliveredQuantity: 1,
-			InputTokens:       12,
-			CachedTokens:      3,
-			OutputTokens:      7,
-		}
-
-		h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
-		var claims atomic.Int32
-		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-			if claims.Add(1) > 1 {
-				return &trustedrouter.AuctionGrantsClaimResult{}, nil
-			}
-			// Seed the closing record after resumeAuctionGrantRecords has run so
-			// recordAndRunClaimedAuctionGrants encounters the existing record.
-			seedAuctionGrantRecord(t, h, created.ID, auctionGrantRecord{
-				Grant:  gClosing,
-				State:  auctionGrantStateClosing,
-				Settle: &wantNumbers,
-			})
-			return &trustedrouter.AuctionGrantsClaimResult{
-				Grants: []trustedrouter.AuctionClaimedGrant{gClosing, gFresh},
-			}, nil
-		}
+		gListed := routableClaimedGrant("grant_listed", orderID, 2)
+		gFresh := routableClaimedGrant("grant_fresh", orderID, 2)
+		seedAuctionGrantRecord(t, h, created.ID, gListed, auctionGrantStateClosing, &auctionGrantSettleNumbers{DeliveredQuantity: 1})
 		h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, g trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 			return deliveredOutcome(g.Model)
 		}
+		stored, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		aj, err := decodeAuctionJob(stored.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, ok, err := h.service.claimAuctionJob(t.Context(), stored, aj)
+		if err != nil || !ok {
+			t.Fatalf("claimAuctionJob = (%t, %v)", ok, err)
+		}
+		payload, err := h.service.openAuctionInput(t.Context(), aj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		states, pending, err := h.service.loadAuctionItemStatesAndPending(t.Context(), aj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaseCtx, cancelLease := context.WithCancel(t.Context())
+		defer cancelLease()
 
-		runAuctionTickAndWait(t.Context(), h.service)
-
-		if len(h.grants.settleReqs) != 2 {
-			t.Fatalf("settle calls = %d (%#v), want 2", len(h.grants.settleReqs), h.grants.settleReqs)
-		}
-		gotClosing := h.grants.settleReqs[0]
-		if gotClosing.GrantID != gClosing.GrantID ||
-			gotClosing.DeliveredQuantity != wantNumbers.DeliveredQuantity ||
-			gotClosing.InputTokens != wantNumbers.InputTokens ||
-			gotClosing.CachedTokens != wantNumbers.CachedTokens ||
-			gotClosing.OutputTokens != wantNumbers.OutputTokens {
-			t.Fatalf("first settle = %#v, want closing record numbers %#v", gotClosing, wantNumbers)
-		}
-		if h.grants.settleReqs[1].GrantID != gFresh.GrantID || h.grants.settleReqs[1].DeliveredQuantity != 2 {
-			t.Fatalf("second settle = %#v, want fresh grant with 2 delivered", h.grants.settleReqs[1])
-		}
-		if len(h.grantExec.calls) != 2 {
-			t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
-		}
-		for _, call := range h.grantExec.calls {
-			if call.grant.GrantID != gFresh.GrantID {
-				t.Fatalf("executed under grant %q, want only %q", call.grant.GrantID, gFresh.GrantID)
-			}
-		}
-		rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, gClosing.GrantID)
-		if err != nil || rec.record.State != auctionGrantStateSettled {
-			t.Fatalf("closing record after settle = (%#v, %v), want state settled", rec, err)
-		}
-	})
-
-	t.Run("closing_record_settle_failure_aborts_and_schedules_retry", func(t *testing.T) {
-		t.Parallel()
-		h := newWorkerHarness(t)
-		created := h.createPoolBatch(t, validPoolCreateBody())
-		orderID := created.Pool.OrderID
-
-		gClosing := routableClaimedGrant("grant_closing_fail", orderID, 2)
-		gFresh := routableClaimedGrant("grant_after_closing_fail", orderID, 2)
-
-		h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
-		var claims atomic.Int32
-		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-			if claims.Add(1) > 1 {
-				return &trustedrouter.AuctionGrantsClaimResult{}, nil
-			}
-			seedAuctionGrantRecord(t, h, created.ID, auctionGrantRecord{
-				Grant:  gClosing,
-				State:  auctionGrantStateClosing,
-				Settle: &auctionGrantSettleNumbers{DeliveredQuantity: 1, InputTokens: 5, OutputTokens: 5},
-			})
-			return &trustedrouter.AuctionGrantsClaimResult{
-				Grants: []trustedrouter.AuctionClaimedGrant{gClosing, gFresh},
-			}, nil
-		}
-		h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-			if req.GrantID == gClosing.GrantID {
-				return nil, errors.New("connection reset")
-			}
-			return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled"}, nil
+		if _, err := h.service.recordAndRunClaimedAuctionGrants(
+			leaseCtx, cancelLease, lease, aj, payload, states, &pending,
+			[]trustedrouter.AuctionClaimedGrant{gListed, gFresh}, h.clock.Now(),
+		); err != nil {
+			t.Fatalf("recordAndRunClaimedAuctionGrants: %v", err)
 		}
 
-		runAuctionTickAndWait(t.Context(), h.service)
-
-		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].GrantID != gClosing.GrantID {
-			t.Fatalf("settle calls = %#v, want only %q", h.grants.settleReqs, gClosing.GrantID)
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].GrantID != gFresh.GrantID || h.grants.settleReqs[0].DeliveredQuantity != 2 {
+			t.Fatalf("settle calls = %#v, want the fresh grant with 2 delivered", h.grants.settleReqs)
 		}
-		if len(h.grantExec.calls) != 0 {
-			t.Fatalf("ExecuteGranted calls = %d, want 0 after closing settle failure", len(h.grantExec.calls))
+		if state := auctionGrantState(t, h, created.ID, gListed.GrantID); state != auctionGrantStateClosing {
+			t.Fatalf("listed grant's state = %q, want it left as listed", state)
 		}
-		if _, exists := h.store.snapshotObjects()[auctionGrantRecordName(created.ID, gFresh.GrantID)]; exists {
-			t.Fatal("subsequent grant was recorded after closing grant settlement failed")
-		}
-		aj := readActiveAuctionJob(t, h, created.ID)
-		if aj.NextAttemptAt <= h.clock.Now().Unix() {
-			t.Fatalf("NextAttemptAt = %d, want scheduled retry after %d", aj.NextAttemptAt, h.clock.Now().Unix())
-		}
-		rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, gClosing.GrantID)
-		if err != nil || rec.record.State != auctionGrantStateClosing {
-			t.Fatalf("closing record state = (%#v, %v), want closing", rec, err)
+		if got := countLogLines(h, "batch.auction_grant_known "); got != 1 {
+			t.Fatalf("batch.auction_grant_known lines = %d, want 1; logs = %v", got, h.logLines())
 		}
 	})
 }
@@ -897,9 +833,8 @@ func TestAuctionClaimedGrantDoesNotSettleWhenLeaseContextEndsAfterRun(t *testing
 	if len(h.grants.settleReqs) != 0 {
 		t.Fatalf("settle calls = %d after lease context ended, want 0", len(h.grants.settleReqs))
 	}
-	rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, gUnroutable.GrantID)
-	if err != nil || rec.record.State != auctionGrantStateOpen {
-		t.Fatalf("grant record = (%#v, %v), want state open", rec, err)
+	if state := auctionGrantState(t, h, created.ID, gUnroutable.GrantID); state != auctionGrantStateOpen {
+		t.Fatalf("grant state = %q, want state open", state)
 	}
 }
 
@@ -1011,21 +946,21 @@ func TestAuctionRunGrantHonorsEndedLeaseAndOverdeliveredQuantity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rec, _, err := h.service.createAuctionGrantRecord(t.Context(), aj.ID, trustedrouter.AuctionClaimedGrant{
+		grant := trustedrouter.AuctionClaimedGrant{
 			GrantID:  "grant_canceled_entry",
 			OrderID:  aj.OrderID,
 			Quantity: 1,
 			Provider: "unlisted",
 			Model:    "example/unknown",
-		}, "")
-		if err != nil {
+		}
+		if _, err := h.service.createAuctionGrantRecord(t.Context(), aj.ID, grant); err != nil {
 			t.Fatal(err)
 		}
 
 		leaseCtx, cancelLease := context.WithCancel(t.Context())
 		cancelLease()
 
-		runErr := h.service.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, rec, nil)
+		runErr := h.service.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, grant, nil)
 		if !errors.Is(runErr, context.Canceled) {
 			t.Fatalf("runAuctionGrant err = %v, want context.Canceled", runErr)
 		}
@@ -1041,10 +976,11 @@ func TestAuctionRunGrantHonorsEndedLeaseAndOverdeliveredQuantity(t *testing.T) {
 		orderID := created.Pool.OrderID
 
 		for i, cid := range []string{"r-0", "r-1"} {
-			if _, _, err := h.service.storeAuctionItemCheckpoint(
-				t.Context(),
+			seedAuctionKeptItem(
+				t, h,
 				created.ID,
 				i,
+				"1-1",
 				Result{
 					ID:       resultID(created.ID, cid),
 					CustomID: cid,
@@ -1052,9 +988,7 @@ func TestAuctionRunGrantHonorsEndedLeaseAndOverdeliveredQuantity(t *testing.T) {
 				},
 				"grant_overdelivered",
 				auctionCappedTokens{Input: 5, Output: 5},
-			); err != nil {
-				t.Fatal(err)
-			}
+			)
 		}
 
 		h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
@@ -1108,7 +1042,7 @@ func TestAuctionGrantItemDoesNotWriteOrReportIfLeaseEndsBeforeHandlingOutcome(t 
 		if got := countLogLines(h, "batch.item_end "); got != 1 {
 			t.Fatalf("control: batch.item_end log lines = %d, want 1", got)
 		}
-		if _, exists := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; exists {
+		if hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0) {
 			t.Fatal("item 0 checkpoint was written after lease context ended")
 		}
 	})
@@ -1156,22 +1090,22 @@ func TestAuctionGrantItemDoesNotWriteOrReportIfLeaseEndsBeforeHandlingOutcome(t 
 
 // On checkpoint write errors during a grant run, runAuctionGrant stops starting
 // further items, preserves an item whose result checkpoint succeeded even if
-// its state summary write failed, reconciles ambiguous result writes against
-// storage, and returns a non-ambiguous fatal storage/seal error so the grant is
-// not settled prematurely.
+// its state summary write failed, leaves an unanswered result write pending so
+// the grant settles without it (even if it landed), and returns a fatal seal
+// error so the grant is not settled prematurely.
 func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 	t.Parallel()
 
 	t.Run("state_summary_write_failure_stops_grant_but_settles_checkpointed_item", func(t *testing.T) {
 		t.Parallel()
-		var targetStateName string
+		var targetStatePrefix string
 		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
 			opts.Concurrency = 1
 			baseStore := opts.Store
 			opts.Store = &hookPutObjectStore{
 				ObjectStore: baseStore,
 				onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
-					if targetStateName != "" && name == targetStateName {
+					if targetStatePrefix != "" && strings.HasPrefix(name, targetStatePrefix) {
 						return StoredObject{}, errors.New("state summary write failed")
 					}
 					return baseStore.Put(ctx, name, data, cond)
@@ -1180,7 +1114,7 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 		})
 
 		created := h.createPoolBatch(t, validPoolCreateBody())
-		targetStateName = auctionItemStateName(created.ID, 0)
+		targetStatePrefix = fmt.Sprintf("%s%s/states/%08d.", auctionArtifactPrefix, created.ID, 0)
 		orderID := created.Pool.OrderID
 		h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
 		h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_state_err", orderID, 2), nil)
@@ -1202,16 +1136,16 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("ambiguous_result_write_not_landed_leaves_item_open_and_settles_zero", func(t *testing.T) {
+	t.Run("unanswered_result_write_not_landed_leaves_item_open_and_settles_zero", func(t *testing.T) {
 		t.Parallel()
-		var targetResultName string
+		var targetResultPrefix string
 		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
 			opts.Concurrency = 1
 			baseStore := opts.Store
 			opts.Store = &hookPutObjectStore{
 				ObjectStore: baseStore,
 				onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
-					if targetResultName != "" && name == targetResultName {
+					if targetResultPrefix != "" && strings.HasPrefix(name, targetResultPrefix) {
 						return StoredObject{}, errors.New("write timed out before reaching storage")
 					}
 					return baseStore.Put(ctx, name, data, cond)
@@ -1220,7 +1154,7 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 		})
 
 		created := h.createPoolBatch(t, validPoolCreateBody())
-		targetResultName = auctionItemResultName(created.ID, 0)
+		targetResultPrefix = fmt.Sprintf("%s%s/items/%08d.", auctionArtifactPrefix, created.ID, 0)
 		orderID := created.Pool.OrderID
 		h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
 		h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_ambig_miss", orderID, 2), nil)
@@ -1236,23 +1170,24 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
 			t.Fatalf("settle calls = %#v, want 1 with delivered_quantity 0", h.grants.settleReqs)
 		}
-		if _, exists := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; exists {
+		if hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0) {
 			t.Fatal("item 0 unexpectedly exists in storage")
 		}
 	})
 
-	t.Run("ambiguous_result_write_that_landed_is_recovered_and_settled", func(t *testing.T) {
+	t.Run("unanswered_result_write_that_landed_is_not_counted_and_reruns", func(t *testing.T) {
 		t.Parallel()
-		var targetResultName string
+		var targetResultPrefix string
+		var failItem0 atomic.Bool
+		failItem0.Store(true)
 		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
 			opts.Concurrency = 1
 			baseStore := opts.Store
 			opts.Store = &hookPutObjectStore{
 				ObjectStore: baseStore,
 				onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
-					if targetResultName != "" && name == targetResultName {
-						// The first write lands; neither it nor any that
-						// repeats it is answered.
+					if failItem0.Load() && targetResultPrefix != "" && strings.HasPrefix(name, targetResultPrefix) {
+						// The first write lands; neither it nor any repeat is answered.
 						_, _ = baseStore.Put(ctx, name, data, cond)
 						return StoredObject{}, errors.New("connection reset after storage accepted write")
 					}
@@ -1262,12 +1197,17 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 		})
 
 		created := h.createPoolBatch(t, validPoolCreateBody())
-		targetResultName = auctionItemResultName(created.ID, 0)
+		targetResultPrefix = fmt.Sprintf("%s%s/items/%08d.", auctionArtifactPrefix, created.ID, 0)
 		orderID := created.Pool.OrderID
 		h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
-		h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_ambig_landed", orderID, 2), nil)
+		h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_unanswered_landed", orderID, 2), nil)
 		h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, g trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-			return deliveredOutcome(g.Model)
+			return http.StatusOK, "req-" + g.GrantID,
+				[]byte(fmt.Sprintf(`{"id":"chatcmpl-1","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%q}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, g.Model, g.GrantID)),
+				trustedrouter.AuctionGrantOutcome{
+					Authorized: true, Settled: true, ProviderAttempts: 1, ProviderAnswered: true,
+					Usage: trustedrouter.Usage{InputTokens: 10, OutputTokens: 5},
+				}, nil
 		}
 
 		runAuctionTickAndWait(t.Context(), h.service)
@@ -1275,11 +1215,25 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 		if len(h.grantExec.calls) != 1 {
 			t.Fatalf("ExecuteGranted calls = %d, want 1", len(h.grantExec.calls))
 		}
-		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 1 {
-			t.Fatalf("settle calls = %#v, want 1 with delivered_quantity 1", h.grants.settleReqs)
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle calls = %#v, want 1 with delivered_quantity 0", h.grants.settleReqs)
 		}
-		if _, hasState := h.store.snapshotObjects()[auctionItemStateName(created.ID, 0)]; !hasState {
-			t.Fatal("recovered item 0 did not write its state checkpoint")
+		if _, kept := keptAuctionItemResult(t, h, created.ID, 0); kept {
+			t.Fatal("unanswered item 0 was kept in the job")
+		}
+
+		// A later grant runs both items under a new run name and serves them.
+		failItem0.Store(false)
+		h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_rerun_ok", orderID, 2), nil)
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grants.settleReqs) != 2 || h.grants.settleReqs[1].GrantID != "grant_rerun_ok" || h.grants.settleReqs[1].DeliveredQuantity != 2 {
+			t.Fatalf("settle calls = %#v, want second grant settled with 2 delivered", h.grants.settleReqs)
+		}
+		got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if apiErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 ||
+			got.Results[0].Response.RequestID != "req-grant_rerun_ok" {
+			t.Fatalf("GET = %#v err=%#v, want completed with grant_rerun_ok results", got, apiErr)
 		}
 	})
 
@@ -1319,9 +1273,8 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 		if aj.NextAttemptAt <= h.clock.Now().Unix() {
 			t.Fatalf("NextAttemptAt = %d, want scheduled retry after %d", aj.NextAttemptAt, h.clock.Now().Unix())
 		}
-		rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, "grant_seal_err")
-		if err != nil || rec.record.State != auctionGrantStateOpen {
-			t.Fatalf("grant record = (%#v, %v), want state open", rec, err)
+		if state := auctionGrantState(t, h, created.ID, "grant_seal_err"); state != auctionGrantStateOpen {
+			t.Fatalf("grant state = %q, want state open", state)
 		}
 	})
 }
@@ -1506,7 +1459,7 @@ func TestAuctionExecuteGrantedItemLoggingAndClientErrorStatus(t *testing.T) {
 		if got := countLogLines(h, "batch.item_end "); got != 0 {
 			t.Fatalf("batch.item_end log lines = %d after lease context ended, want 0; logs = %v", got, h.logLines())
 		}
-		if _, exists := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; exists {
+		if hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0) {
 			t.Fatal("item 0 checkpoint must not be written after lease context ended")
 		}
 	})
@@ -1558,13 +1511,9 @@ func TestAuctionExecuteGrantedItemLoggingAndClientErrorStatus(t *testing.T) {
 			if !found {
 				t.Fatalf("missing batch.item_end log with %s; logs = %v", tc.wantLogFragment, h.logLines())
 			}
-			itemBytes, ok := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]
+			cp, ok := keptAuctionItemResult(t, h, created.ID, 0)
 			if !ok {
 				t.Fatal("item 0 checkpoint missing")
-			}
-			cp, err := h.service.openAuctionItemResult(t.Context(), created.ID, 0, itemBytes)
-			if err != nil {
-				t.Fatalf("openAuctionItemResult: %v", err)
 			}
 			if (cp.Result.Response != nil) != tc.wantHasResponse {
 				t.Fatalf("Result.Response != nil is %t, want %t", cp.Result.Response != nil, tc.wantHasResponse)
@@ -1622,13 +1571,9 @@ func TestAuctionExecuteGrantedItemLoggingAndClientErrorStatus(t *testing.T) {
 			if !found {
 				t.Fatalf("missing batch.item_end log with %s; logs = %v", tc.wantLogStatus, h.logLines())
 			}
-			itemBytes, ok := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]
+			cp, ok := keptAuctionItemResult(t, h, created.ID, 0)
 			if !ok {
 				t.Fatal("item 0 checkpoint missing")
-			}
-			cp, err := h.service.openAuctionItemResult(t.Context(), created.ID, 0, itemBytes)
-			if err != nil {
-				t.Fatalf("openAuctionItemResult: %v", err)
 			}
 			errMap, ok := cp.Result.Error.(map[string]any)
 			if !ok || errMap["message"] != tc.wantErrMessage {

@@ -17,64 +17,63 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
-// A result is kept only if the job's lease was still held, with its margin,
-// at the moment the request's run returned. The result's object is written
-// create-only and not under the job's generation, so storage would take it
-// from an instance that no longer owns the job: only the clock check stands
-// between such an instance and a result under a grant that another instance
-// may have settled without it.
-func TestAuctionWorkerKeepsNoResultThatIsReadyOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
+// A result that is ready counts only when storage accepts the job write that
+// keeps it: there is no clock check on the job lease for a ready result, so
+// an instance that still owns the job keeps it even past the lease margin,
+// while one whose job was taken by another instance has its write refused and
+// keeps nothing.
+func TestAuctionWorkerKeepsReadyResultOnlyWhenJobWriteSucceeds(t *testing.T) {
 	t.Parallel()
-	// The harness's job lease is two minutes and its heartbeat sleeps, so the
-	// lease is held for 100 s after it was last written.
 	for _, tc := range []struct {
 		name     string
-		delay    time.Duration
+		takeJob  bool
 		wantKept bool
 	}{
-		{"control: the result was ready while the job lease was held", 99 * time.Second, true},
-		{"the job lease was at its end when the result was ready", 100 * time.Second, false},
+		{"job still owned past lease margin: ready result is kept", false, true},
+		{"another instance took the job while request ran: ready result is not kept", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
-			created := h.createPoolBatch(t, validPoolCreateBody())
+			created := h.createPoolBatch(t, makeNItemPoolBody(1))
 			orderID := created.Pool.OrderID
 			h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
-			h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_ready_late", orderID, 2), nil)
+			h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_ready_job", orderID, 1), nil)
 			var runs atomic.Int32
 			h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-				// The time passes while the first request runs: after the
-				// last write of the job's lease, before the result is ready.
 				if runs.Add(1) == 1 {
-					h.clock.Advance(tc.delay)
+					if tc.takeJob {
+						markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+							aj.LeaseOwner = "other-worker"
+							aj.LeaseUntil = h.clock.Now().Add(5 * time.Minute).Unix()
+						})
+					} else {
+						// Past the 100 s margin on the 2 m job lease, but no
+						// other instance took the job: the job write succeeds.
+						h.clock.Advance(100 * time.Second)
+					}
 				}
 				return deliveredOutcome(grant.Model)
 			}
 
 			runAuctionTickAndWait(t.Context(), h.service)
 
-			_, stored := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]
-			discarded := countLogLines(h, "batch.auction_result_discarded ")
-			expired := countLogLines(h, "batch.auction_job_lease_expired ")
+			_, kept := keptAuctionItemResult(t, h, created.ID, 0)
 			if tc.wantKept {
-				if !stored || discarded != 0 || expired != 0 || runs.Load() != 2 ||
-					len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
-					t.Fatalf("stored=%t discarded lines=%d expiry lines=%d runs=%d settle requests=%#v, want both requests kept and settled",
-						stored, discarded, expired, runs.Load(), h.grants.settleReqs)
+				if !kept || runs.Load() != 1 || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 1 {
+					t.Fatalf("kept=%t runs=%d settle requests=%#v, want the request kept and settled",
+						kept, runs.Load(), h.grants.settleReqs)
 				}
 				return
 			}
-			if stored || discarded != 1 || expired != 1 {
-				t.Fatalf("stored=%t discarded lines=%d expiry lines=%d, want the result discarded with one line of each", stored, discarded, expired)
+			if kept || runs.Load() != 1 || len(h.grants.settleReqs) != 0 {
+				t.Fatalf("kept=%t runs=%d settle requests=%#v, want nothing kept and no settlement",
+					kept, runs.Load(), h.grants.settleReqs)
 			}
-			if runs.Load() != 1 || len(h.grants.settleReqs) != 0 {
-				t.Fatalf("runs=%d settle requests=%#v, want no further request and no settlement by this instance", runs.Load(), h.grants.settleReqs)
-			}
-			// The instance wrote nothing more to the job.
 			aj := readActiveAuctionJob(t, h, created.ID)
-			if aj.LeaseOwner != "pool-worker-1" || aj.NextAttemptAt != 0 || aj.RequestCounts.Completed != 0 {
-				t.Fatalf("job owner=%q next attempt=%d completed=%d, want the job as it was before the request", aj.LeaseOwner, aj.NextAttemptAt, aj.RequestCounts.Completed)
+			if aj.LeaseOwner != "other-worker" || aj.RequestCounts.Completed != 0 || len(aj.KeptResults) != 0 {
+				t.Fatalf("job owner=%q completed=%d kept=%#v, want the other worker's job untouched",
+					aj.LeaseOwner, aj.RequestCounts.Completed, aj.KeptResults)
 			}
 		})
 	}
@@ -131,17 +130,13 @@ func TestAuctionWorkerStaleInstanceKeepsNoResultAfterAnotherInstanceSettledTheGr
 	if firstRuns.Load() != 1 || len(one.grants.settleReqs) != 0 {
 		t.Fatalf("the first instance ran %d requests and sent %d settlements, want one run and no settlement", firstRuns.Load(), len(one.grants.settleReqs))
 	}
-	objects := one.store.snapshotObjects()
 	for index := range 2 {
-		if _, stored := objects[auctionItemResultName(created.ID, index)]; stored {
-			t.Fatalf("a result for request %d is stored under a grant that was settled with nothing delivered", index)
+		if _, kept := keptAuctionItemResult(t, one, created.ID, index); kept {
+			t.Fatalf("a result for request %d is kept under a grant that was settled with nothing delivered", index)
 		}
 	}
-	if got := countLogLines(one, "batch.auction_result_discarded "); got != 1 {
-		t.Fatalf("discarded lines of the first instance = %d, want 1", got)
-	}
 
-	// A later grant: the request whose result was discarded is still open and
+	// A later grant: the request whose result was not kept is still open and
 	// runs under it with the other one.
 	one.clock.Advance(time.Minute)
 	two.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_later", order.OrderID, 2), nil)
@@ -155,16 +150,9 @@ func TestAuctionWorkerStaleInstanceKeepsNoResultAfterAnotherInstanceSettledTheGr
 		t.Fatalf("settle requests = %#v (first instance: %d), want the later grant settled with both requests and nothing else", settles, len(one.grants.settleReqs))
 	}
 	for index := range 2 {
-		stored, err := one.store.inner.Get(t.Context(), auctionItemResultName(created.ID, index))
-		if err != nil {
-			t.Fatalf("result of request %d: %v", index, err)
-		}
-		checkpoint, err := two.service.openAuctionItemResult(t.Context(), created.ID, index, stored.Data)
-		if err != nil {
-			t.Fatalf("result of request %d: %v", index, err)
-		}
-		if checkpoint.GrantID != "grant_later" {
-			t.Fatalf("request %d is stored under grant %q, want the later grant", index, checkpoint.GrantID)
+		checkpoint, kept := keptAuctionItemResult(t, one, created.ID, index)
+		if !kept || checkpoint.GrantID != "grant_later" {
+			t.Fatalf("request %d kept=%t under grant %q, want the later grant", index, kept, checkpoint.GrantID)
 		}
 	}
 	// The buyer is charged what the settlements charged: once per request.
@@ -333,64 +321,99 @@ func TestAuctionWorkerAScanThatCouldNotStartIsDueAgainAtTheNextTick(t *testing.T
 	}
 }
 
-// Every poll reads the ready list from its head and at most
-// auctionReadyMaxPages pages of it, whatever the poll before it read.
-func TestAuctionWorkerReadsTheReadyListFromItsHeadOnEveryPoll(t *testing.T) {
+// A tick reads the ready list page by page to its end (past 10,000 orders),
+// returns to the head once the end is reached, and on an error enters quiet
+// while keeping its place.
+func TestAuctionWorkerReadsTheReadyListToItsEnd(t *testing.T) {
 	t.Parallel()
-	h := newWorkerHarness(t)
-	perPoll := auctionReadyLimit * auctionReadyMaxPages
-	if perPoll != 10_000 {
-		t.Fatalf("a poll reads at most %d orders; the design text says 10,000", perPoll)
+	h := newWorkerHarness(t, func(o *Options, a *AuctionOptions) {
+		o.JobWorkers = auctionReadyLimit + 1
+		a.ScanInterval = 24 * time.Hour
+	})
+	h.service.auctionWorker.lastScan = h.clock.Now()
+	var seenMu sync.Mutex
+	seen := map[string]struct{}{}
+	h.service.store = &recordingActiveReadStore{
+		ObjectStore: h.service.store,
+		onGet: func(name string) {
+			seenMu.Lock()
+			seen[name] = struct{}{}
+			seenMu.Unlock()
+		},
 	}
-	orders := readyOrdersForTest(perPoll + 1)
+	const totalOrders = 10_001
+	orders := readyOrdersForTest(totalOrders)
 	var after []string
 	fail := false
 	list := readyListForTest(orders)
 	h.grants.readyFn = func(ctx context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		if req.AfterOrderID != "" {
+			h.service.waitAuctionWorkerIdle()
+		}
 		after = append(after, req.AfterOrderID)
 		if fail {
 			return nil, errors.New("connection reset")
 		}
 		return list(ctx, req)
 	}
+	pages := (totalOrders + auctionReadyLimit - 1) / auctionReadyLimit
 	var wantAfter []string
-	for page := range auctionReadyMaxPages {
+	for page := range pages {
 		last := ""
 		if page > 0 {
 			last = orders[page*auctionReadyLimit-1].OrderID
 		}
 		wantAfter = append(wantAfter, last)
 	}
-	for poll := range 3 {
+	for tick := range 2 {
 		after = nil
-		got, err := h.service.listAuctionReadyOrders(t.Context())
-		if err != nil || !slices.Equal(got, orders[:perPoll]) {
-			t.Fatalf("poll %d: %d orders, err %v, want the first %d", poll, len(got), err, perPoll)
+		clear(seen)
+		if wait := runAuctionTickAndWait(t.Context(), h.service); wait != h.service.auction.LivePollInterval {
+			t.Fatalf("tick %d: wait = %v, want live interval", tick, wait)
+		}
+		if len(seen) != totalOrders {
+			t.Fatalf("tick %d: reached %d orders, want %d", tick, len(seen), totalOrders)
 		}
 		if !slices.Equal(after, wantAfter) {
-			t.Fatalf("poll %d asked after %q, want %q", poll, after, wantAfter)
+			t.Fatalf("tick %d asked after %q, want %q", tick, after, wantAfter)
 		}
 	}
 	fail = true
-	if _, err := h.service.listAuctionReadyOrders(t.Context()); err == nil {
-		t.Fatal("control: the failing poll returned no error")
+	if wait := runAuctionTickAndWait(t.Context(), h.service); wait != h.service.auction.QuietPollInterval {
+		t.Fatalf("control: the failing tick returned wait %v, want quiet interval", wait)
 	}
 	fail, after = false, nil
-	if _, err := h.service.listAuctionReadyOrders(t.Context()); err != nil || !slices.Equal(after, wantAfter) {
-		t.Fatalf("the poll after a failed one: err %v, asked after %q, want %q", err, after, wantAfter)
+	if wait := runAuctionTickAndWait(t.Context(), h.service); wait != h.service.auction.LivePollInterval || !slices.Equal(after, wantAfter) {
+		t.Fatalf("the tick after a failed one: wait %v, asked after %q, want %q", wait, after, wantAfter)
 	}
 }
 
-// With one worker and more ready orders than a poll reads, the orders of the
-// list's head still take turns: the second one is not kept from starting by
-// the place the last pass stopped at.
+// recordingActiveReadStore records each active job read and fails it so
+// the worker goroutine exits promptly without caching the batch as unknown.
+type recordingActiveReadStore struct {
+	ObjectStore
+	onGet func(name string)
+}
+
+func (s *recordingActiveReadStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if strings.HasPrefix(name, auctionActivePrefix) {
+		if s.onGet != nil {
+			s.onGet(name)
+		}
+		return StoredObject{}, errors.New("temporary read failure")
+	}
+	return s.ObjectStore.Get(ctx, name)
+}
+
+// With one worker and a long ready list, the orders take turns across ticks
+// without starting from the head each time.
 func TestAuctionReadyOrdersTakeTurnsWhenTheListIsLongerThanAPoll(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, func(o *Options, a *AuctionOptions) { o.JobWorkers = 1; a.ScanInterval = 24 * time.Hour })
 	st := &blockingActiveReadStore{ObjectStore: h.service.store, started: make(chan string, 1), release: make(chan struct{})}
 	h.service.store = st
 	h.service.auctionWorker.lastScan = h.clock.Now()
-	orders := readyOrdersForTest(auctionReadyLimit*auctionReadyMaxPages + 1)
+	orders := readyOrdersForTest(10_001)
 	h.grants.readyFn = readyListForTest(orders)
 	var started, want []string
 	for i := range 8 {
@@ -408,6 +431,9 @@ func TestAuctionReadyOrdersTakeTurnsWhenTheListIsLongerThanAPoll(t *testing.T) {
 	}
 	if !slices.Equal(started, want) {
 		t.Fatalf("jobs started = %q, want %q", started, want)
+	}
+	if got := len(h.grants.readyReqs); got != 8 {
+		t.Fatalf("orders/ready calls = %d, want 8 (one per tick)", got)
 	}
 }
 
@@ -452,53 +478,44 @@ func readyListForTest(orders []trustedrouter.AuctionReadyOrder) func(context.Con
 }
 
 // A grant taken up again whose renewal is refused for good is closed and
-// settled, but not once the job's lease is at its end: another instance may
-// hold the job by then and be running requests under that grant.
-func TestAuctionResumeLeavesARefusedGrantOpenAtTheJobLeasesEnd(t *testing.T) {
+// settled only while this instance still owns the job: if another instance
+// took the job in between, storage refuses the closing write on the job and
+// the grant stays open with no settlement sent.
+func TestAuctionResumeLeavesARefusedGrantOpenWhenTheJobIsLost(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		// Grants in all, of which the last one's renewal is refused, and how
-		// long each renewal takes. The job's lease of two minutes is at its
-		// end after 100 seconds. Every renewal is inside one call's limit of
-		// 10 seconds, but for the last rows'.
-		grants     int
-		renewal    time.Duration
+		name       string
 		deadline   bool
+		takeJob    bool
 		wantClosed bool
 	}{
-		{"control: ready order, the lease still held", 11, 9 * time.Second, false, true},
-		{"control: deadline, the lease still held", 11, 9 * time.Second, true, true},
-		{"ready order, the lease at its end", 12, 9 * time.Second, false, false},
-		{"deadline, the lease at its end", 12, 9 * time.Second, true, false},
-		{"ready order, one slow renewal", 1, 100 * time.Second, false, false},
-		{"deadline, one slow renewal", 1, 100 * time.Second, true, false},
+		{"control: ready order, job still owned", false, false, true},
+		{"control: deadline, job still owned", true, false, true},
+		{"ready order, job taken during renewal", false, true, false},
+		{"deadline, job taken during renewal", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newWorkerHarness(t)
-			created := h.createPoolBatch(t, makeNItemPoolBody(tc.grants))
+			created := h.createPoolBatch(t, makeNItemPoolBody(2))
 			h.grantExec.fn = func(context.Context, string, string, []byte, string, trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 				return http.StatusServiceUnavailable, "", nil, trustedrouter.AuctionGrantOutcome{}, nil
 			}
-			refused := ""
-			for i := range tc.grants {
-				refused = fmt.Sprintf("grant_%02d", i)
-				if _, _, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, routableClaimedGrant(refused, created.Pool.OrderID, 1), ""); err != nil {
-					t.Fatal(err)
-				}
-			}
+			const refused = "grant_refused"
+			seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant(refused, created.Pool.OrderID, 1), auctionGrantStateOpen, nil)
 			if tc.deadline {
 				markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
 			}
 			refusals := 0
 			h.grants.renewFn = func(_ context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
-				h.clock.Advance(tc.renewal)
-				if req.GrantID == refused {
-					refusals++
-					return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusConflict, Type: "grant_expired"}
+				if tc.takeJob {
+					markAuctionJob(t, h, created.ID, func(job *auctionJob) {
+						job.LeaseOwner = "other-worker"
+						job.LeaseUntil = h.clock.Now().Add(5 * time.Minute).Unix()
+					})
 				}
-				return &trustedrouter.AuctionGrantRenewResult{}, nil
+				refusals++
+				return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusConflict, Type: "grant_expired"}
 			}
 
 			h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
@@ -507,15 +524,15 @@ func TestAuctionResumeLeavesARefusedGrantOpenAtTheJobLeasesEnd(t *testing.T) {
 				t.Fatalf("control: refused renewals = %d, want 1", refusals)
 			}
 			settled := slices.ContainsFunc(h.grants.settleReqs, func(req trustedrouter.AuctionGrantSettleRequest) bool { return req.GrantID == refused })
-			state := auctionGrantRecordState(t, h, created.ID, refused)
+			state := auctionGrantState(t, h, created.ID, refused)
 			if tc.wantClosed {
-				if !settled || state != auctionGrantStateSettled {
-					t.Fatalf("control: record state = %q, settle requests = %#v, want %q settled", state, h.grants.settleReqs, refused)
+				if !settled || state != auctionGrantStateDone {
+					t.Fatalf("control: grant state = %q, settle requests = %#v, want %q done", state, h.grants.settleReqs, refused)
 				}
 				return
 			}
-			if len(h.grants.settleReqs) != 0 || state != auctionGrantStateOpen || countLogLines(h, "batch.auction_job_lease_expired ") != 1 {
-				t.Fatalf("record state = %q, settle requests = %#v, want %q left open and nothing settled", state, h.grants.settleReqs, refused)
+			if len(h.grants.settleReqs) != 0 || state != auctionGrantStateOpen {
+				t.Fatalf("grant state = %q, settle requests = %#v, want %q left open and nothing settled", state, h.grants.settleReqs, refused)
 			}
 			if len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
 				t.Fatalf("requests run = %d granted and %d at the spot price, want none", len(h.grantExec.calls), len(h.ordExec.calls))
@@ -524,78 +541,56 @@ func TestAuctionResumeLeavesARefusedGrantOpenAtTheJobLeasesEnd(t *testing.T) {
 	}
 }
 
-// Taking an open grant up is a write of its record, which keeps whoever wrote
-// the record before from closing the grant. So it is not made once the job's
-// lease is at its end: the instance that holds the job by then would be the
-// one kept from closing.
-func TestAuctionWorkerTakesNoOpenGrantUpAtTheJobLeasesEnd(t *testing.T) {
+// Taking the job is what takes up open grants: resuming an open grant writes
+// nothing to its sealed object (neither on the ready-order path nor at the
+// deadline).
+func TestAuctionWorkerResumeWritesNothingToTheSealedGrantObject(t *testing.T) {
 	t.Parallel()
-	for _, path := range []string{"ready order", "deadline", "claim"} {
-		for _, tc := range []struct {
-			name   string
-			delay  time.Duration
-			wantUp bool
-		}{
-			{"control: the job lease held", 99 * time.Second, true},
-			{"the job lease at its end", 100 * time.Second, false},
-		} {
-			t.Run(path+", "+tc.name, func(t *testing.T) {
-				t.Parallel()
-				h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
-				created := h.createPoolBatch(t, validPoolCreateBody())
-				grant := routableClaimedGrant("grant_taken_up", created.Pool.OrderID, 2)
-				var written int64
-				write := func() {
-					rec, _, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, grant, "")
-					if err != nil {
-						t.Errorf("control: the record: %v", err)
-						return
-					}
-					written = rec.generation
+	for _, path := range []string{"ready order", "deadline"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+			created := h.createPoolBatch(t, validPoolCreateBody())
+			grant := routableClaimedGrant("grant_resumed_immutable", created.Pool.OrderID, 2)
+			seedAuctionGrantRecord(t, h, created.ID, grant, auctionGrantStateOpen, nil)
+			beforeObj, err := h.store.inner.Get(t.Context(), auctionGrantRecordName(created.ID, grant.GrantID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path == "deadline" {
+				markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+				h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+					return &trustedrouter.AuctionOrderStatusResult{OrderID: req.OrderID, Status: "expired"}, nil
 				}
-				if path == "claim" {
-					// The other run of the job writes its record while this
-					// one's claim of the same grant is on its way.
-					claim := claimOnceFn(grant, nil)
-					h.grants.claimFn = func(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-						if written == 0 {
-							write()
-							h.clock.Advance(tc.delay)
-						}
-						return claim(ctx, req)
-					}
-				} else {
-					write()
-					h.grants.renewFn = func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
-						h.clock.Advance(tc.delay)
-						return &trustedrouter.AuctionGrantRenewResult{}, nil
-					}
-				}
-				if path == "deadline" {
-					markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
-				}
+			}
 
-				h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
+			h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
 
-				rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, "grant_taken_up")
-				if err != nil || written == 0 {
-					t.Fatalf("control: record = %#v err = %v, first written as generation %d", rec, err, written)
-				}
-				if up := rec.generation != written; up != tc.wantUp {
-					t.Fatalf("record generation = %d, first written as %d, want taken up = %v", rec.generation, written, tc.wantUp)
-				}
-			})
-		}
+			afterObj, err := h.store.inner.Get(t.Context(), auctionGrantRecordName(created.ID, grant.GrantID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if afterObj.Generation != beforeObj.Generation || !bytes.Equal(afterObj.Data, beforeObj.Data) {
+				t.Fatalf("sealed grant object changed: gen %d -> %d", beforeObj.Generation, afterObj.Generation)
+			}
+			if len(h.grants.renewReqs) != 1 || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
+				t.Fatalf("renewals=%d settles=%#v, want 1 renewal and 1 settle with 2 delivered", len(h.grants.renewReqs), h.grants.settleReqs)
+			}
+		})
 	}
 }
 
 // A request does not run at the spot price while storage cannot say whether
-// its result is there. The job is let go with a retry, and the request runs
-// once storage answers.
+// the active job still belongs to this lease. The job is let go with a retry,
+// and the requests run once storage answers.
 func TestAuctionSpotFallbackWaitsForStorageToAnswer(t *testing.T) {
 	t.Parallel()
-	for _, call := range []string{"list", "get", "none (control)"} {
-		t.Run(call, func(t *testing.T) {
+	for _, failList := range []bool{false, true} {
+		name := "none (control)"
+		if failList {
+			name = "list"
+		}
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
 			created := h.createPoolBatch(t, validPoolCreateBody())
@@ -604,19 +599,19 @@ func TestAuctionSpotFallbackWaitsForStorageToAnswer(t *testing.T) {
 			h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
 				return &trustedrouter.AuctionOrderStatusResult{OrderID: req.OrderID, Status: "expired"}, nil
 			}
-			st := &failingItemReadStore{ObjectStore: h.service.store, name: auctionItemResultName(created.ID, 0), call: call}
+			st := &failingJobListStore{ObjectStore: h.service.store, name: auctionActiveJobName(created.ID), fail: failList}
 			h.service.store = st
 
 			h.service.processAuctionReadyOrder(t.Context(), order)
 
-			if call == "none (control)" {
+			if !failList {
 				if st.failed.Load() != 0 || len(h.ordExec.calls) != 2 {
-					t.Fatalf("control: failed reads = %d, requests at the spot price = %d, want 0 and 2", st.failed.Load(), len(h.ordExec.calls))
+					t.Fatalf("control: failed lists = %d, requests at the spot price = %d, want 0 and 2", st.failed.Load(), len(h.ordExec.calls))
 				}
 				return
 			}
 			if st.failed.Load() != 1 || len(h.ordExec.calls) != 0 {
-				t.Fatalf("failed reads = %d, requests at the spot price = %#v, want one and none", st.failed.Load(), h.ordExec.calls)
+				t.Fatalf("failed lists = %d, requests at the spot price = %#v, want one and none", st.failed.Load(), h.ordExec.calls)
 			}
 			if aj := readActiveAuctionJob(t, h, created.ID); aj.LeaseOwner != "" || aj.NextAttemptAt == 0 {
 				t.Fatalf("job owner=%q next attempt=%d, want the job let go with a retry", aj.LeaseOwner, aj.NextAttemptAt)
@@ -632,77 +627,78 @@ func TestAuctionSpotFallbackWaitsForStorageToAnswer(t *testing.T) {
 	}
 }
 
-// failingItemReadStore fails one of the two reads that look for one request's
-// result before it runs at the spot price: the listing of exactly that name,
-// or the read of an object the listing names.
-type failingItemReadStore struct {
+// failingJobListStore fails the single-object List of the active job before a
+// spot request starts.
+type failingJobListStore struct {
 	ObjectStore
 	name   string
-	call   string
+	fail   bool
 	failed atomic.Int32
 }
 
-func (s *failingItemReadStore) List(ctx context.Context, prefix string, limit int, pageToken string) ([]ObjectMeta, string, error) {
-	if prefix == s.name {
-		switch s.call {
-		case "list":
-			s.failed.Add(1)
-			return nil, "", errors.New("temporary listing failure")
-		case "get":
-			return []ObjectMeta{{Name: s.name}}, "", nil
-		}
+func (s *failingJobListStore) List(ctx context.Context, prefix string, limit int, pageToken string) ([]ObjectMeta, string, error) {
+	if s.fail && prefix == s.name {
+		s.failed.Add(1)
+		return nil, "", errors.New("temporary listing failure")
 	}
 	return s.ObjectStore.List(ctx, prefix, limit, pageToken)
 }
 
-func (s *failingItemReadStore) Get(ctx context.Context, name string) (StoredObject, error) {
-	if name == s.name && s.call == "get" {
-		s.failed.Add(1)
-		return StoredObject{}, errors.New("temporary read failure")
-	}
-	return s.ObjectStore.Get(ctx, name)
-}
-
-// The charges of a batch's settled grants are added up without wrapping.
-func TestAuctionBatchChargesOfSettledGrantsDoNotWrap(t *testing.T) {
+// The charges of a batch's settled grants are added up without wrapping, and a
+// negative one counts as zero.
+func TestAuctionBatchChargesOfSettledGrantsAreAddedUp(t *testing.T) {
 	t.Parallel()
-	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
-	created := h.createPoolBatch(t, validPoolCreateBody())
-	orderID := created.Pool.OrderID
-	h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
-	var claims atomic.Int32
-	h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-		if claims.Add(1) > 1 {
-			return &trustedrouter.AuctionGrantsClaimResult{}, nil
-		}
-		return &trustedrouter.AuctionGrantsClaimResult{Grants: []trustedrouter.AuctionClaimedGrant{
-			routableClaimedGrant("grant_cost_a", orderID, 1),
-			routableClaimedGrant("grant_cost_b", orderID, 1),
-		}}, nil
-	}
-	h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-		return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: math.MaxInt64}, nil
-	}
-	h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-		return deliveredOutcome(grant.Model)
-	}
+	for name, tc := range map[string]struct{ a, b, want int64 }{
+		"the largest value": {math.MaxInt64, math.MaxInt64, math.MaxInt64},
+		"a negative charge": {300, -100, 300},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+			created := h.createPoolBatch(t, validPoolCreateBody())
+			orderID := created.Pool.OrderID
+			h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
+			var claims atomic.Int32
+			h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+				if claims.Add(1) > 1 {
+					return &trustedrouter.AuctionGrantsClaimResult{}, nil
+				}
+				return &trustedrouter.AuctionGrantsClaimResult{Grants: []trustedrouter.AuctionClaimedGrant{
+					routableClaimedGrant("grant_cost_a", orderID, 1),
+					routableClaimedGrant("grant_cost_b", orderID, 1),
+				}}, nil
+			}
+			h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				charged := tc.a
+				if req.GrantID == "grant_cost_b" {
+					charged = tc.b
+				}
+				return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: charged}, nil
+			}
+			h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return deliveredOutcome(grant.Model)
+			}
 
-	runAuctionTickAndWait(t.Context(), h.service)
+			runAuctionTickAndWait(t.Context(), h.service)
 
-	if len(h.grants.settleReqs) != 2 {
-		t.Fatalf("control: settle requests = %#v, want one for each of the two grants", h.grants.settleReqs)
-	}
-	got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
-	// The stored job keeps the cost in dollars.
-	if want := float64(math.MaxInt64) / 1_000_000; apiErr != nil || got.Status != StatusCompleted || got.Usage == nil || got.Usage.Cost != want {
-		t.Fatalf("batch = %#v err = %#v, want completed with the cost at the largest value", got, apiErr)
+			if len(h.grants.settleReqs) != 2 {
+				t.Fatalf("control: settle requests = %#v, want one for each of the two grants", h.grants.settleReqs)
+			}
+			got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+			// The stored job keeps the cost in dollars.
+			if want := float64(tc.want) / 1_000_000; apiErr != nil || got.Status != StatusCompleted || got.Usage == nil || got.Usage.Cost != want {
+				t.Fatalf("batch = %#v err = %#v, want completed with the cost %v", got, apiErr, want)
+			}
+		})
 	}
 }
 
 // The same for every kind of result that is a request's last word, not only
 // a delivered answer: a refusal the gateway made, a run stopped at its time
-// limit after the provider began to answer, a refusal by the provider.
-func TestAuctionWorkerKeepsNoFinalResultOfAnyKindOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
+// limit after the provider began to answer, a refusal by the provider. Once
+// another instance has taken the job, or the grant's lease is at its end, none
+// of them is kept or settled.
+func TestAuctionWorkerKeepsNoFinalResultOfAnyKindOnceTheJobOrGrantIsLost(t *testing.T) {
 	t.Parallel()
 	refusal := []byte(`{"error":{"message":"bad request","type":"invalid_request_error"}}`)
 	kinds := []struct {
@@ -728,11 +724,13 @@ func TestAuctionWorkerKeepsNoFinalResultOfAnyKindOnceTheJobLeaseIsAtItsEnd(t *te
 	for _, kind := range kinds {
 		for _, tc := range []struct {
 			name     string
-			delay    time.Duration
+			takeJob  bool
+			endGrant bool
 			wantKept bool
 		}{
-			{"control: ready while the job lease was held", 99 * time.Second, true},
-			{"ready when the job lease was at its end", 100 * time.Second, false},
+			{"control: job still owned", false, false, true},
+			{"job taken by another instance", true, false, false},
+			{"the grant's lease at its end", false, true, false},
 		} {
 			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -745,13 +743,21 @@ func TestAuctionWorkerKeepsNoFinalResultOfAnyKindOnceTheJobLeaseIsAtItsEnd(t *te
 				}
 				created := h.createPoolBatch(t, validPoolCreateBody())
 				orderID := created.Pool.OrderID
-				h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_final_late", orderID, 2), nil)
+				h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_final_lost", orderID, 2), nil)
 				var runs atomic.Int32
 				h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 					if runs.Add(1) > 1 {
 						return deliveredOutcome(grant.Model)
 					}
-					h.clock.Advance(tc.delay)
+					if tc.takeJob {
+						markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+							aj.LeaseOwner = "other-worker"
+							aj.LeaseUntil = h.clock.Now().Add(5 * time.Minute).Unix()
+						})
+					}
+					if tc.endGrant {
+						h.clock.Advance(defaultAuctionGrantLeaseSeconds*time.Second - auctionGrantLeaseGiveUpMargin)
+					}
 					if kind.timeout {
 						itemCtx.Load().Expire()
 					}
@@ -760,64 +766,59 @@ func TestAuctionWorkerKeepsNoFinalResultOfAnyKindOnceTheJobLeaseIsAtItsEnd(t *te
 
 				h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: orderID, BatchID: created.ID})
 
-				_, stored := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]
-				discarded := countLogLines(h, "batch.auction_result_discarded ")
-				if stored != tc.wantKept {
-					t.Fatalf("the first request's result is stored = %t, want %t", stored, tc.wantKept)
+				_, kept0 := keptAuctionItemResult(t, h, created.ID, 0)
+				_, kept1 := keptAuctionItemResult(t, h, created.ID, 1)
+				if kept0 != tc.wantKept {
+					t.Fatalf("the first request's result is kept = %t, want %t", kept0, tc.wantKept)
 				}
 				if tc.wantKept {
-					if discarded != 0 || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
-						t.Fatalf("control: discarded lines = %d, settle requests = %#v, want both requests counted", discarded, h.grants.settleReqs)
+					if !kept1 || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
+						t.Fatalf("control: kept1=%t settle requests = %#v, want both requests counted", kept1, h.grants.settleReqs)
 					}
 					return
 				}
-				if discarded != 1 || runs.Load() != 1 || len(h.grants.settleReqs) != 0 {
-					t.Fatalf("discarded lines = %d, runs = %d, settle requests = %#v, want one discarded result and nothing more from this instance",
-						discarded, runs.Load(), h.grants.settleReqs)
+				if tc.endGrant {
+					if kept1 || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+						t.Fatalf("kept1=%t settle requests = %#v, want nothing kept and the grant settled with nothing", kept1, h.grants.settleReqs)
+					}
+					return
+				}
+				if kept1 || len(h.grants.settleReqs) != 0 {
+					t.Fatalf("kept1=%t settle requests = %#v, want nothing kept and no settlement from this instance", kept1, h.grants.settleReqs)
 				}
 			})
 		}
 	}
 }
 
-func auctionGrantRecordState(t *testing.T, h *workerHarness, batchID, grantID string) string {
-	t.Helper()
-	rec, err := h.service.getAuctionGrantRecord(t.Context(), batchID, grantID)
-	if err != nil {
-		t.Fatalf("grant record %q: %v", grantID, err)
-	}
-	return rec.record.State
-}
-
-// A grant is not closed by an instance whose job lease is at its end as it
-// last wrote it. Another instance may hold the job, have resumed the grant
-// and be running requests under it, and what this instance counted would
-// settle the grant short of them. The record stays open for that instance.
-func TestAuctionWorkerClosesNoGrantOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
+// A grant is closed by writing the job under this lease's generation: once
+// another instance has taken the job, storage refuses the closing write, the
+// grant stays open in the job, and no settlement is sent.
+func TestAuctionWorkerClosesNoGrantOnceTheJobIsLost(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		path       string
-		delay      time.Duration
+		takeJob    bool
 		wantClosed bool
 	}{
-		{"control: claimed, the job lease was held when the grant's run ended", "claim", 99 * time.Second, true},
-		{"claimed, the job lease was at its end when the grant's run ended", "claim", 100 * time.Second, false},
-		{"control: resumed, the job lease was held", "resume", 99 * time.Second, true},
-		{"resumed, the job lease was at its end", "resume", 100 * time.Second, false},
-		{"control: resumed at the deadline, the job lease was held", "deadline", 99 * time.Second, true},
-		{"resumed at the deadline, the job lease was at its end", "deadline", 100 * time.Second, false},
+		{"control: claimed, job still owned", "claim", false, true},
+		{"claimed, job taken before grant closes", "claim", true, false},
+		{"control: resumed, job still owned", "resume", false, true},
+		{"resumed, job taken before grant closes", "resume", true, false},
+		{"control: resumed at the deadline, job still owned", "deadline", false, true},
+		{"resumed at the deadline, job taken before grant closes", "deadline", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
 			created := h.createPoolBatch(t, validPoolCreateBody())
 			orderID := created.Pool.OrderID
-			grant := routableClaimedGrant("grant_close_late", orderID, 2)
+			grant := routableClaimedGrant("grant_close_lost", orderID, 2)
 			if tc.path == "claim" {
 				h.grants.claimFn = claimOnceFn(grant, nil)
-			} else if _, _, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, grant, ""); err != nil {
-				t.Fatal(err)
+			} else {
+				seedAuctionGrantRecord(t, h, created.ID, grant, auctionGrantStateOpen, nil)
 			}
 			if tc.path == "deadline" {
 				markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
@@ -827,7 +828,12 @@ func TestAuctionWorkerClosesNoGrantOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
 			// request stays open, nothing is stored, and the grant's run ends.
 			h.grantExec.fn = func(context.Context, string, string, []byte, string, trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 				runs.Add(1)
-				h.clock.Advance(tc.delay)
+				if tc.takeJob {
+					markAuctionJob(t, h, created.ID, func(job *auctionJob) {
+						job.LeaseOwner = "other-worker"
+						job.LeaseUntil = h.clock.Now().Add(5 * time.Minute).Unix()
+					})
+				}
 				return http.StatusServiceUnavailable, "", nil, trustedrouter.AuctionGrantOutcome{}, nil
 			}
 
@@ -836,34 +842,33 @@ func TestAuctionWorkerClosesNoGrantOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
 			if runs.Load() != 1 {
 				t.Fatalf("control: runs = %d, want the one that ended the grant's run", runs.Load())
 			}
-			state := auctionGrantRecordState(t, h, created.ID, "grant_close_late")
-			expired := countLogLines(h, "batch.auction_job_lease_expired ")
+			state := auctionGrantState(t, h, created.ID, "grant_close_lost")
 			if tc.wantClosed {
-				if state != auctionGrantStateSettled || expired != 0 || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
-					t.Fatalf("control: record state = %q, expiry lines = %d, settle requests = %#v, want the grant settled with nothing delivered",
-						state, expired, h.grants.settleReqs)
+				if state != auctionGrantStateDone || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+					t.Fatalf("control: grant state = %q, settle requests = %#v, want the grant done with nothing delivered",
+						state, h.grants.settleReqs)
 				}
 				return
 			}
-			if state != auctionGrantStateOpen || expired != 1 || len(h.grants.settleReqs) != 0 {
-				t.Fatalf("record state = %q, expiry lines = %d, settle requests = %#v, want the record left open and no settlement",
-					state, expired, h.grants.settleReqs)
+			if state != auctionGrantStateOpen || len(h.grants.settleReqs) != 0 {
+				t.Fatalf("grant state = %q, settle requests = %#v, want the grant left open and no settlement",
+					state, h.grants.settleReqs)
 			}
 			aj := readActiveAuctionJob(t, h, created.ID)
-			if aj.LeaseOwner != "pool-worker-1" || aj.NextAttemptAt != 0 {
-				t.Fatalf("job owner=%q next attempt=%d: the job was written to after its lease was at its end", aj.LeaseOwner, aj.NextAttemptAt)
+			if aj.LeaseOwner != "other-worker" || aj.NextAttemptAt != 0 {
+				t.Fatalf("job owner=%q next attempt=%d: the other worker's job was overwritten", aj.LeaseOwner, aj.NextAttemptAt)
 			}
 		})
 	}
 }
 
-// Taking an open grant up is a write of its record, and a grant is closed
-// under the record's generation. So whatever the clocks say, an instance
-// that held the grant before cannot close it with what it counted while the
-// instance that took it up runs requests under it. Here the second
-// instance's clock is ahead of the first one's: the first one still sees its
-// job lease as held and tries to close the grant.
-func TestAuctionWorkerTakingAnOpenGrantUpFencesItsEarlierHolder(t *testing.T) {
+// Taking the job bumps its generation, and a grant is closed under that
+// generation. So whatever the clocks say, an instance that held the grant
+// before cannot close it with what it counted while the instance that took
+// the job runs requests under it. Here the second instance's clock is ahead
+// of the first one's: the first one still sees its job lease as held and
+// tries to close the grant.
+func TestAuctionWorkerTakingTheJobFencesItsEarlierHolder(t *testing.T) {
 	t.Parallel()
 	one := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
 	two := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
@@ -926,8 +931,8 @@ func TestAuctionWorkerTakingAnOpenGrantUpFencesItsEarlierHolder(t *testing.T) {
 	if got := one.grants.settleReqs; len(got) != 0 {
 		t.Fatalf("the first instance settled the grant with %#v while the second one was running a request under it", got)
 	}
-	if state := auctionGrantRecordState(t, one, created.ID, "grant_shared"); state != auctionGrantStateOpen {
-		t.Fatalf("record state = %q while the second instance runs under the grant, want open", state)
+	if state := auctionGrantState(t, one, created.ID, "grant_shared"); state != auctionGrantStateOpen {
+		t.Fatalf("grant state = %q while the second instance runs under the grant, want open", state)
 	}
 
 	close(releaseSecond)
@@ -944,46 +949,29 @@ func TestAuctionWorkerTakingAnOpenGrantUpFencesItsEarlierHolder(t *testing.T) {
 	}
 }
 
-// The same when the record of a grant that the claim returns is already
-// there and open: another run of this job wrote it and may still be going
-// on. It is taken up with a write before anything runs under it.
-func TestAuctionWorkerTakesUpAnOpenGrantRecordFoundAtTheClaimWithAWrite(t *testing.T) {
+// A claimed grant that is not listed in the job but whose sealed object
+// already exists is skipped with one log line: it was dealt with before, or
+// its listing did not land, and it ends by itself at the control plane.
+func TestAuctionWorkerSkipsAClaimedGrantWhoseSealedObjectExistsUnlisted(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
 	created := h.createPoolBatch(t, validPoolCreateBody())
 	orderID := created.Pool.OrderID
-	grant := routableClaimedGrant("grant_found", orderID, 2)
-	var other atomic.Pointer[storedAuctionGrantRecord]
-	h.grants.claimFn = claimOnceFn(grant, func() {
-		upstream, _ := h.service.auction.Route(grant.Provider, grant.Model)
-		rec, existing, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, grant, upstream)
-		if err != nil || existing {
-			t.Errorf("control: the other run's record: existing=%t err=%v", existing, err)
-			return
-		}
-		other.Store(rec)
-	})
-	var runs atomic.Int32
-	var otherCloseErr atomic.Pointer[error]
-	h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, g trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-		if runs.Add(1) == 1 {
-			// The other run closes the grant with what it counted: nothing.
-			_, err := h.service.closeAndSettleAuctionGrant(t.Context(), readActiveAuctionJob(t, h, created.ID), nil, other.Load())
-			otherCloseErr.Store(&err)
-		}
-		return deliveredOutcome(g.Model)
-	}
+	grant := routableClaimedGrant("grant_known_unlisted", orderID, 2)
+	seedAuctionGrantRecord(t, h, created.ID, grant, auctionGrantStateDone, nil)
+	h.grants.claimFn = claimOnceFn(grant, nil)
 
 	h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: orderID, BatchID: created.ID})
 
-	if other.Load() == nil || otherCloseErr.Load() == nil {
-		t.Fatal("control: the other run's record was not written or its close was not tried")
+	if len(h.grantExec.calls) != 0 || len(h.grants.settleReqs) != 0 {
+		t.Fatalf("runs = %d, settles = %#v, want none", len(h.grantExec.calls), h.grants.settleReqs)
 	}
-	if err := *otherCloseErr.Load(); !errors.Is(err, ErrPrecondition) {
-		t.Fatalf("the other run's close of the grant: %v, want storage to refuse it", err)
+	wantLog := fmt.Sprintf("batch.auction_grant_known id=%q order_id=%q grant_id=%q", created.ID, orderID, grant.GrantID)
+	if got := countLogLines(h, wantLog); got != 1 {
+		t.Fatalf("lines %q = %d, want 1; logs = %v", wantLog, got, h.logLines())
 	}
-	if got := h.grants.settleReqs; len(got) != 1 || got[0].GrantID != "grant_found" || got[0].DeliveredQuantity != 2 {
-		t.Fatalf("settle requests = %#v, want the grant settled once with both requests", got)
+	if state := auctionGrantState(t, h, created.ID, grant.GrantID); state != auctionGrantStateDone {
+		t.Fatalf("grant state = %q, want %q", state, auctionGrantStateDone)
 	}
 }
 
@@ -1057,10 +1045,7 @@ func newHeartbeatFailureHarness(t *testing.T) (*workerHarness, func()) {
 	}
 	return h, func() {
 		failOnce.Do(func() {
-			h.store.mu.Lock()
-			h.store.failPutAt = h.store.putCount + 1
-			h.store.putErr = errors.New("storage unavailable")
-			h.store.mu.Unlock()
+			failNextJobWrite(h, errors.New("storage unavailable"))
 			close(wake)
 			select {
 			case <-failed:
@@ -1184,13 +1169,9 @@ func TestAuctionWorkerSpotFallbackRunsNoRequestWhoseResultIsStored(t *testing.T)
 			if got := len(two.ordExec.calls); got != 1 {
 				t.Fatalf("control: the second instance's spot requests = %d, want the one for request 1", got)
 			}
-			stored, err := one.store.inner.Get(t.Context(), auctionItemResultName(created.ID, 0))
-			if err != nil {
-				t.Fatalf("control: result of request 0: %v", err)
-			}
-			checkpoint, err := two.service.openAuctionItemResult(t.Context(), created.ID, 0, stored.Data)
-			if err != nil || checkpoint.GrantID != "grant_taken" {
-				t.Fatalf("control: request 0 is stored under grant %q (err %v), want the second instance's grant", checkpoint.GrantID, err)
+			checkpoint, kept := keptAuctionItemResult(t, one, created.ID, 0)
+			if !kept || checkpoint.GrantID != "grant_taken" {
+				t.Fatalf("control: request 0 kept=%t under grant %q, want the second instance's grant", kept, checkpoint.GrantID)
 			}
 			if firstClaims.Load() != 1 {
 				t.Fatalf("control: the first instance's claims = %d, want the one that was in flight", firstClaims.Load())
@@ -1211,11 +1192,11 @@ func TestAuctionWorkerSpotFallbackRunsNoRequestWhoseResultIsStored(t *testing.T)
 	}
 }
 
-// The other direction: a granted run whose result storage refuses, because a
-// result for the request is already there (a run at the spot price stored
-// it first), is not counted in what the grant is settled for. The stored
-// result is the request's result, and it names no grant.
-func TestAuctionWorkerGrantedResultThatStorageRefusesIsNotSettledUnderTheGrant(t *testing.T) {
+// The other direction: when another writer keeps a spot result for request 0
+// in the job while a granted run is executing request 0, the granted run's job
+// write is refused by storage, so request 0 is neither counted nor settled
+// under the grant and the kept spot result stands.
+func TestAuctionWorkerGrantedResultRefusedByJobIsNotSettledUnderTheGrant(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
 	created := h.createPoolBatch(t, validPoolCreateBody())
@@ -1224,36 +1205,29 @@ func TestAuctionWorkerGrantedResultThatStorageRefusesIsNotSettledUnderTheGrant(t
 	var runs atomic.Int32
 	h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 		if runs.Add(1) == 1 {
-			// While request 0 runs under the grant, a run at the spot price
-			// stores its result.
+			// While request 0 runs under the grant, another writer keeps a
+			// spot result for request 0 in the active job.
 			spot := Result{
 				ID:       resultID(created.ID, "secret-custom-0"),
 				CustomID: "secret-custom-0",
 				Response: &ResultResponse{StatusCode: http.StatusOK, RequestID: "req-spot", Body: map[string]any{"id": "chatcmpl-spot"}},
 			}
-			if _, _, err := h.service.storeAuctionItemCheckpoint(t.Context(), created.ID, 0, spot, "", auctionCappedTokens{}); err != nil {
-				t.Errorf("control: the spot run's result: %v", err)
-			}
+			seedAuctionKeptItem(t, h, created.ID, 0, "99-1", spot, "", auctionCappedTokens{})
 		}
 		return deliveredOutcome(grant.Model)
 	}
 
 	h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: orderID, BatchID: created.ID})
 
-	if runs.Load() != 2 {
-		t.Fatalf("control: runs = %d, want both requests run under the grant", runs.Load())
+	if len(h.grants.settleReqs) != 0 {
+		t.Fatalf("settle requests = %#v, want none after job was lost", h.grants.settleReqs)
 	}
-	if got := h.grants.settleReqs; len(got) != 1 || got[0].GrantID != "grant_refused_write" || got[0].DeliveredQuantity != 1 ||
-		got[0].InputTokens != 10 || got[0].OutputTokens != 5 {
-		t.Fatalf("settle requests = %#v, want the grant settled for request 1 alone", got)
+	checkpoint, kept := keptAuctionItemResult(t, h, created.ID, 0)
+	if !kept || checkpoint.GrantID != "" || checkpoint.Result.Response == nil || checkpoint.Result.Response.RequestID != "req-spot" {
+		t.Fatalf("request 0's kept result = (%#v, kept=%t), want the spot run's, naming no grant", checkpoint, kept)
 	}
-	stored, err := h.store.inner.Get(t.Context(), auctionItemResultName(created.ID, 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkpoint, err := h.service.openAuctionItemResult(t.Context(), created.ID, 0, stored.Data)
-	if err != nil || checkpoint.GrantID != "" || checkpoint.Result.Response == nil || checkpoint.Result.Response.RequestID != "req-spot" {
-		t.Fatalf("request 0's stored result = %#v (err %v), want the spot run's, naming no grant", checkpoint, err)
+	if _, kept1 := keptAuctionItemResult(t, h, created.ID, 1); kept1 {
+		t.Fatal("request 1 was kept after job was lost")
 	}
 }
 
@@ -1371,45 +1345,64 @@ func TestAuctionDeadlineWaitsWhileWorkOfTheOrderIsUnderAGrant(t *testing.T) {
 	}
 }
 
-// A result that storage holds when a request's turn at the spot price comes
-// is the request's result for the instance that holds the job, too: the
-// request is not run, and the batch is finished with the stored result
-// counted. Here another run stored request 0's result under a grant while
-// this instance was claiming at the deadline.
-func TestAuctionWorkerSpotFallbackTakesAStoredResultAsTheRequests(t *testing.T) {
+// An unkept result object in storage does not count for the spot fallback:
+// while the job still belongs to this lease, spot runs every pending request
+// and serves its own results, and once another writer owns the job, spot runs
+// nothing.
+func TestAuctionWorkerSpotFallbackIgnoresUnkeptResultAndChecksJobOwnership(t *testing.T) {
 	t.Parallel()
-	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
-	created := h.createPoolBatch(t, validPoolCreateBody())
-	markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
-	h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
-		return &trustedrouter.AuctionOrderStatusResult{OrderID: req.OrderID, Status: "expired"}, nil
-	}
-	h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-		other := Result{
-			ID:       resultID(created.ID, "secret-custom-0"),
-			CustomID: "secret-custom-0",
-			Response: &ResultResponse{StatusCode: http.StatusOK, RequestID: "req-other", Body: map[string]any{"id": "chatcmpl-other"}},
-		}
-		if _, _, err := h.service.storeAuctionItemCheckpoint(t.Context(), created.ID, 0, other, "grant_other", auctionCappedTokens{Input: 7, Output: 3}); err != nil {
-			t.Errorf("control: the other run's result: %v", err)
-		}
-		return &trustedrouter.AuctionGrantsClaimResult{}, nil
-	}
+	for _, tc := range []struct {
+		name        string
+		takeJob     bool
+		wantSpotRun int
+	}{
+		{"unkept object on disk while job still owned: spot runs both and serves its own", false, 2},
+		{"job taken before spot starts: spot runs nothing", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+			created := h.createPoolBatch(t, validPoolCreateBody())
+			markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+			h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				return &trustedrouter.AuctionOrderStatusResult{OrderID: req.OrderID, Status: "expired"}, nil
+			}
+			h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+				other := Result{
+					ID:       resultID(created.ID, "secret-custom-0"),
+					CustomID: "secret-custom-0",
+					Response: &ResultResponse{StatusCode: http.StatusOK, RequestID: "req-unkept", Body: map[string]any{"id": "chatcmpl-unkept"}},
+				}
+				if _, err := h.service.storeAuctionItemCheckpoint(t.Context(), created.ID, 0, "99-1", other, "grant_other", auctionCappedTokens{Input: 7, Output: 3}); err != nil {
+					t.Errorf("control: unkept result: %v", err)
+				}
+				if tc.takeJob {
+					markAuctionJob(t, h, created.ID, func(job *auctionJob) {
+						job.LeaseOwner = "other-worker"
+						job.LeaseUntil = h.clock.Now().Add(5 * time.Minute).Unix()
+					})
+				}
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
 
-	h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
+			h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
 
-	if got := len(h.ordExec.calls); got != 1 || h.ordExec.calls[0].idempotencyKey != "tr-batch:"+created.ID+":1" {
-		t.Fatalf("requests at the spot price = %#v, want request 1 alone", h.ordExec.calls)
-	}
-	want := fmt.Sprintf("batch.auction_spot_skipped id=%q order_id=%q index=0", created.ID, created.Pool.OrderID)
-	if got := countLogLines(h, want); got != 1 {
-		t.Fatalf("lines %q = %d, want 1", want, got)
-	}
-	got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
-	if apiErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 || got.RequestCounts.Completed != 2 || got.RequestCounts.Failed != 0 {
-		t.Fatalf("batch = %#v err = %#v, want completed with both requests counted as completed", got, apiErr)
-	}
-	if got.Results[0].Response == nil || got.Results[0].Response.RequestID != "req-other" {
-		t.Fatalf("request 0's result = %#v, want the stored one", got.Results[0])
+			if got := len(h.ordExec.calls); got != tc.wantSpotRun {
+				t.Fatalf("requests at the spot price = %d, want %d", got, tc.wantSpotRun)
+			}
+			if tc.takeJob {
+				if _, kept := keptAuctionItemResult(t, h, created.ID, 0); kept {
+					t.Fatal("request 0 was kept after job ownership was lost")
+				}
+				return
+			}
+			got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+			if apiErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 || got.RequestCounts.Completed != 2 || got.RequestCounts.Failed != 0 {
+				t.Fatalf("batch = %#v err = %#v, want completed with both requests", got, apiErr)
+			}
+			if got.Results[0].Response == nil || got.Results[0].Response.RequestID != "req-spot" {
+				t.Fatalf("request 0's result = %#v, want the spot run's result (not the unkept object)", got.Results[0])
+			}
+		})
 	}
 }

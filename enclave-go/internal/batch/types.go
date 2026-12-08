@@ -130,12 +130,13 @@ type PreparedBatch struct {
 	Batch     Batch
 	ResultSet bool
 
-	service *Service
-	batchID string
-	auction bool
-	present []bool
-	next    int
-	legacy  []Result
+	service     *Service
+	batchID     string
+	auction     bool
+	present     []bool
+	auctionRuns []string
+	next        int
+	legacy      []Result
 }
 
 // Next returns the next persisted result in request order.
@@ -151,6 +152,26 @@ func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
 		p.next++
 		return result, true, nil
 	}
+	if len(p.auctionRuns) > 0 {
+		for p.next < len(p.auctionRuns) {
+			index := p.next
+			p.next++
+			run := p.auctionRuns[index]
+			if run == "" {
+				continue
+			}
+			stored, err := p.service.store.Get(ctx, auctionItemResultName(p.batchID, index, run))
+			if err != nil {
+				return Result{}, false, err
+			}
+			result, err := p.service.openItemResult(ctx, p.batchID, index, stored.Data)
+			if err != nil {
+				return Result{}, false, err
+			}
+			return result, true, nil
+		}
+		return Result{}, false, nil
+	}
 	for p.next < len(p.present) {
 		index := p.next
 		p.next++
@@ -159,7 +180,7 @@ func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
 		}
 		name := itemResultName(p.batchID, index)
 		if p.auction {
-			name = auctionItemResultName(p.batchID, index)
+			name = auctionOldItemResultName(p.batchID, index)
 		}
 		stored, err := p.service.store.Get(ctx, name)
 		if err != nil {

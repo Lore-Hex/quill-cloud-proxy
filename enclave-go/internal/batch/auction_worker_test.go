@@ -350,6 +350,128 @@ func runAuctionTickAndWait(ctx context.Context, svc *Service) time.Duration {
 	return wait
 }
 
+const auctionGrantStateDone = "done"
+
+// storedAuctionItemResults returns every stored result object for (batchID, index)
+// under any run name (and the old unnamed form).
+func storedAuctionItemResults(objs map[string][]byte, batchID string, index int) map[string][]byte {
+	prefix := fmt.Sprintf("%s%s/items/%08d.", auctionArtifactPrefix, batchID, index)
+	var out map[string][]byte
+	for name, data := range objs {
+		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".enc") {
+			if out == nil {
+				out = make(map[string][]byte)
+			}
+			out[name] = data
+		}
+	}
+	return out
+}
+
+func hasStoredAuctionItemResult(objs map[string][]byte, batchID string, index int) bool {
+	return len(storedAuctionItemResults(objs, batchID, index)) > 0
+}
+
+// readAuctionJob reads and decodes the active or terminal job object for batchID.
+func readAuctionJob(t *testing.T, h *workerHarness, batchID string) auctionJob {
+	t.Helper()
+	stored, err := h.store.inner.Get(t.Context(), auctionActiveJobName(batchID))
+	if errors.Is(err, ErrNotFound) {
+		stored, err = h.store.inner.Get(t.Context(), auctionTerminalJobName(batchID))
+	}
+	if err != nil {
+		t.Fatalf("read auction job %s: %v", batchID, err)
+	}
+	aj, err := decodeAuctionJob(stored.Data)
+	if err != nil {
+		t.Fatalf("decode auction job %s: %v", batchID, err)
+	}
+	return aj
+}
+
+// keptAuctionItemResult returns the checkpoint kept by the active or finished
+// job for request index, or false when the job keeps no result for it.
+func keptAuctionItemResult(t *testing.T, h *workerHarness, batchID string, index int) (auctionItemCheckpoint, bool) {
+	t.Helper()
+	aj := readAuctionJob(t, h, batchID)
+	runs, err := decodeAuctionKeptResults(aj.KeptResults, aj.RequestCounts.Total)
+	if err != nil {
+		t.Fatalf("decodeAuctionKeptResults(%s): %v", batchID, err)
+	}
+	if index < 0 || index >= len(runs) || runs[index] == "" {
+		return auctionItemCheckpoint{}, false
+	}
+	stored, err := h.store.inner.Get(t.Context(), auctionItemResultName(batchID, index, runs[index]))
+	if err != nil {
+		t.Fatalf("get kept result %s[%d] run %q: %v", batchID, index, runs[index], err)
+	}
+	cp, err := h.service.openAuctionItemResult(t.Context(), batchID, index, stored.Data)
+	if err != nil {
+		t.Fatalf("open kept result %s[%d] run %q: %v", batchID, index, runs[index], err)
+	}
+	return cp, true
+}
+
+// auctionGrantState returns the state of grantID as listed in the active or
+// finished job: open, closing, unresolved, or done.
+func auctionGrantState(t *testing.T, h *workerHarness, batchID, grantID string) string {
+	t.Helper()
+	aj := readAuctionJob(t, h, batchID)
+	if entry, ok := findAuctionJobGrant(aj.Grants, grantID); ok {
+		return entry.State
+	}
+	return auctionGrantStateDone
+}
+
+// seedAuctionKeptItem writes a result and state checkpoint under run and lists
+// it as kept in the active job.
+func seedAuctionKeptItem(
+	t *testing.T,
+	h *workerHarness,
+	batchID string,
+	index int,
+	run string,
+	result Result,
+	grantID string,
+	capped auctionCappedTokens,
+) {
+	t.Helper()
+	st, err := h.service.storeAuctionItemCheckpoint(t.Context(), batchID, index, run, result, grantID, capped)
+	if err != nil {
+		t.Fatalf("seedAuctionKeptItem(%d): %v", index, err)
+	}
+	markAuctionJob(t, h, batchID, func(aj *auctionJob) {
+		runs, decErr := decodeAuctionKeptResults(aj.KeptResults, aj.RequestCounts.Total)
+		if decErr != nil {
+			t.Fatalf("decodeAuctionKeptResults: %v", decErr)
+		}
+		wasKept := runs[index] != ""
+		runs[index] = run
+		states := make([]auctionItemState, aj.RequestCounts.Total)
+		for i, r := range runs {
+			if r != "" {
+				states[i] = auctionItemState{finished: true, run: r}
+			}
+		}
+		aj.KeptResults = encodeAuctionKeptResults(states)
+		if !wasKept {
+			if st.failed {
+				aj.RequestCounts.Failed++
+			} else {
+				aj.RequestCounts.Completed++
+			}
+		}
+	})
+}
+
+func failNextJobWrite(h *workerHarness, err error) {
+	h.store.mu.Lock()
+	h.store.failPutAt = h.store.putCount + 1
+	h.store.failPutEnd = h.store.putCount + 1 + auctionWriteRepeats
+	h.store.putErr = err
+	h.store.mu.Unlock()
+}
+
 // manualDeadlineContext lets T8 trigger context.DeadlineExceeded deterministically
 // without wall-clock timers or sleeping.
 type manualDeadlineContext struct {
@@ -1085,12 +1207,12 @@ func TestAuctionWorkerT6ProviderFailedOverloadAndStopGrant(t *testing.T) {
 			if h.grants.settleReqs[0].DeliveredQuantity != 1 || h.grants.settleReqs[0].InputTokens != 12 || h.grants.settleReqs[0].OutputTokens != 8 {
 				t.Fatalf("settle req = %#v, want delivered=1 in=12 out=8", h.grants.settleReqs[0])
 			}
-			// Item 1 and 2 must remain uncheckpointed.
+			// Item 0 must be kept; item 1 and 2 must remain uncheckpointed.
 			objs := h.store.snapshotObjects()
-			if _, ok := objs[auctionItemResultName(created.ID, 0)]; !ok {
+			if _, ok := keptAuctionItemResult(t, h, created.ID, 0); !ok {
 				t.Fatalf("item 0 checkpoint missing")
 			}
-			if _, ok := objs[auctionItemResultName(created.ID, 1)]; ok {
+			if hasStoredAuctionItemResult(objs, created.ID, 1) {
 				t.Fatalf("failed-provider item 1 must not be checkpointed")
 			}
 			if _, ok := objs[auctionTerminalJobName(created.ID)]; ok {
@@ -1318,7 +1440,7 @@ func TestAuctionWorkerT8ItemDeadlineAnsweredVsUnanswered(t *testing.T) {
 		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
 			t.Fatalf("settle reqs = %#v, want delivered=0", h.grants.settleReqs)
 		}
-		if _, ok := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; ok {
+		if hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0) {
 			t.Fatalf("unanswered timeout must leave item pending")
 		}
 	})
@@ -1415,7 +1537,7 @@ func TestAuctionWorkerT9GatewayRefusal(t *testing.T) {
 		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
 			t.Fatalf("settle reqs = %#v, want delivered=0", h.grants.settleReqs)
 		}
-		if _, ok := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; ok {
+		if hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0) {
 			t.Fatalf("item 0 must remain pending")
 		}
 	})
@@ -1433,37 +1555,28 @@ func TestAuctionWorkerT10CrashAndResume(t *testing.T) {
 		orderID := created.Pool.OrderID
 
 		for i, cid := range []string{"secret-custom-0", "secret-custom-1"} {
-			_, _, err := h.service.storeAuctionItemCheckpoint(
-				t.Context(), created.ID, i,
+			seedAuctionKeptItem(
+				t, h, created.ID, i, "1-1",
 				Result{ID: resultID(created.ID, cid), CustomID: cid, Response: &ResultResponse{StatusCode: 200, RequestID: "r", Body: map[string]any{"ok": i}}},
 				"grant_closing_1",
 				auctionCappedTokens{Input: 100, Cached: 1, Output: 50},
 			)
-			if err != nil {
-				t.Fatal(err)
-			}
 		}
-		// Seed a closing grant record with DISTINCT recorded numbers to prove
+		// Seed a closing grant entry with DISTINCT recorded numbers to prove
 		// settlement uses the recorded numbers verbatim without recomputing.
-		closingRec := auctionGrantRecord{
-			Grant: trustedrouter.AuctionClaimedGrant{
+		seedAuctionGrantRecord(t, h, created.ID,
+			trustedrouter.AuctionClaimedGrant{
 				GrantID: "grant_closing_1", OrderID: orderID, Quantity: 2,
 				Model: "moonshotai/kimi-k3", Provider: "chutes",
 			},
-			UpstreamModel: "moonshotai/Kimi-K3-TEE",
-			State:         auctionGrantStateClosing,
-			Settle: &auctionGrantSettleNumbers{
+			auctionGrantStateClosing,
+			&auctionGrantSettleNumbers{
 				DeliveredQuantity: 2,
 				InputTokens:       77,
 				CachedTokens:      13,
 				OutputTokens:      41,
 			},
-		}
-		rawRec, _ := json.Marshal(closingRec)
-		sealedRec, _ := h.protector.Seal(t.Context(), created.ID, auctionGrantKind("grant_closing_1"), rawRec)
-		if _, err := h.store.inner.Put(t.Context(), auctionGrantRecordName(created.ID, "grant_closing_1"), sealedRec, PutCondition{Generation: 0}); err != nil {
-			t.Fatal(err)
-		}
+		)
 
 		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 			return &trustedrouter.AuctionOrdersReadyResult{
@@ -1499,22 +1612,16 @@ func TestAuctionWorkerT10CrashAndResume(t *testing.T) {
 		orderID := created.Pool.OrderID
 
 		// Item 0 already durably delivered under grant_open_1; item 1 pending.
-		_, _, err := h.service.storeAuctionItemCheckpoint(
-			t.Context(), created.ID, 0,
+		seedAuctionKeptItem(
+			t, h, created.ID, 0, "1-1",
 			Result{ID: resultID(created.ID, "secret-custom-0"), CustomID: "secret-custom-0", Response: &ResultResponse{StatusCode: 200, RequestID: "r0", Body: map[string]any{"ok": 0}}},
 			"grant_open_1",
 			auctionCappedTokens{Input: 11, Cached: 2, Output: 19},
 		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _, err = h.service.createAuctionGrantRecord(t.Context(), created.ID, trustedrouter.AuctionClaimedGrant{
+		seedAuctionGrantRecord(t, h, created.ID, trustedrouter.AuctionClaimedGrant{
 			GrantID: "grant_open_1", OrderID: orderID, Quantity: 2,
 			Model: "moonshotai/kimi-k3", Provider: "chutes",
-		}, "moonshotai/Kimi-K3-TEE")
-		if err != nil {
-			t.Fatal(err)
-		}
+		}, auctionGrantStateOpen, nil)
 
 		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 			return &trustedrouter.AuctionOrdersReadyResult{
@@ -1548,22 +1655,16 @@ func TestAuctionWorkerT10CrashAndResume(t *testing.T) {
 		created := h.createPoolBatch(t, validPoolCreateBody())
 		orderID := created.Pool.OrderID
 
-		_, _, err := h.service.storeAuctionItemCheckpoint(
-			t.Context(), created.ID, 0,
+		seedAuctionKeptItem(
+			t, h, created.ID, 0, "1-1",
 			Result{ID: resultID(created.ID, "secret-custom-0"), CustomID: "secret-custom-0", Response: &ResultResponse{StatusCode: 200, RequestID: "r0", Body: map[string]any{"ok": 0}}},
 			"grant_open_refused",
 			auctionCappedTokens{Input: 15, Cached: 3, Output: 22},
 		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _, err = h.service.createAuctionGrantRecord(t.Context(), created.ID, trustedrouter.AuctionClaimedGrant{
+		seedAuctionGrantRecord(t, h, created.ID, trustedrouter.AuctionClaimedGrant{
 			GrantID: "grant_open_refused", OrderID: orderID, Quantity: 2,
 			Model: "moonshotai/kimi-k3", Provider: "chutes",
-		}, "moonshotai/Kimi-K3-TEE")
-		if err != nil {
-			t.Fatal(err)
-		}
+		}, auctionGrantStateOpen, nil)
 
 		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 			return &trustedrouter.AuctionOrdersReadyResult{
@@ -1620,17 +1721,20 @@ func TestAuctionWorkerT11ClosingWrittenBeforeSettleAndRepeatedByFreshService(t *
 	var firstSettleReq trustedrouter.AuctionGrantSettleRequest
 	h1.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 		firstSettleReq = req
-		// Before the first settle returns, the grant record MUST already be
-		// durably stored in state "closing" with these exact numbers.
-		rec, err := h1.service.getAuctionGrantRecord(ctx, created.ID, "grant_t11")
+		// Before the first settle returns, the active job MUST already list
+		// this grant in state "closing" with these exact numbers.
+		activeObj, err := h1.store.inner.Get(ctx, auctionActiveJobName(created.ID))
 		if err != nil {
-			t.Errorf("getAuctionGrantRecord before settle failed: %v", err)
-		} else if rec.record.State != auctionGrantStateClosing || rec.record.Settle == nil ||
-			rec.record.Settle.DeliveredQuantity != req.DeliveredQuantity ||
-			rec.record.Settle.InputTokens != req.InputTokens ||
-			rec.record.Settle.CachedTokens != req.CachedTokens ||
-			rec.record.Settle.OutputTokens != req.OutputTokens {
-			t.Errorf("grant record before settle = %#v, want closing with %#v", rec.record, req)
+			t.Errorf("read active job before settle failed: %v", err)
+		} else if aj, decErr := decodeAuctionJob(activeObj.Data); decErr != nil {
+			t.Errorf("decode active job before settle failed: %v", decErr)
+		} else if entry, ok := findAuctionJobGrant(aj.Grants, "grant_t11"); !ok ||
+			entry.State != auctionGrantStateClosing || entry.Settle == nil ||
+			entry.Settle.DeliveredQuantity != req.DeliveredQuantity ||
+			entry.Settle.InputTokens != req.InputTokens ||
+			entry.Settle.CachedTokens != req.CachedTokens ||
+			entry.Settle.OutputTokens != req.OutputTokens {
+			t.Errorf("job grant entry before settle = %#v (ok=%t), want closing with %#v", entry, ok, req)
 		}
 		return nil, &trustedrouter.ControlPlaneError{StatusCode: 503, Type: "database_overloaded", Message: "try again"}
 	}
@@ -1811,7 +1915,7 @@ func TestAuctionWorkerT12JobLease(t *testing.T) {
 		if len(h.grants.settleReqs) != 0 || len(h.grants.overloadReqs) != 0 {
 			t.Fatalf("settle=%d overload=%d, want 0/0 after lease loss", len(h.grants.settleReqs), len(h.grants.overloadReqs))
 		}
-		if _, ok := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; ok {
+		if hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0) {
 			t.Fatalf("item 0 must not be checkpointed after lease loss")
 		}
 		// Active job must still belong to other-worker (not overwritten by release).
@@ -1874,8 +1978,8 @@ func TestAuctionWorkerT13DeadlineSpotFallback(t *testing.T) {
 			orderID := created.Pool.OrderID
 
 			// Seed item 0 as already durably finished under a settled grant.
-			_, _, err := h.service.storeAuctionItemCheckpoint(
-				t.Context(), created.ID, 0,
+			seedAuctionKeptItem(
+				t, h, created.ID, 0, "1-1",
 				Result{
 					ID:       resultID(created.ID, "done-0"),
 					CustomID: "done-0",
@@ -1885,20 +1989,14 @@ func TestAuctionWorkerT13DeadlineSpotFallback(t *testing.T) {
 				"grant_prior",
 				auctionCappedTokens{Input: 10, Output: 6},
 			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			priorRec := auctionGrantRecord{
-				Grant:   trustedrouter.AuctionClaimedGrant{GrantID: "grant_prior", OrderID: orderID, Quantity: 1, Model: "moonshotai/kimi-k3", Provider: "chutes"},
-				State:   auctionGrantStateSettled,
-				Settle:  &auctionGrantSettleNumbers{DeliveredQuantity: 1, InputTokens: 10, OutputTokens: 6},
-				Outcome: &auctionGrantSettleOutcome{ChargedMicrodollars: 4000, ProviderMicrodollars: 3200, FeeMicrodollars: 800},
-			}
-			rawPrior, _ := json.Marshal(priorRec)
-			sealedPrior, _ := h.protector.Seal(t.Context(), created.ID, auctionGrantKind("grant_prior"), rawPrior)
-			if _, err := h.store.inner.Put(t.Context(), auctionGrantRecordName(created.ID, "grant_prior"), sealedPrior, PutCondition{Generation: 0}); err != nil {
-				t.Fatal(err)
-			}
+			seedAuctionGrantRecord(t, h, created.ID,
+				trustedrouter.AuctionClaimedGrant{GrantID: "grant_prior", OrderID: orderID, Quantity: 1, Model: "moonshotai/kimi-k3", Provider: "chutes"},
+				auctionGrantStateDone, nil,
+			)
+			markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+				aj.GrantCostMicrodollars = 4000
+				aj.GrantsSettled = true
+			})
 
 			// Advance past deadline (register result ExpiresAt was 2026-08-04T16:00:00Z).
 			h.clock.Advance(5 * time.Hour)
@@ -1913,6 +2011,7 @@ func TestAuctionWorkerT13DeadlineSpotFallback(t *testing.T) {
 
 			runner := h.service
 			if tc.freshService {
+				var err error
 				runner, err = New(Options{
 					Store:         h.store,
 					Protector:     h.protector,
@@ -2013,15 +2112,12 @@ func TestAuctionWorkerT14DeadlineCancelAndCanceledOrder(t *testing.T) {
 			}`, tc.onDeadline)
 			created := h.createPoolBatch(t, []byte(body))
 
-			_, _, err := h.service.storeAuctionItemCheckpoint(
-				t.Context(), created.ID, 0,
+			seedAuctionKeptItem(
+				t, h, created.ID, 0, "1-1",
 				Result{ID: resultID(created.ID, "done-0"), CustomID: "done-0", Response: &ResultResponse{StatusCode: 200, RequestID: "r0", Body: map[string]any{"ok": true}}},
 				"grant_0",
 				auctionCappedTokens{Input: 5, Output: 5},
 			)
-			if err != nil {
-				t.Fatal(err)
-			}
 
 			h.clock.Advance(5 * time.Hour)
 			h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
@@ -2253,20 +2349,31 @@ func TestAuctionWorkerT17UnknownReadyOrderRemembered(t *testing.T) {
 	}
 }
 
-// T18: An item already checkpointed under grant A is not counted under grant B.
+// T18: An item already kept in the job under grant A is neither re-run nor
+// counted under grant B; grant B runs only remaining pending items.
 func TestAuctionWorkerT18ItemAlreadyCheckpointedUnderGrantANotCountedUnderGrantB(t *testing.T) {
 	t.Parallel()
 
-	singleReqBody := []byte(`{
+	twoReqBody := []byte(`{
 		"endpoint": "/v1/chat/completions",
 		"model": "professional",
 		"pool": {"max_price": "85%", "finish_within": "4h", "on_deadline": "spot"},
-		"requests": [{"custom_id": "r0", "body": {"messages": [{"role": "user", "content": "race"}]}}]
+		"requests": [
+			{"custom_id": "r0", "body": {"messages": [{"role": "user", "content": "already done"}]}},
+			{"custom_id": "r1", "body": {"messages": [{"role": "user", "content": "for grant B"}]}}
+		]
 	}`)
 
 	h := newWorkerHarness(t)
-	created := h.createPoolBatch(t, singleReqBody)
+	created := h.createPoolBatch(t, twoReqBody)
 	orderID := created.Pool.OrderID
+
+	seedAuctionKeptItem(
+		t, h, created.ID, 0, "1-1",
+		Result{ID: resultID(created.ID, "r0"), CustomID: "r0", Response: &ResultResponse{StatusCode: 200, RequestID: "req-A", Body: map[string]any{"winner": "A"}}},
+		"grant_A",
+		auctionCappedTokens{Input: 7, Output: 9},
+	)
 
 	h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 		return &trustedrouter.AuctionOrdersReadyResult{
@@ -2280,22 +2387,12 @@ func TestAuctionWorkerT18ItemAlreadyCheckpointedUnderGrantANotCountedUnderGrantB
 		}
 		return &trustedrouter.AuctionGrantsClaimResult{
 			Grants: []trustedrouter.AuctionClaimedGrant{{
-				GrantID: "grant_B", OrderID: orderID, Quantity: 1,
+				GrantID: "grant_B", OrderID: orderID, Quantity: 2,
 				Model: "moonshotai/kimi-k3", Provider: "chutes",
 			}},
 		}, nil
 	}
-	h.grantExec.fn = func(ctx context.Context, _, _ string, _ []byte, _ string, _ trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-		// Simulate grant A winning the create-only item checkpoint first!
-		_, _, err := h.service.storeAuctionItemCheckpoint(
-			ctx, created.ID, 0,
-			Result{ID: resultID(created.ID, "r0"), CustomID: "r0", Response: &ResultResponse{StatusCode: 200, RequestID: "req-A", Body: map[string]any{"winner": "A"}}},
-			"grant_A",
-			auctionCappedTokens{Input: 7, Output: 9},
-		)
-		if err != nil {
-			t.Errorf("write grant_A checkpoint: %v", err)
-		}
+	h.grantExec.fn = func(context.Context, string, string, []byte, string, trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 		return http.StatusOK, "req-B", []byte(`{"id":"cB","model":"moonshotai/kimi-k3"}`), trustedrouter.AuctionGrantOutcome{
 			Authorized:       true,
 			Settled:          true,
@@ -2307,24 +2404,27 @@ func TestAuctionWorkerT18ItemAlreadyCheckpointedUnderGrantANotCountedUnderGrantB
 
 	runAuctionTickAndWait(t.Context(), h.service)
 
+	if len(h.grantExec.calls) != 1 || !strings.HasSuffix(h.grantExec.calls[0].idempotencyKey, ":1") {
+		t.Fatalf("exec calls = %#v, want only item 1", h.grantExec.calls)
+	}
 	if len(h.grants.settleReqs) != 1 {
 		t.Fatalf("settle reqs = %d, want 1", len(h.grants.settleReqs))
 	}
 	wantB := trustedrouter.AuctionGrantSettleRequest{
 		GrantID:           "grant_B",
 		GatewayID:         "pool:" + created.ID,
-		DeliveredQuantity: 0,
-		InputTokens:       0,
+		DeliveredQuantity: 1,
+		InputTokens:       20,
 		CachedTokens:      0,
-		OutputTokens:      0,
+		OutputTokens:      30,
 	}
 	if h.grants.settleReqs[0] != wantB {
-		t.Fatalf("grant_B settle = %#v, want %#v (item belonged to grant_A)", h.grants.settleReqs[0], wantB)
+		t.Fatalf("grant_B settle = %#v, want %#v (item 0 belonged to grant_A)", h.grants.settleReqs[0], wantB)
 	}
-	// Verify winning result from grant_A is what GET returns.
+	// Verify GET returns grant_A's result for item 0 and grant_B's for item 1.
 	got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
-	if apiErr != nil || len(got.Results) != 1 || got.Results[0].Response.RequestID != "req-A" {
-		t.Fatalf("GET = %#v err=%#v, want grant_A result", got, apiErr)
+	if apiErr != nil || len(got.Results) != 2 || got.Results[0].Response.RequestID != "req-A" || got.Results[1].Response.RequestID != "req-B" {
+		t.Fatalf("GET = %#v err=%#v, want grant_A then grant_B results", got, apiErr)
 	}
 }
 
@@ -2363,9 +2463,11 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 
 		runAuctionTickAndWait(t.Context(), h.service)
 
-		rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, "grant_refused")
-		if err != nil || rec.record.State != auctionGrantStateRefused {
-			t.Fatalf("grant_refused record = %#v err=%v, want refused", rec, err)
+		if state := auctionGrantState(t, h, created.ID, "grant_refused"); state != auctionGrantStateDone {
+			t.Fatalf("grant_refused state = %q, want %q", state, auctionGrantStateDone)
+		}
+		if aj := readAuctionJob(t, h, created.ID); aj.GrantCostMicrodollars != 0 || aj.GrantsSettled {
+			t.Fatalf("job grant cost=%d settled=%t after refusal, want 0 and false", aj.GrantCostMicrodollars, aj.GrantsSettled)
 		}
 		got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
 		if apiErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 {
@@ -2460,7 +2562,7 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
 			t.Fatalf("settle reqs = %#v, want delivered=0", h.grants.settleReqs)
 		}
-		if _, stored := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; stored {
+		if hasStoredAuctionItemResult(h.store.snapshotObjects(), created.ID, 0) {
 			t.Fatal("the result that was ready after the grant was lost was kept")
 		}
 		discarded := 0
@@ -2481,15 +2583,12 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 		orderID := created.Pool.OrderID
 
 		for i, cid := range []string{"secret-custom-0", "secret-custom-1"} {
-			_, _, err := h.service.storeAuctionItemCheckpoint(
-				t.Context(), created.ID, i,
+			seedAuctionKeptItem(
+				t, h, created.ID, i, "1-1",
 				Result{ID: resultID(created.ID, cid), CustomID: cid, Response: &ResultResponse{StatusCode: 200, RequestID: "r", Body: map[string]any{"ok": i}}},
 				"grant_earlier",
 				auctionCappedTokens{Input: 5, Output: 5},
 			)
-			if err != nil {
-				t.Fatal(err)
-			}
 		}
 
 		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
@@ -2528,7 +2627,9 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 
 	t.Run("orders_ready_follows_pagination_until_short_page", func(t *testing.T) {
 		t.Parallel()
-		h := newWorkerHarness(t)
+		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.JobWorkers = auctionReadyLimit + 1
+		})
 		h.grants.readyFn = func(_ context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 			if req.Limit != 500 {
 				t.Errorf("limit = %d, want 500", req.Limit)
@@ -2563,18 +2664,18 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 			created := h.createPoolBatch(t, validPoolCreateBody())
 			orderID := created.Pool.OrderID
 
-			rec := auctionGrantRecord{
-				Grant: trustedrouter.AuctionClaimedGrant{
+			var settle *auctionGrantSettleNumbers
+			if state == auctionGrantStateClosing {
+				settle = &auctionGrantSettleNumbers{}
+			}
+			seedAuctionGrantRecord(t, h, created.ID,
+				trustedrouter.AuctionClaimedGrant{
 					GrantID: "grant_unfinished", OrderID: orderID, Quantity: 1,
 					Model: "moonshotai/kimi-k3", Provider: "chutes",
 				},
-				State: state,
-			}
-			rawRec, _ := json.Marshal(rec)
-			sealedRec, _ := h.protector.Seal(t.Context(), created.ID, auctionGrantKind("grant_unfinished"), rawRec)
-			if _, err := h.store.inner.Put(t.Context(), auctionGrantRecordName(created.ID, "grant_unfinished"), sealedRec, PutCondition{Generation: 0}); err != nil {
-				t.Fatal(err)
-			}
+				state,
+				settle,
+			)
 			stored, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
 			if err != nil {
 				t.Fatal(err)
@@ -2587,8 +2688,8 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatalf("claimAuctionJob: ok=%v err=%v", ok, err)
 			}
-			states := []auctionItemState{{finished: true}, {finished: true}}
-			err = h.service.finishAuctionBatch(t.Context(), t.Context(), lease, func() {}, aj, states, StatusCompleted)
+			states := []auctionItemState{{finished: true, run: "1-1"}, {finished: true, run: "1-1"}}
+			err = h.service.finishAuctionBatch(t.Context(), t.Context(), lease, func() {}, states, StatusCompleted)
 			if err == nil {
 				t.Fatalf("finishAuctionBatch succeeded while grant was %q", state)
 			}

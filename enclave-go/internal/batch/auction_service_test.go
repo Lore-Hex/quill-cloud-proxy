@@ -26,13 +26,14 @@ type storeOp struct {
 }
 
 type recordingObjectStore struct {
-	inner     *memoryObjectStore
-	mu        sync.Mutex
-	ops       []storeOp
-	timeline  *[]string
-	failPutAt int // 1-based Put count to fail; 0 disables
-	putCount  int
-	putErr    error
+	inner      *memoryObjectStore
+	mu         sync.Mutex
+	ops        []storeOp
+	timeline   *[]string
+	failPutAt  int // 1-based Put count to fail; 0 disables
+	failPutEnd int // inclusive end of failing Put range; 0 defaults to failPutAt
+	putCount   int
+	putErr     error
 }
 
 func newRecordingObjectStore(timeline *[]string) *recordingObjectStore {
@@ -59,7 +60,8 @@ func (s *recordingObjectStore) Get(ctx context.Context, name string) (StoredObje
 func (s *recordingObjectStore) Put(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
 	s.mu.Lock()
 	s.putCount++
-	failNow := s.failPutAt > 0 && s.putCount == s.failPutAt
+	failEnd := max(s.failPutEnd, s.failPutAt)
+	failNow := s.failPutAt > 0 && s.putCount >= s.failPutAt && s.putCount <= failEnd
 	failErr := s.putErr
 	s.mu.Unlock()
 	s.record("put", name, cond.Generation)
@@ -414,11 +416,14 @@ func TestAuctionObjectNamesPinOrdinaryAndAuctionPrefixes(t *testing.T) {
 	if got := auctionFinalResultsName(poolID); got != "trustedrouter-batches/v1/auction/artifacts/"+poolID+"/results.enc" {
 		t.Fatalf("auctionFinalResultsName = %q", got)
 	}
-	if got := auctionItemResultName(poolID, 7); got != "trustedrouter-batches/v1/auction/artifacts/"+poolID+"/items/00000007.enc" {
+	if got := auctionItemResultName(poolID, 7, "2-1"); got != "trustedrouter-batches/v1/auction/artifacts/"+poolID+"/items/00000007.2-1.enc" {
 		t.Fatalf("auctionItemResultName = %q", got)
 	}
-	if got := auctionItemStateName(poolID, 7); got != "trustedrouter-batches/v1/auction/artifacts/"+poolID+"/states/00000007.enc" {
+	if got := auctionItemStateName(poolID, 7, "2-1"); got != "trustedrouter-batches/v1/auction/artifacts/"+poolID+"/states/00000007.2-1.enc" {
 		t.Fatalf("auctionItemStateName = %q", got)
+	}
+	if got := auctionOldItemResultName(poolID, 7); got != "trustedrouter-batches/v1/auction/artifacts/"+poolID+"/items/00000007.enc" {
+		t.Fatalf("auctionOldItemResultName = %q", got)
 	}
 	if got := auctionItemResultPrefix(poolID); got != "trustedrouter-batches/v1/auction/artifacts/"+poolID+"/items/" {
 		t.Fatalf("auctionItemResultPrefix = %q", got)
@@ -1373,6 +1378,7 @@ func TestAuctionPrepareGetOwnerOwnershipAndFeatureOff(t *testing.T) {
 	fin := fixedNow.Add(time.Hour).Unix()
 	termJob.FinalizedAt = &fin
 	termJob.RequestCounts = RequestCounts{Total: 2, Completed: 2}
+	termJob.KeptResults = []auctionKeptResults{{Run: "1-1", Items: "0-1"}}
 	termBytes, _ := json.Marshal(termJob)
 	if _, err := store.inner.Put(t.Context(), auctionTerminalJobName(termID), termBytes, PutCondition{Generation: 0}); err != nil {
 		t.Fatal(err)
@@ -1385,7 +1391,7 @@ func TestAuctionPrepareGetOwnerOwnershipAndFeatureOff(t *testing.T) {
 				Response: &ResultResponse{StatusCode: 200, RequestID: fmt.Sprintf("req-%d", i), Body: map[string]any{"ok": i}},
 			},
 		})
-		if _, err := store.inner.Put(t.Context(), auctionItemResultName(termID, i), cp, PutCondition{Generation: 0}); err != nil {
+		if _, err := store.inner.Put(t.Context(), auctionItemResultName(termID, i, "1-1"), cp, PutCondition{Generation: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
