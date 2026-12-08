@@ -76,6 +76,14 @@ func IsTinfoilModel(model string) bool {
 	return strings.HasPrefix(model, "tinfoil/") && HostedModels[model]
 }
 
+func IsDrexModel(model string) bool {
+	switch model {
+	case "nace-ai/drex-max", "nace-ai/drex-max-finance":
+		return true
+	}
+	return false
+}
+
 // System1 models are discovered from a priced, canaried catalog. Recognizing
 // their namespace does not authorize them: the control plane must still issue
 // an exact model/provider endpoint before any paid inference can happen.
@@ -85,7 +93,7 @@ func IsSystem1Model(model string) bool {
 }
 
 func IsHostedModel(model string) bool {
-	return HostedModels[model] || IsSystem1Model(model)
+	return HostedModels[model] || IsSystem1Model(model) || IsDrexModel(model)
 }
 
 // TrustedRouter's named decision models: one short, stable name per tuned
