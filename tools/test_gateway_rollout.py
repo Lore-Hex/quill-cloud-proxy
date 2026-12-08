@@ -442,7 +442,7 @@ class WorkflowGuardTests(unittest.TestCase):
                     and node.elts and isinstance(node.elts[0], ast.Constant) and node.elts[0].value == "gh"]
         self.assertEqual(commands, [
             ["gh", "api", "-i", "-X", "POST", "-f", "title=permission probe", "-f", "-f", "base=main"],
-            ["gh", "pr", "list", "--repo", "--state", "merged", "--limit", "1", "--json", "number"],
+            ["gh", "pr", "list", "--repo", "--base", "main", "--state", "merged", "--limit", "5", "--json", "number"],
             ["gh", "run", "list", "--repo", "--workflow", "--limit", "1", "--json", "databaseId"],
         ])
         self.assertIn('head = "bot/no-such-branch-" + os.urandom(8).hex()', body)
@@ -479,6 +479,9 @@ class WorkflowGuardTests(unittest.TestCase):
                 if command[:3] == ["gh", "pr", "list"]:
                     return subprocess.CompletedProcess(command, listing, merged, "")
                 if command[:3] == ["gh", "pr", "view"]:
+                    if command[3] == "8":  # merged past its checks
+                        return subprocess.CompletedProcess(
+                            command, 0, json.dumps({"state": "MERGED", "statusCheckRollup": []}), "")
                     self.assertEqual(command[3], "7")
                     if view_code:
                         raise subprocess.CalledProcessError(view_code, command)
@@ -500,6 +503,9 @@ class WorkflowGuardTests(unittest.TestCase):
         # A permitted token: the refusal of the head, then only reads.
         self.assertEqual([call[:3] for call in probe(api=refused_head)], [
             ["gh", "api", "-i"], ["gh", "pr", "list"], ["gh", "pr", "view"], ["gh", "run", "list"], ["gh", "run", "list"]])
+        # One pull request merged past its checks is not the token's fault.
+        self.assertEqual([call[3] for call in probe(api=refused_head, merged='[{"number": 8}, {"number": 7}]')
+                          if call[:3] == ["gh", "pr", "view"]], ["8", "7"])
         # Any other answer to the request fails and sends nothing further.
         for api in (forbidden, 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}',
                     'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"errors":[{"field":"base","code":"invalid"}]}',
@@ -512,6 +518,8 @@ class WorkflowGuardTests(unittest.TestCase):
         for answers, said in (
             ({"listing": 1}, ", ".join(trust_pr.REQUIRED_CHECKS)),
             ({"merged": "[]"}, ", ".join(trust_pr.REQUIRED_CHECKS)),
+            ({"merged": '[{"number": 8}]'}, ", ".join(trust_pr.REQUIRED_CHECKS)),
+            ({"merged": '[{"number": 8}, {"number": 7}]', "view_code": 1}, ", ".join(trust_pr.REQUIRED_CHECKS)),
             ({"view_code": 1}, ", ".join(trust_pr.REQUIRED_CHECKS)),
             ({"view": {"state": "MERGED", "statusCheckRollup": rollup[:1]}}, trust_pr.REQUIRED_CHECKS[1]),
             ({"view": {"state": "MERGED", "statusCheckRollup": []}}, ", ".join(trust_pr.REQUIRED_CHECKS)),
@@ -655,6 +663,33 @@ class WorkflowGuardTests(unittest.TestCase):
         sydney_publish = next(s for s in jobs["sydney"]["steps"] if s.get("name", "").startswith("Sydney: publish"))
         self.assertIn("--keep-accepted", dubai_publish["run"])
         self.assertNotIn("--keep-accepted", sydney_publish["run"])
+
+    def test_azure_preflight_asks_for_the_trust_token_before_anything_changes(self):
+        # On 2026-11-23 a token that could not open a pull request was found
+        # out after Dubai was replaced: nothing could publish what it ran.
+        job = self.load(AZURE_WF)["jobs"]["preflight"]
+        names = steps_of(job)
+        first = index_of(names, "A token without pull request write is refused the request")
+        self.assertEqual(job["steps"][first:first + 2], [
+            {"name": "A token without pull request write is refused the request",
+             "env": {"GH_TOKEN": "${{ github.token }}"},
+             "run": "python3 tools/gateway_trust_pr.py probe-token --expect-refusal"},
+            {"name": "The trust token may open a pull request (none is opened)",
+             "env": {"GH_TOKEN": "${{ secrets.TRUST_PUSH_TOKEN }}"},
+             "run": "python3 tools/gateway_trust_pr.py probe-token"},
+        ])
+        # The job's own token must lack the permission, or the refusal the
+        # first step requires never comes and no rollout starts.
+        self.assertNotIn("pull-requests", job["permissions"])
+        # Before the first step that signs in to Azure, and on every dispatch.
+        writes = [i for i, step in enumerate(job["steps"]) if "azure-oidc-login.sh" in step.get("run", "")]
+        self.assertLess(first + 1, min(writes))
+        # Every later job waits for this one.
+        for name in ("rehearse", "admit-cloud"):
+            self.assertEqual(self.load(AZURE_WF)["jobs"][name]["needs"], "preflight")
+        # No other preflight step holds the trust token.
+        self.assertEqual(
+            [i for i, step in enumerate(job["steps"]) if "TRUST_PUSH_TOKEN" in str(step)], [first + 1])
 
     def test_azure_workflow_runs_the_deploy_script_through_bash(self):
         # The script is not executable in every release commit the workflow may
