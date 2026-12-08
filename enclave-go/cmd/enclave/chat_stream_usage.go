@@ -14,9 +14,14 @@ func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trus
 	if !settlement.HasCost() || terminal.UsageFields == nil {
 		return
 	}
-	terminal.UsageFields["prompt_tokens"] = usage.InputTokens
+	prompt := usage.InputTokens
+	if !usage.UsageEstimated {
+		// Anthropic's count leaves out the cached tokens; an estimate does not.
+		prompt = adapter.FullPromptTokens(usage.InputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.InputExcludesCache)
+	}
+	terminal.UsageFields["prompt_tokens"] = prompt
 	terminal.UsageFields["completion_tokens"] = usage.OutputTokens
-	terminal.UsageFields["total_tokens"] = usage.InputTokens + usage.OutputTokens
+	terminal.UsageFields["total_tokens"] = prompt + usage.OutputTokens
 	terminal.UsageFields["usage_estimated"] = usage.UsageEstimated
 }
 

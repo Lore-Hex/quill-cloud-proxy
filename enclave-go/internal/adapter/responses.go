@@ -1084,7 +1084,7 @@ func WriteResponsesResponse(
 	// same accounting chatCompletionUsage applies. Without this a full cache hit
 	// (real input_tokens:0 from realOrEstimatedTokens) would report input_tokens:0
 	// with a positive cached_tokens and a total that excludes the prompt.
-	promptTokens := foldedPromptTokens(inputTokens, cachedTokens, cacheCreationTokens, inputExcludesCache)
+	promptTokens := FullPromptTokens(inputTokens, cachedTokens, cacheCreationTokens, inputExcludesCache)
 	payload := responsesObject(responseID, model, text, toolCalls, promptTokens, outputTokens, cachedTokens, reasoningTokens, created, "completed", textConfig, meta)
 	markResponsesIncomplete(payload, finishReason, meta)
 	body, err := json.Marshal(payload)
@@ -1426,7 +1426,7 @@ func TransformResponsesStreamControlled(
 			response["output"] = compactItems
 			response["incomplete_details"] = map[string]any{"reason": map[bool]string{true: "max_output_tokens", false: "server_error"}[termination.TRFinishReason == "cap_reached"]}
 			response["tr_finish_reason"] = termination.TRFinishReason
-			if err := writeSettlementMetadata(w, control, result, true); err != nil {
+			if err := writeSettlementMetadata(w, control, result, nil, true); err != nil {
 				return err
 			}
 			if err := writeResponseEventSeq(w, &seq, "response.incomplete", map[string]any{"type": "response.incomplete", "response": response}); err != nil {
@@ -1765,7 +1765,7 @@ func finishResponsesStream(
 	reasoningTokens := 0
 	if usage != nil {
 		if usage.InputTokens > 0 {
-			inputTokens = foldedPromptTokens(
+			inputTokens = FullPromptTokens(
 				usage.InputTokens,
 				usage.CacheReadInputTokens,
 				usage.CacheCreationInputTokens,
@@ -1846,7 +1846,7 @@ func finishResponsesStream(
 		usageFields, _ = response["usage"].(map[string]any)
 	}
 	emit := func() error {
-		if err := writeSettlementMetadata(w, control, result, true); err != nil {
+		if err := writeSettlementMetadata(w, control, result, nil, true); err != nil {
 			return err
 		}
 
