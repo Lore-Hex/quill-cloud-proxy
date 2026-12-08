@@ -21,7 +21,8 @@ RECONCILER = "tools/reconcile-enclave-dns.py"
 PARSER = "tools/cloud_dns_records.py"
 TESTS = "tools/test_reconcile_enclave_dns.py"
 # The floor is set once, before the membership records and the derived names,
-# and read where the pass refuses below it.
+# and read where the pass refuses below it (and set again only if a derived
+# name's read finds an instance gone, which these tests never do).
 FLOOR = "\n    below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)\n"
 
 
@@ -43,7 +44,7 @@ MUTATIONS = [
     ("GeoCanonicalTests::test_dead_region_is_omitted_and_regional_records_stay_flat", RECONCILER,
      '        if ok:\n            healthy.append(inst)', '        if True:\n            healthy.append(inst)'),
     ("GeoCanonicalTests::test_dead_region_is_omitted_and_regional_records_stay_flat", RECONCILER,
-     '                    if PUBLISH_REGIONAL:', '                    if PUBLISH_REGIONAL and not CANONICAL_GEO:'),
+     '    if PUBLISH_REGIONAL:', '    if PUBLISH_REGIONAL and not CANONICAL_GEO:'),
     ("GeoCanonicalTests::test_empty_policy_refused_even_with_zero_minimum", RECONCILER,
      FLOOR, floor('len(healthy_ips) < MIN_HEALTHY')),
     ("GeoCanonicalTests::test_empty_policy_refused_even_with_zero_minimum", RECONCILER,
@@ -85,11 +86,11 @@ MUTATIONS = [
     ("GeoCanonicalTests::test_atomic_api_request_contains_exact_deletion_and_no_standalone_delete", RECONCILER,
      '"deletions": [_dns_record_data(current)] if current is not None else []', '"deletions": []'),
     ("GeoCanonicalTests::test_atomic_api_request_contains_exact_deletion_and_no_standalone_delete", RECONCILER,
-     '    _check_pinned_drains()\n    if _CALL_DEADLINE is None:',
-     '    if _CALL_DEADLINE is None:'),
+     '    _check_pinned_drains()\n    if _CALL.deadline is None:',
+     '    if _CALL.deadline is None:'),
     ("GeoCanonicalTests::test_drain_set_during_token_fetch_blocks_post", RECONCILER,
-     '    _check_pinned_drains()\n    if _CALL_DEADLINE is None:',
-     '    if _CALL_DEADLINE is None:'),
+     '    _check_pinned_drains()\n    if _CALL.deadline is None:',
+     '    if _CALL.deadline is None:'),
     ("GeoCanonicalTests::test_conflict_retries_with_fresh_exact_record_and_is_bounded", RECONCILER,
      'if attempt >= conflict_rereads or exc.code not in {409, 412}:', 'if True:'),
     ("GeoCanonicalTests::test_conflict_retries_with_fresh_exact_record_and_is_bounded", RECONCILER,
@@ -181,8 +182,8 @@ for before, after in (
     ('if force_flat and current is None:', 'if force_flat and (current is None or "routingPolicy" not in current):'),
     ('                        force_flat=geo_degraded,\n                    )', '                        force_flat=False,\n                    )'),
     ('                            force_flat=geo_degraded,', '                            force_flat=False,'),
-    ('return 1 if confidential_failed or geo_degraded or canonical_cut else 0',
-     'return 1 if confidential_failed or canonical_cut else 0'),
+    ('failed = confidential_failed or geo_degraded or canonical_cut or regional_unknown',
+     'failed = confidential_failed or canonical_cut or regional_unknown'),
     ('log(f"reconcile: ERROR: GEO health check invalid: {exc}; "',
      'log(f"reconcile: GEO fallback; "'),
     ('"deletions": [_dns_record_data(current)] if current is not None else []', '"deletions": []'),
@@ -251,6 +252,20 @@ MUTATIONS.extend([
 ])
 
 
+# A drain timeout prints the region's addresses still in the record and a
+# count, never the whole record (it can hold the balancer's address).
+MUTATIONS.extend([
+    ("GeoReaderTests::test_shell_drain_gate_timeout_prints_the_regions_addresses_and_a_count",
+     "tools/wait-canonical-drained.sh",
+     'comm -12 "${tmp_dir}/region" "${tmp_dir}/canonical" >&2 || true',
+     'cat "${tmp_dir}/canonical" >&2 || true'),
+    ("GeoReaderTests::test_shell_drain_gate_timeout_prints_the_regions_addresses_and_a_count",
+     "tools/wait-canonical-drained.sh",
+     'holds $(grep -c . "${tmp_dir}/canonical" || true) address(es)',
+     'holds some address(es)'),
+])
+
+
 def main() -> None:
     tree = ast.parse((ROOT / TESTS).read_text())
     expected = {node.name + "::" + method.name for node in tree.body
@@ -263,6 +278,8 @@ def main() -> None:
         "tools/wait-canonical-drained.sh",
         # The reconciler imports it (and calls nothing in it while its balancer setting is off).
         "tools/gcp_gateway_balancer.py",
+        # The reconciler's tests load the pass bench's cost model.
+        "tools/bench_reconcile_pass.py",
         # The answers the tests' strict-reader cases are fed.
         "tools/malformed_answers.py",
     }

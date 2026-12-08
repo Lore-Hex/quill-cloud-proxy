@@ -643,6 +643,10 @@ type StreamUsage struct {
 	// five-minute writes. It is stored as reported; applyCacheUsage clamps it to
 	// the total. It is a billing field and is never public output.
 	CacheCreation1hInputTokens int
+	// CacheCreation5mInputTokens is the five-minute part of the same split
+	// (ephemeral_5m_input_tokens), as reported. Only usage.cache reads it, for
+	// the lifetime it shows; settlement never gets it.
+	CacheCreation5mInputTokens int
 	// InputExcludesCache is true when InputTokens counts ONLY the uncached
 	// prompt remainder (the Anthropic convention: input_tokens excludes cache
 	// reads/writes, which are reported separately). It is false for
@@ -1590,7 +1594,9 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	cacheCreation := getInt(m, "cache_creation_input_tokens")
 	// The one-hour count only splits the total above, so it does not by itself
 	// make a usage object non-empty. A missing or non-object breakdown reads 0.
-	cacheCreation1h := getInt(getMap(m, "cache_creation"), "ephemeral_1h_input_tokens")
+	split := getMap(m, "cache_creation")
+	cacheCreation1h := getInt(split, "ephemeral_1h_input_tokens")
+	cacheCreation5m := getInt(split, "ephemeral_5m_input_tokens")
 	serviceTier := getString(m, "service_tier")
 	if in == 0 && out == 0 && reasoning == 0 && priceTierInput == 0 && cacheRead == 0 && cacheCreation == 0 && serviceTier == "" {
 		return
@@ -1618,6 +1624,9 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	}
 	if cacheCreation1h > 0 {
 		(*usage).CacheCreation1hInputTokens = cacheCreation1h
+	}
+	if cacheCreation5m > 0 {
+		(*usage).CacheCreation5mInputTokens = cacheCreation5m
 	}
 	if serviceTier != "" {
 		(*usage).ServiceTier = serviceTier

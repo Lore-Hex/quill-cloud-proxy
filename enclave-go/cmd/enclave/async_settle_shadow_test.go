@@ -208,7 +208,7 @@ func TestShadowProviderStreamPaths(t *testing.T) {
 							t.Fatal("shadow bound async")
 						}
 						var out bytes.Buffer
-						serveStreaming(t.Context(), &out, shadowStreamProvider{tier: reported, missing: tier == "missing", fail: tier == "failure"}, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, route, "shadow-stream", auth.Model)
+						serveStreaming(withCacheIngress(t.Context(), time.Now()), &out, shadowStreamProvider{tier: reported, missing: tier == "missing", fail: tier == "failure"}, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, route, "shadow-stream", auth.Model)
 						server.Close()
 						if settles != 1 {
 							t.Fatalf("settles=%d", settles)
@@ -235,6 +235,10 @@ func TestShadowProviderStreamPaths(t *testing.T) {
 						}
 						if tier != "failure" {
 							want = []byte(shadowTranscriptWithFinalCostStatus(t, string(want)))
+						}
+						// A provider that reported no usage leaves main's bytes.
+						if tier != "failure" && tier != "missing" {
+							want = []byte(shadowTranscriptWithUsageCache(t, string(want)))
 						}
 						if transcript != string(want) {
 							t.Fatalf("shadow=%v stream/body differ from frozen main\ngot %s\nwant %s", enabled, transcript, want)
@@ -333,6 +337,25 @@ func shadowTranscriptWithFinalCostStatus(t *testing.T, frozen string) string {
 		t.Fatalf("expected one finalized usage extension, got %d", changed)
 	}
 	return updated
+}
+
+// usage.cache is the one addition to the frozen frames: a Messages-wire
+// provider that was sent no marker and cached nothing. It goes first in its
+// usage object, whose keys are sorted, so it is put in as text: no other byte
+// of the frame passes through JSON. The LEGACY SETTLE body has no such frame.
+func shadowTranscriptWithUsageCache(t *testing.T, frozen string) string {
+	t.Helper()
+	const cache = `"cache":{"cache_write_tokens":0,"cached_tokens":0,"estimated_expires_at":null,"mode":"none","status":"none","ttl_seconds":null,"ttl_source":null},`
+	pattern := regexp.MustCompile(`(?m)^([0-9a-f]+)(\r\n(?:data: )?\{[^\r\n]*"usage":\{)`)
+	frames := pattern.FindAllStringSubmatch(frozen, -1)
+	if len(frames) != 1 || strings.Contains(frozen, `"cache":`) {
+		t.Fatalf("want one usage frame without cache metadata, got %d", len(frames))
+	}
+	length, err := strconv.ParseInt(frames[0][1], 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Replace(frozen, frames[0][0], fmt.Sprintf("%x%s%s", length+int64(len(cache)), frames[0][2], cache), 1)
 }
 
 func TestShadowStreamOraclePins(t *testing.T) {

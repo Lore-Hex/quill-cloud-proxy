@@ -845,6 +845,8 @@ func serveOneRequest(
 		phases,
 	)
 	processingStartedAt := time.Now()
+	// The usage.cache expiry estimate counts from here, before preprocessing.
+	ctx = withCacheIngress(ctx, processingStartedAt)
 	// A load balancer's PROXY line precedes the first byte of TLS, so the read
 	// above has consumed it. From here on, and before any credential check,
 	// failed sign-ins count against the caller it named. No request header
@@ -2100,7 +2102,7 @@ func serveResponsesNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheRequestFor(ctx, anthropicReq), usage)
 	if err == nil {
 		annotatedBody, err = annotatePolyphemusResponse(ctx, annotatedBody)
 	}
@@ -2216,7 +2218,7 @@ func serveChatNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheRequestFor(ctx, anthropicReq), usage)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.chat_metadata_failed model=%q err=%v\n", req.Model, err)
 		writeSpentError(conn, 500, "chat completion encoding error")
@@ -2688,6 +2690,9 @@ func serveStreaming(
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
+		if routeType != "chat.completions" || chatIncludeUsage(req) {
+			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), routeType)
+		}
 		if beforeTerminal != nil {
 			return beforeTerminal(terminal)
 		}
@@ -2697,17 +2702,9 @@ func serveStreaming(
 		if exposeResponsesUsage {
 			stageDControl.ExposeResponsesUsage = true
 		}
-		if stageDControl != nil {
-			result, err = adapter.TransformResponsesStreamControlled(pr, streamW, requestID, responseModel, trustedrouter.EstimateInputTokens(req), responseTextConfig(req), req.Response, finishHook, stageDControl)
-		} else {
-			result, err = adapter.TransformResponsesStreamWithFinishHook(pr, streamW, requestID, responseModel, trustedrouter.EstimateInputTokens(req), responseTextConfig(req), req.Response, finishHook)
-		}
+		result, err = adapter.TransformResponsesStreamControlled(pr, streamW, requestID, responseModel, trustedrouter.EstimateInputTokens(req), responseTextConfig(req), req.Response, finishHook, stageDControl)
 	} else {
-		if stageDControl != nil {
-			result, err = adapter.TransformStreamCaptureControlled(pr, streamW, requestID, responseModel, chatIncludeUsage(req), routerMetadata, finishHook, stageDControl)
-		} else {
-			result, err = adapter.TransformStreamCaptureWithRouterMetadataAndFinishHook(pr, streamW, requestID, responseModel, chatIncludeUsage(req), routerMetadata, finishHook)
-		}
+		result, err = adapter.TransformStreamCaptureControlled(pr, streamW, requestID, responseModel, chatIncludeUsage(req), routerMetadata, finishHook, stageDControl)
 	}
 	if stageDController != nil {
 		_ = pr.Close()
@@ -2964,7 +2961,7 @@ func serveMessages(
 			writeAnthropicError(conn, 502, "settlement failed")
 			return
 		}
-		responseBody, err := annotateSettlementOnlyUsage(envelope.Bytes(), settlement, authorization, usage)
+		responseBody, err := annotateMessagesUsage(envelope.Bytes(), settlement, authorization, result.Usage, cacheRequestFor(ctx, anthropicReq), usage)
 		if err != nil {
 			writeAnthropicError(conn, 500, "messages encoding error")
 			return
@@ -3055,6 +3052,7 @@ func serveMessages(
 	var beforeTerminal func(adapter.StreamTerminal) error
 	if trEnabled {
 		beforeTerminal = func(terminal adapter.StreamTerminal) error {
+			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), "messages")
 			settledBeforeTerminal = true
 			settleCtx, cancel := context.WithTimeout(ctx, stageDConfigFromEnv().settleBeforeTerminal)
 			defer cancel()
