@@ -477,16 +477,14 @@ func asyncAuthorizeResponse(t *testing.T, route, provider string, stageD bool) a
 }
 
 // withoutCache takes the two additions out of a reply, and returns usage.cache
-// and prompt_tokens_details as they were.
-func withoutCache(t *testing.T, body string) (rest string, cache, details any) {
+// and prompt_tokens_details as they were. A chat stream that settles async has
+// a second usage, which must give the same of both.
+func withoutCache(t *testing.T, body string, chat bool) (rest string, cache, details any) {
 	t.Helper()
-	lines := strings.Split(body, "\n")
+	lines, seen := strings.Split(body, "\n"), 0
 	for i, line := range lines {
-		if !strings.Contains(line, `"cache":`) {
+		if !strings.Contains(line, `"usage":{`) {
 			continue
-		}
-		if cache != nil {
-			t.Fatalf("usage.cache twice: %s", body)
 		}
 		prefix := line[:strings.Index(line, "{")]
 		var payload map[string]any
@@ -499,7 +497,13 @@ func withoutCache(t *testing.T, body string) (rest string, cache, details any) {
 		if response, ok := payload["response"].(map[string]any); ok {
 			holder = response
 		}
-		usage := holder["usage"].(map[string]any)
+		usage, _ := holder["usage"].(map[string]any)
+		if !chat && usage["cache"] == nil {
+			continue
+		}
+		if seen++; seen > 1 && (!chat || !reflect.DeepEqual(usage["cache"], cache) || !reflect.DeepEqual(usage["prompt_tokens_details"], details)) {
+			t.Fatalf("usage.cache differs, or is there twice: %s", body)
+		}
 		cache, details = usage["cache"], usage["prompt_tokens_details"]
 		delete(usage, "cache")
 		if fields, ok := details.(map[string]any); ok {
@@ -537,19 +541,30 @@ func TestUsageCacheIsAllAPublicReplyGains(t *testing.T) {
 					call := cacheCall{route: route, mode: mode, access: "public", wire: stream}
 					body, settled := call.run(t, true)
 					mainBody, mainSettled := call.run(t, false)
-					rest, cache, details := withoutCache(t, body)
+					chat := route == "chat.completions"
+					rest, cache, details := withoutCache(t, body, chat)
+					mainRest, mainCache, _ := withoutCache(t, mainBody, chat)
 					want, wantDetails := implicit, any(map[string]any{"cached_tokens": n(1024)})
 					if wire == "anthropic" {
 						want, wantDetails = explicit, map[string]any{"cached_tokens": n(6081), "cache_write_tokens": n(2000)}
 					}
-					if route != "chat.completions" {
+					if !chat {
 						wantDetails = details // main's, as rest shows
 					}
 					if !reflect.DeepEqual(cache, any(want)) || !reflect.DeepEqual(details, wantDetails) {
 						t.Fatalf("usage.cache = %v, details = %v: %s", cache, details, body)
 					}
-					if rest != mainBody {
-						t.Fatalf("the rest of the reply changed\ngot  %s\nmain %s", rest, mainBody)
+					if rest != mainRest || mainCache != nil || strings.Contains(mainBody, "cache_write_tokens") || strings.Contains(rest, `"cache":`) {
+						t.Fatalf("the rest of the reply changed\ngot  %s\nmain %s", rest, mainRest)
+					}
+					// Every usage of a chat counts the whole prompt.
+					prompt := map[string]string{"anthropic": `"prompt_tokens":8095,`, "openai": `"prompt_tokens":1200,`}[wire]
+					usages := 1
+					if strings.HasPrefix(mode, "async") {
+						usages = 2
+					}
+					if chat && (strings.Count(body, `"usage":{`) != usages || strings.Count(body, prompt) != usages) {
+						t.Fatalf("want %d usages, all with %s: %s", usages, prompt, body)
 					}
 					if settled != mainSettled {
 						t.Fatalf("settlement changed\ngot  %s\nmain %s", settled, mainSettled)
@@ -684,7 +699,7 @@ func TestUsageCacheCountsFromIngress(t *testing.T) {
 				sent := time.Now()
 				serveOne(context.Background(), conn, auth.New(nil), rawMessagesStream(anthropicCacheWire), nil, nil, trustedrouter.New(server.URL, "test", server.Client()), nil)
 				response, raw := readRawHTTPResponse(t, conn.writes.Bytes())
-				_, found, _ := withoutCache(t, string(raw))
+				_, found, _ := withoutCache(t, string(raw), path == "chat/completions")
 				cache, _ := found.(map[string]any)
 				expires, _ := cache["estimated_expires_at"].(string)
 				mu.Lock()

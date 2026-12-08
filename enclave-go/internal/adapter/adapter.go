@@ -1056,7 +1056,7 @@ func TransformStreamCaptureControlled(
 			// Controlled Stage D termination has a terminal finish chunk. Its
 			// settlement outcome must be visible before that chunk.
 			if trFinishReason != "" {
-				if err := writeSettlementMetadata(w, control, result, false); err != nil {
+				if err := writeSettlementMetadata(w, control, result, nil, false); err != nil {
 					return err
 				}
 			}
@@ -1069,6 +1069,7 @@ func TransformStreamCaptureControlled(
 			if err != nil {
 				return err
 			}
+			var shown map[string]any
 			if emitUsageChunk && (usage != nil || len(usageFields) > 0) {
 				chunkUsage := usage
 				if usage != nil && control.publicServiceTier(usage.ServiceTier) != usage.ServiceTier {
@@ -1077,7 +1078,7 @@ func TransformStreamCaptureControlled(
 					public.ServiceTier = control.publicServiceTier(usage.ServiceTier)
 					chunkUsage = &public
 				}
-				if err := writeUsageChunk(w, requestID, model, created, chunkUsage, usageFields); err != nil {
+				if shown, err = writeUsageChunk(w, requestID, model, created, chunkUsage, usageFields); err != nil {
 					return err
 				}
 			}
@@ -1092,7 +1093,7 @@ func TransformStreamCaptureControlled(
 				}
 			}
 			if trFinishReason == "" {
-				if err := writeSettlementMetadata(w, control, result, false); err != nil {
+				if err := writeSettlementMetadata(w, control, result, shown, false); err != nil {
 					return err
 				}
 			}
@@ -1633,13 +1634,13 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	}
 }
 
-// foldedPromptTokens returns the OpenAI-style FULL prompt token count, shared by
+// FullPromptTokens returns the OpenAI-style FULL prompt token count, shared by
 // the chat-completions and Responses usage builders. Anthropic reports its input
 // count EXCLUSIVE of cache (inputExcludesCache), so cache read/creation tokens
 // are added back to keep the prompt total a superset of cached_tokens;
 // OpenAI-compatible and Gemini upstreams already include the cached subset, so
 // their count passes through unchanged.
-func foldedPromptTokens(inputTokens, cachedTokens, cacheCreationTokens int, inputExcludesCache bool) int {
+func FullPromptTokens(inputTokens, cachedTokens, cacheCreationTokens int, inputExcludesCache bool) int {
 	prompt := inputTokens
 	if inputExcludesCache {
 		prompt += cachedTokens + cacheCreationTokens
@@ -1670,7 +1671,7 @@ func foldedPromptTokens(inputTokens, cachedTokens, cacheCreationTokens int, inpu
 // When false (OpenAI-compatible / Gemini) inputTokens already INCLUDES the
 // cached subset, so folding would double-count and is skipped.
 func chatCompletionUsage(inputTokens, outputTokens, cachedTokens, cacheCreationTokens, reasoningTokens int, inputExcludesCache bool) map[string]any {
-	promptTokens := foldedPromptTokens(inputTokens, cachedTokens, cacheCreationTokens, inputExcludesCache)
+	promptTokens := FullPromptTokens(inputTokens, cachedTokens, cacheCreationTokens, inputExcludesCache)
 	body := map[string]any{
 		"prompt_tokens":     promptTokens,
 		"completion_tokens": outputTokens,
@@ -1690,8 +1691,9 @@ func chatCompletionUsage(inputTokens, outputTokens, cachedTokens, cacheCreationT
 }
 
 // writeUsageChunk writes the stream_options.include_usage final chunk:
-// empty choices, populated usage — matching OpenAI's documented shape.
-func writeUsageChunk(w io.Writer, id, model string, created int64, usage *StreamUsage, fields map[string]any) error {
+// empty choices, populated usage, matching OpenAI's documented shape. It
+// returns the usage it wrote.
+func writeUsageChunk(w io.Writer, id, model string, created int64, usage *StreamUsage, fields map[string]any) (map[string]any, error) {
 	if usage == nil {
 		usage = &StreamUsage{}
 	}
@@ -1712,16 +1714,16 @@ func writeUsageChunk(w io.Writer, id, model string, created int64, usage *Stream
 	}
 	body, err := json.Marshal(chunk)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write([]byte("data: ")); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write(body); err != nil {
-		return err
+		return nil, err
 	}
 	_, err = w.Write([]byte("\n\n"))
-	return err
+	return usageBody, err
 }
 
 // SplitDoubleNewline is a bufio.Scanner SplitFunc that emits each "\n\n"-terminated block.
@@ -1868,13 +1870,22 @@ func orNil(s string) any {
 }
 
 // writeSettlementMetadata is dormant unless the caller negotiated async-v1.
-func writeSettlementMetadata(w io.Writer, control *StreamControl, result StreamResult, responses bool) error {
+// shown is the usage a chat stream's usage chunk gave. A client keeps the last
+// usage it reads, so usage here repeats it, under what settlement says.
+func writeSettlementMetadata(w io.Writer, control *StreamControl, result StreamResult, shown map[string]any, responses bool) error {
 	if control == nil || control.AfterTerminal == nil {
 		return nil
 	}
 	metadata, err := control.AfterTerminal(result)
 	if err != nil || len(metadata) == 0 {
 		return err
+	}
+	if usage, ok := metadata["usage"].(map[string]any); ok {
+		for key, value := range shown {
+			if _, settled := usage[key]; !settled {
+				usage[key] = value
+			}
+		}
 	}
 	body, err := json.Marshal(metadata)
 	if err != nil {

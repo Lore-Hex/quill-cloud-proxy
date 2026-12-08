@@ -33,6 +33,13 @@ func (m *multiClient) InvokeDecide(ctx context.Context, req *DecideRequest, opti
 	if provider == "azure" {
 		return m.azure.InvokeDecide(ctx, req, options...)
 	}
+	if provider == basetenProvider {
+		if m.baseten == nil || req == nil || !isBasetenSystemOneModel(req.Model) ||
+			(option.UpstreamModel != "" && option.UpstreamModel != req.Model) {
+			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+		}
+		return m.baseten.InvokeDecide(ctx, req, options...)
+	}
 	if client := m.direct[provider]; client != nil {
 		return client.InvokeDecide(ctx, req, options...)
 	}
