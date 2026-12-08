@@ -44,9 +44,6 @@ type auctionWorkerState struct {
 	// after them from ever being reached.
 	scanAfterName   string
 	readyAfterBatch string
-	// The order after which the next reading of the ready list goes on,
-	// when the last one used up its pages before the list ended.
-	readyAfterOrderID string
 
 	// Bounded per-batch goroutine pool shared across ticks and scans.
 	maxWorkers int
@@ -472,13 +469,13 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 
 func (s *Service) listAuctionReadyOrders(ctx context.Context) ([]trustedrouter.AuctionReadyOrder, error) {
 	var all []trustedrouter.AuctionReadyOrder
-	// One poll reads at most auctionReadyMaxPages pages. A poll that used
-	// them up before the list ended is continued by the next poll after the
-	// order it read last, so that orders beyond the first pages are reached
-	// too; a poll that reached the end, or failed, lets the next one start
-	// at the head.
-	afterOrderID := s.auctionWorker.readyAfterOrderID
-	s.auctionWorker.readyAfterOrderID = ""
+	// Every poll reads from the head of the list, at most
+	// auctionReadyMaxPages pages of it: the first 10,000 ready orders. An
+	// order beyond them is not started until those before it leave the list.
+	// A poll does not go on where the last one's pages ran out: the pass over
+	// the orders keeps its own place, and two lists that take turns would
+	// each put it back to the start.
+	afterOrderID := ""
 	for range auctionReadyMaxPages {
 		res, err := s.auction.Grants.AuctionOrdersReady(ctx, trustedrouter.AuctionOrdersReadyRequest{
 			Limit:        auctionReadyLimit,
@@ -500,7 +497,6 @@ func (s *Service) listAuctionReadyOrders(ctx context.Context) ([]trustedrouter.A
 		}
 		afterOrderID = nextAfter
 	}
-	s.auctionWorker.readyAfterOrderID = afterOrderID
 	return all, nil
 }
 
@@ -700,7 +696,7 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 		return
 	}
 
-	resumedOpen, retry, err := s.resumeAuctionGrantRecords(leaseCtx, aj, states)
+	resumedOpen, retry, err := s.resumeAuctionGrantRecords(leaseCtx, cancelLease, lease, aj, states)
 	if err != nil {
 		releaseLease(retry)
 		return
@@ -793,6 +789,8 @@ func stopAuctionGrantRenewers(grants []activeAuctionGrant) {
 
 func (s *Service) resumeAuctionGrantRecords(
 	ctx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
 	aj auctionJob,
 	states []auctionItemState,
 ) ([]activeAuctionGrant, bool, error) {
@@ -835,7 +833,13 @@ func (s *Service) resumeAuctionGrantRecords(
 			// closed with a write under the record's generation, so after
 			// this one an instance that held the grant before, and may
 			// still be running a request under it, can no longer close it
-			// with what it counted.
+			// with what it counted. For the same reason the record is not
+			// written by an instance whose job lease is at its end: it would
+			// keep the one that holds the job from closing the grant.
+			if !lease.stillHeld(s.now(), cancelLease) {
+				stopAuctionGrantRenewers(resumedOpen)
+				return nil, false, errLeaseLost
+			}
 			if err := s.updateAuctionGrantRecord(ctx, aj.ID, rec); err != nil {
 				stopAuctionGrantRenewers(resumedOpen)
 				return nil, true, err
@@ -845,7 +849,9 @@ func (s *Service) resumeAuctionGrantRecords(
 			continue
 		}
 		if _, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
-			if retry, settleErr := s.closeAndSettleAuctionGrant(ctx, aj, states, rec); settleErr != nil {
+			// The renewals before this answer may have taken the job's lease
+			// to its end.
+			if retry, settleErr := s.closeRunAuctionGrant(ctx, cancelLease, lease, aj, states, rec); settleErr != nil {
 				stopAuctionGrantRenewers(resumedOpen)
 				return nil, retry, settleErr
 			}
@@ -964,6 +970,9 @@ func (s *Service) recordAndRunClaimedAuctionGrants(
 				// An open record that was already there was written by
 				// another run of this job, which may still be going on: it
 				// is taken up with a write, as on resume.
+				if !lease.stillHeld(s.now(), cancelLease) {
+					return false, errLeaseLost
+				}
 				if err := s.updateAuctionGrantRecord(leaseCtx, aj.ID, rec); err != nil {
 					return true, err
 				}
@@ -1903,7 +1912,7 @@ func (s *Service) listAuctionGrantRecords(
 }
 
 // closeRunAuctionGrant closes and settles a grant this instance ran requests
-// under, unless the job's lease is at its end as this instance last wrote
+// under, or was refused when it took the grant up, unless the job's lease is at its end as this instance last wrote
 // it. Another instance may hold the job by then and run requests under the
 // same grant, and what this instance counted would settle the grant short.
 // The record stays open for whoever holds the job.
@@ -2533,14 +2542,14 @@ func auctionDeadlineWaitReason(res *trustedrouter.AuctionOrderStatusResult) stri
 	default:
 		return "status_unknown"
 	}
-	if res.Quantity <= 0 || res.FilledQuantity < 0 || res.OpenQuantity < 0 {
+	// The order is a batch, so it has no more requests than a batch can. What
+	// is left of it is taken once and compared: numbers of any size cannot
+	// wrap around.
+	left := res.Quantity - res.FilledQuantity
+	if res.Quantity <= 0 || res.Quantity > maxBatchRequests || res.FilledQuantity < 0 || res.OpenQuantity < 0 || res.OpenQuantity > left {
 		return "status_numbers"
 	}
-	underGrant := res.Quantity - res.FilledQuantity - res.OpenQuantity
-	if underGrant < 0 {
-		return "status_numbers"
-	}
-	if underGrant > 0 {
+	if res.OpenQuantity < left {
 		return "work_under_grant"
 	}
 	return ""
@@ -2696,7 +2705,7 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 	}
 
 	// Step 1: settle or resume existing grant records.
-	resumedOpen, retry, err := s.resumeAuctionGrantRecords(leaseCtx, aj, states)
+	resumedOpen, retry, err := s.resumeAuctionGrantRecords(leaseCtx, cancelLease, lease, aj, states)
 	if err != nil {
 		releaseLease(retry)
 		return

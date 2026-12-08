@@ -831,6 +831,58 @@ func TestAuctionTextOnlySkipsSchemasAndMetadata(t *testing.T) {
 	}
 }
 
+// In a batch that takes providers outside the confidential list, a request
+// may not ask the model to think: on a Claude model a thinking budget raises
+// the output limit above the registered one. A key is refused whatever its
+// value, on every endpoint; a confidential batch may carry it.
+func TestAuctionOpenBatchRefusesThinkingSettings(t *testing.T) {
+	t.Parallel()
+	inputs := map[string]string{
+		"/v1/chat/completions": `"messages":[{"role":"user","content":"hi"}]`,
+		"/v1/responses":        `"input":"hi"`,
+		"/v1/messages":         `"messages":[{"role":"user","content":"hi"}]`,
+	}
+	values := map[string][]string{
+		"reasoning":            {`{"max_tokens":1024}`, `{"thinking_budget":1024}`, `{"budget_tokens":1024}`, `{"effort":"high"}`, `{"enabled":false}`, `true`, `"high"`, `null`},
+		"reasoning_effort":     {`"high"`, `"none"`, `null`},
+		"thinking":             {`{"type":"enabled","budget_tokens":1024}`, `{"type":"disabled"}`, `null`},
+		"enable_thinking":      {`true`, `false`, `null`},
+		"chat_template_kwargs": {`{"enable_thinking":true}`, `{"thinking":true}`, `{}`, `null`},
+		"output_config":        {`{"effort":"high"}`, `{}`, `null`},
+	}
+	if len(values) != len(auctionOpenForbiddenTopLevelKeys) {
+		t.Fatalf("the test has %d keys, the gateway refuses %q", len(values), auctionOpenForbiddenTopLevelKeys)
+	}
+	parse := func(endpoint, pool, extra string) *APIError {
+		_, apiErr := parseCreate([]byte(fmt.Sprintf(
+			`{"endpoint":%q,"model":"professional","pool":{"max_price":"85%%","finish_within":"1h"%s},"requests":[{"custom_id":"plain","body":{%s,"max_tokens":16}},{"custom_id":"x","body":{%s,"max_tokens":16%s}}]}`,
+			endpoint, pool, inputs[endpoint], inputs[endpoint], extra,
+		)), true)
+		return apiErr
+	}
+	for endpoint := range inputs {
+		if apiErr := parse(endpoint, `,"min_privacy":"open"`, ""); apiErr != nil {
+			t.Fatalf("control: %s, open, no thinking setting: %#v", endpoint, apiErr)
+		}
+		for key, list := range values {
+			for _, value := range list {
+				extra := fmt.Sprintf(`,%q:%s`, key, value)
+				apiErr := parse(endpoint, `,"min_privacy":"open"`, extra)
+				wantMessage := fmt.Sprintf(`request 1 ("x"): %s is not supported in pool batches with min_privacy "open"`, key)
+				if apiErr == nil || apiErr.Status != 400 || apiErr.Code != "unsupported_parameter" ||
+					apiErr.Param != "requests[1].body."+key || apiErr.Message != wantMessage {
+					t.Errorf("%s, open, %s: %#v, want 400 unsupported_parameter for requests[1].body.%s: %s", endpoint, extra, apiErr, key, wantMessage)
+				}
+				for _, pool := range []string{"", `,"min_privacy":"confidential"`} {
+					if apiErr := parse(endpoint, pool, extra); apiErr != nil {
+						t.Errorf("%s, confidential (%q), %s: %#v, want it accepted", endpoint, pool, extra, apiErr)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestAuctionAdditionalForbiddenTopLevelKeys(t *testing.T) {
 	t.Parallel()
 

@@ -231,6 +231,13 @@ Every item in `requests` is validated at submission:
 - forbidden top-level keys are rejected (`provider`, `models`, `plugins`,
   `web_search_options`, `audio`, `deidentify`, `previous_response_id`,
   `conversation`, `prompt`, `safety_identifier`, `route`, `allow_fallbacks`);
+- in a batch with `min_privacy` `"open"`, thinking and reasoning settings are
+  rejected as well (`reasoning`, `reasoning_effort`, `thinking`,
+  `enable_thinking`, `chat_template_kwargs`, `output_config`, whatever their
+  value). On a Claude model a thinking budget raises the output limit the
+  provider is sent above the one the request registered, and a run at the
+  spot price is charged for what comes out. The compiled confidential routes
+  reach no Claude model, so a confidential batch may carry them;
 - `stream` is rejected, `n` must be `1` if set, `modalities` must be
   `["text"]` if set, and `store` and `background` must be absent or `false`;
 - `tools` entries must be objects with `type: "function"`; on `/v1/messages`
@@ -308,10 +315,10 @@ re-polled on later ticks), and loop shutdown waits for running work to stop
 through its context. A ready pass that could not start every listed order
 goes on, at the next tick, after the order it dealt with last and wraps
 around, so that orders at the head of the list cannot keep the later ones
-from being started. One poll reads at most 20 pages of the ready list; a
-poll that used them up before the list ended is continued by the next poll
-after the last order it read, and a poll that reached the list's end, or
-failed, lets the next one start at the head. A scan that is due (below) goes
+from being started. Every poll reads the ready list from its head, and at
+most 20 pages of it: the first 10,000 ready orders. An order beyond them is
+not started until enough of the orders before it have left the list; until
+then only its deadline, which the scan finds, is sure to be served. A scan that is due (below) goes
 before the tick's ready pass, so that ready orders cannot keep the scan's
 jobs from the free workers.
 
@@ -321,8 +328,8 @@ the end of the lease as this instance last wrote it is 20 seconds away (a
 sixth of the lease), the instance claims no grant, starts no request for the
 batch (under a grant or at the spot price), closes no grant, cancels the
 batch's work and logs one line (`batch.auction_job_lease_expired`). The check
-is made before each claim round, before each request start, before each
-close of a grant, and at the moment a granted request's run returns: its
+is made before each claim round, before an open grant is taken up, before
+each request start, before each close of a grant, and at the moment a granted request's run returns: its
 result is kept only if the job's lease, like the grant's lease (step 4), was
 still held then, and is discarded otherwise (`batch.auction_result_discarded`;
 the request stays open and nothing is counted or charged for it). Once the
@@ -502,11 +509,11 @@ the first page next time and forgets its place inside the page:
   the three numbers and the reason (`order_open`, `order_filled`,
   `work_under_grant`, `status_numbers`, `status_unknown`); a batch whose
   wait never ends is seen by that line repeating every 30 seconds or more.
-  An answer whose numbers cannot be read (no quantity, a negative number,
-  more filled and open than there is) keeps the batch waiting on purpose,
-  with the reason `status_numbers`: the spot price is not used on an answer
-  that does not say that no grant is out. Then the remaining pending items
-  are handled:
+  An answer whose numbers cannot be read (no quantity, a negative number, a
+  quantity larger than a batch can be, more filled and open than there is)
+  keeps the batch waiting on purpose, with the reason `status_numbers`: the
+  spot price is not used on an answer that does not say that no grant is out.
+  Then the remaining pending items are handled:
   - If the order status is `canceled` or `rejected`, or `on_deadline` is
     `"cancel"`, nothing more runs and the batch ends with status `expired`
     (serving only already-finished items).
@@ -571,9 +578,15 @@ happen, each case needing both faults:
   still be in flight at the same time while a stale instance is running;
   then a provider works twice and the buyer is charged once.
 - A provider runs a request twice and is paid for it once.
+- A batch that ends at its deadline without the spot price is finished with
+  counts that leave out a result the stale instance stored after the job was
+  taken over. The result itself is served, and charged by its grant.
 
-No case charges a buyer above a request's registered bound, and none reaches
-a batch without a `pool` block.
+A granted run is never charged above the request's registered bound. A run
+at the spot price is charged as an ordinary request, for the usage the
+provider reports; the gateway sends the provider the registered output limit,
+which the refusal of thinking settings in an `"open"` batch keeps from being
+raised. No case reaches a batch without a `pool` block.
 
 ### Before Pool opens beyond the allow-listed test workspaces
 
@@ -582,6 +595,8 @@ Required, together with the control plane's own conditions for opening:
 1. Result writes are fenced by the job's lease generation instead of a clock
    margin, so that a stale instance cannot publish a result at all.
 2. The worker is reviewed again in full after that change.
+3. The ready list is read to its end. Today one poll reads its first 10,000
+   orders, which the test workspaces cannot fill.
 
 To be decided by then: whether the grant-and-spot double charge, which is
 ruled out above only together with the control plane's count, gets a fence

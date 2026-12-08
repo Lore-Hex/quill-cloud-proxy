@@ -143,7 +143,7 @@ func validateCreate(req *CreateRequest) *APIError {
 		}
 		if req.pool != nil {
 			var bound trustedrouter.AuctionRequestBound
-			body, bound, err = validateAuctionRequest(req.Endpoint, i, item.CustomID, body)
+			body, bound, err = validateAuctionRequest(req.Endpoint, req.pool.MinPrivacy, i, item.CustomID, body)
 			if err != nil {
 				return err
 			}

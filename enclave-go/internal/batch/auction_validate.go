@@ -57,6 +57,22 @@ var auctionForbiddenTopLevelKeys = []string{
 	"allow_fallbacks",
 }
 
+// auctionOpenForbiddenTopLevelKeys are refused as well in a batch whose
+// min_privacy is "open". They ask a model to think, and on a Claude model a
+// thinking budget raises the output limit the provider is sent above the one
+// the request registered. A spot run is charged as an ordinary request, so
+// what comes out above the registered limit would be charged too. Only an
+// "open" batch can reach a Claude model: the compiled confidential routes
+// name none.
+var auctionOpenForbiddenTopLevelKeys = []string{
+	"reasoning",
+	"reasoning_effort",
+	"thinking",
+	"enable_thinking",
+	"chat_template_kwargs",
+	"output_config",
+}
+
 var allAuctionOutputCapFields = []string{
 	"max_tokens",
 	"max_completion_tokens",
@@ -450,6 +466,7 @@ func wrapAuctionRequestError(index int, customID string, err *APIError) *APIErro
 // and returns the final stored body bytes and its registered token bound.
 func validateAuctionRequest(
 	endpoint string,
+	minPrivacy string,
 	index int,
 	customID string,
 	normalized json.RawMessage,
@@ -463,7 +480,7 @@ func validateAuctionRequest(
 	if apiErr := validateAuctionTopLevelKeys(body); apiErr != nil {
 		return nil, trustedrouter.AuctionRequestBound{}, wrapAuctionRequestError(index, customID, apiErr)
 	}
-	if apiErr := rejectAuctionForbiddenKeys(body); apiErr != nil {
+	if apiErr := rejectAuctionForbiddenKeys(minPrivacy, body); apiErr != nil {
 		return nil, trustedrouter.AuctionRequestBound{}, wrapAuctionRequestError(index, customID, apiErr)
 	}
 	if apiErr := validateAuctionGenerationParams(body); apiErr != nil {
@@ -528,11 +545,25 @@ func validateAuctionTopLevelKeys(body map[string]json.RawMessage) *APIError {
 	return nil
 }
 
-func rejectAuctionForbiddenKeys(body map[string]json.RawMessage) *APIError {
+func rejectAuctionForbiddenKeys(minPrivacy string, body map[string]json.RawMessage) *APIError {
 	for _, key := range auctionForbiddenTopLevelKeys {
 		if _, exists := body[key]; exists {
 			return badRequest(
 				fmt.Sprintf("%s is not supported in pool batches", key),
+				"."+key,
+				"unsupported_parameter",
+			)
+		}
+	}
+	// Every batch that is not confidential, so that a value added later is
+	// refused until it is looked at.
+	if minPrivacy == auctionMinPrivacyConfidential {
+		return nil
+	}
+	for _, key := range auctionOpenForbiddenTopLevelKeys {
+		if _, exists := body[key]; exists {
+			return badRequest(
+				fmt.Sprintf("%s is not supported in pool batches with min_privacy %q", key, minPrivacy),
 				"."+key,
 				"unsupported_parameter",
 			)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -332,71 +333,334 @@ func TestAuctionWorkerAScanThatCouldNotStartIsDueAgainAtTheNextTick(t *testing.T
 	}
 }
 
-// One poll reads at most auctionReadyMaxPages pages of the ready list. A poll
-// that used them up before the list ended is continued by the next poll, so
-// that an order beyond the first pages is reached; a poll that reached the
-// end, or failed, lets the next one start at the head.
-func TestAuctionWorkerReadsTheReadyListOnFromWhereItsPagesRanOut(t *testing.T) {
+// Every poll reads the ready list from its head and at most
+// auctionReadyMaxPages pages of it, whatever the poll before it read.
+func TestAuctionWorkerReadsTheReadyListFromItsHeadOnEveryPoll(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t)
 	perPoll := auctionReadyLimit * auctionReadyMaxPages
-	orders := make([]trustedrouter.AuctionReadyOrder, perPoll+1)
-	for i := range orders {
-		orders[i] = trustedrouter.AuctionReadyOrder{OrderID: fmt.Sprintf("pool_%032x", i+1), BatchID: fmt.Sprintf("batch_pool_%032x", i+1)}
+	if perPoll != 10_000 {
+		t.Fatalf("a poll reads at most %d orders; the design text says 10,000", perPoll)
 	}
-	var mu sync.Mutex
-	var firstAfter []string
-	newPoll := true
+	orders := readyOrdersForTest(perPoll + 1)
+	var after []string
 	fail := false
-	h.grants.readyFn = func(_ context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if newPoll {
-			firstAfter = append(firstAfter, req.AfterOrderID)
-			newPoll = false
-		}
+	list := readyListForTest(orders)
+	h.grants.readyFn = func(ctx context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		after = append(after, req.AfterOrderID)
 		if fail {
 			return nil, errors.New("connection reset")
 		}
+		return list(ctx, req)
+	}
+	var wantAfter []string
+	for page := range auctionReadyMaxPages {
+		last := ""
+		if page > 0 {
+			last = orders[page*auctionReadyLimit-1].OrderID
+		}
+		wantAfter = append(wantAfter, last)
+	}
+	for poll := range 3 {
+		after = nil
+		got, err := h.service.listAuctionReadyOrders(t.Context())
+		if err != nil || !slices.Equal(got, orders[:perPoll]) {
+			t.Fatalf("poll %d: %d orders, err %v, want the first %d", poll, len(got), err, perPoll)
+		}
+		if !slices.Equal(after, wantAfter) {
+			t.Fatalf("poll %d asked after %q, want %q", poll, after, wantAfter)
+		}
+	}
+	fail = true
+	if _, err := h.service.listAuctionReadyOrders(t.Context()); err == nil {
+		t.Fatal("control: the failing poll returned no error")
+	}
+	fail, after = false, nil
+	if _, err := h.service.listAuctionReadyOrders(t.Context()); err != nil || !slices.Equal(after, wantAfter) {
+		t.Fatalf("the poll after a failed one: err %v, asked after %q, want %q", err, after, wantAfter)
+	}
+}
+
+// With one worker and more ready orders than a poll reads, the orders of the
+// list's head still take turns: the second one is not kept from starting by
+// the place the last pass stopped at.
+func TestAuctionReadyOrdersTakeTurnsWhenTheListIsLongerThanAPoll(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t, func(o *Options, a *AuctionOptions) { o.JobWorkers = 1; a.ScanInterval = 24 * time.Hour })
+	st := &blockingActiveReadStore{ObjectStore: h.service.store, started: make(chan string, 1), release: make(chan struct{})}
+	h.service.store = st
+	h.service.auctionWorker.lastScan = h.clock.Now()
+	orders := readyOrdersForTest(auctionReadyLimit*auctionReadyMaxPages + 1)
+	h.grants.readyFn = readyListForTest(orders)
+	var started, want []string
+	for i := range 8 {
+		h.service.runAuctionTick(t.Context())
+		select {
+		case name := <-st.started:
+			started = append(started, name)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("tick %d started no job", i)
+		}
+		st.release <- struct{}{}
+		h.service.waitAuctionWorkerIdle()
+		h.clock.Advance(31 * time.Second)
+		want = append(want, auctionActiveJobName(orders[i].BatchID))
+	}
+	if !slices.Equal(started, want) {
+		t.Fatalf("jobs started = %q, want %q", started, want)
+	}
+}
+
+// blockingActiveReadStore holds every read of a job until it is released and
+// then fails it, so that the worker is busy for the rest of the tick.
+type blockingActiveReadStore struct {
+	ObjectStore
+	started chan string
+	release chan struct{}
+}
+
+func (s *blockingActiveReadStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if strings.HasPrefix(name, auctionActivePrefix) {
+		s.started <- name
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+		}
+		return StoredObject{}, errors.New("temporary read failure")
+	}
+	return s.ObjectStore.Get(ctx, name)
+}
+
+func readyOrdersForTest(n int) []trustedrouter.AuctionReadyOrder {
+	orders := make([]trustedrouter.AuctionReadyOrder, n)
+	for i := range orders {
+		orders[i] = trustedrouter.AuctionReadyOrder{OrderID: fmt.Sprintf("pool_%032x", i+1), BatchID: fmt.Sprintf("batch_pool_%032x", i+1)}
+	}
+	return orders
+}
+
+// readyListForTest answers as the control plane does: ordered by order id,
+// the orders after the one asked after, at most a page of them.
+func readyListForTest(orders []trustedrouter.AuctionReadyOrder) func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+	return func(_ context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 		start := 0
 		for req.AfterOrderID != "" && start < len(orders) && orders[start].OrderID <= req.AfterOrderID {
 			start++
 		}
 		return &trustedrouter.AuctionOrdersReadyResult{Orders: orders[start:min(start+req.Limit, len(orders))]}, nil
 	}
-	poll := func(failing bool) ([]trustedrouter.AuctionReadyOrder, error) {
-		mu.Lock()
-		newPoll, fail = true, failing
-		mu.Unlock()
-		return h.service.listAuctionReadyOrders(t.Context())
-	}
+}
 
-	first, err := poll(false)
-	if err != nil || len(first) != perPoll || first[0] != orders[0] {
-		t.Fatalf("first poll: %d orders, err %v, want the first %d", len(first), err, perPoll)
+// A grant taken up again whose renewal is refused for good is closed and
+// settled, but not once the job's lease is at its end: another instance may
+// hold the job by then and be running requests under that grant.
+func TestAuctionResumeLeavesARefusedGrantOpenAtTheJobLeasesEnd(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// Grants in all, of which the last one's renewal is refused, and how
+		// long each renewal takes. The job's lease of two minutes is at its
+		// end after 100 seconds. Every renewal is inside one call's limit of
+		// 10 seconds, but for the last rows'.
+		grants     int
+		renewal    time.Duration
+		deadline   bool
+		wantClosed bool
+	}{
+		{"control: ready order, the lease still held", 11, 9 * time.Second, false, true},
+		{"control: deadline, the lease still held", 11, 9 * time.Second, true, true},
+		{"ready order, the lease at its end", 12, 9 * time.Second, false, false},
+		{"deadline, the lease at its end", 12, 9 * time.Second, true, false},
+		{"ready order, one slow renewal", 1, 100 * time.Second, false, false},
+		{"deadline, one slow renewal", 1, 100 * time.Second, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			created := h.createPoolBatch(t, makeNItemPoolBody(tc.grants))
+			h.grantExec.fn = func(context.Context, string, string, []byte, string, trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusServiceUnavailable, "", nil, trustedrouter.AuctionGrantOutcome{}, nil
+			}
+			refused := ""
+			for i := range tc.grants {
+				refused = fmt.Sprintf("grant_%02d", i)
+				if _, _, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, routableClaimedGrant(refused, created.Pool.OrderID, 1), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.deadline {
+				markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+			}
+			refusals := 0
+			h.grants.renewFn = func(_ context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+				h.clock.Advance(tc.renewal)
+				if req.GrantID == refused {
+					refusals++
+					return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusConflict, Type: "grant_expired"}
+				}
+				return &trustedrouter.AuctionGrantRenewResult{}, nil
+			}
+
+			h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
+
+			if refusals != 1 {
+				t.Fatalf("control: refused renewals = %d, want 1", refusals)
+			}
+			settled := slices.ContainsFunc(h.grants.settleReqs, func(req trustedrouter.AuctionGrantSettleRequest) bool { return req.GrantID == refused })
+			state := auctionGrantRecordState(t, h, created.ID, refused)
+			if tc.wantClosed {
+				if !settled || state != auctionGrantStateSettled {
+					t.Fatalf("control: record state = %q, settle requests = %#v, want %q settled", state, h.grants.settleReqs, refused)
+				}
+				return
+			}
+			if len(h.grants.settleReqs) != 0 || state != auctionGrantStateOpen || countLogLines(h, "batch.auction_job_lease_expired ") != 1 {
+				t.Fatalf("record state = %q, settle requests = %#v, want %q left open and nothing settled", state, h.grants.settleReqs, refused)
+			}
+			if len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+				t.Fatalf("requests run = %d granted and %d at the spot price, want none", len(h.grantExec.calls), len(h.ordExec.calls))
+			}
+		})
 	}
-	second, err := poll(false)
-	if err != nil || len(second) != 1 || second[0] != orders[perPoll] {
-		t.Fatalf("second poll: %d orders, err %v, want the one order beyond the first poll's pages", len(second), err)
+}
+
+// Taking an open grant up is a write of its record, which keeps whoever wrote
+// the record before from closing the grant. So it is not made once the job's
+// lease is at its end: the instance that holds the job by then would be the
+// one kept from closing.
+func TestAuctionWorkerTakesNoOpenGrantUpAtTheJobLeasesEnd(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"ready order", "deadline", "claim"} {
+		for _, tc := range []struct {
+			name   string
+			delay  time.Duration
+			wantUp bool
+		}{
+			{"control: the job lease held", 99 * time.Second, true},
+			{"the job lease at its end", 100 * time.Second, false},
+		} {
+			t.Run(path+", "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+				created := h.createPoolBatch(t, validPoolCreateBody())
+				grant := routableClaimedGrant("grant_taken_up", created.Pool.OrderID, 2)
+				var written int64
+				write := func() {
+					rec, _, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, grant, "")
+					if err != nil {
+						t.Errorf("control: the record: %v", err)
+						return
+					}
+					written = rec.generation
+				}
+				if path == "claim" {
+					// The other run of the job writes its record while this
+					// one's claim of the same grant is on its way.
+					claim := claimOnceFn(grant, nil)
+					h.grants.claimFn = func(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+						if written == 0 {
+							write()
+							h.clock.Advance(tc.delay)
+						}
+						return claim(ctx, req)
+					}
+				} else {
+					write()
+					h.grants.renewFn = func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+						h.clock.Advance(tc.delay)
+						return &trustedrouter.AuctionGrantRenewResult{}, nil
+					}
+				}
+				if path == "deadline" {
+					markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+				}
+
+				h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
+
+				rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, "grant_taken_up")
+				if err != nil || written == 0 {
+					t.Fatalf("control: record = %#v err = %v, first written as generation %d", rec, err, written)
+				}
+				if up := rec.generation != written; up != tc.wantUp {
+					t.Fatalf("record generation = %d, first written as %d, want taken up = %v", rec.generation, written, tc.wantUp)
+				}
+			})
+		}
 	}
-	third, err := poll(false)
-	if err != nil || len(third) != perPoll || third[0] != orders[0] {
-		t.Fatalf("third poll: %d orders, err %v, want the head of the list again", len(third), err)
+}
+
+// A request does not run at the spot price while storage cannot say whether
+// its result is there. The job is let go with a retry, and the request runs
+// once storage answers.
+func TestAuctionSpotFallbackWaitsForStorageToAnswer(t *testing.T) {
+	t.Parallel()
+	for _, call := range []string{"list", "get", "none (control)"} {
+		t.Run(call, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+			created := h.createPoolBatch(t, validPoolCreateBody())
+			order := trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID}
+			markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+			h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				return &trustedrouter.AuctionOrderStatusResult{OrderID: req.OrderID, Status: "expired"}, nil
+			}
+			st := &failingItemReadStore{ObjectStore: h.service.store, name: auctionItemResultName(created.ID, 0), call: call}
+			h.service.store = st
+
+			h.service.processAuctionReadyOrder(t.Context(), order)
+
+			if call == "none (control)" {
+				if st.failed.Load() != 0 || len(h.ordExec.calls) != 2 {
+					t.Fatalf("control: failed reads = %d, requests at the spot price = %d, want 0 and 2", st.failed.Load(), len(h.ordExec.calls))
+				}
+				return
+			}
+			if st.failed.Load() != 1 || len(h.ordExec.calls) != 0 {
+				t.Fatalf("failed reads = %d, requests at the spot price = %#v, want one and none", st.failed.Load(), h.ordExec.calls)
+			}
+			if aj := readActiveAuctionJob(t, h, created.ID); aj.LeaseOwner != "" || aj.NextAttemptAt == 0 {
+				t.Fatalf("job owner=%q next attempt=%d, want the job let go with a retry", aj.LeaseOwner, aj.NextAttemptAt)
+			}
+			h.service.store = st.ObjectStore
+			h.clock.Advance(defaultAuctionRetryDelay)
+			h.service.processAuctionReadyOrder(t.Context(), order)
+			got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+			if apiErr != nil || got.Status != StatusCompleted || len(h.ordExec.calls) != 2 {
+				t.Fatalf("after storage answered: batch = %#v err = %#v, spot requests = %d, want completed with both run", got, apiErr, len(h.ordExec.calls))
+			}
+		})
 	}
-	if _, err := poll(true); err == nil {
-		t.Fatal("control: the failing poll returned no error")
+}
+
+// failingItemReadStore fails one of the two reads that look for one request's
+// result before it runs at the spot price: the listing of exactly that name,
+// or the read of an object the listing names.
+type failingItemReadStore struct {
+	ObjectStore
+	name   string
+	call   string
+	failed atomic.Int32
+}
+
+func (s *failingItemReadStore) List(ctx context.Context, prefix string, limit int, pageToken string) ([]ObjectMeta, string, error) {
+	if prefix == s.name {
+		switch s.call {
+		case "list":
+			s.failed.Add(1)
+			return nil, "", errors.New("temporary listing failure")
+		case "get":
+			return []ObjectMeta{{Name: s.name}}, "", nil
+		}
 	}
-	fifth, err := poll(false)
-	if err != nil || len(fifth) != perPoll || fifth[0] != orders[0] {
-		t.Fatalf("poll after a failed one: %d orders, err %v, want the head of the list", len(fifth), err)
+	return s.ObjectStore.List(ctx, prefix, limit, pageToken)
+}
+
+func (s *failingItemReadStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if name == s.name && s.call == "get" {
+		s.failed.Add(1)
+		return StoredObject{}, errors.New("temporary read failure")
 	}
-	last := orders[perPoll-1].OrderID
-	want := []string{"", last, "", last, ""}
-	mu.Lock()
-	defer mu.Unlock()
-	if fmt.Sprint(firstAfter) != fmt.Sprint(want) {
-		t.Fatalf("each poll's first request asked after %q, want %q", firstAfter, want)
-	}
+	return s.ObjectStore.Get(ctx, name)
 }
 
 // The charges of a batch's settled grants are added up without wrapping.
@@ -533,18 +797,31 @@ func TestAuctionWorkerClosesNoGrantOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string
+		path       string
 		delay      time.Duration
 		wantClosed bool
 	}{
-		{"control: the job lease was held when the grant's run ended", 99 * time.Second, true},
-		{"the job lease was at its end when the grant's run ended", 100 * time.Second, false},
+		{"control: claimed, the job lease was held when the grant's run ended", "claim", 99 * time.Second, true},
+		{"claimed, the job lease was at its end when the grant's run ended", "claim", 100 * time.Second, false},
+		{"control: resumed, the job lease was held", "resume", 99 * time.Second, true},
+		{"resumed, the job lease was at its end", "resume", 100 * time.Second, false},
+		{"control: resumed at the deadline, the job lease was held", "deadline", 99 * time.Second, true},
+		{"resumed at the deadline, the job lease was at its end", "deadline", 100 * time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
 			created := h.createPoolBatch(t, validPoolCreateBody())
 			orderID := created.Pool.OrderID
-			h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_close_late", orderID, 2), nil)
+			grant := routableClaimedGrant("grant_close_late", orderID, 2)
+			if tc.path == "claim" {
+				h.grants.claimFn = claimOnceFn(grant, nil)
+			} else if _, _, err := h.service.createAuctionGrantRecord(t.Context(), created.ID, grant, ""); err != nil {
+				t.Fatal(err)
+			}
+			if tc.path == "deadline" {
+				markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+			}
 			var runs atomic.Int32
 			// The run fails in the gateway before a provider is reached: the
 			// request stays open, nothing is stored, and the grant's run ends.
@@ -1017,6 +1294,13 @@ func TestAuctionDeadlineWaitsWhileWorkOfTheOrderIsUnderAGrant(t *testing.T) {
 			answer{Status: "expired", Quantity: 2, FilledQuantity: -1, OpenQuantity: 3}, 0, "", "status_numbers", [2]int{2, 1}},
 		{"expired, more filled and open than there is", "spot",
 			answer{Status: "expired", Quantity: 2, FilledQuantity: 1, OpenQuantity: 2}, 0, "", "status_numbers", [2]int{2, 1}},
+		// No order is larger than a batch can be.
+		{"control: expired, as large as a batch can be", "spot",
+			answer{Status: "expired", Quantity: maxBatchRequests, OpenQuantity: maxBatchRequests}, 2, StatusCompleted, "", [2]int{}},
+		{"expired, larger than a batch can be", "spot",
+			answer{Status: "expired", Quantity: maxBatchRequests + 1, FilledQuantity: 1, OpenQuantity: maxBatchRequests}, 0, "", "status_numbers", [2]int{2, 1}},
+		{"expired, numbers whose difference does not fit", "spot",
+			answer{Status: "expired", Quantity: 1, FilledQuantity: math.MaxInt, OpenQuantity: math.MaxInt}, 0, "", "status_numbers", [2]int{2, 1}},
 		{"filled, with requests still open here", "spot",
 			answer{Status: "filled", Quantity: 2, FilledQuantity: 2}, 0, "", "order_filled", [2]int{2, 1}},
 		{"still open in the book: no claim, no second answer", "spot",
