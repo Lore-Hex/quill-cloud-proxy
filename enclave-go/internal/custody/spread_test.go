@@ -1,0 +1,608 @@
+package custody
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// advertises reports whether the instance offers the epoch for sealing now.
+// Asking is what starts an epoch being advertised, as building the document
+// does.
+func advertises(i *testInstance, id EpochID) bool {
+	for _, epoch := range i.keyring.Sealable() {
+		if epoch.Record.EpochID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func preferredID(i *testInstance) (EpochID, bool) {
+	epoch, ok := i.keyring.Preferred()
+	return epoch.Record.EpochID, ok
+}
+
+func TestRegionOf(t *testing.T) {
+	cases := map[string]string{
+		"us-central1-a":           "us-central1",
+		"europe-west4-b":          "europe-west4",
+		"asia-northeast1-c":       "asia-northeast1",
+		"northamerica-northeast2": "",
+		"us-central1":             "",
+		"us-central1-":            "",
+		"us-central1-1":           "",
+		"us-central1-A":           "",
+		"us-central1-ab":          "",
+		"us-central1_a":           "",
+		"US-central1-a":           "",
+		"us central1-a":           "",
+		"1us-central1-a":          "",
+		"-central1-a":             "",
+		"-a":                      "",
+		"a":                       "",
+		"":                        "",
+		"x-a":                     "x",
+		"us-central1-a ":          "",
+		"us-central1-a\n":         "",
+		"us-centräl1-a":           "",
+	}
+	for zone, want := range cases {
+		if got := regionOf(zone); got != want {
+			t.Errorf("regionOf(%q) = %q, want %q", zone, got, want)
+		}
+	}
+	long := strings.Repeat("a", maxZoneLength-2) + "-b"
+	if got := regionOf(long); got != long[:len(long)-2] {
+		t.Errorf("a zone of %d characters has no region", len(long))
+	}
+	if got := regionOf("a" + long); got != "" {
+		t.Errorf("a zone of %d characters has region %q", len(long)+1, got)
+	}
+}
+
+func TestAnInstanceThatHearsNobodyAdvertisesAfterThirtyMinutes(t *testing.T) {
+	fleet, a := soloInstance(t)
+	record := a.mustCreate()
+	if got := a.keyring.Sealable(); len(got) != 0 {
+		t.Fatalf("a new epoch is advertised at once: %+v", got)
+	}
+	if _, ok := a.keyring.Preferred(); ok {
+		t.Fatalf("a pending epoch is preferred")
+	}
+	fleet.clock.Advance(30*minute - time.Second)
+	if advertises(a, record.EpochID) {
+		t.Fatalf("the epoch is advertised one second before it has been held for 30 minutes")
+	}
+	if public := a.keyring.Public(); len(public) != 1 || public[0].Advertised || public[0].Preferred {
+		t.Fatalf("the pending epoch must be listed as held and not advertised: %+v", public)
+	}
+	fleet.clock.Advance(time.Second)
+	if !advertises(a, record.EpochID) {
+		t.Fatalf("the epoch is not advertised after 30 minutes of hearing nobody")
+	}
+	if id, ok := preferredID(a); !ok || id != record.EpochID {
+		t.Fatalf("the advertised epoch is not preferred")
+	}
+}
+
+func TestACreatorThatHearsThreeRegionsWaitsForEachOfThem(t *testing.T) {
+	fleet, a := soloInstance(t) // us-central1
+	first := a.mustCreate().EpochID
+	others := []string{"europe-west4", "asia-northeast1", "us-east4"}
+
+	fleet.clock.Advance(minute)
+	for _, region := range others {
+		a.keyring.heardRequest(region, nil)
+	}
+	fleet.clock.Advance(19 * minute)
+	a.keyring.heardRequest("europe-west4", ids(first))
+	a.keyring.heardRequest("asia-northeast1", ids(first))
+	a.keyring.heardRequest("us-east4", nil)
+
+	// A second epoch that every region lists at once still waits its 30
+	// minutes.
+	fleet.clock.Advance(5 * minute)
+	second := a.mustCreate().EpochID
+	for _, region := range others {
+		a.keyring.heardRequest(region, ids(second))
+	}
+
+	fleet.clock.Advance(5 * minute) // 30 minutes after the first epoch was made
+	if advertises(a, first) {
+		t.Fatalf("the epoch is advertised although us-east4 is heard and holds no copy")
+	}
+	a.keyring.heardRequest("us-east4", ids(first))
+	if !advertises(a, first) {
+		t.Fatalf("the epoch is not advertised although every region heard from holds it")
+	}
+	if advertises(a, second) {
+		t.Fatalf("the second epoch is advertised after 5 minutes")
+	}
+	if id, _ := preferredID(a); id != first {
+		t.Fatalf("the preferred epoch must be the advertised one, not the newer pending one")
+	}
+	fleet.clock.Advance(25*minute - time.Second)
+	for _, region := range others {
+		a.keyring.heardRequest(region, ids(first, second))
+	}
+	if advertises(a, second) {
+		t.Fatalf("the second epoch is advertised one second early")
+	}
+	fleet.clock.Advance(time.Second)
+	if !advertises(a, second) {
+		t.Fatalf("the second epoch is not advertised 30 minutes after it was made")
+	}
+	if id, _ := preferredID(a); id != second {
+		t.Fatalf("the newest advertised epoch must be preferred")
+	}
+}
+
+func TestReplicasInTheCreatorsOwnRegionAreNotEnough(t *testing.T) {
+	fleet, a := soloInstance(t) // us-central1
+	id := a.mustCreate().EpochID
+	fleet.clock.Advance(29 * minute)
+	// Other boots in the creator's own region hold the epoch; another region
+	// is heard and does not.
+	a.keyring.heardRequest("us-central1", ids(id))
+	a.keyring.heardRequest("europe-west4", nil)
+	fleet.clock.Advance(minute)
+	if advertises(a, id) {
+		t.Fatalf("the epoch is advertised although the other region heard from holds no copy")
+	}
+	a.keyring.heardRequest("europe-west4", ids(id))
+	if !advertises(a, id) {
+		t.Fatalf("the epoch is not advertised although both regions hold it")
+	}
+}
+
+func TestAnInstancesOwnRegionIsCoveredByItself(t *testing.T) {
+	fleet, a := soloInstance(t) // us-central1
+	id := a.mustCreate().EpochID
+	fleet.clock.Advance(29 * minute)
+	// A request from the same region that does not list the epoch.
+	a.keyring.heardRequest("us-central1", nil)
+	fleet.clock.Advance(minute)
+	if !advertises(a, id) {
+		t.Fatalf("the instance's own region blocks its own epoch")
+	}
+
+	// Without a zone of its own, no region is covered that way.
+	lists, err := NewListState(testDigest("b"), fleet.signer, fleet.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, bundle := fleet.publish(testDigest("b"))
+	if _, err := lists.Offer(context.Background(), document, bundle); err != nil {
+		t.Fatal(err)
+	}
+	for _, zone := range []string{"", "nowhere"} {
+		keyring, err := NewKeyring(KeyringOptions{Now: fleet.clock.Now, Rand: newTestRand("b" + zone), SelfDigest: testDigest("b"), SelfZone: zone, Lists: lists})
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := keyring.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fleet.clock.Advance(29 * minute)
+		keyring.heardRequest("us-central1", nil)
+		fleet.clock.Advance(minute)
+		if got := keyring.Sealable(); len(got) != 0 {
+			t.Fatalf("zone %q: an instance without a region covered a region by itself: %v", zone, record.EpochID)
+		}
+	}
+}
+
+func TestARegionLastHeardMoreThanThirtyMinutesAgoNoLongerBlocks(t *testing.T) {
+	fleet, a := soloInstance(t)
+	id := a.mustCreate().EpochID
+	a.keyring.heardRequest("europe-west4", nil)
+	fleet.clock.Advance(30 * minute)
+	if advertises(a, id) {
+		t.Fatalf("a region heard exactly 30 minutes ago must still count")
+	}
+	fleet.clock.Advance(time.Second)
+	if !advertises(a, id) {
+		t.Fatalf("a region last heard 30 minutes and a second ago still blocks")
+	}
+}
+
+func TestAdvertisingDoesNotGoBack(t *testing.T) {
+	fleet, a := soloInstance(t)
+	first := a.mustCreate().EpochID
+	fleet.clock.Advance(30 * minute)
+	if !advertises(a, first) {
+		t.Fatalf("setup: the epoch should be advertised")
+	}
+	// A region appears that holds no copy. The advertised epoch stays; a new
+	// one has to wait for that region.
+	a.keyring.heardRequest("europe-west4", nil)
+	second := a.mustCreate().EpochID
+	fleet.clock.Advance(25 * minute)
+	a.keyring.heardRequest("europe-west4", nil)
+	fleet.clock.Advance(5 * minute)
+	if !advertises(a, first) {
+		t.Fatalf("an advertised epoch was withdrawn when a new region appeared")
+	}
+	if advertises(a, second) {
+		t.Fatalf("the new epoch is advertised although the region heard from holds no copy")
+	}
+	if id, _ := preferredID(a); id != first {
+		t.Fatalf("the preferred epoch changed to one that is not advertised")
+	}
+	// It stays advertised until its seal window ends, and not after.
+	record := a.keyring.epochs[first].record
+	fleet.clock.Set(record.SealNotAfter - 1)
+	a.keyring.heardRequest("asia-northeast1", nil)
+	if !advertises(a, first) {
+		t.Fatalf("an advertised epoch was withdrawn before its seal window ended")
+	}
+	fleet.clock.Set(record.SealNotAfter)
+	if advertises(a, first) {
+		t.Fatalf("an epoch is advertised after its seal window")
+	}
+	for _, epoch := range a.keyring.Public() {
+		if epoch.Record.EpochID == first && (epoch.Advertised || epoch.Preferred) {
+			t.Fatalf("an epoch past its seal window is listed as advertised: %+v", epoch)
+		}
+	}
+}
+
+func TestEvidenceWithoutARegionIsIgnored(t *testing.T) {
+	fleet, a := soloInstance(t)
+	id := a.mustCreate().EpochID
+	fleet.clock.Advance(29 * minute)
+	a.keyring.heardRequest(regionOf("somewhere"), nil)
+	a.keyring.heardRequest(regionOf(""), ids(id))
+	if len(a.keyring.heard) != 0 || len(a.keyring.epochs[id].regions) != 0 {
+		t.Fatalf("evidence without a region was recorded: heard %v, regions %v", a.keyring.heard, a.keyring.epochs[id].regions)
+	}
+	fleet.clock.Advance(minute)
+	if !advertises(a, id) {
+		t.Fatalf("a request without a region blocks advertising")
+	}
+}
+
+func TestAResponseFromASenderWithoutARegionIsNoEvidence(t *testing.T) {
+	fleet := newTestFleet(t)
+	document, bundle := fleet.publish(testDigest("a"))
+	holder := fleet.startWith("h", testDigest("a"), "somewhere", document, bundle)
+	requester := fleet.startWith("r", testDigest("a"), "europe-west4-b", document, bundle)
+	id := holder.mustCreate().EpochID
+	if result := requester.take(holder); len(result.NewEpochs) != 1 {
+		t.Fatalf("setup: %+v", result)
+	}
+	if got := requester.keyring.epochs[id].regions; len(got) != 0 {
+		t.Fatalf("a sender without a region was recorded as a holder in %v", got)
+	}
+	// The same epoch again, in a second response: still nothing.
+	second := holder.mustCreate().EpochID
+	requester.take(holder)
+	for _, epoch := range []EpochID{id, second} {
+		if got := requester.keyring.epochs[epoch].regions; len(got) != 0 {
+			t.Fatalf("a sender without a region was recorded as a holder in %v", got)
+		}
+	}
+	// And the holder, which has no region of its own, heard the requester's.
+	if _, heard := holder.keyring.heard["europe-west4"]; !heard {
+		t.Fatalf("the holder did not hear the requester's region")
+	}
+}
+
+func TestEvidenceIsRecordedOnlyForHeldUnexpiredEpochs(t *testing.T) {
+	fleet, a := soloInstance(t)
+	id := a.mustCreate().EpochID
+	unknown := EpochID{0xaa}
+	a.keyring.heardRequest("europe-west4", ids(unknown, id))
+	if _, known := a.keyring.epochs[id].regions["europe-west4"]; !known {
+		t.Fatalf("a region that lists a held epoch was not recorded")
+	}
+	if len(a.keyring.epochs) != 1 {
+		t.Fatalf("an epoch that is not held gained an entry")
+	}
+	fleet.clock.Set(a.keyring.epochs[id].record.OpenNotAfter)
+	a.keyring.heardRequest("asia-northeast1", ids(id))
+	if _, known := a.keyring.epochs[id].regions["asia-northeast1"]; known {
+		t.Fatalf("evidence was recorded for an epoch past its deadline")
+	}
+}
+
+func TestKnownRegionsAreBounded(t *testing.T) {
+	fleet, a := soloInstance(t)
+	id := a.mustCreate().EpochID
+	for i := range maxKnownRegions + 1 {
+		a.keyring.heardRequest(fmt.Sprintf("region-%02d", i), ids(id))
+	}
+	if got := len(a.keyring.epochs[id].regions); got != maxKnownRegions {
+		t.Fatalf("%d regions are remembered for one epoch, want %d", got, maxKnownRegions)
+	}
+	// The region that could not be remembered is heard and has no known
+	// holder, so the epoch is not advertised while it is heard.
+	fleet.clock.Advance(30 * minute)
+	if advertises(a, id) {
+		t.Fatalf("the epoch is advertised although a region heard from has no known holder")
+	}
+	fleet.clock.Advance(time.Second)
+	if !advertises(a, id) {
+		t.Fatalf("the epoch is not advertised once no region has been heard for 30 minutes")
+	}
+}
+
+func TestHeardRegionsAreBounded(t *testing.T) {
+	fleet, a := soloInstance(t)
+	for i := range maxHeardRegions {
+		a.keyring.heardRequest(fmt.Sprintf("region-%02d", i), nil)
+	}
+	fleet.clock.Advance(10 * minute)
+	id := a.mustCreate().EpochID
+	// One region more than can be remembered, while every remembered one is
+	// still fresh.
+	a.keyring.heardRequest("one-too-many", ids(id))
+	if len(a.keyring.heard) != maxHeardRegions || !a.keyring.unheard {
+		t.Fatalf("heard %d regions, unheard=%v; want %d and true", len(a.keyring.heard), a.keyring.unheard, maxHeardRegions)
+	}
+	if _, remembered := a.keyring.heard["one-too-many"]; remembered {
+		t.Fatalf("the region over the bound was remembered")
+	}
+
+	// 30 minutes later the remembered regions were last heard 40 minutes
+	// ago and no longer count. The one that could not be remembered was
+	// heard 30 minutes ago and cannot be checked: nothing starts to be
+	// advertised yet.
+	fleet.clock.Advance(30 * minute)
+	if advertises(a, id) {
+		t.Fatalf("an epoch started to be advertised while a region heard from could not be checked")
+	}
+	fleet.clock.Advance(time.Second)
+	if !advertises(a, id) {
+		t.Fatalf("the epoch is still not advertised 30 minutes and a second later")
+	}
+
+	// Regions that have aged out make room for new ones.
+	a.keyring.heardRequest("fresh", nil)
+	if len(a.keyring.heard) != 1 {
+		t.Fatalf("old regions were not dropped to make room: %d remembered", len(a.keyring.heard))
+	}
+	if _, remembered := a.keyring.heard["fresh"]; !remembered {
+		t.Fatalf("the new region was not remembered")
+	}
+}
+
+func TestDrainingMakesNoEpochAndStartsNoAdvertising(t *testing.T) {
+	fleet, a := soloInstance(t)
+	if a.keyring.Draining() {
+		t.Fatalf("a new keyring is draining")
+	}
+	advertised := a.mustCreate().EpochID
+	fleet.clock.Advance(30 * minute)
+	if !advertises(a, advertised) {
+		t.Fatalf("setup")
+	}
+	pending := a.mustCreate().EpochID
+
+	a.keyring.SetDraining(true)
+	if !a.keyring.Draining() {
+		t.Fatalf("Draining does not report the drain state")
+	}
+	if _, err := a.keyring.Create(); RefusalReason(err) != ReasonDraining {
+		t.Fatalf("Create while draining: err = %v, want draining", err)
+	}
+	if len(a.keyring.Public()) != 2 {
+		t.Fatalf("a refused Create changed the keyring")
+	}
+	fleet.clock.Advance(30 * minute)
+	if advertises(a, pending) {
+		t.Fatalf("an epoch started to be advertised while draining")
+	}
+	if !advertises(a, advertised) {
+		t.Fatalf("an epoch that was advertised before the drain was withdrawn")
+	}
+	if id, _ := preferredID(a); id != advertised {
+		t.Fatalf("the preferred epoch while draining must be the one already advertised")
+	}
+
+	// Everything else works while draining.
+	if _, err := a.keyring.WrapDEK(pending, make([]byte, dekSize), nil); err != nil {
+		t.Fatalf("WrapDEK while draining: %v", err)
+	}
+	if _, err := a.keyring.Sign(pending, []byte("m")); err != nil {
+		t.Fatalf("Sign while draining: %v", err)
+	}
+	incoming := handleFor(t, recordAt(fleet.clock.Unix()-10, 0x01), seedBytes(1))
+	if outcome := a.keyring.merge([]epochHandle{incoming}, ""); len(outcome.added) != 1 {
+		t.Fatalf("import while draining: %+v", outcome)
+	}
+
+	a.keyring.SetDraining(false)
+	if a.keyring.Draining() {
+		t.Fatalf("the drain state was not cleared")
+	}
+	if !advertises(a, pending) {
+		t.Fatalf("the pending epoch is not advertised after the drain was cleared")
+	}
+	if _, err := a.keyring.Create(); err != nil {
+		t.Fatalf("Create after the drain was cleared: %v", err)
+	}
+}
+
+// onReadRand calls a function before each read from its source.
+type onReadRand struct {
+	source io.Reader
+	before func()
+}
+
+func (r *onReadRand) Read(p []byte) (int, error) {
+	r.before()
+	return r.source.Read(p)
+}
+
+// The drain state is checked where an epoch is put into the keyring, under
+// the lock that the possession answer reads the keyring under. So an epoch
+// that was being made when the drain began is not kept, and an answer that
+// says draining names every epoch the instance has made.
+func TestADrainThatBeginsWhileAnEpochIsBeingMadeStopsIt(t *testing.T) {
+	_, a := soloInstance(t)
+	before := a.mustCreate()
+	a.keyring.rand = &onReadRand{source: newTestRand("in flight"), before: func() { a.keyring.SetDraining(true) }}
+
+	if _, err := a.keyring.Create(); RefusalReason(err) != ReasonDraining {
+		t.Fatalf("Create that was drawing its randomness when the drain began: err = %v, want draining", err)
+	}
+	if got := a.epochIDs(); !slices.Equal(got, ids(before.EpochID)) {
+		t.Fatalf("the keyring holds %v, want only the epoch made before the drain", got)
+	}
+	nonce := [32]byte{4}
+	answer, err := BuildPossessionAnswer(a.identity, a.keyring, nonce, a.token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[EpochID][]byte{before.EpochID: a.keyring.Public()[0].PossessionKey}
+	wire := checkPossessionAnswer(t, answer, nonce, keys)
+	if wire.Draining != 1 || len(wire.Proofs) != 1 || wire.Proofs[0].EpochID != before.EpochID {
+		t.Fatalf("the answer: draining = %d with %d proofs, want 1 with the one epoch made before the drain", wire.Draining, len(wire.Proofs))
+	}
+}
+
+// A draining instance still hands out what it holds, takes in what others
+// hold, proves and publishes. It only makes nothing.
+func TestADrainingInstanceStillAnswersAndImports(t *testing.T) {
+	d := newDuo(t)
+	d.holder.keyring.SetDraining(true)
+
+	if result := d.requester.take(d.holder); !slices.Equal(result.NewEpochs, ids(d.epoch.EpochID)) {
+		t.Fatalf("a draining holder did not hand its epoch over: %+v", result)
+	}
+	made := d.requester.mustCreate()
+	if result := d.holder.take(d.requester); !slices.Equal(result.NewEpochs, ids(made.EpochID)) {
+		t.Fatalf("a draining instance did not take an epoch in: %+v", result)
+	}
+	if _, err := d.holder.keyring.Create(); RefusalReason(err) != ReasonDraining {
+		t.Fatalf("Create while draining: err = %v, want draining", err)
+	}
+	if _, err := BuildDocument(d.holder.keyring, d.holder.lists); err != nil {
+		t.Fatalf("BuildDocument while draining: %v", err)
+	}
+	answer, err := BuildPossessionAnswer(d.holder.identity, d.holder.keyring, [32]byte{1}, d.holder.token())
+	if err != nil {
+		t.Fatalf("BuildPossessionAnswer while draining: %v", err)
+	}
+	var wire possessionAnswerWire
+	if err := decodeStrict(answer, 1<<20, &wire); err != nil || len(wire.Proofs) != 2 {
+		t.Fatalf("a draining instance proves %d epochs, want 2 (%v)", len(wire.Proofs), err)
+	}
+	if wire.Draining != 1 {
+		t.Fatalf("a draining instance's answer says draining = %d, want 1", wire.Draining)
+	}
+	if destroyed := d.holder.keyring.Sweep(); len(destroyed) != 0 {
+		t.Fatalf("a sweep while draining destroyed %v", destroyed)
+	}
+}
+
+// threeRegions is three instances of one image in three regions, with one
+// accepted list.
+func threeRegions(t *testing.T) (*testFleet, *testInstance, *testInstance, *testInstance) {
+	t.Helper()
+	fleet := newTestFleet(t)
+	document, bundle := fleet.publish(testDigest("a"))
+	a := fleet.startWith("a", testDigest("a"), "us-central1-a", document, bundle)
+	b := fleet.startWith("b", testDigest("a"), "europe-west4-b", document, bundle)
+	c := fleet.startWith("c", testDigest("a"), "asia-northeast1-c", document, bundle)
+	return fleet, a, b, c
+}
+
+func TestANewEpochIsPendingUntilEveryRegionHeardFromHoldsIt(t *testing.T) {
+	fleet, a, b, c := threeRegions(t)
+	id := a.mustCreate().EpochID
+
+	// The others ask; the creator hears their regions and hands the epoch
+	// over. Their requests listed nothing, so it knows of no other holder.
+	b.take(a)
+	c.take(a)
+	if got := a.keyring.epochs[id].regions; len(got) != 0 {
+		t.Fatalf("the creator knows of holders before anyone listed the epoch: %v", got)
+	}
+	if !slices.Equal(b.epochIDs(), ids(id)) || !slices.Equal(c.epochIDs(), ids(id)) {
+		t.Fatalf("the others did not take the epoch")
+	}
+	// An accepted response is evidence too: the others know the creator's
+	// region holds it.
+	for _, other := range []*testInstance{b, c} {
+		if _, known := other.keyring.epochs[id].regions["us-central1"]; !known {
+			t.Fatalf("%s did not record the region of the instance it took the epoch from", other.name)
+		}
+	}
+
+	fleet.clock.Advance(20 * minute)
+	// One region lists the epoch now. The creator has nothing new for it and
+	// writes nothing, and still records what the request says.
+	request, _ := b.mustRequest()
+	response, to, err := a.handoff.Answer(context.Background(), request, a.token())
+	if !errors.Is(err, ErrNothingNew) || response != nil || RefusalReason(err) != "" {
+		t.Fatalf("a request that lists everything: response=%v err=%v, want ErrNothingNew", response != nil, err)
+	}
+	if to.ImageDigest != b.digest || to.Zone != b.zone {
+		t.Fatalf("the evidence of the requester was not returned: %+v", to)
+	}
+	if _, known := a.keyring.epochs[id].regions["europe-west4"]; !known {
+		t.Fatalf("the creator did not record the holder in europe-west4")
+	}
+	// The other region is heard again and does not list the epoch: a
+	// request built before it took the epoch would look like that.
+	a.keyring.heardRequest("asia-northeast1", nil)
+
+	fleet.clock.Advance(10 * minute)
+	if advertises(a, id) {
+		t.Fatalf("the creator advertises although asia-northeast1 is heard and is not known to hold the epoch")
+	}
+	request, _ = c.mustRequest()
+	if _, _, err := a.handoff.Answer(context.Background(), request, a.token()); !errors.Is(err, ErrNothingNew) {
+		t.Fatalf("Answer: %v", err)
+	}
+	if !advertises(a, id) {
+		t.Fatalf("the creator does not advertise although every region heard from lists the epoch")
+	}
+}
+
+func TestAnInstanceWhoseAnswersEveryoneRefusesNeverAdvertisesItsEpoch(t *testing.T) {
+	fleet := newTestFleet(t)
+	first, firstBundle := fleet.publish(testDigest("x"), testDigest("a"))
+	x := fleet.startWith("x", testDigest("x"), "us-central1-a", first, firstBundle)
+	id := x.mustCreate().EpochID
+
+	// The others run under a later list that no longer names x's image.
+	fleet.clock.Advance(minute)
+	second, secondBundle := fleet.publish(testDigest("a"))
+	b := fleet.startWith("b", testDigest("a"), "europe-west4-b", second, secondBundle)
+	c := fleet.startWith("c", testDigest("a"), "asia-northeast1-c", second, secondBundle)
+
+	for round := range 8 {
+		for _, other := range []*testInstance{b, c} {
+			request, _ := other.mustRequest()
+			response, _, err := x.handoff.Answer(context.Background(), request, x.token())
+			if round == 0 {
+				if err != nil {
+					t.Fatalf("x must answer a listed requester: %v", err)
+				}
+				if _, err := other.handoff.Accept(context.Background(), response); RefusalReason(err) != ReasonDigestNotListed {
+					t.Fatalf("%s must refuse x's response: err = %v", other.name, err)
+				}
+			}
+			if len(other.epochIDs()) != 0 {
+				t.Fatalf("%s holds x's epoch", other.name)
+			}
+		}
+		if advertises(x, id) {
+			t.Fatalf("x advertises its epoch in round %d although it hears two regions that do not hold it", round)
+		}
+		fleet.clock.Advance(15 * minute)
+	}
+	if got := x.keyring.epochs[id].regions; len(got) != 0 {
+		t.Fatalf("x recorded holders that do not exist: %v", got)
+	}
+}
