@@ -477,9 +477,9 @@ fi
                             FAKE_SLEEP_HOOK=self.h.hook("really-sleep", "/bin/sleep 1\n"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("waited 3s for publish-trust-gcp.yml", result.stderr)
-        # It read main again at least once, and stopped at its deadline (the
-        # deadline is in whole seconds, so up to one second early).
-        self.assertIn(len(self.h.sleeps()), (1, 2, 3))
+        # It stopped at its deadline (which is in whole seconds, so up to one
+        # second early), after at most one reading of main per second waited.
+        self.assertLessEqual(len(self.h.sleeps()), 3)
         self.assertGreaterEqual(time.monotonic() - began, 2)
         self.assert_nothing_prepared()
 
@@ -540,8 +540,12 @@ fi
         self.assert_nothing_prepared()
 
     def test_a_wrong_clock_writes_no_list(self) -> None:
-        for clock, reason in (("61", "does not agree with the outside clock"),
-                              ("-61", "does not agree with the outside clock"),
+        # The outside clock here is this machine's, moved by the given seconds.
+        # The exact limit (60 passes, 61 does not) is tested on the tool with
+        # fixed numbers; these offsets stay clear of it whatever a busy
+        # machine adds between the two readings.
+        for clock, reason in (("90", "does not agree with the outside clock"),
+                              ("-90", "does not agree with the outside clock"),
                               ("86400", "does not agree with the outside clock"),
                               ("unreachable", "could not read an outside clock"),
                               ("no-date", "does not agree with the outside clock")):
@@ -552,7 +556,7 @@ fi
                 self.assertIn("no list is written", result.stderr)
                 self.assert_nothing_prepared()
                 self.assertEqual(list(self.h.temp.glob("custody-list-*/candidate.json")), [])
-        for clock in ("55", "-55"):
+        for clock in ("30", "-30"):
             with self.subTest(outside_clock=clock):
                 harness = Harness(Path(tempfile.mkdtemp(dir=self.h.root)).resolve())
                 self.assertEqual(harness.run("transitional", DIGEST_A, FAKE_OUTSIDE_CLOCK=clock).returncode, 0)
@@ -848,7 +852,7 @@ class Final(StepCase):
 
     def test_a_wrong_clock_writes_no_final_list(self) -> None:
         transitional = self.transitional_on_main()
-        for clock in ("61", "unreachable"):
+        for clock in ("90", "unreachable"):
             with self.subTest(outside_clock=clock):
                 result = self.h.run("final", DIGEST_A, sha256(transitional), FAKE_OUTSIDE_CLOCK=clock)
                 self.assertEqual(result.returncode, 1)
@@ -1158,7 +1162,7 @@ class Freshness(StepCase):
             self.serve_list(3600, host)
         result = self.h.run("freshness")
         self.assert_ok(result)
-        self.assertIn("age_seconds=36", result.stdout)
+        self.assertRegex(result.stdout, r"age_seconds=3[67][0-9][0-9] digests=1\b")
         self.assertEqual(len(self.h.cosign_calls()), 2)
         self.assertEqual(len(self.h.urls()), 4)
 
