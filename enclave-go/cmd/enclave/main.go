@@ -308,6 +308,7 @@ func main() {
 		"tinfoil": boot.TinfoilAPIKey,
 	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient)
 	transcriptionProviderGateway = transcription.New(llm.NewProviderHTTPClient(), map[string]string{
+		"together": boot.TogetherAPIKey, "elevenlabs": boot.ProviderAPIKeys["elevenlabs"],
 		"deepinfra": boot.DeepInfraAPIKey,
 		"openai":    boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
 		"privatemode": boot.ProviderAPIKeys["privatemode"],
