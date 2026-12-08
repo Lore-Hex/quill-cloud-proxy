@@ -153,7 +153,7 @@ func TestAuctionWorkerT20EndToEndWithRealBatchEnclaveExecutor(t *testing.T) {
 
 	grantFixture := validAuctionGrant(false)
 	const (
-		buyerBearer = "sk-tr-e2e-buyer"
+		buyerBearer = "sk-tr-e2e-buyer" //nolint:gosec // deterministic public test fixture, not a credential
 		workspaceID = "ws_buyer_1"
 		grantID     = "grant_e2e_1"
 	)
