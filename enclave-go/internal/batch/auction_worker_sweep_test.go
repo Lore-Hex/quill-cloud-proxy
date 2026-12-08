@@ -733,7 +733,7 @@ func TestAuctionClaimedWaitingGrantsNotRunWhenNoPendingOrAlreadyLost(t *testing.
 			GrantID:  "grant_extra_unroutable",
 			OrderID:  orderID,
 			Quantity: 1,
-			Provider: "untrusted",
+			Provider: "unlisted",
 			Model:    "example/unknown",
 		}
 
@@ -801,7 +801,7 @@ func TestAuctionClaimedWaitingGrantsNotRunWhenNoPendingOrAlreadyLost(t *testing.
 			GrantID:  "grant_waiting_lost",
 			OrderID:  orderID,
 			Quantity: 1,
-			Provider: "untrusted",
+			Provider: "unlisted",
 			Model:    "example/unknown",
 		}
 
@@ -883,7 +883,7 @@ func TestAuctionClaimedGrantDoesNotSettleWhenLeaseContextEndsAfterRun(t *testing
 		GrantID:  "grant_cancel_before_settle",
 		OrderID:  orderID,
 		Quantity: 1,
-		Provider: "untrusted",
+		Provider: "unlisted",
 		Model:    "example/unknown",
 	}
 	h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
@@ -1015,7 +1015,7 @@ func TestAuctionRunGrantHonorsEndedLeaseAndOverdeliveredQuantity(t *testing.T) {
 			GrantID:  "grant_canceled_entry",
 			OrderID:  aj.OrderID,
 			Quantity: 1,
-			Provider: "untrusted",
+			Provider: "unlisted",
 			Model:    "example/unknown",
 		}, "")
 		if err != nil {

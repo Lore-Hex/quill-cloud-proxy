@@ -1469,7 +1469,7 @@ func TestAuctionDecodeJobStrictInvariants(t *testing.T) {
 		"registered empty workspace": func(j *auctionJob) { j.WorkspaceID = "" },
 		"negative ceiling":           func(j *auctionJob) { j.CeilingPrice = -1 },
 		"negative hold":              func(j *auctionJob) { j.HoldMicrodollars = -1 },
-		"tampered pool sub-object": func(j *auctionJob) {
+		"pool sub-object differs": func(j *auctionJob) {
 			j.Pool = &PoolInfo{MaxPrice: "99%", FinishWithin: j.FinishWithin, OnDeadline: j.OnDeadline, OrderID: j.OrderID}
 		},
 	}
@@ -1741,19 +1741,19 @@ func TestAuctionCreateMinPrivacyStorageWireAndGet(t *testing.T) {
 			}
 		}
 
-		tampered := valid
-		tampered.Pool = &PoolInfo{
+		differing := valid
+		differing.Pool = &PoolInfo{
 			MaxPrice:     valid.MaxPrice,
 			FinishWithin: valid.FinishWithin,
 			OnDeadline:   valid.OnDeadline,
 			MinPrivacy:   "open",
 			OrderID:      valid.OrderID,
 		}
-		tamperedBytes, err := json.Marshal(tampered)
+		differingBytes, err := json.Marshal(differing)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := decodeAuctionJob(tamperedBytes); err == nil {
+		if _, err := decodeAuctionJob(differingBytes); err == nil {
 			t.Fatal("decodeAuctionJob accepted stored job with mismatched pool.min_privacy")
 		}
 	})

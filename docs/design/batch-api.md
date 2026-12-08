@@ -590,10 +590,16 @@ happen, each case needing both faults:
   taken over. The result itself is served, and charged by its grant.
 
 A granted run is never charged above the request's registered bound. A run
-at the spot price is charged as an ordinary request, for the usage the
-provider reports; the gateway sends the provider the registered output limit,
-which the refusal of thinking settings in an `"open"` batch keeps from being
-raised. No case reaches a batch without a `pool` block.
+at the spot price, in a batch of either `min_privacy`, is billed as an
+ordinary request, on the usage its provider reports. There the registered
+bound limits what is asked of the provider, which is sent the registered
+output limit (the refusal of thinking settings in an `"open"` batch keeps it
+from being raised), and not what the provider reports. Two providers are
+known to report thinking apart from the output they list, which the gateway
+then counts as output: Regolo and Google AI Studio. Only an `"open"` batch can
+reach them, because every route of a confidential batch's spot runs must be
+in the compiled confidential list. No case reaches a batch without a `pool`
+block.
 
 ### Before Pool opens beyond the allow-listed test workspaces
 

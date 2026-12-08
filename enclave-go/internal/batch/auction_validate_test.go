@@ -239,7 +239,7 @@ func TestAuctionRequestRulesRefusalsAndAllowed(t *testing.T) {
 		{"custom tool on chat", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"custom","name":"foo"}]}`, "requests[1].body.tools[0].type"},
 		{"non-function tool on responses", "/v1/responses", `{"input":"hi","tools":[{"type":"web_search_preview"}]}`, "requests[1].body.tools[0].type"},
 		{"non-function tool on messages", "/v1/messages", `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`, "requests[1].body.tools[0].type"},
-		{"duplicate tool type smuggling", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search","type":"function"}]}`, "requests[1].body.tools[0].type"},
+		{"tool type given twice", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search","type":"function"}]}`, "requests[1].body.tools[0].type"},
 		{"chat image_url part", "/v1/chat/completions", `{"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]}`, "requests[1].body"},
 		{"responses input_image part", "/v1/responses", `{"input":[{"role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"https://example.invalid/a.png"}]}]}`, "requests[1].body"},
 		{"messages image part", "/v1/messages", `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}}]}]}`, "requests[1].body"},
@@ -251,7 +251,7 @@ func TestAuctionRequestRulesRefusalsAndAllowed(t *testing.T) {
 		{"member name file_data", "/v1/chat/completions", `{"messages":[{"role":"user","content":[{"type":"text","file_data":"AAAA"}]}]}`, "requests[1].body"},
 		{"member name video_url", "/v1/chat/completions", `{"messages":[{"role":"user","content":[{"type":"text","video_url":"https://example.invalid/v.mp4"}]}]}`, "requests[1].body"},
 		{"member name audio_url", "/v1/chat/completions", `{"messages":[{"role":"user","content":[{"type":"text","audio_url":"https://example.invalid/a.mp3"}]}]}`, "requests[1].body"},
-		{"duplicate type smuggling image", "/v1/chat/completions", `{"messages":[{"role":"user","content":[{"type":"image","type":"text","text":"sneaky"}]}]}`, "requests[1].body"},
+		{"part type given twice, image first", "/v1/chat/completions", `{"messages":[{"role":"user","content":[{"type":"image","type":"text","text":"hi"}]}]}`, "requests[1].body"},
 		{"unequal caps max_tokens vs max_completion_tokens", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"max_tokens":100,"max_completion_tokens":200}`, "requests[1].body.max_completion_tokens"},
 		{"unequal caps max_tokens vs max_output_tokens", "/v1/responses", `{"input":"hi","max_tokens":100,"max_output_tokens":200}`, "requests[1].body.max_output_tokens"},
 		{"cap of 0", "/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}],"max_tokens":0}`, "requests[1].body.max_tokens"},
@@ -557,9 +557,9 @@ func TestAuctionOutputCapFieldsPerEndpoint(t *testing.T) {
 		}
 	}
 
-	// Returned slice must be a fresh copy (mutations must not leak back).
+	// Returned slice must be a fresh copy (a change to it must not reach the original).
 	copyFields := AuctionOutputCapFields("/v1/messages")
-	copyFields[0] = "tampered"
+	copyFields[0] = "changed"
 	if got := AuctionOutputCapFields("/v1/messages"); !slices.Equal(got, []string{"max_tokens"}) {
 		t.Fatalf("AuctionOutputCapFields mutated: %v", got)
 	}

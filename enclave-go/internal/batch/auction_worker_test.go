@@ -1784,7 +1784,7 @@ func TestAuctionWorkerT12JobLease(t *testing.T) {
 		}()
 
 		<-itemStarted
-		// Steal the active job lease in storage (bumping its generation).
+		// Another instance takes the job over in storage (a new generation).
 		stored, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
 		if err != nil {
 			t.Fatal(err)
@@ -1793,10 +1793,10 @@ func TestAuctionWorkerT12JobLease(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		aj.LeaseOwner = "thief-worker"
+		aj.LeaseOwner = "other-worker"
 		aj.LeaseUntil = h.clock.Now().Add(5 * time.Minute).Unix()
-		stolenBytes, _ := json.Marshal(aj)
-		if _, err := h.store.inner.Put(t.Context(), auctionActiveJobName(created.ID), stolenBytes, PutCondition{Generation: stored.Generation}); err != nil {
+		takenBytes, _ := json.Marshal(aj)
+		if _, err := h.store.inner.Put(t.Context(), auctionActiveJobName(created.ID), takenBytes, PutCondition{Generation: stored.Generation}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1814,14 +1814,14 @@ func TestAuctionWorkerT12JobLease(t *testing.T) {
 		if _, ok := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; ok {
 			t.Fatalf("item 0 must not be checkpointed after lease loss")
 		}
-		// Active job must still belong to thief-worker (not overwritten by release).
+		// Active job must still belong to other-worker (not overwritten by release).
 		afterObj, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
 		if err != nil {
 			t.Fatal(err)
 		}
 		afterJob, err := decodeAuctionJob(afterObj.Data)
-		if err != nil || afterJob.LeaseOwner != "thief-worker" {
-			t.Fatalf("active job after lease loss = %#v, want owner thief-worker", afterJob)
+		if err != nil || afterJob.LeaseOwner != "other-worker" {
+			t.Fatalf("active job after lease loss = %#v, want owner other-worker", afterJob)
 		}
 	})
 }
