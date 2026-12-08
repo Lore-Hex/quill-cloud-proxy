@@ -28,16 +28,19 @@ another owner's results.
 
 With this design:
 
-- No cloud key service can release the key. It is created inside a gateway
-  enclave and passed from enclave to enclave.
+- No cloud key service can release the key. It is created inside an enclave
+  and passed from enclave to enclave. Nobody can take it out of one.
 - A running enclave hands the key only to another enclave whose attestation
-  it has checked against the signed, publicly logged release list. That check
-  is part of the measured code.
+  it has checked against the **custody list**: a signed, publicly logged,
+  short-lived list of images that only the release pipeline can add to.
+  That check is part of the measured code.
 
-What this supports, as it stands: **nobody, the operator included, can read a
-sealed job without first publishing a gateway release that does it.** Saying
-"cannot" needs a rule for who may authorize a new recipient of the key (see
-"Recipient rule"), and that rule is open.
+What this supports, as specified for step 1: **nobody, the operator
+included, can read a sealed job without first publishing a gateway release
+that does it.** Every release is open source and recorded in a public log,
+so it cannot be done unseen. Saying "cannot" without that qualification
+needs more: a rule under which shipping a release is not enough to receive
+the key. See "Recipient rule" for the options and what each costs.
 
 Limits that public text must state:
 
@@ -48,9 +51,12 @@ Limits that public text must state:
 - **Some things stay visible**: request counts and sizes, timing, the model
   or grade, token totals for billing, and which key owns the batch. See "What
   stays visible".
-- **If every enclave stops at once the key is gone.** Waiting jobs then have
-  to be submitted again. Finished answers stay readable, because they are
-  sealed to the customer's key and not to ours.
+- **If every enclave that holds the key stops at once, the key is gone.**
+  Waiting jobs then have to be submitted again. Finished answers stay
+  readable, because they are sealed to the customer's key and not to ours.
+- **A key is as safe as every image that has held it.** An image that
+  received a key keeps it until the key expires, even after a later list
+  drops that image.
 - **A discounted provider-native batch is not a sealed batch.** Its content
   is uploaded to the provider as a file.
 
@@ -67,9 +73,9 @@ Taken:
 
 Open, and not needed for step 1:
 
-1. **Recipient rule.** Who may approve a new gateway release receiving the
-   key: an independent signer, a waiting period, or the customer's consent.
-   Until it is settled the claim is the weaker one above.
+1. **Recipient rule.** Whether shipping a release is enough to receive the
+   key, or whether a waiting period, an independent signer or the customer's
+   consent is also required.
 2. **Refusing unsealed batches** ends drop-in compatibility for batches,
    because a customer then needs our SDK or tool.
 3. **Provider-native discounted batches** cannot be sealed. Remove them, or
@@ -100,11 +106,14 @@ unsealed path or to the cloud key service.
 
 - **Launcher**: the Confidential Space component that issues Google-signed
   attestation tokens to the workload.
-- **Release list**: the signed list of accepted GCP image digests,
-  `trust-page/gcp/stage-d-accepted.json` with its Sigstore bundle. The code
-  also calls it the Stage D policy.
+- **Custody list**: the signed list of images that may receive the key,
+  `trust-page/gcp/custody-accepted.json` with its Sigstore bundle. New with
+  this design.
+- **Stage D policy**: the existing signed list of accepted gateway images.
+  It is **not** used for custody, because it also contains every digest
+  found running in the cloud project (see "The custody list").
 - **Epoch**: one generation of the sealing key.
-- **Holder**: a gateway instance that holds at least one epoch.
+- **Holder**: an instance that holds at least one epoch.
 - **Sidecar**: the second binary in the image, which already carries the
   Sigstore verifier.
 - **Drop**: a prefix in the batch bucket used as an untrusted message
@@ -115,56 +124,154 @@ unsealed path or to the cloud key service.
 # Step 1: key custody
 
 Scope: new package `enclave-go/internal/custody`, a token verifier, one
-sidecar endpoint, a manager loop, and `GET /sealing-key`. No batch reads or
-writes anything from it. With `sealedCustodyMode` at `off` none of it runs
-and the route answers as an unknown route does.
+sidecar endpoint, a manager loop, `GET /sealing-key`, and the publisher of
+the custody list in the release pipeline. No batch reads or writes anything
+from it. With `sealedCustodyMode` at `off` none of it runs and the route
+answers as an unknown route does.
 
 ## Rules for this code
 
 1. **No input from the operator.** The recipient check and the path that
-   exports a seed read nothing from the environment, from bootstrap data or
-   from instance metadata. Audiences, the issuer, the project number, the
-   service account, the signer identity, the trust hosts and the bucket are
-   compiled constants. There is no emergency override.
+   exports a seed read nothing from the environment, from bootstrap data,
+   from instance metadata or from anything observed in the cloud project.
+   Audiences, the issuer, the project number, the service account, the
+   signer identity, the trust hosts and the bucket are compiled constants.
+   There is no emergency override.
 2. **One function serializes a seed**, and only the hand-off calls it. A
    source test pins that.
-3. **Never in the way of serving.** The manager runs in its own goroutines,
-   recovers from panics, bounds its memory and puts a time limit on every
-   call. Nothing on the request path waits for it. `/sealing-key` reads one
-   atomic pointer.
+3. **Bounded, and apart from serving.** The manager runs in its own
+   goroutines, recovers from panics, and works inside the budgets under
+   "Budgets". Nothing on the request path waits for it. `/sealing-key`
+   reads one atomic pointer. The one shared resource is the launcher; see
+   "Launcher".
 4. **Fail closed.** A check that cannot be made (no sidecar, no key set, no
-   release list) means no hand-off, not a hand-off without the check.
+   valid custody list) means no hand-off, not a hand-off without the check.
 5. **Nothing secret in logs.** Log lines carry epoch ids, image digests,
-   sequence numbers and outcomes. Never a seed, a private key or a token.
+   list issue times and outcomes. Never a seed, a private key or a token.
+6. **A deadline is checked where the key is used**, not only by a cleanup
+   timer.
+
+## The custody list
+
+**Why not the Stage D policy.** A transitional Stage D policy is the
+incoming image, the previous policy, and every digest the deploy finds
+running in the instance groups. The last part is read from the cloud
+project. An administrator of the project could start an image of their own
+in an instance group, wait for the next ordinary deploy, and find its
+digest in a signed policy without having changed the repository. That is
+harmless for what Stage D gates today and unacceptable for key hand-off.
+
+**Content.** `trust-page/gcp/custody-accepted.json`, exactly:
+
+    {"schema":"tr.custody-accepted/1", "plane":"gcp",
+     "issued_at":<Unix seconds>, "expires_at":<Unix seconds>,
+     "image_digests":["sha256:...", ...]}
+
+`image_digests` is sorted, duplicate-free and holds 1 to 64 digests. A list
+is valid for 14 days (`expires_at - issued_at`; a parser accepts up to 15).
+Lists are ordered by `issued_at`; there is no other sequence number.
+
+**Who can add a digest.** Only the release pipeline, and only the image it
+built from the commit it runs on:
+
+- before a rollout: the incoming digest and the digests of the current
+  custody list;
+- after a rollout succeeded: the incoming digest alone;
+- once a day, on a schedule: the current digests, issued again;
+- the first list ever: the incoming digest alone.
+
+Nothing observed in the cloud project is an input. Each new list has an
+`issued_at` later than the one before, is signed by the same publish
+workflow that signs the other GCP trust files, and is public before the
+rollout that needs it starts. The pipeline keeps a copy of every list that
+changed the set of digests.
+
+A failed rollout leaves its list in place, so the images of the release
+before it and the candidate both stay listed until a later release
+succeeds. A digest that only ever ran through a manual change to an
+instance group is never listed, and instances of it cannot receive a key.
+
+**Verification.** The sidecar gets one endpoint, `POST
+/verify-custody-list`, taking a list's exact bytes and its bundle. It
+verifies the Sigstore bundle over those bytes with:
+
+- certificate identity exactly
+  `https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main`;
+- OIDC issuer exactly `https://token.actions.githubusercontent.com`;
+- one signed certificate timestamp, one transparency log entry, and the
+  log's signed integrated time (not a timestamp authority, not the current
+  time) as the time the certificate is judged at.
+
+It answers with the SHA-256 of the bytes it verified and the integrated
+time. The main binary compares the hash with its own and parses the list
+itself; it does not trust the sidecar's reading of the content. The main
+binary refuses to use the endpoint when the sidecar it started is not the
+process on the socket.
+
+The Sigstore trusted root is refreshed through TUF every 12 hours in the
+background. When a verification fails and the last refresh attempt is more
+than 10 minutes old, the sidecar refreshes once and tries that verification
+again, so that a normal key rotation at Sigstore does not block hand-off
+for half a day. Until a refresh has succeeded, the root embedded in the
+image is used. That root is a fixed, authenticated fallback; it is not
+evidence that the trust root is current, and it does not apply later
+revocations.
+
+**Fetching.** The main binary fetches the list and its bundle from the two
+live trust hosts with a dedicated client: fixed hosts and paths, `GET` only,
+no redirects, size limits, a 10-second limit. It does so every two minutes,
+and at once (not more than twice a minute) when a request arrives from a
+digest it does not know. A list can also arrive inside a hand-off message.
+Where a list comes from does not matter; only its signature does.
+
+**Acceptance.** An instance keeps one accepted list. A list is considered
+only after its signature verified and it parsed strictly.
+
+- A list whose `issued_at` is more than 5 minutes ahead of the instance's
+  clock, or whose `expires_at` has passed, is refused.
+- With no accepted list yet, the instance accepts a list only if it names
+  **the instance's own image digest**. (An instance learns its own digest
+  from its own launcher token.) This is the digest's earliest signed
+  listing at the oldest; it is not a statement about which release is
+  current.
+- After that, it accepts a list only if its `issued_at` is higher. An equal
+  `issued_at` with the same bytes changes nothing. An equal `issued_at`
+  with different bytes is refused and logged.
+- **An accepted list that has expired authorizes nothing.** The instance
+  keeps its epochs, hands out none, accepts none, and waits for a newer
+  list.
+
+**What the list does and does not bound.**
+
+- An image can receive a key only from a holder whose accepted, unexpired
+  list names it. Because lists expire, that ends at the latest 14 days
+  after the last list naming the image was issued.
+- A later list removes an image only at holders that learn of the later
+  list. A holder kept from newer lists keeps handing out under its last
+  one until that expires.
+- A seed that was handed out cannot be taken back. It ends when the epoch
+  expires.
+- An instance never goes back to an older list, and a list travels with
+  the seeds in every hand-off (see "Hand-off"), so an instance's list is
+  never older than that of the instance it got its keys from.
+- So an epoch can only ever have been held by images named in a custody
+  list issued at or after the list its creator had accepted when it made
+  the epoch. Each epoch carries that issue time.
 
 ## Encodings
 
-- **Canonical bytes** are what hashes and signatures cover. They are the
-  ASCII label, one `0x00` byte, then each field as a 4-byte big-endian length
-  followed by its bytes. An integer is a field of 8 big-endian bytes. A list
-  is a 4-byte big-endian count followed by its elements as fields. Nothing is
-  hashed or signed as JSON.
+Appendix A gives every byte format. In short:
+
+- **Canonical bytes** are what hashes, signatures and key derivation cover:
+  an ASCII label, one `0x00` byte, then typed fields in a fixed order, each
+  with a 4-byte big-endian length. Ids and hashes are their raw bytes,
+  never hex. Integers are 8 bytes, big-endian, unsigned.
 - **Messages** are JSON objects. Byte strings are standard base64 with
-  padding. Ids (epoch, boot, request, key) are lowercase hex. A decoder
-  rejects unknown fields, duplicate keys and trailing data, and enforces the
-  size limit before parsing.
+  padding; ids are lowercase hex. A decoder enforces the size limit before
+  parsing and rejects unknown fields, duplicate keys and trailing data.
+  The one exception is the published key document, whose readers ignore
+  fields they do not know.
 - **Image digests** are `sha256:` followed by 64 lowercase hex digits.
-
-Labels (each is used for exactly one purpose):
-
-| Label | Use |
-| --- | --- |
-| `trustedrouter-sealed-v1/epoch` | canonical epoch record, the HKDF salt |
-| `trustedrouter-sealed-v1/epoch/hpke-x25519` | derive the X25519 key pair |
-| `trustedrouter-sealed-v1/epoch/hpke-xwing` | derive the X-Wing key pair |
-| `trustedrouter-sealed-v1/epoch/dek-wrap` | derive the key that wraps batch data keys |
-| `trustedrouter-sealed-v1/epoch/result-sign` | derive the Ed25519 signing key |
-| `trustedrouter-sealed-v1/epoch/record-mac` | derive the job record MAC key |
-| `trustedrouter-sealed-v1/key-id` | key id of a public key |
-| `trustedrouter-sealed-v1/sealing-key-document` | binding of the published document |
-| `trustedrouter-sealed-v1/peer-card` | binding of an instance's hand-off keys |
-| `trustedrouter-sealed-v1/handoff-request` | request hash and signature |
-| `trustedrouter-sealed-v1/handoff-response` | response `info` and signature |
 
 Attestation audiences: `trustedrouter-sealing-key-v1` and
 `trustedrouter-custody-peer-v1`.
@@ -172,7 +279,7 @@ Attestation audiences: `trustedrouter-sealing-key-v1` and
 ## Epochs
 
 An epoch is a random 32-byte **seed**, made inside an enclave, and a
-**record**:
+**record** of eight fields, all fixed at creation:
 
 | Field | Meaning |
 | --- | --- |
@@ -180,38 +287,44 @@ An epoch is a random 32-byte **seed**, made inside an enclave, and a
 | `epoch_id` | 16 random bytes |
 | `created_at` | Unix seconds |
 | `seal_not_after` | clients must not seal to this epoch after this time |
-| `open_not_after` | every holder destroys the seed at this time |
+| `open_not_after` | no holder uses the seed from this time on, and each destroys it |
 | `rule` | the recipient rule this epoch is bound to, `release-list-v1` |
 | `genesis_digest` | image digest of the instance that made the seed |
-| `holder_digests` | sorted, unique: every image digest that has held the seed |
+| `genesis_list_issued_at` | `issued_at` of the custody list that instance had accepted |
 
-All fields but `holder_digests` are fixed at creation. Every key is derived
-from the seed **and** the fixed fields:
+Every key is derived from the seed **and** the record:
 
-    salt = SHA-256(canonical bytes of version, epoch_id, created_at,
-                   seal_not_after, open_not_after, rule, genesis_digest)
+    salt = SHA-256(canonical bytes of the record)
     prk  = HKDF-Extract(SHA-256, ikm = seed, salt = salt)
     sub(label) = HKDF-Expand(SHA-256, prk, label, 32)
 
-- X25519 key pair: `DHKEM(X25519).DeriveKeyPair(sub(.../hpke-x25519))`.
-- X-Wing key pair: `MLKEM768X25519.DeriveKeyPair(sub(.../hpke-xwing))`.
-- Data-key wrapping key: `sub(.../dek-wrap)`, AES-256-GCM.
-- Result-signing key: `ed25519.NewKeyFromSeed(sub(.../result-sign))`.
-- Job record MAC key: `sub(.../record-mac)`, HMAC-SHA-256.
+| Key | Derived as |
+| --- | --- |
+| X25519 key pair | `DHKEM(X25519).DeriveKeyPair(sub(.../hpke-x25519))` |
+| X-Wing key pair | `MLKEM768X25519.DeriveKeyPair(sub(.../hpke-xwing))` |
+| data-key wrapping key | `sub(.../dek-wrap)`, AES-256-GCM |
+| result-signing key | `ed25519.NewKeyFromSeed(sub(.../result-sign))` |
+| job record MAC key | `sub(.../record-mac)`, HMAC-SHA-256 |
+| possession key | `ed25519.NewKeyFromSeed(sub(.../possession))` |
 
-Because the fixed fields are in the salt, a key's lifetime is bound to the
-key: a holder that was told a different `open_not_after` would derive
+Because the record is in the salt, a key's lifetime and origin are bound to
+the key: a holder that was told a different `open_not_after` would derive
 different keys and could not open anything sealed to the published one.
-
-`key_id` of a public key is the first 16 bytes of SHA-256 over the canonical
-bytes of the key-id label, the suite name and the public key, in hex.
 
 Lifetimes (compiled constants, carried in each record once it is made):
 `seal_not_after = created_at + 7 days`, `open_not_after = seal_not_after +
-35 days` (the longest Pool deadline of 28 days plus 7 days). After
-`open_not_after` every holder destroys the seed. That is the only deletion
-that also covers copies of ciphertext someone may have taken. Erasing a
-single batch this way is not possible while keys derive from the epoch seed.
+35 days` (the longest Pool deadline of 28 days plus 7 days). A record with
+other proportions is refused at import if its times are out of order or its
+lifetime exceeds 60 days.
+
+**Expiry.** From `open_not_after` on, no key operation, export or import
+works for the epoch, whether or not a cleanup has run; opening a sealed
+create stops two minutes after `seal_not_after`. A sweep each minute then
+destroys the seed and every key derived from it. Anything that caches a key
+derived from an epoch (step 2's data-key cache is one) must drop it at the
+same deadline. This is the only deletion that also covers copies of
+ciphertext someone may have taken. Erasing a single batch this way is not
+possible while keys derive from the epoch seed.
 
 Primitives are the Go standard library only: `crypto/hpke` (RFC 9180, base
 mode), `crypto/hkdf`, `crypto/ed25519`, `crypto/hmac`, `crypto/aes`.
@@ -219,32 +332,38 @@ mode), `crypto/hkdf`, `crypto/ed25519`, `crypto/hmac`, `crypto/aes`.
 ## The keyring
 
 The keyring is the set of epochs an instance holds. It only grows, by union,
-until an epoch reaches `open_not_after`.
+and an epoch leaves it only at `open_not_after`.
 
-Merging an epoch that the keyring already has: the seeds must be equal
-(compared in constant time) and the fixed fields must be equal; then
-`holder_digests` becomes the union. If they differ, the incoming epoch is
-refused, the stored one stays, and one line is logged
-(`custody.epoch_conflict`). An epoch whose rule this build does not implement
-is not imported.
-
-Limits: at most 64 epochs, at most 256 `holder_digests` per epoch. An epoch
-over the second limit is refused. When a merge would pass the first, the
-epochs with the latest `open_not_after` are kept and one error line is
-logged.
+- Merging an epoch the keyring already has: the seeds must be equal
+  (compared in constant time) and the records must be equal. Otherwise the
+  incoming epoch is refused, the stored one stays, and one line is logged
+  (`custody.epoch_conflict`).
+- An epoch whose rule this build does not implement is not imported.
+- **Capacity is 256 epochs, and a held epoch is never dropped to make
+  room.** At capacity, a new epoch is neither created nor imported, and one
+  error line says so. (Weekly rotation keeps about seven epochs alive; the
+  rest of the room is for duplicates from separate cold starts.)
 
 The **preferred** epoch is the one clients should seal to: among epochs with
 `created_at + 30 min <= now < seal_not_after` the newest, ties broken by the
-lowest id; if there is none, the newest with `now < seal_not_after`. The
-30 minutes let a new epoch reach every instance before clients use it.
+lowest id; if there is none, the newest with `now < seal_not_after`. The 30
+minutes make it likely, not certain, that a new epoch has reached every
+instance before clients use it. **Whether a particular instance holds a
+particular epoch is best effort**; a client's sealed create that reaches an
+instance without the epoch is answered with a retryable error (step 3), and
+that instance asks its peers for the epoch at once.
 
-Operations (used by steps 2 and 3, built and tested now):
+Operations (used by steps 2 and 3, built and tested now), each refusing at
+the epoch's deadline:
 
-- open an HPKE recipient context for a `key_id`;
+- open an HPKE recipient context for a `key_id`; the context itself checks
+  the deadline on every use;
 - wrap and unwrap a 32-byte data key under an epoch (AES-256-GCM, random
   12-byte nonce, caller-supplied additional data);
-- sign with an epoch's Ed25519 key; MAC with its record key;
-- sweep: destroy every seed at or past `open_not_after`.
+- sign with an epoch's result key; MAC with its record key; sign a
+  possession message with its possession key (never anything else with it,
+  and never caller-chosen bytes with the result key);
+- sweep.
 
 A seed is an opaque type. Printing or JSON-encoding it yields a fixed
 placeholder or an error. Only the hand-off's bundle encoder reads its bytes.
@@ -253,31 +372,28 @@ placeholder or an error. Only the hand-off's bundle encoder reads its bytes.
 
 At start each instance makes, in memory only, a 16-byte random **boot id**,
 an Ed25519 **identity key** and an X-Wing **hand-off key**. Its **peer card**
-is the boot id, the two public keys and an attestation token bound to them.
-
-    binding = SHA-256(canonical bytes: peer-card label, boot id,
-                      identity public key, hand-off public key)
-
-The token has the audience `trustedrouter-custody-peer-v1` and exactly one
-nonce, the hex of `binding`. It is minted again every 30 minutes. Tokens of
-an instance that has stopped are useless to anyone: the private keys they
-name are gone.
+is the boot id, the two public keys and an attestation token bound to them:
+the token has the audience `trustedrouter-custody-peer-v1` and exactly one
+nonce, the hex of the card binding (Appendix A). It is minted again every
+30 minutes. Tokens of an instance that has stopped are useless to anyone:
+the private keys they name are gone.
 
 ## Attestation tokens
 
-**Minting.** One new function next to `MintOIDCToken`, on the same launcher
-queue:
+**Minting.** One new function next to `MintOIDCToken`:
 
     MintBoundToken(ctx, audience string, binding [32]byte) ([]byte, error)
 
 It accepts only the two audiences above and sends exactly one nonce, the
 lowercase hex of `binding`. No caller of the public API can reach it, and
-the public `/attestation` route keeps its own audience, so a token with one
-of these audiences never carries a value an outside caller chose. Non-GCP
-builds get a stub that returns an error.
+the public `/attestation` route keeps its own audience and always sends at
+least two nonces, so a token with one of these audiences never carries a
+value an outside caller chose. Non-GCP builds get a stub that returns an
+error.
 
 **Verifying** another instance's token (new Go code, standard library only).
-All of these must hold:
+The signature is checked first. Then all of these must hold, each read at
+its documented place in the token and nowhere else:
 
 - the header says `RS256` and names a `kid`; the signature verifies under
   that key from Google's key set for the issuer;
@@ -296,118 +412,86 @@ All of these must hold:
 
 These are the conditions the workload identity provider already enforces
 before the cloud key service releases today's batch key, plus the time
-window, the audience and the single nonce. The verifier returns the image
-digest and the nonce; the caller compares the nonce with the binding it
-computed and looks the digest up in the release list.
+window, the audience and the single nonce. They do not by themselves tell a
+gateway from any other image an administrator runs in the project; the
+custody list does that. The verifier returns the image digest and the
+nonce; the caller compares the nonce with the binding it computed and looks
+the digest up in the custody list.
 
 The key set is found through the issuer's OpenID configuration. Both URLs
 must be `https` on a `googleapis.com` host; redirects are refused; answers
 are size-limited. Keys are cached for an hour. An unknown `kid` triggers at
 most one refetch a minute. RSA keys under 2048 bits are refused.
 
-## The release list
+## Launcher
 
-**Verification.** The sidecar gets one endpoint, `POST
-/verify-release-list`, taking the list's exact bytes and its bundle. It
-verifies the Sigstore bundle over those bytes with:
+The launcher mints one token at a time. Today four callers may wait, each
+up to 15 seconds, and the anonymous `/attestation` route shares that queue.
 
-- certificate identity exactly
-  `https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main`;
-- OIDC issuer exactly `https://token.actions.githubusercontent.com`;
-- one signed certificate timestamp, one transparency log entry, and the
-  log's integrated time as the observed time.
-
-It answers with the SHA-256 of the bytes it verified. The main binary
-compares that with its own hash and parses the list itself; it does not
-trust the sidecar's reading of the content. The main binary refuses to use
-the endpoint when the sidecar it started is not the process on the socket.
-
-The Sigstore trusted root is refreshed through TUF at most once every 12
-hours and kept in memory. If no fetch has ever succeeded, the root embedded
-in the image is used.
-
-**Parsing** is strict: exactly the six keys of `tr.stage-d-accepted/1`,
-`plane` equal to `gcp`, `kind` `transitional` or `final`, a positive
-`sequence`, and a non-empty, sorted, duplicate-free list of at most 256
-well-formed digests.
-
-**Fetching.** The main binary fetches the list and its bundle from the two
-live trust hosts with a dedicated client: fixed hosts and paths, `GET` only,
-no redirects, size limits, a 10-second limit. It does so every two minutes,
-and at once (not more than twice a minute) when a request arrives from a
-digest it does not know. A list can also arrive inside a hand-off message.
-Where a list comes from does not matter; only its signature does.
-
-**Acceptance.** An instance keeps one accepted list.
-
-- With none yet, it accepts a verified list only if the list names **its own
-  image digest**. An image cannot appear in a list issued before the image
-  existed, so the oldest list a fresh instance can be given is the one
-  issued for its own release.
-- After that, it accepts a verified list only if its `sequence` is higher.
-  An equal sequence with the same bytes changes nothing. An equal sequence
-  with different bytes is refused and logged.
-- The accepted list travels with the seeds in every hand-off, so the
-  sequence an instance will not go below is never lower than that of the
-  instance it got its keys from.
-
-The instance learns its own digest from its own launcher token.
-
-The sequence is twice the deploy workflow's run number, plus one for the
-final list. **The run counter of that workflow must never be reset.** If it
-were, no holder would accept a new list, no new release could receive the
-key, and the key would be lost at the next rollout.
-
-What a final list means for old images: it names only the release that just
-finished, so once holders accept it, earlier images can no longer receive
-the key. Until then (during a rollout, or after one that failed) the images
-of the previous release remain acceptable. That is inherent: the hand-off
-from the old release to the new one needs both to be listed.
+- Custody mints use a lane of their own: they do not take one of the four
+  waiting places, so public callers cannot keep custody from ever getting
+  a token, and they wait for the single mint slot as long as their own
+  deadline allows.
+- At most one custody mint is waiting or running at a time per instance.
+- Budget: the peer token and the document token every 30 minutes each, and
+  the document token again when the document changes, at most once in five
+  minutes. Failed mints back off from 5 seconds to a minute.
+- What this costs public callers: a caller that arrives while a custody
+  mint runs waits for it, typically about a second and in a slow region up
+  to the mint limit. That is the guarantee; it is not "never".
 
 ## Hand-off
 
 **Transport.** Instances exchange messages through the drop, the prefix
 `trustedrouter-custody/v1/` in the batch bucket, with create-only writes and
-listing. Nothing about security depends on it: every message is checked
-end to end, and the party that controls storage can delay or delete
-messages but cannot read or forge them.
+listing. Nothing about confidentiality depends on it: every message is
+checked end to end, and the party that controls storage can delay, delete
+or flood messages but cannot read or forge them.
 
     trustedrouter-custody/v1/requests/<request id>.json
     trustedrouter-custody/v1/responses/<request id>/<responder boot id>.json
     trustedrouter-custody/v1/locks/create.json
 
-**Request.** An instance publishes a request at start, and then every 15
-minutes (with 10% jitter) for as long as it runs, so that epochs made
-anywhere reach everyone.
+**Request.** An instance publishes a request:
+
+- while it holds no epoch inside its seal window: every 45 seconds, from
+  the moment it has a peer token and a valid accepted list;
+- otherwise every 15 minutes (with 10% jitter), so that epochs made
+  anywhere reach everyone;
+- at once when a sealed create names a key it does not hold (not more than
+  once in 30 seconds).
+
+It reads the answers to a request for two minutes and then removes the
+request and its answers.
 
     {"v":1, "request_id":"<32 hex>", "created_at":<unix>,
      "card":{"boot_id":"..","sign_pub":"..","kem_pub":"..","token":".."},
-     "release_list":{"document":"..","bundle":".."},
+     "list":{"document":"..","bundle":".."},
      "sig":".."}
 
-`release_list` is the requester's accepted list (omitted if it has none).
-`sig` is the identity key's Ed25519 signature over the **request hash**:
-SHA-256 of the canonical bytes of the request label, `request_id`,
-`created_at`, the card's four fields, and the SHA-256 of the list document
-and of the bundle (32 zero bytes each when absent).
+`list` is the requester's accepted list (always present: an instance
+without a valid accepted list publishes nothing). `sig` is the identity
+key's Ed25519 signature over the **request hash** (Appendix A).
 
 **A holder answers a request** when all of this holds, checked in this
 order:
 
-1. The message is at most 256 KiB, parses strictly, is not the holder's own,
-   and its `request_id` has not been answered before by this holder.
+1. The object is at most 256 KiB, parses strictly, is not the holder's own,
+   and its `request_id` has not been answered by this holder.
 2. `created_at` is within 10 minutes of the holder's clock.
 3. The card's token verifies for the peer audience, and its nonce equals the
    binding computed from the card.
 4. `sig` verifies under the card's identity key.
-5. If the request carries a list, it is offered for acceptance (above).
-6. The requester's image digest is in the holder's accepted list. If it is
-   not, the holder fetches the list once more and checks again.
+5. The request's list is offered for acceptance. If it does not verify or
+   is not accepted, that alone refuses nothing.
+6. The holder has an accepted, unexpired list and the requester's image
+   digest is in it. If the digest is not, the holder fetches the list once
+   more and checks again.
 7. For each epoch: the holder implements the epoch's rule and the rule
    allows this recipient. For `release-list-v1` that is condition 6.
 
-A refusal is logged with its reason (`custody.handoff_refused`) and writes
-nothing.
+A refusal writes nothing and is counted by reason
+(`custody.handoff_refused`).
 
 **Response.**
 
@@ -415,54 +499,78 @@ nothing.
      "card":{...the responder's card...},
      "enc":"..", "ciphertext":"..", "sig":".."}
 
-The plaintext is the **bundle**: every epoch the holder has (record and
-seed) and its accepted list with its Sigstore bundle. It is sealed with HPKE
-(X-Wing, HKDF-SHA-256, AES-256-GCM) to the requester's hand-off key, with
-`info` set to the canonical bytes of the response label, the request hash
-and the responder's binding. `sig` is the responder's identity key over the
-canonical bytes of the response label, the request hash, `created_at`, `enc`
-and `ciphertext`. Before sealing, the holder adds the requester's digest to
-`holder_digests` of each epoch in the bundle and in its own keyring.
+The plaintext is the **bundle**: every unexpired epoch the holder has
+(record and seed) and its accepted list with its Sigstore bundle. It is
+sealed with HPKE (X-Wing, HKDF-SHA-256, AES-256-GCM) to the requester's
+hand-off key, with `info` binding the request hash and the responder, and
+empty additional data. `sig` is the responder's identity key over the
+request hash, `created_at`, `enc` and `ciphertext` (Appendix A).
 
-**The requester accepts a response** when all of this holds, in this order:
+**The requester accepts a response** as one step that either completes or
+changes nothing:
 
 1. It is at most 8 MiB, parses strictly, and names a request this instance
    published in the last 10 minutes.
 2. The responder's token verifies for the peer audience and its nonce equals
    the binding computed from the responder's card.
-3. The responder's image digest is in the requester's accepted list. A
-   requester with no accepted list accepts no response.
+3. The requester has an accepted, unexpired list and the responder's image
+   digest is in it.
 4. `sig` verifies under the responder's identity key.
 5. The ciphertext opens under the hand-off key with the expected `info`.
+6. The bundle parses strictly and its list verifies (signature and parse).
+   If that list is newer than the requester's, the requester accepts it
+   under the acceptance rules, and if it cannot, the response is refused.
+   If it has the same `issued_at`, its bytes must be the same, or the
+   response is refused. If it is older, the requester keeps its own.
+7. Only now are the epochs merged.
 
-Only then is the bundle read: its list is offered for acceptance, and its
-epochs are merged. The check is mutual on purpose. A requester that took
-seeds from an unverified sender could be given a key that someone outside an
-enclave knows, and would then publish it as its own.
+So after taking seeds from a donor, an instance's list is never older than
+the donor's, and it hands those seeds on only to images the donor's list
+would also have allowed or a newer list allows. The check is mutual on
+purpose: a requester that took seeds from an unverified sender could be
+given a key that someone outside an enclave knows, and would then publish
+it as its own.
 
 **Replays.** A replayed request only produces ciphertext for the original
-requester's hand-off key. A response is bound to one request hash. Each
-instance removes its own request and its responses when its collection
-window (60 seconds) ends, and removes any drop object older than an hour.
+requester's hand-off key. A response is bound to one request hash.
 
-## Start, creation, rotation, expiry
+## Start, creation, rotation
 
-- **Normal start.** The instance publishes a request as soon as it has a
-  peer token and an accepted list. Holders answer within seconds.
-- **No holder answers.** After 5 minutes and at least three unanswered
-  requests, an instance that holds no epoch within its seal window makes
-  one. It first takes the create lock (a create-only object naming its boot
-  id and the time). If another instance holds a lock younger than 10
-  minutes, it keeps requesting instead; an older lock is removed and taken.
-  The lock only reduces duplicate epochs. If two instances each make one,
-  both epochs spread to everyone and the preference rule picks the same one
-  everywhere. No job is lost, because each job names its epoch.
+- **Normal start.** Holders answer the first request within seconds.
+- **No holder answers.** An instance that still holds no epoch inside its
+  seal window five minutes after its first request was written, having
+  written at least three, makes one. It first takes the create lock (a
+  create-only object naming its boot id). If another instance's lock is
+  younger than 10 minutes by the store's own creation time, it keeps
+  requesting instead; an older lock is removed (by generation) and taken.
+  The lock only reduces duplicate epochs, and only when storage is honest.
+  If two instances each make one, both epochs spread and the preference
+  rule picks the same one wherever both are held. No job is lost by that,
+  because each job names its epoch.
 - **Rotation.** When no held epoch has more than 24 hours of seal window
   left, a holder waits a random time up to 10 minutes, publishes a request
-  and waits for its answers, checks again, and only then makes the next
-  epoch under the lock.
-- **Expiry.** Every minute the keyring destroys seeds at or past
-  `open_not_after`.
+  and reads its answers, checks again, and only then makes the next epoch
+  under the lock.
+- Making an epoch needs a valid accepted list and room in the keyring.
+
+## Budgets
+
+Each of these is a compiled constant.
+
+| What | Limit |
+| --- | --- |
+| Poll of the request prefix | every 5 seconds, at most 200 names per poll, continuing after the last name seen and wrapping at the end |
+| Requests examined per poll | at most 20, one at a time |
+| Poll of answers to an own request | every 2 seconds for 2 minutes |
+| Object read | the store adapter learns an object's size from the listing and never downloads one over its kind's limit (256 KiB request, 8 MiB response, 4 KiB lock) |
+| Remembered request ids | 10 minutes, at most 4096 |
+| Cleanup | objects whose creation time (the store's) is over an hour old, and objects over their size limit, deleted by generation, at most 100 a minute |
+| Refusal logging | one line a minute with counts by reason |
+| Token verifications and list checks | one at a time |
+
+A party that controls storage can fill the prefix and so slow or stop
+hand-off. It cannot make an instance read large objects, use unbounded
+memory, or log without bound.
 
 ## Publishing the key
 
@@ -475,50 +583,60 @@ confidential and trusted hostnames. It answers:
 The **document** is JSON:
 
     {"v":1, "as_of":<unix>,
-     "release_list":{"sequence":<n>, "sha256":"<hex>"},
+     "custody_list":{"issued_at":<n>, "sha256":"<hex>"},
      "epochs":[
        {"epoch_id":"..", "created_at":.., "seal_not_after":..,
         "open_not_after":.., "rule":"release-list-v1",
-        "genesis_digest":"sha256:..", "holder_digests":["sha256:..", ...],
+        "genesis_digest":"sha256:..", "genesis_list_issued_at":..,
         "keys":[{"key_id":"..", "suite":"x25519-hkdf-sha256-aes-256-gcm",
                  "public_key":".."},
                 {"key_id":"..", "suite":"xwing-hkdf-sha256-aes-256-gcm",
                  "public_key":".."}],
         "result_signing_key":{"alg":"Ed25519", "public_key":".."},
+        "possession_key":{"alg":"Ed25519", "public_key":".."},
         "preferred":true}
+     ],
+     "open_only":[
+       {"epoch_id":"..", "open_not_after":..,
+        "possession_key":{"alg":"Ed25519", "public_key":".."}}
      ]}
 
-`epochs` lists every held epoch still inside its seal window, sorted by
-`created_at` and then id. The token has the audience
-`trustedrouter-sealing-key-v1` and exactly one nonce: the hex of SHA-256 over
-the canonical bytes of the document label and the exact document bytes.
+`epochs` lists every held epoch inside its seal window, `open_only` every
+other held epoch that has not expired; both sorted by `created_at` and then
+id. The token has the audience `trustedrouter-sealing-key-v1` and exactly
+one nonce: the hex of the document binding (Appendix A).
 
 The instance builds a new document and mints a new token when the content
-changes and at least every 30 minutes. It serves a document only together
-with the token minted for those exact bytes, so a key is never advertised
-before it is attested. Until then, and while it holds no epoch, the route
-answers 503. Mints happen in the background, never per request.
+changes (within the launcher budget) and at least every 30 minutes. It
+serves a document only together with the token minted for those exact
+bytes, so a key is never advertised before it is attested. Until then, and
+while it holds no epoch, the route answers 503.
 
 **What a client checks:**
 
 1. The token: signature, issuer, the sealing-key audience, the time window,
    and the production Confidential Space claims listed under "Verifying".
-2. The single nonce equals the hash of the document bytes it received.
-3. The token's image digest is in a release list whose signature the client
-   verified itself.
-4. Every digest in `holder_digests` of the epoch it will use was at some
-   time in a signed release list. (This needs a published history of
-   release lists, which does not exist yet; the reference client reports
-   which digests it could not check.)
+2. The single nonce equals the binding of the document bytes it received.
+3. The client has a custody list `L` whose signature it verified itself and
+   which has not expired. `L.issued_at` is at least the document's
+   `custody_list.issued_at`; if they are equal, the hashes are equal; if
+   the document names a newer list, the client fetches that list before it
+   goes on. A client that keeps state never goes back to an older list.
+4. The token's image digest is in `L`.
 5. The epoch is within its seal window.
 
-No tie to the TLS session is needed. Trust sits in the key: only an enclave
-running a listed image can hold the private half.
+A client that has done this knows: an enclave running an image that the
+release pipeline listed within the last 14 days holds the private half.
+`genesis_list_issued_at` tells it which lists bound the images that can ever
+have held that key. It does not learn that every instance of the fleet
+holds the key; a create can be answered with a retryable error.
+
+No tie to the TLS session is needed for this. Trust sits in the key.
 
 ## Recipient rule
 
-Today the only authority for a new recipient is the release list, which the
-repository's publish workflow signs on `main`. Whoever can change that
+As specified, the authority for a new recipient is the custody list, which
+the repository's publish workflow signs on `main`. Whoever can change that
 workflow, or merge and deploy, can publish a release that receives the key.
 The public log makes that visible. It does not prevent it.
 
@@ -531,11 +649,18 @@ keep theirs until they expire.
 
 Options, which combine:
 
+- **A waiting period.** A holder hands over only to a digest that has been
+  in a signed custody list for at least some time, judged by the
+  transparency log's signed time of the earliest list naming the digest,
+  which the operator cannot set back. A release can then be inspected, and
+  a customer can withdraw a batch, before the release can receive a key.
+  This cannot be applied to a fleet that is replaced in full by every
+  release: the old instances would be gone before the new ones were allowed
+  the key. It needs the key to be held by a separate set of instances that
+  is updated slowly, with the fast gateway fleet passing sealed batches
+  along without being able to open them.
 - **An independent signer.** Holders also require a second signature over
   the list or the digest, from a key the operator cannot use alone.
-- **A waiting period.** Holders hand over only to a digest first listed at
-  least some time ago, so that a release can be inspected before it can
-  receive the key.
 - **The customer's consent**, in the strongest form a key share that the
   customer's client releases at run time to an enclave it has verified.
 
@@ -544,43 +669,64 @@ Options, which combine:
 - **Rollouts.** A region's new instances start beside the old ones and take
   the key from any holder in any region through the drop. Old instances are
   deleted about ten minutes after the new ones are ready, so the fleet as a
-  whole, not the region, carries the key across a release.
+  whole, not the region, carries the key across a release. A new instance
+  serving traffic is not evidence that it has the key.
 - **The first release with custody** finds no holder: its first instances
-  make the first epoch after the 5-minute wait, and the regions rolled later
-  take it from them.
+  make the first epoch after the five-minute wait, and the regions rolled
+  later take it from them.
 - **Monitor** (the tail of step 1): a tool asks every instance for
   `/sealing-key`, verifies the answers, and reports each instance's image
-  digest, epoch ids and accepted sequence. The deploy runs it before and
+  digest, epoch ids and list issue time. The deploy runs it before and
   after each region's roll and prints the result. While custody is dark it
-  only reports.
-- **Gate** (before step 2 leaves shadow mode): before a region rolls, every
-  instance outside it must serve an attested document listing every epoch
-  the fleet held before the release. Then a hand-off fault cannot remove the
-  last holder.
-- **Launcher capacity.** The launcher mints one token at a time with four
-  callers waiting, shared with the public `/attestation` route. Custody adds
-  two mints per instance every 30 minutes.
+  only reports. A saved answer would pass these checks, so the monitor is a
+  report and not a proof.
+- **Proof of possession, and the gate** (before step 2 leaves shadow mode).
+  `GET /sealing-key/proof?nonce=<64 hex>` answers with a signature by each
+  held epoch's possession key over the nonce, the boot id and the time, the
+  instance's peer card, and the identity key's signature over the whole
+  (Appendix A). The deploy generates the nonce, so a saved answer is of no
+  use, and the peer token names the virtual machine. The gate, before any
+  step that deletes instances: for every epoch that any instance about to
+  be deleted proves it holds, at least two instances that the step leaves
+  running prove they hold it too. Epochs are read from the instances at
+  that moment, so one made during the rollout is covered.
+- **Custody list freshness.** The daily re-issue keeps the list from
+  expiring. A check alerts when the newest list is older than three days.
+  If the list does expire, holders keep their keys and hand out none until
+  a new list is published; a release publishes one before it rolls.
 - **Log lines**: `custody.started`, `custody.list_accepted`,
-  `custody.request_published`, `custody.response_sent`, `custody.merged`,
-  `custody.epoch_created`, `custody.epoch_destroyed`,
-  `custody.epoch_conflict`, `custody.handoff_refused`, `custody.error`.
+  `custody.list_refused`, `custody.request_published`,
+  `custody.response_sent`, `custody.merged`, `custody.epoch_created`,
+  `custody.epoch_destroyed`, `custody.epoch_conflict`,
+  `custody.handoff_refused`, `custody.capacity`, `custody.error`.
 
-**Ways the key is lost**, none of which exposes anything: every instance
-stops at once; a rollout replaces every holder while hand-off is not
-working; the deploy workflow's run counter is reset; the sidecar or the
-Sigstore trust root is unusable on every new instance for the length of a
-rollout. Dark mode exists to find these before any job depends on the key.
+**Ways the key is lost**, none of which exposes anything:
+
+- every holder stops at once;
+- a rollout replaces every holder while hand-off is not working: the
+  sidecar or the Sigstore trust root unusable on the instances involved, no
+  peer token in time, storage unavailable or flooded, or the new image not
+  in a valid custody list;
+- every holder is replaced by images that are not listed (a manual change
+  to the instance groups, or a rollback to an image whose last listing has
+  expired);
+- the custody list expires and every holder is replaced before a new list
+  is published;
+- a holder is cut off from the others for as long as it lives: epochs only
+  it holds go with it.
+
+Dark mode exists to find these before any job depends on the key.
 
 ## Code layout
 
-    enclave-go/internal/custody/          epochs, keyring, messages, hand-off rules, manager
-    enclave-go/internal/custody/cstoken/  Confidential Space token verifier
+    enclave-go/internal/custody/            epochs, keyring, messages, hand-off rules, manager
+    enclave-go/internal/custody/cstoken/    Confidential Space token verifier
     enclave-go/internal/custody/trustfetch/ fetch of the list and bundle
-    enclave-go/internal/attestation/      MintBoundToken
-    enclave-go/internal/llm/              sidecar client for the list check
-    enclave-go/sidecar/                   POST /verify-release-list
-    enclave-go/cmd/enclave/               sealedCustodyMode, wiring, GET /sealing-key
-    tools/                                reference check of /sealing-key, the monitor
+    enclave-go/internal/attestation/        MintBoundToken and its lane
+    enclave-go/internal/llm/                sidecar client for the list check
+    enclave-go/sidecar/                     POST /verify-custody-list
+    enclave-go/cmd/enclave/                 sealedCustodyMode, wiring, GET /sealing-key
+    tools/                                  the custody list publisher, the reference check, the monitor
 
 `custody` depends only on the standard library and takes the token
 verifier, the list verifier, the store, the clock and the randomness source
@@ -588,31 +734,41 @@ as interfaces.
 
 ## Tests for step 1
 
-- **Derivation**: fixed vectors for every derived key and key id; a changed
-  fixed field changes every key.
-- **Keyring**: merge is a union; a conflicting seed or fixed field is
-  refused; limits; preference; sweep destroys at the boundary second.
+- **Byte formats**: fixed vectors for every structure in Appendix A and for
+  every derived key and key id; a changed record field changes every key.
+- **Keyring**: merge is a union; a conflicting seed or record is refused;
+  capacity refuses and never drops; preference; every operation refuses at
+  the deadline second without a sweep; an expired or ill-formed epoch is
+  not imported.
 - **A seed cannot be printed or encoded** by `fmt`, `encoding/json` or
   `log/slog`; a source test pins the one exporting function and its one
   caller.
+- **The list**: each acceptance rule; an expired accepted list authorizes
+  nothing; a list from the future; two lists with one issue time.
 - **A wrong recipient gets nothing.** The holder refuses when the digest is
-  not listed; the list's sequence is below the accepted one; the list was
-  signed by another workflow (for example the AWS one) or is in another
-  bundle format; the audience is another one; the token has expired; there
-  is more than one nonce; debug is on; the project or the service account
-  is another one; or the token came from the public `/attestation` route
-  with the binding as its caller nonce.
-- **A wrong sender is refused.** The requester refuses a response from an
-  unlisted or unattested sender, for another request, or with a changed
-  byte anywhere.
-- **Two and three instances in one process** with a test launcher and a
-  shared in-memory store: hand-off works; a rolling replacement of every
-  instance keeps every epoch; two cold instances each make an epoch and
-  converge on the same preferred one; every instance stops and the epochs
-  are gone.
+  not in its accepted list, or only in an older or an unaccepted one; the
+  list was signed by another workflow (for example the AWS one) or is in
+  another bundle format; the audience is another one; the token has
+  expired; there is more than one nonce; debug is on; the project or the
+  service account is another one; or the token came from the public
+  `/attestation` route with the binding as its caller nonce.
+- **A wrong sender is refused, and nothing is merged**: a response from an
+  unlisted or unattested sender, for another request, with a changed byte
+  anywhere, or whose bundled list does not verify, cannot be accepted, or
+  differs at the same issue time.
+- **Several instances in one process** with a test launcher and a shared
+  in-memory store: hand-off works; a rolling replacement of every instance
+  keeps every epoch; two cold instances each make an epoch and converge on
+  the same preferred one; every instance stops and the epochs are gone; a
+  prefix filled with oversized and ill-formed objects stays within the
+  budgets while valid messages still get through.
 - **Token verifier**: each claim rule above, each with a token that breaks
   only that rule; key rotation; an unknown `kid`; oversized answers.
+- **Launcher lane**: a full public queue does not refuse a custody mint; a
+  second custody mint is told to come back.
 - **The document**: byte-exact binding; no document without its token.
+- **The publisher**: a digest that is not the incoming one and not in the
+  previous signed list cannot enter a list; issue times only rise.
 - Every refusing test is shown to fail when its check is removed.
 
 ---
@@ -621,19 +777,24 @@ as interfaces.
 
 ## Step 2: storage
 
-- A second implementation of the batch `KMS` interface backed by the
-  keyring, with the key name `custody:v1:<epoch id>`. The artifact format
-  and the per-batch data key stay as they are.
-- `shadow`: every data key is wrapped twice, under the held key and under
-  the cloud key service. Reads use the held key first and count
-  fall-backs. `held`: only the held key; old artifacts stay readable through
-  the cloud key service until they age out, then the deploy stops granting
-  the key role.
+- The batch protector chooses the key by what each stored artifact names:
+  `custody:v1:<epoch id>` for the held key, the cloud key's name for old
+  artifacts. Its data-key cache is keyed by epoch as well and drops an
+  entry at that epoch's `open_not_after`. (Today's protector pins one key
+  name and refuses every artifact naming another, so this is a change to
+  the protector, not only a second key service behind it.)
+- `shadow`: a new artifact version carries the data key wrapped twice,
+  under the held key and under the cloud key service. Reads use the held
+  key first and count fall-backs. `held`: only the held key; old artifacts
+  stay readable through the cloud key service until they age out, then the
+  deploy stops granting the key role.
 - A sealed, create-only manifest per batch holds everything that must not
   change: owner, endpoint, model, count, deadline, epoch. The job record
   gets a MAC under the epoch's record key that covers its id. A read takes
   the owner from the manifest and checks that the record's id is the id
-  asked for.
+  asked for. The MAC shows that a record is one the enclave wrote; it does
+  not show that it is the latest, so putting back an older record can cost
+  a repeated run but not a disclosure.
 - The worker does not claim a job whose epoch it does not hold, and a job
   whose epoch is gone everywhere ends through a path that opens nothing.
 
@@ -659,7 +820,9 @@ Same endpoint, `POST /api/beta/batches`, with a `sealed` block before
   the same sealed body again is the same batch.
 - The enclave opens the items in memory at create, validates them as today,
   and stores them under the held key. An older gateway refuses a `sealed`
-  block as an unknown field instead of misreading it.
+  block as an unknown field instead of misreading it. An instance that does
+  not hold the named key answers `409 sealing_key_unknown`, which a client
+  retries.
 - The reply carries the epoch's signature over the batch id and the header
   hash, so the client knows a key holder accepted it.
 - Each answer is sealed to the customer's result key with its own
@@ -693,3 +856,69 @@ provider: the request and the answer.
 Reducible later: forwarding fewer client-supplied fields, padding sizes,
 settling a batch in aggregate. Not reducible without larger changes: counts,
 total size, timing, the model or grade, and who owns the batch.
+
+---
+
+# Appendix A: byte formats for step 1
+
+## Canonical bytes
+
+    canonical(label, f1, f2, ...) = ASCII(label) || 0x00 || F(f1) || F(f2) || ...
+    F(x)     = u32be(len(x)) || x
+    list(xs) = u32be(count) || F(x1) || F(x2) || ...     (not wrapped in an outer F)
+
+Field types:
+
+| Type | Bytes |
+| --- | --- |
+| `id16` | the 16 raw bytes of an epoch, boot or request id |
+| `hash` | the 32 raw bytes of a SHA-256 value |
+| `u64` | 8 bytes, big-endian, unsigned; a negative or missing value is an error |
+| `text` | the ASCII bytes of a label, suite name, rule id, image digest (`sha256:` and 64 hex digits) or token (the compact JWT as received) |
+| `bytes` | raw bytes of a public key, an encapsulation or a ciphertext |
+
+| Structure | Label | Fields in order |
+| --- | --- | --- |
+| epoch record (hashed for the salt) | `trustedrouter-sealed-v1/epoch` | `version` u64, `epoch_id` id16, `created_at` u64, `seal_not_after` u64, `open_not_after` u64, `rule` text, `genesis_digest` text, `genesis_list_issued_at` u64 |
+| key id (first 16 bytes of the SHA-256) | `trustedrouter-sealed-v1/key-id` | suite text, public key bytes |
+| card binding (SHA-256) | `trustedrouter-sealed-v1/peer-card` | `boot_id` id16, `sign_pub` bytes, `kem_pub` bytes |
+| request hash (SHA-256) | `trustedrouter-sealed-v1/handoff-request` | `request_id` id16, `created_at` u64, `boot_id` id16, `sign_pub` bytes, `kem_pub` bytes, `token` text, the SHA-256 of the list document as a hash, the SHA-256 of the list bundle as a hash |
+| response `info` | `trustedrouter-sealed-v1/handoff-response` | the request hash as a hash, the responder's card binding as a hash |
+| response signature input (signed as is) | `trustedrouter-sealed-v1/handoff-response-sig` | the request hash as a hash, `created_at` u64, `enc` bytes, `ciphertext` bytes |
+| document binding (SHA-256) | `trustedrouter-sealed-v1/sealing-key-document` | the exact document bytes |
+| possession message (signed as is, per epoch) | `trustedrouter-sealed-v1/possession` | the nonce as 32 raw bytes, `boot_id` id16, `epoch_id` id16, time u64 |
+| possession answer (signed as is) | `trustedrouter-sealed-v1/possession-answer` | the nonce as 32 raw bytes, `boot_id` id16, time u64, then a list whose elements are each the 80 bytes `epoch_id` followed by that epoch's 64-byte signature |
+
+HKDF `info` labels: `trustedrouter-sealed-v1/epoch/hpke-x25519`,
+`.../hpke-xwing`, `.../dek-wrap`, `.../result-sign`, `.../record-mac`,
+`.../possession`. Each label is used for exactly one purpose.
+
+The request signature is Ed25519 over the 32-byte request hash. The
+hand-off HPKE call uses empty additional data.
+
+## Suites
+
+| Name | KEM | KDF | AEAD |
+| --- | --- | --- | --- |
+| `x25519-hkdf-sha256-aes-256-gcm` | DHKEM(X25519, HKDF-SHA256), `0x0020` | HKDF-SHA256, `0x0001` | AES-256-GCM, `0x0002` |
+| `xwing-hkdf-sha256-aes-256-gcm` | X-Wing (ML-KEM-768 with X25519), `0x647a`, as implemented by Go 1.26 `crypto/hpke` | HKDF-SHA256, `0x0001` | AES-256-GCM, `0x0002` |
+
+The hand-off always uses the X-Wing suite.
+
+## JSON messages
+
+Field names and order are as shown in the text. Types:
+
+| Message | Limit | Fields |
+| --- | --- | --- |
+| card | part of its message | `boot_id` hex 32, `sign_pub` base64 of 32 bytes, `kem_pub` base64 of the X-Wing public key, `token` string |
+| request | 256 KiB | `v` 1, `request_id` hex 32, `created_at` integer, `card`, `list` {`document`, `bundle` base64}, `sig` base64 of 64 bytes |
+| response | 8 MiB | `v` 1, `request_id`, `created_at`, `card`, `enc` base64, `ciphertext` base64, `sig` base64 of 64 bytes |
+| bundle (plaintext) | inside the response | `v` 1, `epochs` [{`record` {the eight fields; `epoch_id` hex}, `seed` base64 of 32 bytes}], `list` {`document`, `bundle`} |
+| custody list | 64 KiB, bundle 256 KiB | as under "The custody list" |
+| lock | 4 KiB | `v` 1, `boot_id` hex 32 |
+| key envelope | | `document` base64, `att` string, `att_kind` |
+| possession answer | | `v` 1, `nonce` hex 64, `time` integer, `card`, `proofs` [{`epoch_id`, `sig`}], `sig` |
+
+Integers are whole numbers from 0 to 2^53. A bundle holds at most 256
+epochs.
