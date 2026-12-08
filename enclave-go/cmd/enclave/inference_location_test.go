@@ -69,7 +69,7 @@ func TestInferenceLocationRedactionAndOldControlPlane(t *testing.T) {
 func TestInferenceLocationNonStreamingPreservesCost(t *testing.T) {
 	auth, tracker := locationFixture()
 	body, err := annotateSettledResponseMetadata([]byte(`{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3}}`), auth,
-		&trustedrouter.SettleResult{Model: auth.Model, Provider: auth.Provider, CostMicrodollars: 9}, tracker, nil, adapter.StreamResult{}, false)
+		&trustedrouter.SettleResult{Model: auth.Model, Provider: auth.Provider, CostMicrodollars: 9}, tracker, nil, adapter.StreamResult{}, false, cacheRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestPublicGatewayRegionIsNotProviderServingRegion(t *testing.T) {
 			tracker.Select(llm.InvokeOptions{Model: "model", Provider: "scaleway", EndpointID: "scaleway-credits"})
 			body, err := annotateSettledResponseMetadata([]byte(shape), auth,
 				&trustedrouter.SettleResult{Model: "model", Provider: "scaleway", Region: "accounting-region", CostMicrodollars: 9},
-				tracker, nil, adapter.StreamResult{}, true)
+				tracker, nil, adapter.StreamResult{}, true, cacheRequest{})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -19,6 +19,7 @@ func annotateSettledResponseMetadata(
 	invokeOptions []llm.InvokeOptions,
 	result adapter.StreamResult,
 	includeOpenRouterMetadata bool,
+	cache cacheRequest,
 	billedUsage ...trustedrouter.Usage,
 ) ([]byte, error) {
 	if len(body) == 0 {
@@ -36,6 +37,7 @@ func annotateSettledResponseMetadata(
 	if len(billedUsage) > 0 {
 		annotateEstimatedTokenUsage(usage, billedUsage[0])
 	}
+	annotateCache(usage, result.Usage, authorization, cache, payload["object"] == "chat.completion")
 
 	routeUsage := selectedRouteUsage(authorization, settlement, selectedRoute, invokeOptions)
 	cacheRead := 0
@@ -170,6 +172,19 @@ func annotateSettlementOnlyUsage(
 	authorization *trustedrouter.Authorization,
 	billedUsage ...trustedrouter.Usage,
 ) ([]byte, error) {
+	return annotateMessagesUsage(body, settlement, authorization, nil, cacheRequest{}, billedUsage...)
+}
+
+// annotateMessagesUsage is annotateSettlementOnlyUsage for a native Messages
+// reply, which gains usage.cache in the same JSON pass.
+func annotateMessagesUsage(
+	body []byte,
+	settlement *trustedrouter.SettleResult,
+	authorization *trustedrouter.Authorization,
+	reported *adapter.StreamUsage,
+	cache cacheRequest,
+	billedUsage ...trustedrouter.Usage,
+) ([]byte, error) {
 	if settlement == nil || len(body) == 0 {
 		return body, nil
 	}
@@ -186,6 +201,7 @@ func annotateSettlementOnlyUsage(
 	if len(billedUsage) > 0 {
 		annotateEstimatedTokenUsage(usage, billedUsage[0])
 	}
+	annotateCache(usage, reported, authorization, cache, false)
 	providerUsage, _ := usage["provider_usage"].(map[string]any)
 	if providerUsage == nil {
 		providerUsage = map[string]any{}
