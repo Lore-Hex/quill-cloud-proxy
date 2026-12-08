@@ -438,8 +438,8 @@ class OffIsTheReconcilerFromBeforeTheBalancer(unittest.TestCase):
     def without_regional_reads_ahead(before: dict, after: dict) -> None:
         """Take out of `after` the regional reads the old pass never reached.
 
-        The regional round now reads every region's record before its first
-        write, beside its read of who is still running and staying
+        The regional round now starts reading every region's record before
+        its first write, beside its read of who is still running and staying
         (reconcile_regional), where the old one read each right before its
         write. So a pass that a write stops, a drain set meanwhile, has read
         records the old one never got to. Only those are taken out: one read

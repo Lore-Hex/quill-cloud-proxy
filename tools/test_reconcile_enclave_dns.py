@@ -8495,6 +8495,7 @@ class RegionalDeadlineTests(unittest.TestCase):
         unknown = reconciler.StayingUnknown("who is staying could not be read")
         for central, east, staying, first in itertools.product(
                 (None, broken, cut), (None, broken, cut), (None, unknown, cut), ("records", "staying")):
+            begun = {CENTRAL_REGIONAL: threading.Event(), EAST_REGIONAL: threading.Event()}
             read = {CENTRAL_REGIONAL: threading.Event(), EAST_REGIONAL: threading.Event()}
             asked = threading.Event()
 
@@ -8506,12 +8507,15 @@ class RegionalDeadlineTests(unittest.TestCase):
                     raise error
 
             def held(_zone: str, record: str) -> list[str]:
+                begun[record].set()
                 ends(central if record == CENTRAL_REGIONAL else east, [asked] if first == "staying" else [],
                      read[record])
                 return []
 
             def who() -> frozenset[str]:
-                ends(staying, list(read.values()) if first == "records" else [], asked)
+                # Both records' reads are under way: one not begun when this
+                # raises never is.
+                ends(staying, list((read if first == "records" else begun).values()), asked)
                 self.assertEqual(written, [], "a region was written before who is staying was known")
                 return frozenset({CENTRAL, EAST})
 
@@ -8692,25 +8696,34 @@ class RegionalDeadlineTests(unittest.TestCase):
 
     def test_a_regional_round_that_stops_early_waits_for_a_hung_read_until_the_deadline_at_most(self) -> None:
         # By the clock: the drains changed before the first write, with the
-        # last region's read hung.
+        # last region's read under way, and hung.
         self.regional()
         first, *_, last = self.STAYS
         changed: list[tuple[str, str, float | None]] = []
+        begun = threading.Event()
 
         def read(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+            begun.set()
             time.sleep(timeout)
             raise subprocess.TimeoutExpired(argv, timeout)
 
         moved = reconciler.DrainsChangedError("the drains changed")
-        deadline = reconciler.balancer._monotonic() + 1.0
+
+        def check() -> None:
+            self.assertTrue(begun.wait(10))
+            raise moved
+
+        deadline = reconciler.balancer._monotonic() + 2.0
         with mock.patch.object(reconciler.subprocess, "run", side_effect=self.gcloud(last, read, changed)), \
-                mock.patch.object(reconciler, "_check_pinned_drains", side_effect=moved), \
+                mock.patch.object(reconciler, "_check_pinned_drains", side_effect=check), \
                 contextlib.redirect_stderr(io.StringIO()) as err, \
                 reconciler._calls_until(deadline, "the canonical phase"), \
                 self.assertRaises(reconciler.DrainsChangedError) as raised:
             reconciler.reconcile_regional(self.PASSED, True, staying=lambda: frozenset(self.STAYS.values()))
+        over = reconciler.balancer._monotonic() - deadline
         self.assertIs(raised.exception, moved)
-        self.assertLess(reconciler.balancer._monotonic(), deadline + 5)
+        self.assertGreaterEqual(over, 0)
+        self.assertLess(over, 5)
         self.assertEqual([thread for thread in threading.enumerate() if thread.name.startswith("regional_")], [])
         self.assertEqual(changed, [])
         self.assertEqual(re.findall(r"(?m)^  regional (\S+) \[", err.getvalue()), [first])
@@ -8738,8 +8751,10 @@ class RegionalDeadlineTests(unittest.TestCase):
             "the drains changed": ({EAST_REGIONAL: cut}, {europe: moved}, [europe], moved),
         }.items():
             asked: list[str] = []
+            begun = {record: threading.Event() for record in regions}
 
             def held(_zone: str, record: str) -> list[str]:
+                begun[record].set()
                 if record in reads:
                     raise reads[record]
                 return []
@@ -8747,6 +8762,9 @@ class RegionalDeadlineTests(unittest.TestCase):
             def change(_zone: str, record: str, _ips: list[str]) -> None:
                 asked.append(record)
                 if record in writes:
+                    # Every read is under way: one not begun by now never is.
+                    for event in begun.values():
+                        self.assertTrue(event.wait(5))
                     raise writes[record]
 
             with self.subTest(case=case), \
@@ -8787,14 +8805,22 @@ class RegionalDeadlineTests(unittest.TestCase):
     def test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline(self) -> None:
         real = reconciler.current_dns_ips
         for cut in (True, False):
+            begun = threading.Event()
+
             def held(zone: str, record: str) -> list[str]:
-                if cut and record == EAST_REGIONAL:
-                    raise reconciler._deadline_reached()
+                if record == EAST_REGIONAL:
+                    begun.set()
+                    if cut:
+                        raise reconciler._deadline_reached()
                 return real(zone, record)
 
+            def who(*_args: object) -> frozenset[str]:
+                # That record's read is under way: not begun by now, it never is.
+                self.assertTrue(begun.wait(10))
+                raise reconciler.StayingUnknown("the list could not be read")
+
             with self.subTest(cut=cut), \
-                    mock.patch.object(reconciler, "staying_addresses",
-                                      side_effect=reconciler.StayingUnknown("the list could not be read")), \
+                    mock.patch.object(reconciler, "staying_addresses", side_effect=who), \
                     mock.patch.object(reconciler, "current_dns_ips", side_effect=held):
                 result = run_reconcile(pending=frozenset(), job=True)
                 self.assertEqual(result.code, 1, result.log)
