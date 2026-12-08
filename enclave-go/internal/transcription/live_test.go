@@ -24,9 +24,12 @@ func TestTranscriptionLive(t *testing.T) {
 	if os.Getenv("TR_TRANSCRIPTION_LIVE_TEST") != "1" {
 		t.Skip("paid provider transcription opt-in")
 	}
-	c := transcription.New(http.DefaultClient, map[string]string{"openai": os.Getenv("OPENAI_API_KEY"), "mistral": os.Getenv("MISTRAL_API_KEY"), "tinfoil": os.Getenv("TINFOIL_API_KEY")}, llm.TinfoilAttestedHTTPClient)
-	for _, model := range []string{"openai/whisper-large-v3-turbo", "openai/whisper-1", "mistralai/voxtral-mini-2602"} {
+	c := transcription.New(http.DefaultClient, map[string]string{"deepinfra": os.Getenv("DEEPINFRA_API_KEY"), "openai": os.Getenv("OPENAI_API_KEY"), "mistral": os.Getenv("MISTRAL_API_KEY"), "tinfoil": os.Getenv("TINFOIL_API_KEY")}, llm.TinfoilAttestedHTTPClient)
+	for _, model := range []string{"openai/whisper-large-v3-turbo", "openai/whisper-1", "mistralai/voxtral-mini-2602", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"} {
 		for _, mode := range []string{"json", "verbose_json", "word", "diarize"} {
+			if transcription.Models[model].JSONOnly() && mode != "json" {
+				continue
+			}
 			if mode == "diarize" && model != "mistralai/voxtral-mini-2602" {
 				continue
 			}
