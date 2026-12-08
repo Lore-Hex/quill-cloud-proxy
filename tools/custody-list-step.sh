@@ -24,9 +24,11 @@
 #
 # A LIST IS SIGNED ONLY ONCE IT IS ON MAIN, by publish-trust-gcp.yml, which
 # the push starts and which signs the bytes of that commit. Nothing here
-# signs, and cosign only ever verifies a list that main already holds (the
-# previous one, and the new one once it is public). A job that stops before
-# its push leaves nothing signed.
+# signs. cosign is only ever asked to verify, and never a list that is not on
+# main yet: the previous list as main holds it, a new one once main holds it
+# and the trust page serves the same bytes, and, in the freshness check, what
+# the trust hosts serve. A job that stops before its push leaves nothing
+# signed.
 #
 # A LIST IS WRITTEN ONLY BY A RIGHT CLOCK. Every command that writes one first
 # compares this runner's clock with an outside one and writes nothing when
@@ -337,8 +339,9 @@ prepare_final() {
   state="$(temporary_directory)"
   candidate="${state}/candidate.json"
   # Unsigned read: this job has no cosign. The bytes are tied to this run by
-  # their SHA-256, and verify-transition-trust-page verified the signed
-  # public copy of exactly these bytes before the rollout began.
+  # their SHA-256. Once the mode is `required`, the rollout cannot have begun
+  # unless verify-transition-trust-page verified the signed public copy of
+  # exactly these bytes; in `report` mode that check only warns.
   read_main_list "${state}/main" unsigned
   [ "${PRIOR_SHA}" = "${transition_sha}" ] ||
     die "the custody list on origin/main (${MAIN_HEAD}) is not the transitional list this run wrote"

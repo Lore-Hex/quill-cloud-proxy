@@ -28,7 +28,8 @@
 # it has one, as github-actions[bot]. The push starts publish-trust-gcp.yml,
 # which signs the list (nothing here signs), and that starts the publishers.
 # The run then waits until the signed list is public and checks that its issue
-# time is not ahead of the signature's transparency log time.
+# time is not ahead of the signature's transparency log time. No list is
+# written by a runner whose clock is more than 60 seconds from an outside one.
 #
 # A manual run does the same and is safe at any time.
 name: Re-issue custody list

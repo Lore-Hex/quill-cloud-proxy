@@ -1431,8 +1431,8 @@ jobs:
       # checkout, so that the step below still pulls into a clean tree; that
       # step stages it after its pull. This job has no cosign, and gets none:
       # an install step could fail it. The bytes it builds on are this run's
-      # own, and verify-transition-trust-page verified their signed public
-      # copy before the rollout began.
+      # own; once the mode is `required`, the rollout cannot have begun unless
+      # verify-transition-trust-page verified their signed public copy.
       - id: custody-final
         name: Prepare the final custody list
         if: ${{ env.CUSTODY_LIST_MODE == 'required' || (env.CUSTODY_LIST_MODE == 'report' && needs.build-and-release.outputs.custody_list_sha256 != '') }}
