@@ -16,20 +16,24 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import http.client
 import importlib.util
+import io
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Protocol
 import urllib.parse
@@ -239,6 +243,7 @@ class InstanceReport:
     custody_list_issued_at: int | None = None
     epochs: tuple[str, ...] = ()
     preferred_epoch: str | None = None
+    epoch_sealable: dict[str, bool] = field(default_factory=dict)
     pending: tuple[str, ...] = ()
     open_only: tuple[str, ...] = ()
 
@@ -262,6 +267,24 @@ class MonitorReport:
 # ---------------------------------------------------------------------------
 # Strict decoding helpers
 # ---------------------------------------------------------------------------
+
+
+def _default_wall_clock() -> int:
+    return int(time.time())
+
+
+def _read_clock(clock: Callable[[], int]) -> int:
+    if not callable(clock):
+        raise CheckError("invalid_clock", "clock must be callable")
+    value = clock()
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+        or value > MAX_SAFE_INT
+    ):
+        raise CheckError("invalid_clock", "clock must return a non-negative integer")
+    return value
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -552,6 +575,8 @@ def _validate_googleapis_url(url: str) -> tuple[str, int, str]:
         raise CheckError("invalid_key_url", "URL must be a non-empty string")
     if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in url):
         raise CheckError("invalid_key_url", "URL must contain only printable ASCII")
+    if "#" in url:
+        raise CheckError("invalid_key_url", "URL must not contain a fragment")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https":
         raise CheckError("invalid_key_url", "URL scheme must be https")
@@ -578,10 +603,191 @@ def _validate_googleapis_url(url: str) -> tuple[str, int, str]:
     return host, 443, path
 
 
+class _DeadlineRawIO(io.RawIOBase):
+    """Raw readable stream enforcing one monotonic deadline across all reads."""
+
+    def __init__(self, raw: Any, sock: Any, deadline: float) -> None:
+        self._raw = raw
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def _prepare_read(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP read timed out")
+        self._sock.settimeout(remaining)
+
+    def readinto(self, b: Any) -> int:
+        self._prepare_read()
+        if isinstance(self._raw, io.BufferedIOBase):
+            chunk = self._raw.read1(len(b))
+            if not chunk:
+                if time.monotonic() > self._deadline:
+                    raise TimeoutError("HTTP read timed out")
+                return 0
+            n = len(chunk)
+            b[:n] = chunk
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("HTTP read timed out")
+            return n
+        n = self._raw.readinto(b)
+        if n is None:
+            return 0
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("HTTP read timed out")
+        return n
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineSocket:
+    """Socket wrapper enforcing one monotonic deadline on sends and response reads."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP operation timed out")
+        return remaining
+
+    def settimeout(self, value: float | None) -> None:
+        remaining = self._remaining()
+        effective = remaining if value is None else min(value, remaining)
+        self._sock.settimeout(effective)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        if hasattr(self._sock, "send"):
+            view = memoryview(data).cast("B")
+            sent_total = 0
+            while sent_total < len(view):
+                remaining = self._remaining()
+                self._sock.settimeout(remaining)
+                chunk = view[sent_total:]
+                sent = self._sock.send(chunk, flags) if flags else self._sock.send(chunk)
+                if sent <= 0:
+                    raise OSError("socket connection closed while sending")
+                sent_total += sent
+                if time.monotonic() > self._deadline:
+                    raise TimeoutError("HTTP send timed out")
+            return
+        remaining = self._remaining()
+        self._sock.settimeout(remaining)
+        self._sock.sendall(data)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("HTTP send timed out")
+
+    def makefile(
+        self,
+        mode: str = "r",
+        buffering: int | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if mode == "rb" and not args and not kwargs:
+            try:
+                raw = self._sock.makefile("rb", buffering=0)
+            except TypeError:
+                raw = self._sock.makefile("rb")
+            wrapped = _DeadlineRawIO(raw, self._sock, self._deadline)
+            if buffering == 0:
+                return wrapped
+            return io.BufferedReader(wrapped)
+        return self._sock.makefile(mode, buffering, *args, **kwargs)
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection enforcing one monotonic deadline across DNS, connect, TLS, send, and reads."""
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        port: int = 443,
+        timeout: float = HTTP_TIMEOUT_SECONDS,
+        deadline: float | None = None,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            context=context if context is not None else ssl.create_default_context(),
+        )
+        self._deadline = (
+            deadline if deadline is not None else time.monotonic() + timeout
+        )
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTPS connection timed out")
+        return remaining
+
+    def _connect_addr(
+        self, host: str, port: int, *, flags: int = 0
+    ) -> socket.socket:
+        self._remaining()
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM, flags=flags)
+        self._remaining()
+        if not infos:
+            raise OSError("getaddrinfo returned no addresses")
+        last_err: OSError | None = None
+        for af, socktype, proto, _, sa in infos:
+            remaining = self._remaining()
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(remaining)
+                sock.connect(sa)
+                if time.monotonic() > self._deadline:
+                    raise TimeoutError("HTTPS connection timed out")
+                return sock
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    sock.close()
+                if isinstance(exc, TimeoutError):
+                    raise
+        if last_err is not None:
+            raise last_err
+        raise OSError("failed to connect")
+
+    def _wrap_tls_and_install(self, sock: socket.socket) -> None:
+        try:
+            sock.settimeout(self._remaining())
+            tls_sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+        if time.monotonic() > self._deadline:
+            tls_sock.close()
+            raise TimeoutError("TLS handshake timed out")
+        self.sock = _DeadlineSocket(tls_sock, self._deadline)
+
+    def connect(self) -> None:
+        sock = self._connect_addr(self.host, self.port)
+        self._wrap_tls_and_install(sock)
+
+
 def _read_bounded_response(
     resp: http.client.HTTPResponse,
     *,
-    sock: socket.socket | None,
     max_bytes: int,
     deadline: float,
     too_large_reason: str,
@@ -592,8 +798,6 @@ def _read_bounded_response(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("HTTP read timed out")
-        if sock is not None:
-            sock.settimeout(remaining)
         to_read = min(65536, max_bytes + 1 - total)
         chunk = resp.read(to_read)
         if not chunk:
@@ -606,13 +810,26 @@ def _read_bounded_response(
 
 
 def _https_get_no_redirects(
-    url: str, *, max_bytes: int, timeout: float = HTTP_TIMEOUT_SECONDS
+    url: str,
+    *,
+    max_bytes: int,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+    deadline: float | None = None,
 ) -> FetchResponse:
     host, port, path = _validate_googleapis_url(url)
-    deadline = time.monotonic() + timeout
-    context = ssl.create_default_context()
-    conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=context)
+    effective_deadline = (
+        deadline if deadline is not None else time.monotonic() + timeout
+    )
+    remaining = effective_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP request timed out")
+    conn = _DeadlineHTTPSConnection(
+        host, port=port, timeout=remaining, deadline=effective_deadline
+    )
+    resp: http.client.HTTPResponse | None = None
     try:
+        if conn.sock is not None and not isinstance(conn.sock, _DeadlineSocket):
+            conn.sock = _DeadlineSocket(conn.sock, effective_deadline)
         conn.request(
             "GET",
             path,
@@ -622,6 +839,10 @@ def _https_get_no_redirects(
                 "Connection": "close",
             },
         )
+        if effective_deadline - time.monotonic() <= 0:
+            raise TimeoutError("HTTP response timed out")
+        if conn.sock is not None and not isinstance(conn.sock, _DeadlineSocket):
+            conn.sock = _DeadlineSocket(conn.sock, effective_deadline)
         resp = conn.getresponse()
         if 300 <= resp.status < 400:
             raise CheckError("redirect_refused", f"redirect HTTP {resp.status} refused")
@@ -629,13 +850,14 @@ def _https_get_no_redirects(
             raise CheckError("key_fetch_failed", f"unexpected HTTP {resp.status}")
         body = _read_bounded_response(
             resp,
-            sock=conn.sock,
             max_bytes=max_bytes,
-            deadline=deadline,
+            deadline=effective_deadline,
             too_large_reason="key_response_too_large",
         )
         return FetchResponse(status=resp.status, body=body)
     finally:
+        if resp is not None:
+            resp.close()
         conn.close()
 
 
@@ -645,9 +867,9 @@ class GoogleKeys:
     Enforces:
     - both OpenID configuration and jwks_uri are https on googleapis.com
     - redirects refused
-    - bounded response sizes and HTTP timeouts
-    - 1-hour cache lifetime
-    - at most one refetch per minute on an unknown kid
+    - bounded response sizes and single monotonic HTTP deadlines
+    - 1-hour cache lifetime (measured on the monotonic clock)
+    - at most one discovery attempt per minute, including after failed attempts
     - RSA keys under 2048 bits refused
     """
 
@@ -657,18 +879,22 @@ class GoogleKeys:
         *,
         timeout: float = HTTP_TIMEOUT_SECONDS,
         fetcher: Callable[[str, int], FetchResponse] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.issuer = issuer
         self.config_url = issuer.rstrip("/") + "/.well-known/openid-configuration"
         _validate_googleapis_url(self.config_url)
         self._timeout = timeout
         self._fetcher = fetcher
+        self._monotonic = monotonic
         self._keys: dict[str, RSAPublicKey] = {}
         self._weak_kids: set[str] = set()
-        self._fetched_at: int | None = None
-        self._last_attempt_at: int | None = None
+        self._fetched_at: float | None = None
+        self._last_attempt_at: float | None = None
 
-    def _get(self, url: str, *, max_bytes: int) -> bytes:
+    def _get(
+        self, url: str, *, max_bytes: int, deadline: float | None = None
+    ) -> bytes:
         _validate_googleapis_url(url)
         if self._fetcher is not None:
             resp = self._fetcher(url, max_bytes)
@@ -685,92 +911,126 @@ class GoogleKeys:
             return resp.body
         try:
             return _https_get_no_redirects(
-                url, max_bytes=max_bytes, timeout=self._timeout
+                url,
+                max_bytes=max_bytes,
+                timeout=self._timeout,
+                deadline=deadline,
             ).body
         except (OSError, http.client.HTTPException, TimeoutError) as exc:
             raise CheckError("key_fetch_failed", str(exc)) from exc
 
-    def _refresh(self, now: int) -> None:
-        self._last_attempt_at = now
-        cfg_bytes = self._get(self.config_url, max_bytes=MAX_OIDC_CONFIG_BYTES)
-        cfg = _loads_strict_object(
-            cfg_bytes,
-            max_bytes=MAX_OIDC_CONFIG_BYTES,
-            too_large_reason="key_response_too_large",
-            invalid_reason="invalid_oidc_config",
-        )
-        cfg_issuer = cfg.get("issuer")
-        if cfg_issuer != self.issuer:
-            raise CheckError(
-                "invalid_oidc_config", "OpenID configuration issuer mismatch"
+    def _can_attempt(self, mono_now: float) -> bool:
+        if self._last_attempt_at is None:
+            return True
+        return (mono_now - self._last_attempt_at) >= JWKS_UNKNOWN_KID_REFETCH_INTERVAL_SECONDS
+
+    def _refresh(self, start_mono: float) -> None:
+        self._last_attempt_at = start_mono
+        deadline = time.monotonic() + self._timeout
+        try:
+            cfg_bytes = self._get(
+                self.config_url, max_bytes=MAX_OIDC_CONFIG_BYTES, deadline=deadline
             )
-        jwks_uri = _require_nonempty_str(
-            cfg.get("jwks_uri"), field="jwks_uri", reason="invalid_oidc_config"
-        )
-        _validate_googleapis_url(jwks_uri)
+            cfg = _loads_strict_object(
+                cfg_bytes,
+                max_bytes=MAX_OIDC_CONFIG_BYTES,
+                too_large_reason="key_response_too_large",
+                invalid_reason="invalid_oidc_config",
+            )
+            cfg_issuer = cfg.get("issuer")
+            if cfg_issuer != self.issuer:
+                raise CheckError(
+                    "invalid_oidc_config", "OpenID configuration issuer mismatch"
+                )
+            jwks_uri = _require_nonempty_str(
+                cfg.get("jwks_uri"), field="jwks_uri", reason="invalid_oidc_config"
+            )
+            _validate_googleapis_url(jwks_uri)
 
-        jwks_bytes = self._get(jwks_uri, max_bytes=MAX_JWKS_BYTES)
-        jwks = _loads_strict_object(
-            jwks_bytes,
-            max_bytes=MAX_JWKS_BYTES,
-            too_large_reason="key_response_too_large",
-            invalid_reason="invalid_jwks",
-        )
-        raw_keys = jwks.get("keys")
-        if not isinstance(raw_keys, list):
-            raise CheckError("invalid_jwks", "JWKS keys must be a list")
+            jwks_bytes = self._get(
+                jwks_uri, max_bytes=MAX_JWKS_BYTES, deadline=deadline
+            )
+            jwks = _loads_strict_object(
+                jwks_bytes,
+                max_bytes=MAX_JWKS_BYTES,
+                too_large_reason="key_response_too_large",
+                invalid_reason="invalid_jwks",
+            )
+            raw_keys = jwks.get("keys")
+            if not isinstance(raw_keys, list):
+                raise CheckError("invalid_jwks", "JWKS keys must be a list")
 
-        parsed_keys: dict[str, RSAPublicKey] = {}
-        weak_kids: set[str] = set()
-        for entry in raw_keys:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("kty") != "RSA":
-                continue
-            use = entry.get("use")
-            if use is not None and use != "sig":
-                continue
-            alg = entry.get("alg")
-            if alg is not None and alg != "RS256":
-                continue
-            kid = entry.get("kid")
-            if not isinstance(kid, str) or not kid:
-                continue
-            if kid in parsed_keys or kid in weak_kids:
-                raise CheckError("invalid_jwks", f"duplicate kid {kid!r} in JWKS")
-            try:
-                key = parse_rsa_jwk(entry)
-            except CheckError as exc:
-                if exc.reason == "rsa_key_too_small":
-                    weak_kids.add(kid)
-                continue
-            parsed_keys[key.kid] = key
+            # Every JWKS entry carrying a non-empty string kid counts toward
+            # duplicate-kid detection (including non-RSA, non-signing, weak,
+            # and malformed entries) so duplicate kids are refused regardless
+            # of entry kind or order.
+            seen_kids: set[str] = set()
+            parsed_keys: dict[str, RSAPublicKey] = {}
+            weak_kids: set[str] = set()
+            for entry in raw_keys:
+                if not isinstance(entry, dict):
+                    continue
+                kid = entry.get("kid")
+                if isinstance(kid, str) and kid:
+                    if kid in seen_kids:
+                        raise CheckError(
+                            "invalid_jwks", f"duplicate kid {kid!r} in JWKS"
+                        )
+                    seen_kids.add(kid)
+                if entry.get("kty") != "RSA":
+                    continue
+                use = entry.get("use")
+                if use is not None and use != "sig":
+                    continue
+                alg = entry.get("alg")
+                if alg is not None and alg != "RS256":
+                    continue
+                if not isinstance(kid, str) or not kid:
+                    continue
+                try:
+                    key = parse_rsa_jwk(entry)
+                except CheckError as exc:
+                    if exc.reason == "rsa_key_too_small":
+                        weak_kids.add(kid)
+                    continue
+                parsed_keys[key.kid] = key
 
-        self._keys = parsed_keys
-        self._weak_kids = weak_kids
-        self._fetched_at = now
+            self._keys = parsed_keys
+            self._weak_kids = weak_kids
+            self._fetched_at = start_mono
+        finally:
+            self._last_attempt_at = self._monotonic()
 
     def get_key(self, kid: str, *, now: int) -> RSAPublicKey | None:
+        del now
+        mono_now = self._monotonic()
         cache_stale = (
             self._fetched_at is None
-            or now < self._fetched_at
-            or (now - self._fetched_at) >= JWKS_CACHE_TTL_SECONDS
+            or mono_now < self._fetched_at
+            or (mono_now - self._fetched_at) >= JWKS_CACHE_TTL_SECONDS
         )
         if cache_stale:
-            self._refresh(now)
+            if not self._can_attempt(mono_now):
+                raise CheckError(
+                    "key_fetch_failed",
+                    "JWKS refresh cooling down after recent attempt",
+                )
+            self._refresh(mono_now)
+            if kid in self._keys:
+                return self._keys[kid]
+            if kid in self._weak_kids:
+                raise CheckError(
+                    "rsa_key_too_small", "RSA key is smaller than 2048 bits"
+                )
+            return None
 
         if kid in self._keys:
             return self._keys[kid]
         if kid in self._weak_kids:
             raise CheckError("rsa_key_too_small", "RSA key is smaller than 2048 bits")
 
-        can_refetch = (
-            self._last_attempt_at is None
-            or now < self._last_attempt_at
-            or (now - self._last_attempt_at) >= JWKS_UNKNOWN_KID_REFETCH_INTERVAL_SECONDS
-        )
-        if can_refetch:
-            self._refresh(now)
+        if self._can_attempt(mono_now):
+            self._refresh(mono_now)
             if kid in self._keys:
                 return self._keys[kid]
             if kid in self._weak_kids:
@@ -790,16 +1050,16 @@ def verify_token(
     *,
     audience: str,
     keys: KeySource,
-    now: int,
+    clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
 ) -> Claims:
     """Verify a Confidential Space RS256 attestation JWT.
 
-    Checks the signature first, then validates every claim at its exact
-    documented location in the token.
+    Checks the signature first, then reads the clock once after key lookup
+    and validates every claim at its exact documented location in the token.
     """
-    if isinstance(now, bool) or not isinstance(now, int) or now < 0 or now > MAX_SAFE_INT:
-        raise CheckError("invalid_clock", "now must be a non-negative integer")
+    if not callable(clock):
+        raise CheckError("invalid_clock", "clock must be callable")
     if not isinstance(token, str) or not token:
         raise CheckError("invalid_token", "token must be a non-empty string")
     try:
@@ -833,12 +1093,16 @@ def verify_token(
 
     # 2. Signature check FIRST, before decoding or reading any payload claims.
     sig_bytes = _decode_b64url(sig_b64, reason="invalid_signature")
-    key = keys.get_key(kid, now=now)
+    key = keys.get_key(kid, now=_read_clock(clock))
     if key is None:
         raise CheckError("unknown_kid", f"unknown signing key id {kid!r}")
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
     if not verify_rs256(key, signing_input, sig_bytes):
         raise CheckError("invalid_signature", "RS256 signature verification failed")
+
+    # Sample the clock after key lookup returned and judge every time claim
+    # against this single reading.
+    now = _read_clock(clock)
 
     # 3. Payload parsing and claim validation at documented places only.
     payload_bytes = _decode_b64url(payload_b64, reason="invalid_token_payload")
@@ -1191,10 +1455,12 @@ def check_envelope(
     custody_list: bytes,
     custody_list_integrated_time: int,
     keys: KeySource,
-    now: int,
+    clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
 ) -> Result:
     """Run client checks 1 through 5 on a GET /sealing-key envelope, in order."""
+    if not callable(clock):
+        raise CheckError("invalid_clock", "clock must be callable")
     # Parse envelope strictly (reject unknown fields, duplicate keys, size > 1 MiB).
     env_obj = _loads_strict_object(
         envelope,
@@ -1234,7 +1500,7 @@ def check_envelope(
         att_token,
         audience=SEALING_KEY_AUDIENCE,
         keys=keys,
-        now=now,
+        clock=clock,
         policy=policy,
     )
 
@@ -1245,6 +1511,10 @@ def check_envelope(
             "document_binding_mismatch",
             "token nonce does not match document binding",
         )
+
+    # Read the clock once after token verification for custody list rules and
+    # per-epoch seal windows.
+    now = _read_clock(clock)
 
     # Check 3: custody list is valid, unexpired, within 300s skew of now and
     # log integrated time, and at least as new as the document's list (with
@@ -1381,6 +1651,12 @@ def _load_trust_signature_checker() -> Any:
     return module
 
 
+def _write_private_snapshot(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
 def verify_custody_list_files(
     list_path: Path,
     bundle_path: Path,
@@ -1390,7 +1666,10 @@ def verify_custody_list_files(
 ) -> tuple[bytes, int]:
     """Verify custody list + Sigstore bundle via tools/check-trust-signatures.py.
 
-    Returns (custody_list_bytes, integrated_time).
+    Reads the list and bundle once, copies those exact bytes into a private
+    temporary directory (mode 0700), passes only those copies to the signature
+    checker, extracts the log time from the same bundle bytes, and returns the
+    same list bytes.
     """
     list_bytes = _read_bounded_file(
         list_path,
@@ -1404,35 +1683,26 @@ def verify_custody_list_files(
     )
     integrated_time = _extract_bundle_integrated_time(bundle_bytes)
 
-    checker = _load_trust_signature_checker()
+    snapshot_dir = Path(tempfile.mkdtemp(prefix="sealing-key-check-"))
     try:
-        problem = checker._verify(
-            bundle_path, list_path, "gcp", True, cosign, openssl
-        )
-    except (subprocess.SubprocessError, OSError) as exc:
-        raise CheckError("custody_list_signature_invalid", str(exc)) from exc
-    if problem is not None:
-        raise CheckError("custody_list_signature_invalid", problem)
+        os.chmod(snapshot_dir, 0o700)
+        snapshot_list = snapshot_dir / "custody-list.json"
+        snapshot_bundle = snapshot_dir / "custody-list.json.bundle"
+        _write_private_snapshot(snapshot_list, list_bytes)
+        _write_private_snapshot(snapshot_bundle, bundle_bytes)
 
-    # Confirm the files did not change on disk while cosign verified them.
-    if (
-        _read_bounded_file(
-            list_path,
-            max_bytes=MAX_CUSTODY_LIST_BYTES,
-            too_large_reason="custody_list_too_large",
-        )
-        != list_bytes
-        or _read_bounded_file(
-            bundle_path,
-            max_bytes=MAX_CUSTODY_BUNDLE_BYTES,
-            too_large_reason="custody_bundle_too_large",
-        )
-        != bundle_bytes
-    ):
-        raise CheckError(
-            "custody_list_changed_during_verify",
-            "custody list or bundle changed while verifying",
-        )
+        checker = _load_trust_signature_checker()
+        try:
+            problem = checker._verify(
+                snapshot_bundle, snapshot_list, "gcp", True, cosign, openssl
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise CheckError("custody_list_signature_invalid", str(exc)) from exc
+        if problem is not None:
+            raise CheckError("custody_list_signature_invalid", problem)
+    finally:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+
     return list_bytes, integrated_time
 
 
@@ -1441,7 +1711,7 @@ def verify_custody_list_files(
 # ---------------------------------------------------------------------------
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+class _PinnedHTTPSConnection(_DeadlineHTTPSConnection):
     """Connects to an explicit IP while using host for TLS SNI and verification."""
 
     def __init__(
@@ -1457,29 +1727,15 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             host,
             port=port,
             timeout=timeout,
-            context=ssl.create_default_context(),
+            deadline=deadline,
         )
         self._connect_ip = ip
-        self._deadline = deadline
-
-    def _remaining(self) -> float:
-        if self._deadline is None:
-            return float(self.timeout)
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("HTTPS connection timed out")
-        return remaining
 
     def connect(self) -> None:
-        sock = socket.create_connection(
-            (self._connect_ip, self.port), self._remaining()
+        sock = self._connect_addr(
+            self._connect_ip, self.port, flags=socket.AI_NUMERICHOST
         )
-        try:
-            sock.settimeout(self._remaining())
-            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
-        except Exception:
-            sock.close()
-            raise
+        self._wrap_tls_and_install(sock)
 
 
 def fetch_sealing_key(
@@ -1495,10 +1751,15 @@ def fetch_sealing_key(
     ):
         raise CheckError("invalid_host", "host must be printable ASCII")
     deadline = time.monotonic() + timeout
+    if deadline - time.monotonic() <= 0:
+        raise TimeoutError("HTTP request timed out")
     conn = _PinnedHTTPSConnection(
         ip, host, port=443, timeout=timeout, deadline=deadline
     )
+    resp: http.client.HTTPResponse | None = None
     try:
+        if conn.sock is not None and not isinstance(conn.sock, _DeadlineSocket):
+            conn.sock = _DeadlineSocket(conn.sock, deadline)
         conn.request(
             "GET",
             "/sealing-key",
@@ -1508,11 +1769,10 @@ def fetch_sealing_key(
                 "Connection": "close",
             },
         )
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if deadline - time.monotonic() <= 0:
             raise TimeoutError("HTTP response timed out")
-        if conn.sock is not None:
-            conn.sock.settimeout(remaining)
+        if conn.sock is not None and not isinstance(conn.sock, _DeadlineSocket):
+            conn.sock = _DeadlineSocket(conn.sock, deadline)
         resp = conn.getresponse()
         if 300 <= resp.status < 400:
             return FetchResponse(status=resp.status, body=b"")
@@ -1520,13 +1780,14 @@ def fetch_sealing_key(
             return FetchResponse(status=resp.status, body=b"")
         body = _read_bounded_response(
             resp,
-            sock=conn.sock,
             max_bytes=MAX_ENVELOPE_BYTES,
             deadline=deadline,
             too_large_reason="envelope_too_large",
         )
         return FetchResponse(status=resp.status, body=body)
     finally:
+        if resp is not None:
+            resp.close()
         conn.close()
 
 
@@ -1537,11 +1798,13 @@ def monitor_instances(
     custody_list: bytes,
     custody_list_integrated_time: int,
     keys: KeySource,
-    now: int,
+    clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
     fetcher: Callable[[str, str], FetchResponse] | None = None,
 ) -> MonitorReport:
     """Query and verify GET /sealing-key across a list of instance IPs."""
+    if not callable(clock):
+        raise CheckError("invalid_clock", "clock must be callable")
     parsed_list = parse_custody_list(custody_list)
     fetch_fn = fetcher if fetcher is not None else fetch_sealing_key
 
@@ -1582,7 +1845,7 @@ def monitor_instances(
                 custody_list=custody_list,
                 custody_list_integrated_time=custody_list_integrated_time,
                 keys=keys,
-                now=now,
+                clock=clock,
                 policy=policy,
             )
         except CheckError as exc:
@@ -1593,22 +1856,28 @@ def monitor_instances(
 
         doc = result.document
         preferred = next((e.epoch_id for e in doc.epochs if e.preferred), None)
+        sealable_map = dict(result.epoch_sealable)
+        outcome = (
+            "ok" if all(sealable_map.values()) else "seal_window_expired"
+        )
         reports.append(
             InstanceReport(
                 ip=ip,
-                outcome="ok",
+                outcome=outcome,
                 image_digest=result.claims.image_digest,
                 zone=result.claims.zone,
                 instance_id=result.claims.instance_id,
                 custody_list_issued_at=doc.custody_list.issued_at,
                 epochs=tuple(e.epoch_id for e in doc.epochs),
                 preferred_epoch=preferred,
+                epoch_sealable=sealable_map,
                 pending=tuple(e.epoch_id for e in doc.pending),
                 open_only=tuple(e.epoch_id for e in doc.open_only),
             )
         )
 
-    answering = [r for r in reports if r.outcome == "ok"]
+    verified_outcomes = ("ok", "seal_window_expired")
+    answering = [r for r in reports if r.outcome in verified_outcomes]
     if answering:
         common_set = set(answering[0].held_epochs)
         union_set = set(answering[0].held_epochs)
@@ -1655,34 +1924,61 @@ def _format_epoch_list(
     return ",".join(parts)
 
 
+def _format_sealable_list(
+    epochs: tuple[str, ...], epoch_sealable: dict[str, bool]
+) -> str:
+    if not epochs:
+        return "-"
+    parts = [
+        f"{eid[:8]}:{'true' if epoch_sealable.get(eid, False) else 'false'}"
+        for eid in epochs
+    ]
+    return ",".join(parts)
+
+
+def _escape_inline_char(ch: str) -> str:
+    if ch == "\\":
+        return "\\\\"
+    code = ord(ch)
+    if ch == " " or ch == "=" or code < 0x20 or code >= 0x7F:
+        if code <= 0xFF:
+            return f"\\x{code:02x}"
+        if code <= 0xFFFF:
+            return f"\\u{code:04x}"
+        return f"\\U{code:08x}"
+    return ch
+
+
 def _safe_inline_token(value: str | None) -> str:
     if not value:
         return "-"
-    return "".join(
-        ch if 0x21 <= ord(ch) <= 0x7E else ch.encode("unicode_escape").decode("ascii")
-        for ch in value
-    )
+    return "".join(_escape_inline_char(ch) for ch in value)
 
 
 def format_monitor_text(report: MonitorReport) -> str:
     lines: list[str] = []
+    verified_outcomes = ("ok", "seal_window_expired")
     for item in report.instances:
         ip_text = _safe_inline_token(item.ip)
-        if item.outcome == "ok":
+        outcome_text = _safe_inline_token(item.outcome)
+        if item.outcome in verified_outcomes:
             lines.append(
-                f"{ip_text} ok"
+                f"{ip_text} {outcome_text}"
                 f" digest={_safe_inline_token(item.image_digest)}"
                 f" zone={_safe_inline_token(item.zone)}"
                 f" instance={_safe_inline_token(item.instance_id)}"
                 f" list_issued_at={item.custody_list_issued_at}"
                 f" epochs={_format_epoch_list(item.epochs, preferred=item.preferred_epoch)}"
+                f" epoch_sealable={_format_sealable_list(item.epochs, item.epoch_sealable)}"
                 f" pending={_format_epoch_list(item.pending)}"
                 f" open_only={_format_epoch_list(item.open_only)}"
             )
         else:
-            lines.append(f"{ip_text} {_safe_inline_token(item.outcome)}")
+            lines.append(f"{ip_text} {outcome_text}")
 
-    ok_count = sum(1 for item in report.instances if item.outcome == "ok")
+    answering_count = sum(
+        1 for item in report.instances if item.outcome in verified_outcomes
+    )
     common_str = (
         ",".join(eid[:8] for eid in report.common_epochs)
         if report.common_epochs
@@ -1690,13 +1986,13 @@ def format_monitor_text(report: MonitorReport) -> str:
     )
     if report.missing_epochs:
         missing_str = "; ".join(
-            f"{eid[:8]}:{','.join(ips)}"
+            f"{eid[:8]}:{','.join(_safe_inline_token(ip) for ip in ips)}"
             for eid, ips in report.missing_epochs.items()
         )
     else:
         missing_str = "none"
     lines.append(
-        f"summary: answering={ok_count}/{len(report.instances)}"
+        f"summary: answering={answering_count}/{len(report.instances)}"
         f" common_epochs={common_str}"
         f" missing={missing_str}"
     )
@@ -1719,6 +2015,10 @@ def format_monitor_json(report: MonitorReport) -> str:
                 "epochs": list(item.epochs),
                 "epochs_short": [eid[:8] for eid in item.epochs],
                 "preferred_epoch": item.preferred_epoch,
+                "epoch_sealable": dict(item.epoch_sealable),
+                "epoch_sealable_short": {
+                    eid[:8]: sealable for eid, sealable in item.epoch_sealable.items()
+                },
                 "pending": list(item.pending),
                 "pending_short": [eid[:8] for eid in item.pending],
                 "open_only": list(item.open_only),
@@ -1794,7 +2094,7 @@ def main(
     verify_list_fn: Callable[[Path, Path], tuple[bytes, int]] = verify_custody_list_files,
     keys: KeySource | None = None,
     fetcher: Callable[[str, str], FetchResponse] | None = None,
-    now: int | None = None,
+    clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
 ) -> int:
     parser = _build_arg_parser()
@@ -1809,7 +2109,6 @@ def main(
         return 1
 
     key_source = keys if keys is not None else GoogleKeys(policy.issuer)
-    current_time = int(time.time()) if now is None else now
     try:
         report = monitor_instances(
             host=args.host,
@@ -1817,7 +2116,7 @@ def main(
             custody_list=list_bytes,
             custody_list_integrated_time=integrated_time,
             keys=key_source,
-            now=current_time,
+            clock=clock,
             policy=policy,
             fetcher=fetcher,
         )

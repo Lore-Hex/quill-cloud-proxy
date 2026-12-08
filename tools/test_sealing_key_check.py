@@ -3,21 +3,26 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 from dataclasses import dataclass
 import hashlib
+import http.client
 import io
 import json
 import math
 import os
 from pathlib import Path
 import random
+import socket
 import ssl
 import stat
 import tempfile
+import types
 import unittest
-from typing import Any
+from typing import Any, Callable
+from unittest.mock import patch
 
 from tools import sealing_key_check as skc
 
@@ -167,6 +172,13 @@ _KEY_WEAK = _generate_rsa_pair(1024, seed=303, kid="kid-weak")
 # ---------------------------------------------------------------------------
 
 NOW = 1_750_000_000
+
+
+def _fixed_clock(value: int = NOW) -> Callable[[], int]:
+    return lambda: value
+
+
+FIXED_CLOCK: Callable[[], int] = _fixed_clock(NOW)
 DIGEST_A = "sha256:" + ("a" * 64)
 DIGEST_B = "sha256:" + ("b" * 64)
 DIGEST_UNLISTED = "sha256:" + ("f" * 64)
@@ -564,6 +576,21 @@ class CustodyListParserTests(unittest.TestCase):
             skc.parse_custody_list(raw)
         self.assertEqual(ctx.exception.reason, "custody_list_invalid_digest")
 
+    def test_refuses_boolean_where_integer_expected_in_custody_list(self) -> None:
+        # Valid control with integer timestamps.
+        valid = skc.parse_custody_list(
+            _make_custody_list_bytes(issued_at=NOW - 10, expires_at=NOW + 60)
+        )
+        self.assertEqual(valid.issued_at, NOW - 10)
+
+        for field, bad_val in (("issued_at", True), ("expires_at", False)):
+            obj = json.loads(_make_custody_list_bytes().decode("utf-8"))
+            obj[field] = bad_val
+            with self.subTest(field=field, bad_val=bad_val):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.parse_custody_list(json.dumps(obj).encode("utf-8"))
+                self.assertEqual(ctx.exception.reason, "invalid_custody_list")
+
 
 # ---------------------------------------------------------------------------
 # Tests: Attestation token verification
@@ -605,7 +632,7 @@ class TokenVerificationTests(unittest.TestCase):
             token,
             audience=skc.SEALING_KEY_AUDIENCE,
             keys=self.keys,
-            now=NOW,
+            clock=FIXED_CLOCK,
             policy=skc.PRODUCTION_POLICY,
         )
         self.assertEqual(claims.image_digest, DIGEST_A)
@@ -628,7 +655,7 @@ class TokenVerificationTests(unittest.TestCase):
             token,
             audience=skc.SEALING_KEY_AUDIENCE,
             keys=self.keys,
-            now=NOW,
+            clock=FIXED_CLOCK,
             policy=skc.PRODUCTION_POLICY,
         )
         self.assertEqual(claims.nonce, bytes.fromhex(nonce_hex))
@@ -641,7 +668,7 @@ class TokenVerificationTests(unittest.TestCase):
         self.assertGreater(len(token), skc.MAX_TOKEN_BYTES)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "token_too_large")
 
@@ -652,7 +679,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_token_alg")
 
@@ -660,7 +687,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(), header={"alg": "RS256"})
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "missing_kid")
 
@@ -671,7 +698,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "unknown_kid")
 
@@ -682,7 +709,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "unsupported_critical_header")
 
@@ -695,7 +722,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_signature")
 
@@ -708,7 +735,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_signature")
 
@@ -716,7 +743,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(), key=_KEY_WEAK)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "rsa_key_too_small")
 
@@ -726,7 +753,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(dup_bytes)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "duplicate_json_key")
 
@@ -736,7 +763,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_issuer")
 
@@ -744,7 +771,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(audience=skc.PEER_AUDIENCE))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_audience")
 
@@ -756,7 +783,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_audience")
 
@@ -764,7 +791,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(exp=NOW))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "token_expired")
 
@@ -772,7 +799,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(iat=NOW + 61))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "token_from_future")
 
@@ -780,7 +807,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(iat=NOW - 7201))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "token_too_old")
 
@@ -788,7 +815,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(nbf=NOW + 61))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "token_not_yet_valid")
 
@@ -796,7 +823,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(nonce_hex=["aa" * 32, "bb" * 32]))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_nonce")
 
@@ -804,7 +831,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(nonce_hex="AA" * 32))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_nonce")
 
@@ -812,7 +839,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(swname="OTHER_ENV"))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_swname")
 
@@ -820,7 +847,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(dbgstat="enabled"))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "debug_enabled")
 
@@ -828,7 +855,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(support_attributes=["LATEST"]))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "missing_stable_attribute")
 
@@ -840,7 +867,7 @@ class TokenVerificationTests(unittest.TestCase):
         for model in skc.ALLOWED_HWMODELS:
             token = _sign_jwt(_make_claims_payload(hwmodel=model))
             claims = skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
             self.assertEqual(claims.image_digest, DIGEST_A)
 
@@ -848,7 +875,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(hwmodel="GCP_SHIELDED_VM"))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_hardware")
 
@@ -856,7 +883,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(hwmodel=_OMIT))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_hardware")
 
@@ -864,7 +891,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(hwmodel=123))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_hardware")
 
@@ -872,7 +899,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(hwmodel=["GCP_INTEL_TDX"]))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_hardware")
 
@@ -880,7 +907,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(hwmodel="gcp_intel_tdx"))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_hardware")
 
@@ -891,7 +918,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(payload)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_hardware")
 
@@ -906,7 +933,7 @@ class TokenVerificationTests(unittest.TestCase):
                 token_stable_first,
                 audience=skc.SEALING_KEY_AUDIENCE,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "missing_stable_attribute")
 
@@ -920,7 +947,7 @@ class TokenVerificationTests(unittest.TestCase):
                 token_hw_before_project,
                 audience=skc.SEALING_KEY_AUDIENCE,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "invalid_hardware")
 
@@ -928,7 +955,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(project_number="99999999999"))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_project_number")
 
@@ -936,7 +963,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(project_number=44325983244))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_project_number")
 
@@ -948,7 +975,7 @@ class TokenVerificationTests(unittest.TestCase):
         )
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_service_account")
 
@@ -956,7 +983,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(image_digest="sha256:not-64-hex"))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_image_digest")
 
@@ -967,7 +994,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(payload)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_image_digest")
 
@@ -975,7 +1002,7 @@ class TokenVerificationTests(unittest.TestCase):
         payload = _make_claims_payload(zone=_OMIT)
         token = _sign_jwt(payload)
         claims = skc.verify_token(
-            token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
         )
         self.assertEqual(claims.zone, "")
         self.assertEqual(claims.instance_id, "1234567890123456789")
@@ -984,7 +1011,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(zone=""))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "missing_vm_identity")
 
@@ -993,7 +1020,7 @@ class TokenVerificationTests(unittest.TestCase):
             token = _sign_jwt(_make_claims_payload(zone=bad_zone))
             with self.assertRaises(skc.CheckError) as ctx:
                 skc.verify_token(
-                    token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                    token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
                 )
             self.assertEqual(ctx.exception.reason, "missing_vm_identity")
 
@@ -1003,7 +1030,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(payload)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "missing_vm_identity")
 
@@ -1014,7 +1041,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(payload)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_nonce")
 
@@ -1045,7 +1072,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = f"{header_b64}.{payload_b64}.{_b64url_encode(bad_sig)}"
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_signature")
 
@@ -1056,7 +1083,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(), header=dup_header)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "duplicate_json_key")
 
@@ -1064,7 +1091,7 @@ class TokenVerificationTests(unittest.TestCase):
         token = _sign_jwt(_make_claims_payload(audience=[]))
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
-                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "invalid_audience")
 
@@ -1073,9 +1100,276 @@ class TokenVerificationTests(unittest.TestCase):
             token = _sign_jwt(_make_claims_payload(nonce_hex=bad_nonce))
             with self.assertRaises(skc.CheckError) as ctx:
                 skc.verify_token(
-                    token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                    token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
                 )
             self.assertEqual(ctx.exception.reason, "invalid_nonce")
+
+    def test_refuses_changed_pkcs1_padding_byte_with_intact_digestinfo(self) -> None:
+        header_b64 = _b64url_encode(
+            json.dumps(
+                {"alg": "RS256", "kid": _KEY_PRIMARY.kid, "typ": "JWT"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        payload_b64 = _b64url_encode(
+            json.dumps(_make_claims_payload(), separators=(",", ":")).encode("utf-8")
+        )
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        digest_info = _SHA256_DIGEST_INFO_PREFIX + hashlib.sha256(signing_input).digest()
+        k = (_KEY_PRIMARY.n.bit_length() + 7) // 8
+        valid_em = (
+            b"\x00\x01"
+            + (b"\xff" * (k - len(digest_info) - 3))
+            + b"\x00"
+            + digest_info
+        )
+        valid_sig = _KEY_PRIMARY.sign_raw_em(valid_em)
+        self.assertTrue(skc.verify_rs256(_KEY_PRIMARY.public, signing_input, valid_sig))
+        valid_token = f"{header_b64}.{payload_b64}.{_b64url_encode(valid_sig)}"
+        skc.verify_token(
+            valid_token,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+
+        # Flip one byte inside the 0xff padding string while leaving DigestInfo intact.
+        mutated_em = bytearray(valid_em)
+        mutated_em[10] = 0x7F
+        bad_sig = _KEY_PRIMARY.sign_raw_em(bytes(mutated_em))
+        self.assertFalse(skc.verify_rs256(_KEY_PRIMARY.public, signing_input, bad_sig))
+        bad_token = f"{header_b64}.{payload_b64}.{_b64url_encode(bad_sig)}"
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                bad_token,
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                clock=FIXED_CLOCK,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_signature")
+
+    def test_refuses_signature_with_extra_leading_zero_byte(self) -> None:
+        header_b64 = _b64url_encode(
+            json.dumps(
+                {"alg": "RS256", "kid": _KEY_PRIMARY.kid, "typ": "JWT"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        payload_b64 = _b64url_encode(
+            json.dumps(_make_claims_payload(), separators=(",", ":")).encode("utf-8")
+        )
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        valid_sig = _KEY_PRIMARY.sign_rs256(signing_input)
+        self.assertTrue(skc.verify_rs256(_KEY_PRIMARY.public, signing_input, valid_sig))
+        skc.verify_token(
+            f"{header_b64}.{payload_b64}.{_b64url_encode(valid_sig)}",
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+
+        padded_sig = b"\x00" + valid_sig
+        self.assertFalse(skc.verify_rs256(_KEY_PRIMARY.public, signing_input, padded_sig))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                f"{header_b64}.{payload_b64}.{_b64url_encode(padded_sig)}",
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                clock=FIXED_CLOCK,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_signature")
+
+    def test_refuses_signature_representative_at_or_above_modulus(self) -> None:
+        k = (_KEY_PRIMARY.n.bit_length() + 7) // 8
+        limit = 1 << (k * 8)
+        header_b64 = _b64url_encode(
+            json.dumps(
+                {"alg": "RS256", "kid": _KEY_PRIMARY.kid, "typ": "JWT"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        for idx in range(200):
+            payload = _make_claims_payload(instance_id=f"range-check-{idx}")
+            payload_b64 = _b64url_encode(
+                json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            )
+            signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+            valid_sig = _KEY_PRIMARY.sign_rs256(signing_input)
+            shifted = int.from_bytes(valid_sig, "big") + _KEY_PRIMARY.n
+            if shifted < limit:
+                # Valid control passes.
+                self.assertTrue(
+                    skc.verify_rs256(_KEY_PRIMARY.public, signing_input, valid_sig)
+                )
+                skc.verify_token(
+                    f"{header_b64}.{payload_b64}.{_b64url_encode(valid_sig)}",
+                    audience=skc.SEALING_KEY_AUDIENCE,
+                    keys=self.keys,
+                    clock=FIXED_CLOCK,
+                )
+                # Representative >= n that still fits in k bytes is refused.
+                shifted_sig = shifted.to_bytes(k, "big")
+                self.assertFalse(
+                    skc.verify_rs256(_KEY_PRIMARY.public, signing_input, shifted_sig)
+                )
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_token(
+                        f"{header_b64}.{payload_b64}.{_b64url_encode(shifted_sig)}",
+                        audience=skc.SEALING_KEY_AUDIENCE,
+                        keys=self.keys,
+                        clock=FIXED_CLOCK,
+                    )
+                self.assertEqual(ctx.exception.reason, "invalid_signature")
+                return
+        self.fail("could not find a signature representative with s + n < 2^(8k)")
+
+    def test_refuses_non_zero_unused_bits_in_base64url(self) -> None:
+        # Direct control vs non-zero unused trailing bits ('Zg' vs 'Zh' both decode to b'f').
+        self.assertEqual(skc._decode_b64url("Zg", reason="bad"), b"f")
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc._decode_b64url("Zh", reason="bad")
+        self.assertEqual(ctx.exception.reason, "bad")
+
+        # Full JWT control vs non-zero unused trailing bits in header base64url.
+        header_raw = json.dumps(
+            {"alg": "RS256", "kid": _KEY_PRIMARY.kid, "typ": "JWT"},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(header_raw) % 3 == 0:
+            header_raw = header_raw + b" "
+        h_b64 = _b64url_encode(header_raw)
+        p_b64 = _b64url_encode(
+            json.dumps(_make_claims_payload(), separators=(",", ":")).encode("utf-8")
+        )
+        valid_sig = _KEY_PRIMARY.sign_rs256(f"{h_b64}.{p_b64}".encode("ascii"))
+        skc.verify_token(
+            f"{h_b64}.{p_b64}.{_b64url_encode(valid_sig)}",
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        last_idx = alphabet.index(h_b64[-1])
+        bad_h_b64 = h_b64[:-1] + alphabet[last_idx ^ 1]
+        self.assertEqual(
+            base64.urlsafe_b64decode(bad_h_b64 + "=" * ((4 - len(bad_h_b64) % 4) % 4)),
+            header_raw,
+        )
+        bad_sig = _KEY_PRIMARY.sign_rs256(f"{bad_h_b64}.{p_b64}".encode("ascii"))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                f"{bad_h_b64}.{p_b64}.{_b64url_encode(bad_sig)}",
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                clock=FIXED_CLOCK,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_token_header")
+
+    def test_refuses_crit_header_for_all_json_types(self) -> None:
+        # Valid control without crit (also checks ignored header members).
+        control = _sign_jwt(
+            _make_claims_payload(),
+            header={
+                "alg": "RS256",
+                "kid": _KEY_PRIMARY.kid,
+                "jwk": _KEY_OTHER.to_jwk(),
+                "jku": "https://other.invalid/keys",
+                "x5u": "https://other.invalid/cert",
+                "b64": False,
+            },
+        )
+        skc.verify_token(
+            control,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+
+        for crit_value in (None, False, 0, "", [], {}, ["exp"]):
+            token = _sign_jwt(
+                _make_claims_payload(),
+                header={"alg": "RS256", "kid": _KEY_PRIMARY.kid, "crit": crit_value},
+            )
+            with self.subTest(crit=crit_value):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_token(
+                        token,
+                        audience=skc.SEALING_KEY_AUDIENCE,
+                        keys=self.keys,
+                        clock=FIXED_CLOCK,
+                    )
+                self.assertEqual(ctx.exception.reason, "unsupported_critical_header")
+
+    def test_refuses_boolean_where_integer_expected_in_token(self) -> None:
+        # Valid control with integer timestamps.
+        control = _sign_jwt(_make_claims_payload(iat=NOW - 10, exp=NOW + 60, nbf=NOW))
+        skc.verify_token(
+            control,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+        self.assertEqual(skc._require_safe_int(1, field="time", reason="bad"), 1)
+        for bad_bool in (True, False):
+            with self.assertRaises(skc.CheckError):
+                skc._require_safe_int(bad_bool, field="time", reason="bad")
+
+        for field, bad_value in (
+            ("exp", True),
+            ("iat", False),
+            ("nbf", True),
+        ):
+            payload = _make_claims_payload()
+            payload[field] = bad_value
+            token = _sign_jwt(payload)
+            with self.subTest(field=field, bad_value=bad_value):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_token(
+                        token,
+                        audience=skc.SEALING_KEY_AUDIENCE,
+                        keys=self.keys,
+                        clock=FIXED_CLOCK,
+                    )
+                self.assertEqual(ctx.exception.reason, "invalid_token_time")
+
+    def test_clock_advances_during_key_discovery_refuses_expired_token(self) -> None:
+        current = [NOW]
+
+        class SlowDiscoveryKeySource:
+            def __init__(self, advance: int) -> None:
+                self.advance = advance
+                self.seen_now: list[int] = []
+
+            def get_key(self, kid: str, *, now: int) -> skc.RSAPublicKey | None:
+                self.seen_now.append(now)
+                current[0] += self.advance
+                return _KEY_PRIMARY.public if kid == _KEY_PRIMARY.kid else None
+
+        token = _sign_jwt(_make_claims_payload(exp=NOW + 1))
+
+        # Control: no time passes during key lookup; token is accepted.
+        control_keys = SlowDiscoveryKeySource(advance=0)
+        claims = skc.verify_token(
+            token,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=control_keys,
+            clock=lambda: current[0],
+        )
+        self.assertEqual(claims.exp, NOW + 1)
+        self.assertEqual(control_keys.seen_now, [NOW])
+
+        # Slow key discovery advances clock past exp; token must be refused.
+        slow_keys = SlowDiscoveryKeySource(advance=2)
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token,
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=slow_keys,
+                clock=lambda: current[0],
+            )
+        self.assertEqual(ctx.exception.reason, "token_expired")
+        self.assertEqual(slow_keys.seen_now, [NOW])
 
 
 # ---------------------------------------------------------------------------
@@ -1117,40 +1411,146 @@ class GoogleKeysTests(unittest.TestCase):
         return calls, fetcher
 
     def test_discovers_keys_and_caches_for_one_hour(self) -> None:
+        mono = [1000.0]
         calls, fetcher = self._make_discovery_fetcher()
-        gk = skc.GoogleKeys(fetcher=fetcher)
+        gk = skc.GoogleKeys(fetcher=fetcher, monotonic=lambda: mono[0])
         key1 = gk.get_key(_KEY_PRIMARY.kid, now=NOW)
         self.assertEqual(key1, _KEY_PRIMARY.public)
         self.assertEqual(len(calls), 2)
 
         # Within 1 hour: cached, no refetch.
+        mono[0] = 1000.0 + 3599.0
         key2 = gk.get_key(_KEY_PRIMARY.kid, now=NOW + 3599)
         self.assertEqual(key2, _KEY_PRIMARY.public)
         self.assertEqual(len(calls), 2)
 
         # At 1 hour: refetches.
+        mono[0] = 1000.0 + 3600.0
         key3 = gk.get_key(_KEY_PRIMARY.kid, now=NOW + 3600)
         self.assertEqual(key3, _KEY_PRIMARY.public)
         self.assertEqual(len(calls), 4)
 
     def test_unknown_kid_refetches_at_most_once_per_minute(self) -> None:
+        mono = [1000.0]
         calls, fetcher = self._make_discovery_fetcher(
             jwks_by_call=[
                 {"keys": [_KEY_PRIMARY.to_jwk()]},
                 {"keys": [_KEY_PRIMARY.to_jwk(), _KEY_OTHER.to_jwk()]},
             ]
         )
-        gk = skc.GoogleKeys(fetcher=fetcher)
+        gk = skc.GoogleKeys(fetcher=fetcher, monotonic=lambda: mono[0])
         self.assertEqual(gk.get_key(_KEY_PRIMARY.kid, now=NOW), _KEY_PRIMARY.public)
         self.assertEqual(len(calls), 2)
 
         # 30s later: within 60s of initial fetch, unknown kid must NOT refetch yet.
+        mono[0] = 1030.0
         self.assertIsNone(gk.get_key(_KEY_OTHER.kid, now=NOW + 30))
         self.assertEqual(len(calls), 2)
 
         # 60s later: allowed to refetch once and finds rotated key.
+        mono[0] = 1060.0
         self.assertEqual(gk.get_key(_KEY_OTHER.kid, now=NOW + 60), _KEY_OTHER.public)
         self.assertEqual(len(calls), 4)
+
+    def test_failed_initial_refresh_respects_one_minute_cooldown(self) -> None:
+        mono = [1000.0]
+        status = [503]
+        calls: list[str] = []
+
+        def fetcher(url: str, max_bytes: int) -> skc.FetchResponse:
+            del max_bytes
+            calls.append(url)
+            if status[0] != 200:
+                return skc.FetchResponse(status=status[0], body=b"")
+            if url.endswith("/.well-known/openid-configuration"):
+                return skc.FetchResponse(
+                    status=200,
+                    body=json.dumps(
+                        {
+                            "issuer": skc.PRODUCTION_POLICY.issuer,
+                            "jwks_uri": "https://www.googleapis.com/jwks",
+                        }
+                    ).encode("utf-8"),
+                )
+            return skc.FetchResponse(
+                status=200,
+                body=json.dumps({"keys": [_KEY_PRIMARY.to_jwk()]}).encode("utf-8"),
+            )
+
+        gk = skc.GoogleKeys(fetcher=fetcher, monotonic=lambda: mono[0])
+
+        # First lookup attempts discovery once and fails.
+        with self.assertRaises(skc.CheckError) as ctx:
+            gk.get_key(_KEY_PRIMARY.kid, now=NOW)
+        self.assertEqual(ctx.exception.reason, "key_fetch_failed")
+        self.assertEqual(len(calls), 1)
+
+        # Immediate repeat and repeat at 59s fail without new discovery requests.
+        for offset in (0.0, 59.0):
+            mono[0] = 1000.0 + offset
+            with self.assertRaises(skc.CheckError) as ctx:
+                gk.get_key(_KEY_PRIMARY.kid, now=NOW + int(offset))
+            self.assertEqual(ctx.exception.reason, "key_fetch_failed")
+            self.assertEqual(len(calls), 1)
+
+        # At 60s, a new attempt is allowed and succeeds once healthy.
+        status[0] = 200
+        mono[0] = 1060.0
+        self.assertEqual(gk.get_key(_KEY_PRIMARY.kid, now=NOW + 60), _KEY_PRIMARY.public)
+        self.assertEqual(len(calls), 3)
+
+    def test_failed_stale_refresh_respects_cooldown_and_never_uses_expired_keys(
+        self,
+    ) -> None:
+        mono = [1000.0]
+        status = [200]
+        calls: list[str] = []
+
+        def fetcher(url: str, max_bytes: int) -> skc.FetchResponse:
+            del max_bytes
+            calls.append(url)
+            if status[0] != 200:
+                return skc.FetchResponse(status=status[0], body=b"")
+            if url.endswith("/.well-known/openid-configuration"):
+                return skc.FetchResponse(
+                    status=200,
+                    body=json.dumps(
+                        {
+                            "issuer": skc.PRODUCTION_POLICY.issuer,
+                            "jwks_uri": "https://www.googleapis.com/jwks",
+                        }
+                    ).encode("utf-8"),
+                )
+            return skc.FetchResponse(
+                status=200,
+                body=json.dumps({"keys": [_KEY_PRIMARY.to_jwk()]}).encode("utf-8"),
+            )
+
+        gk = skc.GoogleKeys(fetcher=fetcher, monotonic=lambda: mono[0])
+        self.assertEqual(gk.get_key(_KEY_PRIMARY.kid, now=NOW), _KEY_PRIMARY.public)
+        self.assertEqual(len(calls), 2)
+
+        # After 1 hour, cache is stale and refresh fails with 503.
+        status[0] = 503
+        mono[0] = 4600.0
+        with self.assertRaises(skc.CheckError) as ctx:
+            gk.get_key(_KEY_PRIMARY.kid, now=NOW + 3600)
+        self.assertEqual(ctx.exception.reason, "key_fetch_failed")
+        self.assertEqual(len(calls), 3)
+
+        # Within 1-minute cooldown: must fail without refetching AND must not
+        # serve the expired key.
+        mono[0] = 4659.0
+        with self.assertRaises(skc.CheckError) as ctx:
+            gk.get_key(_KEY_PRIMARY.kid, now=NOW + 3659)
+        self.assertEqual(ctx.exception.reason, "key_fetch_failed")
+        self.assertEqual(len(calls), 3)
+
+        # At 60s after failed stale refresh: retry is allowed and succeeds.
+        status[0] = 200
+        mono[0] = 4660.0
+        self.assertEqual(gk.get_key(_KEY_PRIMARY.kid, now=NOW + 3660), _KEY_PRIMARY.public)
+        self.assertEqual(len(calls), 5)
 
     def test_refuses_non_https_or_non_googleapis_urls(self) -> None:
         with self.assertRaises(skc.CheckError) as ctx:
@@ -1239,10 +1639,17 @@ class GoogleKeysTests(unittest.TestCase):
         self.assertEqual(ctx.exception.reason, "invalid_oidc_config")
 
     def test_refuses_url_with_userinfo_fragment_bad_port_or_control_char(self) -> None:
+        # Valid control without fragment.
+        self.assertEqual(
+            skc._validate_googleapis_url("https://www.googleapis.com/jwks"),
+            ("www.googleapis.com", 443, "/jwks"),
+        )
         bad_urls = [
             "https://user:pass@www.googleapis.com/jwks",
             "https://@www.googleapis.com/jwks",
             "https://www.googleapis.com/jwks#frag",
+            "https://www.googleapis.com/jwks#",
+            "https://www.googleapis.com/#",
             "https://www.googleapis.com:8443/jwks",
             "https://www.googleapis.com:99999/jwks",
             "https://www.googleapis.com/jwks\r\n",
@@ -1250,19 +1657,54 @@ class GoogleKeysTests(unittest.TestCase):
         for bad_url in bad_urls:
             _, fetcher = self._make_discovery_fetcher(jwks_uri=bad_url)
             gk = skc.GoogleKeys(fetcher=fetcher)
-            with self.assertRaises(skc.CheckError) as ctx:
-                gk.get_key(_KEY_PRIMARY.kid, now=NOW)
-            self.assertEqual(ctx.exception.reason, "invalid_key_url", bad_url)
+            with self.subTest(url=bad_url):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    gk.get_key(_KEY_PRIMARY.kid, now=NOW)
+                self.assertEqual(ctx.exception.reason, "invalid_key_url", bad_url)
 
     def test_refuses_duplicate_kid_in_jwks(self) -> None:
         jwk = _KEY_PRIMARY.to_jwk()
-        _, fetcher = self._make_discovery_fetcher(
-            jwks_by_call=[{"keys": [jwk, dict(jwk)]}]
+        malformed_rsa = dict(jwk, n="AA")
+        weak_same_kid = dict(_KEY_WEAK.to_jwk(), kid=jwk["kid"])
+        ec_same_kid = {"kty": "EC", "crv": "P-256", "use": "sig", "kid": jwk["kid"]}
+        enc_same_kid = dict(jwk, use="enc")
+
+        # Valid control: distinct kids including a non-RSA entry are accepted.
+        _, ok_fetcher = self._make_discovery_fetcher(
+            jwks_by_call=[
+                {
+                    "keys": [
+                        {"kty": "EC", "crv": "P-256", "kid": "other-ec-kid"},
+                        jwk,
+                    ]
+                }
+            ]
         )
-        gk = skc.GoogleKeys(fetcher=fetcher)
-        with self.assertRaises(skc.CheckError) as ctx:
-            gk.get_key(_KEY_PRIMARY.kid, now=NOW)
-        self.assertEqual(ctx.exception.reason, "invalid_jwks")
+        self.assertEqual(
+            skc.GoogleKeys(fetcher=ok_fetcher).get_key(jwk["kid"], now=NOW),
+            _KEY_PRIMARY.public,
+        )
+
+        duplicate_cases = [
+            ("identical_valid", [jwk, dict(jwk)]),
+            ("malformed_then_valid", [malformed_rsa, jwk]),
+            ("valid_then_malformed", [jwk, malformed_rsa]),
+            ("weak_then_valid", [weak_same_kid, jwk]),
+            ("valid_then_weak", [jwk, weak_same_kid]),
+            ("non_rsa_then_valid", [ec_same_kid, jwk]),
+            ("valid_then_non_rsa", [jwk, ec_same_kid]),
+            ("non_signing_then_valid", [enc_same_kid, jwk]),
+            ("valid_then_non_signing", [jwk, enc_same_kid]),
+        ]
+        for name, entries in duplicate_cases:
+            with self.subTest(case=name):
+                _, fetcher = self._make_discovery_fetcher(
+                    jwks_by_call=[{"keys": entries}]
+                )
+                gk = skc.GoogleKeys(fetcher=fetcher)
+                with self.assertRaises(skc.CheckError) as ctx:
+                    gk.get_key(jwk["kid"], now=NOW)
+                self.assertEqual(ctx.exception.reason, "invalid_jwks")
 
 
 # ---------------------------------------------------------------------------
@@ -1307,7 +1749,7 @@ class EnvelopeCheckTests(unittest.TestCase):
             custody_list=self.custody_list,
             custody_list_integrated_time=self.integrated_time,
             keys=self.keys,
-            now=NOW,
+            clock=FIXED_CLOCK,
             policy=skc.PRODUCTION_POLICY,
         )
         self.assertEqual(res.claims.image_digest, DIGEST_A)
@@ -1327,7 +1769,7 @@ class EnvelopeCheckTests(unittest.TestCase):
             custody_list=self.custody_list,
             custody_list_integrated_time=self.integrated_time,
             keys=self.keys,
-            now=NOW,
+            clock=FIXED_CLOCK,
             policy=skc.PRODUCTION_POLICY,
         )
         self.assertEqual(len(res.document.epochs), 1)
@@ -1348,7 +1790,7 @@ class EnvelopeCheckTests(unittest.TestCase):
             custody_list=newer_list,
             custody_list_integrated_time=NOW - 595,
             keys=self.keys,
-            now=NOW,
+            clock=FIXED_CLOCK,
             policy=skc.PRODUCTION_POLICY,
         )
         self.assertEqual(res.custody_list.issued_at, NOW - 600)
@@ -1362,7 +1804,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "envelope_unknown_field")
 
@@ -1376,7 +1818,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "duplicate_json_key")
 
@@ -1393,7 +1835,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "token_expired")
 
@@ -1410,7 +1852,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "invalid_document")
 
@@ -1423,7 +1865,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "invalid_att_kind")
 
@@ -1435,7 +1877,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "envelope_too_large")
 
@@ -1451,7 +1893,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "document_binding_mismatch")
 
@@ -1468,7 +1910,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=expired_list,
                 custody_list_integrated_time=NOW - 14 * 86400,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "custody_list_expired")
 
@@ -1485,7 +1927,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=future_list,
                 custody_list_integrated_time=NOW + 301,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "custody_list_future_clock")
 
@@ -1502,7 +1944,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=list_bytes,
                 custody_list_integrated_time=NOW - 301,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "custody_list_future_log_time")
 
@@ -1523,7 +1965,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=older_list,
                 custody_list_integrated_time=NOW - 1000,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "custody_list_older_than_document")
 
@@ -1546,7 +1988,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=list_b,
                 custody_list_integrated_time=NOW - 600,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "custody_list_hash_mismatch")
 
@@ -1561,7 +2003,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "image_digest_not_in_custody_list")
 
@@ -1575,7 +2017,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "envelope_missing_field")
 
@@ -1588,7 +2030,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "invalid_envelope")
 
@@ -1605,7 +2047,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "invalid_envelope")
 
@@ -1619,7 +2061,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "duplicate_json_key")
 
@@ -1638,7 +2080,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=self.custody_list,
                 custody_list_integrated_time=self.integrated_time,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "invalid_document")
 
@@ -1660,7 +2102,7 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=expired_list,
                 custody_list_integrated_time=NOW - 14 * 86400,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "document_binding_mismatch")
 
@@ -1674,9 +2116,199 @@ class EnvelopeCheckTests(unittest.TestCase):
                 custody_list=expired_list,
                 custody_list_integrated_time=NOW - 14 * 86400,
                 keys=self.keys,
-                now=NOW,
+                clock=FIXED_CLOCK,
             )
         self.assertEqual(ctx.exception.reason, "custody_list_expired")
+
+    def test_refuses_non_zero_unused_bits_in_standard_base64(self) -> None:
+        # Direct control vs non-zero unused bits ('Zg==' vs 'Zh==', both decode to b'f').
+        self.assertEqual(
+            skc._decode_standard_b64("Zg==", field="value", reason="bad"), b"f"
+        )
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc._decode_standard_b64("Zh==", field="value", reason="bad")
+        self.assertEqual(ctx.exception.reason, "bad")
+
+        # Envelope document control vs non-zero unused bit with valid '='/'==' padding.
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        if len(doc) % 3 == 0:
+            doc = doc + b" "
+        env_bytes = _make_envelope_bytes(document_bytes=doc)
+        res = skc.check_envelope(
+            env_bytes,
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+        self.assertEqual(res.claims.image_digest, DIGEST_A)
+
+        env_obj = json.loads(env_bytes.decode("utf-8"))
+        doc_b64 = env_obj["document"]
+        pad_len = len(doc_b64) - len(doc_b64.rstrip("="))
+        self.assertIn(pad_len, (1, 2))
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        idx_pos = len(doc_b64) - pad_len - 1
+        flipped_char = alphabet[alphabet.index(doc_b64[idx_pos]) ^ 1]
+        non_canonical = doc_b64[:idx_pos] + flipped_char + doc_b64[idx_pos + 1 :]
+        self.assertEqual(base64.b64decode(non_canonical, validate=True), doc)
+        env_obj["document"] = non_canonical
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                json.dumps(env_obj).encode("utf-8"),
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                clock=FIXED_CLOCK,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_envelope")
+
+    def test_refuses_boolean_where_integer_expected_in_document(self) -> None:
+        base_doc_obj = json.loads(
+            _make_document_bytes(
+                custody_list_bytes=self.custody_list,
+                pending=[_make_held_summary_dict(EPOCH_PENDING, NOW + 40 * 86400)],
+            ).decode("utf-8")
+        )
+        # Valid control.
+        parsed_ok = skc.parse_sealing_key_document(
+            json.dumps(base_doc_obj).encode("utf-8")
+        )
+        self.assertEqual(parsed_ok.v, 1)
+
+        mutations: list[tuple[str, Any]] = [
+            ("v=True", lambda o: o.__setitem__("v", True)),
+            ("as_of=False", lambda o: o.__setitem__("as_of", False)),
+            (
+                "custody_list.issued_at=True",
+                lambda o: o["custody_list"].__setitem__("issued_at", True),
+            ),
+            (
+                "epoch.created_at=False",
+                lambda o: o["epochs"][0].__setitem__("created_at", False),
+            ),
+            (
+                "epoch.seal_not_after=True",
+                lambda o: o["epochs"][0].__setitem__("seal_not_after", True),
+            ),
+            (
+                "epoch.open_not_after=True",
+                lambda o: o["epochs"][0].__setitem__("open_not_after", True),
+            ),
+            (
+                "epoch.genesis_list_issued_at=False",
+                lambda o: o["epochs"][0].__setitem__("genesis_list_issued_at", False),
+            ),
+            (
+                "pending.open_not_after=True",
+                lambda o: o["pending"][0].__setitem__("open_not_after", True),
+            ),
+        ]
+        for label, mutate in mutations:
+            candidate = json.loads(json.dumps(base_doc_obj))
+            mutate(candidate)
+            with self.subTest(case=label):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.parse_sealing_key_document(
+                        json.dumps(candidate).encode("utf-8")
+                    )
+                self.assertEqual(ctx.exception.reason, "invalid_document")
+
+    def test_clock_advances_during_key_discovery_refuses_expired_list_and_seal_window(
+        self,
+    ) -> None:
+        expiring_list = _make_custody_list_bytes(
+            issued_at=NOW - 600,
+            expires_at=NOW + 1,
+        )
+        doc = _make_document_bytes(
+            custody_list_bytes=expiring_list,
+            epochs=[
+                _make_epoch_dict(
+                    epoch_id=EPOCH_1,
+                    created_at=NOW - 3600,
+                    seal_not_after=NOW + 1,
+                    open_not_after=NOW + 30 * 86400,
+                    preferred=True,
+                )
+            ],
+        )
+        token = _sign_jwt(
+            _make_claims_payload(
+                nonce_hex=skc.document_binding(doc).hex(),
+                exp=NOW + 60,
+            )
+        )
+        env = _make_envelope_bytes(document_bytes=doc, token=token)
+
+        current = [NOW]
+
+        class AdvancingKeySource:
+            def __init__(self, advance: int) -> None:
+                self.advance = advance
+
+            def get_key(self, kid: str, *, now: int) -> skc.RSAPublicKey | None:
+                del now
+                current[0] += self.advance
+                return _KEY_PRIMARY.public if kid == _KEY_PRIMARY.kid else None
+
+        # Control: clock stays at NOW -> list is valid and epoch is sealable.
+        res_ok = skc.check_envelope(
+            env,
+            custody_list=expiring_list,
+            custody_list_integrated_time=NOW - 590,
+            keys=AdvancingKeySource(0),
+            clock=lambda: current[0],
+        )
+        self.assertEqual(res_ok.epoch_sealable, {EPOCH_1: True})
+
+        # Clock advances past list expiry during key discovery -> refused.
+        current[0] = NOW
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env,
+                custody_list=expiring_list,
+                custody_list_integrated_time=NOW - 590,
+                keys=AdvancingKeySource(2),
+                clock=lambda: current[0],
+            )
+        self.assertEqual(ctx.exception.reason, "custody_list_expired")
+
+        # Clock advances past seal_not_after after token check -> epoch_sealable False.
+        unexpired_list = _make_custody_list_bytes(
+            issued_at=NOW - 600,
+            expires_at=NOW + 86400,
+        )
+        doc_seal = _make_document_bytes(
+            custody_list_bytes=unexpired_list,
+            epochs=[
+                _make_epoch_dict(
+                    epoch_id=EPOCH_1,
+                    created_at=NOW - 3600,
+                    seal_not_after=NOW + 1,
+                    open_not_after=NOW + 30 * 86400,
+                    preferred=True,
+                )
+            ],
+        )
+        env_seal = _make_envelope_bytes(
+            document_bytes=doc_seal,
+            token=_sign_jwt(
+                _make_claims_payload(
+                    nonce_hex=skc.document_binding(doc_seal).hex(),
+                    exp=NOW + 60,
+                )
+            ),
+        )
+        readings = iter([NOW, NOW, NOW + 2])
+        res_expired_seal = skc.check_envelope(
+            env_seal,
+            custody_list=unexpired_list,
+            custody_list_integrated_time=NOW - 590,
+            keys=self.keys,
+            clock=lambda: next(readings),
+        )
+        self.assertEqual(res_expired_seal.epoch_sealable, {EPOCH_1: False})
 
 
 # ---------------------------------------------------------------------------
@@ -1880,6 +2512,436 @@ class CustodyBundleFilesTests(unittest.TestCase):
                 skc.verify_custody_list_files(list_path, bundle_path)
             self.assertEqual(ctx.exception.reason, "invalid_custody_bundle")
 
+    def test_refuses_boolean_integrated_time_in_bundle(self) -> None:
+        # Control: integer integratedTime succeeds.
+        ok_bytes = json.dumps(self._valid_bundle_dict(integrated_time=NOW - 590)).encode(
+            "utf-8"
+        )
+        self.assertEqual(skc._extract_bundle_integrated_time(ok_bytes), NOW - 590)
+
+        for bad_val in (True, False):
+            bad_bytes = json.dumps(
+                self._valid_bundle_dict(integrated_time=bad_val)
+            ).encode("utf-8")
+            with self.subTest(integrated_time=bad_val):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc._extract_bundle_integrated_time(bad_bytes)
+                self.assertEqual(ctx.exception.reason, "invalid_custody_bundle")
+
+    def test_verifies_private_snapshot_when_original_files_change_and_revert(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_path = root / "custody-accepted.json"
+            bundle_path = root / "custody-accepted.json.bundle"
+
+            unsigned_list = _make_custody_list_bytes(digests=[DIGEST_UNLISTED])
+            signed_list = _make_custody_list_bytes(digests=[DIGEST_A, DIGEST_B])
+            original_bundle = json.dumps(self._valid_bundle_dict()).encode("utf-8")
+            signed_bundle = json.dumps(
+                self._valid_bundle_dict(integrated_time=str(NOW - 500))
+            ).encode("utf-8")
+
+            list_path.write_bytes(unsigned_list)
+            bundle_path.write_bytes(original_bundle)
+
+            checker = skc._load_trust_signature_checker()
+            observed_dirs: list[Path] = []
+            observed_modes: list[int] = []
+
+            def fake_run(command: list[str], **kwargs: Any) -> Any:
+                del kwargs
+                if command[1] == "x509":
+                    # Replace original paths on disk with the separately signed fixture.
+                    list_path.write_bytes(signed_list)
+                    bundle_path.write_bytes(signed_bundle)
+                    return types.SimpleNamespace(returncode=0, stderr="")
+                self.assertEqual(command[1], "verify-blob")
+                seen_list_path = Path(command[-1])
+                seen_bundle_path = Path(command[command.index("--bundle") + 1])
+                observed_dirs.append(seen_list_path.parent)
+                observed_modes.append(
+                    stat.S_IMODE(seen_list_path.parent.stat().st_mode)
+                )
+                # The checker must receive private copies, not the original paths.
+                self.assertNotEqual(seen_list_path.resolve(), list_path.resolve())
+                self.assertNotEqual(seen_bundle_path.resolve(), bundle_path.resolve())
+                verified = (
+                    seen_list_path.read_bytes() == signed_list
+                    and seen_bundle_path.read_bytes() == signed_bundle
+                )
+                # Restore original paths before verify-blob finishes.
+                list_path.write_bytes(unsigned_list)
+                bundle_path.write_bytes(original_bundle)
+                return types.SimpleNamespace(
+                    returncode=0 if verified else 1,
+                    stderr="" if verified else "signature mismatch",
+                )
+
+            with (
+                patch.object(
+                    skc, "_load_trust_signature_checker", return_value=checker
+                ),
+                patch.object(checker.subprocess, "run", side_effect=fake_run),
+            ):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertEqual(observed_modes, [0o700])
+            self.assertFalse(observed_dirs[0].exists())
+
+            # Control: when the original paths hold the signed bytes at read time
+            # and are overwritten and restored while cosign runs, verification
+            # succeeds and returns the exact bytes the checker saw.
+            list_path.write_bytes(signed_list)
+            bundle_path.write_bytes(signed_bundle)
+            observed_dirs.clear()
+            observed_modes.clear()
+
+            def fake_run_control(command: list[str], **kwargs: Any) -> Any:
+                del kwargs
+                if command[1] == "x509":
+                    list_path.write_bytes(unsigned_list)
+                    bundle_path.write_bytes(original_bundle)
+                    return types.SimpleNamespace(returncode=0, stderr="")
+                self.assertEqual(command[1], "verify-blob")
+                seen_list_path = Path(command[-1])
+                seen_bundle_path = Path(command[command.index("--bundle") + 1])
+                observed_dirs.append(seen_list_path.parent)
+                observed_modes.append(
+                    stat.S_IMODE(seen_list_path.parent.stat().st_mode)
+                )
+                verified = (
+                    seen_list_path.read_bytes() == signed_list
+                    and seen_bundle_path.read_bytes() == signed_bundle
+                )
+                list_path.write_bytes(signed_list)
+                bundle_path.write_bytes(signed_bundle)
+                return types.SimpleNamespace(
+                    returncode=0 if verified else 1,
+                    stderr="" if verified else "signature mismatch",
+                )
+
+            with (
+                patch.object(
+                    skc, "_load_trust_signature_checker", return_value=checker
+                ),
+                patch.object(checker.subprocess, "run", side_effect=fake_run_control),
+            ):
+                got_bytes, got_time = skc.verify_custody_list_files(
+                    list_path, bundle_path
+                )
+            self.assertEqual(got_bytes, signed_list)
+            self.assertEqual(got_time, NOW - 500)
+            self.assertEqual(observed_modes, [0o700])
+            self.assertFalse(observed_dirs[0].exists())
+
+
+# ---------------------------------------------------------------------------
+# Tests: Single monotonic HTTP deadline (real http.client response parser)
+# ---------------------------------------------------------------------------
+
+
+class _VirtualTrickleRaw(io.RawIOBase):
+    """Raw stream yielding bytes slowly on a virtual monotonic clock."""
+
+    def __init__(
+        self,
+        data: bytes,
+        clock_box: list[float],
+        *,
+        step: float,
+        fast_prefix_len: int = 0,
+    ) -> None:
+        self._data = bytearray(data)
+        self._clock = clock_box
+        self._step = step
+        self._fast_left = fast_prefix_len
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, target: Any) -> int:
+        if not self._data:
+            return 0
+        if self._fast_left > 0:
+            take = min(self._fast_left, len(target), len(self._data))
+            target[:take] = self._data[:take]
+            del self._data[:take]
+            self._fast_left -= take
+            return take
+        self._clock[0] += self._step
+        target[0] = self._data.pop(0)
+        return 1
+
+
+class _VirtualSocket:
+    """In-memory socket stand-in recording settimeout calls."""
+
+    def __init__(
+        self,
+        raw_response: bytes,
+        clock_box: list[float],
+        *,
+        step: float,
+        fast_prefix_len: int = 0,
+        buffered_makefile: bool = True,
+    ) -> None:
+        self._raw_response = raw_response
+        self._clock = clock_box
+        self._step = step
+        self._fast_prefix_len = fast_prefix_len
+        self._buffered_makefile = buffered_makefile
+        self.timeouts: list[float | None] = []
+        self.closed = False
+
+    def settimeout(self, value: float | None) -> None:
+        self.timeouts.append(value)
+
+    def send(self, data: Any) -> int:
+        return len(data)
+
+    def sendall(self, data: Any) -> None:
+        del data
+
+    def makefile(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raw = _VirtualTrickleRaw(
+            self._raw_response,
+            self._clock,
+            step=self._step,
+            fast_prefix_len=self._fast_prefix_len,
+        )
+        if self._buffered_makefile:
+            return io.BufferedReader(raw)
+        return raw
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class HTTPDeadlineTests(unittest.TestCase):
+    def _make_fake_conn_cls(
+        self,
+        raw_response: bytes,
+        clock_box: list[float],
+        *,
+        step: float,
+        fast_prefix_len: int = 0,
+        buffered_makefile: bool = True,
+        use_real_http_conn: bool = True,
+    ) -> tuple[type[Any], list[_VirtualSocket], list[Any]]:
+        sockets: list[_VirtualSocket] = []
+        conns: list[Any] = []
+
+        if use_real_http_conn:
+            class _VirtualHTTPConnection(http.client.HTTPConnection):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    timeout = kwargs.get("timeout", skc.HTTP_TIMEOUT_SECONDS)
+                    self._deadline = kwargs.get("deadline", clock_box[0] + timeout)
+                    super().__init__("example.test", port=443, timeout=timeout)
+                    conns.append(self)
+
+                def connect(self) -> None:
+                    vsock = _VirtualSocket(
+                        raw_response,
+                        clock_box,
+                        step=step,
+                        fast_prefix_len=fast_prefix_len,
+                        buffered_makefile=buffered_makefile,
+                    )
+                    sockets.append(vsock)
+                    self.sock = skc._DeadlineSocket(vsock, self._deadline)
+
+            return _VirtualHTTPConnection, sockets, conns
+
+        class _MinimalConn:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                del args, kwargs
+                vsock = _VirtualSocket(
+                    raw_response,
+                    clock_box,
+                    step=step,
+                    fast_prefix_len=fast_prefix_len,
+                    buffered_makefile=buffered_makefile,
+                )
+                sockets.append(vsock)
+                self.sock: Any = vsock
+                conns.append(self)
+
+            def request(self, *args: Any, **kwargs: Any) -> None:
+                del args, kwargs
+
+            def getresponse(self) -> http.client.HTTPResponse:
+                resp = http.client.HTTPResponse(self.sock)
+                resp.begin()
+                return resp
+
+            def close(self) -> None:
+                pass
+
+        return _MinimalConn, sockets, conns
+
+    def test_fetch_sealing_key_trickled_headers_stops_at_deadline(self) -> None:
+        raw = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+        )
+        # Valid control: fast headers complete within 1.0s.
+        fast_clock = [0.0]
+        fast_cls, _, _ = self._make_fake_conn_cls(
+            raw, fast_clock, step=0.005, use_real_http_conn=False
+        )
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", fast_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: fast_clock[0]),
+        ):
+            got = skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertEqual(got.status, 503)
+        self.assertLessEqual(fast_clock[0], 1.0)
+
+        # Trickled headers (0.25s per byte) must stop at the 1.0s deadline.
+        slow_clock = [0.0]
+        slow_cls, sockets, _ = self._make_fake_conn_cls(
+            raw, slow_clock, step=0.25, use_real_http_conn=False
+        )
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", slow_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: slow_clock[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertLessEqual(slow_clock[0], 1.0)
+        # Verify remaining socket timeout shrank on successive reads.
+        self.assertGreaterEqual(len(sockets[0].timeouts), 4)
+        self.assertAlmostEqual(sockets[0].timeouts[-1], 0.25)
+
+    def test_fetch_sealing_key_trickled_body_stops_at_deadline(self) -> None:
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"
+        body = b"0123456789abcdefghij"
+        raw = head + body
+
+        # Valid control: fast body returns exact bytes.
+        fast_clock = [0.0]
+        fast_cls, _, _ = self._make_fake_conn_cls(
+            raw, fast_clock, step=0.01, fast_prefix_len=len(head)
+        )
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", fast_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: fast_clock[0]),
+        ):
+            got = skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertEqual(got.status, 200)
+        self.assertEqual(got.body, body)
+
+        # Slow body trickling 0.25s/byte stops at virtual time 1.0s.
+        slow_clock = [0.0]
+        slow_cls, sockets, _ = self._make_fake_conn_cls(
+            raw, slow_clock, step=0.25, fast_prefix_len=len(head)
+        )
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", slow_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: slow_clock[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertLessEqual(slow_clock[0], 1.0)
+        self.assertTrue(any(t is not None and t < 0.5 for t in sockets[0].timeouts))
+
+    def test_fetch_sealing_key_connection_close_trickled_body_stops_at_deadline(
+        self,
+    ) -> None:
+        # Connection: close with no Content-Length causes HTTPConnection.getresponse()
+        # to set conn.sock = None before body reads begin.
+        head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+        body = b"{\"ok\":true,\"data\":\"abcdefghij\"}"
+        raw = head + body
+
+        # Valid control: completes when fast.
+        fast_clock = [0.0]
+        fast_cls, _, fast_conns = self._make_fake_conn_cls(
+            raw, fast_clock, step=0.01, fast_prefix_len=len(head)
+        )
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", fast_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: fast_clock[0]),
+        ):
+            got = skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertEqual(got.status, 200)
+        self.assertEqual(got.body, body)
+        self.assertIsNone(fast_conns[0].sock)
+
+        # Slow body after Connection: close still enforces the 1.0s deadline.
+        slow_clock = [0.0]
+        slow_cls, sockets, slow_conns = self._make_fake_conn_cls(
+            raw, slow_clock, step=0.25, fast_prefix_len=len(head)
+        )
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", slow_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: slow_clock[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertIsNone(slow_conns[0].sock)
+        self.assertLessEqual(slow_clock[0], 1.0)
+        self.assertAlmostEqual(sockets[0].timeouts[-1], 0.25)
+
+    def test_key_discovery_trickled_head_body_close_and_dns_stop_at_deadline(
+        self,
+    ) -> None:
+        url = "https://www.googleapis.com/service_accounts/v1/jwk/confidentialcomputing"
+
+        # 1. Trickled headers on key discovery stop at 1.0s.
+        head_only = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        c1 = [0.0]
+        cls1, _, _ = self._make_fake_conn_cls(head_only, c1, step=0.25)
+        with (
+            patch.object(skc, "_DeadlineHTTPSConnection", cls1),
+            patch.object(skc.time, "monotonic", side_effect=lambda: c1[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc._https_get_no_redirects(url, max_bytes=1024, timeout=1.0)
+        self.assertLessEqual(c1[0], 1.0)
+
+        # 2. Connection: close trickled body on key discovery stops at 1.0s.
+        close_head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+        close_raw = close_head + b'{"keys":[]}'
+        c2 = [0.0]
+        cls2, _, conns2 = self._make_fake_conn_cls(
+            close_raw, c2, step=0.25, fast_prefix_len=len(close_head)
+        )
+        with (
+            patch.object(skc, "_DeadlineHTTPSConnection", cls2),
+            patch.object(skc.time, "monotonic", side_effect=lambda: c2[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc._https_get_no_redirects(url, max_bytes=1024, timeout=1.0)
+        self.assertIsNone(conns2[0].sock)
+        self.assertLessEqual(c2[0], 1.0)
+
+        # 3. Slow DNS lookup consuming the entire deadline fails before connect.
+        c3 = [0.0]
+
+        def slow_getaddrinfo(*args: Any, **kwargs: Any) -> list[Any]:
+            del args, kwargs
+            c3[0] += 1.5
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.9", 443))]
+
+        with (
+            patch.object(skc.socket, "getaddrinfo", side_effect=slow_getaddrinfo),
+            patch.object(
+                skc.socket,
+                "socket",
+                side_effect=AssertionError("connect should not run after DNS deadline"),
+            ),
+            patch.object(skc.time, "monotonic", side_effect=lambda: c3[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc._https_get_no_redirects(url, max_bytes=1024, timeout=1.0)
+
 
 # ---------------------------------------------------------------------------
 # Tests: Monitor summary and CLI exit codes
@@ -1900,23 +2962,30 @@ class MonitorTests(unittest.TestCase):
         argv: list[str],
         *,
         fetcher: Any,
+        clock: Callable[[], int] | None = FIXED_CLOCK,
+        custody_list: bytes | None = None,
+        integrated_time: int | None = None,
+        keys: skc.KeySource | None = None,
     ) -> tuple[int, str, str]:
         out = io.StringIO()
         err = io.StringIO()
+        cl_bytes = self.custody_list if custody_list is None else custody_list
+        cl_time = self.integrated_time if integrated_time is None else integrated_time
 
         def verify_list_fn(list_path: Path, bundle_path: Path) -> tuple[bytes, int]:
             del list_path, bundle_path
-            return self.custody_list, self.integrated_time
+            return cl_bytes, cl_time
 
+        kwargs: dict[str, Any] = {
+            "verify_list_fn": verify_list_fn,
+            "keys": self.keys if keys is None else keys,
+            "fetcher": fetcher,
+            "policy": skc.PRODUCTION_POLICY,
+        }
+        if clock is not None:
+            kwargs["clock"] = clock
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = skc.main(
-                argv,
-                verify_list_fn=verify_list_fn,
-                keys=self.keys,
-                fetcher=fetcher,
-                now=NOW,
-                policy=skc.PRODUCTION_POLICY,
-            )
+            code = skc.main(argv, **kwargs)
         return code, out.getvalue(), err.getvalue()
 
     def test_instances_that_agree_text_json_and_strict(self) -> None:
@@ -2136,62 +3205,6 @@ class MonitorTests(unittest.TestCase):
         code_strict, _, _ = self._run_cli(base_args + ["--strict"], fetcher=fetcher)
         self.assertEqual(code_strict, 1)
 
-    def test_monitor_text_diff_tls_failure_and_no_answering_instances(self) -> None:
-        doc1 = _make_document_bytes(
-            custody_list_bytes=self.custody_list,
-            epochs=[
-                _make_epoch_dict(epoch_id=EPOCH_1, preferred=True),
-                _make_epoch_dict(epoch_id=EPOCH_2, preferred=False),
-            ],
-        )
-        doc2 = _make_document_bytes(
-            custody_list_bytes=self.custody_list,
-            epochs=[_make_epoch_dict(epoch_id=EPOCH_1, preferred=True)],
-        )
-
-        def fetcher_diff(ip: str, host: str) -> skc.FetchResponse:
-            del host
-            if ip == "203.0.113.1":
-                return skc.FetchResponse(200, _make_envelope_bytes(document_bytes=doc1))
-            if ip == "203.0.113.2":
-                return skc.FetchResponse(200, _make_envelope_bytes(document_bytes=doc2))
-            raise ssl.SSLCertVerificationError("hostname mismatch")
-
-        args_diff = [
-            "monitor",
-            "--host", "api.trustedrouter.com",
-            "--ip", "203.0.113.1",
-            "--ip", "203.0.113.2",
-            "--ip", "203.0.113.3",
-            "--custody-list", "list.json",
-            "--custody-bundle", "list.json.bundle",
-        ]
-        code, stdout, _ = self._run_cli(args_diff, fetcher=fetcher_diff)
-        self.assertEqual(code, 0)
-        lines = stdout.strip().splitlines()
-        self.assertEqual(len(lines), 4)
-        self.assertEqual(lines[2], "203.0.113.3 tls_verification_failed")
-        self.assertIn(f"common_epochs={EPOCH_1[:8]}", lines[3])
-        self.assertIn(f"missing={EPOCH_2[:8]}:203.0.113.2", lines[3])
-
-        def fetcher_all_down(ip: str, host: str) -> skc.FetchResponse:
-            del ip, host
-            return skc.FetchResponse(503, b"")
-
-        args_down = [
-            "monitor",
-            "--host", "api.trustedrouter.com",
-            "--ip", "203.0.113.1",
-            "--ip", "203.0.113.2",
-            "--custody-list", "list.json",
-            "--custody-bundle", "list.json.bundle",
-        ]
-        code0, out0, _ = self._run_cli(args_down, fetcher=fetcher_all_down)
-        self.assertEqual(code0, 0)
-        self.assertIn("answering=0/2 common_epochs=none missing=none", out0)
-        code1, _, _ = self._run_cli(args_down + ["--strict"], fetcher=fetcher_all_down)
-        self.assertEqual(code1, 1)
-
     def test_monitor_prints_placeholder_for_empty_zone(self) -> None:
         doc = _make_document_bytes(
             custody_list_bytes=self.custody_list,
@@ -2224,6 +3237,314 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(code_j, 0)
         parsed = json.loads(stdout_j)
         self.assertEqual(parsed["instances"][0]["zone"], "")
+
+    def test_monitor_clock_advances_during_fetch_refuses_expired_credentials(
+        self,
+    ) -> None:
+        expiring_cl = _make_custody_list_bytes(
+            issued_at=NOW - 600,
+            expires_at=NOW + 1,
+        )
+        doc = _make_document_bytes(custody_list_bytes=expiring_cl)
+        expiring_token = _sign_jwt(
+            _make_claims_payload(
+                nonce_hex=skc.document_binding(doc).hex(),
+                exp=NOW + 1,
+            )
+        )
+        expiring_env = _make_envelope_bytes(document_bytes=doc, token=expiring_token)
+        long_token_env = _make_envelope_bytes(
+            document_bytes=doc,
+            token=_sign_jwt(
+                _make_claims_payload(
+                    nonce_hex=skc.document_binding(doc).hex(),
+                    exp=NOW + 60,
+                )
+            ),
+        )
+        base_args = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+            "--strict",
+        ]
+
+        # Valid control: clock stays at NOW during fetch.
+        code_ok, out_ok, _ = self._run_cli(
+            base_args,
+            fetcher=lambda ip, host: skc.FetchResponse(200, expiring_env),
+            clock=_fixed_clock(NOW),
+            custody_list=expiring_cl,
+            integrated_time=NOW - 590,
+        )
+        self.assertEqual(code_ok, 0)
+        self.assertEqual(out_ok.splitlines()[0].split()[1], "ok")
+
+        # Clock advances by 2s during fetch -> token expires and strict exits 1.
+        current = [NOW]
+
+        def slow_fetch_token(ip: str, host: str) -> skc.FetchResponse:
+            del ip, host
+            current[0] += 2
+            return skc.FetchResponse(200, expiring_env)
+
+        code_tok, out_tok, _ = self._run_cli(
+            base_args,
+            fetcher=slow_fetch_token,
+            clock=lambda: current[0],
+            custody_list=expiring_cl,
+            integrated_time=NOW - 590,
+        )
+        self.assertEqual(code_tok, 1)
+        self.assertEqual(out_tok.splitlines()[0].split()[1], "token_expired")
+
+        # Default wall clock in main() also reads time after fetch.
+        wall = [float(NOW)]
+
+        def slow_fetch_list(ip: str, host: str) -> skc.FetchResponse:
+            del ip, host
+            wall[0] += 2.0
+            return skc.FetchResponse(200, long_token_env)
+
+        with patch.object(skc.time, "time", side_effect=lambda: wall[0]):
+            code_list, out_list, _ = self._run_cli(
+                base_args,
+                fetcher=slow_fetch_list,
+                clock=None,
+                custody_list=expiring_cl,
+                integrated_time=NOW - 590,
+            )
+        self.assertEqual(code_list, 1)
+        self.assertEqual(out_list.splitlines()[0].split()[1], "custody_list_expired")
+
+    def test_monitor_escapes_instance_and_zone_values_in_text_keeps_json_plain(
+        self,
+    ) -> None:
+        tricky_zone = "us-central1-a instance=other list_issued_at=0 \\x20\n\x1b[31m"
+        tricky_id = "id=1001 zone=fake\\n\t\r\x7f"
+        doc = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[_make_epoch_dict(epoch_id=EPOCH_1, preferred=True)],
+        )
+        env = _make_envelope_bytes(
+            document_bytes=doc,
+            zone=tricky_zone,
+            instance_id=tricky_id,
+        )
+        base_args = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+        ]
+
+        code, stdout, stderr = self._run_cli(
+            base_args, fetcher=lambda ip, host: skc.FetchResponse(200, env)
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        lines = stdout.strip().splitlines()
+        # No embedded newlines may split the instance line.
+        self.assertEqual(len(lines), 2)
+        tokens = lines[0].split()
+        # ip, outcome, and 8 key=value fields: each value is one single token.
+        self.assertEqual(len(tokens), 10)
+        self.assertEqual(tokens[0], "203.0.113.1")
+        self.assertEqual(tokens[1], "ok")
+        fields: dict[str, str] = {}
+        for tok in tokens[2:]:
+            key, sep, val = tok.partition("=")
+            self.assertEqual(sep, "=")
+            self.assertNotIn(key, fields)
+            self.assertNotIn("=", val)
+            self.assertTrue(all(0x21 <= ord(ch) <= 0x7E for ch in val))
+            fields[key] = val
+        self.assertEqual(
+            set(fields),
+            {
+                "digest",
+                "zone",
+                "instance",
+                "list_issued_at",
+                "epochs",
+                "epoch_sealable",
+                "pending",
+                "open_only",
+            },
+        )
+        self.assertIn("\\\\x20", fields["zone"])
+        self.assertIn("\\x20", fields["zone"])
+        self.assertIn("\\x3d", fields["zone"])
+        self.assertIn("\\x0a", fields["zone"])
+        self.assertIn("\\x1b", fields["zone"])
+        self.assertIn("\\x3d", fields["instance"])
+        self.assertIn("\\\\n", fields["instance"])
+        self.assertIn("\\x09", fields["instance"])
+        self.assertIn("\\x0d", fields["instance"])
+        self.assertIn("\\x7f", fields["instance"])
+
+        # JSON output stays ordinary JSON without text-escaping.
+        code_j, stdout_j, _ = self._run_cli(
+            base_args + ["--json"],
+            fetcher=lambda ip, host: skc.FetchResponse(200, env),
+        )
+        self.assertEqual(code_j, 0)
+        parsed = json.loads(stdout_j)
+        self.assertEqual(parsed["instances"][0]["zone"], tricky_zone)
+        self.assertEqual(parsed["instances"][0]["instance_id"], tricky_id)
+
+    def test_monitor_reports_seal_window_and_strict_fails_on_expired_advertised_epoch(
+        self,
+    ) -> None:
+        base_args = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+        ]
+
+        # Valid control: advertised epoch inside seal window (seal_not_after = NOW + 1),
+        # alongside pending and open_only epochs -> ok and strict exit 0.
+        ok_doc = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[
+                _make_epoch_dict(
+                    epoch_id=EPOCH_1,
+                    created_at=NOW - 3600,
+                    seal_not_after=NOW + 1,
+                    open_not_after=NOW + 30 * 86400,
+                    preferred=True,
+                )
+            ],
+            pending=[_make_held_summary_dict(EPOCH_PENDING, NOW + 40 * 86400)],
+            open_only=[_make_held_summary_dict(EPOCH_OPEN_ONLY, NOW + 10 * 86400)],
+        )
+        ok_env = _make_envelope_bytes(document_bytes=ok_doc)
+        code_ok, out_ok, _ = self._run_cli(
+            base_args + ["--strict"],
+            fetcher=lambda ip, host: skc.FetchResponse(200, ok_env),
+        )
+        self.assertEqual(code_ok, 0)
+        self.assertIn("203.0.113.1 ok", out_ok)
+        self.assertIn(f"epoch_sealable={EPOCH_1[:8]}:true", out_ok)
+        self.assertIn(f"pending={EPOCH_PENDING[:8]}", out_ok)
+        self.assertIn(f"open_only={EPOCH_OPEN_ONLY[:8]}", out_ok)
+
+        # Boundary case: sole preferred epoch at seal_not_after == NOW -> not ok,
+        # strict exits 1, epochs and pending/open_only still printed.
+        expired_pref_doc = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[
+                _make_epoch_dict(
+                    epoch_id=EPOCH_1,
+                    created_at=NOW - 3600,
+                    seal_not_after=NOW,
+                    open_not_after=NOW + 30 * 86400,
+                    preferred=True,
+                )
+            ],
+            pending=[_make_held_summary_dict(EPOCH_PENDING, NOW + 40 * 86400)],
+            open_only=[_make_held_summary_dict(EPOCH_OPEN_ONLY, NOW + 10 * 86400)],
+        )
+        expired_pref_env = _make_envelope_bytes(document_bytes=expired_pref_doc)
+        code_ns, out_ns, _ = self._run_cli(
+            base_args,
+            fetcher=lambda ip, host: skc.FetchResponse(200, expired_pref_env),
+        )
+        self.assertEqual(code_ns, 0)
+        line0 = out_ns.splitlines()[0]
+        self.assertIn("203.0.113.1 seal_window_expired", line0)
+        self.assertIn(f"epochs={EPOCH_1[:8]}*", line0)
+        self.assertIn(f"epoch_sealable={EPOCH_1[:8]}:false", line0)
+        self.assertIn(f"pending={EPOCH_PENDING[:8]}", line0)
+        self.assertIn(f"open_only={EPOCH_OPEN_ONLY[:8]}", line0)
+
+        code_s, _, _ = self._run_cli(
+            base_args + ["--strict"],
+            fetcher=lambda ip, host: skc.FetchResponse(200, expired_pref_env),
+        )
+        self.assertEqual(code_s, 1)
+
+        code_j, out_j, _ = self._run_cli(
+            base_args + ["--json", "--strict"],
+            fetcher=lambda ip, host: skc.FetchResponse(200, expired_pref_env),
+        )
+        self.assertEqual(code_j, 1)
+        parsed = json.loads(out_j)
+        inst = parsed["instances"][0]
+        self.assertEqual(inst["outcome"], "seal_window_expired")
+        self.assertEqual(inst["epochs"], [EPOCH_1])
+        self.assertEqual(inst["epoch_sealable"], {EPOCH_1: False})
+        self.assertEqual(inst["epoch_sealable_short"], {EPOCH_1[:8]: False})
+        self.assertEqual(inst["pending"], [EPOCH_PENDING])
+        self.assertEqual(inst["open_only"], [EPOCH_OPEN_ONLY])
+        self.assertFalse(parsed["summary"]["all_ok"])
+        self.assertEqual(parsed["summary"]["ok"], 0)
+
+        # Non-preferred advertised epoch past seal window also fails --strict.
+        mixed_doc = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[
+                _make_epoch_dict(
+                    epoch_id=EPOCH_1,
+                    created_at=NOW - 3600,
+                    seal_not_after=NOW + 60,
+                    open_not_after=NOW + 30 * 86400,
+                    preferred=True,
+                ),
+                _make_epoch_dict(
+                    epoch_id=EPOCH_2,
+                    created_at=NOW - 8 * 86400,
+                    seal_not_after=NOW,
+                    open_not_after=NOW + 20 * 86400,
+                    preferred=False,
+                ),
+            ],
+        )
+        mixed_env = _make_envelope_bytes(document_bytes=mixed_doc)
+        code_m, out_m, _ = self._run_cli(
+            base_args + ["--strict"],
+            fetcher=lambda ip, host: skc.FetchResponse(200, mixed_env),
+        )
+        self.assertEqual(code_m, 1)
+        self.assertIn("203.0.113.1 seal_window_expired", out_m)
+        self.assertIn(
+            f"epoch_sealable={EPOCH_1[:8]}:true,{EPOCH_2[:8]}:false", out_m
+        )
+        code_mj, out_mj, _ = self._run_cli(
+            base_args + ["--json", "--strict"],
+            fetcher=lambda ip, host: skc.FetchResponse(200, mixed_env),
+        )
+        self.assertEqual(code_mj, 1)
+        parsed_m = json.loads(out_mj)
+        self.assertEqual(
+            parsed_m["instances"][0]["epoch_sealable"],
+            {EPOCH_1: True, EPOCH_2: False},
+        )
+
+
+class TestSuiteStructureTests(unittest.TestCase):
+    def test_no_duplicate_test_method_definitions(self) -> None:
+        source = Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=__file__)
+        duplicates: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                seen: set[str] = set()
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if item.name in seen:
+                            duplicates.append(f"{node.name}.{item.name}")
+                        seen.add(item.name)
+        self.assertEqual(
+            duplicates,
+            [],
+            f"duplicate method definitions found: {', '.join(duplicates)}",
+        )
 
 
 # ---------------------------------------------------------------------------
