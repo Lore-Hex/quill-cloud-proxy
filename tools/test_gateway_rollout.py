@@ -656,6 +656,33 @@ class WorkflowGuardTests(unittest.TestCase):
         self.assertIn("--keep-accepted", dubai_publish["run"])
         self.assertNotIn("--keep-accepted", sydney_publish["run"])
 
+    def test_azure_preflight_asks_for_the_trust_token_before_anything_changes(self):
+        # On 2026-11-23 a token that could not open a pull request was found
+        # out after Dubai was replaced: nothing could publish what it ran.
+        job = self.load(AZURE_WF)["jobs"]["preflight"]
+        names = steps_of(job)
+        first = index_of(names, "A token without pull request write is refused the request")
+        self.assertEqual(job["steps"][first:first + 2], [
+            {"name": "A token without pull request write is refused the request",
+             "env": {"GH_TOKEN": "${{ github.token }}"},
+             "run": "python3 tools/gateway_trust_pr.py probe-token --expect-refusal"},
+            {"name": "The trust token may open a pull request (none is opened)",
+             "env": {"GH_TOKEN": "${{ secrets.TRUST_PUSH_TOKEN }}"},
+             "run": "python3 tools/gateway_trust_pr.py probe-token"},
+        ])
+        # The job's own token must lack the permission, or the refusal the
+        # first step requires never comes and no rollout starts.
+        self.assertNotIn("pull-requests", job["permissions"])
+        # Before the first step that signs in to Azure, and on every dispatch.
+        writes = [i for i, step in enumerate(job["steps"]) if "azure-oidc-login.sh" in step.get("run", "")]
+        self.assertLess(first + 1, min(writes))
+        # Every later job waits for this one.
+        for name in ("rehearse", "admit-cloud"):
+            self.assertEqual(self.load(AZURE_WF)["jobs"][name]["needs"], "preflight")
+        # No other preflight step holds the trust token.
+        self.assertEqual(
+            [i for i, step in enumerate(job["steps"]) if "TRUST_PUSH_TOKEN" in str(step)], [first + 1])
+
     def test_azure_workflow_runs_the_deploy_script_through_bash(self):
         # The script is not executable in every release commit the workflow may
         # check out, and "./tools/x.sh" then stops with exit 126 after the
