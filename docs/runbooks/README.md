@@ -115,11 +115,21 @@ each one fails the first rollout late if it is wrong:
    then blocked every deploy for 22 hours. A group's zones cannot be changed
    after it is created, so `tools/deploy-gcp-mig.sh` reads `MIG_ZONES` only
    when it creates the MIG (and creates it BALANCED with redistribution off).
-3. The region has C3 quota for a full surge: the 2 serving VMs plus their 2
-   replacements, 16 vCPUs of `c3-standard-4`.
+3. The region has C3 quota for a roll of a full group: its autoscaler's
+   ceiling (quill-router `infra/gateway_autoscalers.tf`, 16) plus a
+   replacement for each, 128 vCPUs of `c3-standard-4` (16 for a group of 2
+   with no autoscaler).
    ```bash
    gcloud compute regions describe <region> --project=quill-cloud-proxy --format=json \
      | jq '.quotas[] | select(.metric == "C3_CPUS")'
+   ```
+   And Confidential Space attestation quota: every attestation a VM mints
+   costs one `CreateChallenge` and one `VerifyConfidentialSpace` in its own
+   region, 300 a minute each by default, and the DNS reconciler alone mints
+   13 a VM a pass. Give the new region what the others have.
+   ```bash
+   gcloud beta quotas info list --service=confidentialcomputing.googleapis.com \
+     --project=quill-cloud-proxy --format='table(quotaId,dimensionsInfos[0].details.value)'
    ```
 
 Networking needed nothing for us-west1 (checked 2026-09-21): the `default`

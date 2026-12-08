@@ -1301,8 +1301,12 @@ older than the floor, whatever their commit.
   `local.gateway_groups` there. With the setting on, the clear at the end of
   the region's next rollout restores its capacity; turning the setting on
   brings every backend's capacity in line with the drain set.
-- No group has an autoscaler today. `tools/gcp-mig-autoscaler.sh` suspends one
-  before a region is drained and resumes it after the region is promoted,
-  recovered or cleaned up, always to `ONLY_SCALE_OUT`, whatever the setting
-  (it does not read it); the deploy script never resizes an autoscaled
-  group; the stockout workflow detaches it first.
+- Every group has an autoscaler (quill-router `infra/gateway_autoscalers.tf`:
+  2 to 16 VMs, 60% CPU). `tools/gcp-mig-autoscaler.sh` suspends it before a
+  region is drained and resumes it after the region is promoted, recovered
+  or cleaned up, always to `ONLY_SCALE_OUT`, whatever the setting (it does
+  not read it); the deploy script never resizes an autoscaled group; the
+  stockout workflow detaches it first. What limits the ceiling (the DNS
+  reconciler's pass, the Confidential Space attestation quota, Cloud DNS's
+  100 addresses a record set, the receipt-key collector, C3 quota) is in
+  quill-router's design note, step 5, "The ceiling".
