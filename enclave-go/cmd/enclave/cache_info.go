@@ -190,25 +190,23 @@ func visitCacheControls(content any, visit func(any)) {
 		}
 	case []any:
 		for _, item := range blocks {
-			if block, ok := item.(map[string]any); ok {
-				visitBlockCacheControls(block, visit)
-			}
+			block, _ := item.(map[string]any)
+			visitBlockCacheControls(block, visit)
 		}
 	}
 }
 
 func visitBlockCacheControls(block map[string]any, visit func(any)) {
-	switch block["type"] {
-	case nil, "", "text", "input_text":
+	switch kind, _ := block["type"].(string); kind {
+	case "", "text", "input_text":
 		if text, _ := block["text"].(string); strings.TrimSpace(text) == "" {
 			return
 		}
 	case "tool_result":
 		visitCacheControls(block["content"], visit)
 	case "document":
-		if source, ok := block["source"].(map[string]any); ok {
-			visitCacheControls(source["content"], visit)
-		}
+		source, _ := block["source"].(map[string]any)
+		visitCacheControls(source["content"], visit)
 	}
 	visit(block["cache_control"])
 }
