@@ -244,6 +244,33 @@ Every item in `requests` is validated at submission:
 - each request registers a `[input_bytes, max_output_tokens]` bound with the
   control plane.
 
+### Registration
+
+Creation writes the sealed input and the job (state `registering`) and then
+makes one `orders/register` call for the order. The order id is derived from
+the batch id, which is random and never used twice. The gateway never sends
+`orders/register` a second time for an order, so the only answer it ever
+takes as a refusal is a first answer:
+
+- A typed refusal is final: `400`, `409`, `422` or `429` with an error type;
+  `403`; `404` with an error type (answered to the buyer as `401`); `503`
+  with the type `pool_unavailable` or `pool_index_unavailable`; a `404`
+  without a type (the route is not served; answered `503 pool_unavailable`);
+  and an order answered with the status `rejected` (answered `402`). No order
+  rests in the book: the stored objects are deleted and the buyer is answered
+  with the refusal.
+- Everything else is an unknown outcome: a transport failure or a timeout of
+  any kind (creation does not try to tell a connection that was never made
+  from one that dropped), an error without a type, any other `5xx` (a `503`
+  of another type included), an answer that cannot be used, a pending order
+  that does not resolve in time, or a failed write of the registered job. The
+  order may rest in the book and hold the buyer's money. Creation sends one
+  best-effort `orders/cancel`, answers the buyer `503 pool_unavailable`
+  ("pool batch registration could not be confirmed"; never a `4xx`, never
+  the batch) and keeps the stored job in state `registering`. The worker's
+  scan resolves it by `orders/cancel` and `orders/status`, not by a replay
+  (see "Scan, deadline, spot fallback, and cancel choice").
+
 ### Statuses and reads
 
 Buyers read Pool batches through `GET /api/beta/batches/{id}` (`batch_pool_<32 hex>`).
@@ -278,8 +305,24 @@ running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
 re-polled on later ticks), and loop shutdown waits for running work to stop
-through its context. Each batch runs under a generation-guarded job lease with
-heartbeats:
+through its context. A ready pass that could not start every listed order
+goes on, at the next tick, after the order it dealt with last and wraps
+around, so that orders at the head of the list cannot keep the later ones
+from being started.
+
+Each batch runs under a generation-guarded job lease of two minutes, renewed
+by a heartbeat every 40 seconds. The lease is also kept by the clock: once
+the end of the lease as this instance last wrote it is 20 seconds away (a
+sixth of the lease), the instance claims no grant and starts no request for
+the batch, cancels the batch's work and logs one line
+(`batch.auction_job_lease_expired`). The check is made before each claim
+round and before each request start. A stall longer than that margin between
+the check and the provider call can still start one request late; its result
+cannot be stored, because storage refuses a write under a stale generation.
+Once the lease's context has ended (the lease was lost or ran out, a
+heartbeat could not be written, the instance is stopping) the instance writes
+nothing more to the job, not even to let it go: the job keeps its owner mark,
+and the scan takes it up again when the lease has run out. Under the lease:
 
 1. Resume durable grant records: settle `closing` records first using their
    recorded numbers, then renew `open` records (continuing on success or closing
@@ -347,7 +390,10 @@ heartbeats:
    lease last obtained. That moment is the lease's end as the gateway keeps
    it, for both of these rules: no request of the grant starts at or after it
    (checked against the clock at each start, not only by the renewal loop),
-   and a result that becomes ready at or after it is discarded, so that the
+   and a result that becomes ready at or after it is discarded (decided at
+   the moment the request's run returns, before the result is logged or
+   stored, so that slow logging or storage cannot turn a result that was in
+   time into a discarded one), so that the
    request stays open for a later grant or the spot price, is not counted in
    `delivered_quantity` and is not charged (one log line,
    `batch.auction_result_discarded`). A request that is running across a
@@ -357,17 +403,41 @@ heartbeats:
    to the capped settled token counts for granted items (while each item's own
    result keeps what the provider reported) plus spot fallback usage, and
    `CostMicrodollars` equal to settled grant charges plus any fallback item
-   costs, then deletes the active job.
+   costs, then deletes the active job. These totals are sums that stop at the
+   largest 64-bit value instead of wrapping, and a negative count or charge
+   counts as zero.
 
 ### Scan, deadline, spot fallback, and cancel choice
 
 In the live state, at most once every 60 seconds, the worker scans the auction
-active prefix:
+active prefix. A scan that stopped inside a page (the pool was full) goes on,
+at the next scan, after the object it dealt with last:
 
-- Jobs stuck in `"registering"` older than the 5-minute sweep grace are
-  canceled, checked with `orders/status`, and deleted (active job and sealed
-  input) once confirmed `canceled`, `expired`, `rejected`, or `404` with an
-  error type. Grants are never claimed for `"registering"` jobs.
+- A job left in `"registering"` for longer than the 5-minute sweep grace
+  stands for an `orders/register` call whose outcome is unknown; its buyer
+  was answered with an error. On every pass (30 seconds apart at the
+  earliest) the worker sends `orders/cancel` and then asks `orders/status`,
+  and deletes the record (active job and sealed input) only on an answer
+  that speaks about that order: a status of `canceled`, `expired` or
+  `rejected`, or `404` with the error type `order_not_found`. No other
+  answer ends it: not `503 pool_unavailable` or `pool_index_unavailable`,
+  not `403`, not `429`, not a `404` without a type or of another type
+  (`invalid_api_key`, say), and not an order that still rests or is filled;
+  the record is kept and the pass is repeated. The control plane answers
+  `order_not_found` when, and only when, it has read the book and the book
+  holds no order with that id for the caller's workspace. The record's end
+  is its creation time plus the order's lifetime plus one hour: after that
+  the record is deleted whatever was answered. A deleted record logs one
+  line (`batch.auction_registering_ended`, with the reason). Grants are
+  never claimed for `"registering"` jobs. Limits in this version:
+  - An order whose key was deleted (`404 invalid_api_key`), or that rests
+    while the market is switched off (`503 pool_unavailable`), cannot be
+    resolved through these routes. The record is kept to its end, and the
+    buyer's hold is returned when the order expires in the book, which
+    needs the control plane's round job to run.
+  - The scan does not run in the quiet state, so while the control plane
+    answers that Pool is off, a `registering` record and its order rest
+    until Pool answers again or the record's end is reached.
 - Registered jobs before `ExpiresAt` that have work of their own left are
   taken up again whatever `orders/ready` lists: a job whose retry is due (a
   settle or a claim failed 30 seconds or more ago) and a job whose job lease

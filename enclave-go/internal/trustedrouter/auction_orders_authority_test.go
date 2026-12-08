@@ -64,9 +64,6 @@ func TestAuctionRoutesAreCalledOnTheBillingAuthorityOnly(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer fallback.Close()
-	// The client's own transport: it is the one that tells a dial failure,
-	// the only failure that moves an ordinary call to the next endpoint.
-	var httpc *http.Client
 
 	t.Run("a live authority receives each route", func(t *testing.T) {
 		var authorityCalls atomic.Int32
@@ -77,7 +74,7 @@ func TestAuctionRoutesAreCalledOnTheBillingAuthorityOnly(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}))
 		defer authority.Close()
-		client := New(authority.URL+","+fallback.URL, "tok", httpc)
+		client := New(authority.URL+","+fallback.URL, "tok", authority.Client())
 		before := fallbackCalls.Load()
 		for route, call := range auctionRouteCalls(client) {
 			err := call(t.Context())
@@ -95,10 +92,24 @@ func TestAuctionRoutesAreCalledOnTheBillingAuthorityOnly(t *testing.T) {
 	})
 
 	t.Run("an authority that cannot be dialled is not replaced by the fallback", func(t *testing.T) {
-		dead := httptest.NewServer(http.NotFoundHandler())
-		deadURL := dead.URL
-		dead.Close()
-		client := New(deadURL+","+fallback.URL, "tok", httpc)
+		// A dial failure is the only failure that moves an ordinary call to
+		// the next endpoint. The transport here reports one for the
+		// authority's host, in the form the client's own dialer reports it,
+		// and reaches the fallback as usual: the same in every build, where
+		// the default transport differs by cloud.
+		// A loopback address passes the client's check of its endpoints;
+		// nothing listens there and nothing is dialled, the transport
+		// answers for it.
+		const deadHost = "127.0.0.1:18081"
+		plain := fallback.Client().Transport
+		client := New("http://"+deadHost+","+fallback.URL, "tok", &http.Client{
+			Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				if request.URL.Host == deadHost {
+					return nil, &dialFailure{err: errors.New("authority unavailable")}
+				}
+				return plain.RoundTrip(request)
+			}),
+		})
 
 		// Control: an ordinary call on the same client does fail over, so the
 		// fallback is reachable and the first endpoint is really undialable.

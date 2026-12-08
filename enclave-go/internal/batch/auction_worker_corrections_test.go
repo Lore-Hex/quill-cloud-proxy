@@ -1764,7 +1764,7 @@ func TestAuctionWorkerC5GrantRenewal(t *testing.T) {
 
 	t.Run("transient_renew_failure_then_success_does_not_stop_grant", func(t *testing.T) {
 		t.Parallel()
-		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+		h := newWorkerHarness(t, longJobLease, func(opts *Options, _ *AuctionOptions) {
 			opts.Concurrency = 1
 		})
 		created := h.createPoolBatch(t, makeNItemPoolBody(2))

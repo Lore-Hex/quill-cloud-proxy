@@ -38,6 +38,12 @@ type auctionWorkerState struct {
 	quietReason   string
 	lastScan      time.Time
 	scanPageToken string
+	// Where the last scan stopped inside its page, and where the last pass
+	// over the ready orders stopped. The next one goes on from there, so
+	// that entries which are due again every time cannot keep the entries
+	// after them from ever being reached.
+	scanAfterName   string
+	readyAfterBatch string
 
 	// Bounded per-batch goroutine pool shared across ticks and scans.
 	maxWorkers int
@@ -249,10 +255,55 @@ type auctionJobLease struct {
 	job        auctionJob
 	generation int64
 	leaseLost  atomic.Bool
+
+	expiredOnce sync.Once
 }
 
 func (l *auctionJobLease) lost() bool {
 	return l.leaseLost.Load()
+}
+
+// auctionJobLeaseMargin is how long before the job lease's end, as this
+// instance last wrote it, the instance stops acting for the job. The
+// heartbeat writes the lease anew every third of its length, so in ordinary
+// running two thirds of it or more are always left: the margin is reached
+// only when no heartbeat has been written for half the lease's length.
+func auctionJobLeaseMargin(lease time.Duration) time.Duration {
+	return lease / 6
+}
+
+// heldAt reports whether this instance may still act for the job at now: the
+// lease was not lost to another writer, and now is before the lease's end as
+// this instance last wrote it to storage, less the margin. Another instance
+// may take the job once that end has passed, and nothing tells this one when
+// it does: a heartbeat that has not run cannot say so, and a context that
+// only the heartbeat ends is still live.
+func (l *auctionJobLease) heldAt(now time.Time) bool {
+	if l.leaseLost.Load() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	end := time.Unix(l.job.LeaseUntil, 0).Add(-auctionJobLeaseMargin(l.service.lease))
+	return now.Before(end)
+}
+
+// stillHeld is heldAt for the places that are about to start something for
+// the job: a claim of grants, a request under a grant. When the lease is at
+// its end it stops this instance's work on the job by ending the lease's
+// context. The job is then let go with a retry if storage still holds this
+// instance's write, and whoever takes it up next, this instance included,
+// does so with a write that storage has to accept.
+func (l *auctionJobLease) stillHeld(now time.Time, cancel context.CancelFunc) bool {
+	if l.heldAt(now) {
+		return true
+	}
+	l.expiredOnce.Do(func() {
+		job, _ := l.snapshot()
+		l.service.logf("batch.auction_job_lease_expired id=%q order_id=%q", job.ID, job.OrderID)
+	})
+	cancel()
+	return false
 }
 
 func (l *auctionJobLease) snapshot() (auctionJob, int64) {
@@ -478,7 +529,22 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 	}
 	seen := make(map[string]struct{}, len(orders))
 	now := s.now()
-	for _, entry := range orders {
+	// The pass starts after the entry the last pass dealt with last and
+	// wraps around. While every worker is busy that is where the last pass
+	// stopped, so an order that is listed first and fails every time cannot
+	// take the free worker on every tick; a pass that reached every entry
+	// ended at the last one, and the next pass starts at the head again.
+	start := 0
+	if after := s.auctionWorker.readyAfterBatch; after != "" {
+		for i, entry := range orders {
+			if entry.BatchID == after {
+				start = i + 1
+				break
+			}
+		}
+	}
+	for n := range orders {
+		entry := orders[(start+n)%len(orders)]
 		if ctx.Err() != nil {
 			return
 		}
@@ -499,6 +565,7 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 		if status == auctionStartPoolFull || status == auctionStartContextDone {
 			return
 		}
+		s.auctionWorker.readyAfterBatch = order.BatchID
 	}
 }
 
@@ -574,7 +641,12 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 		}
 		released = true
 		stopHeartbeat()
-		if lease.lost() || ctx.Err() != nil {
+		// Once the lease's context has ended (the lease was lost or ran
+		// out, a heartbeat could not be written, the instance is stopping)
+		// this instance writes nothing more to the job, not even to let it
+		// go: the job keeps its owner mark, and the scan takes it up again
+		// when the lease has run out.
+		if lease.lost() || leaseCtx.Err() != nil {
 			return
 		}
 		nextAttempt := int64(0)
@@ -781,6 +853,11 @@ func (s *Service) claimAndRunAuctionGrants(
 		if stopAtDeadline && s.now().Unix() >= aj.ExpiresAt {
 			return false, nil
 		}
+		// No grant is claimed for a job whose lease is at its end as this
+		// instance knows it: another instance may hold the job by now.
+		if !lease.stillHeld(s.now(), cancelLease) {
+			return true, leaseCtx.Err()
+		}
 		claimSentAt := s.now()
 		res, err := s.auction.Grants.AuctionGrantsClaim(leaseCtx, trustedrouter.AuctionGrantsClaimRequest{
 			OrderID:      aj.OrderID,
@@ -959,6 +1036,13 @@ func (s *Service) runAuctionGrant(
 					return
 				default:
 				}
+				// Nothing starts once the job's lease is at its end as this
+				// instance knows it: another instance may have taken the
+				// job, renewed this grant, run this request and settled.
+				// The heartbeat that would say so may not have run yet.
+				if !lease.stillHeld(s.now(), cancelLease) {
+					return
+				}
 				// Nothing starts once the grant's lease is at its end as
 				// this gateway knows it, whether or not the renewer has
 				// said so yet.
@@ -974,6 +1058,7 @@ func (s *Service) runAuctionGrant(
 					payload.Requests[index],
 					payload.Bounds[index],
 					seamGrant,
+					renewer,
 				)
 				if outcome.stopGrant {
 					triggerStop()
@@ -1000,10 +1085,12 @@ func (s *Service) runAuctionGrant(
 				if !outcome.checkpoint {
 					continue
 				}
-				// A result that is ready after the grant was given up is not
-				// kept: the request stays open for a later grant or for the
-				// spot price, and nothing is counted or charged for it.
-				if !renewer.heldAt(s.now()) {
+				// A result that was ready after the grant was given up is
+				// not kept: the request stays open for a later grant or for
+				// the spot price, and nothing is counted or charged for it.
+				// The moment that counts is the one the result was ready
+				// at, taken before anything was logged about it.
+				if outcome.late {
 					s.logf("batch.auction_result_discarded id=%q order_id=%q grant_id=%q index=%d",
 						aj.ID, aj.OrderID, seamGrant.GrantID, index)
 					triggerStop()
@@ -1271,8 +1358,11 @@ func (s *Service) startAuctionGrantRenewer(
 }
 
 type auctionItemRunOutcome struct {
-	ctxEnded       bool
-	checkpoint     bool
+	ctxEnded   bool
+	checkpoint bool
+	// late says that the result was ready only after the grant was given
+	// up; it is set on every outcome that carries a result to keep.
+	late           bool
 	result         Result
 	grantID        string
 	capped         auctionCappedTokens
@@ -1303,6 +1393,7 @@ func (s *Service) executeAuctionGrantedItem(
 	item Request,
 	bound trustedrouter.AuctionRequestBound,
 	grant trustedrouter.AuctionGrant,
+	renewer *auctionGrantRenewer,
 ) auctionItemRunOutcome {
 	started := s.now()
 	makeItemCtx := s.auctionItemContext
@@ -1325,6 +1416,11 @@ func (s *Service) executeAuctionGrantedItem(
 		grant,
 	)
 	defer clear(respBody)
+	// The result is ready now. Whether it is kept is decided by the grant's
+	// lease at this moment, before a log line or anything else can take
+	// time: a grant that is lost a moment later does not unmake a result
+	// that was ready while it was held.
+	late := !renewer.heldAt(s.now())
 
 	// Step 0: lease context ended (shutdown or lease lost): stay open, write and report nothing.
 	if leaseCtx.Err() != nil {
@@ -1344,6 +1440,7 @@ func (s *Service) executeAuctionGrantedItem(
 		s.logItemEnd(aj.ID, index, status, max(outcome.ProviderAttempts, 1), logOutcome, s.now().Sub(started), result.Usage)
 		return auctionItemRunOutcome{
 			checkpoint: true,
+			late:       late,
 			result:     result,
 			grantID:    grant.GrantID,
 			capped:     capped,
@@ -1366,6 +1463,7 @@ func (s *Service) executeAuctionGrantedItem(
 			s.logItemEnd(aj.ID, index, status, 0, "http_error", s.now().Sub(started), Usage{})
 			return auctionItemRunOutcome{
 				checkpoint: true,
+				late:       late,
 				result:     result,
 				grantID:    grant.GrantID,
 			}
@@ -1386,6 +1484,7 @@ func (s *Service) executeAuctionGrantedItem(
 			s.logItemEnd(aj.ID, index, status, outcome.ProviderAttempts, "timeout", s.now().Sub(started), Usage{})
 			return auctionItemRunOutcome{
 				checkpoint: true,
+				late:       late,
 				result:     result,
 				grantID:    grant.GrantID,
 			}
@@ -1420,6 +1519,7 @@ func (s *Service) executeAuctionGrantedItem(
 		s.logItemEnd(aj.ID, index, errStatus, outcome.ProviderAttempts, "http_error", s.now().Sub(started), Usage{})
 		return auctionItemRunOutcome{
 			checkpoint: true,
+			late:       late,
 			result:     result,
 			grantID:    grant.GrantID,
 		}
@@ -1858,12 +1958,38 @@ func isAuctionControlPlaneDefiniteRefusal(err error) (*trustedrouter.ControlPlan
 	}
 }
 
-func isAuctionNotFoundWithType(err error) bool {
+// auctionOrderNotFoundType is the error type by which orders/status and
+// orders/cancel say that no order with this id rests in the book. The
+// control plane answers it when, and only when, it has read the book and the
+// book holds no order with that id for the caller's workspace. Every other
+// failure keeps its own answer: a deleted key is 404 invalid_api_key, the
+// market switched off or a book that cannot be read is 503 pool_unavailable.
+const auctionOrderNotFoundType = "order_not_found"
+
+// isAuctionOrderNotFound reports a 404 with the type order_not_found. A 404
+// without a type (a route that is not served) and a 404 of any other type
+// (invalid_api_key, say) say nothing about the order.
+func isAuctionOrderNotFound(err error) bool {
 	var cpErr *trustedrouter.ControlPlaneError
 	if !errors.As(err, &cpErr) {
 		return false
 	}
-	return cpErr.StatusCode == http.StatusNotFound && strings.TrimSpace(cpErr.Type) != ""
+	return cpErr.StatusCode == http.StatusNotFound && strings.TrimSpace(cpErr.Type) == auctionOrderNotFoundType
+}
+
+// auctionRegisteringEndMargin is how long after the end of its order's
+// lifetime a record left in state "registering" is given up. The lifetime is
+// counted from the record's creation time, which is taken before the first
+// orders/register call; the margin covers the time between the two and the
+// book's own pass that ends the order.
+const auctionRegisteringEndMargin = time.Hour
+
+// auctionRegisteringEndReached reports whether the order of a record left in
+// state "registering" can no longer rest in the book: its whole lifetime and
+// the margin have passed since the record was created.
+func auctionRegisteringEndReached(aj auctionJob, now time.Time) bool {
+	end := time.Unix(aj.CreatedAt, 0).Add(time.Duration(aj.LifetimeSeconds)*time.Second + auctionRegisteringEndMargin)
+	return now.After(end)
 }
 
 func settleNumbersForGrant(states []auctionItemState, grantID string) auctionGrantSettleNumbers {
@@ -2206,6 +2332,8 @@ func (s *Service) runAuctionScan(ctx context.Context) {
 		if !s.scanAuctionObjects(ctx, objects) {
 			return
 		}
+		// The page was gone through to its end.
+		s.auctionWorker.scanAfterName = ""
 		if nextPageToken == "" || nextPageToken == pageToken {
 			s.auctionWorker.scanPageToken = ""
 			return
@@ -2214,50 +2342,68 @@ func (s *Service) runAuctionScan(ctx context.Context) {
 	}
 }
 
+// scanAuctionObjects goes through one listed page and reports whether it
+// reached the page's end. A scan that stops inside a page, because every
+// worker is busy, remembers the last object it dealt with, and the next scan
+// of that page goes on after it (objects are listed in the order of their
+// names). Without that, jobs at the head of a page that are due again at
+// every scan would take the free workers every time, and the jobs after them
+// would never be reached.
 func (s *Service) scanAuctionObjects(ctx context.Context, objects []ObjectMeta) bool {
+	after := s.auctionWorker.scanAfterName
 	for _, object := range objects {
+		if after != "" && object.Name <= after {
+			continue
+		}
 		if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
 			return false
 		}
-		if batchID, ok := auctionBatchIDFromActiveObject(object.Name); ok && s.auctionWorker.isInFlight(batchID) {
-			continue
-		}
-		stored, err := s.store.Get(ctx, object.Name)
-		if err != nil {
-			continue
-		}
-		aj, err := decodeAuctionJob(stored.Data)
-		if err != nil || aj.terminal() {
-			continue
-		}
-		now := s.now()
-		var action func(context.Context)
-		switch {
-		case aj.State == auctionStateRegistering && now.Sub(time.Unix(aj.CreatedAt, 0)) > s.auction.SweepGrace:
-			storedCopy, ajCopy := stored, aj
-			action = func(runCtx context.Context) {
-				s.sweepRegisteringAuctionJob(runCtx, storedCopy, ajCopy)
-			}
-		case aj.State == auctionStateRegistered && now.Unix() >= aj.ExpiresAt:
-			storedCopy, ajCopy := stored, aj
-			action = func(runCtx context.Context) {
-				s.processAuctionDeadline(runCtx, storedCopy, ajCopy)
-			}
-		case aj.State == auctionStateRegistered && auctionJobNeedsResume(aj, now):
-			entry := trustedrouter.AuctionReadyOrder{OrderID: aj.OrderID, BatchID: aj.ID}
-			action = func(runCtx context.Context) {
-				s.processAuctionReadyOrder(runCtx, entry)
-			}
-		default:
-			// Every other job gets no control-plane call and no write.
-			continue
-		}
-		status := s.tryStartAuctionBatch(ctx, aj.ID, action)
-		if status == auctionStartPoolFull || status == auctionStartContextDone {
+		if !s.scanAuctionObject(ctx, object) {
 			return false
 		}
+		s.auctionWorker.scanAfterName = object.Name
 	}
 	return true
+}
+
+// scanAuctionObject deals with one listed job and reports false when it
+// could not, because no worker was free or the scan was stopped.
+func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool {
+	if batchID, ok := auctionBatchIDFromActiveObject(object.Name); ok && s.auctionWorker.isInFlight(batchID) {
+		return true
+	}
+	stored, err := s.store.Get(ctx, object.Name)
+	if err != nil {
+		return true
+	}
+	aj, err := decodeAuctionJob(stored.Data)
+	if err != nil || aj.terminal() {
+		return true
+	}
+	now := s.now()
+	var action func(context.Context)
+	switch {
+	case aj.State == auctionStateRegistering && now.Sub(time.Unix(aj.CreatedAt, 0)) > s.auction.SweepGrace:
+		storedCopy, ajCopy := stored, aj
+		action = func(runCtx context.Context) {
+			s.sweepRegisteringAuctionJob(runCtx, storedCopy, ajCopy)
+		}
+	case aj.State == auctionStateRegistered && now.Unix() >= aj.ExpiresAt:
+		storedCopy, ajCopy := stored, aj
+		action = func(runCtx context.Context) {
+			s.processAuctionDeadline(runCtx, storedCopy, ajCopy)
+		}
+	case aj.State == auctionStateRegistered && auctionJobNeedsResume(aj, now):
+		entry := trustedrouter.AuctionReadyOrder{OrderID: aj.OrderID, BatchID: aj.ID}
+		action = func(runCtx context.Context) {
+			s.processAuctionReadyOrder(runCtx, entry)
+		}
+	default:
+		// Every other job gets no control-plane call and no write.
+		return true
+	}
+	status := s.tryStartAuctionBatch(ctx, aj.ID, action)
+	return status != auctionStartPoolFull && status != auctionStartContextDone
 }
 
 // auctionJobNeedsResume reports whether a registered job has work of its own
@@ -2311,7 +2457,12 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 		}
 		released = true
 		stopHeartbeat()
-		if lease.lost() || ctx.Err() != nil {
+		// Once the lease's context has ended (the lease was lost or ran
+		// out, a heartbeat could not be written, the instance is stopping)
+		// this instance writes nothing more to the job, not even to let it
+		// go: the job keeps its owner mark, and the scan takes it up again
+		// when the lease has run out.
+		if lease.lost() || leaseCtx.Err() != nil {
 			return
 		}
 		_ = lease.releaseAt(ctx, s.now().Add(s.auction.RetryDelay).Unix())
@@ -2322,26 +2473,37 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 		}
 	}()
 
+	// The record is here because an orders/register call for its order had
+	// an unknown outcome (or the instance stopped during creation), and the
+	// buyer was answered with an error. The order may rest in the book, so
+	// only an answer that speaks about this order ends the matter: a final
+	// status from orders/status, or 404 order_not_found. No other answer
+	// does: not 503 pool_unavailable or pool_index_unavailable, not 403, not
+	// 429, not a 404 without a type or of another type (a deleted key is
+	// 404 invalid_api_key); the record is kept and the pass is repeated. The
+	// buyer has no batch, so the order is canceled first on every pass. The
+	// record's end is the order's whole lifetime plus a margin after its
+	// creation.
+	reason := ""
 	_, cancelErr := s.auction.Orders.AuctionOrderCancel(leaseCtx, trustedrouter.AuctionOrderCancelRequest{
 		OrderID:          aj.OrderID,
 		APIKeyLookupHash: aj.OwnerLookupHash,
 	})
-	if cancelErr != nil && !isAuctionNotFoundWithType(cancelErr) {
-		releaseLease()
-		return
-	}
-
-	statusRes, statusErr := s.auctionOrderStatus(leaseCtx, aj)
-	canDelete := false
-	if statusErr == nil && statusRes != nil {
-		switch statusRes.Status {
-		case "canceled", "expired", "rejected":
-			canDelete = true
+	if cancelErr == nil || isAuctionOrderNotFound(cancelErr) {
+		statusRes, statusErr := s.auctionOrderStatus(leaseCtx, aj)
+		if statusErr == nil && statusRes != nil {
+			switch statusRes.Status {
+			case "canceled", "expired", "rejected":
+				reason = "order_" + statusRes.Status
+			}
+		} else if isAuctionOrderNotFound(statusErr) {
+			reason = auctionOrderNotFoundType
 		}
-	} else if isAuctionNotFoundWithType(statusErr) {
-		canDelete = true
 	}
-	if !canDelete || leaseCtx.Err() != nil {
+	if reason == "" && auctionRegisteringEndReached(aj, s.now()) {
+		reason = "lifetime_passed"
+	}
+	if reason == "" || leaseCtx.Err() != nil {
 		releaseLease()
 		return
 	}
@@ -2358,6 +2520,7 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 	}
 	if delErr == nil {
 		_ = s.store.Delete(ctx, aj.InputObject, 0)
+		s.logf("batch.auction_registering_ended id=%q order_id=%q reason=%q", aj.ID, aj.OrderID, reason)
 	}
 }
 
@@ -2379,7 +2542,12 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 		}
 		released = true
 		stopHeartbeat()
-		if lease.lost() || ctx.Err() != nil {
+		// Once the lease's context has ended (the lease was lost or ran
+		// out, a heartbeat could not be written, the instance is stopping)
+		// this instance writes nothing more to the job, not even to let it
+		// go: the job keeps its owner mark, and the scan takes it up again
+		// when the lease has run out.
+		if lease.lost() || leaseCtx.Err() != nil {
 			return
 		}
 		nextAttempt := int64(0)
@@ -2692,6 +2860,52 @@ func rewriteAuctionSpotBody(body []byte, grade, minPrivacy string) ([]byte, erro
 	return json.Marshal(raw)
 }
 
+// aggregateAuctionUsage totals a finished Pool batch's usage for its public
+// record. Which requests count follows the ordinary lane (a finished request
+// counts unless it failed with nothing used and nothing charged), a request
+// run under a grant counts its capped tokens and no cost of its own (the
+// grants' charges are added once, from their settlements), and nothing wraps:
+// a negative number counts as zero and a sum stops at the largest value
+// instead of turning negative.
+func aggregateAuctionUsage(states []auctionItemState, grantCostMicrodollars int64, hasSettledGrant bool) *Usage {
+	var prompt, completion, cost int64
+	isBYOK := true
+	contributors := 0
+	for _, st := range states {
+		if !st.finished {
+			continue
+		}
+		itemPrompt := max(int64(st.usage.PromptTokens), 0)
+		itemCompletion := max(int64(st.usage.CompletionTokens), 0)
+		itemCost := max(int64(st.usage.CostMicrodollars), 0)
+		itemBYOK := st.usage.IsBYOK
+		if st.grantID != "" {
+			itemPrompt = auctionSaturatingAdd(st.capped.Input, st.capped.Cached)
+			itemCompletion = max(st.capped.Output, 0)
+			itemCost = 0
+			itemBYOK = false
+		}
+		if st.failed && itemPrompt == 0 && itemCompletion == 0 && itemCost == 0 {
+			continue
+		}
+		contributors++
+		prompt = auctionSaturatingAdd(prompt, itemPrompt)
+		completion = auctionSaturatingAdd(completion, itemCompletion)
+		cost = auctionSaturatingAdd(cost, itemCost)
+		isBYOK = isBYOK && itemBYOK
+	}
+	cost = auctionSaturatingAdd(cost, grantCostMicrodollars)
+	usage := &Usage{
+		PromptTokens:     int(prompt),
+		CompletionTokens: int(completion),
+		TotalTokens:      int(auctionSaturatingAdd(prompt, completion)),
+		CostMicrodollars: int(cost),
+		IsBYOK:           isBYOK && contributors > 0 && !hasSettledGrant,
+	}
+	usage.Cost = float64(usage.CostMicrodollars) / 1_000_000
+	return usage
+}
+
 func (s *Service) finishAuctionBatch(
 	ctx context.Context,
 	leaseCtx context.Context,
@@ -2712,38 +2926,15 @@ func (s *Service) finishAuctionBatch(
 			return fmt.Errorf("auction batch cannot finish while grant %q is %s", rec.record.Grant.GrantID, rec.record.State)
 		}
 		if rec.record.State == auctionGrantStateSettled && rec.record.Outcome != nil {
-			grantCostMicrodollars += rec.record.Outcome.ChargedMicrodollars
+			grantCostMicrodollars = auctionSaturatingAdd(grantCostMicrodollars, rec.record.Outcome.ChargedMicrodollars)
 			if rec.record.Outcome.ChargedMicrodollars > 0 || (rec.record.Settle != nil && rec.record.Settle.DeliveredQuantity > 0) {
 				hasSettledGrant = true
 			}
 		}
 	}
 
-	ordinaryStates := make([]itemState, len(states))
-	for i, st := range states {
-		itemUsage := st.usage
-		if st.grantID != "" {
-			promptTokens := auctionSaturatingAdd(st.capped.Input, st.capped.Cached)
-			completionTokens := max(st.capped.Output, 0)
-			itemUsage = Usage{
-				PromptTokens:     int(promptTokens),
-				CompletionTokens: int(completionTokens),
-				TotalTokens:      int(auctionSaturatingAdd(promptTokens, completionTokens)),
-			}
-		}
-		ordinaryStates[i] = itemState{
-			finished: st.finished,
-			failed:   st.failed,
-			usage:    itemUsage,
-		}
-	}
 	counts := countsForAuctionStates(states)
-	usage := aggregateUsageStates(ordinaryStates)
-	usage.CostMicrodollars += int(grantCostMicrodollars)
-	usage.Cost = float64(usage.CostMicrodollars) / 1_000_000
-	if hasSettledGrant {
-		usage.IsBYOK = false
-	}
+	usage := aggregateAuctionUsage(states, grantCostMicrodollars, hasSettledGrant)
 	if terminalStatus == StatusExpired && counts.Completed+counts.Failed == 0 && grantCostMicrodollars == 0 {
 		usage = nil
 	}

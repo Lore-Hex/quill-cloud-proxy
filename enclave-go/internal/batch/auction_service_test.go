@@ -1132,6 +1132,22 @@ func TestAuctionCreateUnknownOutcomesCancelOnceAndLeaveRegistering(t *testing.T)
 			},
 		},
 		{
+			// The request may have reached the control plane and placed the
+			// order before the answer was lost.
+			name: "timeout",
+			registerFn: func(context.Context, trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+				return nil, fmt.Errorf("post /internal/gateway/auction/orders/register: %w", context.DeadlineExceeded)
+			},
+		},
+		{
+			// What the control plane answers when something fails after the
+			// order was placed.
+			name: "503 service_unavailable",
+			registerFn: func(context.Context, trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+				return nil, &trustedrouter.ControlPlaneError{StatusCode: 503, Type: "service_unavailable", Message: "retry"}
+			},
+		},
+		{
 			name: "500 internal error",
 			registerFn: func(context.Context, trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
 				return nil, &trustedrouter.ControlPlaneError{StatusCode: 500, Type: "internal_error", Message: "boom"}
