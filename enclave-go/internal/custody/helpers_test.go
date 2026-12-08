@@ -444,7 +444,7 @@ func (i *testInstance) take(donor *testInstance) MergeResult {
 
 // epochIDs returns the ids of the unexpired epochs the instance holds, in
 // ascending order.
-func (i *testInstance) epochIDs() []EpochID { return i.keyring.heldIDs() }
+func (i *testInstance) epochIDs() []EpochID { return i.keyring.heldIDs(i.keyring.now().Unix()) }
 
 // mustHex decodes fixed test input.
 func mustHex(t *testing.T, s string) []byte {

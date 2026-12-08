@@ -1,24 +1,8 @@
 {
   "accepted_image_digests": [
-    "sha256:02b9c4b41e3b9e8efd5451ca83b727cfdb170946e430abb5717899240ae38dce",
-    "sha256:910cef53ba5032dc08e7e456f6c322cbb7e952b7424cca9b47634d0ee02c9433",
-    "sha256:db156a0fb303be81daafa1feb46fe90b97112781be20d68646c88645f62816d7",
-    "sha256:82e905617743218fae3dcb340c17d2c4e39da01b1a64b9dccd3597fab0f57494",
-    "sha256:576f792deff38e6b8ed0abb18e7139776ef683d5745d05734f952bcf0941d46d",
-    "sha256:f246b4fc5fb01c902177aebc22235547f904a0c52967c52c5c40b6996184dc8c",
-    "sha256:e9ce3301a614ce62f0e0a667fd77af16d34c3be3ab8f0debceffbe76faf452a1",
-    "sha256:ebb16e97551c561e366a642c3e415ccef4c7ea898d28666704d6598ce5a1a65b",
     "sha256:b3357a3e4ce5eae03b0439078b64713222e063f3628932687db7793f588dd588"
   ],
   "accepted_image_references": [
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-27b3f90f",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-d176e0d3",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-7956d399",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-657e164b",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-fdbc6e6c",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-917f6d70",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-5452f8c2",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-c87129b2",
     "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-70f20f11"
   ],
   "api_base_url": "https://api.trustedrouter.com/v1",
@@ -59,7 +43,7 @@
     "key_log": "https://trustedrouter.com/.well-known/inference-receipt-keys",
     "spec": "inference-receipt/1"
   },
-  "release_state": "rolling",
+  "release_state": "current",
   "released_by": "github-actions:deploy-enclave-gcp",
   "source_commit": "70f20f11",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",

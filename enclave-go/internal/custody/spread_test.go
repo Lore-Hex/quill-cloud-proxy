@@ -98,26 +98,26 @@ func TestACreatorThatHearsThreeRegionsWaitsForEachOfThem(t *testing.T) {
 
 	fleet.clock.Advance(minute)
 	for _, region := range others {
-		a.keyring.heardRequest(region, nil)
+		a.keyring.heardRequest(region, nil, fleet.clock.Unix())
 	}
 	fleet.clock.Advance(19 * minute)
-	a.keyring.heardRequest("europe-west4", ids(first))
-	a.keyring.heardRequest("asia-northeast1", ids(first))
-	a.keyring.heardRequest("us-east4", nil)
+	a.keyring.heardRequest("europe-west4", ids(first), fleet.clock.Unix())
+	a.keyring.heardRequest("asia-northeast1", ids(first), fleet.clock.Unix())
+	a.keyring.heardRequest("us-east4", nil, fleet.clock.Unix())
 
 	// A second epoch that every region lists at once still waits its 30
 	// minutes.
 	fleet.clock.Advance(5 * minute)
 	second := a.mustCreate().EpochID
 	for _, region := range others {
-		a.keyring.heardRequest(region, ids(second))
+		a.keyring.heardRequest(region, ids(second), fleet.clock.Unix())
 	}
 
 	fleet.clock.Advance(5 * minute) // 30 minutes after the first epoch was made
 	if advertises(a, first) {
 		t.Fatalf("the epoch is advertised although us-east4 is heard and holds no copy")
 	}
-	a.keyring.heardRequest("us-east4", ids(first))
+	a.keyring.heardRequest("us-east4", ids(first), fleet.clock.Unix())
 	if !advertises(a, first) {
 		t.Fatalf("the epoch is not advertised although every region heard from holds it")
 	}
@@ -129,7 +129,7 @@ func TestACreatorThatHearsThreeRegionsWaitsForEachOfThem(t *testing.T) {
 	}
 	fleet.clock.Advance(25*minute - time.Second)
 	for _, region := range others {
-		a.keyring.heardRequest(region, ids(first, second))
+		a.keyring.heardRequest(region, ids(first, second), fleet.clock.Unix())
 	}
 	if advertises(a, second) {
 		t.Fatalf("the second epoch is advertised one second early")
@@ -149,13 +149,13 @@ func TestReplicasInTheCreatorsOwnRegionAreNotEnough(t *testing.T) {
 	fleet.clock.Advance(29 * minute)
 	// Other boots in the creator's own region hold the epoch; another region
 	// is heard and does not.
-	a.keyring.heardRequest("us-central1", ids(id))
-	a.keyring.heardRequest("europe-west4", nil)
+	a.keyring.heardRequest("us-central1", ids(id), fleet.clock.Unix())
+	a.keyring.heardRequest("europe-west4", nil, fleet.clock.Unix())
 	fleet.clock.Advance(minute)
 	if advertises(a, id) {
 		t.Fatalf("the epoch is advertised although the other region heard from holds no copy")
 	}
-	a.keyring.heardRequest("europe-west4", ids(id))
+	a.keyring.heardRequest("europe-west4", ids(id), fleet.clock.Unix())
 	if !advertises(a, id) {
 		t.Fatalf("the epoch is not advertised although both regions hold it")
 	}
@@ -166,7 +166,7 @@ func TestAnInstancesOwnRegionIsCoveredByItself(t *testing.T) {
 	id := a.mustCreate().EpochID
 	fleet.clock.Advance(29 * minute)
 	// A request from the same region that does not list the epoch.
-	a.keyring.heardRequest("us-central1", nil)
+	a.keyring.heardRequest("us-central1", nil, fleet.clock.Unix())
 	fleet.clock.Advance(minute)
 	if !advertises(a, id) {
 		t.Fatalf("the instance's own region blocks its own epoch")
@@ -191,7 +191,7 @@ func TestAnInstancesOwnRegionIsCoveredByItself(t *testing.T) {
 			t.Fatal(err)
 		}
 		fleet.clock.Advance(29 * minute)
-		keyring.heardRequest("us-central1", nil)
+		keyring.heardRequest("us-central1", nil, fleet.clock.Unix())
 		fleet.clock.Advance(minute)
 		if got := keyring.Sealable(); len(got) != 0 {
 			t.Fatalf("zone %q: an instance without a region covered a region by itself: %v", zone, record.EpochID)
@@ -202,7 +202,7 @@ func TestAnInstancesOwnRegionIsCoveredByItself(t *testing.T) {
 func TestARegionLastHeardMoreThanThirtyMinutesAgoNoLongerBlocks(t *testing.T) {
 	fleet, a := soloInstance(t)
 	id := a.mustCreate().EpochID
-	a.keyring.heardRequest("europe-west4", nil)
+	a.keyring.heardRequest("europe-west4", nil, fleet.clock.Unix())
 	fleet.clock.Advance(30 * minute)
 	if advertises(a, id) {
 		t.Fatalf("a region heard exactly 30 minutes ago must still count")
@@ -222,10 +222,10 @@ func TestAdvertisingDoesNotGoBack(t *testing.T) {
 	}
 	// A region appears that holds no copy. The advertised epoch stays; a new
 	// one has to wait for that region.
-	a.keyring.heardRequest("europe-west4", nil)
+	a.keyring.heardRequest("europe-west4", nil, fleet.clock.Unix())
 	second := a.mustCreate().EpochID
 	fleet.clock.Advance(25 * minute)
-	a.keyring.heardRequest("europe-west4", nil)
+	a.keyring.heardRequest("europe-west4", nil, fleet.clock.Unix())
 	fleet.clock.Advance(5 * minute)
 	if !advertises(a, first) {
 		t.Fatalf("an advertised epoch was withdrawn when a new region appeared")
@@ -239,7 +239,7 @@ func TestAdvertisingDoesNotGoBack(t *testing.T) {
 	// It stays advertised until its seal window ends, and not after.
 	record := a.keyring.epochs[first].record
 	fleet.clock.Set(record.SealNotAfter - 1)
-	a.keyring.heardRequest("asia-northeast1", nil)
+	a.keyring.heardRequest("asia-northeast1", nil, fleet.clock.Unix())
 	if !advertises(a, first) {
 		t.Fatalf("an advertised epoch was withdrawn before its seal window ended")
 	}
@@ -258,8 +258,8 @@ func TestEvidenceWithoutARegionIsIgnored(t *testing.T) {
 	fleet, a := soloInstance(t)
 	id := a.mustCreate().EpochID
 	fleet.clock.Advance(29 * minute)
-	a.keyring.heardRequest(regionOf("somewhere"), nil)
-	a.keyring.heardRequest(regionOf(""), ids(id))
+	a.keyring.heardRequest(regionOf("somewhere"), nil, fleet.clock.Unix())
+	a.keyring.heardRequest(regionOf(""), ids(id), fleet.clock.Unix())
 	if len(a.keyring.heard) != 0 || len(a.keyring.epochs[id].regions) != 0 {
 		t.Fatalf("evidence without a region was recorded: heard %v, regions %v", a.keyring.heard, a.keyring.epochs[id].regions)
 	}
@@ -299,7 +299,7 @@ func TestEvidenceIsRecordedOnlyForHeldUnexpiredEpochs(t *testing.T) {
 	fleet, a := soloInstance(t)
 	id := a.mustCreate().EpochID
 	unknown := EpochID{0xaa}
-	a.keyring.heardRequest("europe-west4", ids(unknown, id))
+	a.keyring.heardRequest("europe-west4", ids(unknown, id), fleet.clock.Unix())
 	if _, known := a.keyring.epochs[id].regions["europe-west4"]; !known {
 		t.Fatalf("a region that lists a held epoch was not recorded")
 	}
@@ -307,7 +307,7 @@ func TestEvidenceIsRecordedOnlyForHeldUnexpiredEpochs(t *testing.T) {
 		t.Fatalf("an epoch that is not held gained an entry")
 	}
 	fleet.clock.Set(a.keyring.epochs[id].record.OpenNotAfter)
-	a.keyring.heardRequest("asia-northeast1", ids(id))
+	a.keyring.heardRequest("asia-northeast1", ids(id), fleet.clock.Unix())
 	if _, known := a.keyring.epochs[id].regions["asia-northeast1"]; known {
 		t.Fatalf("evidence was recorded for an epoch past its deadline")
 	}
@@ -317,7 +317,7 @@ func TestKnownRegionsAreBounded(t *testing.T) {
 	fleet, a := soloInstance(t)
 	id := a.mustCreate().EpochID
 	for i := range maxKnownRegions + 1 {
-		a.keyring.heardRequest(fmt.Sprintf("region-%02d", i), ids(id))
+		a.keyring.heardRequest(fmt.Sprintf("region-%02d", i), ids(id), fleet.clock.Unix())
 	}
 	if got := len(a.keyring.epochs[id].regions); got != maxKnownRegions {
 		t.Fatalf("%d regions are remembered for one epoch, want %d", got, maxKnownRegions)
@@ -337,13 +337,13 @@ func TestKnownRegionsAreBounded(t *testing.T) {
 func TestHeardRegionsAreBounded(t *testing.T) {
 	fleet, a := soloInstance(t)
 	for i := range maxHeardRegions {
-		a.keyring.heardRequest(fmt.Sprintf("region-%02d", i), nil)
+		a.keyring.heardRequest(fmt.Sprintf("region-%02d", i), nil, fleet.clock.Unix())
 	}
 	fleet.clock.Advance(10 * minute)
 	id := a.mustCreate().EpochID
 	// One region more than can be remembered, while every remembered one is
 	// still fresh.
-	a.keyring.heardRequest("one-too-many", ids(id))
+	a.keyring.heardRequest("one-too-many", ids(id), fleet.clock.Unix())
 	if len(a.keyring.heard) != maxHeardRegions || !a.keyring.unheard {
 		t.Fatalf("heard %d regions, unheard=%v; want %d and true", len(a.keyring.heard), a.keyring.unheard, maxHeardRegions)
 	}
@@ -365,7 +365,7 @@ func TestHeardRegionsAreBounded(t *testing.T) {
 	}
 
 	// Regions that have aged out make room for new ones.
-	a.keyring.heardRequest("fresh", nil)
+	a.keyring.heardRequest("fresh", nil, fleet.clock.Unix())
 	if len(a.keyring.heard) != 1 {
 		t.Fatalf("old regions were not dropped to make room: %d remembered", len(a.keyring.heard))
 	}
@@ -415,7 +415,7 @@ func TestDrainingMakesNoEpochAndStartsNoAdvertising(t *testing.T) {
 		t.Fatalf("Sign while draining: %v", err)
 	}
 	incoming := handleFor(t, recordAt(fleet.clock.Unix()-10, 0x01), seedBytes(1))
-	if outcome := a.keyring.merge([]epochHandle{incoming}, ""); len(outcome.added) != 1 {
+	if outcome := a.keyring.merge([]epochHandle{incoming}, "", fleet.clock.Unix()); len(outcome.added) != 1 {
 		t.Fatalf("import while draining: %+v", outcome)
 	}
 
@@ -554,7 +554,7 @@ func TestANewEpochIsPendingUntilEveryRegionHeardFromHoldsIt(t *testing.T) {
 	}
 	// The other region is heard again and does not list the epoch: a
 	// request built before it took the epoch would look like that.
-	a.keyring.heardRequest("asia-northeast1", nil)
+	a.keyring.heardRequest("asia-northeast1", nil, fleet.clock.Unix())
 
 	fleet.clock.Advance(10 * minute)
 	if advertises(a, id) {

@@ -53,13 +53,12 @@ func (k *Keyring) spreadLocked(epoch *heldEpoch, now int64) bool {
 
 // heardRequest records a request from another boot that passed the holder's
 // checks 1 to 6, whether or not it is then answered: a valid request was
-// seen from its sender's region now, and that region holds every epoch the
-// request lists in have. Evidence without a region is ignored.
-func (k *Keyring) heardRequest(region string, have []EpochID) {
+// seen from its sender's region at now, and that region holds every epoch
+// the request lists in have. Evidence without a region is ignored.
+func (k *Keyring) heardRequest(region string, have []EpochID, now int64) {
 	if region == "" {
 		return
 	}
-	now := k.now().Unix()
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.rememberHeardLocked(region, now)

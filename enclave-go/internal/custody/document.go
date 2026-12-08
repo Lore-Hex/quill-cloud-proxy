@@ -96,9 +96,17 @@ func BuildDocument(keyring *Keyring, lists *ListState) ([]byte, error) {
 	if keyring.lists != lists {
 		return nil, errors.New("custody: the document's keyring and list state do not belong together")
 	}
+	// Take the clock reading, list reference and held epochs in one step
+	// under the custody lock. Lock order: custody lock first, then the
+	// keyring's lock (inside publicAt).
+	lists.lockCustody()
 	at := keyring.now().Unix()
-	held := keyring.publicAt(at)
-	list := lists.latest()
+	list := lists.latestLocked()
+	var held []EpochPublic
+	if list != nil {
+		held = keyring.publicAt(at)
+	}
+	lists.unlockCustody()
 	if len(held) == 0 || list == nil {
 		return nil, ErrNothingToPublish
 	}

@@ -1341,7 +1341,15 @@ func directChatCompletionsPath(provider string) string {
 	return "/chat/completions"
 }
 
+const doublewordKimi = "moonshotai/Kimi-K3.1-Pro"
+
 func directModelID(provider, model, upstreamModel string) string {
+	if provider == "doubleword" {
+		if upstreamModel == doublewordKimi {
+			return upstreamModel
+		}
+		return ""
+	}
 	if provider == "perceptron-inc" {
 		if upstreamModel == "perceptron-mk1.5" {
 			return upstreamModel

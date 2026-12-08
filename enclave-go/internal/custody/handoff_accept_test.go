@@ -627,7 +627,7 @@ func TestAcceptUsesTheRequestAsItWasStored(t *testing.T) {
 	newer, newerBundle := d.fleet.publish(testDigest("h"), testDigest("r"))
 	d.requester.mustAccept(newer, newerBundle)
 	other := testEpoch{record: recordAt(d.fleet.clock.Unix()-10, 0x07), seed: seedBytes(7)}
-	if outcome := d.requester.keyring.merge([]epochHandle{handleFor(t, other.record, other.seed)}, ""); len(outcome.added) != 1 {
+	if outcome := d.requester.keyring.merge([]epochHandle{handleFor(t, other.record, other.seed)}, "", d.fleet.clock.Unix()); len(outcome.added) != 1 {
 		t.Fatalf("setup: %+v", outcome)
 	}
 	rebuilt, _ := d.requester.mustRequest()
