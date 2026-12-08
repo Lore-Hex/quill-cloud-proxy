@@ -442,7 +442,7 @@ class WorkflowGuardTests(unittest.TestCase):
                     and node.elts and isinstance(node.elts[0], ast.Constant) and node.elts[0].value == "gh"]
         self.assertEqual(commands, [
             ["gh", "api", "-i", "-X", "POST", "-f", "title=permission probe", "-f", "-f", "base=main"],
-            ["gh", "pr", "list", "--repo", "--state", "merged", "--limit", "1", "--json", "number"],
+            ["gh", "pr", "list", "--repo", "--base", "main", "--state", "merged", "--limit", "5", "--json", "number"],
             ["gh", "run", "list", "--repo", "--workflow", "--limit", "1", "--json", "databaseId"],
         ])
         self.assertIn('head = "bot/no-such-branch-" + os.urandom(8).hex()', body)
@@ -479,6 +479,9 @@ class WorkflowGuardTests(unittest.TestCase):
                 if command[:3] == ["gh", "pr", "list"]:
                     return subprocess.CompletedProcess(command, listing, merged, "")
                 if command[:3] == ["gh", "pr", "view"]:
+                    if command[3] == "8":  # merged past its checks
+                        return subprocess.CompletedProcess(
+                            command, 0, json.dumps({"state": "MERGED", "statusCheckRollup": []}), "")
                     self.assertEqual(command[3], "7")
                     if view_code:
                         raise subprocess.CalledProcessError(view_code, command)
@@ -500,6 +503,9 @@ class WorkflowGuardTests(unittest.TestCase):
         # A permitted token: the refusal of the head, then only reads.
         self.assertEqual([call[:3] for call in probe(api=refused_head)], [
             ["gh", "api", "-i"], ["gh", "pr", "list"], ["gh", "pr", "view"], ["gh", "run", "list"], ["gh", "run", "list"]])
+        # One pull request merged past its checks is not the token's fault.
+        self.assertEqual([call[3] for call in probe(api=refused_head, merged='[{"number": 8}, {"number": 7}]')
+                          if call[:3] == ["gh", "pr", "view"]], ["8", "7"])
         # Any other answer to the request fails and sends nothing further.
         for api in (forbidden, 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}',
                     'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"errors":[{"field":"base","code":"invalid"}]}',
@@ -512,6 +518,8 @@ class WorkflowGuardTests(unittest.TestCase):
         for answers, said in (
             ({"listing": 1}, ", ".join(trust_pr.REQUIRED_CHECKS)),
             ({"merged": "[]"}, ", ".join(trust_pr.REQUIRED_CHECKS)),
+            ({"merged": '[{"number": 8}]'}, ", ".join(trust_pr.REQUIRED_CHECKS)),
+            ({"merged": '[{"number": 8}, {"number": 7}]', "view_code": 1}, ", ".join(trust_pr.REQUIRED_CHECKS)),
             ({"view_code": 1}, ", ".join(trust_pr.REQUIRED_CHECKS)),
             ({"view": {"state": "MERGED", "statusCheckRollup": rollup[:1]}}, trust_pr.REQUIRED_CHECKS[1]),
             ({"view": {"state": "MERGED", "statusCheckRollup": []}}, ", ".join(trust_pr.REQUIRED_CHECKS)),
