@@ -8512,6 +8512,7 @@ class RegionalDeadlineTests(unittest.TestCase):
 
             def who() -> frozenset[str]:
                 ends(staying, list(read.values()) if first == "records" else [], asked)
+                self.assertEqual(written, [], "a region was written before who is staying was known")
                 return frozenset({CENTRAL, EAST})
 
             errors = [staying, central, east]
@@ -8532,6 +8533,30 @@ class RegionalDeadlineTests(unittest.TestCase):
                     (record, [ip]) for record, ip, error in (
                         (CENTRAL_REGIONAL, CENTRAL, central), (EAST_REGIONAL, EAST, east)) if error is None])
 
+    # Three regions, in their order, each with two VMs that passed their
+    # probes: one that stays, and one that is gone from there since.
+    EUROPE_REGIONAL = "api-europe-west4.quillrouter.com."
+    STAYS = {EUROPE_REGIONAL: "203.0.113.41", CENTRAL_REGIONAL: CENTRAL, EAST_REGIONAL: EAST}
+    GONE = {EUROPE_REGIONAL: "203.0.113.44", CENTRAL_REGIONAL: "203.0.113.45", EAST_REGIONAL: "203.0.113.46"}
+    PASSED = {"europe-west4": ["203.0.113.41", "203.0.113.44"], "us-central1": [CENTRAL, "203.0.113.45"],
+              "us-east4": [EAST, "203.0.113.46"]}
+
+    def gcloud(self, record: str, read: Callable[[list[str], float], subprocess.CompletedProcess],
+               changed: list[tuple[str, str, float | None]]) -> Callable[..., subprocess.CompletedProcess]:
+        """gcloud, with both VMs in each region's record; `read` answers for
+        `record`. Each change, and the time it was given, goes to `changed`."""
+        def run(argv: list[str], timeout: float | None = None, **_kwargs: object) -> subprocess.CompletedProcess:
+            if argv[3] != "list":
+                changed.append((argv[4], argv[argv.index("--rrdatas") + 1], timeout))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            name, kind = argv[argv.index("--name") + 1], argv[argv.index("--type") + 1]
+            if name == record:
+                return read(argv, timeout)
+            return subprocess.CompletedProcess(argv, 0, json.dumps([] if kind != "A" else [
+                {"name": name, "type": "A", "ttl": 60, "rrdatas": [self.STAYS[name], self.GONE[name]]}]), "")
+
+        return run
+
     def test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read(self) -> None:
         # One region's record cannot be read, first or last in the order: its
         # read fails, or (before the phase's deadline, with half a second
@@ -8539,27 +8564,15 @@ class RegionalDeadlineTests(unittest.TestCase):
         # still loses its VM that stopped, or began leaving its group, since
         # its probe; nothing is written from the record that was not read.
         self.regional()
-        europe = "api-europe-west4.quillrouter.com."
-        stays = {europe: "203.0.113.41", CENTRAL_REGIONAL: CENTRAL, EAST_REGIONAL: EAST}
-        gone = {europe: "203.0.113.44", CENTRAL_REGIONAL: "203.0.113.45", EAST_REGIONAL: "203.0.113.46"}
-        passed = {region: [stays[record], gone[record]] for region, record in (
-            ("europe-west4", europe), ("us-central1", CENTRAL_REGIONAL), ("us-east4", EAST_REGIONAL))}
-        for unread, cut in itertools.product(stays, (True, False)):
-            changed: list[tuple[str, str]] = []
+        for unread, cut in itertools.product(self.STAYS, (True, False)):
+            changed: list[tuple[str, str, float | None]] = []
 
-            def run(argv, timeout=None, **kwargs):
-                if argv[3] != "list":
-                    changed.append((argv[4], argv[argv.index("--rrdatas") + 1]))
-                    return subprocess.CompletedProcess(argv, 0, "", "")
-                record, kind = argv[argv.index("--name") + 1], argv[argv.index("--type") + 1]
-                if record == unread:
-                    return subprocess.CompletedProcess(argv, 1, "", "")
-                return subprocess.CompletedProcess(argv, 0, json.dumps([] if kind != "A" else [
-                    {"name": record, "type": "A", "ttl": 60, "rrdatas": [stays[record], gone[record]]}]), "")
+            def read(argv: list[str], _timeout: float) -> subprocess.CompletedProcess:
+                return subprocess.CompletedProcess(argv, 1, "", "")
 
             with self.subTest(unread=unread, cut=cut), \
                     mock.patch.object(reconciler.balancer, "_monotonic", return_value=1149.5), \
-                    mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=self.gcloud(unread, read, changed)), \
                     mock.patch.object(reconciler, "_check_pinned_drains"), \
                     mock.patch.object(reconciler.time, "sleep"), \
                     contextlib.redirect_stderr(io.StringIO()) as err, \
@@ -8567,12 +8580,140 @@ class RegionalDeadlineTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                         RuntimeError, "^the canonical phase reached its deadline$" if cut
                         else "^gcloud dns record-sets list failed after 3 attempts: ") as raised:
-                    reconciler.reconcile_regional(passed, True, staying=lambda: frozenset(stays.values()))
+                    reconciler.reconcile_regional(self.PASSED, True, staying=lambda: frozenset(self.STAYS.values()))
                 self.assertIs(isinstance(raised.exception, reconciler.DeadlineExceeded), cut)
-                self.assertEqual(changed, [(record, ip) for record, ip in stays.items() if record != unread])
+                self.assertEqual(changed, [(record, ip, 0.5 if cut else None)
+                                           for record, ip in self.STAYS.items() if record != unread])
                 self.assertEqual(re.findall(r"(?m)^  regional (\S+) APPLIED$", err.getvalue()),
-                                 [record for record in stays if record != unread])
+                                 [record for record in self.STAYS if record != unread])
                 self.assertIn(f"  regional {unread}: left as it is, unread: {raised.exception}\n", err.getvalue())
+
+    def test_a_regional_read_that_runs_to_the_deadline_holds_up_no_region_before_it(self) -> None:
+        # By the clock: one record's read is still running when the phase's
+        # deadline comes. The regions before it lose their VM that is gone
+        # without waiting for it; those after it, as if each were read and
+        # written in its turn, have no time left.
+        self.regional()
+        records = list(self.STAYS)
+        for hung in reversed(records):
+            changed: list[tuple[str, str, float | None]] = []
+
+            def read(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+                time.sleep(timeout)
+                raise subprocess.TimeoutExpired(argv, timeout)
+
+            deadline = reconciler.balancer._monotonic() + 2.0
+            with self.subTest(hung=hung), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=self.gcloud(hung, read, changed)), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, \
+                    reconciler._calls_until(deadline, "the canonical phase"):
+                with self.assertRaisesRegex(reconciler.DeadlineExceeded,
+                                            "^the canonical phase reached its deadline$"):
+                    reconciler.reconcile_regional(self.PASSED, True, staying=lambda: frozenset(self.STAYS.values()))
+                over = reconciler.balancer._monotonic() - deadline
+                self.assertGreaterEqual(over, 0)
+                self.assertLess(over, 5)
+                self.assertEqual([(record, ip) for record, ip, _timeout in changed],
+                                 [(record, self.STAYS[record]) for record in records[:records.index(hung)]])
+                self.assertIn(f"  regional {hung}: left as it is, unread: the canonical phase reached its deadline\n",
+                              err.getvalue())
+
+    def test_the_regions_after_a_slow_read_that_fails_are_written_in_the_time_it_leaves(self) -> None:
+        # The first record's read runs to its own timeout three times, 30 s in
+        # all: the two regions after it are written with the 70 s then left.
+        self.regional()
+        hung, *after = self.STAYS
+        now = [1100.0]
+        changed: list[tuple[str, str, float | None]] = []
+
+        def read(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+            now[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=self.gcloud(hung, read, changed)), \
+                mock.patch.object(reconciler, "_check_pinned_drains"), \
+                mock.patch.object(reconciler.time, "sleep"), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                reconciler._calls_until(1200.0, "the canonical phase"), \
+                self.assertRaisesRegex(RuntimeError, "^gcloud dns record-sets list failed after 3 attempts: "):
+            reconciler.reconcile_regional(self.PASSED, True, staying=lambda: frozenset(self.STAYS.values()))
+        self.assertEqual(changed, [(record, self.STAYS[record], 70.0) for record in after])
+
+    def test_a_regional_round_that_stops_early_begins_no_more_reads(self) -> None:
+        # With one thread for the reads, the first region's has answered, the
+        # second's is under way and the third's has not begun when the round
+        # stops: it never begins.
+        self.regional()
+        first, second, _third = self.STAYS
+        real_pool = concurrent.futures.ThreadPoolExecutor
+        real_shutdown = real_pool.shutdown
+        stops = {
+            "the drains changed": reconciler.DrainsChangedError("the drains changed"),
+            "a write failed": RuntimeError("a record could not be written"),
+            "who is staying is unknown": reconciler.StayingUnknown("who is staying could not be read"),
+            "who is staying is cut short": reconciler.DeadlineExceeded("the canonical phase reached its deadline"),
+        }
+        for case, error in stops.items():
+            under_way, left = threading.Event(), threading.Event()
+            asked: list[str] = []
+
+            def held(_zone: str, record: str) -> list[str]:
+                asked.append(record)
+                if record == second:
+                    under_way.set()
+                    self.assertTrue(left.wait(10))
+                return []
+
+            def stop(*_args: object) -> frozenset[str]:
+                self.assertTrue(under_way.wait(10))
+                raise error
+
+            def shutdown(pool, wait: bool = True, *, cancel_futures: bool = False) -> None:
+                real_shutdown(pool, False, cancel_futures=cancel_futures)
+                left.set()
+                real_shutdown(pool, wait)
+
+            writing = case in ("the drains changed", "a write failed")
+            with self.subTest(case=case), \
+                    mock.patch.object(concurrent.futures, "ThreadPoolExecutor",
+                                      side_effect=lambda max_workers, **kwargs: real_pool(1, **kwargs)), \
+                    mock.patch.object(real_pool, "shutdown", shutdown), \
+                    mock.patch.object(reconciler, "current_dns_ips", side_effect=held), \
+                    mock.patch.object(reconciler, "set_dns_ips", side_effect=stop) as write, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(type(error)) as raised:
+                    reconciler.reconcile_regional(
+                        self.PASSED, True, staying=(lambda: frozenset(self.STAYS.values())) if writing else stop)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(asked, [first, second])
+                self.assertEqual(write.call_count, 1 if writing else 0)
+
+    def test_a_regional_round_that_stops_early_waits_for_a_hung_read_until_the_deadline_at_most(self) -> None:
+        # By the clock: the drains changed before the first write, with the
+        # last region's read hung.
+        self.regional()
+        first, *_, last = self.STAYS
+        changed: list[tuple[str, str, float | None]] = []
+
+        def read(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+            time.sleep(timeout)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        moved = reconciler.DrainsChangedError("the drains changed")
+        deadline = reconciler.balancer._monotonic() + 1.0
+        with mock.patch.object(reconciler.subprocess, "run", side_effect=self.gcloud(last, read, changed)), \
+                mock.patch.object(reconciler, "_check_pinned_drains", side_effect=moved), \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                reconciler._calls_until(deadline, "the canonical phase"), \
+                self.assertRaises(reconciler.DrainsChangedError) as raised:
+            reconciler.reconcile_regional(self.PASSED, True, staying=lambda: frozenset(self.STAYS.values()))
+        self.assertIs(raised.exception, moved)
+        self.assertLess(reconciler.balancer._monotonic(), deadline + 5)
+        self.assertEqual([thread for thread in threading.enumerate() if thread.name.startswith("regional_")], [])
+        self.assertEqual(changed, [])
+        self.assertEqual(re.findall(r"(?m)^  regional (\S+) \[", err.getvalue()), [first])
 
     def test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised(self) -> None:
         self.regional()
@@ -9194,7 +9335,7 @@ class RunEndTests(unittest.TestCase):
                         time.sleep(30)
                     return 0
 
-                def finish(lease, *, succeeded: bool) -> None:
+                def released(lease, *, succeeded: bool) -> None:
                     events.append(("lease finished", succeeded))
 
                 # Sent once the run's end waits for the newer work.
@@ -9202,7 +9343,7 @@ class RunEndTests(unittest.TestCase):
                 with mock.patch.object(sys, "argv", [str(SCRIPT), "--apply"]), \
                         mock.patch.object(reconciler, "acquire_reconcile_lease",
                                           return_value=reconciler.ReconcileLease("execution-one", 7, 100.0)), \
-                        mock.patch.object(reconciler, "finish_reconcile_lease", side_effect=finish), \
+                        mock.patch.object(reconciler, "finish_reconcile_lease", side_effect=released), \
                         mock.patch.object(reconciler, "_main_unlocked", side_effect=unlocked):
                     with self.assertRaises(KeyboardInterrupt):
                         reconciler.main()

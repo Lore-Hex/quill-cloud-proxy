@@ -4264,12 +4264,13 @@ def reconcile_regional(
     and a region is published with those alone. If it raises (StayingUnknown,
     or the phase's DeadlineExceeded), no region is written.
 
-    Otherwise a region whose record could not be read is left as it is, each
-    other is written, in order, and a write that fails stops those after it.
-    A read or a write that failed is raised at the end: one that reached the
-    phase's deadline (DeadlineExceeded) before any other, StayingUnknown
-    included, and else the first. Drains that changed under the pass
-    (DrainsChangedError) stop it at once."""
+    Otherwise the regions are taken in order, each as soon as its own record
+    has been read: one whose record could not be read is left as it is, each
+    other is written, and a write that fails stops those after it. A read or a
+    write that failed is raised at the end: one that reached the phase's
+    deadline (DeadlineExceeded) before any other, StayingUnknown included, and
+    else the first. Drains that changed under the pass (DrainsChangedError)
+    stop it at once."""
     drained = drained_regions or set()
     # A pending region is published here like a serving one: same cold-CNAME
     # hold, same promotion override, same floor. Only canonical DNS differs.
@@ -4298,40 +4299,17 @@ def reconcile_regional(
             return None
         return sorted(current_dns_ips(REGIONAL_ZONE, record))
 
-    # The records are read on their own threads, each bounded as this one
-    # is, while this one reads who is staying.
     live: frozenset[str] | None = None
-    unknown: StayingUnknown | None = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(regions), thread_name_prefix="regional") as executor:
-        current = {region: executor.submit(_bounded_as_here(held), region) for region in regions}
-        if staying is not None:
-            try:
-                live = staying()
-            except StayingUnknown as exc:
-                unknown = exc
-    unread = {region: exc for region, answer in current.items() if (exc := answer.exception()) is not None}
 
-    def first_of(failed: list[BaseException]) -> BaseException:
-        """What is raised: the phase's deadline, if one reached it, else the first."""
-        return next((exc for exc in failed if isinstance(exc, DeadlineExceeded)), failed[0])
-
-    if unknown is not None:
-        raise first_of([unknown, *unread.values()])
-    # That decides what is raised and nothing else: one region's read, however
-    # it ended, keeps no other region from being written.
-    failed = list(unread.values())
-    for region in regions:
+    def publish(region: str, cur: list[str] | None) -> None:
+        """Change the region's record, which holds `cur` (held), if it has to."""
         record = regional_host(region) + "."
-        if region in unread:
-            log(f"  regional {record}: left as it is, unread: {_text(unread[region])}")
-            continue
-        cur = current[region].result()
         if cur is None:
             log(
                 f"  regional {record}: rollout drain holds cold CNAME until "
                 "the direct canary passes"
             )
-            continue
+            return
         ips = sorted(set(by_region[region]))
         if live is not None:
             left = sorted(set(ips) - live)
@@ -4340,27 +4318,58 @@ def reconcile_regional(
                     "stopped running or began leaving their group")
                 ips = sorted(set(ips) & live)
                 if not ips:
-                    continue
+                    return
         if len(ips) < MIN_HEALTHY_REGIONAL and len(ips) < len(cur):
             log(f"  regional {record}: {len(ips)} healthy < floor "
                 f"{MIN_HEALTHY_REGIONAL} and < current {len(cur)} — leaving last-good")
-            continue
+            return
         if cur == ips:
             log(f"  regional {record} already correct ({len(ips)} A)")
-            continue
+            return
         log(f"  regional {record} {cur} -> {ips}")
         if apply:
+            set_dns_ips(REGIONAL_ZONE, record, ips)
+            log(f"  regional {record} APPLIED")
+
+    # The records are read on their own threads, each bounded as this one
+    # is, while this one reads who is staying. Nothing is written before that
+    # has answered. Each region then is, in order, as soon as its own record
+    # has been read: no read after it, however long, holds it up.
+    unknown: StayingUnknown | None = None
+    unwritten: list[Exception] = []
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(regions), thread_name_prefix="regional")
+    try:
+        current = {region: executor.submit(_bounded_as_here(held), region) for region in regions}
+        if staying is not None:
             try:
-                set_dns_ips(REGIONAL_ZONE, record, ips)
+                live = staying()
+            except StayingUnknown as exc:
+                unknown = exc
+        for region in regions if unknown is None else []:
+            record = regional_host(region) + "."
+            error = current[region].exception()
+            if error is not None:
+                log(f"  regional {record}: left as it is, unread: {_text(error)}")
+                continue
+            try:
+                publish(region, current[region].result())
             except DrainsChangedError:
                 raise
             except Exception as exc:  # noqa: BLE001 - raised below
                 log(f"  regional {record}: its write failed, and stops those after it: {_text(exc)}")
-                failed.append(exc)
+                unwritten.append(exc)
                 break
-            log(f"  regional {record} APPLIED")
+    finally:
+        # However this is left, a read that has not begun never does, and one
+        # that has ends as it is bounded: in the job, by the phase's deadline.
+        executor.shutdown(wait=True, cancel_futures=True)
+    unread = [error for answer in current.values()
+              if not answer.cancelled() and (error := answer.exception()) is not None]
+    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unread, *unwritten]
     if failed:
-        raise first_of(failed)
+        # The phase's deadline, if one of them reached it, else the first.
+        # That decides what is raised, and nothing that is written.
+        raise next((exc for exc in failed if isinstance(exc, DeadlineExceeded)), failed[0])
 
 
 def log_balancer_verdict(publisher: BalancerPublisher) -> None:

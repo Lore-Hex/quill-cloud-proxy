@@ -3313,7 +3313,8 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
      f"{T_DNS}:StayingTests.test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did"),
     # What a regional round raises, and what it writes whatever that is.
     *[("a failed read of who is staying hides a regional record's deadline", R,
-       "        raise first_of([unknown, *unread.values()])\n", "        raise unknown\n",
+       "    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unread, *unwritten]\n",
+       "    failed: list[BaseException] = [unknown] if unknown is not None else [*unread, *unwritten]\n",
        gate) for gate in (
         f"{T_DNS}:RegionalDeadlineTests."
         "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised",
@@ -3321,16 +3322,34 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
         "test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline",
     )],
     ("a regional record that fails hides that who is staying could not be read", R,
-     "        raise first_of([unknown, *unread.values()])\n", "        raise first_of([*unread.values(), unknown])\n",
+     "    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unread, *unwritten]\n",
+     "    failed: list[BaseException] = [*unread, unknown] if unknown is not None else [*unread, *unwritten]\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
     ("regional names are written when who is staying could not be read", R,
-     "    if unknown is not None:\n        raise first_of([unknown, *unread.values()])\n", "",
+     "        for region in regions if unknown is None else []:\n",
+     "        for region in regions:\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
+    ("a region is written before who is staying is known", R,
+     "        if staying is not None:\n"
+     "            try:\n"
+     "                live = staying()\n",
+     "        publish(regions[0], [])\n"
+     "        if staying is not None:\n"
+     "            try:\n"
+     "                live = staying()\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
+    ("every regional record is waited for before any is written", R,
+     "        for region in regions if unknown is None else []:\n",
+     "        concurrent.futures.wait(current.values())\n"
+     "        for region in regions if unknown is None else []:\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_regional_read_that_runs_to_the_deadline_holds_up_no_region_before_it"),
     *[("a regional record's deadline waits for its turn", R,
-       "        return next((exc for exc in failed if isinstance(exc, DeadlineExceeded)), failed[0])\n",
-       "        return failed[0]\n",
+       "        raise next((exc for exc in failed if isinstance(exc, DeadlineExceeded)), failed[0])\n",
+       "        raise failed[0]\n",
        gate) for gate in (
         f"{T_DNS}:RegionalDeadlineTests."
         "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised",
@@ -3340,15 +3359,16 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
         "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised",
     )],
     ("only the first regional record's deadline is looked for", R,
-     "    unread = {region: exc for region, answer in current.items() if (exc := answer.exception()) is not None}\n",
-     "    unread = {region: exc for region, answer in current.items() if (exc := answer.exception()) is not None\n"
-     "              and (region == regions[0] or not isinstance(exc, DeadlineExceeded))}\n",
+     "    unread = [error for answer in current.values()\n"
+     "              if not answer.cancelled() and (error := answer.exception()) is not None]\n",
+     "    unread = [error for answer in list(current.values())[:1]\n"
+     "              if not answer.cancelled() and (error := answer.exception()) is not None]\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
     *[("a deadline that one regional record's read reached stops every regional write", R,
-       "    failed = list(unread.values())\n",
-       "    failed = list(unread.values())\n"
-       "    if any(isinstance(exc, DeadlineExceeded) for exc in failed):\n        raise first_of(failed)\n",
+       "        for region in regions if unknown is None else []:\n",
+       "        cut = any(isinstance(answer.exception(), DeadlineExceeded) for answer in current.values())\n"
+       "        for region in regions if unknown is None and not cut else []:\n",
        gate) for gate in (
         f"{T_DNS}:RegionalDeadlineTests."
         "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read",
@@ -3356,48 +3376,70 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
         "test_in_the_job_a_stale_address_leaves_its_region_while_anothers_read_reaches_the_deadline",
     )],
     ("a regional record that was not read stops every regional write", R,
-     "    failed = list(unread.values())\n",
-     "    failed = list(unread.values())\n    if failed:\n        raise first_of(failed)\n",
+     "        for region in regions if unknown is None else []:\n",
+     "        cut = any(answer.exception() is not None for answer in current.values())\n"
+     "        for region in regions if unknown is None and not cut else []:\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
-    ("a regional record that was not read stops the writes after it", R,
-     "unread: {_text(unread[region])}\")\n            continue\n",
-     "unread: {_text(unread[region])}\")\n            break\n",
-     f"{T_DNS}:RegionalDeadlineTests."
-     "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
+    *[("a regional record that was not read stops the writes after it", R,
+       "                log(f\"  regional {record}: left as it is, unread: {_text(error)}\")\n"
+       "                continue\n",
+       "                log(f\"  regional {record}: left as it is, unread: {_text(error)}\")\n"
+       "                break\n",
+       gate) for gate in (
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read",
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_the_regions_after_a_slow_read_that_fails_are_written_in_the_time_it_leaves",
+    )],
     ("a regional record that was not read is written as if it held nothing", R,
-     "unread: {_text(unread[region])}\")\n            continue\n        cur = current[region].result()\n",
-     "unread: {_text(unread[region])}\")\n"
-     "        cur = [] if region in unread else current[region].result()\n",
+     "                log(f\"  regional {record}: left as it is, unread: {_text(error)}\")\n"
+     "                continue\n"
+     "            try:\n"
+     "                publish(region, current[region].result())\n",
+     "                log(f\"  regional {record}: left as it is, unread: {_text(error)}\")\n"
+     "            try:\n"
+     "                publish(region, [] if error is not None else current[region].result())\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
     ("a regional record that was not read fails no pass", R,
-     "    failed = list(unread.values())\n", "    failed: list[BaseException] = []\n",
+     "    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unread, *unwritten]\n",
+     "    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unwritten]\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
     ("a regional record that was not read is not said", R,
-     "            log(f\"  regional {record}: left as it is, unread: {_text(unread[region])}\")\n", "",
+     "                log(f\"  regional {record}: left as it is, unread: {_text(error)}\")\n"
+     "                continue\n",
+     "                continue\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
     ("a regional write that fails stops none after it", R,
-     "                failed.append(exc)\n                break\n", "                failed.append(exc)\n                continue\n",
+     "                unwritten.append(exc)\n"
+     "                break\n",
+     "                unwritten.append(exc)\n"
+     "                continue\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
     ("a regional write that fails fails no pass", R,
-     "                failed.append(exc)\n                break\n", "                break\n",
+     "                unwritten.append(exc)\n"
+     "                break\n",
+     "                break\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
     ("a regional write that fails comes before a record that was not read", R,
-     "                failed.append(exc)\n                break\n",
-     "                failed.insert(0, exc)\n                break\n",
+     "    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unread, *unwritten]\n",
+     "    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unwritten, *unread]\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
     ("a regional write that fails beside a deadline is not said", R,
-     "                log(f\"  regional {record}: its write failed, and stops those after it: {_text(exc)}\")\n", "",
+     "                log(f\"  regional {record}: its write failed, and stops those after it: {_text(exc)}\")\n",
+     "",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
     ("drains that changed before a regional write are a write that failed", R,
-     "            except DrainsChangedError:\n                raise\n            except Exception as exc:  # noqa: BLE001 - raised below\n",
+     "            except DrainsChangedError:\n"
+     "                raise\n"
+     "            except Exception as exc:  # noqa: BLE001 - raised below\n",
      "            except Exception as exc:  # noqa: BLE001 - raised below\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),

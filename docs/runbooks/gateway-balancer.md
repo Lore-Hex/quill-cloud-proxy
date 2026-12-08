@@ -1008,8 +1008,9 @@ a verifying pass changed, is refused rather than trusted.
   and exits 1, with no `[FAIL]` line, unless a read beside that one reached the
   phase's deadline, which has its own. A regional record whose own read fails,
   or reaches that deadline, keeps what it holds (`regional <name>: left as it
-  is, unread: ...`): every other region is still written, until a write fails,
-  and the pass then fails as that read or write did.
+  is, unread: ...`). The regions are written in order: those before it without
+  waiting for it, those after it in the time it leaves, until a write fails.
+  The pass then fails as that read or write did.
   Any other pass, for the same reason as above, does not fail: then, or after
   10 s (`STAYING_READ_SECONDS`) without every answer, it logs `not using the
   ... probes started ahead, probing now`, probes the instances it began with
