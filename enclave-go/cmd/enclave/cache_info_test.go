@@ -221,6 +221,14 @@ func TestAnnotateCacheFailsClosed(t *testing.T) {
 		})
 	}
 	annotateCache(nil, reported, public, request, true) // no usage object: none is made
+	// One count in a stream's frame is enough, whichever it is.
+	for _, count := range []string{"input_tokens", "output_tokens"} {
+		fields := map[string]any{count: 5}
+		annotateTerminalCache(adapter.StreamTerminal{UsageFields: fields, Result: adapter.StreamResult{Usage: reported}}, public, request, "responses")
+		if fields["cache"] == nil {
+			t.Fatalf("no usage.cache beside %s", count)
+		}
+	}
 	for _, tc := range []struct {
 		name          string
 		usage         map[string]any
