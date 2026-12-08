@@ -71,7 +71,12 @@ type Service struct {
 	nativeProviders       map[string]NativeProvider
 	nativeSubmitProviders map[string]struct{}
 	auction               *AuctionOptions
+	auctionWorker         *auctionWorkerState
 	auctionSleep          func(context.Context, time.Duration) error
+	auctionLeaseWait      func(context.Context, time.Duration) error
+	auctionRenewWait      func(context.Context, time.Duration) error
+	auctionOnGrantLost    func(string)
+	auctionItemContext    func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	workerID              string
 	concurrency           int
 	jobWorkers            int
@@ -234,12 +239,14 @@ func New(options Options) (*Service, error) {
 		}
 	}
 	var auction *AuctionOptions
+	var auctionWorker *auctionWorkerState
 	if options.Auction != nil {
-		if options.Auction.Orders == nil {
-			return nil, fmt.Errorf("batch service: auction orders client is required")
+		normalized, err := normalizeAuctionOptions(options.Auction)
+		if err != nil {
+			return nil, err
 		}
-		copied := *options.Auction
-		auction = &copied
+		auction = normalized
+		auctionWorker = newAuctionWorkerState(options.JobWorkers)
 	}
 	return &Service{
 		store:                 options.Store,
@@ -250,7 +257,11 @@ func New(options Options) (*Service, error) {
 		nativeProviders:       nativeProviders,
 		nativeSubmitProviders: nativeSubmitProviders,
 		auction:               auction,
+		auctionWorker:         auctionWorker,
 		auctionSleep:          auctionSleepDefault,
+		auctionLeaseWait:      auctionSleepDefault,
+		auctionRenewWait:      auctionSleepDefault,
+		auctionItemContext:    context.WithTimeout,
 		workerID:              options.WorkerID,
 		concurrency:           options.Concurrency,
 		jobWorkers:            options.JobWorkers,
@@ -264,6 +275,9 @@ func New(options Options) (*Service, error) {
 
 func (s *Service) Start(ctx context.Context) {
 	go s.workerLoop(ctx)
+	if s.auction != nil {
+		go s.auctionWorkerLoop(ctx)
+	}
 }
 
 func (s *Service) Create(ctx context.Context, bearer string, raw []byte) (*Batch, *APIError) {

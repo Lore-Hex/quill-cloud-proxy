@@ -196,3 +196,157 @@ Before rolling an image:
 If storage, KMS, attestation identity, authorization, or settlement is
 unavailable, batch requests fail closed. They never fall back to a non-attested
 worker or plaintext persistence.
+
+## Pool batches
+
+Pool batches let a buyer submit a batch against a model grade with a price limit
+and a deadline so confidential capacity offered through the control-plane auction
+can execute requests in aggregate grants. The feature is gated behind the
+compiled constant `auctionGrantsEnabled` in `cmd/enclave/auction_config.go`
+(default `false`).
+
+### Request shape
+
+A Pool batch uses `POST /api/beta/batches` with an optional `pool` object after
+`model` and before `requests`:
+
+- `endpoint`: `/v1/chat/completions`, `/v1/responses`, or `/v1/messages`
+  (`/v1/embeddings` is not supported).
+- `model`: a grade name (`advanced`, `professional`, or `efficient`), either
+  bare or prefixed with `trustedrouter/` (for example `trustedrouter/professional`).
+- `pool`:
+  - `max_price` (required): percentage string with up to two decimal places in
+    `[0.01%, 10000%]`, converted to integer basis points.
+  - `finish_within` (required): positive integer followed by `s`, `m`, `h`, or
+    `d`, in `[60s, 28d]`.
+  - `on_deadline` (optional, default `"spot"`): `"spot"` or `"cancel"`.
+  - `min_privacy` (optional, default `"confidential"`): `"confidential"` or
+    `"open"`.
+
+### Per-request rules
+
+Every item in `requests` is validated at submission:
+
+- top-level keys must match `[a-z0-9_]+`;
+- forbidden top-level keys are rejected (`provider`, `models`, `plugins`,
+  `web_search_options`, `audio`, `deidentify`, `previous_response_id`,
+  `conversation`, `prompt`);
+- `stream` is rejected, `n` must be `1` if set, and `modalities` must be
+  `["text"]` if set;
+- `tools` entries must be objects with `type: "function"` (or `"custom"` on
+  `/v1/messages`);
+- inputs must be text-only (media content types and media keys are rejected);
+- output token cap fields are checked per endpoint (`max_tokens`,
+  `max_completion_tokens`, `max_output_tokens` on `/v1/chat/completions`;
+  `max_tokens`, `max_output_tokens` on `/v1/responses`; `max_tokens` on
+  `/v1/messages`), must agree if more than one is set, and default to `4096` if
+  omitted;
+- each request registers a `[input_bytes, max_output_tokens]` bound with the
+  control plane.
+
+### Statuses and reads
+
+Buyers read Pool batches through `GET /api/beta/batches/{id}` (`batch_pool_<32 hex>`).
+Observable statuses are `validating` (while registration is not yet confirmed),
+`in_progress`, `finalizing`, `completed`, and `expired`. Responses include the
+`pool` block (`max_price`, `finish_within`, `on_deadline`, `min_privacy`,
+`order_id`). Completed and expired batches serve inline results in request order
+from per-item checkpoints; results name the model and omit provider identity
+unless the grant allows revealing it.
+
+### Storage prefix
+
+Pool batches are isolated under their own object-storage prefixes so ordinary
+batch workers never inspect them:
+
+- active jobs: `trustedrouter-batches/v1/auction/active/<batch_id>.json`
+- terminal jobs: `trustedrouter-batches/v1/auction/jobs/<batch_id>.json`
+- encrypted artifacts: `trustedrouter-batches/v1/auction/artifacts/<batch_id>/`
+  (`input.enc`, `items/<index>.enc`, `states/<index>.enc`, and sealed grant
+  records `grants/<grant_id>.enc`).
+
+### Worker execution
+
+When enabled, a dedicated worker goroutine polls the control plane's
+`orders/ready` endpoint (up to 500 orders per page, 20 pages per tick). Any
+error enters a quiet state that polls once every 60 seconds with no store calls
+or per-poll log lines. On success, the tick dispatches work without waiting for
+running batches: ready orders, deadline jobs, and registering sweeps run in a
+bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
+worker per batch at a time; excess work is skipped when the pool is full and
+re-polled on later ticks), and loop shutdown waits for running work to stop
+through its context. Each batch runs under a generation-guarded job lease with
+heartbeats:
+
+1. Resume durable grant records: settle `closing` records first using their
+   recorded numbers, then renew `open` records (continuing on success or closing
+   and settling on a final refusal: `400`, `404`, `409`, `410`, or `422` with
+   an error type).
+2. Loop `grants/claim` (`gateway_id = "pool:" + batch_id`, limit 100, lease
+   600 s). Each claimed grant is written create-only to sealed storage before
+   any request runs under it, and lease renewal starts immediately for every
+   recorded grant in the claim (stopping when that grant closes). Its
+   `(provider, model)` pair must resolve in the compiled confidential route
+   list (`ConfidentialAuctionRoute`), regardless of `min_privacy`. Unroutable
+   grants run nothing and settle with zero delivered.
+3. Pending items run up to `Concurrency` at a time through `ExecuteGranted` with
+   zero per-item control-plane authorize, settle, or refund calls. Each item
+   gets a 9-minute per-item time limit.
+   - Settled outcomes checkpoint the result and cap reported prompt, cache-read,
+     and output tokens against the item's registered bound.
+   - Gateway `400`/`413`/`415`/`422` refusals (`ProviderAttempts == 0`,
+     regardless of `outcome.Failed`), provider `400`/`413`/`415`/`422` refusals
+     (`ProviderFailed`), and interrupted items (`ProviderInterrupted`) that
+     began answering before the 9-minute item deadline become final error
+     checkpoints counted as delivered with zero tokens (the timeout error uses
+     `type: "timeout_error"`, `code: "pool_request_timeout"`, and discards
+     partial output).
+   - Unanswered item-deadline interruptions (`ProviderInterrupted`) and other
+     provider failures (`ProviderFailed`) leave the item pending, report
+     `grants/overload` once without retry (with `ProviderRawStatus` or `504`
+     when `0`, and no detail; non-`AuctionUnavailable` report errors log one
+     warning line with batch id, grant id, and reported status), and stop
+     starting further items under that grant while in-flight items finish.
+   - Other outcomes (gateway stops, non-client `ProviderAttempts == 0` answers,
+     or interruptions without an item deadline) leave the item pending, report
+     nothing, and stop the grant.
+4. Closing a grant sums durable item checkpoints carrying that grant ID, writes
+   the exact settle numbers into the sealed grant record in state `closing`
+   before calling `grants/settle`, and transitions the record to `settled` (or
+   `refused` only on a final refusal: `400`, `404`, `409`, `410`, or `422` with
+   an error type; all other answers, including typed `401`/`403`/`408`/`429`,
+   keep the `closing` record for retry). While held, grants renew every 200
+   seconds; a final refusal ends that grant at once (waiting grants lost before
+   their turn are not run), while transient renew failures retry every 30
+   seconds and give up 30 seconds before the end of the lease last obtained.
+5. Once no items are pending and no grant record is `open` or `closing`, the
+   worker writes the terminal job (`completed`) with batch token totals equal
+   to the capped settled token counts for granted items (while each item's own
+   result keeps what the provider reported) plus spot fallback usage, and
+   `CostMicrodollars` equal to settled grant charges plus any fallback item
+   costs, then deletes the active job.
+
+### Scan, deadline, spot fallback, and cancel choice
+
+In the live state, at most once every 60 seconds, the worker scans the auction
+active prefix:
+
+- Jobs stuck in `"registering"` older than the 5-minute sweep grace are
+  canceled, checked with `orders/status`, and deleted (active job and sealed
+  input) once confirmed `canceled`, `expired`, `rejected`, or `404` with an
+  error type. Grants are never claimed for `"registering"` jobs.
+- Registered jobs at or past `ExpiresAt` settle/resume existing grants, check
+  `orders/status` (deferring with retry delay if the order is still
+  `pending_new`, `new`, or `partially_filled`), drain remaining offered grants
+  once, and then handle any remaining pending items:
+  - If the order status is `canceled` or `rejected`, or `on_deadline` is
+    `"cancel"`, nothing more runs and the batch ends with status `expired`
+    (serving only already-finished items).
+  - Otherwise (`on_deadline` is `"spot"`), every pending item runs once through
+    the ordinary batch executor with idempotency key
+    `tr-batch:<batch_id>:<index>`, `model` rewritten to `trustedrouter/<grade>`,
+    and `provider: {"min_privacy": "confidential"}` added when `min_privacy` is
+    `"confidential"` (omitted when `min_privacy` is `"open"`). Already-finished
+    items are never re-run. The batch ends with status `completed`.
+- After a deadline batch finishes, the worker sends one best-effort
+  `orders/cancel` to release any remaining hold.

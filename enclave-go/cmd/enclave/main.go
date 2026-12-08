@@ -354,9 +354,21 @@ func main() {
 				// Keep the authorizer available even when native submission is
 				// disabled so a restarted worker can refund durable in-flight holds.
 				nativeAuthorizer := &batchNativeAuthorizer{gateway: trGateway}
+				batchExecutor := &batchEnclaveExecutor{
+					registry:   registry,
+					backend:    br,
+					deviceBlob: deviceBlob,
+					gateway:    trGateway,
+					byok:       byokSecrets,
+				}
 				var auctionOptions *batchapi.AuctionOptions
 				if auctionGrantsEnabled {
-					auctionOptions = &batchapi.AuctionOptions{Orders: trGateway}
+					auctionOptions = &batchapi.AuctionOptions{
+						Orders:   trGateway,
+						Grants:   trGateway,
+						Executor: batchExecutor,
+						Route:    trustedrouter.ConfidentialAuctionRoute,
+					}
 				}
 				batchGateway, err = batchapi.New(batchapi.Options{
 					Store:                 batchapi.NewGCSStoreWithTokenSource(batchConfig.Bucket, identity),
@@ -366,13 +378,7 @@ func main() {
 					NativeProviders:       nativeProviders,
 					NativeSubmitProviders: nativeBatchSubmitProviders(nativeBatchSubmitAllowlist),
 					Auction:               auctionOptions,
-					Executor: &batchEnclaveExecutor{
-						registry:   registry,
-						backend:    br,
-						deviceBlob: deviceBlob,
-						gateway:    trGateway,
-						byok:       byokSecrets,
-					},
+					Executor:              batchExecutor,
 					Logf: func(format string, args ...any) {
 						fmt.Fprintf(os.Stderr, format+"\n", args...)
 					},

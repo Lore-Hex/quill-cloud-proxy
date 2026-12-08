@@ -182,6 +182,37 @@ func (f *fakeAuctionOrders) totalCalls() int {
 	return len(f.registerReqs) + len(f.statusReqs) + len(f.cancelReqs)
 }
 
+type unusedAuctionGrants struct{}
+
+func (unusedAuctionGrants) AuctionOrdersReady(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+	return nil, errors.New("auction grants client must not run")
+}
+func (unusedAuctionGrants) AuctionGrantsClaim(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+	return nil, errors.New("auction grants client must not run")
+}
+func (unusedAuctionGrants) AuctionGrantRenew(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+	return nil, errors.New("auction grants client must not run")
+}
+func (unusedAuctionGrants) AuctionGrantSettle(context.Context, trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+	return nil, errors.New("auction grants client must not run")
+}
+func (unusedAuctionGrants) AuctionGrantOverload(context.Context, trustedrouter.AuctionGrantOverloadRequest) (*trustedrouter.AuctionGrantOverloadResult, error) {
+	return nil, errors.New("auction grants client must not run")
+}
+
+type unusedAuctionGrantExecutor struct{}
+
+func (unusedAuctionGrantExecutor) ExecuteGranted(
+	context.Context,
+	string,
+	string,
+	[]byte,
+	string,
+	trustedrouter.AuctionGrant,
+) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+	return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, errors.New("granted executor must not run")
+}
+
 func newTestAuctionService(
 	t *testing.T,
 	store ObjectStore,
@@ -192,7 +223,12 @@ func newTestAuctionService(
 	t.Helper()
 	var auction *AuctionOptions
 	if orders != nil {
-		auction = &AuctionOptions{Orders: orders}
+		auction = &AuctionOptions{
+			Orders:   orders,
+			Grants:   unusedAuctionGrants{},
+			Executor: unusedAuctionGrantExecutor{},
+			Route:    trustedrouter.ConfidentialAuctionRoute,
+		}
 	}
 	svc, err := New(Options{
 		Store:         store,

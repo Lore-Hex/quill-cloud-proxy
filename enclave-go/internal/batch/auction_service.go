@@ -23,6 +23,15 @@ const (
 
 	auctionPendingMaxPolls     = 5
 	auctionPendingPollInterval = time.Second
+
+	defaultAuctionLivePollInterval   = 15 * time.Second
+	defaultAuctionQuietPollInterval  = 60 * time.Second
+	defaultAuctionScanInterval       = 60 * time.Second
+	defaultAuctionItemTimeout        = 9 * time.Minute
+	defaultAuctionGrantLeaseSeconds  = 600
+	defaultAuctionGrantRenewInterval = 200 * time.Second
+	defaultAuctionSweepGrace         = 5 * time.Minute
+	defaultAuctionRetryDelay         = 30 * time.Second
 )
 
 // AuctionOrderClient is the control-plane surface used to register, inspect,
@@ -33,10 +42,79 @@ type AuctionOrderClient interface {
 	AuctionOrderCancel(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error)
 }
 
+// AuctionGrantClient is the control-plane surface used by the Pool batch worker
+// to poll ready orders and claim, renew, settle, and report overload on grants.
+// *trustedrouter.Client satisfies this interface.
+type AuctionGrantClient interface {
+	AuctionOrdersReady(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error)
+	AuctionGrantsClaim(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error)
+	AuctionGrantRenew(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error)
+	AuctionGrantSettle(context.Context, trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error)
+	AuctionGrantOverload(context.Context, trustedrouter.AuctionGrantOverloadRequest) (*trustedrouter.AuctionGrantOverloadResult, error)
+}
+
+// AuctionGrantExecutor runs one Pool batch item under a pre-matched
+// confidential grant with zero per-item control-plane calls.
+type AuctionGrantExecutor interface {
+	ExecuteGranted(
+		ctx context.Context,
+		apiKeyLookupHash string,
+		endpoint string,
+		body []byte,
+		idempotencyKey string,
+		grant trustedrouter.AuctionGrant,
+	) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error)
+}
+
 // AuctionOptions enables Pool batches on a batch Service. A nil pointer on
 // Options keeps Pool batches disabled.
 type AuctionOptions struct {
-	Orders AuctionOrderClient
+	Orders   AuctionOrderClient
+	Grants   AuctionGrantClient
+	Executor AuctionGrantExecutor
+	Route    func(provider, model string) (upstreamModel string, ok bool)
+
+	// Timing overrides (zero selects the production default).
+	LivePollInterval   time.Duration
+	QuietPollInterval  time.Duration
+	ScanInterval       time.Duration
+	ItemTimeout        time.Duration
+	GrantLeaseSeconds  int
+	GrantRenewInterval time.Duration
+	SweepGrace         time.Duration
+	RetryDelay         time.Duration
+}
+
+func normalizeAuctionOptions(opts *AuctionOptions) (*AuctionOptions, error) {
+	if opts.Orders == nil || opts.Grants == nil || opts.Executor == nil || opts.Route == nil {
+		return nil, fmt.Errorf("batch service: auction orders, grants, executor, and route are required")
+	}
+	copied := *opts
+	if copied.LivePollInterval <= 0 {
+		copied.LivePollInterval = defaultAuctionLivePollInterval
+	}
+	if copied.QuietPollInterval <= 0 {
+		copied.QuietPollInterval = defaultAuctionQuietPollInterval
+	}
+	if copied.ScanInterval <= 0 {
+		copied.ScanInterval = defaultAuctionScanInterval
+	}
+	if copied.ItemTimeout <= 0 {
+		copied.ItemTimeout = defaultAuctionItemTimeout
+	}
+	if copied.GrantLeaseSeconds <= 0 {
+		copied.GrantLeaseSeconds = defaultAuctionGrantLeaseSeconds
+	}
+	if copied.GrantRenewInterval <= 0 {
+		copied.GrantRenewInterval = defaultAuctionGrantRenewInterval
+	}
+	if copied.SweepGrace <= 0 {
+		copied.SweepGrace = defaultAuctionSweepGrace
+	}
+	if copied.RetryDelay <= 0 {
+		copied.RetryDelay = defaultAuctionRetryDelay
+	}
+	return &copied, nil
 }
 
 type auctionEncryptedPayload struct {
@@ -192,6 +270,11 @@ func validAuctionBatchID(id string) bool {
 	return err == nil
 }
 
+// auctionOrderIDForBatch derives the control-plane order id from the batch id.
+// Each batch id carries 32 random hex digits generated once per batch via
+// crypto/rand, so an order id is never reused across batches (including after
+// a control-plane database restore) and stays identical when the stored job is
+// read back.
 func auctionOrderIDForBatch(id string) string {
 	return "pool_" + strings.TrimPrefix(id, "batch_pool_")
 }
@@ -207,6 +290,12 @@ func auctionItemStateName(id string, index int) string {
 	return fmt.Sprintf("%s%s/states/%08d.enc", auctionArtifactPrefix, id, index)
 }
 func auctionItemResultPrefix(id string) string { return auctionArtifactPrefix + id + "/items/" }
+func auctionGrantPrefix(id string) string      { return auctionArtifactPrefix + id + "/grants/" }
+func auctionGrantRecordName(id, grantID string) string {
+	return auctionArtifactPrefix + id + "/grants/" + grantID + ".enc"
+}
+func auctionGrantKind(grantID string) string { return "grant:" + grantID }
+func auctionGatewayID(batchID string) string { return "pool:" + batchID }
 
 func auctionSleepDefault(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)

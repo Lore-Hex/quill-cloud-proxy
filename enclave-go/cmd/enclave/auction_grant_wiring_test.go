@@ -117,21 +117,25 @@ func forEachAuctionSourceFile(t *testing.T, visit func(relative string, parsed *
 }
 
 // With the measured switch off, the binary behaves as it did before auction
-// grants existed only if no request context can carry a grant. This test pins
-// how a context comes to carry one: the context key is written in one place
-// (WithAuctionGrant), WithAuctionGrant is called in one place
-// (ExecuteGranted), and nothing outside test files calls ExecuteGranted. The
-// change that adds a caller has to change this test, and with it has to show
-// that the caller runs only when auctionGrantsEnabled is true.
-func TestAuctionGrantHasNoProductionCaller(t *testing.T) {
+// grants existed only if no request context can come to carry a grant. This
+// test pins the full chain: the context key is written in one place
+// (WithAuctionGrant), WithAuctionGrant is called in one place (ExecuteGranted),
+// ExecuteGranted is declared on the enclave executor and the batch worker
+// interface, and there is exactly one non-test call to a method named
+// ExecuteGranted: invokeAuctionGrantedItem in internal/batch/auction_worker.go.
+func TestAuctionGrantProductionCallerIsPinned(t *testing.T) {
 	const (
-		grantFile    = "internal/trustedrouter/auction_grant.go"
-		executorFile = "cmd/enclave/batch_executor.go"
+		grantFile        = "internal/trustedrouter/auction_grant.go"
+		executorFile     = "cmd/enclave/batch_executor.go"
+		batchServiceFile = "internal/batch/auction_service.go"
+		batchWorkerFile  = "internal/batch/auction_worker.go"
 	)
 	want := []auctionGrantReference{
-		// The executor method: its declaration only. No call, no method
-		// value, no interface that names it.
+		// The executor method declaration, the worker interface method, and the
+		// single non-test call in the Pool worker.
 		{name: "ExecuteGranted", file: executorFile, function: "ExecuteGranted"},
+		{name: "ExecuteGranted", file: batchServiceFile, function: "package level"},
+		{name: "ExecuteGranted", file: batchWorkerFile, function: "invokeAuctionGrantedItem"},
 		// The constructor: its declaration and the executor's one call.
 		{name: "WithAuctionGrant", file: executorFile, function: "ExecuteGranted"},
 		{name: "WithAuctionGrant", file: grantFile, function: "WithAuctionGrant"},
@@ -141,6 +145,118 @@ func TestAuctionGrantHasNoProductionCaller(t *testing.T) {
 		{name: "auctionGrantRunContextKey", file: grantFile, function: "package level"},
 	}
 	requireAuctionGrantReferences(t, want, "ExecuteGranted", "WithAuctionGrant", "auctionGrantRunContextKey")
+
+	// Also pin explicitly every non-test call expression targeting a method
+	// named ExecuteGranted.
+	var calls []string
+	forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
+		for _, declaration := range parsed.Decls {
+			function := "package level"
+			if decl, ok := declaration.(*ast.FuncDecl); ok {
+				function = decl.Name.Name
+			}
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fun := call.Fun.(type) {
+				case *ast.SelectorExpr:
+					if fun.Sel.Name == "ExecuteGranted" {
+						calls = append(calls, relative+" ("+function+")")
+					}
+				case *ast.Ident:
+					if fun.Name == "ExecuteGranted" {
+						calls = append(calls, relative+" ("+function+")")
+					}
+				}
+				return true
+			})
+		}
+	})
+	sort.Strings(calls)
+	wantCalls := []string{batchWorkerFile + " (invokeAuctionGrantedItem)"}
+	if strings.Join(calls, "\n") != strings.Join(wantCalls, "\n") {
+		t.Fatalf("non-test calls to ExecuteGranted:\n got %v\nwant %v", calls, wantCalls)
+	}
+}
+
+// AuctionOptions activates the Pool worker and buyer routes on batch.Service.
+// Outside tests it must be constructed only inside `if auctionGrantsEnabled { ... }`
+// in main, so the measured switch alone controls whether the worker runs.
+func TestAuctionOptionsConstructedOnlyUnderMeasuredSwitchInMain(t *testing.T) {
+	const mainFile = "cmd/enclave/main.go"
+
+	var constructions []string
+	forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
+		for _, declaration := range parsed.Decls {
+			function := "package level"
+			if decl, ok := declaration.(*ast.FuncDecl); ok {
+				function = decl.Name.Name
+			}
+			var stack []ast.Node
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if node == nil {
+					stack = stack[:len(stack)-1]
+					return true
+				}
+				stack = append(stack, node)
+
+				isAuctionOptionsType := func(expr ast.Expr) bool {
+					switch typ := expr.(type) {
+					case *ast.Ident:
+						return typ.Name == "AuctionOptions"
+					case *ast.SelectorExpr:
+						return typ.Sel.Name == "AuctionOptions"
+					default:
+						return false
+					}
+				}
+
+				inMeasuredIfBody := func() bool {
+					if relative != mainFile || function != "main" {
+						return false
+					}
+					for i := len(stack) - 2; i >= 0; i-- {
+						ifStmt, ok := stack[i].(*ast.IfStmt)
+						if !ok {
+							continue
+						}
+						cond, ok := ifStmt.Cond.(*ast.Ident)
+						if !ok || cond.Name != "auctionGrantsEnabled" {
+							continue
+						}
+						if i+1 < len(stack) && stack[i+1] == ifStmt.Body {
+							return true
+						}
+					}
+					return false
+				}
+
+				switch value := node.(type) {
+				case *ast.CompositeLit:
+					if isAuctionOptionsType(value.Type) {
+						loc := relative + " (" + function + ")"
+						if inMeasuredIfBody() {
+							constructions = append(constructions, "guarded:"+loc)
+						} else {
+							constructions = append(constructions, "unguarded:"+loc)
+						}
+					}
+				case *ast.CallExpr:
+					if ident, ok := value.Fun.(*ast.Ident); ok && ident.Name == "new" && len(value.Args) == 1 && isAuctionOptionsType(value.Args[0]) {
+						constructions = append(constructions, "new:"+relative+" ("+function+")")
+					}
+				}
+				return true
+			})
+		}
+	})
+	sort.Strings(constructions)
+	want := []string{"guarded:" + mainFile + " (main)"}
+	if strings.Join(constructions, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("non-test AuctionOptions constructions:\n got %v\nwant %v", constructions, want)
+	}
 }
 
 func requireAuctionGrantReferences(t *testing.T, want []auctionGrantReference, names ...string) {
@@ -209,12 +325,18 @@ func TestAuctionGrantSwitchIsOneFalseConstantHandedToTheClientOnce(t *testing.T)
 		t.Fatal(err)
 	}
 	calls := 0
+	ifGuards := 0
 	for _, declaration := range mainSource.Decls {
 		function, ok := declaration.(*ast.FuncDecl)
 		if !ok || function.Recv != nil || function.Name.Name != "main" {
 			continue
 		}
 		ast.Inspect(function.Body, func(node ast.Node) bool {
+			if ifStmt, ok := node.(*ast.IfStmt); ok {
+				if cond, ok := ifStmt.Cond.(*ast.Ident); ok && cond.Name == "auctionGrantsEnabled" {
+					ifGuards++
+				}
+			}
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -236,6 +358,9 @@ func TestAuctionGrantSwitchIsOneFalseConstantHandedToTheClientOnce(t *testing.T)
 	}
 	if calls != 1 {
 		t.Fatalf("main calls ConfigureAuctionGrants %d times, want once", calls)
+	}
+	if ifGuards != 1 {
+		t.Fatalf("main guards batch AuctionOptions with `if auctionGrantsEnabled` %d times, want once", ifGuards)
 	}
 }
 
