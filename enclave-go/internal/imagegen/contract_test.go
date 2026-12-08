@@ -30,6 +30,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"black-forest-labs/flux-2-klein-9b",
 		"black-forest-labs/flux-2-max",
 		"black-forest-labs/flux-2-pro",
+		"black-forest-labs/flux-3-image-klein",
 		"black-forest-labs/flux.1-schnell",
 		"decart/lucy-image-2",
 		"fal/flux-1-schnell",
@@ -369,7 +370,7 @@ func TestBFLUsesProviderReturnedRegionalPollingURL(t *testing.T) {
 }
 
 func TestBFLPollingBacksOffAcrossTransientStatus(t *testing.T) {
-	resolved, err := Parse([]byte(`{"model":"black-forest-labs/flux-2-klein-4b","prompt":"cat"}`))
+	resolved, err := Parse([]byte(`{"model":"black-forest-labs/flux-3-image-klein","prompt":"blue square"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,12 +382,19 @@ func TestBFLPollingBacksOffAcrossTransientStatus(t *testing.T) {
 		}
 		switch requests {
 		case 1:
+			if req.Method != http.MethodPost || req.URL.String() != "https://api.bfl.ai/v1/flux-3-image-klein" {
+				t.Fatal("wrong submit method or native route")
+			}
 			return response(200, []byte(`{"id":"job-one","polling_url":"https://api.bfl.ai/v1/get_result?id=job-one"}`))
 		case 2:
 			return response(http.StatusTooManyRequests, []byte(`{"message":"slow down"}`))
 		case 3:
-			return response(200, []byte(`{"status":"Ready","result":{"sample":"https://delivery.bfl.ai/generated/job-one.jpg"}}`))
+			return response(200, []byte(`{"status":"Reasoning"}`))
 		case 4:
+			return response(200, []byte(`{"status":"Generating"}`))
+		case 5:
+			return response(200, []byte(`{"status":"Ready","result":{"sample":"https://delivery.bfl.ai/generated/job-one.jpg"}}`))
+		case 6:
 			return response(200, testJPEGBytes(t, 1024, 1024))
 		default:
 			t.Fatalf("unexpected request %d: %s", requests, req.URL)
@@ -399,7 +407,7 @@ func TestBFLPollingBacksOffAcrossTransientStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if requests != 4 || len(result.Images) != 1 {
+	if requests != 6 || len(result.Images) != 1 {
 		t.Fatalf("requests=%d result=%#v", requests, result)
 	}
 }

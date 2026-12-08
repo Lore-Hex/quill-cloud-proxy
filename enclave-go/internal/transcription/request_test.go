@@ -121,6 +121,15 @@ func TestRejectInvalidRequests(t *testing.T) {
 	}
 }
 
+func TestDeepInfraTranscriptionRejectsUnverifiedOptions(t *testing.T) {
+	for _, field := range []string{`"language":"en"`, `"prompt":"Paris"`, `"temperature":0`, `"response_format":"verbose_json"`, `"diarize":true`, `"keyterms":["Paris"]`} {
+		raw := []byte(`{"model":"qwen/qwen3-asr-1.7b","input_audio":{"data":"UklGRg==","format":"wav"},` + field + `}`)
+		if _, err := Parse(raw, "application/json"); err == nil {
+			t.Fatalf("accepted unsupported option: %s", field)
+		}
+	}
+}
+
 func TestVoxtralTranscribe3BatchRegistry(t *testing.T) {
 	for _, native := range []string{"voxtral-mini-transcribe-3", "voxtral-small-transcribe-3"} {
 		spec, ok := Models["mistralai/"+native]

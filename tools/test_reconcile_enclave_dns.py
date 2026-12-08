@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -15,14 +16,18 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 from unittest import mock
 
-from cloud_dns_records import listed_record_ips, record_ips
+from cloud_dns_records import listed_record, listed_record_ips, record_ips
 import dns_geo_health
+from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_geo,
+                               cloud_dns_listings, drain_payloads, leaks, value_shapes)
 
 
 def setUpModule() -> None:
@@ -40,11 +45,30 @@ def setUpModule() -> None:
                   mock.patch.object(reconciler, "reconcile_trusted"),
                   mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", False),
                   mock.patch.object(subprocess, "run", side_effect=offline_run),
-                  mock.patch.object(socket.socket, "connect", side_effect=AssertionError("unmocked network")),
                   # Every run reads it first, in every setting (read_balancer_address).
                   mock.patch.object(reconciler.balancer, "address", return_value=BALANCER_ADDRESS)):
         patch.start()
         unittest.addModuleCleanup(patch.stop)
+    for patch in (mock.patch.object(socket.socket, "connect", side_effect=AssertionError("unmocked network")),
+                  mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("unmocked network"))):
+        # A worker thread that outlives its test's mocks fails no test of its
+        # own with that: the module does, at its end.
+        unittest.addModuleCleanup(patch.start().assert_not_called)
+        unittest.addModuleCleanup(patch.stop)
+
+
+@contextlib.contextmanager
+def worker_joined(name: str):
+    """Wait, on the way out, for the worker threads called `name` that the
+    reconciler left behind. Enter it inside the mocks such a worker uses, so
+    that none is taken away under it: it would go on with the real thing."""
+    try:
+        yield
+    finally:
+        for thread in threading.enumerate():
+            if thread.name == name:
+                thread.join(10)
+                assert not thread.is_alive(), f"{name} is still running"
 
 
 def balancer_address_unread() -> contextlib.ExitStack:
@@ -64,6 +88,12 @@ def tearDownModule() -> None:
 
 
 SCRIPT = Path(__file__).with_name("reconcile-enclave-dns.py")
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too, and writes no bytecode where none is to be written
+# (check_fresh_environments). Empty outside a run that asks for neither.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 SPEC = importlib.util.spec_from_file_location("reconcile_enclave_dns", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 reconciler = importlib.util.module_from_spec(SPEC)
@@ -100,8 +130,12 @@ class GcloudReadTests(unittest.TestCase):
         )
         sleep.assert_called_once_with(0.5)
 
-    def test_persistent_failure_surfaces_the_last_gcloud_error(self) -> None:
-        failed = mock.Mock(returncode=1, stdout="", stderr="backend unavailable")
+    def test_persistent_failure_names_its_exit_status_never_what_gcloud_said(self) -> None:
+        # What gcloud prints for a failed read of a record can quote what
+        # the record holds, the balancer's address included: neither its
+        # stderr nor its stdout is logged or raised.
+        failed = mock.Mock(returncode=1, stdout=f"{SENTINEL}\n", stderr=f"backend unavailable {SENTINEL}")
+        printed = io.StringIO()
         with (
             mock.patch.object(
                 reconciler.subprocess,
@@ -109,9 +143,48 @@ class GcloudReadTests(unittest.TestCase):
                 return_value=failed,
             ),
             mock.patch.object(reconciler.time, "sleep"),
-            self.assertRaisesRegex(RuntimeError, "backend unavailable"),
+            contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed),
+            self.assertRaisesRegex(RuntimeError, "failed after 3 attempts: exit status 1$") as raised,
         ):
             reconciler.gcloud_json(["dns", "record-sets", "list"])
+        self.assertFalse(leaks(str(raised.exception) + printed.getvalue()))
+        self.assertNotIn("backend unavailable", str(raised.exception) + printed.getvalue())
+
+    def test_an_empty_answer_is_retried_and_never_read_as_an_empty_list(self) -> None:
+        # gcloud lists nothing as []; an empty answer says nothing at all.
+        empty = mock.Mock(returncode=0, stdout="", stderr="")
+        listed = mock.Mock(returncode=0, stdout="[]\n", stderr="")
+        with (
+            mock.patch.object(reconciler.subprocess, "run", side_effect=[empty, listed]) as run,
+            mock.patch.object(reconciler.time, "sleep"),
+        ):
+            self.assertEqual(reconciler.gcloud_json(["dns", "record-sets", "list"]), [])
+        self.assertEqual(run.call_count, 2)
+        for stdout in ("", " \n"):
+            with (
+                self.subTest(stdout=stdout),
+                mock.patch.object(reconciler.subprocess, "run",
+                                  return_value=mock.Mock(returncode=0, stdout=stdout, stderr="")) as run,
+                mock.patch.object(reconciler.time, "sleep"),
+                self.assertRaisesRegex(RuntimeError, "the answer was empty"),
+            ):
+                reconciler.gcloud_json(["dns", "record-sets", "list"])
+            self.assertEqual(run.call_count, reconciler.GCLOUD_ATTEMPTS)
+
+    def test_a_listing_that_is_not_a_list_of_record_sets_cannot_be_read(self) -> None:
+        # Not "no such record": not "no drains" for the drain record, not "no
+        # balancer" for a canonical one. What it held is not said.
+        record_set = {"name": "r.", "type": "A", "rrdatas": ["198.51.100.7"]}
+        for rows in ({}, None, {"error": "198.51.100.7"}, [1], ["198.51.100.7"], "text", record_set):
+            with self.subTest(rows=rows), mock.patch.object(reconciler, "gcloud_json", return_value=rows):
+                with self.assertRaisesRegex(RuntimeError, "the A record r. could not be read") as raised:
+                    reconciler.current_dns_record("z", "r.", "A")
+                self.assertNotIn("198.51.100.7", str(raised.exception))
+                with self.assertRaisesRegex(RuntimeError, "the TXT record r. could not be read"):
+                    reconciler.current_dns_txt("z", "r.")
+        with mock.patch.object(reconciler, "gcloud_json", return_value=[]):
+            self.assertIsNone(reconciler.current_dns_record("z", "r.", "A"))
+            self.assertEqual(reconciler.current_dns_txt("z", "r."), [])
 
 
 class ConfidentialDNSPolicyTests(unittest.TestCase):
@@ -196,8 +269,8 @@ class ConfidentialDNSPolicyTests(unittest.TestCase):
         self.assertIn("_acme-challenge.api-confidential-quillrouter.trustedrouter.com.", command)
 
     def test_confidential_dns_failures_do_not_skip_ordinary_updates(self) -> None:
-        fleet = [{"ip": "34.1.1.1", "name": "one", "region": "us-central1"},
-                 {"ip": "34.1.1.2", "name": "two", "region": "us-east4"}]
+        fleet = [{"ip": "100.64.1.1", "name": "one", "region": "us-central1"},
+                 {"ip": "100.64.1.2", "name": "two", "region": "us-east4"}]
         for operation in ("provision_confidential_challenge_delegation", "reconcile_confidential"):
             with (
                 self.subTest(operation=operation),
@@ -220,7 +293,8 @@ class ConfidentialDNSPolicyTests(unittest.TestCase):
             ):
                 self.assertEqual(reconciler._main_unlocked(), 1)
                 publish.assert_any_call(reconciler.DNS_ZONE, reconciler.RECORD,
-                                        ["34.1.1.1", "34.1.1.2"], apply=True, label="canonical", current_ips=[])
+                                        ["100.64.1.1", "100.64.1.2"], apply=True, label="canonical", current_ips=[],
+                                        floor_fallback=False)
 
     def test_zero_qualified_instances_removes_unsafe_records(self) -> None:
         with (
@@ -359,6 +433,8 @@ reconcile: APPLIED compatibility mirror api.quillrouter.com.
 CENTRAL, EAST, WEST, RETIRED = (
     "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4",
 )
+# A documentation address (RFC 5737) for the balancer's, held by no record here.
+BALANCER_ELSEWHERE = "198.51.100.200"
 # What a run reads as the balancer's address unless a test says otherwise
 # (setUpModule). A documentation address (RFC 5737) that no other constant
 # or record in this file uses.
@@ -383,6 +459,10 @@ def marker(at: int, ips: tuple[str, ...] = (CENTRAL, EAST)) -> str:
     joined = "\n".join(sorted(set(ips)))
     return f'"v2 at={at} set={hashlib.sha256(joined.encode()).hexdigest()[:16]}"'
 WEST_RECORD = "api-us-west1.quillrouter.com."
+# Whether a pass is an execution of the scheduled job (run_reconcile's `job`)
+# when its test does not say. Tests of what must hold in both orders are run
+# again with it set (test_reconcile_balancer.InTheJob).
+PASS_IN_THE_JOB = False
 
 
 def run_reconcile(
@@ -410,6 +490,7 @@ def run_reconcile(
     lease: bool = False,
     attested: list[tuple[str, str, tuple, dict]] | None = None,
     refuses_policy: tuple[str, ...] = (),
+    handed_over: str | None = None,
     membership: bool = True,
     off_leaving: frozenset[str] | None = frozenset(),
     real_membership_leaving: bool = False,
@@ -418,6 +499,9 @@ def run_reconcile(
     extra_args: tuple[str, ...] = (),
     membership_change_errors: list[BaseException] | None = None,
     failing: dict[tuple[str, ...], str] | None = None,
+    job: bool | None = None,
+    real_release: bool = False,
+    during_attestation: Callable[[str, str], None] | None = None,
 ) -> SimpleNamespace:
     """Drive the real main() over FLEET_ROWS with --apply. Only gcloud reads,
     attestation and the gcloud subprocesses that change DNS are faked: the
@@ -452,6 +536,11 @@ def run_reconcile(
     (ip, digest, positional arguments, keyword arguments). An address in
     `refuses_policy` attests but fails every policy probe (an attestation
     with `confidential_host`), as a release that lost enforcement would.
+    The membership the pass hands the Route 53 copy goes to a file of the
+    test's own (QUILL_MEMBERSHIP_FILE), never a workflow's RUNNER_TEMP, and
+    is returned as `handover` (its JSON, or None if there is no file);
+    `handed_over` is what that file holds before the pass (one left by an
+    earlier pass).
     `membership=False` replaces the membership step with one that writes
     nothing: what a pass did before the membership records existed.
     `off_leaving` is what membership_leaving, the groups' read for the
@@ -470,7 +559,14 @@ def run_reconcile(
     or --dry-run on the command line. `membership_change_errors` are raised,
     one per attempt and in order, by the membership changes, which then do
     not land. Every read and change is bounded by the reconciler's deadline
-    while one is set, as the real ones are (_bounded)."""
+    while one is set, as the real ones are (_bounded). `job` makes the run an
+    execution of the scheduled Cloud Run job, the only one that writes the
+    membership first and has deadlines for the whole pass; without it the run
+    is a workflow's or an operator's (by default, PASS_IN_THE_JOB).
+    `real_release` runs the real release of the lease, and `code` is then what
+    it raised if its deadline cut it short. `during_attestation` is called in
+    every attestation with its address and its host, and may raise."""
+    job = PASS_IN_THE_JOB if job is None else job
     scripted = list(drain_reads) if drain_reads is not None else [dict(drains or {})]
     reads: list[dict[str, str]] = []
     flipped: list[dict[str, str]] = []
@@ -515,6 +611,7 @@ def run_reconcile(
         return []
 
     def persistent_drains() -> dict[str, str]:
+        bounded(10)
         if flipped:
             value = dict(flipped[-1])
         else:
@@ -528,6 +625,8 @@ def run_reconcile(
         host = kwargs.get("api_host") or (args[0] if args else reconciler.API_HOST)
         if drain_during_attestation is not None and drain_during_attestation[0] in str(host):
             flipped.append(dict(drain_during_attestation[1]))
+        if during_attestation is not None:
+            during_attestation(ip, str(host))
         if kwargs.get("confidential_host") and ip in refuses_policy:
             return False
         return ip not in unhealthy
@@ -634,9 +733,17 @@ def run_reconcile(
         "provision_confidential_challenge_delegation": lambda **kwargs: None,
     }
     with contextlib.ExitStack() as stack:
+        handover = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "membership.json"
+        if handed_over is not None:
+            handover.write_text(handed_over, encoding="utf-8")
+        stack.enter_context(mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": str(handover)}))
         stack.enter_context(mock.patch.object(
             sys, "argv", [str(SCRIPT), "--apply" if apply else "--dry-run", *extra_args]))
         stack.enter_context(mock.patch.object(reconciler.subprocess, "run", side_effect=run))
+        stack.enter_context(mock.patch.dict(os.environ))
+        os.environ.pop("CLOUD_RUN_EXECUTION", None)
+        if job:
+            os.environ["CLOUD_RUN_EXECUTION"] = "execution-one"
         for name, value in constants.items():
             stack.enter_context(mock.patch.object(reconciler, name, value))
         for name, fake in fakes.items():
@@ -661,16 +768,21 @@ def run_reconcile(
                 reconciler, "acquire_reconcile_lease",
                 return_value=reconciler.ReconcileLease("execution-one", 7, 100.0),
             ))
-            stack.enter_context(mock.patch.object(
-                reconciler, "finish_reconcile_lease",
-                side_effect=lambda lease, *, succeeded: finished.append((lease.owner, succeeded)),
-            ))
+            if not real_release:
+                stack.enter_context(mock.patch.object(
+                    reconciler, "finish_reconcile_lease",
+                    side_effect=lambda lease, *, succeeded: finished.append((lease.owner, succeeded)),
+                ))
         log = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         try:
             code: object = reconciler.main()
         except SystemExit as exc:
             code = exc.code
+        except (reconciler.DeadlineExceeded if real_release else ()) as exc:
+            code = exc
+        handed = json.loads(handover.read_text(encoding="utf-8")) if handover.exists() else None
     return SimpleNamespace(
+        handover=handed,
         code=code,
         writes=writes,
         commands=commands,
@@ -824,9 +936,10 @@ class DrainSnapshotTests(unittest.TestCase):
 
     CANONICAL = ("api.trustedrouter.com.", "api.quillrouter.com.")
     CONFIDENTIAL = ("api.confidential.trustedrouter.com.", "api.confidential.quillrouter.com.")
-    # Written just before the canonical record (reconcile_membership).
+    # Written just before the canonical record (reconcile_membership); in the
+    # scheduled job first, before the confidential names.
     MEMBERSHIP = ("_gateway-vms.api.trustedrouter.com.", "_gateway-vms.api.quillrouter.com.")
-    DRAIN = {"us-east4": "rollout:35669248961"}
+    DRAIN = {"us-east4": "rollout:12345678901"}
 
     def test_a_drain_set_during_the_confidential_round_stops_the_pass_before_any_write(self) -> None:
         # The snapshot sees nothing drained. While this pass attests the
@@ -844,7 +957,36 @@ class DrainSnapshotTests(unittest.TestCase):
         self.assertEqual(len(result.drain_reads), 2)
         self.assertIn(
             "reconcile: REFUSED: persistent drains changed during this pass: "
-            "<none> -> us-east4 (rollout:35669248961).",
+            "<none> -> us-east4 (rollout:12345678901).",
+            result.log,
+        )
+        self.assertIn("the next pass reads the new set", result.log)
+
+    def test_in_the_job_the_same_drain_stops_the_pass_at_the_confidential_write(self) -> None:
+        # In the scheduled job the membership records came first, and were
+        # written while the snapshot still held (each re-read matched). The
+        # next change is a confidential record; its re-read sees the drain,
+        # and nothing more is written.
+        result = run_reconcile(
+            pending=frozenset(),
+            drain_during_attestation=("api.confidential.", self.DRAIN),
+            real_confidential=True,
+            job=True,
+        )
+
+        self.assertEqual(result.code, 1)
+        self.assertEqual(result.writes, {record: [CENTRAL, EAST] for record in self.MEMBERSHIP})
+        # The commands are the two markers; the records are atomic changes.
+        self.assertEqual([(argv[3], argv[4]) for argv in result.commands],
+                         [("create", record) for record in self.MEMBERSHIP])
+        # The snapshot, a re-read before each membership record and marker,
+        # and the confidential record's, which refused.
+        self.assertEqual(len(result.drain_reads), 1 + 4 + 1)
+        self.assertEqual(result.drain_reads[-1], self.DRAIN)
+        self.assertEqual(result.drain_reads[:-1], [{}] * 5)
+        self.assertIn(
+            "reconcile: REFUSED: persistent drains changed during this pass: "
+            "<none> -> us-east4 (rollout:12345678901).",
             result.log,
         )
         self.assertIn("the next pass reads the new set", result.log)
@@ -937,7 +1079,7 @@ class DrainSnapshotTests(unittest.TestCase):
         result = run_reconcile(
             pending=PENDING,
             cold_cnames=(WEST_RECORD,),
-            drain_during_attestation=("api-us-west1.", {"us-west1": "rollout:35669248961"}),
+            drain_during_attestation=("api-us-west1.", {"us-west1": "rollout:12345678901"}),
         )
 
         self.assertEqual(result.code, 1)
@@ -957,7 +1099,7 @@ class DrainSnapshotTests(unittest.TestCase):
         result = run_reconcile(
             pending=PENDING,
             cold_cnames=(WEST_RECORD,),
-            drain_during_command=(("transaction", "add"), {"us-west1": "rollout:35669248961"}),
+            drain_during_command=(("transaction", "add"), {"us-west1": "rollout:12345678901"}),
         )
 
         self.assertEqual(result.code, 1)
@@ -985,7 +1127,7 @@ class DrainSnapshotTests(unittest.TestCase):
 
         self.assertEqual(result.code, 1)
         self.assertEqual(result.writes, {})
-        self.assertIn("us-east4 (rollout:35669248961) -> <none>", result.log)
+        self.assertIn("us-east4 (rollout:12345678901) -> <none>", result.log)
 
     def test_a_removal_of_the_confidential_record_re_reads_too(self) -> None:
         # No instance qualifies for the confidential hosts, and the record
@@ -1048,9 +1190,9 @@ class DrainSnapshotTests(unittest.TestCase):
 class MembershipRecordTests(unittest.TestCase):
     """The attested membership, as an A record beside the canonical name and
     its mirror (reconcile_membership): the set the canonical name gets with
-    the balancer `off`, less any instance leaving its group, written just
-    before it, and left as it was below the floor; beside it, a freshness
-    marker. quill-router's receipt-key collector reads both."""
+    the balancer `off`, less any instance leaving its group, written
+    before it (PassOrderTests), and left as it was below the floor; beside it,
+    a freshness marker. quill-router's receipt-key collector reads both."""
 
     MEMBERSHIP = ("_gateway-vms.api.trustedrouter.com.", "_gateway-vms.api.quillrouter.com.")
     MARKER = marker(NOW)
@@ -1289,7 +1431,9 @@ class MembershipRecordTests(unittest.TestCase):
             "further ahead": ([marker(NOW + skew + 1)], True),
             "for another set": ([marker(NOW, (CENTRAL,))], True),
             "for a set with one more address": ([marker(NOW, (CENTRAL, EAST, WEST))], True),
-            "two values": ([marker(NOW), marker(NOW)], True),
+            # Two of one value is not a list of values (cloud_dns_records'
+            # value rule): two values are two markers.
+            "two values": ([marker(NOW), marker(NOW - 1)], True),
             "the version before the digest": ([f'"v1 at={NOW}"'], True),
             "no digest": ([f'"v2 at={NOW}"'], True),
             "a short digest": ([f'"v2 at={NOW} set={digest[:15]}"'], True),
@@ -1657,7 +1801,8 @@ class MembershipRecordTests(unittest.TestCase):
             "further ahead": ([marker(NOW + skew + 1)], None),
             "not a marker": (['"v2 at=soon"'], None),
             "the version before the digest": ([f'"v1 at={NOW}"'], None),
-            "two values": ([marker(NOW), marker(NOW)], None),
+            "two values": ([marker(NOW), marker(NOW - 1)], None),
+            "one value twice": ([marker(NOW), marker(NOW)], None),
         }
         for name, (values, age) in cases.items():
             with (
@@ -1677,8 +1822,13 @@ class MembershipRecordTests(unittest.TestCase):
             self.assertIsNone(reconciler.membership_marker_age("trustedrouter-com", record))
         self.assertIn(f"reconcile: membership marker {record} could not be read (gcloud failed)", log.getvalue())
 
+    @staticmethod
+    def failed_membership(*_args, failed: list[str], **_kwargs) -> bool:
+        failed.append("_gateway-vms.api.trustedrouter.com.")
+        return False
+
     def test_a_failed_membership_fails_the_pass_after_the_canonical_record(self) -> None:
-        with mock.patch.object(reconciler, "reconcile_membership", return_value=False):
+        with mock.patch.object(reconciler, "reconcile_membership", side_effect=self.failed_membership):
             result = run_reconcile(pending=frozenset(), lease=True)
 
         # Its own status, so that a caller still copies the canonical names
@@ -1695,7 +1845,7 @@ class MembershipRecordTests(unittest.TestCase):
 
     def test_a_membership_failure_beside_another_failure_is_that_failure(self) -> None:
         with (
-            mock.patch.object(reconciler, "reconcile_membership", return_value=False),
+            mock.patch.object(reconciler, "reconcile_membership", side_effect=self.failed_membership),
             mock.patch.object(reconciler, "provision_nyte_challenge_delegation",
                               side_effect=RuntimeError("delegation failed")),
         ):
@@ -1994,7 +2144,7 @@ class MembershipRecordTests(unittest.TestCase):
         ):
             result = run_reconcile(pending=frozenset(), extra_args=("--strict-membership",), **self.matching())
         self.assertEqual(result.code, 0, result.log)
-        self.assertEqual(seen, [{"apply": True, "strict": True, "deadline": 1120.0}])
+        self.assertEqual(seen, [{"apply": True, "strict": True, "deadline": 1120.0, "failed": []}])
         self.assertIsNone(reconciler._RUN_STARTED)
 
     def test_a_phase_past_its_deadline_fails_and_the_canonical_names_are_written(self) -> None:
@@ -2483,7 +2633,7 @@ sys.exit(result.code if isinstance(result.code, int) else 1)
             done = subprocess.run(
                 ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
                 cwd=SCRIPT.parent.parent, capture_output=True, text=True, timeout=120,
-                env={"PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log), "MODE": mode,
+                env={**WATCH, "PATH": f"{folder}:/usr/bin:/bin", "COMMAND_LOG": str(log), "MODE": mode,
                      "REAL_PYTHON": sys.executable, "DRIVER": str(folder / "driver.py"),
                      "TOOLS": str(SCRIPT.parent)})
             commands = log.read_text().splitlines() if log.exists() else []
@@ -2503,6 +2653,802 @@ sys.exit(result.code if isinstance(result.code, int) else 1)
                 self.assertIn("reconcile: WARNING: membership _gateway-vms.api.trustedrouter.com. not "
                               "reconciled", output)
                 self.assertNotIn("[FAIL]", output)
+
+
+# The real one, before setUpModule stands it in.
+REAL_RECONCILE_TRUSTED = reconciler.reconcile_trusted
+
+
+class PassOrderTests(unittest.TestCase):
+    """Where the membership records fall in a pass, and the deadlines of the
+    phases after them. In the scheduled job with flat records the membership
+    comes before the NYTE, confidential and Trusted names; in every other
+    pass after them, just before the canonical name (with GEO routing, after
+    its checks); below the floor not at all. In the job the derived names have
+    until derived_deadline, and the canonical, mirror and regional names until
+    canonical_deadline: a name either deadline cuts short keeps its last-good
+    record, and the pass still ends, with its [FAIL] line and its lease
+    released, before the job's timeout. A pass that a workflow or a recovery
+    runs has neither deadline: one that fails, or outlasts its step, can stop
+    a rollout halfway."""
+
+    DERIVED = (*(f"{host}." for host in reconciler.NYTE_API_HOSTS),
+               *(f"{host}." for host in reconciler.CONFIDENTIAL_HOSTS[:2]),
+               *(f"{host}." for _zone, host in reconciler.TRUSTED_GCP_ZONES))
+    NYTE = tuple(f"{host}." for host in reconciler.NYTE_API_HOSTS)
+    CONFIDENTIAL = tuple(f"{host}." for host in reconciler.CONFIDENTIAL_HOSTS[:2])
+    TRUSTED = tuple(f"{host}." for _zone, host in reconciler.TRUSTED_GCP_ZONES)
+    CANONICAL = ("api.trustedrouter.com.", "api.quillrouter.com.")
+    # quill-router infra/dns_reconciler_alerts.tf: textPayload=~"^\[FAIL\] ".
+    ALERT = re.compile(r"^\[FAIL\] .*$", re.MULTILINE)
+    # When the run begins on the fake clock (main() sets _RUN_STARTED from it).
+    START = 1000.0
+
+    def positions(self, result: SimpleNamespace, names) -> list[int]:
+        """Where each write of a record in `names` falls among the pass's writes."""
+        found = [index for index, (name, _type) in enumerate(result.order) if name in names]
+        self.assertTrue(found, f"none of {sorted(names)} written: {result.order}")
+        return found
+
+    def last_good(self, ips: list[str]) -> dict[str, dict]:
+        """Every derived name and the mirror, holding `ips` before the pass."""
+        return {name: {"name": name, "type": "A", "ttl": reconciler.TTL, "rrdatas": list(ips)}
+                for name in (*self.CONFIDENTIAL, *self.TRUSTED, "api.quillrouter.com.")}
+
+    def test_only_the_job_with_flat_records_writes_the_membership_before_the_derived_names(self) -> None:
+        for geo, job in itertools.product((False, True), (True, False)):
+            with self.subTest(geo=geo, job=job), \
+                    mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                    mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED):
+                result = run_reconcile(pending=frozenset(), geo=geo, real_confidential=True, job=job)
+                self.assertEqual(result.code, 0, result.log)
+                membership = self.positions(result, MEMBERSHIP_NAMES)
+                # Both records and both markers: the whole phase.
+                self.assertEqual(sorted(result.order[index] for index in membership),
+                                 sorted((name, kind) for name in MEMBERSHIP_NAMES for kind in ("A", "TXT")))
+                derived = self.positions(result, self.DERIVED)
+                self.assertEqual({result.order[index][0] for index in derived}, set(self.DERIVED))
+                canonical = self.positions(result, self.CANONICAL)
+                if job and not geo:
+                    self.assertLess(max(membership), min(derived))
+                else:
+                    self.assertLess(max(derived), min(membership))
+                self.assertLess(max(membership), min(canonical))
+
+    def test_with_geo_the_membership_follows_the_health_check_and_the_zone_checks(self) -> None:
+        calls: list[str] = []
+        real = {name: getattr(reconciler, name)
+                for name in ("verify_health_check", "verify_geo_zones", "reconcile_membership")}
+
+        def recorded(name: str):
+            def call(*args, **kwargs):
+                calls.append(name)
+                return real[name](*args, **kwargs)
+            return call
+
+        with contextlib.ExitStack() as stack:
+            for name in real:
+                stack.enter_context(mock.patch.object(reconciler, name, side_effect=recorded(name)))
+            result = run_reconcile(pending=frozenset(), geo=True)
+            self.assertEqual(result.code, 0, result.log)
+            self.assertEqual(calls, ["verify_health_check", "verify_geo_zones", "reconcile_membership"])
+            # A zone that fails its check stops the pass before the membership.
+            calls.clear()
+            with self.assertRaises(ValueError):
+                run_reconcile(pending=frozenset(), geo=True, zone_config={"visibility": "private"})
+            self.assertEqual(calls, ["verify_health_check", "verify_geo_zones"])
+
+    def test_with_geo_a_health_check_the_deadline_cuts_short_is_not_an_invalid_one(self) -> None:
+        # The read's backoff would pass the canonical phase's deadline, so it
+        # is cut half a second before it: time enough to make the canonical
+        # records flat, were the cut taken for a check that is invalid.
+        cut = ("[FAIL] the canonical phase reached its deadline (the ERROR line above): the canonical, "
+               "mirror and regional names it had not reconciled keep their last-good records")
+        for fails, flat in ((lambda: reconciler._sleep_bounded(1.0), False),
+                            (lambda: (_ for _ in ()).throw(RuntimeError("no such check")), True)):
+            clock = [self.START]
+
+            def check(*_args, **_kwargs) -> None:
+                clock[0] = self.START + 154.5
+                fails()
+
+            with self.subTest(flat=flat), \
+                    mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(reconciler, "verify_health_check", side_effect=check):
+                result = run_reconcile(pending=frozenset(), geo=True, lease=True, job=True, initial_dns={
+                    record: {"name": record, "type": "A", "ttl": reconciler.TTL, "rrdatas": [CENTRAL]}
+                    for record in self.CANONICAL})
+                self.assertEqual(result.code, 1, result.log)
+                self.assertEqual(result.finished, [("execution-one", True)])
+                self.assertEqual("GEO health check invalid" in result.log, flat)
+                for record in self.CANONICAL:
+                    # Positive control: an invalid check does make them flat.
+                    self.assertEqual(record in result.writes, flat, result.writes)
+                    if not flat:
+                        self.assertEqual(result.dns[record]["rrdatas"], [CENTRAL], record)
+                self.assertEqual(cut in self.ALERT.findall(result.log), not flat, result.log)
+
+    def test_below_the_floor_the_membership_and_canonical_names_keep_their_values(self) -> None:
+        for job in (True, False):
+            with self.subTest(job=job), \
+                    mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                    mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED):
+                result = run_reconcile(pending=frozenset(), real_confidential=True, minimum=3, job=job)
+                self.assertIn("refusing to shrink DNS", str(result.code))
+                self.assertFalse(set(result.writes) & MEMBERSHIP_NAMES)
+                self.assertNotIn("api.trustedrouter.com.", result.writes)
+                # Every derived name is still written below the floor, as before.
+                for record in self.DERIVED:
+                    self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+
+    def test_each_phase_has_its_own_deadline_and_none_outlives_it(self) -> None:
+        # In the job, from the run's start: the membership 45 s from its own
+        # start (the 120 s cap is later), the derived names 140 s, the
+        # canonical phase 155 s; nothing after the pass. In any other pass,
+        # the membership's alone.
+        clock = [self.START]
+        seen: list[tuple[str, float | None, str]] = []
+
+        def recorded(name: str):
+            real = getattr(reconciler, name)
+
+            def call(*args, **kwargs):
+                seen.append((name, reconciler._CALL_DEADLINE, reconciler._CALL_PHASE))
+                return real(*args, **kwargs)
+            return call
+
+        steps = ("reconcile_membership_record", "reconcile_nyte", "reconcile_confidential",
+                 "reconcile_canonical_record", "attest_regional_instances", "reconcile_regional")
+        for geo, job in itertools.product((False, True), (True, False)):
+            first = job and not geo
+            membership = ("the membership phase", self.START + 45.0)
+            derived = ("the derived phase", self.START + 140.0 if job else None)
+            canonical = ("the canonical phase", self.START + 155.0 if job else None)
+            with self.subTest(geo=geo, job=job), contextlib.ExitStack() as stack:
+                seen.clear()
+                stack.enter_context(mock.patch.object(reconciler.balancer, "_monotonic",
+                                                      side_effect=lambda: clock[0]))
+                stack.enter_context(mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True))
+                stack.enter_context(mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED))
+                for name in steps:
+                    stack.enter_context(mock.patch.object(reconciler, name, side_effect=recorded(name)))
+                result = run_reconcile(pending=frozenset(), geo=geo, real_confidential=True, job=job)
+                self.assertEqual(result.code, 0, result.log)
+                self.assertIsNone(reconciler._CALL_DEADLINE)
+                expected = [
+                    *([("reconcile_membership_record", *reversed(membership))] * 2 if first else []),
+                    ("reconcile_nyte", *reversed(derived)),
+                    # The confidential names, then the Trusted names through it.
+                    ("reconcile_confidential", *reversed(derived)),
+                    ("reconcile_confidential", *reversed(derived)),
+                    *([] if first else [("reconcile_membership_record", *reversed(membership))] * 2),
+                    ("reconcile_canonical_record", *reversed(canonical)),
+                    ("reconcile_canonical_record", *reversed(canonical)),
+                    ("attest_regional_instances", *reversed(canonical)),
+                    ("reconcile_regional", *reversed(canonical)),
+                ]
+                self.assertEqual(seen, expected)
+
+    def test_a_slow_derived_phase_leaves_the_membership_its_time(self) -> None:
+        # 2026-12-06: the derived names' probes and writes took 80 s, and the
+        # membership phase, then after them, began 121 s into the job's pass,
+        # past the latest its deadline allows (membership_deadline: 120 s
+        # after the run began). It had no time, and the pass failed. Now it
+        # comes first there, with its whole 45 s, and the slow names after it
+        # are written before their own deadline, 140 s in.
+        clock = [self.START]
+        seen: list[tuple[float, float]] = []
+        real_membership, real_confidential = reconciler.reconcile_membership, reconciler.reconcile_confidential
+
+        def membership(*args, **kwargs):
+            seen.append((clock[0], kwargs["deadline"]))
+            return real_membership(*args, **kwargs)
+
+        def slow(*args, **kwargs):
+            clock[0] += 130.0
+            return real_confidential(*args, **kwargs)
+
+        with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(reconciler, "reconcile_membership", side_effect=membership), \
+                mock.patch.object(reconciler, "reconcile_confidential", side_effect=slow):
+            result = run_reconcile(pending=frozenset(), real_confidential=True, job=True)
+
+        self.assertEqual(result.code, 0, result.log)
+        self.assertEqual(seen, [(self.START, self.START + 45.0)])
+        self.assertEqual(clock, [self.START + 130.0])
+        self.assertNotIn("reached its deadline", result.log)
+        self.assertIsNone(self.ALERT.search(result.log))
+        for record in MEMBERSHIP_NAMES:
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        # The membership's deadline bounds its own calls alone: the slow
+        # names after it, and the canonical names, are written past it.
+        for record in (*self.CONFIDENTIAL, *self.CANONICAL):
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        self.assertLess(max(self.positions(result, MEMBERSHIP_NAMES)),
+                        min(self.positions(result, self.CONFIDENTIAL)))
+
+    def test_a_membership_phase_cut_at_its_deadline_leaves_the_derived_names_their_time(self) -> None:
+        # The other way round: Cloud DNS holds the membership's first read
+        # until the phase's deadline. The derived names' deadline is later,
+        # so they and the canonical names are still written after it; the
+        # pass fails on the membership alone, with one [FAIL] line.
+        clock = [self.START]
+        real_current = reconciler.current_dns_record
+
+        def current(zone: str, record: str, record_type: str) -> dict | None:
+            if record in MEMBERSHIP_NAMES:
+                clock[0] = max(clock[0], self.START + 45.0)
+            return real_current(zone, record, record_type)
+
+        with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(reconciler, "current_dns_record", side_effect=current):
+            result = run_reconcile(pending=frozenset(), real_confidential=True, job=True)
+
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertFalse(set(result.writes) & MEMBERSHIP_NAMES)
+        for record in sorted(MEMBERSHIP_NAMES):
+            self.assertIn(f"reconcile: ERROR: membership {record} not reconciled: the membership phase "
+                          "reached its deadline", result.log)
+        for record in (*self.CONFIDENTIAL, *self.CANONICAL):
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        self.assertEqual(len(self.ALERT.findall(result.log)), 1, result.log)
+
+    def test_a_cut_membership_and_a_slow_derived_phase_still_end_the_pass_in_time(self) -> None:
+        # The case the derived deadline is for. Cloud DNS holds the
+        # membership's first read for its whole 45 s, and then the derived
+        # names are slow: NYTE's take 50 s, the confidential names' 50 s
+        # more, which is past the derived deadline (140 s in). Unbounded,
+        # the pass would run on into the job's timeout, which kills the task
+        # with no [FAIL] line and the lease still held. Here the confidential
+        # and Trusted names keep their last-good records (nothing deleted),
+        # the canonical names and the mirror are written, the pass fails with
+        # its [FAIL] lines, the lease is released, and all of it ends well
+        # before 165 s in, when the release must be over (cleanup_deadline).
+        clock = [self.START]
+        real_current = reconciler.current_dns_record
+        real_nyte, real_confidential = reconciler.reconcile_nyte, reconciler.reconcile_confidential
+
+        def current(zone: str, record: str, record_type: str) -> dict | None:
+            if record in MEMBERSHIP_NAMES:
+                clock[0] = max(clock[0], self.START + 45.0)
+            return real_current(zone, record, record_type)
+
+        def nyte(*args, **kwargs):
+            clock[0] += 50.0
+            return real_nyte(*args, **kwargs)
+
+        def confidential(*args, **kwargs):
+            if not kwargs.get("trusted_only"):
+                clock[0] += 50.0
+            return real_confidential(*args, **kwargs)
+
+        with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED), \
+                mock.patch.object(reconciler, "current_dns_record", side_effect=current), \
+                mock.patch.object(reconciler, "reconcile_nyte", side_effect=nyte), \
+                mock.patch.object(reconciler, "reconcile_confidential", side_effect=confidential):
+            result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True, job=True,
+                                   initial_dns=self.last_good([CENTRAL]))
+
+        self.assertEqual(result.code, 1, result.log)
+        self.assertEqual(clock, [self.START + 145.0])
+        self.assertLess(clock[0], self.START + 165.0)
+        self.assertEqual(result.finished, [("execution-one", True)])
+        # The membership was cut; NYTE was written before the deadline.
+        self.assertFalse(set(result.writes) & MEMBERSHIP_NAMES)
+        for record in self.NYTE:
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        # Past it, nothing is written or deleted: last-good stays.
+        for record in (*self.CONFIDENTIAL, *self.TRUSTED):
+            self.assertNotIn(record, result.writes)
+            self.assertEqual(result.dns[record]["rrdatas"], [CENTRAL], record)
+        self.assertFalse([argv for argv in result.commands if "delete" in argv], result.commands)
+        for step in ("confidential", "Trusted"):
+            self.assertIn(f"reconcile: {step} membership update failed: the derived phase reached "
+                          "its deadline", result.log)
+        # The canonical phase has until 155 s in: the canonical name, the
+        # mirror and the regional name are written.
+        for record in self.CANONICAL:
+            self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+        self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+        self.assertEqual(self.ALERT.findall(result.log), [
+            "[FAIL] the gateway membership records were not all reconciled (the ERROR lines above "
+            "say why); the canonical names do not depend on them and were reconciled as usual",
+            "[FAIL] the derived names (NYTE, confidential, Trusted) were not all reconciled: the "
+            "derived phase reached its deadline (the lines above say where); a name it cut short "
+            "keeps its last-good record",
+        ])
+
+    def test_outside_the_job_a_pass_has_the_order_the_time_and_the_exit_it_always_had(self) -> None:
+        # A pass that a workflow or a recovery runs, in a step that times out
+        # after three or five minutes: what the job's reorder and deadlines
+        # must leave alone. Each case is what the derived names take on the
+        # fake clock and whether Cloud DNS then holds the membership until its
+        # deadline (the canonical name and its mirror take 20 s each); then
+        # the membership's deadline, the exit status, and when the pass ends.
+        # A membership failure alone is the status the rollout library
+        # forgives (tools/enclave-rollout-drain-lib.sh).
+        real = {name: getattr(reconciler, name)
+                for name in ("reconcile_nyte", "reconcile_confidential", "reconcile_membership",
+                             "reconcile_canonical_record", "reconcile_regional", "current_dns_record")}
+        failed = reconciler.MEMBERSHIP_FAILED_STATUS
+        for derived, stalled, deadline, code, end in (
+            # The derived names leave the membership no time. Written first, it
+            # would be held its 45 s, and the pass would end 205 s in.
+            (120.0, True, 120.0, failed, 160.0),
+            (120.0, False, 120.0, failed, 160.0),
+            # They leave it 20 s.
+            (100.0, True, 120.0, failed, 160.0),
+            (100.0, False, 120.0, 0, 140.0),
+            # They leave it its whole 45 s.
+            (30.0, True, 75.0, failed, 115.0),
+            (30.0, False, 75.0, 0, 70.0),
+            # Nothing but the membership is ever cut.
+            (400.0, True, 120.0, failed, 440.0),
+        ):
+            clock = [self.START]
+            steps: list[str] = []
+            deadlines: list[float] = []
+
+            def step(name: str, seconds: float = 0.0):
+                def call(*args, **kwargs):
+                    steps.append(name)
+                    if name == "reconcile_membership":
+                        deadlines.append(kwargs["deadline"] - self.START)
+                    clock[0] += seconds
+                    return real[name](*args, **kwargs)
+                return call
+
+            def current(zone: str, record: str, record_type: str) -> dict | None:
+                if stalled and record in MEMBERSHIP_NAMES:
+                    clock[0] = max(clock[0], self.START + deadline)
+                return real["current_dns_record"](zone, record, record_type)
+
+            patches = {
+                "reconcile_nyte": step("reconcile_nyte", derived),
+                "reconcile_confidential": step("reconcile_confidential"),
+                "reconcile_membership": step("reconcile_membership"),
+                "reconcile_canonical_record": step("reconcile_canonical_record", 20.0),
+                "reconcile_regional": step("reconcile_regional"),
+                "current_dns_record": current,
+            }
+            with self.subTest(derived=derived, stalled=stalled), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]))
+                stack.enter_context(mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True))
+                stack.enter_context(mock.patch.object(reconciler, "reconcile_trusted", REAL_RECONCILE_TRUSTED))
+                for name, fake in patches.items():
+                    stack.enter_context(mock.patch.object(reconciler, name, side_effect=fake))
+                result = run_reconcile(pending=frozenset(), real_confidential=True)
+                # The confidential names, then the Trusted names through it.
+                self.assertEqual(steps, ["reconcile_nyte", "reconcile_confidential", "reconcile_confidential",
+                                         "reconcile_membership", "reconcile_canonical_record",
+                                         "reconcile_canonical_record", "reconcile_regional"])
+                self.assertEqual(deadlines, [deadline])
+                self.assertEqual(result.code, code, result.log)
+                self.assertEqual(clock, [self.START + end])
+                for record in (*self.DERIVED, *self.CANONICAL):
+                    self.assertEqual(result.writes[record], [CENTRAL, EAST], record)
+                self.assertEqual(result.writes["api-us-central1.quillrouter.com."], [CENTRAL])
+                self.assertEqual(MEMBERSHIP_NAMES <= set(result.writes), code == 0)
+                self.assertEqual(self.ALERT.findall(result.log), [
+                    "[FAIL] the gateway membership records were not all reconciled (the ERROR lines above "
+                    "say why); the canonical names do not depend on them and were reconciled as usual",
+                ] if code else [])
+
+    def test_only_an_execution_of_the_job_counts_from_its_start(self) -> None:
+        for value, started in ((None, None), ("", None), ("enclave-dns-reconciler-abcde", 900.0)):
+            with self.subTest(value=value), mock.patch.dict(os.environ), \
+                    mock.patch.object(reconciler, "_RUN_STARTED", 900.0):
+                os.environ.pop("CLOUD_RUN_EXECUTION", None)
+                # The lease's bucket, which an operator may set too, is not it.
+                os.environ["QUILL_RECONCILE_LOCK_BUCKET"] = "lock-bucket"
+                if value is not None:
+                    os.environ["CLOUD_RUN_EXECUTION"] = value
+                self.assertEqual(reconciler.job_started(), started)
+        # Cloud Run sets it. Nothing of ours does: a workflow's pass with it
+        # would have the job's order and deadlines, and fail where it used to
+        # be slow.
+        root = SCRIPT.parent.parent
+        for path in (*(root / ".github").rglob("*.yml"), *(root / "tools").rglob("*.sh"),
+                     *(root / "tools").glob("Dockerfile*")):
+            self.assertNotIn("CLOUD_RUN_EXECUTION", path.read_text(), path)
+
+    def test_a_pass_that_stops_after_a_cut_still_prints_its_fail_lines(self) -> None:
+        # The derived names are cut, and then the pass stops on something
+        # else: a drain that changed before the canonical write, the floor, or
+        # another exit. What had failed is still said, at the start of a line,
+        # and the lease is released as failed.
+        derived = ("[FAIL] the derived names (NYTE, confidential, Trusted) were not all reconciled: the "
+                   "derived phase reached its deadline (the lines above say where); a name it cut short "
+                   "keeps its last-good record")
+        membership = ("[FAIL] the gateway membership records were not all reconciled (the ERROR lines above "
+                      "say why); the canonical names do not depend on them")
+        real_current, real_confidential = reconciler.current_dns_record, reconciler.reconcile_confidential
+        changed = {"drain_during_dns_read": ("api.trustedrouter.com.", {"us-east4": "rollout:12345678901"}, 2)}
+        for stop, kwargs, stalled, lines in (
+            ("drain", changed, False, [derived]),
+            ("drain", changed, True, [membership, derived]),
+            ("floor", {"minimum": 3}, False, [derived]),
+            ("exit", {}, False, [derived]),
+        ):
+            clock = [self.START]
+
+            def current(zone: str, record: str, record_type: str) -> dict | None:
+                if stalled and record in MEMBERSHIP_NAMES:
+                    clock[0] = max(clock[0], self.START + 45.0)
+                return real_current(zone, record, record_type)
+
+            def confidential(*args, **kwargs):
+                clock[0] = self.START + 141.0
+                return real_confidential(*args, **kwargs)
+
+            def canonical(*_args, **_kwargs):
+                raise SystemExit("another exit")
+
+            with self.subTest(stop=stop, stalled=stalled), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]))
+                stack.enter_context(mock.patch.object(reconciler, "current_dns_record", side_effect=current))
+                stack.enter_context(mock.patch.object(reconciler, "reconcile_confidential", side_effect=confidential))
+                if stop == "exit":
+                    stack.enter_context(mock.patch.object(reconciler, "reconcile_canonical_record",
+                                                          side_effect=canonical))
+                result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True, job=True, **kwargs)
+                self.assertEqual(self.ALERT.findall(result.log), lines, result.log)
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertNotIn("api.trustedrouter.com.", result.writes)
+                if stop == "drain":
+                    self.assertEqual(result.code, 1, result.log)
+                    self.assertIn("reconcile: REFUSED", result.log)
+                elif stop == "floor":
+                    self.assertIn("[FAIL] only 2 healthy", str(result.code))
+                else:
+                    self.assertEqual(result.code, "another exit")
+
+    def test_a_membership_phase_that_stops_the_pass_still_prints_what_had_failed(self) -> None:
+        # The first record fails: its write is refused, or its marker cannot
+        # be written. Then the second finds that a drain changed, which stops
+        # the pass from inside the phase.
+        first, second = "_gateway-vms.api.trustedrouter.com.", "_gateway-vms.api.quillrouter.com."
+        failures = {
+            "its write": {"membership_change_errors": [
+                urllib.error.HTTPError("https://dns.example", 403, "Forbidden", None, None)]},  # type: ignore[arg-type]
+            "its marker": {"failing": {("create", first): "403 Forbidden"}},
+            # Positive control: nothing had failed, so there is nothing to say.
+            "nothing": {},
+        }
+        for (failure, kwargs), job in itertools.product(failures.items(), (True, False)):
+            with self.subTest(failure=failure, job=job), mock.patch.object(reconciler.time, "sleep"):
+                result = run_reconcile(pending=frozenset(), lease=True, job=job,
+                                       drain_during_dns_read=(second, {"us-east4": "rollout:12345678901"}, 1),
+                                       **kwargs)
+                self.assertEqual(result.code, 1, result.log)
+                self.assertEqual(result.finished, [("execution-one", False)])
+                self.assertIn("reconcile: REFUSED: persistent drains changed", result.log)
+                self.assertNotIn("api.trustedrouter.com.", result.writes)
+                self.assertEqual(f"reconcile: ERROR: membership {first} not reconciled" in result.log,
+                                 bool(kwargs), result.log)
+                self.assertEqual(self.ALERT.findall(result.log), [
+                    "[FAIL] the gateway membership records were not all reconciled (the ERROR lines above "
+                    "say why); the canonical names do not depend on them",
+                ] if kwargs else [])
+
+    def test_a_canonical_phase_cut_at_its_deadline_keeps_the_last_good_records(self) -> None:
+        # The canonical name is written; Cloud DNS then holds the pass until
+        # the canonical phase's deadline, 155 s in. The mirror and the
+        # regional names keep their last-good records, and the pass fails
+        # with a [FAIL] line and releases its lease. With the membership cut
+        # too, its line
+        # no longer says the canonical names were reconciled as usual.
+        canonical_line = ("[FAIL] the canonical phase reached its deadline (the ERROR line above): the "
+                          "canonical, mirror and regional names it had not reconciled keep their "
+                          "last-good records")
+        membership_line = ("[FAIL] the gateway membership records were not all reconciled (the ERROR lines "
+                           "above say why); the canonical names do not depend on them")
+        for membership_cut, lines in ((False, [canonical_line]), (True, [membership_line, canonical_line])):
+            clock = [self.START]
+            real_canonical, real_current = reconciler.reconcile_canonical_record, reconciler.current_dns_record
+
+            def canonical(zone: str, record: str, *args, **kwargs) -> None:
+                if record == "api.quillrouter.com.":
+                    clock[0] = max(clock[0], self.START + 155.0)
+                return real_canonical(zone, record, *args, **kwargs)
+
+            def current(zone: str, record: str, record_type: str) -> dict | None:
+                if membership_cut and record in MEMBERSHIP_NAMES:
+                    clock[0] = max(clock[0], self.START + 45.0)
+                return real_current(zone, record, record_type)
+
+            with self.subTest(membership_cut=membership_cut), \
+                    mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(reconciler, "reconcile_canonical_record", side_effect=canonical), \
+                    mock.patch.object(reconciler, "current_dns_record", side_effect=current):
+                result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True, job=True,
+                                       initial_dns=self.last_good([CENTRAL]))
+                self.assertEqual(result.code, 1, result.log)
+                self.assertEqual(clock, [self.START + 155.0])
+                self.assertEqual(result.finished, [("execution-one", True)])
+                self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
+                self.assertNotIn("api.quillrouter.com.", result.writes)
+                self.assertEqual(result.dns["api.quillrouter.com."]["rrdatas"], [CENTRAL])
+                self.assertFalse([name for name in result.writes if name.startswith("api-")], result.writes)
+                self.assertIn("reconcile: ERROR: the canonical phase reached its deadline; the canonical, "
+                              "mirror and regional names it had not reconciled keep their last-good records",
+                              result.log)
+                self.assertEqual(self.ALERT.findall(result.log), lines)
+
+
+class PhaseDeadlineCallTests(unittest.TestCase):
+    """Every probe, DNS write and delete, and the last attempt of a read,
+    inside a phase gets at most what is left of its deadline, and one that
+    the deadline cuts short raises DeadlineExceeded, naming the phase: it is
+    never taken for an answer. A probe cut short is not an instance that
+    failed it, so it never empties or deletes a derived name."""
+
+    DIGEST = "sha256:" + "1" * 64
+    START = 1000.0
+    DEADLINE = 1004.0
+    LAST_GOOD = ["203.0.113.9"]
+
+    def phase(self, deadline: float | None = DEADLINE, phase: str = "the derived phase") -> contextlib.ExitStack:
+        """A fake clock at START, and a phase until `deadline` (None: no phase)."""
+        self.clock = [self.START]
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: self.clock[0]))
+        stack.enter_context(reconciler._calls_until(deadline, phase=phase))
+        return stack
+
+    def test_a_probe_the_deadline_cuts_short_raises_and_says_nothing_of_the_instance(self) -> None:
+        timeouts: list[float] = []
+
+        def run(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            self.clock[0] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with self.phase(), mock.patch.object(reconciler.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the derived phase reached its deadline$"):
+                reconciler.attest("203.0.113.10", self.DIGEST)
+            # Past the deadline no probe starts at all.
+            with self.assertRaisesRegex(reconciler.DeadlineExceeded, "^the derived phase reached its deadline$"):
+                reconciler.attest("203.0.113.10", self.DIGEST)
+        self.assertEqual(timeouts, [self.DEADLINE - self.START])
+
+    def test_a_probe_that_times_out_on_its_own_in_a_phase_still_fails_only_that_instance(self) -> None:
+        with self.phase(self.START + 100.0), mock.patch.object(
+                reconciler.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired("uv", reconciler.ATTESTATION_TIMEOUT_SECONDS)) as run:
+            self.assertFalse(reconciler.attest("203.0.113.10", self.DIGEST))
+        self.assertEqual(run.call_args.kwargs["timeout"], reconciler.ATTESTATION_TIMEOUT_SECONDS)
+
+    def cut_probes(self, deadline: float | None) -> tuple[list[list[str]], list[tuple]]:
+        """Run the NYTE, confidential and Trusted steps over two instances
+        whose every probe runs until `deadline` and is cut there (with no
+        deadline: until its own timeout), each name holding LAST_GOOD.
+        Returns the deletes issued and the names published, and what each
+        step raised."""
+        deletes: list[list[str]] = []
+        outcomes: list[tuple] = []
+
+        def run(command, **kwargs):
+            if command[:4] == ["gcloud", "dns", "record-sets", "delete"]:
+                deletes.append(list(command))
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[:1] != ["uv"]:
+                raise AssertionError(f"unexpected command {command}")
+            if deadline is not None:
+                self.clock[0] = max(self.clock[0], deadline)
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        fleet = [{"ip": "203.0.113.10"}, {"ip": "203.0.113.11"}]
+        steps = {
+            "NYTE": lambda: reconciler.reconcile_nyte(fleet, self.DIGEST, apply=True),
+            "confidential": lambda: reconciler.reconcile_confidential(fleet, self.DIGEST, apply=True),
+            "Trusted": lambda: REAL_RECONCILE_TRUSTED(fleet, [self.DIGEST], apply=True),
+        }
+        for step, call in steps.items():
+            with self.phase(deadline), \
+                    mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"), \
+                    mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                    mock.patch.object(reconciler, "current_dns_ips", return_value=list(self.LAST_GOOD)), \
+                    mock.patch.object(reconciler, "reconcile_dns_record") as publish:
+                try:
+                    call()
+                except reconciler.DeadlineExceeded as exc:
+                    outcomes.append((step, str(exc), publish.call_count))
+                else:
+                    outcomes.append((step, None, publish.call_count))
+        return deletes, outcomes
+
+    def test_a_derived_name_whose_probes_the_deadline_cuts_short_keeps_its_last_good_record(self) -> None:
+        # Two things keep it: the probe cut short raises rather than failing
+        # its instance (attest), and every write or delete after it is
+        # refused by the same deadline (_run_by_the_deadline). Each has its
+        # own test; this one is the property they give together.
+        deletes, outcomes = self.cut_probes(self.DEADLINE)
+        self.assertEqual(deletes, [])
+        self.assertEqual(outcomes, [(step, "the derived phase reached its deadline", 0)
+                                    for step in ("NYTE", "confidential", "Trusted")])
+        # The positive control: probes that time out on their own fail their
+        # instances, and a name with none left is deleted, as it always was.
+        # So the check above would see a delete.
+        deletes, outcomes = self.cut_probes(None)
+        self.assertEqual(outcomes, [(step, None, 0) for step in ("NYTE", "confidential", "Trusted")])
+        self.assertEqual(sorted(argv[4] for argv in deletes), sorted(
+            [*(f"{host}." for host in reconciler.NYTE_API_HOSTS),
+             *(f"{host}." for host in reconciler.CONFIDENTIAL_HOSTS[:2]),
+             *(f"{host}." for _zone, host in reconciler.TRUSTED_GCP_ZONES)]))
+
+    def test_a_delete_in_a_phase_gets_what_is_left_of_it(self) -> None:
+        timeouts: list[tuple[str, object]] = []
+
+        def run(command, **kwargs):
+            timeouts.append((command[4], kwargs.get("timeout")))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        fleet = [{"ip": "203.0.113.10"}]
+        for deadline, expected in ((self.DEADLINE, self.DEADLINE - self.START),
+                                   (self.START + 100.0, reconciler.GCLOUD_TIMEOUT_SECONDS)):
+            timeouts.clear()
+            with self.subTest(deadline=deadline), self.phase(deadline), \
+                    mock.patch.object(reconciler, "API_HOST", "api.trustedrouter.com"), \
+                    mock.patch.object(reconciler, "NYTE_API_ALIASES_ENABLED", True), \
+                    mock.patch.object(reconciler, "attest", return_value=False), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                    mock.patch.object(reconciler, "current_dns_ips", return_value=list(self.LAST_GOOD)):
+                reconciler.reconcile_nyte(fleet, self.DIGEST, apply=True)
+                reconciler.reconcile_confidential(fleet, self.DIGEST, apply=True)
+                self.assertEqual(timeouts, [(f"{host}.", expected) for host in reconciler.NYTE_API_HOSTS]
+                                 + [(f"{host}.", expected) for host in reconciler.CONFIDENTIAL_HOSTS[:2]])
+
+    def test_a_dns_write_in_a_phase_gets_what_is_left_of_it_and_none_outside_one(self) -> None:
+        seen: list[tuple[str, object]] = []
+
+        def run(command, **kwargs):
+            seen.append((command[3], kwargs.get("timeout")))
+            if "timeout" in kwargs:
+                self.clock[0] += kwargs["timeout"]
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        record = "api-us-east4.quillrouter.com."
+        with mock.patch.object(reconciler, "current_dns_record", return_value=None), \
+                mock.patch.object(reconciler, "current_dns_ips", return_value=list(self.LAST_GOOD)), \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=run):
+            with self.phase(phase="the canonical phase"):
+                with self.assertRaisesRegex(reconciler.DeadlineExceeded,
+                                            "^the canonical phase reached its deadline$"):
+                    reconciler.set_dns_ips("quillrouter-com", record, ["203.0.113.1"])
+            self.assertEqual(seen, [("update", self.DEADLINE - self.START)])
+            # Outside a phase the write has no timeout, as it never had.
+            seen.clear()
+            with self.phase(None):
+                reconciler.set_dns_ips("quillrouter-com", record, ["203.0.113.1"])
+            self.assertEqual(seen, [("update", None)])
+
+    def test_a_cold_cname_promotion_the_deadline_cuts_short_is_not_taken_for_a_lost_race(self) -> None:
+        # A promotion that failed is read again, in case a concurrent pass
+        # finished it; one the deadline cut short is not.
+        cname = {"name": "api-us-east4.quillrouter.com.", "type": "CNAME", "ttl": 300,
+                 "rrdatas": ["api.quillrouter.com."]}
+        seen: list[tuple[str, object]] = []
+
+        def run(command, **kwargs):
+            seen.append((command[4], kwargs.get("timeout")))
+            self.clock[0] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with self.phase(phase="the canonical phase"), \
+                mock.patch.object(reconciler, "current_dns_record", side_effect=[cname, None]) as read, \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(reconciler.DeadlineExceeded,
+                                        "^the canonical phase reached its deadline$"):
+                reconciler.set_dns_ips("quillrouter-com", cname["name"], ["203.0.113.1"])
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(seen, [("start", self.DEADLINE - self.START)])
+
+    def test_a_change_request_whose_socket_timeout_is_the_deadline_raises_deadline_exceeded(self) -> None:
+        # With less of the phase left than the request's own timeout, the
+        # worker's socket times out as the wait for it does, and may be first:
+        # wrapped by urlopen before the answer's headers, bare after them.
+        # Either is the deadline. With more left it is the request's own
+        # timeout, and another transport failure is always itself.
+        def refused():
+            return urllib.error.URLError(ConnectionRefusedError("refused"))
+
+        shapes = {
+            "before the headers": lambda: urllib.error.URLError(TimeoutError("timed out")),
+            "after them": lambda: TimeoutError("timed out"),
+        }
+        for (shape, make), (left, cut) in itertools.product(
+                [*shapes.items(), ("refused", refused)], ((4.0, True), (30.0, False))):
+            with self.subTest(shape=shape, left=left), self.phase(self.START + left, "the canonical phase"), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    mock.patch.object(reconciler.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        ["gcloud"], 0, "token\n", "")), \
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=make()) as urlopen, \
+                    worker_joined("dns-change-request"):
+                with self.assertRaises(Exception) as raised:
+                    reconciler.submit_dns_change("trustedrouter-com", {"additions": [], "deletions": []})
+                self.assertEqual(urlopen.call_args.kwargs["timeout"],
+                                 min(left, reconciler.GCLOUD_TIMEOUT_SECONDS))
+                if cut and shape != "refused":
+                    self.assertIs(type(raised.exception), reconciler.DeadlineExceeded)
+                    self.assertEqual(str(raised.exception), "the canonical phase reached its deadline "
+                                                            "before the change request answered")
+                else:
+                    self.assertIs(type(raised.exception), type(make()))
+
+    def test_a_marker_write_whose_last_attempt_the_deadline_cuts_short_raises_deadline_exceeded(self) -> None:
+        # Two attempts fail, six seconds of backoff; the third gets the nine
+        # seconds left of the phase, less than its own timeout, and hangs.
+        for deadline, expected in ((self.START + 15.0, reconciler.DeadlineExceeded),
+                                   (None, reconciler.MembershipMarkerNotWritten)):
+            timeouts: list[float] = []
+
+            def run(command, **kwargs):
+                timeouts.append(kwargs["timeout"])
+                if len(timeouts) < 3:
+                    return subprocess.CompletedProcess(command, 1, "", "transient")
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+            def sleep(seconds: float) -> None:
+                self.clock[0] += seconds
+
+            with self.subTest(deadline=deadline), self.phase(deadline, "the membership phase"), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    mock.patch.object(reconciler, "current_dns_txt", return_value=["marker"]), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                    mock.patch.object(reconciler.time, "sleep", side_effect=sleep), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(RuntimeError) as raised:
+                    reconciler.set_membership_marker("trustedrouter-com", "_gateway-vms.api.trustedrouter.com.",
+                                                     "marker", exists=True)
+                self.assertIs(type(raised.exception), expected)
+                self.assertEqual(timeouts, [10.0, 10.0, 10.0 if deadline is None else 9.0])
+
+    def test_the_change_token_in_a_phase_gets_what_is_left_of_it(self) -> None:
+        def run(command, **kwargs):
+            self.clock[0] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with self.phase(phase="the canonical phase"), \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=run) as fake:
+            with self.assertRaisesRegex(reconciler.DeadlineExceeded,
+                                        "^the canonical phase reached its deadline$"):
+                reconciler.submit_dns_change("trustedrouter-com", {"additions": [], "deletions": []})
+        self.assertEqual(fake.call_args.kwargs["timeout"], self.DEADLINE - self.START)
+
+    def test_a_read_whose_last_attempt_the_deadline_cuts_short_raises_deadline_exceeded(self) -> None:
+        # Two attempts fail at once, the third runs into the deadline. That
+        # is the deadline's doing, as a backoff it cut short would be, not
+        # a read that failed; without a deadline it is the read's failure.
+        failed = subprocess.CompletedProcess(["gcloud"], 1, "", "UNAVAILABLE")
+
+        def run(command, **kwargs):
+            if len(timeouts) < 2:
+                timeouts.append(kwargs["timeout"])
+                return failed
+            timeouts.append(kwargs["timeout"])
+            self.clock[0] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        def sleep(seconds: float) -> None:
+            self.clock[0] += seconds
+
+        for deadline, raised, message in (
+                (self.START + 3.0, reconciler.DeadlineExceeded, "^the canonical phase reached its deadline$"),
+                (None, RuntimeError, "failed after 3 attempts: TimeoutExpired")):
+            timeouts: list[float] = []
+            with self.subTest(deadline=deadline), self.phase(deadline, phase="the canonical phase"), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                    mock.patch.object(reconciler.time, "sleep", side_effect=sleep), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(raised, message) as caught:
+                    reconciler.gcloud_json(["dns", "record-sets", "list"])
+                self.assertEqual(type(caught.exception), raised)
+                self.assertEqual(len(timeouts), 3)
 
 
 class ReconcileLeaseTests(unittest.TestCase):
@@ -2663,6 +3609,128 @@ class ReconcileLeaseTests(unittest.TestCase):
             reconciler.finish_reconcile_lease(lease, succeeded=True)
 
 
+class LeaseReleaseTests(unittest.TestCase):
+    """The scheduled job's release of its lease, run for real from main():
+    finish_reconcile_lease, its token and its write, with only the sockets
+    faked. Their timeouts bound each socket operation, so an answer that
+    trickles in would hold the release past the job's timeout; the deadline
+    over both (cleanup_deadline) ends it. The [FAIL] lines come first."""
+
+    START = 1000.0
+    ALERT = re.compile(r"^\[FAIL\] .*$", re.MULTILINE)
+
+    def pass_released(self, *, at: float, slow: str | None = None, late: bool = False, refused: bool = False,
+                      job: bool = True):
+        """A pass whose derived names are cut, and whose lease release begins
+        `at` seconds in. The answer to the `slow` request ("token" or "write")
+        trickles in, a byte every tenth of a second, for over twenty seconds;
+        once the pass is over it breaks off, or, if `late`, arrives whole, and
+        the worker left behind is waited for. `refused` stops the pass on a
+        changed drain, so that the lease is released as failed. Returns the
+        pass, the requests made as (which, the thread's name), and how long
+        the whole pass took."""
+        clock = [self.START]
+        stop = threading.Event()
+        requests: list[tuple[str, str]] = []
+        real_confidential, real_regional = reconciler.reconcile_confidential, reconciler.reconcile_regional
+
+        def confidential(*args, **kwargs):
+            clock[0] = self.START + 141.0
+            return real_confidential(*args, **kwargs)
+
+        def regional(*args, **kwargs):
+            real_regional(*args, **kwargs)
+            clock[0] = self.START + at
+            if refused:
+                raise reconciler.DrainsChangedError("the drains changed")
+
+        def trickle() -> None:
+            if stop.wait(0.1) and not late:
+                raise ConnectionResetError("the test is over")
+
+        def urlopen(request, timeout):
+            which = "token" if request.full_url == reconciler._METADATA_TOKEN_URL else "write"
+            requests.append((which, threading.current_thread().name))
+            body = json.dumps({"access_token": "synthetic"} if which == "token" else
+                              {"generation": "8", "name": "lock"}).encode() + b" " * 200
+            header = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+            return MembershipRecordTests.answer(
+                [header, *(body[i:i + 1] for i in range(len(body)))],
+                trickle if which == slow else (lambda: None))
+
+        # The mocks outlive the worker.
+        with mock.patch.object(reconciler.balancer, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(reconciler, "reconcile_confidential", side_effect=confidential), \
+                mock.patch.object(reconciler, "reconcile_regional", side_effect=regional), \
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=urlopen), \
+                worker_joined("lease-release"):
+            started = time.monotonic()
+            try:
+                result = run_reconcile(pending=frozenset(), real_confidential=True, lease=True,
+                                       real_release=True, job=job)
+                took = time.monotonic() - started
+            finally:
+                # Past every deadline, as it is when the job would be over.
+                clock[0] = self.START + reconciler.RECONCILE_JOB_SECONDS
+                stop.set()
+        return result, requests, took
+
+    def test_the_release_ends_fifteen_seconds_before_the_jobs_timeout(self) -> None:
+        for now, deadline in ((1100.0, 1165.0), (1163.0, 1165.0), (1164.0, 1166.0), (1170.0, 1172.0)):
+            with self.subTest(now=now), mock.patch.object(reconciler.balancer, "_monotonic", return_value=now):
+                # Too late for that, it still gets two seconds.
+                self.assertEqual(reconciler.cleanup_deadline(self.START), deadline)
+
+    def test_a_release_that_trickles_in_is_cut_at_its_deadline_after_the_fail_lines(self) -> None:
+        # 0.4 s of real time is left when the release begins.
+        for slow, asked in (("token", ["token"]), ("write", ["token", "write"])):
+            with self.subTest(slow=slow), mock.patch.object(reconciler, "CLEANUP_MINIMUM_SECONDS", 0.1):
+                result, requests, took = self.pass_released(at=164.6, slow=slow)
+                self.assertIsInstance(result.code, reconciler.DeadlineExceeded, result.log)
+                self.assertEqual(str(result.code), "the lease's release reached its deadline")
+                self.assertEqual([which for which, _thread in requests], asked)
+                self.assertLess(took, 10.0)
+                # What had failed was said before the release was tried.
+                self.assertEqual(len(self.ALERT.findall(result.log)), 1, result.log)
+                self.assertIn("[FAIL] the derived names", result.log)
+                self.assertNotIn("single-flight released", result.log)
+
+    def test_a_release_abandoned_while_it_fetched_its_token_writes_nothing(self) -> None:
+        # The token arrives once nobody waits for the release any more.
+        with mock.patch.object(reconciler, "CLEANUP_MINIMUM_SECONDS", 0.1):
+            result, requests, _took = self.pass_released(at=164.6, slow="token", late=True)
+        self.assertIsInstance(result.code, reconciler.DeadlineExceeded, result.log)
+        self.assertEqual(requests, [("token", "lease-release")])
+
+    def test_a_prompt_release_is_made_and_follows_the_fail_lines(self) -> None:
+        # Positive control, and a release that begins past its deadline (170 s
+        # in) is still tried: a lease left held makes the next runs skip.
+        for at in (150.0, 170.0):
+            with self.subTest(at=at):
+                result, requests, _took = self.pass_released(at=at)
+                self.assertEqual(result.code, 1, result.log)
+                self.assertEqual(requests, [("token", "lease-release"), ("write", "lease-release")])
+                self.assertLess(result.log.index("[FAIL] the derived names"),
+                                result.log.index("reconcile: single-flight released into cooldown"))
+
+    def test_the_release_of_a_failed_pass_is_cut_at_the_same_deadline(self) -> None:
+        with mock.patch.object(reconciler, "CLEANUP_MINIMUM_SECONDS", 0.1):
+            result, _requests, took = self.pass_released(at=164.6, slow="write", refused=True)
+        self.assertEqual(result.code, 1, result.log)
+        self.assertLess(took, 10.0)
+        self.assertIn("reconcile: failed to close failed lease: the lease's release reached its deadline",
+                      result.log)
+        self.assertLess(result.log.index("[FAIL] the derived names"), result.log.index("failed to close"))
+
+    def test_outside_the_job_the_release_is_what_it_always_was(self) -> None:
+        # A run with a lease and no job timeout: on the run's own thread. (Its
+        # slow derived names leave the membership after them no time.)
+        result, requests, _took = self.pass_released(at=164.6, job=False)
+        self.assertEqual(result.code, reconciler.MEMBERSHIP_FAILED_STATUS, result.log)
+        self.assertEqual(requests, [("token", "MainThread"), ("write", "MainThread")])
+        self.assertIn("reconcile: single-flight released into cooldown", result.log)
+
+
 class AttestationProbeTests(unittest.TestCase):
     def test_dns_membership_uses_one_fresh_nonce_sample(self) -> None:
         completed = mock.Mock(returncode=0, stdout="", stderr="")
@@ -2699,6 +3767,15 @@ class AttestationProbeTests(unittest.TestCase):
 
 
 class PersistentDrainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # With the setting `off` a drain flag first asks whether a canonical
+        # record still holds the balancer's address (balancer_engaged); in
+        # these tests none does, so the drain is the record alone, as it
+        # always was. tools/test_reconcile_balancer.py tests the rest.
+        patch = mock.patch.object(reconciler, "records_holding_the_balancer", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_drain_payload_round_trips_deterministically(self) -> None:
         encoded = reconciler.encode_drain_rrdatas(
             {
@@ -3292,7 +4369,10 @@ class GeoCanonicalTests(unittest.TestCase):
         self.assertEqual(result.changes, [])
         for name in old:
             self.assertEqual(result.a_reads[name], 1)
-        result = run_reconcile(pending=PENDING, unhealthy=(EAST,), initial_dns=old)
+        # Below the floor `off` checks each record against the balancer's
+        # address (canonical_below_the_floor); these hold only instances.
+        with mock.patch.object(reconciler.balancer, "address", return_value=BALANCER_ELSEWHERE):
+            result = run_reconcile(pending=PENDING, unhealthy=(EAST,), initial_dns=old)
         self.assertIn("MIN_HEALTHY=2", str(result.code))
         self.assertEqual(result.changes, [])
 
@@ -3511,9 +4591,13 @@ reconcile: pending regions get regional DNS only, never canonical: us-west1
 reconcile: excluding from canonical us-west1
 """
         old = {name: self.flat(name) for name in (self.CANONICAL, self.MIRROR)}
+        # Below the floor `off` checks each record against the balancer's
+        # address (canonical_below_the_floor), a read of its own; these hold
+        # only instances, so nothing else differs.
         for check in (HEALTH_CHECK, None, dict(HEALTH_CHECK, tcpHealthCheck={"port": 80})):
             with self.subTest(check=check), mock.patch.object(
-                    reconciler, "verify_health_check", side_effect=AssertionError("OFF read health check")):
+                    reconciler, "verify_health_check", side_effect=AssertionError("OFF read health check")), \
+                    mock.patch.object(reconciler.balancer, "address", return_value=BALANCER_ELSEWHERE):
                 result = run_reconcile(pending=PENDING, unhealthy=(EAST,),
                                        initial_dns=old, health_check=check)
                 self.assertEqual(str(result.code).encode(), (
@@ -3760,10 +4844,21 @@ class GeoReaderTests(unittest.TestCase):
         sync = self.load_script("sync-route53-api-aliases")
         for shape in (GeoCanonicalTests.flat, GeoCanonicalTests.geo_record, self.legacy_geo):
             row = shape(sync.SOURCE_RECORD)
-            # Route53 additionally requires public (not documentation) IPv4.
-            row = json.loads(json.dumps(row).replace(CENTRAL, "34.1.1.1").replace(EAST, "34.2.2.2"))
-            with mock.patch.object(sync, "run_json", return_value=[row]):
-                self.assertEqual(sync.source_ips(), ["34.1.1.1", "34.2.2.2"])
+            # Route53 additionally refuses what `ipaddress` calls private, the
+            # documentation ranges included: the shared address space of RFC
+            # 6598 is reserved, and not.
+            row = json.loads(json.dumps(row).replace(CENTRAL, "100.64.2.1").replace(EAST, "100.64.2.2"))
+            # The gateway balancer's address is read in every setting and left
+            # out of the copy; here it is in no record. The copy copies what
+            # the pass before it published, as that pass handed it over.
+            sync._VIEW.clear()
+            with tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": f"{directory}/handover.json"}), \
+                    mock.patch.object(sync, "run_json", side_effect=lambda command, timeout=None: (
+                        {"address": "100.64.0.9"} if "addresses" in command else [row])):
+                sync.balancer.write_membership(None, [], mode="off", published={
+                    (sync.SOURCE_ZONE, sync.SOURCE_RECORD): ["100.64.2.1", "100.64.2.2"]})
+                self.assertEqual(sync.source_ips(), ["100.64.2.1", "100.64.2.2"])
 
     def test_unknown_or_malformed_policies_fail_closed(self):
         invalid_targets = [{"externalEndpoints": "34.1.1.1"}, {"internalLoadBalancers": []},
@@ -3924,6 +5019,565 @@ class NyteDNSPolicyTests(unittest.TestCase):
         for call in run.call_args_list:
             self.assertIn("delete", call.args[0])
             self.assertNotIn("nytokenexchange.com.", call.args[0])
+
+
+def gcloud_answers(answer_for: Callable[[list[str]], str]) -> Callable[..., subprocess.CompletedProcess]:
+    """subprocess.run for every read of this tool: gcloud succeeds, and
+    prints `answer_for(command)`."""
+    def run(command, *args, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=answer_for(command), stderr="")
+    return run
+
+
+def naming(record: str, answer: str, otherwise: str = "[]") -> Callable[[list[str]], str]:
+    """gcloud's answer: `answer` to a listing of `record`, `otherwise` to anything else."""
+    return lambda command: answer if command[command.index("--name") + 1] == record else otherwise
+
+
+class StrictReaderTests(unittest.TestCase):
+    """Every reader of this tool, fed every answer that says nothing
+    (malformed_answers) through its real command runner (gcloud_json, and
+    the balancer module's for what it reads through it): each raises the
+    error a failed read raises, or its guard fails closed, and nothing it
+    raises or prints says what the answer held. Only a well-formed empty
+    listing is an absent record, and a well-formed record still reads."""
+
+    A, TXT, CNAME = "203.0.113.5", '"v2"', "target.example."
+
+    def setUp(self) -> None:
+        for patch in (mock.patch.object(reconciler.time, "sleep"),
+                      mock.patch.object(reconciler.balancer, "_sleep"),
+                      mock.patch.object(reconciler, "_BALANCER_ADDRESS", None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_read_that_fails_by_itself_near_a_deadline_is_not_one_the_deadline_cut(self) -> None:
+        # Every attempt gets less than its own timeout, and none is cut: the
+        # command does not start.
+        with mock.patch.object(reconciler.balancer, "_monotonic", return_value=1000.0), \
+                mock.patch.object(reconciler.subprocess, "run", side_effect=FileNotFoundError("gcloud")) as run, \
+                contextlib.redirect_stderr(io.StringIO()), \
+                reconciler._calls_until(1009.0, phase="the canonical phase"), \
+                self.assertRaises(RuntimeError) as raised:
+            reconciler.gcloud_json(["dns", "record-sets", "list"])
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [9.0] * 3)
+        self.assertIs(type(raised.exception), RuntimeError)
+        self.assertIn("failed after 3 attempts", str(raised.exception))
+
+    def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
+        """call(), with gcloud answering `answer_for(command)`: what it
+        returned or raised, and what it printed."""
+        printed = io.StringIO()
+        run = gcloud_answers(answer_for)
+        with mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                mock.patch.object(reconciler.balancer, "_run", side_effect=lambda command, timeout: run(command)), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                outcome: object = call()
+            except Exception as exc:  # noqa: BLE001 - the outcome under test
+                outcome = exc
+        return outcome, printed.getvalue()
+
+    def assert_unreadable(self, outcome: object, printed: str, kinds: tuple[type, ...] = (RuntimeError,)) -> None:
+        self.assertIsInstance(outcome, kinds)
+        assert isinstance(outcome, BaseException)
+        shown = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertFalse(leaks(shown + printed), shown + printed)
+
+    def test_a_record_set_is_read_by_one_rule_and_an_answer_that_says_nothing_is_never_absent(self) -> None:
+        for record_type, good in (("A", self.A), ("TXT", self.TXT), ("CNAME", self.CNAME)):
+            for label, answer in cloud_dns_listings("r.", record_type, good):
+                with self.subTest(record_type=record_type, answer=label):
+                    outcome, printed = self.read(lambda command: answer,
+                                                 lambda: reconciler.current_dns_record("z", "r.", record_type))
+                    self.assert_unreadable(outcome, printed)
+                    self.assertRegex(str(outcome), f"the {record_type} record r. could not be read|failed after")
+            # Positive controls: absent only from a well-formed listing, and
+            # a well-formed record read as it is.
+            for label, answer in cloud_dns_absent("r.", record_type, good):
+                with self.subTest(record_type=record_type, absent=label):
+                    self.assertIsNone(self.read(lambda command: answer,
+                                                lambda: reconciler.current_dns_record("z", "r.", record_type))[0])
+            well_formed = json.dumps([{"name": "r.", "type": record_type, "ttl": 60, "rrdatas": [good]}])
+            self.assertEqual(self.read(lambda command: well_formed,
+                                       lambda: reconciler.current_dns_record("z", "r.", record_type))[0],
+                             {"name": "r.", "type": record_type, "ttl": 60, "rrdatas": [good]})
+        # The TXT and A readers on top of it.
+        for label, answer in cloud_dns_listings("r.", "TXT", self.TXT):
+            with self.subTest(reader="current_dns_txt", answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: reconciler.current_dns_txt("z", "r.")))
+        for label, answer in cloud_dns_listings("r.", "A", self.A):
+            with self.subTest(reader="current_dns_ips", answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: reconciler.current_dns_ips("z", "r.")))
+        self.assertEqual(self.read(lambda command: "[]", lambda: reconciler.current_dns_txt("z", "r."))[0], [])
+        self.assertEqual(self.read(lambda command: "[]", lambda: reconciler.current_dns_ips("z", "r."))[0], [])
+        self.assertEqual(self.read(lambda command: json.dumps([{"name": "r.", "type": "TXT", "rrdatas": ["a", "b"]}]),
+                                   lambda: reconciler.current_dns_txt("z", "r."))[0], ["a", "b"])
+
+    def test_an_empty_answer_is_a_read_that_failed_and_is_tried_again(self) -> None:
+        """gcloud_json, this tool's runner, on its own: an answer that is
+        empty, blank or not JSON is a read that failed. It is tried again,
+        then refused, never read as [] and never said."""
+        answers = iter(["", " \n", "[]"])
+        self.assertEqual(self.read(lambda command: next(answers),
+                                   lambda: reconciler.gcloud_json(["dns", "record-sets", "list"]))[0], [])
+        for label, answer in NOTHING:
+            with self.subTest(answer=label):
+                calls: list[list[str]] = []
+                outcome, printed = self.read(lambda command: calls.append(command) or answer,
+                                             lambda: reconciler.gcloud_json(["dns", "record-sets", "list"]))
+                self.assert_unreadable(outcome, printed)
+                self.assertEqual(len(calls), reconciler.GCLOUD_ATTEMPTS)
+
+    def test_the_value_rule_refuses_every_value_that_says_nothing(self) -> None:
+        """The four checks every reader reads a value by (cloud_dns_records),
+        each on its own: what it stops raises ValueError, never another
+        error and never with the value, whatever its type."""
+        from cloud_dns_records import identity, members, one_of, unique
+
+        refused = {
+            "identity": [(value,) for value in ("", " ", " \t\n", None, 5, [SENTINEL], {SENTINEL: 1}, b"x")],
+            "members": [(value,) for value in ([], None, "", SENTINEL, {SENTINEL: 1}, (SENTINEL,), 5)],
+            "unique": [([SENTINEL, SENTINEL],), (["a", "b", "a"],), ([("a", "b"), ("a", "b")],)],
+            "one_of": [(value, ("HEALTHY", "UNHEALTHY")) for value in (
+                "", " ", "healthy", "NOT_A_KNOWN_VALUE", None, 5, ["HEALTHY"], {"HEALTHY": 1}, ("HEALTHY",))],
+        }
+        checks = {"identity": identity, "members": members, "unique": unique, "one_of": one_of}
+        for name, cases in refused.items():
+            for args in cases:
+                with self.subTest(check=name, args=repr(args)[:40]), self.assertRaises(ValueError) as raised:
+                    checks[name](*args)
+                self.assertFalse(leaks(str(raised.exception)))
+        # The value shapes of a state (malformed_answers.value_shapes): empty,
+        # blank, and one it does not know.
+        for label, shaped in value_shapes({"state": "HEALTHY"},
+                                          enums={"state": frozenset({"HEALTHY", "UNHEALTHY"})}):
+            with self.subTest(one_of=label), self.assertRaises(ValueError) as raised:
+                one_of(shaped["state"], ("HEALTHY", "UNHEALTHY"))
+            self.assertFalse(leaks(str(raised.exception)))
+        # Positive controls: what each lets through, as it was given.
+        self.assertEqual(identity(" a "), " a ")
+        self.assertEqual(members([0]), [0])
+        self.assertEqual(unique(iter(["a", "b"])), ["a", "b"])
+        self.assertEqual(one_of("HEALTHY", ("HEALTHY", "UNHEALTHY")), "HEALTHY")
+
+    def test_the_shared_rule_and_the_drain_gates_cli_refuse_what_says_nothing(self) -> None:
+        # cloud_dns_records.listed_record, which every tool here reads a
+        # record set by, and listed_record_ips (wait-canonical-drained.sh).
+        for label, answer in cloud_dns_listings("r.", "A", self.A):
+            try:
+                rows = json.loads(answer)
+            except ValueError:
+                continue  # not JSON: each tool's runner refuses it first
+            with self.subTest(answer=label):
+                with self.assertRaises(ValueError) as raised:
+                    listed_record(rows, "r.", "A")
+                self.assertFalse(leaks(str(raised.exception)))
+                with self.assertRaises(ValueError) as raised:
+                    listed_record_ips(rows, "r.")
+                self.assertFalse(leaks(str(raised.exception)))
+        # record_ips, which the readers built on the rule call on a record
+        # set they hold, refuses values that are not a list of addresses.
+        for values in (SENTINEL, None, 5, [5], [""], {"0": SENTINEL}):
+            with self.subTest(record_ips=repr(values)), self.assertRaises(ValueError) as raised:
+                record_ips({"name": "r.", "type": "A", "rrdatas": values})
+            self.assertFalse(leaks(str(raised.exception)))
+        self.assertIsNone(listed_record([], "r.", "A"))
+        self.assertEqual(listed_record_ips([{"name": "r.", "type": "A", "rrdatas": [self.A]}], "r."), [self.A])
+        # A GEO record is read whole: its rrdatas and its endpoints.
+        self.assertEqual(listed_record_ips(json.loads(cloud_dns_geo("r.", self.A)), "r."), [self.A])
+        self.assertEqual(self.read(lambda command: cloud_dns_geo("r.", self.A),
+                                   lambda: reconciler.current_dns_ips("z", "r."))[0], [self.A, self.A])
+
+    def test_a_drain_record_that_says_nothing_is_not_the_setting_off_without_drains(self) -> None:
+        record = reconciler.DRAIN_RECORD
+        for label, answer in (*cloud_dns_listings(record, "TXT", self.TXT), *drain_payloads(record)):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(naming(record, answer), reconciler.persistent_drains))
+        self.assertEqual(self.read(naming(record, "[]"), reconciler.persistent_drains)[0], {})
+        self.assertEqual(reconciler.observed_balancer_mode(), "off")
+        published = json.dumps([{"name": record, "type": "TXT", "rrdatas": ['"v3;balancer=mixed;us-east4=operator"']}])
+        self.assertEqual(self.read(naming(record, published), reconciler.persistent_drains)[0],
+                         {"us-east4": "operator"})
+        self.assertEqual(reconciler.observed_balancer_mode(), "mixed")
+
+    def test_with_the_setting_off_a_canonical_record_that_says_nothing_keeps_drains_following_the_balancer(self) -> None:
+        address = "198.51.100.7"
+        drain_record = json.dumps([{"name": reconciler.DRAIN_RECORD, "type": "TXT", "rrdatas": ['"v2"']}])
+
+        def answers(canonical: str) -> Callable[[list[str]], str]:
+            def answer(command: list[str]) -> str:
+                name = command[command.index("--name") + 1]
+                return {reconciler.RECORD: canonical, reconciler.DRAIN_RECORD: drain_record}.get(name, "[]")
+            return answer
+
+        with mock.patch.object(reconciler.balancer, "address", return_value=address):
+            for label, answer in cloud_dns_listings(reconciler.RECORD, "A", self.A):
+                with self.subTest(answer=label):
+                    engaged, printed = self.read(answers(answer), lambda: reconciler.balancer_engaged("off"))
+                    self.assertIs(engaged, True)
+                    self.assertIn("could not be read", printed)
+                    self.assertFalse(leaks(printed), printed)
+                    # The guard: the region is out of the balancer (capacity
+                    # 0) before its drain is recorded.
+                    steps = mock.Mock()
+                    with mock.patch.object(reconciler, "drain_balancer_backend", steps.drain), \
+                            mock.patch.object(reconciler, "set_dns_txt", steps.record):
+                        outcome, printed = self.read(answers(answer), lambda: reconciler.update_persistent_drain(
+                            "us-east4", enabled=True))
+                    self.assertEqual(outcome, {"us-east4": "operator"})
+                    self.assertEqual([call[0] for call in steps.mock_calls], ["drain", "record"])
+                    self.assertFalse(leaks(printed), printed)
+            # A drain record that says nothing records no drain, and takes
+            # nothing out of the balancer.
+            for label, answer in cloud_dns_listings(reconciler.DRAIN_RECORD, "TXT", self.TXT):
+                with self.subTest(drain_record=label):
+                    steps = mock.Mock()
+                    with mock.patch.object(reconciler, "drain_balancer_backend", steps.drain), \
+                            mock.patch.object(reconciler, "set_dns_txt", steps.record):
+                        outcome, printed = self.read(naming(reconciler.DRAIN_RECORD, answer),
+                                                     lambda: reconciler.update_persistent_drain("us-east4", enabled=True))
+                    self.assert_unreadable(outcome, printed)
+                    self.assertEqual(steps.mock_calls, [])
+            # Positive controls: read without the address, `off` is what it
+            # always was; read holding it, drains follow the balancer.
+            self.assertIs(self.read(answers("[]"), lambda: reconciler.balancer_engaged("off"))[0], False)
+            holding = json.dumps([{"name": reconciler.RECORD, "type": "A", "rrdatas": [self.A, address]}])
+            self.assertIs(self.read(answers(holding), lambda: reconciler.balancer_engaged("off"))[0], True)
+
+    def test_a_membership_marker_that_says_nothing_is_one_no_reader_trusts(self) -> None:
+        for label, answer in cloud_dns_listings("m.", "TXT", self.TXT):
+            with self.subTest(answer=label):
+                age, printed = self.read(lambda command: answer, lambda: reconciler.membership_marker_age("z", "m."))
+                self.assertIsNone(age)
+                self.assertIn("could not be read", printed)
+                self.assertFalse(leaks(printed), printed)
+        now = reconciler.membership_now()
+        marker = json.dumps([{"name": "m.", "type": "TXT", "rrdatas": [
+            reconciler.membership_marker_value(now - 5, [self.A])]}])
+        age = self.read(lambda command: marker, lambda: reconciler.membership_marker_age("z", "m.", [self.A]))[0]
+        self.assertIsInstance(age, int)
+        self.assertIsNone(self.read(lambda command: "[]", lambda: reconciler.membership_marker_age("z", "m."))[0])
+        # membership_marker itself (round 8), on the values of a TXT record
+        # current_dns_txt has read: one value away from a marker, or a value
+        # that is not one, is no marker.
+        value = reconciler.membership_marker_value(now - 5, [self.A])
+        payloads: list[tuple[str, object]] = list(value_shapes([value]))
+        payloads += [(label, [text]) for label, text in (
+            ("no quotes and no marker", SENTINEL), ("quotes around nothing", '""'), ("one quote", '"'),
+            ("another version", value.replace('"v2 ', '"v1 ')), ("no time", value.replace("at=", "at= ")),
+            ("a time that is not a number", f'"v2 at=x{now} set={"0" * 16}"'),
+            ("a set that is not a digest", f'"v2 at={now} set={SENTINEL}"'),
+            ("two pairs of quotes", f'"{value}"'), ("the marker and more", value[:-1] + ' extra"'))]
+        payloads += [("two markers", [value, reconciler.membership_marker_value(now, [self.A])])]
+        for label, rrdatas in payloads:
+            with self.subTest(marker=label):
+                self.assertIsNone(reconciler.membership_marker(rrdatas))
+        # Positive controls: quoted as Cloud DNS lists it, and unquoted.
+        self.assertEqual(reconciler.membership_marker([value]),
+                         (now - 5, reconciler.membership_set_digest([self.A])))
+        self.assertEqual(reconciler.membership_marker([value.strip('"')])[0], now - 5)
+
+    def test_an_instance_listing_that_says_nothing_is_not_an_empty_fleet(self) -> None:
+        zone = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a"
+
+        def instance(**fields: object) -> dict[str, object]:
+            return {"name": "i", "zone": zone,
+                    "networkInterfaces": [{"accessConfigs": [{"natIP": SENTINEL}]}], **fields}
+
+        def nic(**fields: object) -> dict[str, object]:
+            return instance(networkInterfaces=[fields])
+
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("a number", "5"), ("[null]", "[null]"),
+                  ("[1]", "[1]"), ("[{}]", "[{}]"), ("a list of strings", json.dumps([SENTINEL]))]
+        shapes += [(label, json.dumps([row])) for label, row in (
+            ("an instance without a name", {key: value for key, value in instance().items() if key != "name"}),
+            ("an instance without a zone", {key: value for key, value in instance().items() if key != "zone"}),
+            ("an instance without interfaces",
+             {key: value for key, value in instance().items() if key != "networkInterfaces"}),
+            ("a name that is not text", instance(name=5)),
+            ("a zone that is not text", instance(zone=[zone])),
+            ("interfaces that are not a list", instance(networkInterfaces={"accessConfigs": []})),
+            ("an interface that is not an object", instance(networkInterfaces=[SENTINEL])),
+            ("access configs that are not a list", nic(accessConfigs={"natIP": SENTINEL})),
+            ("an access config that is not an object", nic(accessConfigs=[SENTINEL])),
+            ("an address that is not text", nic(accessConfigs=[{"natIP": [SENTINEL]}])),
+        )]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, reconciler.discover_instances))
+        # Positive controls: no instance, an interface with no external
+        # address (no accessConfigs), one whose address is not assigned (no
+        # natIP), and one with an address.
+        for answer, fleet in (
+                ("[]", []),
+                (json.dumps([nic()]), []),
+                (json.dumps([nic(accessConfigs=[{"name": "external"}])]), []),
+                (json.dumps([nic(accessConfigs=[{"natIP": self.A}])]),
+                 [{"name": "i", "zone": "us-central1-a", "region": "us-central1", "ip": self.A}])):
+            with self.subTest(well_formed=answer):
+                self.assertEqual(self.read(lambda command: answer, reconciler.discover_instances)[0], fleet)
+        # The value rule: every listing one value away from a well-formed
+        # one (a blank name, zone or address, interfaces or access configs
+        # listed but none, an instance listed twice in either order) is
+        # unreadable, never an instance left out. Every interface is read,
+        # the one after the first address too (the round 7 nit).
+        good = [instance(name="i-1"), instance(name="i-2", networkInterfaces=[
+            {"accessConfigs": [{"natIP": self.A}]}, {"accessConfigs": [{"natIP": "203.0.113.6"}]}])]
+        self.assertEqual([vm["ip"] for vm in self.read(lambda command: json.dumps(good),
+                                                       reconciler.discover_instances)[0]], [SENTINEL, self.A])
+        for label, answer in value_shapes(good, keys={"": ("name",), "[].networkInterfaces": (),
+                                                      "[].networkInterfaces[].accessConfigs": ()},
+                                          may_be_empty=frozenset({""})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer), reconciler.discover_instances))
+        # Compute Engine names an instance once in its zone (both reviewers,
+        # round 8): the same name in a zone the inventory leaves out is
+        # another instance, ignored as any there is; in two zones the fleet
+        # serves, or twice in one zone anywhere, it cannot be told apart.
+        elsewhere = zone.replace("us-central1-a", "asia-south2-a")
+        served = zone.replace("us-central1-a", "us-east4-a")
+        twins = [instance(name="i-1", networkInterfaces=[{"accessConfigs": [{"natIP": self.A}]}]),
+                 instance(name="i-1", zone=elsewhere)]
+        self.assertEqual(self.read(lambda command: json.dumps(twins), reconciler.discover_instances)[0],
+                         [{"name": "i-1", "zone": "us-central1-a", "region": "us-central1", "ip": self.A}])
+        for label, rows in (("in two zones the fleet serves", [twins[0], dict(twins[1], zone=served)]),
+                            ("twice in one zone the inventory leaves out", [twins[0], twins[1], twins[1]])):
+            with self.subTest(twins=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(rows), reconciler.discover_instances))
+
+    def test_a_managed_zone_that_says_nothing_refuses_geo(self) -> None:
+        shapes = [*NOT_AN_OBJECT, ("an object without visibility", "{}")]
+        shapes += [(label, json.dumps({"visibility": "public", **fields})) for label, fields in (
+            ("no DNSSEC configuration", {}),
+            ("a DNSSEC configuration that is not an object", {"dnssecConfig": SENTINEL}),
+            ("a DNSSEC state that is not text", {"dnssecConfig": {"state": 5}}),
+        )]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, lambda: reconciler.verify_geo_zones([])),
+                                       kinds=(RuntimeError, ValueError))
+        public = json.dumps({"visibility": "public", "dnssecConfig": {"state": "off"}})
+        self.assertIsNone(self.read(lambda command: public, lambda: reconciler.verify_geo_zones([]))[0])
+        # The value rule: a visibility or a DNSSEC state that is blank, or
+        # one the API does not name, refuses GEO.
+        for label, answer in value_shapes(json.loads(public), enums={
+                "visibility": frozenset({"public", "private"}), "dnssecConfig.state": frozenset({"on", "off", "transfer"})}):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer),
+                                                  lambda: reconciler.verify_geo_zones([])),
+                                       kinds=(RuntimeError, ValueError))
+
+    def test_a_template_or_an_image_that_says_nothing_is_a_refusal(self) -> None:
+        digest = "sha256:" + "c" * 64
+        backend = reconciler.balancer.Backend("us-east4", "quill-enclave-mig-useast4", 0.0)
+
+        def template(**fields: object) -> dict[str, object]:
+            return {"name": "quill-enclave-tpl-useast4-001", "properties": {"metadata": {"items": [
+                {"key": "tee-image-reference", "value": f"registry.example/enclave@{digest}"}]}}, **fields}
+
+        def answers(listing: str, image: str = "{}") -> Callable[[list[str]], str]:
+            return lambda command: image if "images" in command else listing
+
+        shapes = [(label, answers(answer)) for label, answer in (
+            *NOTHING, ("null", "null"), ("an object", "{}"), ("a number", "5"), ("[null]", "[null]"),
+            ("[1]", "[1]"), ("[{}]", "[{}]"),
+            ("properties that are not an object", json.dumps([template(properties=SENTINEL)])),
+            ("metadata that is not an object", json.dumps([template(properties={"metadata": SENTINEL})])),
+            ("items that are not a list", json.dumps([template(properties={"metadata": {"items": SENTINEL}})])),
+            ("items missing", json.dumps([template(properties={"metadata": {}})])),
+            ("an image reference that is a number", json.dumps([template(properties={"metadata": {"items": [
+                {"key": "tee-image-reference", "value": 5}]}})])),
+            ("an image reference that is a list", json.dumps([template(properties={"metadata": {"items": [
+                {"key": "tee-image-reference", "value": [SENTINEL]}]}})])),
+            ("an item that is not an object", json.dumps([template(properties={"metadata": {"items": [
+                SENTINEL, {"key": "tee-image-reference", "value": f"registry.example/enclave@{digest}"}]}})])),
+        )]
+        by_tag = json.dumps([template(properties={"metadata": {"items": [
+            {"key": "tee-image-reference", "value": "registry.example/enclave:tag"}]}})])
+        shapes += [(f"an image that says nothing: {label}", answers(by_tag, answer)) for label, answer in (
+            *NOT_AN_OBJECT,
+            ("a summary that is not an object", json.dumps({"image_summary": SENTINEL})),
+            ("a digest that is not text", json.dumps({"image_summary": {"digest": 5}})),
+        )]
+        with mock.patch.object(reconciler.balancer, "capable_digests", return_value={digest}):
+            for label, answer_for in shapes:
+                with self.subTest(answer=label):
+                    outcome, printed = self.read(answer_for, lambda: reconciler.rollback_template_refusals([backend]))
+                    if isinstance(outcome, BaseException):
+                        self.assert_unreadable(outcome, printed, kinds=(reconciler.balancer.Unreadable,))
+                    else:
+                        self.assertTrue(outcome)
+                        self.assertFalse(leaks(str(outcome) + printed))
+            # Positive controls: a pinned capable image, and one by tag
+            # whose digest is capable.
+            self.assertEqual(self.read(answers(json.dumps([template()])),
+                                       lambda: reconciler.rollback_template_refusals([backend]))[0], [])
+            image = json.dumps({"image_summary": {"digest": digest}})
+            self.assertEqual(self.read(answers(by_tag, image),
+                                       lambda: reconciler.rollback_template_refusals([backend]))[0], [])
+            # The value rule: a listing one value away from a well-formed
+            # one (a blank name, key or image, no template or no item, a
+            # template or a key listed twice in either order) is a refusal
+            # that names no template it could not read (the round 7 should-fix).
+            # The image describe answers as if any reference it were asked
+            # about were capable, so that only the reader's own check refuses
+            # a blank one (never asking gcloud about it).
+            # Another item, whose value (which the reader does not read) the
+            # API may leave out: only its key is the reader's.
+            items = [{"key": "enable-oslogin"},
+                     {"key": "tee-image-reference", "value": f"registry.example/enclave@{digest}"}]
+            good = [template(name="quill-enclave-tpl-useast4-002", properties={"metadata": {"items": items}}),
+                    template(properties={"metadata": {"items": items}})]
+            self.assertEqual(self.read(answers(json.dumps(good), image),
+                                       lambda: reconciler.rollback_template_refusals([backend]))[0], [])
+            for label, answer in value_shapes(good, keys={"": ("name",), "[].properties.metadata.items": ("key",)}):
+                with self.subTest(value_rule=label):
+                    outcome, printed = self.read(answers(json.dumps(answer), image),
+                                                 lambda: reconciler.rollback_template_refusals([backend]))
+                    self.assertTrue(outcome and not isinstance(outcome, BaseException), outcome)
+                    self.assertFalse(leaks(str(outcome) + printed))
+            # A name that is not one of the region's templates is not said.
+            named = [template(name=SENTINEL), template()]
+            outcome, printed = self.read(answers(json.dumps(named)),
+                                         lambda: reconciler.rollback_template_refusals([backend]))
+            self.assertEqual(outcome, ["us-east4: the instance template listing could not be understood"])
+
+    def test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten(self) -> None:
+        writes: list[list[str]] = []
+
+        def answers(cname: str) -> Callable[[list[str]], str]:
+            def answer(command: list[str]) -> str:
+                if "list" not in command:
+                    writes.append(command)
+                    return ""
+                return cname if command[command.index("--type") + 1] == "CNAME" else "[]"
+            return answer
+
+        record = "_acme-challenge.api.confidential.quillrouter.com."
+        target = "_acme-challenge.api-confidential-quillrouter.trustedrouter.com."
+        calls = {
+            "set_dns_ips": ("r.", lambda: reconciler.set_dns_ips("z", "r.", [self.A, "203.0.113.6"])),
+            "the confidential delegation": (
+                record, lambda: reconciler.provision_confidential_challenge_delegation(apply=True)),
+            "a NYTE delegation": ("_acme-challenge.api.example.com.", lambda: reconciler.provision_challenge_delegations(
+                [("z", "api.example.com")], apply=True)),
+        }
+        with mock.patch.object(reconciler, "_check_pinned_drains"):
+            for reader, (name, call) in calls.items():
+                for label, answer in cloud_dns_listings(name, "CNAME", self.CNAME):
+                    with self.subTest(reader=reader, answer=label):
+                        self.assert_unreadable(*self.read(answers(answer), call))
+                        self.assertEqual(writes, [])
+            # Positive control: the delegation already in place is left as it is.
+            in_place = json.dumps([{"name": record, "type": "CNAME", "ttl": 60, "rrdatas": [target]}])
+            self.assertIsNone(self.read(answers(in_place),
+                                        lambda: reconciler.provision_confidential_challenge_delegation(apply=True))[0])
+            self.assertEqual(writes, [])
+            # And a NYTE name that holds no delegation yet is read as such,
+            # and given its own.
+            self.assertIsNone(self.read(answers("[]"), calls["a NYTE delegation"][1])[0])
+            self.assertEqual([command[:5] for command in writes], [["gcloud", "dns", "record-sets", "create",
+                                                                   "_acme-challenge.api.example.com."]])
+            writes.clear()
+            # replace_cname_with_ips itself (round 8): a CNAME one value away
+            # from a good one, or whose TTL is not a number of seconds, starts
+            # no transaction, and what it raises does not say what it held.
+            good = {"name": "r.", "type": "CNAME", "ttl": 60, "rrdatas": [self.CNAME]}
+            shapes: list[tuple[str, object]] = list(value_shapes(good, unread=frozenset({"name", "type"})))
+            shapes += [(f"a TTL {label}", dict(good, ttl=ttl)) for label, ttl in (
+                ("that is true", True), ("that is false", False), ("that is text", "60"), ("below zero", -1),
+                ("that is a fraction", 1.5), ("null", None), ("that is a list", [60]),
+                ("that is the sentinel", SENTINEL))]
+            shapes += [("no rrdatas", {key: value for key, value in good.items() if key != "rrdatas"}),
+                       ("rrdatas null", dict(good, rrdatas=None)), ("rrdatas that are text", dict(good, rrdatas=SENTINEL)),
+                       ("rrdatas that hold a number", dict(good, rrdatas=[self.CNAME, 5]))]
+            for label, cname in shapes:
+                with self.subTest(replace=label):
+                    self.assert_unreadable(*self.read(answers("[]"), lambda: reconciler.replace_cname_with_ips(
+                        "z", "r.", cname, [self.A])))
+                    self.assertEqual(writes, [])
+            # Positive controls: a TTL of 0 is removed as 0, and one the
+            # record does not list as TTL.
+            without_ttl = {key: value for key, value in good.items() if key != "ttl"}
+            for cname, listed in ((dict(good, ttl=0), "0"), (without_ttl, str(reconciler.TTL))):
+                writes.clear()
+                outcome, printed = self.read(answers("[]"), lambda: reconciler.replace_cname_with_ips(
+                    "z", "r.", cname, [self.A]))
+                self.assertIsNone(outcome, printed)
+                remove = next(command for command in writes if "remove" in command)
+                self.assertEqual(remove[remove.index("--ttl") + 1], listed)
+                self.assertIn(self.CNAME, remove)
+
+    def test_the_round_7_reviewers_repros(self) -> None:
+        """Each as the reviewers ran it, through the real readers: once read
+        as off with no drains, as a canonical record without the balancer,
+        or with what the record held in the error."""
+        payload = '"v3;balancer=only;us-east4=operator"'
+        for label, rows in (("an empty drain name", [{"name": "", "type": "TXT", "rrdatas": [payload]}]),
+                            ("an empty drain type", [{"name": reconciler.DRAIN_RECORD, "type": "",
+                                                      "rrdatas": [payload]}])):
+            with self.subTest(label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(rows), reconciler.persistent_drains))
+        # An empty GEO policy under off: drains still follow the balancer.
+        geo = json.dumps([{"name": reconciler.RECORD, "type": "A", "routingPolicy": {"geo": {"items": []}}}])
+        with mock.patch.object(reconciler.balancer, "address", return_value="198.51.100.7"):
+            engaged, printed = self.read(lambda command: geo, lambda: reconciler.balancer_engaged("off"))
+        self.assertIs(engaged, True, printed)
+        # Drain entries that are not drains, read before the balancer's
+        # address is known: nothing raised or printed says what they hold.
+        for payload in (f"v2;{SENTINEL}", f"v2;{SENTINEL}=operator", f"v2;us-east4={SENTINEL}", f"v1;{SENTINEL}"):
+            raw = json.dumps([{"name": reconciler.DRAIN_RECORD, "type": "TXT", "rrdatas": [json.dumps(payload)]}])
+            with self.subTest(payload=payload.replace(SENTINEL, "<sentinel>")):
+                self.assert_unreadable(*self.read(lambda command: raw,
+                                                  lambda: reconciler._without_the_address(reconciler.persistent_drains)))
+
+    def test_the_round_8_reviewers_repros(self) -> None:
+        """A GEO item whose address field says nothing, beside the other
+        form holding an address that is not the balancer's: under off,
+        drains still follow the balancer (a drain is not recorded without
+        taking the region out of it)."""
+        vm = "203.0.113.5"
+        for label, item in (
+                ("targets null beside rrdatas", {"rrdatas": [vm], "healthCheckedTargets": None}),
+                ("endpoints empty beside rrdatas", {"rrdatas": [vm], "healthCheckedTargets": {"externalEndpoints": []}}),
+                ("rrdatas empty beside endpoints", {"rrdatas": [], "healthCheckedTargets": {"externalEndpoints": [vm]}})):
+            geo = json.dumps([{"name": reconciler.RECORD, "type": "A", "routingPolicy": {"geo": {"items": [
+                {"location": "us-east4", **item}]}}}])
+            with self.subTest(label), mock.patch.object(reconciler.balancer, "address", return_value="198.51.100.7"):
+                engaged, printed = self.read(lambda command: geo, lambda: reconciler.balancer_engaged("off"))
+                self.assertIs(engaged, True, printed)
+        # Both forms well formed, neither holding the balancer: off is off.
+        geo = json.dumps([{"name": reconciler.RECORD, "type": "A", "routingPolicy": {"geo": {"items": [
+            {"location": "us-east4", "rrdatas": [vm], "healthCheckedTargets": {"externalEndpoints": ["203.0.113.6"]}}]}}}])
+        with mock.patch.object(reconciler.balancer, "address", return_value="198.51.100.7"):
+            engaged, printed = self.read(lambda command: geo if "--name" not in command or reconciler.RECORD in command
+                                         else "[]", lambda: reconciler.balancer_engaged("off"))
+        self.assertIs(engaged, False, printed)
+
+    def test_a_change_answer_that_says_nothing_is_no_change(self) -> None:
+        def sent(body: str) -> Callable[..., object]:
+            return lambda request, timeout: contextlib.nullcontext(io.BytesIO(body.encode()))
+
+        # A change request's answer that is not JSON at all fails as the
+        # transport does; one that is JSON must name the change.
+        shapes = [(label, answer) for label, answer in NOT_AN_OBJECT if answer not in dict(NOTHING).values()]
+        shapes += [("no change ID", "{}"), ("an ID that is not text", json.dumps({"id": 5}))]
+        # The value rule: an ID that is blank names no change.
+        shapes += [(label, json.dumps(answer)) for label, answer in value_shapes({"id": "7"})]
+        token = subprocess.CompletedProcess(["gcloud"], 0, "token\n", "")
+        for label, answer in shapes:
+            with self.subTest(answer=label), \
+                    mock.patch.object(reconciler.subprocess, "run", return_value=token), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=sent(answer)), \
+                    self.assertRaisesRegex(RuntimeError, "no change ID") as raised:
+                reconciler.submit_dns_change("z", {"additions": [], "deletions": []})
+            self.assertFalse(leaks(str(raised.exception)))
+        with mock.patch.object(reconciler.subprocess, "run", return_value=token), \
+                mock.patch.object(reconciler, "_check_pinned_drains"), \
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=sent('{"id": "7"}')):
+            self.assertIsNone(reconciler.submit_dns_change("z", {"additions": [], "deletions": []}))
 
 
 if __name__ == "__main__":

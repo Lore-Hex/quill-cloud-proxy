@@ -9,15 +9,13 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/directproviders"
 )
 
 // This policy is compiled into the measured image. No request, environment
 // variable, catalog entry, or bootstrap response can add a destination.
 var providerEgressHosts = func() map[string]struct{} {
 	hosts := map[string]struct{}{}
-	for _, spec := range directproviders.All() {
+	for _, spec := range compiledEgressSpecs() {
 		// These require their dedicated encrypted transports, not ordinary HTTPS.
 		if spec.Provider == "privatemode" || spec.Provider == "maple" {
 			continue

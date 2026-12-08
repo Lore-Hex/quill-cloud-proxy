@@ -36,6 +36,7 @@ func TestLiveProviderWaveImageModels(t *testing.T) {
 		"black-forest-labs/flux-2-pro",
 		"black-forest-labs/flux-2-max",
 		"black-forest-labs/flux-2-flex",
+		"black-forest-labs/flux-3-image-klein",
 	}
 	for _, model := range models {
 		t.Run(model, func(t *testing.T) {
