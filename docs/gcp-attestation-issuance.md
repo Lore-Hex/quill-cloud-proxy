@@ -79,16 +79,21 @@ one token at a time. Nothing uses the lane until key custody is switched on.
   queue is therefore one entry.
 - A waiting custody mint is served next, after the mint that is in progress
   when it arrives. The public caller that obtains the launcher next gives it up
-  to the custody mint, goes on waiting inside its unchanged fifteen-second
-  queue limit, and is given the launcher straight back when the custody mint
-  ends, ahead of the other public callers that are waiting. If its limit runs
-  out first, it answers the same retryable 503 as behind any slow mint.
+  to the custody mint once, goes on waiting inside its unchanged fifteen-second
+  queue limit, and is given the launcher straight back when that custody mint
+  ends, ahead of the other public callers that are waiting; it then runs its own
+  mint without yielding that slot again. When the custody mint ends, the
+  hand-back waits until either the lender takes the slot back or the lender's
+  own wait ends, and releases the slot to the rest of the queue only in the
+  second case. If the lender's limit runs out first, it answers the same
+  retryable 503 as behind any slow mint.
 - One attempt is limited to ninety seconds, waiting included, unless the caller
   sets its own deadline: up to thirty seconds for the mint in progress, up to
   thirty for its own, and slack. The mint itself has the same thirty-second
   limit as every other.
 
 What this can cost a public caller is one more mint to wait for, inside the
-same queue and issuance limits as before. Two custody mints one right after
-the other can make the same waiting caller give up its turn twice. With no
-custody mint waiting, the public path behaves as described above.
+same queue and issuance limits as before. A caller that gave up its turn mints
+right after that one custody mint, so two custody mints one right after the
+other do not cost the same waiting caller two turns. With no custody mint
+waiting, the public path behaves as described above.

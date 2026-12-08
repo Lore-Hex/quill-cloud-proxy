@@ -1028,3 +1028,459 @@ func TestLauncherLanesNeverMintTwoAtOnceUnderLoad(t *testing.T) {
 	}
 	idle(t, queue)
 }
+
+func TestPublicLenderMintsBetweenSequentialBoundMints(t *testing.T) {
+	// Public mints take 1 s and custody mints 8 s. P0 is minting, P1 waits,
+	// and custody asks for two tokens in a row. P1 lends its slot to the first
+	// custody mint, receives the slot straight back at 9 s, and mints before
+	// the second custody mint starts; P1 never lends the returned slot again.
+	inBubble(t, func(t *testing.T) {
+		launcher := &fakeLauncher{took: func(call launcherCall) time.Duration {
+			if call.internal() {
+				return 8 * time.Second
+			}
+			return time.Second
+		}}
+		queue := productionQueue()
+		setLauncher(queue, launcher.mint)
+		start := time.Now()
+
+		public := make([]chan error, 2)
+		for i := range 2 {
+			public[i] = make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), fmt.Sprintf("public-%d", i)); public[i] <- err }()
+			synctest.Wait()
+		}
+		for _, aud := range []string{wantPeerAudience, wantSealingAudience} {
+			if _, err := MintBoundToken(t.Context(), aud, testBinding(1)); err != nil {
+				t.Fatalf("custody %s: %v", aud, err)
+			}
+		}
+		for i, ch := range public {
+			if err := <-ch; err != nil {
+				t.Fatalf("public-%d: %v", i, err)
+			}
+		}
+
+		calls := launcher.seen()
+		if len(calls) != 4 {
+			t.Fatalf("launcher calls = %d, want 4", len(calls))
+		}
+		if !calls[0].from("public-0") || !calls[1].internal() || !calls[2].from("public-1") || !calls[3].internal() {
+			t.Fatalf("unexpected call order: %+v", calls)
+		}
+		if got, want := calls[2].started.Sub(start), 9*time.Second; got != want {
+			t.Fatalf("public-1 started at +%s, want +%s", got, want)
+		}
+		if most := launcher.mostAtOnce(); most != 1 {
+			t.Fatalf("%d mints ran at once", most)
+		}
+		idle(t, queue)
+	})
+}
+
+func TestHandbackWaitsForLenderBeforeReleasingSlot(t *testing.T) {
+	t.Run("lender held before its wait", func(t *testing.T) {
+		oldAfterYield := afterYieldForTest
+		defer func() { afterYieldForTest = oldAfterYield }()
+
+		inBubble(t, func(t *testing.T) {
+			lent := make(chan struct{}, 1)
+			resumeLender := make(chan struct{})
+			var resumeOnce sync.Once
+			resume := func() { resumeOnce.Do(func() { close(resumeLender) }) }
+			defer resume()
+			afterYieldForTest = func() {
+				lent <- struct{}{}
+				<-resumeLender
+			}
+			launcher := &fakeLauncher{took: func(launcherCall) time.Duration { return 8 * time.Second }}
+			queue := productionQueue()
+			setLauncher(queue, launcher.mint)
+			start := time.Now()
+
+			results := make([]chan error, 3)
+			for i := range 3 {
+				results[i] = make(chan error, 1)
+				go func() { _, err := publicMint(t.Context(), fmt.Sprintf("public-%d", i)); results[i] <- err }()
+				synctest.Wait()
+			}
+			custody := make(chan error, 1)
+			go func() {
+				_, err := queue.mintInternal(&lateCancel{Context: t.Context()}, []byte(`{"audience":"`+wantPeerAudience+`"}`))
+				custody <- err
+			}()
+
+			// Wait until P0 ends at 8 s and P1 has lent the slot and paused
+			// right before its select; custody then cancels and enters endInternal.
+			<-lent
+			synctest.Wait()
+
+			select {
+			case err := <-custody:
+				t.Fatalf("custody finished before the lender resumed: %v", err)
+			default:
+			}
+			if len(queue.active) != 1 || len(queue.internal) != 1 {
+				t.Fatalf("slot or internal lane released early: active=%d internal=%d", len(queue.active), len(queue.internal))
+			}
+			if _, err := MintBoundToken(t.Context(), wantSealingAudience, testBinding(2)); !errors.Is(err, ErrBoundTokenBusy) {
+				t.Fatalf("second custody mint while hand-back pending = %v, want ErrBoundTokenBusy", err)
+			}
+			if got := len(launcher.seen()); got != 1 {
+				t.Fatalf("another caller reached the launcher while lender was held: %d calls", got)
+			}
+
+			resume()
+			if err := <-custody; !errors.Is(err, context.Canceled) || !errors.Is(err, ErrIssuerUnavailable) {
+				t.Fatalf("custody result: %v", err)
+			}
+			if err := <-results[0]; err != nil {
+				t.Fatalf("public-0: %v", err)
+			}
+			if err := <-results[1]; err != nil {
+				t.Fatalf("public-1 lost its slot: %v", err)
+			}
+			if err := <-results[2]; !errors.Is(err, ErrIssuerUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("public-2: %v, want queue timeout behind public-1", err)
+			}
+
+			calls := launcher.seen()
+			if len(calls) != 2 || !calls[0].from("public-0") || !calls[1].from("public-1") {
+				t.Fatalf("unexpected launcher calls: %+v", calls)
+			}
+			if got, want := calls[1].started.Sub(start), 8*time.Second; got != want {
+				t.Fatalf("public-1 started at +%s, want +%s", got, want)
+			}
+			if most := launcher.mostAtOnce(); most != 1 {
+				t.Fatalf("%d mints ran at once", most)
+			}
+			idle(t, queue)
+		})
+	})
+
+	t.Run("immediate custody cancellation without hook", func(t *testing.T) {
+		inBubble(t, func(t *testing.T) {
+			launcher := &fakeLauncher{took: func(launcherCall) time.Duration { return 8 * time.Second }}
+			queue := productionQueue()
+			setLauncher(queue, launcher.mint)
+
+			results := make([]chan error, 3)
+			for i := range 3 {
+				results[i] = make(chan error, 1)
+				go func() { _, err := publicMint(t.Context(), fmt.Sprintf("public-%d", i)); results[i] <- err }()
+				synctest.Wait()
+			}
+			_, err := queue.mintInternal(&lateCancel{Context: t.Context()}, []byte(`{"audience":"`+wantPeerAudience+`"}`))
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("custody result: %v", err)
+			}
+			for i, ch := range results {
+				err := <-ch
+				if i < 2 && err != nil {
+					t.Errorf("public-%d lost its token: %v", i, err)
+				}
+			}
+			calls := launcher.seen()
+			if len(calls) < 2 || !calls[0].from("public-0") || !calls[1].from("public-1") {
+				t.Fatalf("unexpected launcher calls: %+v", calls)
+			}
+			if most := launcher.mostAtOnce(); most != 1 {
+				t.Fatalf("%d mints ran at once", most)
+			}
+			idle(t, queue)
+		})
+	})
+
+	t.Run("endInternal holds slot until lender receives or gives up", func(t *testing.T) {
+		inBubble(t, func(t *testing.T) {
+			queue := newTokenQueue(4, 15*time.Second, 30*time.Second)
+
+			// Live lender that is not receiving yet: slot stays held until it receives.
+			queue.active <- struct{}{}
+			waitCtx, cancelWait := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancelWait()
+			loan := slotLoan{back: make(chan struct{}), done: waitCtx.Done()}
+			done := make(chan struct{})
+			go func() {
+				queue.endInternal(loan)
+				close(done)
+			}()
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatal("endInternal returned before the lender received or timed out")
+			default:
+			}
+			if len(queue.active) != 1 {
+				t.Fatal("live lender's reserved slot was released before it resumed")
+			}
+			<-loan.back
+			<-done
+			if len(queue.active) != 1 {
+				t.Fatal("slot was released even though the lender took it back")
+			}
+			<-queue.active
+
+			// Lender whose wait runs out without receiving: slot is released then.
+			queue.active <- struct{}{}
+			waitCtx2, cancelWait2 := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancelWait2()
+			loan2 := slotLoan{back: make(chan struct{}), done: waitCtx2.Done()}
+			done2 := make(chan struct{})
+			began := time.Now()
+			go func() {
+				queue.endInternal(loan2)
+				close(done2)
+			}()
+			synctest.Wait()
+			if len(queue.active) != 1 {
+				t.Fatal("slot was released before lender's wait ended")
+			}
+			<-done2
+			if waited := time.Since(began); waited != 5*time.Second {
+				t.Fatalf("endInternal released after %s, want 5s", waited)
+			}
+			idle(t, queue)
+		})
+	})
+}
+
+func TestLenderWaitTimeoutReleasesSlotAfterBoundMint(t *testing.T) {
+	t.Run("while custody mint is running", func(t *testing.T) {
+		inBubble(t, func(t *testing.T) {
+			launcher := &fakeLauncher{took: func(call launcherCall) time.Duration {
+				if call.internal() {
+					return 12 * time.Second
+				}
+				return 6 * time.Second
+			}}
+			queue := productionQueue()
+			setLauncher(queue, launcher.mint)
+
+			p0 := make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), "public-0"); p0 <- err }()
+			synctest.Wait()
+			p1 := make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), "public-1"); p1 <- err }()
+			synctest.Wait()
+			custody := make(chan error, 1)
+			go func() { _, err := MintBoundToken(t.Context(), wantPeerAudience, testBinding(7)); custody <- err }()
+
+			if err := <-p0; err != nil {
+				t.Fatalf("public-0: %v", err)
+			}
+			err := <-p1
+			if !errors.Is(err, ErrIssuerUnavailable) || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrBoundTokenBusy) {
+				t.Fatalf("public-1: %v, want queue timeout", err)
+			}
+			if err := <-custody; err != nil {
+				t.Fatalf("custody: %v", err)
+			}
+			synctest.Wait()
+			idle(t, queue)
+
+			// The slot is free again afterwards.
+			began := time.Now()
+			if _, err := publicMint(t.Context(), "public-2"); err != nil || time.Since(began) != 6*time.Second {
+				t.Fatalf("follow-up public mint: %v after %s", err, time.Since(began))
+			}
+			if most := launcher.mostAtOnce(); most != 1 {
+				t.Fatalf("%d mints ran at once", most)
+			}
+			idle(t, queue)
+		})
+	})
+
+	t.Run("while lender is held past its wait limit", func(t *testing.T) {
+		oldAfterYield := afterYieldForTest
+		defer func() { afterYieldForTest = oldAfterYield }()
+
+		inBubble(t, func(t *testing.T) {
+			lent := make(chan struct{}, 1)
+			resumeLender := make(chan struct{})
+			var resumeOnce sync.Once
+			resume := func() { resumeOnce.Do(func() { close(resumeLender) }) }
+			defer resume()
+			afterYieldForTest = func() {
+				lent <- struct{}{}
+				<-resumeLender
+			}
+			launcher := &fakeLauncher{took: func(launcherCall) time.Duration { return 6 * time.Second }}
+			queue := productionQueue()
+			setLauncher(queue, launcher.mint)
+			start := time.Now()
+
+			p0 := make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), "public-0"); p0 <- err }()
+			synctest.Wait()
+			p1 := make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), "public-1"); p1 <- err }()
+			synctest.Wait()
+			custody := make(chan error, 1)
+			go func() {
+				_, err := queue.mintInternal(&lateCancel{Context: t.Context()}, []byte(`{"audience":"`+wantPeerAudience+`"}`))
+				custody <- err
+			}()
+
+			<-lent
+			// Do not resume P1 yet: custody must unblock at P1's 15 s wait limit
+			// and release both active and internal.
+			if err := <-custody; !errors.Is(err, context.Canceled) {
+				t.Fatalf("custody: %v", err)
+			}
+			if got, want := time.Since(start), 15*time.Second; got != want {
+				t.Fatalf("custody unblocked at +%s, want +%s", got, want)
+			}
+			if err := <-p0; err != nil {
+				t.Fatalf("public-0: %v", err)
+			}
+			if len(queue.active) != 0 || len(queue.internal) != 0 {
+				t.Fatalf("slots left behind after lender deadline: active=%d internal=%d", len(queue.active), len(queue.internal))
+			}
+
+			// Resume P1 after endInternal already released the slot: P1 must see
+			// waitCtx.Done() and never touch active.
+			resume()
+			if err := <-p1; !errors.Is(err, ErrIssuerUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("public-1: %v, want queue timeout", err)
+			}
+			idle(t, queue)
+
+			// Follow-up mint succeeds cleanly.
+			if _, err := publicMint(t.Context(), "public-2"); err != nil {
+				t.Fatalf("follow-up public mint: %v", err)
+			}
+			idle(t, queue)
+		})
+	})
+}
+
+func TestLenderWaitEndingAtHandbackLeaksNothing(t *testing.T) {
+	t.Run("exact deadline at hand-back", func(t *testing.T) {
+		inBubble(t, func(t *testing.T) {
+			launcher := &fakeLauncher{took: func(call launcherCall) time.Duration {
+				if call.internal() {
+					return 10 * time.Second
+				}
+				return 5 * time.Second
+			}}
+			queue := productionQueue()
+			setLauncher(queue, launcher.mint)
+
+			p0 := make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), "public-0"); p0 <- err }()
+			synctest.Wait()
+			p1 := make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), "public-1"); p1 <- err }()
+			synctest.Wait()
+			// Custody starts at 5 s and ends at 15 s: the exact instant P1's
+			// 15 s wait limit expires.
+			custody := make(chan error, 1)
+			go func() { _, err := MintBoundToken(t.Context(), wantSealingAudience, testBinding(8)); custody <- err }()
+
+			if err := <-p0; err != nil {
+				t.Fatalf("public-0: %v", err)
+			}
+			if err := <-custody; err != nil {
+				t.Fatalf("custody: %v", err)
+			}
+			// Either outcome is valid when the deadline and hand-back fall on
+			// the same instant: P1 either wins the slot and mints or times out.
+			// Neither may leak a slot or overlap another mint.
+			if err := <-p1; err != nil && (!errors.Is(err, ErrIssuerUnavailable) || !errors.Is(err, context.DeadlineExceeded)) {
+				t.Fatalf("public-1: unexpected error %v", err)
+			}
+			synctest.Wait()
+			if most := launcher.mostAtOnce(); most != 1 {
+				t.Fatalf("%d mints ran at once", most)
+			}
+			idle(t, queue)
+
+			if _, err := publicMint(t.Context(), "public-2"); err != nil {
+				t.Fatalf("follow-up public mint: %v", err)
+			}
+			idle(t, queue)
+		})
+	})
+
+	t.Run("caller cancellation racing hand-back", func(t *testing.T) {
+		quietLog(t)
+		oldQueue, oldLauncher := launcherTokens, requestToken
+		defer func() { setLauncher(oldQueue, oldLauncher) }()
+		const rounds = 50
+		for round := range rounds {
+			queue := newTokenQueue(4, 15*time.Second, 30*time.Second)
+			var running, overlaps atomic.Int32
+			p0Started := make(chan struct{})
+			releaseP0 := make(chan struct{})
+			custodyStarted := make(chan struct{})
+			releaseCustody := make(chan struct{})
+
+			setLauncher(queue, func(ctx context.Context, body []byte) ([]byte, error) {
+				if running.Add(1) != 1 {
+					overlaps.Add(1)
+				}
+				defer running.Add(-1)
+				switch {
+				case bytes.Contains(body, []byte(hex.EncodeToString([]byte("public-0")))):
+					close(p0Started)
+					<-releaseP0
+				case bytes.Contains(body, []byte(wantPeerAudience)):
+					close(custodyStarted)
+					<-releaseCustody
+				}
+				return bytes.Clone(body), nil
+			})
+
+			p0 := make(chan error, 1)
+			go func() { _, err := publicMint(t.Context(), "public-0"); p0 <- err }()
+			<-p0Started
+
+			ctx1, cancel1 := context.WithCancel(t.Context())
+			p1 := make(chan error, 1)
+			go func() { _, err := publicMint(ctx1, "public-1"); p1 <- err }()
+			waitFor(t, "public-1 admitted", func() bool { return len(queue.admitted) == 2 })
+			runtime.Gosched()
+
+			custody := make(chan error, 1)
+			go func() {
+				_, err := MintBoundToken(t.Context(), wantPeerAudience, testBinding(byte(round)))
+				custody <- err
+			}()
+			waitFor(t, "custody waiting", func() bool { return len(queue.internal) == 1 })
+
+			close(releaseP0)
+			<-custodyStarted
+
+			// Race the lender's cancellation directly against custody finishing.
+			if round%2 == 0 {
+				go cancel1()
+				close(releaseCustody)
+			} else {
+				go close(releaseCustody)
+				cancel1()
+			}
+
+			if err := <-p0; err != nil {
+				t.Fatalf("round %d public-0: %v", round, err)
+			}
+			if err := <-custody; err != nil {
+				t.Fatalf("round %d custody: %v", round, err)
+			}
+			if err := <-p1; err != nil && (!errors.Is(err, ErrIssuerUnavailable) || !errors.Is(err, context.Canceled)) {
+				t.Fatalf("round %d public-1: unexpected error %v", round, err)
+			}
+			if overlaps.Load() != 0 {
+				t.Fatalf("round %d: %d overlapping mints", round, overlaps.Load())
+			}
+			idle(t, queue)
+
+			// Confirm the slot is free afterwards.
+			if _, err := publicMint(t.Context(), "public-after"); err != nil {
+				t.Fatalf("round %d follow-up public mint: %v", round, err)
+			}
+			idle(t, queue)
+		}
+	})
+}

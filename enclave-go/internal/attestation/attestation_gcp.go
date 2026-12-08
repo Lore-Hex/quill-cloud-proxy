@@ -77,6 +77,12 @@ const receiptKeyNoncePrefix = "rkv1"
 var requestToken = requestTokenFromLauncher
 var launcherTokens = newTokenQueue(4, launcherQueueWait, 30*time.Second)
 
+// afterYieldForTest, if non-nil, runs in mint right after lending the active
+// slot to a waiting custody mint and before waiting for its return. It is nil
+// in production and exists only so a test can hold the lender in that gap
+// deterministically.
+var afterYieldForTest func()
+
 // launcherQueueWait bounds how long a caller waits for the launcher while
 // another token is being minted. Google's issuer occasionally takes 8 to 15 s
 // in some regions; with a 5 s wait, every caller queued behind one such mint
@@ -105,8 +111,20 @@ type tokenQueue struct {
 	internal chan struct{}
 	// yield is how a caller of mint that has just obtained the active slot
 	// gives it to a waiting custody mint. It sends the channel on which it
-	// then waits to be given the slot back.
-	yield chan chan struct{}
+	// then waits to be given the slot back, together with its wait context's
+	// done channel so endInternal knows whether the lender is still waiting.
+	yield chan slotLoan
+}
+
+// slotLoan is what a caller of mint sends on yield when it lends the active
+// slot to a waiting custody mint.
+type slotLoan struct {
+	// back is an unbuffered channel on which endInternal hands the slot straight
+	// back to the lender.
+	back chan struct{}
+	// done is the lender's wait context Done channel; it closes when the
+	// lender's wait ends.
+	done <-chan struct{}
 }
 
 func newTokenQueue(waiters int, waitTimeout, mintTimeout time.Duration) *tokenQueue {
@@ -116,7 +134,7 @@ func newTokenQueue(waiters int, waitTimeout, mintTimeout time.Duration) *tokenQu
 		waitTimeout: waitTimeout,
 		mintTimeout: mintTimeout,
 		internal:    make(chan struct{}, 1),
-		yield:       make(chan chan struct{}),
+		yield:       make(chan slotLoan),
 	}
 }
 
@@ -134,27 +152,31 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	}
 	waitCtx, cancelWait := context.WithTimeout(ctx, q.waitTimeout)
 	defer cancelWait()
+	select {
+	case q.active <- struct{}{}:
+	case <-waitCtx.Done():
+		log.Printf("attestation.gcp_issuer outcome=queue_timeout queue_ms=%d", time.Since(started).Milliseconds())
+		return nil, errors.Join(ErrIssuerUnavailable, waitCtx.Err())
+	}
 	// A custody mint that is waiting when this caller obtains the slot goes
-	// first. The caller gives it the slot and waits on, inside the same wait
-	// limit, to be given the slot back; if the limit runs out first it answers
-	// as it would behind any slow mint. With no custody mint waiting the loop
-	// takes the slot once, as before.
-	var lent chan struct{} // nil until this caller has given the slot away
-	for owns := false; !owns; {
+	// first. The caller lends it the slot once and waits, inside the same wait
+	// limit, to be given the slot back; once returned, the slot is never lent
+	// again. If the limit runs out first it answers as it would behind any slow
+	// mint, and endInternal sees waitCtx.Done() closed and releases active.
+	// With no custody mint waiting, the caller keeps the slot directly.
+	loan := slotLoan{back: make(chan struct{}), done: waitCtx.Done()}
+	select {
+	case q.yield <- loan:
+		if afterYieldForTest != nil {
+			afterYieldForTest()
+		}
 		select {
-		case q.active <- struct{}{}:
-		case <-lent:
+		case <-loan.back:
 		case <-waitCtx.Done():
 			log.Printf("attestation.gcp_issuer outcome=queue_timeout queue_ms=%d", time.Since(started).Milliseconds())
 			return nil, errors.Join(ErrIssuerUnavailable, waitCtx.Err())
 		}
-		back := make(chan struct{})
-		select {
-		case q.yield <- back:
-			lent = back
-		default:
-			owns = true
-		}
+	default:
 	}
 	defer func() { <-q.active }()
 	// Cancellation and an available slot can become ready simultaneously.
@@ -219,15 +241,15 @@ func (q *tokenQueue) mintInternal(ctx context.Context, body []byte) ([]byte, err
 		log.Printf("attestation.gcp_issuer outcome=busy lane=internal")
 		return nil, ErrBoundTokenBusy
 	}
-	var lender chan struct{} // set when a caller of mint gave up the slot for this mint
+	var loan slotLoan // non-zero when a caller of mint gave up the slot for this mint
 	select {
 	case q.active <- struct{}{}:
-	case lender = <-q.yield:
+	case loan = <-q.yield:
 	case <-ctx.Done():
 		log.Printf("attestation.gcp_issuer outcome=queue_timeout queue_ms=%d lane=internal", time.Since(started).Milliseconds())
 		return nil, errors.Join(ErrIssuerUnavailable, ctx.Err())
 	}
-	defer q.endInternal(lender)
+	defer q.endInternal(loan)
 	// Cancellation and the slot can become ready simultaneously.
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(ErrIssuerUnavailable, err)
@@ -258,16 +280,20 @@ func (q *tokenQueue) mintInternal(ctx context.Context, body []byte) ([]byte, err
 	return token, nil
 }
 
-// endInternal gives up the active slot after a custody mint. The slot goes
-// straight back to the caller of mint that gave it up, so that caller keeps
-// its place in front of the others, unless it has stopped waiting; then the
-// slot is released for whoever is next.
-func (q *tokenQueue) endInternal(lender chan struct{}) {
-	if lender != nil {
+// endInternal gives up the active slot after a custody mint. Because it is
+// deferred after releasing internal, internal stays held until the hand-back is
+// settled. When a caller of mint lent the slot, endInternal waits until either
+// the lender takes the slot straight back (keeping its place ahead of the other
+// public waiters) or the lender's wait has ended (loan.done is closed); only in
+// the second case is active released for whoever is next. Because loan.back is
+// unbuffered and both sides select on the same done channel, exactly one
+// outcome occurs.
+func (q *tokenQueue) endInternal(loan slotLoan) {
+	if loan.back != nil {
 		select {
-		case lender <- struct{}{}:
+		case loan.back <- struct{}{}:
 			return
-		default:
+		case <-loan.done:
 		}
 	}
 	<-q.active
