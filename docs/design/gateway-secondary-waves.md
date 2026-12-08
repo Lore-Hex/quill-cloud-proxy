@@ -65,12 +65,18 @@ each verdict is attributable; each worker writes its own log, tailed with a
 `[region]` prefix, and the wave prints one verdict per region (promoted;
 stopped by a peer; deadline passed; or its own failure).
 
-The script does change in a wave (run alone, it behaves as before):
+The script does change in a wave (run alone, it behaves as before, but for
+the second copy at the end of this list):
 
 - **One DNS lock** for the wave, shared by the regions and their recoveries
   (`recover-gcp-region.sh` takes it too). The persistent drain is a
   read-modify-write of one TXT record with no compare-and-swap, so two regions
   updating it at once could lose each other's drain.
+- **One wait for the balancer.** A drain takes its region out of the balancer
+  and waits 90 seconds before it is recorded. In a wave the region is taken out
+  under the lock (`--start-drain-region`) and waits with the lock free, so the
+  regions wait at the same time; `--set-drain-region` then records the drain
+  at once. No drain is recorded sooner after its region is out than before.
 - **An abort file.** The first region to fail records itself, under that lock,
   before its recovery. Every other region checks it between steps, every MIG
   wait round, every second of its long read-only waits (which are stopped at
@@ -100,12 +106,31 @@ The script does change in a wave (run alone, it behaves as before):
   sync: that sync is now tolerant, which leaves the backup names still
   excluding the region (synced when it was drained) until the next sync. The
   GCP drain state is restored either way.
+- **A second copy.** The scheduled reconciler does not take the wave's lock. If
+  it changes a record between a roll's pass and its copy to the backup domains,
+  the copy refuses a source that holds nothing its pass published. On
+  2026-12-08 that failed Europe at its drain, and both healthy regions were
+  rolled back. A copy that fails now gets one more pass and copy before its step
+  fails; not past the forward deadline, nor before promotion once a peer
+  failed. This is the one change a region rolled alone has too.
 
 Stage D flags stay per region: the wave step carries
 `<REGION_KEY>_QUILL_USAGE_HEARTBEAT` and `<REGION_KEY>_QUILL_TERMINATE_AT_CAP`,
 the runner refuses a wave-wide flag and hands each worker only its own pair,
 and `tools/tests/test-stage-d-gates.sh` holds the keyed flags to the same
 region bijection, matching each key to that step's own `<KEY>_PREV_TEMPLATE`.
+
+## Time (2026-12-08)
+
+The wave takes 48 to 51 minutes, and US East is why. A regional group divides
+its surge evenly among its zones, so `maxSurge 3` is one new VM per zone, and US
+East's two VMs share a zone: they were replaced one after the other, with the
+10-minute readiness hold twice (about 26 minutes; Europe's two, in two zones,
+are replaced together in about 14). `tools/deploy-gcp-mig.sh` now gives an
+autoscaled group at least two per zone, so US East's and us-central1's pairs
+are replaced together too. Every gate, the readiness hold included, is as long
+as it was. Every limit still allows for two holds: a zone with room for only
+one more VM replaces them one at a time, as before.
 
 ## Not verified
 

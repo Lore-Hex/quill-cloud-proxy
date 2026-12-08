@@ -1879,8 +1879,29 @@ def update_persistent_drain(
     return drains
 
 
-def drain_balancer_backend(region: str) -> None:
+def start_drain(region: str) -> float:
+    """Take `region` out of the balancer and record no drain: the first half of
+    update_persistent_drain(enabled=True), without its wait.
+
+    Returns the seconds to wait before --set-drain-region records the drain,
+    which then finds the region out and waits for nothing; 0 if there is
+    nothing to wait for (the region was out, is no backend, or no record
+    publishes the balancer). Two regions that drain together wait at the same
+    time this way (tools/roll-secondary-region.sh). Raises as
+    drain_balancer_backend does.
+    """
+    if not _REGION_RE.fullmatch(region):
+        raise ValueError(f"invalid drain region: {region!r}")
+    persistent_drains()
+    mode = observed_balancer_mode()
+    if mode == "off" and not balancer_engaged(mode):
+        return 0.0
+    return drain_balancer_backend(region, wait=False)
+
+
+def drain_balancer_backend(region: str, *, wait: bool = True) -> float:
     """Take `region` out of the balancer: its backend at capacity 0, read back.
+    Returns the settle time left to wait: none, or all of it with wait=False.
 
     Raises balancer.Unreadable if that cannot be done, before any drain is
     recorded: the caller's rollout step then fails with nothing rolled.
@@ -1896,7 +1917,10 @@ def drain_balancer_backend(region: str) -> None:
             f"{BALANCER_DRAIN_SETTLE_SECONDS:.0f}s for the balancer to stop "
             "handing it new connections"
         )
+        if not wait:
+            return BALANCER_DRAIN_SETTLE_SECONDS
         time.sleep(BALANCER_DRAIN_SETTLE_SECONDS)
+    return 0.0
 
 
 def _warn(message: str) -> None:
@@ -4613,6 +4637,12 @@ def _main_unlocked() -> int:
                    help="(default) print the would-be healthy set; change nothing")
     g.add_argument("--apply", action="store_true", help="reconcile the DNS record")
     g.add_argument(
+        "--start-drain-region",
+        metavar="REGION",
+        help="take REGION out of the balancer ahead of --set-drain-region, record no drain, "
+             "and print the seconds to wait before it",
+    )
+    g.add_argument(
         "--set-drain-region",
         metavar="REGION",
         help="persistently exclude REGION from canonical DNS",
@@ -4690,6 +4720,13 @@ def _main_unlocked() -> int:
     # first pass after the way back, `off`, replaces what `only` left).
     read_balancer_address()
 
+    if args.start_drain_region:
+        try:
+            settle = start_drain(args.start_drain_region)
+        except balancer.Unreadable as exc:
+            sys.exit(f"[FAIL] {args.start_drain_region} could not be taken out of the balancer: {exc}")
+        print(f"{settle:g}")
+        return 0
     if args.set_drain_region:
         try:
             drains = update_persistent_drain(
@@ -5424,6 +5461,7 @@ def _end_run(run_probes: ProbeLimiter) -> None:
 
 def _main_once() -> int:
     drain_flags = {
+        "--start-drain-region",
         "--set-drain-region",
         "--clear-drain-region",
         "--list-drain-regions",

@@ -20,6 +20,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# A mutation run's watch, as in tools/test_balancer_off_is_today.py.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 # CI runs Linux bash 5; macOS /bin/bash is 3.2. TR_TEST_BASH runs the scripts
 # under test with another bash (for example Homebrew's) to match CI locally.
 TEST_BASH = os.environ.get("TR_TEST_BASH", "/bin/bash")
@@ -42,6 +45,7 @@ echo "bash $* heartbeat=${QUILL_USAGE_HEARTBEAT:-<unset>} terminate=${QUILL_TERM
 ''' + WAIT_FOR + '''
 case "$*" in
   "tools/deploy-gcp-mig.sh "*) touch "${MARKS}/deployed-$2" ;;
+  "tools/verify-region-before-dns.sh "*) touch "${MARKS}/verified-$2" ;;
   "tools/recover-gcp-region.sh "*)
     # A real, slow recovery: it must run to completion once started.
     touch "${MARKS}/recovering-$2"
@@ -80,6 +84,20 @@ echo "python3 $*" >> "${COMMAND_LOG}"
 ''' + WAIT_FOR + '''
 case "$*" in
   "tools/watchdog.py --regions "*) touch "${MARKS}/watchdog-done-$3" ;;
+  # The copy to the backup domains fails (COPY_FAILS_WITH, or 1) as often as the
+  # file copy-failures says, from when the mark COPY_FAILS_AFTER, if named, is there.
+  "tools/sync-route53-api-aliases.py --apply")
+    left="$(cat "${MARKS}/copy-failures" 2>/dev/null || echo 0)"
+    if [ "${left}" -gt 0 ] && { [ -z "${COPY_FAILS_AFTER:-}" ] || [ -e "${MARKS}/${COPY_FAILS_AFTER}" ]; }; then
+      echo "$((left - 1))" > "${MARKS}/copy-failures"
+      if [ -n "${COPY_FAILS_PAST_DEADLINE:-}" ]; then
+        while [ "$(date +%s)" -lt "${TR_SECONDARY_DEADLINE}" ]; do sleep 0.2; done
+      fi
+      if [ -n "${PEER_FAILS_DURING_COPY:-}" ]; then
+        printf 'europe-west4\n' > "${TR_SECONDARY_WAVE_DIR}/abort"
+      fi
+      exit "${COPY_FAILS_WITH:-1}"
+    fi ;;
   # tools/gate_hold.py with a still control plane: a pass stands, a failure
   # is the gateway's (tools/test_gate_hold.py covers the classifier itself).
   *"gate_hold.py decide "*"--status 0 "*) echo pass ;;
@@ -120,6 +138,35 @@ fcntl.flock(fd, fcntl.LOCK_EX)
 '''
 
 
+# --start-drain-region prints the seconds to wait (SETTLE); FAIL_START is its
+# status instead, and PEER_FAILS_AT_START records a peer's failure with it.
+UV_STUB = '''#!/bin/bash
+echo "uv $*" >> "${COMMAND_LOG}"
+for a in "$@"; do
+  case "${prev:-}" in
+    --clear-drain-region) touch "${MARKS}/promoted-$a" ;;
+    --set-drain-region) touch "${MARKS}/drained-$a" ;;
+    --start-drain-region)
+      touch "${MARKS}/out-$a"
+      if [ -n "${PEER_FAILS_AT_START:-}" ]; then printf 'europe-west4\n' > "${TR_SECONDARY_WAVE_DIR}/abort"; fi
+      if [ -n "${FAIL_START:-}" ]; then exit "${FAIL_START}"; fi
+      printf '%s\n' "${SETTLE-0}" ;;
+  esac
+  prev="$a"
+done
+'''
+# MIG_NEVER_STABLE, or MIG_STABLE_LATE: not stable the first time it is asked.
+GCLOUD_STUB = '''#!/bin/bash
+echo "gcloud $*" >> "${COMMAND_LOG}"
+case "$*" in
+  *wait-until*)
+    if [ -n "${MIG_NEVER_STABLE:-}" ]; then exit 1; fi
+    if [ -n "${MIG_STABLE_LATE:-}" ] && [ ! -e "${MARKS}/unstable" ]; then touch "${MARKS}/unstable"; exit 1; fi ;;
+esac
+exit 0
+'''
+
+
 class Harness:
     def __init__(self, temp: Path) -> None:
         self.temp = temp
@@ -131,10 +178,8 @@ class Harness:
         stubs = {
             "bash": BASH_STUB,
             "python3": PYTHON_STUB,
-            "uv": ('#!/bin/bash\necho "uv $*" >> "${COMMAND_LOG}"\n'
-                   'for a in "$@"; do [ "$prev" = "--clear-drain-region" ] && touch "${MARKS}/promoted-$a"; prev="$a"; done\n'),
-            "gcloud": ('#!/bin/bash\necho "gcloud $*" >> "${COMMAND_LOG}"\n'
-                       'case "$*" in *wait-until*) [ -n "${MIG_NEVER_STABLE:-}" ] && exit 1 ;; esac\nexit 0\n'),
+            "uv": UV_STUB,
+            "gcloud": GCLOUD_STUB,
             "curl": ("#!/bin/bash\necho '{\"checks\": [{\"target_region\": \"europe-west4\"}, "
                      "{\"target_region\": \"us-east4\"}]}'\n"),
             "flock": flock_stub(),
@@ -149,7 +194,7 @@ class Harness:
 
     def env(self, **extra: str) -> dict[str, str]:
         env = {
-            "PATH": self.path, "TMPDIR": str(self.temp), "COMMAND_LOG": str(self.log),
+            **WATCH, "PATH": self.path, "TMPDIR": str(self.temp), "COMMAND_LOG": str(self.log),
             "MARKS": str(self.marks), "GITHUB_RUN_ID": "33807667585",
             "TR_DEPLOY_MUTEX_OPERATION": "a" * 32, "IMAGE_REF": "registry.example/enclave:new",
             "IMAGE_DIGEST": "sha256:" + "a" * 64,
@@ -512,12 +557,22 @@ class WorkerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._dir.cleanup()
 
-    def run_worker(self, wave_dir: Path | None) -> subprocess.CompletedProcess[str]:
-        extra = {"QUILL_USAGE_HEARTBEAT": "on", "QUILL_TERMINATE_AT_CAP": "on"}
+    def run_worker(self, wave_dir: Path | None, **extra: str) -> subprocess.CompletedProcess[str]:
+        extra = {"QUILL_USAGE_HEARTBEAT": "on", "QUILL_TERMINATE_AT_CAP": "on", **extra}
         if wave_dir is not None:
             extra["TR_SECONDARY_WAVE_DIR"] = str(wave_dir)
         return subprocess.run([TEST_BASH, str(ROOT / "tools/roll-secondary-region.sh"), *USE],
-                              cwd=ROOT, env=self.h.env(**extra), capture_output=True, text=True, timeout=30)
+                              cwd=ROOT, env=self.h.env(**extra), capture_output=True, text=True, timeout=60)
+
+    def fresh(self) -> None:
+        self.tearDown()
+        self.setUp()
+
+    def wave_dir(self) -> Path:
+        wave = self.h.temp / "wave"
+        wave.mkdir()
+        (wave / "dns-reconcile.lock").touch()
+        return wave
 
     def test_region_is_untouched_when_a_peer_already_failed(self):
         wave = self.h.temp / "wave"
@@ -549,8 +604,118 @@ class WorkerTests(unittest.TestCase):
         result = self.run_worker(None)
         self.assertEqual(result.returncode, 0, result.stderr + self.h.commands())
         self.assertIn("--clear-drain-region us-east4", self.h.commands())
+        # Alone, the drain is one command, as it was: no other region waits.
+        self.assertNotIn("--start-drain-region", self.h.commands())
         leftovers = {p for p in set(self.h.temp.iterdir()) - before if p.name.startswith("tr-secondary")}
         self.assertEqual(leftovers, set())
+
+
+    # The balancer's settle wait ------------------------------------------
+
+    def test_the_regions_of_a_wave_wait_for_the_balancer_at_the_same_time(self):
+        # Each is taken out of the balancer, and then waits with the lock
+        # free: the second is out before the first one's wait is over.
+        result = self.h.wave(EU, USE, SETTLE="5")
+        lines = self.h.commands().splitlines()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        out = [i for i, line in enumerate(lines) if "--start-drain-region" in line]
+        drained = [i for i, line in enumerate(lines) if "--set-drain-region" in line]
+        self.assertEqual((len(out), len(drained)), (2, 2), lines)
+        self.assertLess(max(out), min(drained), lines)
+        for region in ("europe-west4", "us-east4"):
+            # No drain is recorded before its region's wait is over.
+            waited = ((self.h.marks / f"drained-{region}").stat().st_mtime
+                      - (self.h.marks / f"out-{region}").stat().st_mtime)
+            self.assertGreaterEqual(waited, 4.9, region)
+
+    def test_a_region_that_is_not_out_of_the_balancer_is_not_drained_or_rolled(self):
+        for extra, status in (({"FAIL_START": "3"}, 3), ({"SETTLE": ""}, 1), ({"SETTLE": "soon"}, 1),
+                              ({"SETTLE": "-1"}, 1), ({"SETTLE": "90 0"}, 1), ({"SETTLE": "0\n0"}, 1)):
+            with self.subTest(extra=extra):
+                self.fresh()
+                wave = self.wave_dir()
+                result = self.run_worker(wave, **extra)
+                log = self.h.commands()
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn("--start-drain-region us-east4", log)
+                self.assertNotIn("--set-drain-region", log)
+                self.assertNotIn("deploy-gcp-mig.sh", log)
+                self.assertIn("recover-gcp-region.sh us-east4", log)
+                self.assertEqual((wave / "abort").read_text(), "us-east4\n")
+
+    def test_a_peers_failure_ends_the_wait_for_the_balancer(self):
+        started = time.monotonic()
+        result = self.run_worker(self.wave_dir(), SETTLE="45", PEER_FAILS_AT_START="1")
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertNotIn("--set-drain-region", self.h.commands())
+        self.assertLess(time.monotonic() - started, 30)
+
+    # One more pass and copy after a copy that failed ----------------------
+
+    RECONCILE = "uv run --script tools/reconcile-enclave-dns.py --apply"
+    COPY = "python3 tools/sync-route53-api-aliases.py --apply"
+
+    def dns(self) -> list[str]:
+        """The passes and copies the worker ran, in order."""
+        return [line for line in self.h.commands().splitlines() if line in (self.RECONCILE, self.COPY)]
+
+    def test_a_copy_that_fails_once_does_not_fail_the_roll(self):
+        # The drain's copy, the one before the canary, and the one that ends the
+        # roll. A roll runs four, the one after the group is stable included.
+        for mark in ("drained-us-east4", "verified-us-east4", "promoted-us-east4"):
+            with self.subTest(mark=mark):
+                self.fresh()
+                (self.h.marks / "copy-failures").write_text("1")
+                result = self.run_worker(None, COPY_FAILS_AFTER=mark)
+                self.assertEqual(result.returncode, 0, result.stderr + self.h.commands())
+                self.assertEqual(self.dns(), [self.RECONCILE, self.COPY] * 5)
+                self.assertIn("::warning::us-east4: the copy to the backup domains failed (1); "
+                              "reconciling and copying once more", result.stderr)
+                self.assertNotIn("recover-gcp-region.sh", self.h.commands())
+
+    def test_a_copy_that_fails_twice_fails_the_roll(self):
+        (self.h.marks / "copy-failures").write_text("2")
+        result = self.run_worker(None)
+        log = self.h.commands()
+        self.assertEqual(result.returncode, 1, result.stderr + log)
+        self.assertEqual(self.dns(), [self.RECONCILE, self.COPY] * 2)
+        self.assertNotIn("deploy-gcp-mig.sh", log)
+        self.assertIn("recover-gcp-region.sh us-east4", log)
+
+    def test_a_drains_copy_that_twice_had_nothing_to_copy_fails_the_roll(self):
+        # Status 5, right after the drain, is a failed copy (the `draining` call).
+        (self.h.marks / "copy-failures").write_text("2")
+        result = self.run_worker(None, COPY_FAILS_WITH="5")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertEqual(self.dns(), [self.RECONCILE, self.COPY] * 2)
+        self.assertNotIn("deploy-gcp-mig.sh", self.h.commands())
+
+    def test_a_copy_that_fails_is_not_tried_again_once_a_peer_failed(self):
+        (self.h.marks / "copy-failures").write_text("1")
+        result = self.run_worker(self.wave_dir(), PEER_FAILS_DURING_COPY="1")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(self.dns(), [self.RECONCILE, self.COPY])
+
+    def test_a_copy_that_fails_is_not_tried_again_past_the_deadline(self):
+        # Before promotion the deadline ends the roll; after it, the failed
+        # copy does, as it always did.
+        for mark, status, copies, seconds in (("drained-us-east4", 76, 1, 6), ("promoted-us-east4", 1, 4, 25)):
+            with self.subTest(mark=mark):
+                self.fresh()
+                (self.h.marks / "copy-failures").write_text("2")
+                result = self.run_worker(None, COPY_FAILS_AFTER=mark, COPY_FAILS_PAST_DEADLINE="1",
+                                         TR_SECONDARY_DEADLINE=str(int(time.time()) + seconds))
+                self.assertEqual(result.returncode, status, result.stderr + self.h.commands())
+                self.assertEqual(self.dns(), [self.RECONCILE, self.COPY] * copies)
+
+    def test_a_copy_that_fails_while_the_group_rolls_waits_for_the_next_round(self):
+        (self.h.marks / "copy-failures").write_text("1")
+        result = self.run_worker(None, MIG_STABLE_LATE="1", COPY_FAILS_AFTER="unstable")
+        lines = self.h.commands().splitlines()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rounds = [i for i, line in enumerate(lines) if "wait-until" in line]
+        self.assertEqual(len(rounds), 2, lines)
+        self.assertEqual(lines[rounds[0] + 1:rounds[1]], [self.RECONCILE, self.COPY])
 
 
 class RecoveryLockTests(unittest.TestCase):
@@ -570,7 +735,7 @@ class RecoveryLockTests(unittest.TestCase):
             script = function + (
                 'section() { echo "start $1" >> "$LOG"; sleep 0.3; echo "end $1" >> "$LOG"; }\n'
                 'with_wave_dns_lock section "$1"\n')
-            env = {"PATH": h.path, "TR_SECONDARY_WAVE_DIR": str(wave), "LOG": str(log)}
+            env = {**WATCH, "PATH": h.path, "TR_SECONDARY_WAVE_DIR": str(wave), "LOG": str(log)}
             procs = [subprocess.Popen([TEST_BASH, "-c", script, "x", name], env=env) for name in "ab"]
             for proc in procs:
                 self.assertEqual(proc.wait(timeout=20), 0)
