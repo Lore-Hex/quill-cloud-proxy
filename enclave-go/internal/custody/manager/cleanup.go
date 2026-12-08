@@ -47,7 +47,7 @@ func (m *Manager) sweepAndClean(ctx context.Context) {
 			return
 		}
 		target := prefixes[(start+offset)%len(prefixes)]
-		objects, err := m.opts.Store.List(ctx, target.prefix, "", cleanupListLimit)
+		objects, err := m.store.List(ctx, target.prefix, "", cleanupListLimit)
 		if err != nil {
 			if ctx.Err() == nil {
 				m.counts.addOpError("cleanup_list")
@@ -64,7 +64,7 @@ func (m *Manager) sweepAndClean(ctx context.Context) {
 			if !tooOld && !tooLarge {
 				continue
 			}
-			if delErr := m.opts.Store.Delete(ctx, obj.Name, obj.Generation); delErr != nil {
+			if delErr := m.store.Delete(ctx, obj.Name, obj.Generation); delErr != nil {
 				if ctx.Err() == nil {
 					m.counts.addOpError("cleanup_delete")
 				}

@@ -880,3 +880,321 @@ func TestDecodeRequestIDStrictness(t *testing.T) {
 		})
 	}
 }
+
+// TestAnswerPollCursorThrough500InvalidObjects verifies that each own request
+// advances a response-listing cursor across full 64-name pages once a poll
+// examines fewer than 8 new objects, resets to the start when a listing is not
+// full, accepts a valid answer sorting after 500 invalid objects within the
+// two-minute watch window, and stays inside the 64-name / 8-read budgets.
+func TestAnswerPollCursorThrough500InvalidObjects(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newMemStore()
+		launcher := newTestLauncher()
+		lists := newTestListPublisher()
+		digest := testDigest("v1")
+		pair := lists.publish(digest)
+
+		node := startNode(t, context.Background(), store, launcher, lists, "joiner", digest, "us-central1-a", nil)
+		defer node.stop()
+		synctest.Wait()
+
+		// Give node a local epoch so it stays in steady state (only the initial
+		// outgoing request is active for the next ~15 minutes).
+		if _, err := node.mgr.Keyring().Create(); err != nil {
+			t.Fatalf("joiner Create: %v", err)
+		}
+
+		reqNames := store.namesWithPrefix(prefixRequests)
+		if len(reqNames) != 1 {
+			t.Fatalf("expected 1 active request, got %d", len(reqNames))
+		}
+		reqObj, ok := store.get(reqNames[0])
+		if !ok {
+			t.Fatal("active request object missing")
+		}
+		reqID := strings.TrimSuffix(strings.TrimPrefix(reqNames[0], prefixRequests), ".json")
+		respPrefix := prefixResponses + reqID + "/"
+
+		// Build two independent peers via the core's exported API so each can
+		// produce a real hand-off response for this request.
+		buildPeerAnswer := func(label, zone string) (custody.EpochRecord, []byte) {
+			t.Helper()
+			pr := newTestRand(label)
+			pid, err := custody.NewIdentity(pr)
+			if err != nil {
+				t.Fatalf("NewIdentity(%s): %v", label, err)
+			}
+			pls, err := custody.NewListState(digest, lists, time.Now)
+			if err != nil {
+				t.Fatalf("NewListState(%s): %v", label, err)
+			}
+			if adopted, err := pls.Offer(context.Background(), pair.Document, pair.Bundle); err != nil || !adopted {
+				t.Fatalf("Offer(%s): adopted=%v err=%v", label, adopted, err)
+			}
+			pkr, err := custody.NewKeyring(custody.KeyringOptions{
+				Now: time.Now, Rand: pr, SelfDigest: digest, SelfZone: zone, Lists: pls,
+			})
+			if err != nil {
+				t.Fatalf("NewKeyring(%s): %v", label, err)
+			}
+			rec, err := pkr.Create()
+			if err != nil {
+				t.Fatalf("peer Create(%s): %v", label, err)
+			}
+			pho, err := custody.NewHandoff(custody.HandoffOptions{
+				Identity: pid, Keyring: pkr, Lists: pls, Tokens: launcher, Now: time.Now, Rand: pr,
+			})
+			if err != nil {
+				t.Fatalf("NewHandoff(%s): %v", label, err)
+			}
+			tok, err := launcher.mintFor(digest, zone, "vm-"+label)(context.Background(), custody.AudiencePeer, pid.Binding())
+			if err != nil {
+				t.Fatalf("mint(%s): %v", label, err)
+			}
+			respBytes, _, err := pho.Answer(context.Background(), reqObj.data, tok)
+			if err != nil {
+				t.Fatalf("Answer(%s): %v", label, err)
+			}
+			return rec, respBytes
+		}
+
+		peer1Epoch, peer1Resp := buildPeerAnswer("donor-1", "us-east1-a")
+		peer2Epoch, peer2Resp := buildPeerAnswer("donor-2", "us-west1-a")
+
+		// Plant 500 invalid objects sorting BEFORE z-valid-1.json:
+		// 100 small invalid JSON objects (occupying page 1 and part of page 2)
+		// plus 400 oversized (> 1 MiB) objects.
+		now := time.Now()
+		junkPayloads := [][]byte{
+			{},
+			[]byte("not-json"),
+			[]byte(`{"wrong":"shape"}`),
+			[]byte(`{"v":1,"request_id":"bad"}`),
+		}
+		for i := 0; i < 100; i++ {
+			store.plant(fmt.Sprintf("%s0-small-%03d.json", respPrefix, i), junkPayloads[i%len(junkPayloads)], now, 0)
+		}
+		for i := 0; i < 400; i++ {
+			store.plant(fmt.Sprintf("%s1-over-%03d.json", respPrefix, i), []byte("x"), now, maxResponseObjectBytes+1)
+		}
+		store.plant(respPrefix+"z-valid-1.json", peer1Resp, now, 0)
+
+		// Advance 45 seconds (before the 1-minute cleanup tick and well inside
+		// the 2-minute watch window): 100 small objects need 14 polls + 400
+		// oversized need 6 polls = 20 polls (40s), all while all 500 invalid
+		// objects remain in the store.
+		time.Sleep(45 * time.Second)
+		synctest.Wait()
+
+		if got := store.countPrefix(respPrefix); got != 501 {
+			t.Fatalf("expected all 501 objects still in store before 1m cleanup, got %d", got)
+		}
+		if !node.mgr.Keyring().Has(peer1Epoch.EpochID) {
+			t.Fatalf("valid answer sorting after 500 invalid objects was not accepted within 45s; logs=%v", node.logs.snapshot())
+		}
+
+		// After the final non-full listing (< 64 names), the cursor must have
+		// reset to "" so a valid answer planted at the beginning of the prefix
+		// is found within one wrap-around sweep (<= 8 polls = 16s).
+		store.plant(respPrefix+"0-000-late-valid.json", peer2Resp, time.Now(), 0)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+
+		if !node.mgr.Keyring().Has(peer2Epoch.EpochID) {
+			t.Fatalf("valid answer planted after cursor wrap was not accepted; logs=%v", node.logs.snapshot())
+		}
+
+		// Inspect store calls to confirm budgets, completeness, and cursor wrap.
+		store.mu.Lock()
+		listCalls := append([]storeListEvent(nil), store.listCalls...)
+		readCalls := append([]storeReadEvent(nil), store.readCalls...)
+		store.mu.Unlock()
+
+		var respLists []storeListEvent
+		for _, lc := range listCalls {
+			if lc.prefix == respPrefix {
+				respLists = append(respLists, lc)
+				if lc.limit > responsePollListLimit || lc.returned > responsePollListLimit {
+					t.Fatalf("response list exceeded 64-name budget: %+v", lc)
+				}
+			}
+		}
+		sawNonEmptyCursor := false
+		sawWrapAfterNonFull := false
+		for i, lc := range respLists {
+			if lc.startAfter != "" {
+				sawNonEmptyCursor = true
+			}
+			if i > 0 && respLists[i-1].startAfter != "" && respLists[i-1].returned < responsePollListLimit && lc.startAfter == "" {
+				sawWrapAfterNonFull = true
+			}
+		}
+		if !sawNonEmptyCursor {
+			t.Fatalf("answer poll never advanced cursor past first page: %+v", respLists)
+		}
+		if !sawWrapAfterNonFull {
+			t.Fatalf("answer poll did not reset cursor to start after non-full listing: %+v", respLists)
+		}
+
+		readsPerInstant := map[int64]int{}
+		smallReadNames := map[string]bool{}
+		for _, rc := range readCalls {
+			if !strings.HasPrefix(rc.name, respPrefix) {
+				continue
+			}
+			if strings.Contains(rc.name, "1-over-") {
+				t.Fatalf("oversized response object was read: %s", rc.name)
+			}
+			if rc.limit > maxResponseObjectBytes || rc.bytesRead > maxResponseObjectBytes {
+				t.Fatalf("response read exceeded 1 MiB budget: %+v", rc)
+			}
+			readsPerInstant[rc.at.UnixNano()]++
+			if strings.Contains(rc.name, "0-small-") {
+				smallReadNames[rc.name] = true
+			}
+		}
+		for ts, count := range readsPerInstant {
+			if count > responsePollExamineLimit {
+				t.Fatalf("response reads at %d = %d, want <= %d", ts, count, responsePollExamineLimit)
+			}
+		}
+		// All 100 small invalid objects must have been examined (proving the
+		// cursor did not advance early while a poll still hit the 8-read cap).
+		if len(smallReadNames) != 100 {
+			t.Fatalf("examined %d of 100 small invalid objects, want 100", len(smallReadNames))
+		}
+	})
+}
+
+// TestRetireOutRequestBoundedTo64Deletes verifies that retiring a request
+// deletes at most 64 objects (the request itself first, then up to 63
+// remembered listed answers), caps remembered listed answers at 63, and leaves
+// the remainder to cleanupLoop after an hour.
+func TestRetireOutRequestBoundedTo64Deletes(t *testing.T) {
+	t.Run("retirement deletes request first plus at most 63 answers, cleanup removes rest after 1h", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := newMemStore()
+			launcher := newTestLauncher()
+			lists := newTestListPublisher()
+			digest := testDigest("v1")
+			lists.publish(digest)
+
+			node := startNode(t, context.Background(), store, launcher, lists, "n1", digest, "us-central1-a", nil)
+			defer node.stop()
+			synctest.Wait()
+
+			if _, err := node.mgr.Keyring().Create(); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+
+			reqNames := store.namesWithPrefix(prefixRequests)
+			if len(reqNames) != 1 {
+				t.Fatalf("expected 1 active request, got %d", len(reqNames))
+			}
+			reqObj, _ := store.get(reqNames[0])
+			reqID := strings.TrimSuffix(strings.TrimPrefix(reqNames[0], prefixRequests), ".json")
+			respPrefix := prefixResponses + reqID + "/"
+
+			// Plant 200 valid-sized invalid responses so cleanup does not remove
+			// them before 1 hour, while multiple answer polls list them all.
+			const totalAnswers = 200
+			now := time.Now()
+			for i := 0; i < totalAnswers; i++ {
+				store.plant(fmt.Sprintf("%sa-%03d.json", respPrefix, i), []byte(`{"bad":1}`), now, 0)
+			}
+
+			// Advance to 1m50s: polls have walked across all 200 responses, yet
+			// remembered listedAnswers must stay capped at maxListedAnswersPerRequest (63).
+			time.Sleep(1*time.Minute + 50*time.Second)
+			synctest.Wait()
+
+			if len(node.mgr.reqOutState.active) != 1 {
+				t.Fatalf("expected 1 active request at 1m50s, got %d", len(node.mgr.reqOutState.active))
+			}
+			if got := len(node.mgr.reqOutState.active[0].listedAnswers); got != maxListedAnswersPerRequest {
+				t.Fatalf("remembered listedAnswers = %d, want %d", got, maxListedAnswersPerRequest)
+			}
+
+			// Clear recorded deletes right before the 2-minute retirement.
+			store.mu.Lock()
+			store.deleteCalls = nil
+			store.mu.Unlock()
+
+			// Advance 15s (to 2m05s): request retires.
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+
+			store.mu.Lock()
+			dels := append([]ObjectInfo(nil), store.deleteCalls...)
+			store.mu.Unlock()
+
+			if len(dels) != retireMaxDeletes {
+				t.Fatalf("retirement delete count = %d, want %d", len(dels), retireMaxDeletes)
+			}
+			if dels[0].Name != reqNames[0] || dels[0].Generation != reqObj.generation {
+				t.Fatalf("first retirement delete = (%s gen=%d), want request (%s gen=%d)",
+					dels[0].Name, dels[0].Generation, reqNames[0], reqObj.generation)
+			}
+			if _, ok := store.get(reqNames[0]); ok {
+				t.Fatal("retired request object still exists")
+			}
+			wantRemain := totalAnswers - (retireMaxDeletes - 1)
+			if got := store.countPrefix(respPrefix); got != wantRemain {
+				t.Fatalf("remaining responses after retirement = %d, want %d", got, wantRemain)
+			}
+
+			// Advance 62 minutes (past 1h cleanupMaxAge + 2 cleanup ticks at 100/min):
+			// cleanupLoop removes every remaining response under respPrefix.
+			time.Sleep(62 * time.Minute)
+			synctest.Wait()
+
+			if got := store.countPrefix(respPrefix); got != 0 {
+				t.Fatalf("remaining responses after 1h cleanup = %d, want 0", got)
+			}
+		})
+	})
+
+	t.Run("retireOutRequest enforces 64-delete limit directly", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := newMemStore()
+			launcher := newTestLauncher()
+			lists := newTestListPublisher()
+			digest := testDigest("v1")
+			lists.publish(digest)
+
+			node := startNode(t, context.Background(), store, launcher, lists, "n2", digest, "us-central1-a", nil)
+			defer node.stop()
+			synctest.Wait()
+
+			reqName := prefixRequests + "direct-retire.json"
+			reqGen := store.plant(reqName, []byte("{}"), time.Now(), 0)
+			listed := make(map[seenKey]struct{}, 100)
+			for i := 0; i < 100; i++ {
+				name := fmt.Sprintf("%sdirect/%03d.json", prefixResponses, i)
+				gen := store.plant(name, []byte("{}"), time.Now(), 0)
+				listed[seenKey{name: name, generation: gen}] = struct{}{}
+			}
+
+			store.mu.Lock()
+			store.deleteCalls = nil
+			store.mu.Unlock()
+
+			node.mgr.retireOutRequest(context.Background(), &outRequest{
+				name:          reqName,
+				generation:    reqGen,
+				listedAnswers: listed,
+			})
+
+			store.mu.Lock()
+			dels := append([]ObjectInfo(nil), store.deleteCalls...)
+			store.mu.Unlock()
+
+			if len(dels) != retireMaxDeletes {
+				t.Fatalf("direct retireOutRequest delete count = %d, want %d", len(dels), retireMaxDeletes)
+			}
+			if dels[0].Name != reqName {
+				t.Fatalf("first delete = %s, want %s", dels[0].Name, reqName)
+			}
+		})
+	})
+}

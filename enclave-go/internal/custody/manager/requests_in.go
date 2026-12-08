@@ -106,7 +106,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 	}
 
 	s := &m.reqInState
-	objects, err := m.opts.Store.List(ctx, prefixRequests, s.cursor, requestPollListLimit)
+	objects, err := m.store.List(ctx, prefixRequests, s.cursor, requestPollListLimit)
 	if err != nil {
 		if ctx.Err() == nil {
 			m.counts.addOpError("list_requests")
@@ -139,7 +139,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 			continue
 		}
 
-		requestBytes, readErr := m.opts.Store.Read(ctx, obj.Name, obj.Generation, maxRequestObjectBytes)
+		requestBytes, readErr := m.store.Read(ctx, obj.Name, obj.Generation, maxRequestObjectBytes)
 		examined++
 		stoppedIndex = i
 		if readErr != nil {
@@ -182,7 +182,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 			return
 		}
 		respName := prefixResponses + reqID.String() + "/" + m.identity.BootID().String() + ".json"
-		if _, createErr := m.opts.Store.Create(ctx, respName, responseBytes); createErr != nil {
+		if _, createErr := m.store.Create(ctx, respName, responseBytes); createErr != nil {
 			if errors.Is(createErr, ErrExists) {
 				continue
 			}

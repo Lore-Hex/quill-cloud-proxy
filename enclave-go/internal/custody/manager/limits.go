@@ -25,6 +25,13 @@ const (
 	// A lock object above this limit is treated as old and deleted by cleanup.
 	maxLockObjectBytes int64 = 4 << 10
 
+	// storeCallTimeout bounds one call to Store (List, Read, Create or Delete)
+	// so a stalled store cannot block any loop indefinitely.
+	storeCallTimeout = 20 * time.Second
+	// fetchListsTimeout bounds one call to Options.FetchLists so a stalled
+	// list fetch cannot block listsLoop or an on-demand refresh indefinitely.
+	fetchListsTimeout = 45 * time.Second
+
 	// mintAttemptTimeout bounds one call to Options.Mint (90 seconds).
 	mintAttemptTimeout = 90 * time.Second
 	// mintBackoffInitial is the starting retry delay after a mint or startup claim failure.
@@ -74,9 +81,14 @@ const (
 	responsePollListLimit = 64
 	// responsePollExamineLimit bounds the number of new response objects examined per poll.
 	responsePollExamineLimit = 8
-	// maxListedAnswersPerRequest bounds the response entries tracked for cleanup on
-	// a single active request so memory stays bounded even under a flooded prefix.
-	maxListedAnswersPerRequest = 4096
+	// retireMaxDeletes bounds the total number of Store.Delete calls performed
+	// when retiring one outgoing request (the request object itself first, then
+	// remembered listed answers; any remainder is left to cleanupLoop).
+	retireMaxDeletes = 64
+	// maxListedAnswersPerRequest bounds the response entries remembered for
+	// retirement deletion on a single active request to match retireMaxDeletes
+	// after deleting the request object itself first.
+	maxListedAnswersPerRequest = retireMaxDeletes - 1
 	// handoffForgetAge is the cutoff passed to Handoff.Forget when cleaning up finished
 	// requests.
 	handoffForgetAge = 10 * time.Minute

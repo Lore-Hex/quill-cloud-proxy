@@ -781,13 +781,14 @@ func (l *testLog) contains(substr string) bool {
 
 // testNode runs one Manager instance in a test cluster.
 type testNode struct {
-	name   string
-	digest string
-	zone   string
-	mgr    *Manager
-	logs   *testLog
-	cancel context.CancelFunc
-	done   chan struct{}
+	name     string
+	digest   string
+	zone     string
+	mgr      *Manager
+	logs     *testLog
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 func startNode(
@@ -849,8 +850,10 @@ func startNodeWithClock(
 }
 
 func (n *testNode) stop() {
-	n.cancel()
-	<-n.done
+	n.stopOnce.Do(func() {
+		n.cancel()
+		<-n.done
+	})
 }
 
 // decodedEnvelope parses a /sealing-key body and verifies its attestation token

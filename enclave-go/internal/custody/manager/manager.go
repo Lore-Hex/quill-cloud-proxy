@@ -40,7 +40,8 @@ type publishedAnswer struct {
 // storage protocol, token and list schedules, and the published /sealing-key
 // answer.
 type Manager struct {
-	opts Options
+	opts  Options
+	store Store
 
 	started atomic.Bool
 	wg      sync.WaitGroup
@@ -128,6 +129,7 @@ func New(options Options) (*Manager, error) {
 	}
 	return &Manager{
 		opts:           options,
+		store:          timeoutStore{inner: options.Store},
 		askPeersCh:     make(chan struct{}, 1),
 		docWakeCh:      make(chan struct{}, 1),
 		listAcceptedCh: make(chan struct{}, 1),
@@ -241,7 +243,7 @@ func (m *Manager) Run(ctx context.Context) {
 		// 4 & 5a. Construct ListState with the single non-decreasing clock.
 		lists, err = custody.NewListState(digest, m.wrappedLists, m.now)
 		if err != nil {
-			m.logf("custody.error op=self_claims")
+			m.logf("custody.error op=new_list_state")
 			backoff = nextBackoff(backoff)
 			if !waitTimer(ctx, backoff) {
 				return

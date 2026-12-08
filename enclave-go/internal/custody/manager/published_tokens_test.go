@@ -474,6 +474,71 @@ func TestTokenSchedule(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("startup logs custody.NewListState failure as op=new_list_state", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := newMemStore()
+			launcher := newTestLauncher()
+			lists := newTestListPublisher()
+			digest := testDigest("v1")
+			lists.publish(digest)
+
+			// Return an ill-formed digest on the first SelfClaims call so
+			// custody.NewListState fails while SelfClaims itself succeeds.
+			badOnce := atomic.Bool{}
+			badOnce.Store(true)
+			selfClaims := func(token []byte) (string, string, string, error) {
+				d, z, id, err := launcher.SelfClaims(token)
+				if err != nil {
+					return "", "", "", err
+				}
+				if badOnce.Swap(false) {
+					return "not-a-valid-digest", z, id, nil
+				}
+				return d, z, id, nil
+			}
+
+			logs := &testLog{}
+			mgr, err := New(Options{
+				Store:      store,
+				Mint:       launcher.mintFor(digest, "us-central1-a", "vm-bad-liststate"),
+				SelfClaims: selfClaims,
+				Tokens:     launcher,
+				Lists:      lists,
+				FetchLists: lists.FetchLists,
+				Now:        time.Now,
+				Rand:       newTestRand("bad-liststate"),
+				Logf:       logs.Logf,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				mgr.Run(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			// First attempt fails NewListState and sleeps 5s backoff; at 6s it starts cleanly.
+			time.Sleep(6 * time.Second)
+			synctest.Wait()
+
+			if mgr.Keyring() == nil {
+				t.Fatalf("manager did not start after NewListState retry; logs=%v", logs.snapshot())
+			}
+			if !logs.contains("custody.error op=new_list_state") {
+				t.Fatalf("expected custody.error op=new_list_state; logs=%v", logs.snapshot())
+			}
+			if logs.contains("custody.error op=self_claims") {
+				t.Fatalf("unexpected op=self_claims for NewListState failure; logs=%v", logs.snapshot())
+			}
+		})
+	})
 }
 
 // Test 11: Shutdown: Run returns promptly after ctx ends, with every goroutine

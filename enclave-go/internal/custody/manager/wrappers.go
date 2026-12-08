@@ -17,6 +17,36 @@ var (
 	errRequestIDInvalid  = errors.New("manager: request id could not be decoded")
 )
 
+// timeoutStore wraps a Store so every call runs in its own context bounded by
+// storeCallTimeout.
+type timeoutStore struct {
+	inner Store
+}
+
+func (s timeoutStore) List(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectInfo, error) {
+	callCtx, cancel := context.WithTimeout(ctx, storeCallTimeout)
+	defer cancel()
+	return s.inner.List(callCtx, prefix, startAfter, limit)
+}
+
+func (s timeoutStore) Read(ctx context.Context, name string, generation int64, limit int64) ([]byte, error) {
+	callCtx, cancel := context.WithTimeout(ctx, storeCallTimeout)
+	defer cancel()
+	return s.inner.Read(callCtx, name, generation, limit)
+}
+
+func (s timeoutStore) Create(ctx context.Context, name string, data []byte) (int64, error) {
+	callCtx, cancel := context.WithTimeout(ctx, storeCallTimeout)
+	defer cancel()
+	return s.inner.Create(callCtx, name, data)
+}
+
+func (s timeoutStore) Delete(ctx context.Context, name string, generation int64) error {
+	callCtx, cancel := context.WithTimeout(ctx, storeCallTimeout)
+	defer cancel()
+	return s.inner.Delete(callCtx, name, generation)
+}
+
 // serializedTokens wraps a TokenVerifier so that at most one verification runs
 // at a time across the manager. Waiters leave promptly when ctx ends.
 type serializedTokens struct {

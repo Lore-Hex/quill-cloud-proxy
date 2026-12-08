@@ -248,4 +248,25 @@ func TestSourceRequestPathAndLockRules(t *testing.T) {
 			return true
 		})
 	}
+
+	// 3. Check no non-test file invokes Store methods directly on opts.Store
+	// (every Store call must go through timeoutStore).
+	for fileName, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			outer, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			inner, ok := outer.X.(*ast.SelectorExpr)
+			if !ok || inner.Sel.Name != "Store" {
+				return true
+			}
+			t.Errorf("%s calls Store.%s directly instead of through timeoutStore", fileName, outer.Sel.Name)
+			return true
+		})
+	}
 }
