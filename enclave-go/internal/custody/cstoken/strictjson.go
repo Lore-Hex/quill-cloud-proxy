@@ -18,10 +18,11 @@ var errNotStrictJSON = errors.New("cstoken: not one strict JSON object")
 //
 // It refuses invalid UTF-8, a key given twice in any object at any depth,
 // nesting deeper than maxJSONDepth, and any data after the object. It does not
-// refuse unknown keys: the three documents read through it (a token's header
-// or claims, the issuer's configuration, a key set) are written by Google and
-// carry members this package never looks at. The callers that must refuse an
-// unknown key (the token header) do so themselves.
+// refuse unknown keys: the documents read through it (a token's header and
+// claims, the issuer's configuration, a key set) are written by Google and
+// carry members this package never looks at, or may come to carry them. The
+// one member that is refused for being there, the header's crit, is refused
+// by readHeader.
 //
 // Objects become map[string]any, lists []any and numbers json.Number, so no
 // number is ever rounded through a float. Keys keep their exact spelling: a

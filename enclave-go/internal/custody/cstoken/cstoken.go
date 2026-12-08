@@ -4,11 +4,12 @@
 // A gateway instance uses it on another instance's token before it hands that
 // instance a sealing-key seed, and before it takes one. Verify accepts a token
 // only when Google signed it and every claim rule holds, so "accepted" means:
-// a production Confidential Space instance in the production project, running
-// as the workload service account, asked its launcher for this token with this
-// audience and this one nonce, at most two hours ago. The image digest that
-// comes back says which image that instance runs; whether that image may have
-// the seed is the caller's question, answered from the release list.
+// a production Confidential Space instance on Confidential Computing hardware
+// in the production project, running as the workload service account, asked
+// its launcher for this token with this audience and this one nonce, at most
+// two hours ago. The image digest that comes back says which image that
+// instance runs; whether that image may have the seed is the caller's
+// question, answered from the release list.
 //
 // Nothing here reads the environment, bootstrap data or instance metadata.
 // The limits and the claim rules are constants, not fields a caller can
@@ -155,8 +156,8 @@ const (
 )
 
 // Refusal is the error Verify, SelfImageDigest and SelfClaims return for a
-// token they do not accept. Reason is one of the Reason constants. Neither it nor the error
-// text contains anything read from the token.
+// token they do not accept. Reason is one of the Reason constants. Neither it
+// nor the error text contains anything read from the token.
 type Refusal struct {
 	Reason string
 	cause  error
