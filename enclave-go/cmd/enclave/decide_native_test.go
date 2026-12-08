@@ -692,6 +692,10 @@ func testHostedPin(t *testing.T, model, host, upstream string) {
 			}
 			var out bytes.Buffer
 			serveDecide(context.Background(), &out, backend, []byte(body), trustedrouter.New(server.URL, "internal-token", server.Client()), true, "sk-tr-test-bearer", nil, "", requestAttributionHeaders{}, "log")
+			headers, _, _ := strings.Cut(out.String(), "\r\n\r\n")
+			if strings.Contains(headers, "\r\nX-Generation-Id: gen_h") != (tc.settlements == 1) {
+				t.Errorf("receipt header does not match settlement: %s", headers)
+			}
 			if !strings.HasPrefix(out.String(), fmt.Sprintf("HTTP/1.1 %d ", tc.status)) || len(backend.called) != tc.calls ||
 				settlements != tc.settlements || refunds != tc.refunds {
 				t.Fatalf("calls=%v settles=%d refunds=%d: %s", backend.called, settlements, refunds, out.String())

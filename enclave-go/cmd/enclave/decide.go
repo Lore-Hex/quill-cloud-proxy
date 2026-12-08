@@ -844,5 +844,9 @@ func writeDecideResponse(ctx context.Context, conn io.Writer, resp decideRespons
 		writeSpentError(conn, 500, "decision encoding error")
 		return
 	}
+	if settlement != nil && settlement.GenerationID != "" {
+		writeJSONResponseWithHeaders(conn, 200, out, map[string]string{"X-Generation-Id": settlement.GenerationID})
+		return
+	}
 	writeJSONResponse(conn, 200, out)
 }
