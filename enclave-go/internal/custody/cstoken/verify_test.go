@@ -68,7 +68,6 @@ func TestVerifyAcceptsTheShapesTheRulesAllow(t *testing.T) {
 		}},
 		{name: "AMD SEV", change: func(c map[string]any) { c["hwmodel"] = "GCP_AMD_SEV" }},
 		{name: "AMD SEV-ES", change: func(c map[string]any) { c["hwmodel"] = "GCP_AMD_SEV_ES" }},
-		{name: "Intel TDX under its other documented name", change: func(c map[string]any) { c["hwmodel"] = "INTEL_TDX" }},
 		{name: "no zone", change: func(c map[string]any) { delete(submod(c, "gce"), "zone") }},
 		{name: "expires in one second", change: func(c map[string]any) { c["exp"] = testNow.Unix() + 1 }},
 		{name: "issued exactly 60 seconds ahead", change: func(c map[string]any) {
@@ -247,6 +246,8 @@ func TestVerifyRefusesEachBrokenClaimRule(t *testing.T) {
 		// hwmodel
 		{"a VM without memory encryption", set("hwmodel", "GCP_SHIELDED_VM"), ReasonHardware},
 		{"an unlisted hardware model", set("hwmodel", "GCP_OTHER"), ReasonHardware},
+		{"Intel TDX without the GCP in front", set("hwmodel", "INTEL_TDX"), ReasonHardware},
+		{"AMD SEV-SNP, which no instance of the fleet runs", set("hwmodel", "GCP_AMD_SEV_SNP"), ReasonHardware},
 		{"a listed hardware model with a space", set("hwmodel", "GCP_INTEL_TDX "), ReasonHardware},
 		{"hardware model in lower case", set("hwmodel", "gcp_intel_tdx"), ReasonHardware},
 		{"hardware model as a list", set("hwmodel", []any{"GCP_INTEL_TDX"}), ReasonHardware},

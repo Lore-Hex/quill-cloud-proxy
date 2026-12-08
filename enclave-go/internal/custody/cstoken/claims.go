@@ -24,16 +24,19 @@ const (
 
 // confidentialHardware lists the hwmodel values that name a Confidential
 // Computing technology. Google documents one more value, GCP_SHIELDED_VM,
-// for a VM whose memory is not encrypted; it is left out on purpose.
+// for a VM whose memory is not encrypted; it is left out on purpose. A token
+// captured from the fleet carries GCP_INTEL_TDX; the other two are the names
+// Google's reference of token claims gives AMD SEV and AMD SEV-ES.
 //
-// Intel TDX is listed under both names Google's documentation gives it: the
-// reference of token claims writes GCP_INTEL_TDX, the page on attestation
-// assertions writes INTEL_TDX.
+// The list is compiled into every instance that holds the key, and a holder
+// refuses a peer whose hardware model it does not list. A change to another
+// hardware family therefore takes two releases: the one that accepts the new
+// value must be running everywhere before the first instance of that family
+// starts. Otherwise no holder hands that instance the key.
 var confidentialHardware = map[string]bool{
 	"GCP_AMD_SEV":    true,
 	"GCP_AMD_SEV_ES": true,
 	"GCP_INTEL_TDX":  true,
-	"INTEL_TDX":      true,
 }
 
 // readClaims applies every claim rule to the payload of a token whose
