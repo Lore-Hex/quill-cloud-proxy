@@ -28,6 +28,7 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
 from typing import Any, Callable, Protocol
@@ -469,7 +470,12 @@ def parse_custody_list(document: bytes) -> CustodyList:
 
 
 def _validate_rsa_key(key: RSAPublicKey) -> int:
-    if not isinstance(key.n, int) or not isinstance(key.e, int):
+    if (
+        isinstance(key.n, bool)
+        or isinstance(key.e, bool)
+        or not isinstance(key.n, int)
+        or not isinstance(key.e, int)
+    ):
         raise CheckError("invalid_rsa_key", "RSA parameters must be integers")
     if key.n <= 0 or key.n % 2 == 0:
         raise CheckError("invalid_rsa_key", "RSA modulus must be a positive odd integer")
@@ -539,12 +545,24 @@ def parse_rsa_jwk(jwk: dict[str, Any]) -> RSAPublicKey:
 def _validate_googleapis_url(url: str) -> tuple[str, int, str]:
     if not isinstance(url, str) or not url:
         raise CheckError("invalid_key_url", "URL must be a non-empty string")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in url):
+        raise CheckError("invalid_key_url", "URL must contain only printable ASCII")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https":
         raise CheckError("invalid_key_url", "URL scheme must be https")
-    if parsed.username is not None or parsed.password is not None:
+    if parsed.fragment:
+        raise CheckError("invalid_key_url", "URL must not contain a fragment")
+    if (
+        "@" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         raise CheckError("invalid_key_url", "URL must not carry credentials")
-    if parsed.port is not None and parsed.port != 443:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise CheckError("invalid_key_url", "URL port is invalid") from exc
+    if port is not None and port != 443:
         raise CheckError("invalid_key_url", "URL port must be 443")
     host = (parsed.hostname or "").lower()
     if _GOOGLEAPIS_HOST_RE.fullmatch(host) is None:
@@ -1111,6 +1129,8 @@ def parse_sealing_key_document(document: bytes) -> SealingKeyDocument:
     if not isinstance(raw_epochs, list):
         raise CheckError("invalid_document", "epochs must be a list")
     epochs = tuple(_parse_epoch_entry(item) for item in raw_epochs)
+    if sum(1 for epoch in epochs if epoch.preferred) > 1:
+        raise CheckError("invalid_document", "at most one epoch may be preferred")
 
     pending: tuple[HeldEpochSummary, ...] = ()
     if "pending" in obj:
@@ -1321,6 +1341,8 @@ def _extract_bundle_integrated_time(bundle_bytes: bytes) -> int:
             raise CheckError(
                 "invalid_custody_bundle", "integratedTime must be a whole number"
             )
+        if len(raw_time) > 16:
+            raise CheckError("invalid_custody_bundle", "integratedTime out of range")
         value = int(raw_time, 10)
     else:
         value = _require_safe_int(
@@ -1368,9 +1390,12 @@ def verify_custody_list_files(
     integrated_time = _extract_bundle_integrated_time(bundle_bytes)
 
     checker = _load_trust_signature_checker()
-    problem = checker._verify(
-        bundle_path, list_path, "gcp", True, cosign, openssl
-    )
+    try:
+        problem = checker._verify(
+            bundle_path, list_path, "gcp", True, cosign, openssl
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise CheckError("custody_list_signature_invalid", str(exc)) from exc
     if problem is not None:
         raise CheckError("custody_list_signature_invalid", problem)
 
@@ -1405,7 +1430,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """Connects to an explicit IP while using host for TLS SNI and verification."""
 
     def __init__(
-        self, ip: str, host: str, *, port: int = 443, timeout: float = HTTP_TIMEOUT_SECONDS
+        self,
+        ip: str,
+        host: str,
+        *,
+        port: int = 443,
+        timeout: float = HTTP_TIMEOUT_SECONDS,
+        deadline: float | None = None,
     ) -> None:
         super().__init__(
             host,
@@ -1414,10 +1445,22 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             context=ssl.create_default_context(),
         )
         self._connect_ip = ip
+        self._deadline = deadline
+
+    def _remaining(self) -> float:
+        if self._deadline is None:
+            return float(self.timeout)
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTPS connection timed out")
+        return remaining
 
     def connect(self) -> None:
-        sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+        sock = socket.create_connection(
+            (self._connect_ip, self.port), self._remaining()
+        )
         try:
+            sock.settimeout(self._remaining())
             self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except Exception:
             sock.close()
@@ -1428,9 +1471,18 @@ def fetch_sealing_key(
     ip: str, host: str, *, timeout: float = HTTP_TIMEOUT_SECONDS
 ) -> FetchResponse:
     """GET /sealing-key from ip:443 with TLS SNI and HTTP Host set to host."""
-    ipaddress.ip_address(ip)
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError as exc:
+        raise CheckError("invalid_ip", f"invalid IP address {ip!r}") from exc
+    if not isinstance(host, str) or not host or any(
+        ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in host
+    ):
+        raise CheckError("invalid_host", "host must be printable ASCII")
     deadline = time.monotonic() + timeout
-    conn = _PinnedHTTPSConnection(ip, host, port=443, timeout=timeout)
+    conn = _PinnedHTTPSConnection(
+        ip, host, port=443, timeout=timeout, deadline=deadline
+    )
     try:
         conn.request(
             "GET",
@@ -1441,6 +1493,11 @@ def fetch_sealing_key(
                 "Connection": "close",
             },
         )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP response timed out")
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining)
         resp = conn.getresponse()
         if 300 <= resp.status < 400:
             return FetchResponse(status=resp.status, body=b"")
@@ -1583,22 +1640,32 @@ def _format_epoch_list(
     return ",".join(parts)
 
 
+def _safe_inline_token(value: str | None) -> str:
+    if value is None:
+        return "-"
+    return "".join(
+        ch if 0x21 <= ord(ch) <= 0x7E else ch.encode("unicode_escape").decode("ascii")
+        for ch in value
+    )
+
+
 def format_monitor_text(report: MonitorReport) -> str:
     lines: list[str] = []
     for item in report.instances:
+        ip_text = _safe_inline_token(item.ip)
         if item.outcome == "ok":
             lines.append(
-                f"{item.ip} ok"
-                f" digest={item.image_digest}"
-                f" zone={item.zone}"
-                f" instance={item.instance_id}"
+                f"{ip_text} ok"
+                f" digest={_safe_inline_token(item.image_digest)}"
+                f" zone={_safe_inline_token(item.zone)}"
+                f" instance={_safe_inline_token(item.instance_id)}"
                 f" list_issued_at={item.custody_list_issued_at}"
                 f" epochs={_format_epoch_list(item.epochs, preferred=item.preferred_epoch)}"
                 f" pending={_format_epoch_list(item.pending)}"
                 f" open_only={_format_epoch_list(item.open_only)}"
             )
         else:
-            lines.append(f"{item.ip} {item.outcome}")
+            lines.append(f"{ip_text} {_safe_inline_token(item.outcome)}")
 
     ok_count = sum(1 for item in report.instances if item.outcome == "ok")
     common_str = (

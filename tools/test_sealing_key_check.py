@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import random
+import ssl
 import stat
 import tempfile
 import unittest
@@ -95,6 +96,16 @@ class _TestRSAKeyPair:
             "n": _b64url_encode(self.n.to_bytes((self.n.bit_length() + 7) // 8, "big")),
             "e": _b64url_encode(self.e.to_bytes((self.e.bit_length() + 7) // 8, "big")),
         }
+
+    def sign_raw_em(self, em: bytes) -> bytes:
+        k = (self.n.bit_length() + 7) // 8
+        assert len(em) == k
+        m = int.from_bytes(em, "big")
+        m1 = pow(m, self.dp, self.p)
+        m2 = pow(m, self.dq, self.q)
+        h = (self.qinv * (m1 - m2)) % self.p
+        s = m2 + h * self.q
+        return s.to_bytes(k, "big")
 
     def sign_rs256(self, message: bytes) -> bytes:
         k = (self.n.bit_length() + 7) // 8
@@ -892,6 +903,65 @@ class TokenVerificationTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.reason, "invalid_nonce")
 
+    def test_refuses_changed_pkcs1_padding_with_valid_key(self) -> None:
+        header_b64 = _b64url_encode(
+            json.dumps(
+                {"alg": "RS256", "kid": _KEY_PRIMARY.kid, "typ": "JWT"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        payload_b64 = _b64url_encode(
+            json.dumps(_make_claims_payload(), separators=(",", ":")).encode("utf-8")
+        )
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        digest = hashlib.sha256(signing_input).digest()
+        # Omit the ASN.1 NULL parameter from DigestInfo while signing with the valid key.
+        digest_info_no_null = (
+            bytes.fromhex("302f300b06096086480165030402010420") + digest
+        )
+        k = (_KEY_PRIMARY.n.bit_length() + 7) // 8
+        em = (
+            b"\x00\x01"
+            + (b"\xff" * (k - len(digest_info_no_null) - 3))
+            + b"\x00"
+            + digest_info_no_null
+        )
+        bad_sig = _KEY_PRIMARY.sign_raw_em(em)
+        token = f"{header_b64}.{payload_b64}.{_b64url_encode(bad_sig)}"
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_signature")
+
+    def test_refuses_duplicate_key_in_header(self) -> None:
+        dup_header = (
+            f'{{"alg":"RS256","alg":"RS256","kid":"{_KEY_PRIMARY.kid}"}}'
+        ).encode("utf-8")
+        token = _sign_jwt(_make_claims_payload(), header=dup_header)
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "duplicate_json_key")
+
+    def test_refuses_empty_audience_list(self) -> None:
+        token = _sign_jwt(_make_claims_payload(audience=[]))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_audience")
+
+    def test_refuses_empty_nonce_list_and_short_nonce(self) -> None:
+        for bad_nonce in ([], "ab" * 31):
+            token = _sign_jwt(_make_claims_payload(nonce_hex=bad_nonce))
+            with self.assertRaises(skc.CheckError) as ctx:
+                skc.verify_token(
+                    token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, now=NOW
+                )
+            self.assertEqual(ctx.exception.reason, "invalid_nonce")
+
 
 # ---------------------------------------------------------------------------
 # Tests: GoogleKeys (OpenID config + JWKS discovery and caching)
@@ -1024,6 +1094,60 @@ class GoogleKeysTests(unittest.TestCase):
         with self.assertRaises(skc.CheckError) as ctx:
             gk.get_key(_KEY_WEAK.kid, now=NOW)
         self.assertEqual(ctx.exception.reason, "rsa_key_too_small")
+
+    def test_refuses_oversized_oidc_config(self) -> None:
+        def fetcher(url: str, max_bytes: int) -> skc.FetchResponse:
+            del url
+            return skc.FetchResponse(status=200, body=b"{" + (b" " * max_bytes) + b"}")
+
+        gk = skc.GoogleKeys(fetcher=fetcher)
+        with self.assertRaises(skc.CheckError) as ctx:
+            gk.get_key(_KEY_PRIMARY.kid, now=NOW)
+        self.assertEqual(ctx.exception.reason, "key_response_too_large")
+
+    def test_refuses_oidc_issuer_mismatch(self) -> None:
+        def fetcher(url: str, max_bytes: int) -> skc.FetchResponse:
+            del url, max_bytes
+            return skc.FetchResponse(
+                status=200,
+                body=json.dumps(
+                    {
+                        "issuer": "https://other.googleapis.com",
+                        "jwks_uri": "https://www.googleapis.com/jwks",
+                    }
+                ).encode("utf-8"),
+            )
+
+        gk = skc.GoogleKeys(fetcher=fetcher)
+        with self.assertRaises(skc.CheckError) as ctx:
+            gk.get_key(_KEY_PRIMARY.kid, now=NOW)
+        self.assertEqual(ctx.exception.reason, "invalid_oidc_config")
+
+    def test_refuses_url_with_userinfo_fragment_bad_port_or_control_char(self) -> None:
+        bad_urls = [
+            "https://user:pass@www.googleapis.com/jwks",
+            "https://@www.googleapis.com/jwks",
+            "https://www.googleapis.com/jwks#frag",
+            "https://www.googleapis.com:8443/jwks",
+            "https://www.googleapis.com:99999/jwks",
+            "https://www.googleapis.com/jwks\r\n",
+        ]
+        for bad_url in bad_urls:
+            _, fetcher = self._make_discovery_fetcher(jwks_uri=bad_url)
+            gk = skc.GoogleKeys(fetcher=fetcher)
+            with self.assertRaises(skc.CheckError) as ctx:
+                gk.get_key(_KEY_PRIMARY.kid, now=NOW)
+            self.assertEqual(ctx.exception.reason, "invalid_key_url", bad_url)
+
+    def test_refuses_duplicate_kid_in_jwks(self) -> None:
+        jwk = _KEY_PRIMARY.to_jwk()
+        _, fetcher = self._make_discovery_fetcher(
+            jwks_by_call=[{"keys": [jwk, dict(jwk)]}]
+        )
+        gk = skc.GoogleKeys(fetcher=fetcher)
+        with self.assertRaises(skc.CheckError) as ctx:
+            gk.get_key(_KEY_PRIMARY.kid, now=NOW)
+        self.assertEqual(ctx.exception.reason, "invalid_jwks")
 
 
 # ---------------------------------------------------------------------------
@@ -1326,6 +1450,119 @@ class EnvelopeCheckTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.reason, "image_digest_not_in_custody_list")
 
+    def test_refuses_envelope_missing_field(self) -> None:
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        env = json.loads(_make_envelope_bytes(document_bytes=doc).decode("utf-8"))
+        del env["att_kind"]
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                json.dumps(env).encode("utf-8"),
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "envelope_missing_field")
+
+    def test_refuses_envelope_trailing_data(self) -> None:
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        env = _make_envelope_bytes(document_bytes=doc) + b"{}"
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env,
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_envelope")
+
+    def test_refuses_non_canonical_document_base64(self) -> None:
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        # Ensure length is not a multiple of 3 so stripping '=' produces unpadded base64.
+        if len(doc) % 3 == 0:
+            doc = doc + b" "
+        env_obj = json.loads(_make_envelope_bytes(document_bytes=doc).decode("utf-8"))
+        env_obj["document"] = env_obj["document"].rstrip("=")
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                json.dumps(env_obj).encode("utf-8"),
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_envelope")
+
+    def test_refuses_document_duplicate_json_key(self) -> None:
+        base_doc = _make_document_bytes(custody_list_bytes=self.custody_list).decode("utf-8")
+        dup_doc = (base_doc[:-1] + ',"v":1}').encode("utf-8")
+        env = _make_envelope_bytes(document_bytes=dup_doc)
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env,
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "duplicate_json_key")
+
+    def test_refuses_document_multiple_preferred_epochs(self) -> None:
+        doc = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[
+                _make_epoch_dict(epoch_id=EPOCH_1, preferred=True),
+                _make_epoch_dict(epoch_id=EPOCH_2, preferred=True),
+            ],
+        )
+        env = _make_envelope_bytes(document_bytes=doc)
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env,
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "invalid_document")
+
+    def test_check_order_nonce_before_custody_list_before_digest(self) -> None:
+        expired_list = _make_custody_list_bytes(
+            issued_at=NOW - 14 * 86400, expires_at=NOW
+        )
+        doc = _make_document_bytes(custody_list_bytes=expired_list)
+        # Check 2 (nonce) fails before Check 3 (expired custody list).
+        wrong_nonce_token = _sign_jwt(
+            _make_claims_payload(nonce_hex="00" * 32, image_digest=DIGEST_UNLISTED)
+        )
+        env_wrong_nonce = _make_envelope_bytes(
+            document_bytes=doc, token=wrong_nonce_token
+        )
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env_wrong_nonce,
+                custody_list=expired_list,
+                custody_list_integrated_time=NOW - 14 * 86400,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "document_binding_mismatch")
+
+        # Check 3 (expired custody list) fails before Check 4 (unlisted digest).
+        env_unlisted = _make_envelope_bytes(
+            document_bytes=doc, image_digest=DIGEST_UNLISTED
+        )
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env_unlisted,
+                custody_list=expired_list,
+                custody_list_integrated_time=NOW - 14 * 86400,
+                keys=self.keys,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.reason, "custody_list_expired")
+
 
 # ---------------------------------------------------------------------------
 # Tests: Sigstore bundle verification helper
@@ -1501,6 +1738,33 @@ class CustodyBundleFilesTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
 
+    def test_refuses_oversized_custody_list_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(b"{" + (b" " * skc.MAX_CUSTODY_LIST_BYTES) + b"}")
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+            with self.assertRaises(skc.CheckError) as ctx:
+                skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_too_large")
+
+    def test_refuses_huge_integrated_time_string(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict(integrated_time="9" * 5000)),
+                encoding="utf-8",
+            )
+            with self.assertRaises(skc.CheckError) as ctx:
+                skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "invalid_custody_bundle")
+
 
 # ---------------------------------------------------------------------------
 # Tests: Monitor summary and CLI exit codes
@@ -1641,6 +1905,62 @@ class MonitorTests(unittest.TestCase):
         code_strict, _, _ = self._run_cli(base_args + ["--strict"], fetcher=fetcher)
         self.assertEqual(code_strict, 1)
 
+    def test_monitor_text_diff_tls_failure_and_no_answering_instances(self) -> None:
+        doc1 = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[
+                _make_epoch_dict(epoch_id=EPOCH_1, preferred=True),
+                _make_epoch_dict(epoch_id=EPOCH_2, preferred=False),
+            ],
+        )
+        doc2 = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[_make_epoch_dict(epoch_id=EPOCH_1, preferred=True)],
+        )
+
+        def fetcher_diff(ip: str, host: str) -> skc.FetchResponse:
+            del host
+            if ip == "203.0.113.1":
+                return skc.FetchResponse(200, _make_envelope_bytes(document_bytes=doc1))
+            if ip == "203.0.113.2":
+                return skc.FetchResponse(200, _make_envelope_bytes(document_bytes=doc2))
+            raise ssl.SSLCertVerificationError("hostname mismatch")
+
+        args_diff = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--ip", "203.0.113.2",
+            "--ip", "203.0.113.3",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+        ]
+        code, stdout, _ = self._run_cli(args_diff, fetcher=fetcher_diff)
+        self.assertEqual(code, 0)
+        lines = stdout.strip().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[2], "203.0.113.3 tls_verification_failed")
+        self.assertIn(f"common_epochs={EPOCH_1[:8]}", lines[3])
+        self.assertIn(f"missing={EPOCH_2[:8]}:203.0.113.2", lines[3])
+
+        def fetcher_all_down(ip: str, host: str) -> skc.FetchResponse:
+            del ip, host
+            return skc.FetchResponse(503, b"")
+
+        args_down = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--ip", "203.0.113.2",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+        ]
+        code0, out0, _ = self._run_cli(args_down, fetcher=fetcher_all_down)
+        self.assertEqual(code0, 0)
+        self.assertIn("answering=0/2 common_epochs=none missing=none", out0)
+        code1, _, _ = self._run_cli(args_down + ["--strict"], fetcher=fetcher_all_down)
+        self.assertEqual(code1, 1)
+
     def test_instances_that_fail_outcomes_and_strict_exit_codes(self) -> None:
         doc = _make_document_bytes(
             custody_list_bytes=self.custody_list,
@@ -1700,6 +2020,62 @@ class MonitorTests(unittest.TestCase):
 
         code_strict, _, _ = self._run_cli(base_args + ["--strict"], fetcher=fetcher)
         self.assertEqual(code_strict, 1)
+
+    def test_monitor_text_diff_tls_failure_and_no_answering_instances(self) -> None:
+        doc1 = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[
+                _make_epoch_dict(epoch_id=EPOCH_1, preferred=True),
+                _make_epoch_dict(epoch_id=EPOCH_2, preferred=False),
+            ],
+        )
+        doc2 = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[_make_epoch_dict(epoch_id=EPOCH_1, preferred=True)],
+        )
+
+        def fetcher_diff(ip: str, host: str) -> skc.FetchResponse:
+            del host
+            if ip == "203.0.113.1":
+                return skc.FetchResponse(200, _make_envelope_bytes(document_bytes=doc1))
+            if ip == "203.0.113.2":
+                return skc.FetchResponse(200, _make_envelope_bytes(document_bytes=doc2))
+            raise ssl.SSLCertVerificationError("hostname mismatch")
+
+        args_diff = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--ip", "203.0.113.2",
+            "--ip", "203.0.113.3",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+        ]
+        code, stdout, _ = self._run_cli(args_diff, fetcher=fetcher_diff)
+        self.assertEqual(code, 0)
+        lines = stdout.strip().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[2], "203.0.113.3 tls_verification_failed")
+        self.assertIn(f"common_epochs={EPOCH_1[:8]}", lines[3])
+        self.assertIn(f"missing={EPOCH_2[:8]}:203.0.113.2", lines[3])
+
+        def fetcher_all_down(ip: str, host: str) -> skc.FetchResponse:
+            del ip, host
+            return skc.FetchResponse(503, b"")
+
+        args_down = [
+            "monitor",
+            "--host", "api.trustedrouter.com",
+            "--ip", "203.0.113.1",
+            "--ip", "203.0.113.2",
+            "--custody-list", "list.json",
+            "--custody-bundle", "list.json.bundle",
+        ]
+        code0, out0, _ = self._run_cli(args_down, fetcher=fetcher_all_down)
+        self.assertEqual(code0, 0)
+        self.assertIn("answering=0/2 common_epochs=none missing=none", out0)
+        code1, _, _ = self._run_cli(args_down + ["--strict"], fetcher=fetcher_all_down)
+        self.assertEqual(code1, 1)
 
 
 if __name__ == "__main__":
