@@ -45,6 +45,34 @@ diff -ru --exclude=PATCH.md \
   enclave-go/third_party/tinfoil-verifier
 ```
 
+## Blob signature verification for the custody list
+
+Two additions let the embedding sidecar verify a Sigstore signature over a
+blob, the gateway's custody list, with this module's pinned sigstore-go. Both
+are new files. No upstream file and no existing function was changed.
+
+1. `sigstore/blob.go` adds `(*Client).VerifyBlob(artifact, bundleJSON,
+   identity, issuer)`. It accepts only a protobuf bundle in JSON whose media
+   type is exactly `application/vnd.dev.sigstore.bundle.v0.3+json` and which
+   holds a message signature. A legacy cosign bundle, a bundle of another
+   version and a DSSE envelope are refused before any verification. The
+   certificate's subject alternative name and OIDC issuer are given to
+   sigstore-go as exact values with empty patterns, unlike `VerifyBundle`,
+   whose identity is a pattern for release tags. The verifier options are
+   `WithSignedCertificateTimestamps(1)`, `WithTransparencyLog(1)` and
+   `WithIntegratedTimestamps(1)`: the time must be the transparency log's
+   integrated time, which the log's signed entry timestamp covers. An RFC 3161
+   timestamp is not consulted and cannot stand in for it. The function returns
+   those integrated times as sigstore-go's verification result reports them.
+2. `client/trusted_root.go` adds `EmbeddedTrustedRoot()`, which returns a copy
+   of the embedded `trusted_root.json`. The sidecar starts from that root and
+   replaces it in memory with the one `sigstore.NewClient()` fetches through
+   TUF. The embedded root is a static fallback, not evidence of the current
+   root.
+
+Neither addition changes `VerifyBundle`, `VerifyAttestation`, the Tinfoil
+verification path, a trust root, or this module's `go.mod` and `go.sum`.
+
 ## Dependency security updates
 
 `go.mod` and `go.sum` also differ from upstream. The October 2026 security
