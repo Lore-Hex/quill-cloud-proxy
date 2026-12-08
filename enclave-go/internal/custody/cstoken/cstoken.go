@@ -107,10 +107,9 @@ type Verifier struct {
 const (
 	// ReasonMalformed: not a compact JWS of three canonical unpadded
 	// base64url parts within the size limit; a header or payload that is not
-	// one strict JSON object; a header without a key id, with a typ other
-	// than JWT, or with a crit member; a time claim that is not a whole
-	// number of seconds; a missing instance id; or a zone that is not a
-	// string.
+	// one strict JSON object; a header without a key id or with a crit member;
+	// a time claim that is not a whole number of seconds; a missing instance
+	// id; or a zone that is not a string.
 	ReasonMalformed = "malformed"
 	// ReasonAlgorithm: the header's alg is not exactly the string RS256.
 	ReasonAlgorithm = "algorithm"
@@ -257,10 +256,12 @@ func SelfImageDigest(token []byte) (string, error) {
 // learns which image it runs and which virtual machine it is. Never call it
 // on a token that came from anywhere else: use Verify.
 //
-// The token is parsed as strictly as Verify parses one, and the three claims
-// are read at the same paths under the same rules: a well-formed digest, an
-// instance id that is a non-empty string, and a zone that is a non-empty
-// string when the token has one. A token without a zone gives "".
+// The token's size and three-part shape are checked and its payload is parsed
+// as strictly as Verify parses one; the header and the signature part are not
+// looked at. The three claims are read at the same paths under the same rules:
+// a well-formed digest, an instance id that is a non-empty string, and a zone
+// that is a non-empty string when the token has one. A token without a zone
+// gives "".
 func SelfClaims(token []byte) (digest, zone, instanceID string, err error) {
 	claims, err := selfPayload(token)
 	if err != nil {

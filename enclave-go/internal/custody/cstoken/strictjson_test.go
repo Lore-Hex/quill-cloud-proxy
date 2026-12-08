@@ -81,7 +81,8 @@ func TestDecodeObjectRefuses(t *testing.T) {
 		{"a key twice in an inner object", `{"o":{"a":1,"a":2}}`},
 		{"a key twice in an object in a list", `{"l":[1,{"a":1,"a":2}]}`},
 		{"a key twice, three deep", `{"o":{"p":{"q":[{"a":1,"a":2}]}}}`},
-		{"a key twice, once spelled by an escape", `{"a":1,"a":2}`},
+		{"a key twice, once spelled by an escape", `{"a":1,"\u0061":2}`},
+		{"a key twice, escaped spelling first", `{"\u0061":1,"a":2}`},
 		{"an empty key twice", `{"":1,"":2}`},
 
 		// data after the object

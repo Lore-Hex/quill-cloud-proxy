@@ -56,6 +56,11 @@ func TestVerifyAcceptsTheShapesTheRulesAllow(t *testing.T) {
 		{name: "nonce as a list of one", change: func(c map[string]any) { c["eat_nonce"] = []any{nonceHex} }},
 		{name: "no nbf", change: func(c map[string]any) { delete(c, "nbf") }},
 		{name: "no typ in the header", header: func(h map[string]any) { delete(h, "typ") }},
+		{name: "typ of another value", header: func(h map[string]any) { h["typ"] = "at+jwt" }},
+		{name: "typ in lower case", header: func(h map[string]any) { h["typ"] = "jwt" }},
+		{name: "typ as a number", header: func(h map[string]any) { h["typ"] = 1 }},
+		{name: "typ as null", header: func(h map[string]any) { h["typ"] = nil }},
+		{name: "typ as an object", header: func(h map[string]any) { h["typ"] = map[string]any{"kind": "jwt"} }},
 		{name: "claims this package does not know", change: func(c map[string]any) {
 			c["tdx"] = map[string]any{"gcp_attester_tcb_status": "UpToDate"}
 			submod(c, "gce")["instance_group"] = "gateway-us-central1"
@@ -552,10 +557,6 @@ func TestVerifyRefusesAHeaderThatBreaksItsRules(t *testing.T) {
 		{"kid as a number", with("kid", 1)},
 		{"kid as a list", with("kid", []any{testKeyID})},
 		{"kid as null", with("kid", nil)},
-		{"typ of another kind of token", with("typ", "at+jwt")},
-		{"typ in lower case", with("typ", "jwt")},
-		{"typ as a number", with("typ", 1)},
-		{"typ as null", with("typ", nil)},
 		{"crit naming a claim", with("crit", []any{"exp"})},
 		{"crit naming an extension", with("crit", []any{"b64"})},
 		{"an empty crit", with("crit", []any{})},
@@ -862,7 +863,8 @@ func TestVerifyRefusesPayloadsThatAreNotOneStrictObject(t *testing.T) {
 		{"audience twice, both right", rawClaims(t, good, `"aud":"`+testAudience+`",`, "")},
 		{"two nonces as one key given twice", rawClaims(t, good, `"eat_nonce":"`+otherNonce+`",`, "")},
 		{"the same nonce under one key given twice", rawClaims(t, good, "", `,"eat_nonce":"`+nonceHex+`"`)},
-		{"the same key twice with one spelled by an escape", rawClaims(t, good, `"aud":"`+testAudience+`",`, "")},
+		{"the same key twice with one spelled by an escape, escaped first", rawClaims(t, good, `"\u0061ud":"quill-cloud",`, "")},
+		{"the same key twice with one spelled by an escape, escaped last", rawClaims(t, good, "", `,"\u0061ud":"quill-cloud"`)},
 		{"debug status twice", rawClaims(t, good, `"dbgstat":"enabled",`, "")},
 		{"an unknown claim twice", rawClaims(t, good, `"note":1,`, `,"note":2`)},
 		{"project number twice inside gce", nested("gce", `"project_number":"100000000002"`)},

@@ -62,12 +62,11 @@ func decodeSegment(segment []byte) ([]byte, error) {
 // readHeader decodes the JOSE header and returns its key id, or the reason
 // the header is refused.
 //
-// Four members are read. alg must be exactly the string RS256: "none", the
+// Three members are read. alg must be exactly the string RS256: "none", the
 // HMAC algorithms, the other RSA ones and a header without alg are all
 // refused here, before any key is looked up. kid must be a non-empty string.
-// typ, if present, must be the string JWT. crit, present in any form, is
-// refused: it names extensions a verifier must understand, and this one
-// implements none.
+// crit, present in any form, is refused: it names extensions a verifier must
+// understand, and this one implements none.
 //
 // Every other member is ignored and never used. In particular the key that
 // checks the signature always comes from the issuer's key set, by kid: a
@@ -90,9 +89,6 @@ func readHeader(segment []byte) (kid string, reason string) {
 	}
 	kid = text(header, "kid")
 	if kid == "" {
-		return "", ReasonMalformed
-	}
-	if _, present := header["typ"]; present && text(header, "typ") != "JWT" {
 		return "", ReasonMalformed
 	}
 	if _, present := header["crit"]; present {
