@@ -1,0 +1,1757 @@
+#!/usr/bin/env python3
+"""Reference client-side verification and fleet monitor for GET /sealing-key.
+
+Standard-library-only implementation of the Step 1 key-custody client checks
+described in docs/design/sealed-batches.md:
+- canonical document binding (SHA-256 over length-prefixed canonical bytes)
+- strict custody-list parsing and freshness/ordering checks
+- Confidential Space RS256 attestation token verification (pure Python RSA)
+- OpenID configuration / JWKS discovery with host, TLS, redirect and size limits
+- GET /sealing-key envelope verification (checks 1 through 5 in order)
+- read-only fleet monitor CLI (`monitor`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from dataclasses import dataclass
+import hashlib
+import hmac
+import http.client
+import importlib.util
+import ipaddress
+import json
+from pathlib import Path
+import re
+import socket
+import ssl
+import struct
+import sys
+import time
+from typing import Any, Callable, Protocol
+import urllib.parse
+
+
+SEALING_KEY_AUDIENCE = "trustedrouter-sealing-key-v1"
+PEER_AUDIENCE = "trustedrouter-custody-peer-v1"
+DOCUMENT_BINDING_LABEL = b"trustedrouter-sealed-v1/sealing-key-document"
+
+CUSTODY_LIST_SCHEMA = "tr.custody-accepted/1"
+CUSTODY_LIST_PLANE = "gcp"
+EXPECTED_ATT_KIND = "gcp-cs-jwt"
+SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+
+MAX_CUSTODY_LIST_BYTES = 16 * 1024
+MAX_CUSTODY_BUNDLE_BYTES = 64 * 1024
+MAX_CUSTODY_LIST_DIGESTS = 64
+MAX_CUSTODY_LIST_LIFETIME_SECONDS = 15 * 86400
+MAX_CUSTODY_LIST_SKEW_SECONDS = 300
+
+MAX_TOKEN_BYTES = 16 * 1024
+MIN_RSA_KEY_BITS = 2048
+MAX_RSA_KEY_BITS = 16384
+MAX_TOKEN_FUTURE_SKEW_SECONDS = 60
+MAX_TOKEN_AGE_SECONDS = 2 * 3600
+
+MAX_ENVELOPE_BYTES = 1024 * 1024
+MAX_OIDC_CONFIG_BYTES = 64 * 1024
+MAX_JWKS_BYTES = 256 * 1024
+JWKS_CACHE_TTL_SECONDS = 3600
+JWKS_UNKNOWN_KID_REFETCH_INTERVAL_SECONDS = 60
+HTTP_TIMEOUT_SECONDS = 10
+
+MAX_SAFE_INT = 1 << 53
+
+# RFC 8017 Section 9.2 Note 1: DER prefix for SHA-256 DigestInfo.
+_SHA256_DIGEST_INFO_PREFIX = bytes.fromhex(
+    "3031300d060960864801650304020105000420"
+)
+
+_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
+_HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z", re.ASCII)
+_GOOGLEAPIS_HOST_RE = re.compile(
+    r"\A(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*googleapis\.com\Z",
+    re.ASCII,
+)
+_DIGITS_RE = re.compile(r"\A[0-9]+\Z", re.ASCII)
+
+
+class CheckError(Exception):
+    """Refusal with a stable, machine-readable reason code.
+
+    Details never include raw tokens, keys, or secret material.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+@dataclass(frozen=True)
+class Policy:
+    issuer: str
+    project_number: str
+    service_account: str
+
+
+# Values match tools/provision-gcp-batch-resources.sh and the design.
+PRODUCTION_POLICY = Policy(
+    issuer="https://confidentialcomputing.googleapis.com",
+    project_number="44325983244",
+    service_account="quill-workload@quill-cloud-proxy.iam.gserviceaccount.com",
+)
+
+
+@dataclass(frozen=True)
+class RSAPublicKey:
+    n: int
+    e: int
+    kid: str = ""
+
+
+class KeySource(Protocol):
+    def get_key(self, kid: str, *, now: int) -> RSAPublicKey | None:
+        ...
+
+
+class StaticKeySource:
+    """In-memory KeySource backed by a kid -> RSAPublicKey mapping."""
+
+    def __init__(self, keys: dict[str, RSAPublicKey]) -> None:
+        self._keys = dict(keys)
+
+    def get_key(self, kid: str, *, now: int) -> RSAPublicKey | None:
+        del now
+        return self._keys.get(kid)
+
+
+@dataclass(frozen=True)
+class Claims:
+    image_digest: str
+    nonce: bytes
+    iat: int
+    exp: int
+    instance_id: str
+    zone: str
+
+
+@dataclass(frozen=True)
+class CustodyList:
+    schema: str
+    plane: str
+    issued_at: int
+    expires_at: int
+    image_digests: tuple[str, ...]
+    sha256: bytes
+
+    @property
+    def sha256_hex(self) -> str:
+        return self.sha256.hex()
+
+    def contains(self, image_digest: str) -> bool:
+        return image_digest in self.image_digests
+
+
+@dataclass(frozen=True)
+class CustodyListRef:
+    issued_at: int
+    sha256: bytes
+
+
+@dataclass(frozen=True)
+class PublicKeyEntry:
+    key_id: str
+    suite: str
+    public_key: bytes
+
+
+@dataclass(frozen=True)
+class SigningKeyEntry:
+    alg: str
+    public_key: bytes
+
+
+@dataclass(frozen=True)
+class EpochEntry:
+    epoch_id: str
+    created_at: int
+    seal_not_after: int
+    open_not_after: int
+    rule: str
+    genesis_digest: str
+    genesis_list_issued_at: int
+    keys: tuple[PublicKeyEntry, ...]
+    result_signing_key: SigningKeyEntry
+    possession_key: SigningKeyEntry
+    preferred: bool
+
+
+@dataclass(frozen=True)
+class HeldEpochSummary:
+    epoch_id: str
+    open_not_after: int
+    possession_key: SigningKeyEntry
+
+
+@dataclass(frozen=True)
+class SealingKeyDocument:
+    v: int
+    as_of: int
+    custody_list: CustodyListRef
+    epochs: tuple[EpochEntry, ...]
+    pending: tuple[HeldEpochSummary, ...]
+    open_only: tuple[HeldEpochSummary, ...]
+
+
+@dataclass(frozen=True)
+class Result:
+    document: SealingKeyDocument
+    claims: Claims
+    custody_list: CustodyList
+    epoch_sealable: dict[str, bool]
+
+
+@dataclass(frozen=True)
+class FetchResponse:
+    status: int
+    body: bytes = b""
+
+
+@dataclass(frozen=True)
+class InstanceReport:
+    ip: str
+    outcome: str
+    detail: str = ""
+    image_digest: str | None = None
+    zone: str | None = None
+    instance_id: str | None = None
+    custody_list_issued_at: int | None = None
+    epochs: tuple[str, ...] = ()
+    preferred_epoch: str | None = None
+    pending: tuple[str, ...] = ()
+    open_only: tuple[str, ...] = ()
+
+    @property
+    def held_epochs(self) -> frozenset[str]:
+        return frozenset(self.epochs) | frozenset(self.pending) | frozenset(self.open_only)
+
+
+@dataclass(frozen=True)
+class MonitorReport:
+    host: str
+    custody_list_issued_at: int
+    custody_list_sha256: str
+    instances: tuple[InstanceReport, ...]
+    common_epochs: tuple[str, ...]
+    missing_epochs: dict[str, tuple[str, ...]]
+    all_ok: bool
+    epochs_match: bool
+
+
+# ---------------------------------------------------------------------------
+# Strict decoding helpers
+# ---------------------------------------------------------------------------
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise CheckError("duplicate_json_key", f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise CheckError("invalid_json", f"non-standard JSON constant {value!r}")
+
+
+def _loads_strict_object(
+    raw: bytes,
+    *,
+    max_bytes: int,
+    too_large_reason: str,
+    invalid_reason: str = "invalid_json",
+) -> dict[str, Any]:
+    if not isinstance(raw, bytes):
+        raise CheckError(invalid_reason, "expected bytes")
+    if len(raw) > max_bytes:
+        raise CheckError(too_large_reason, f"exceeds {max_bytes} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CheckError(invalid_reason, "invalid UTF-8") from exc
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except CheckError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise CheckError(invalid_reason, "malformed JSON") from exc
+    if not isinstance(parsed, dict):
+        raise CheckError(invalid_reason, "expected a JSON object")
+    return parsed
+
+
+def _require_safe_int(value: Any, *, field: str, reason: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CheckError(reason, f"{field} must be an integer")
+    if value < 0 or value > MAX_SAFE_INT:
+        raise CheckError(reason, f"{field} out of range")
+    return value
+
+
+def _require_nonempty_str(value: Any, *, field: str, reason: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise CheckError(reason, f"{field} must be a non-empty string")
+    return value
+
+
+def _decode_standard_b64(value: Any, *, field: str, reason: str) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise CheckError(reason, f"{field} must be a non-empty base64 string")
+    try:
+        raw_ascii = value.encode("ascii")
+        decoded = base64.b64decode(raw_ascii, validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise CheckError(reason, f"{field} is not valid standard base64") from exc
+    if base64.b64encode(decoded).decode("ascii") != value:
+        raise CheckError(reason, f"{field} is not canonical standard base64")
+    return decoded
+
+
+def _decode_b64url(segment: str, *, reason: str) -> bytes:
+    if not isinstance(segment, str) or not segment:
+        raise CheckError(reason, "empty base64url segment")
+    if _B64URL_RE.fullmatch(segment) is None:
+        raise CheckError(reason, "invalid base64url characters")
+    rem = len(segment) % 4
+    if rem == 1:
+        raise CheckError(reason, "invalid base64url length")
+    padded = segment + ("=" * ((4 - rem) % 4))
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (binascii.Error, ValueError) as exc:
+        raise CheckError(reason, "invalid base64url encoding") from exc
+    if base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != segment:
+        raise CheckError(reason, "non-canonical base64url encoding")
+    return decoded
+
+
+def _validate_digest(value: Any, *, field: str, reason: str) -> str:
+    if not isinstance(value, str) or _DIGEST_RE.fullmatch(value) is None:
+        raise CheckError(reason, f"{field} is not a valid sha256 digest")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Canonical document binding
+# ---------------------------------------------------------------------------
+
+
+def document_binding(document: bytes) -> bytes:
+    """SHA-256 over the canonical bytes of the sealing-key document binding.
+
+    Appendix A:
+        canonical("trustedrouter-sealed-v1/sealing-key-document", document)
+        = ASCII(label) || 0x00 || u32be(len(document)) || document
+    """
+    if not isinstance(document, bytes):
+        raise TypeError("document must be bytes")
+    if len(document) > 0xFFFFFFFF:
+        raise ValueError("document exceeds u32 length limit")
+    hasher = hashlib.sha256()
+    hasher.update(DOCUMENT_BINDING_LABEL)
+    hasher.update(b"\x00")
+    hasher.update(struct.pack(">I", len(document)))
+    hasher.update(document)
+    return hasher.digest()
+
+
+# ---------------------------------------------------------------------------
+# Custody list parser
+# ---------------------------------------------------------------------------
+
+
+_CUSTODY_LIST_KEYS = frozenset(
+    {"schema", "plane", "issued_at", "expires_at", "image_digests"}
+)
+
+
+def parse_custody_list(document: bytes) -> CustodyList:
+    """Strictly parse a custody list document per the Step 1 design."""
+    obj = _loads_strict_object(
+        document,
+        max_bytes=MAX_CUSTODY_LIST_BYTES,
+        too_large_reason="custody_list_too_large",
+        invalid_reason="invalid_custody_list",
+    )
+    keys = set(obj)
+    unknown = keys - _CUSTODY_LIST_KEYS
+    if unknown:
+        raise CheckError(
+            "custody_list_unknown_field",
+            f"unknown fields: {', '.join(sorted(unknown))}",
+        )
+    missing = _CUSTODY_LIST_KEYS - keys
+    if missing:
+        raise CheckError(
+            "custody_list_missing_field",
+            f"missing fields: {', '.join(sorted(missing))}",
+        )
+
+    schema = obj["schema"]
+    if not isinstance(schema, str) or schema != CUSTODY_LIST_SCHEMA:
+        raise CheckError("custody_list_invalid_schema", "unexpected custody list schema")
+
+    plane = obj["plane"]
+    if not isinstance(plane, str) or plane != CUSTODY_LIST_PLANE:
+        raise CheckError("custody_list_invalid_plane", "unexpected custody list plane")
+
+    issued_at = _require_safe_int(
+        obj["issued_at"], field="issued_at", reason="invalid_custody_list"
+    )
+    expires_at = _require_safe_int(
+        obj["expires_at"], field="expires_at", reason="invalid_custody_list"
+    )
+    if expires_at <= issued_at:
+        raise CheckError(
+            "custody_list_invalid_lifetime", "expires_at must be after issued_at"
+        )
+    if expires_at - issued_at > MAX_CUSTODY_LIST_LIFETIME_SECONDS:
+        raise CheckError(
+            "custody_list_lifetime_too_long",
+            "expires_at - issued_at exceeds 15 days",
+        )
+
+    raw_digests = obj["image_digests"]
+    if not isinstance(raw_digests, list):
+        raise CheckError("invalid_custody_list", "image_digests must be a list")
+    if len(raw_digests) < 1 or len(raw_digests) > MAX_CUSTODY_LIST_DIGESTS:
+        raise CheckError(
+            "custody_list_digest_count",
+            f"image_digests must hold 1 to {MAX_CUSTODY_LIST_DIGESTS} entries",
+        )
+
+    digests: list[str] = []
+    for entry in raw_digests:
+        digests.append(
+            _validate_digest(
+                entry, field="image_digests[]", reason="custody_list_invalid_digest"
+            )
+        )
+    if len(set(digests)) != len(digests):
+        raise CheckError("custody_list_duplicate_digest", "duplicate digest in list")
+    if digests != sorted(digests):
+        raise CheckError("custody_list_unsorted_digests", "image_digests must be sorted")
+
+    return CustodyList(
+        schema=schema,
+        plane=plane,
+        issued_at=issued_at,
+        expires_at=expires_at,
+        image_digests=tuple(digests),
+        sha256=hashlib.sha256(document).digest(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python RS256 (RSASSA-PKCS1-v1_5 with SHA-256)
+# ---------------------------------------------------------------------------
+
+
+def _validate_rsa_key(key: RSAPublicKey) -> int:
+    if not isinstance(key.n, int) or not isinstance(key.e, int):
+        raise CheckError("invalid_rsa_key", "RSA parameters must be integers")
+    if key.n <= 0 or key.n % 2 == 0:
+        raise CheckError("invalid_rsa_key", "RSA modulus must be a positive odd integer")
+    bits = key.n.bit_length()
+    if bits < MIN_RSA_KEY_BITS:
+        raise CheckError(
+            "rsa_key_too_small", f"RSA key is {bits} bits, minimum is {MIN_RSA_KEY_BITS}"
+        )
+    if bits > MAX_RSA_KEY_BITS:
+        raise CheckError("invalid_rsa_key", f"RSA key exceeds {MAX_RSA_KEY_BITS} bits")
+    if key.e < 3 or key.e % 2 == 0 or key.e >= key.n:
+        raise CheckError("invalid_rsa_key", "invalid RSA public exponent")
+    return (bits + 7) // 8
+
+
+def verify_rs256(key: RSAPublicKey, message: bytes, signature: bytes) -> bool:
+    """Verify an RSASSA-PKCS1-v1_5 SHA-256 signature per RFC 8017 Section 8.2.2."""
+    k = _validate_rsa_key(key)
+    if len(signature) != k:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= key.n:
+        return False
+    m = pow(s, key.e, key.n)
+    em = m.to_bytes(k, "big")
+
+    digest = hashlib.sha256(message).digest()
+    digest_info = _SHA256_DIGEST_INFO_PREFIX + digest
+    ps_len = k - len(digest_info) - 3
+    if ps_len < 8:
+        return False
+    expected_em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + digest_info
+    return hmac.compare_digest(em, expected_em)
+
+
+def parse_rsa_jwk(jwk: dict[str, Any]) -> RSAPublicKey:
+    """Parse and validate a single RS256 JWK entry."""
+    if not isinstance(jwk, dict):
+        raise CheckError("invalid_jwk", "JWK entry must be a JSON object")
+    if jwk.get("kty") != "RSA":
+        raise CheckError("invalid_jwk", "JWK kty must be RSA")
+    use = jwk.get("use")
+    if use is not None and use != "sig":
+        raise CheckError("invalid_jwk", "JWK use must be sig")
+    alg = jwk.get("alg")
+    if alg is not None and alg != "RS256":
+        raise CheckError("invalid_jwk", "JWK alg must be RS256")
+    kid = _require_nonempty_str(jwk.get("kid"), field="kid", reason="invalid_jwk")
+    n_b64 = _require_nonempty_str(jwk.get("n"), field="n", reason="invalid_jwk")
+    e_b64 = _require_nonempty_str(jwk.get("e"), field="e", reason="invalid_jwk")
+    n_bytes = _decode_b64url(n_b64, reason="invalid_jwk")
+    e_bytes = _decode_b64url(e_b64, reason="invalid_jwk")
+    key = RSAPublicKey(
+        n=int.from_bytes(n_bytes, "big"),
+        e=int.from_bytes(e_bytes, "big"),
+        kid=kid,
+    )
+    _validate_rsa_key(key)
+    return key
+
+
+# ---------------------------------------------------------------------------
+# GoogleKeys: OpenID configuration + JWKS fetcher
+# ---------------------------------------------------------------------------
+
+
+def _validate_googleapis_url(url: str) -> tuple[str, int, str]:
+    if not isinstance(url, str) or not url:
+        raise CheckError("invalid_key_url", "URL must be a non-empty string")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        raise CheckError("invalid_key_url", "URL scheme must be https")
+    if parsed.username is not None or parsed.password is not None:
+        raise CheckError("invalid_key_url", "URL must not carry credentials")
+    if parsed.port is not None and parsed.port != 443:
+        raise CheckError("invalid_key_url", "URL port must be 443")
+    host = (parsed.hostname or "").lower()
+    if _GOOGLEAPIS_HOST_RE.fullmatch(host) is None:
+        raise CheckError("invalid_key_url", "URL host must be on googleapis.com")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return host, 443, path
+
+
+def _read_bounded_response(
+    resp: http.client.HTTPResponse,
+    *,
+    sock: socket.socket | None,
+    max_bytes: int,
+    deadline: float,
+    too_large_reason: str,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP read timed out")
+        if sock is not None:
+            sock.settimeout(remaining)
+        to_read = min(65536, max_bytes + 1 - total)
+        chunk = resp.read(to_read)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise CheckError(too_large_reason, f"response exceeds {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _https_get_no_redirects(
+    url: str, *, max_bytes: int, timeout: float = HTTP_TIMEOUT_SECONDS
+) -> FetchResponse:
+    host, port, path = _validate_googleapis_url(url)
+    deadline = time.monotonic() + timeout
+    context = ssl.create_default_context()
+    conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=context)
+    try:
+        conn.request(
+            "GET",
+            path,
+            headers={
+                "Host": host,
+                "Accept": "application/json",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise CheckError("redirect_refused", f"redirect HTTP {resp.status} refused")
+        if resp.status != 200:
+            raise CheckError("key_fetch_failed", f"unexpected HTTP {resp.status}")
+        body = _read_bounded_response(
+            resp,
+            sock=conn.sock,
+            max_bytes=max_bytes,
+            deadline=deadline,
+            too_large_reason="key_response_too_large",
+        )
+        return FetchResponse(status=resp.status, body=body)
+    finally:
+        conn.close()
+
+
+class GoogleKeys:
+    """Fetches and caches Google Confidential Space JWKS via OpenID discovery.
+
+    Enforces:
+    - both OpenID configuration and jwks_uri are https on googleapis.com
+    - redirects refused
+    - bounded response sizes and HTTP timeouts
+    - 1-hour cache lifetime
+    - at most one refetch per minute on an unknown kid
+    - RSA keys under 2048 bits refused
+    """
+
+    def __init__(
+        self,
+        issuer: str = PRODUCTION_POLICY.issuer,
+        *,
+        timeout: float = HTTP_TIMEOUT_SECONDS,
+        fetcher: Callable[[str, int], FetchResponse] | None = None,
+    ) -> None:
+        self.issuer = issuer
+        self.config_url = issuer.rstrip("/") + "/.well-known/openid-configuration"
+        _validate_googleapis_url(self.config_url)
+        self._timeout = timeout
+        self._fetcher = fetcher
+        self._keys: dict[str, RSAPublicKey] = {}
+        self._weak_kids: set[str] = set()
+        self._fetched_at: int | None = None
+        self._last_attempt_at: int | None = None
+
+    def _get(self, url: str, *, max_bytes: int) -> bytes:
+        _validate_googleapis_url(url)
+        if self._fetcher is not None:
+            resp = self._fetcher(url, max_bytes)
+            if 300 <= resp.status < 400:
+                raise CheckError(
+                    "redirect_refused", f"redirect HTTP {resp.status} refused"
+                )
+            if resp.status != 200:
+                raise CheckError("key_fetch_failed", f"unexpected HTTP {resp.status}")
+            if len(resp.body) > max_bytes:
+                raise CheckError(
+                    "key_response_too_large", f"response exceeds {max_bytes} bytes"
+                )
+            return resp.body
+        try:
+            return _https_get_no_redirects(
+                url, max_bytes=max_bytes, timeout=self._timeout
+            ).body
+        except (OSError, http.client.HTTPException, TimeoutError) as exc:
+            raise CheckError("key_fetch_failed", str(exc)) from exc
+
+    def _refresh(self, now: int) -> None:
+        self._last_attempt_at = now
+        cfg_bytes = self._get(self.config_url, max_bytes=MAX_OIDC_CONFIG_BYTES)
+        cfg = _loads_strict_object(
+            cfg_bytes,
+            max_bytes=MAX_OIDC_CONFIG_BYTES,
+            too_large_reason="key_response_too_large",
+            invalid_reason="invalid_oidc_config",
+        )
+        cfg_issuer = cfg.get("issuer")
+        if cfg_issuer != self.issuer:
+            raise CheckError(
+                "invalid_oidc_config", "OpenID configuration issuer mismatch"
+            )
+        jwks_uri = _require_nonempty_str(
+            cfg.get("jwks_uri"), field="jwks_uri", reason="invalid_oidc_config"
+        )
+        _validate_googleapis_url(jwks_uri)
+
+        jwks_bytes = self._get(jwks_uri, max_bytes=MAX_JWKS_BYTES)
+        jwks = _loads_strict_object(
+            jwks_bytes,
+            max_bytes=MAX_JWKS_BYTES,
+            too_large_reason="key_response_too_large",
+            invalid_reason="invalid_jwks",
+        )
+        raw_keys = jwks.get("keys")
+        if not isinstance(raw_keys, list):
+            raise CheckError("invalid_jwks", "JWKS keys must be a list")
+
+        parsed_keys: dict[str, RSAPublicKey] = {}
+        weak_kids: set[str] = set()
+        for entry in raw_keys:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("kty") != "RSA":
+                continue
+            use = entry.get("use")
+            if use is not None and use != "sig":
+                continue
+            alg = entry.get("alg")
+            if alg is not None and alg != "RS256":
+                continue
+            kid = entry.get("kid")
+            if not isinstance(kid, str) or not kid:
+                continue
+            if kid in parsed_keys or kid in weak_kids:
+                raise CheckError("invalid_jwks", f"duplicate kid {kid!r} in JWKS")
+            try:
+                key = parse_rsa_jwk(entry)
+            except CheckError as exc:
+                if exc.reason == "rsa_key_too_small":
+                    weak_kids.add(kid)
+                continue
+            parsed_keys[key.kid] = key
+
+        self._keys = parsed_keys
+        self._weak_kids = weak_kids
+        self._fetched_at = now
+
+    def get_key(self, kid: str, *, now: int) -> RSAPublicKey | None:
+        cache_stale = (
+            self._fetched_at is None
+            or now < self._fetched_at
+            or (now - self._fetched_at) >= JWKS_CACHE_TTL_SECONDS
+        )
+        if cache_stale:
+            self._refresh(now)
+
+        if kid in self._keys:
+            return self._keys[kid]
+        if kid in self._weak_kids:
+            raise CheckError("rsa_key_too_small", "RSA key is smaller than 2048 bits")
+
+        can_refetch = (
+            self._last_attempt_at is None
+            or now < self._last_attempt_at
+            or (now - self._last_attempt_at) >= JWKS_UNKNOWN_KID_REFETCH_INTERVAL_SECONDS
+        )
+        if can_refetch:
+            self._refresh(now)
+            if kid in self._keys:
+                return self._keys[kid]
+            if kid in self._weak_kids:
+                raise CheckError(
+                    "rsa_key_too_small", "RSA key is smaller than 2048 bits"
+                )
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Confidential Space attestation token verification
+# ---------------------------------------------------------------------------
+
+
+def verify_token(
+    token: str,
+    *,
+    audience: str,
+    keys: KeySource,
+    now: int,
+    policy: Policy = PRODUCTION_POLICY,
+) -> Claims:
+    """Verify a Confidential Space RS256 attestation JWT.
+
+    Checks the signature first, then validates every claim at its exact
+    documented location in the token.
+    """
+    if isinstance(now, bool) or not isinstance(now, int) or now < 0 or now > MAX_SAFE_INT:
+        raise CheckError("invalid_clock", "now must be a non-negative integer")
+    if not isinstance(token, str) or not token:
+        raise CheckError("invalid_token", "token must be a non-empty string")
+    try:
+        token_ascii = token.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise CheckError("invalid_token", "token must be ASCII") from exc
+    if len(token_ascii) > MAX_TOKEN_BYTES:
+        raise CheckError("token_too_large", f"token exceeds {MAX_TOKEN_BYTES} bytes")
+
+    parts = token.split(".")
+    if len(parts) != 3 or any(not p for p in parts):
+        raise CheckError("invalid_token", "compact JWT must have 3 non-empty segments")
+    header_b64, payload_b64, sig_b64 = parts
+
+    # 1. Header check.
+    header_bytes = _decode_b64url(header_b64, reason="invalid_token_header")
+    header = _loads_strict_object(
+        header_bytes,
+        max_bytes=MAX_TOKEN_BYTES,
+        too_large_reason="token_too_large",
+        invalid_reason="invalid_token_header",
+    )
+    if "crit" in header:
+        raise CheckError("unsupported_critical_header", "critical JWT headers refused")
+    alg = header.get("alg")
+    if not isinstance(alg, str) or alg != "RS256":
+        raise CheckError("invalid_token_alg", "token alg must be RS256")
+    kid = header.get("kid")
+    if not isinstance(kid, str) or not kid:
+        raise CheckError("missing_kid", "token header must name a kid")
+
+    # 2. Signature check FIRST, before decoding or reading any payload claims.
+    sig_bytes = _decode_b64url(sig_b64, reason="invalid_signature")
+    key = keys.get_key(kid, now=now)
+    if key is None:
+        raise CheckError("unknown_kid", f"unknown signing key id {kid!r}")
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    if not verify_rs256(key, signing_input, sig_bytes):
+        raise CheckError("invalid_signature", "RS256 signature verification failed")
+
+    # 3. Payload parsing and claim validation at documented places only.
+    payload_bytes = _decode_b64url(payload_b64, reason="invalid_token_payload")
+    payload = _loads_strict_object(
+        payload_bytes,
+        max_bytes=MAX_TOKEN_BYTES,
+        too_large_reason="token_too_large",
+        invalid_reason="invalid_token_payload",
+    )
+
+    iss = payload.get("iss")
+    if not isinstance(iss, str) or iss != policy.issuer:
+        raise CheckError("invalid_issuer", "unexpected token issuer")
+
+    if not isinstance(audience, str) or not audience:
+        raise CheckError("invalid_audience", "expected audience must be non-empty")
+    aud = payload.get("aud")
+    if isinstance(aud, str):
+        aud_ok = aud == audience
+    elif isinstance(aud, list):
+        aud_ok = len(aud) == 1 and isinstance(aud[0], str) and aud[0] == audience
+    else:
+        aud_ok = False
+    if not aud_ok:
+        raise CheckError("invalid_audience", "token audience does not match")
+
+    exp = _require_safe_int(payload.get("exp"), field="exp", reason="invalid_token_time")
+    if exp <= now:
+        raise CheckError("token_expired", "token exp is not in the future")
+
+    iat = _require_safe_int(payload.get("iat"), field="iat", reason="invalid_token_time")
+    if iat > now + MAX_TOKEN_FUTURE_SKEW_SECONDS:
+        raise CheckError("token_from_future", "token iat is more than 60s ahead")
+    if now - iat > MAX_TOKEN_AGE_SECONDS:
+        raise CheckError("token_too_old", "token iat is older than 2 hours")
+
+    if "nbf" in payload:
+        nbf = _require_safe_int(
+            payload["nbf"], field="nbf", reason="invalid_token_time"
+        )
+        if nbf > now + MAX_TOKEN_FUTURE_SKEW_SECONDS:
+            raise CheckError("token_not_yet_valid", "token nbf is more than 60s ahead")
+
+    raw_nonce = payload.get("eat_nonce")
+    if isinstance(raw_nonce, str):
+        nonce_hex = raw_nonce
+    elif isinstance(raw_nonce, list):
+        if len(raw_nonce) != 1 or not isinstance(raw_nonce[0], str):
+            raise CheckError(
+                "invalid_nonce", "eat_nonce must be a single 64-hex string"
+            )
+        nonce_hex = raw_nonce[0]
+    else:
+        raise CheckError("invalid_nonce", "eat_nonce must be a single 64-hex string")
+    if _HEX64_RE.fullmatch(nonce_hex) is None:
+        raise CheckError("invalid_nonce", "eat_nonce must be 64 lowercase hex digits")
+    nonce = bytes.fromhex(nonce_hex)
+
+    swname = payload.get("swname")
+    if not isinstance(swname, str) or swname != "CONFIDENTIAL_SPACE":
+        raise CheckError("invalid_swname", "swname must be CONFIDENTIAL_SPACE")
+
+    dbgstat = payload.get("dbgstat")
+    if not isinstance(dbgstat, str) or dbgstat != "disabled-since-boot":
+        raise CheckError("debug_enabled", "dbgstat must be disabled-since-boot")
+
+    submods = payload.get("submods")
+    if not isinstance(submods, dict):
+        raise CheckError("invalid_submods", "submods must be an object")
+
+    cs_submod = submods.get("confidential_space")
+    if not isinstance(cs_submod, dict):
+        raise CheckError(
+            "missing_stable_attribute",
+            "submods.confidential_space must be an object",
+        )
+    support_attrs = cs_submod.get("support_attributes")
+    if (
+        not isinstance(support_attrs, list)
+        or not all(isinstance(attr, str) for attr in support_attrs)
+        or "STABLE" not in support_attrs
+    ):
+        raise CheckError(
+            "missing_stable_attribute",
+            "submods.confidential_space.support_attributes must contain STABLE",
+        )
+
+    gce_submod = submods.get("gce")
+    if not isinstance(gce_submod, dict):
+        raise CheckError("invalid_project_number", "submods.gce must be an object")
+    project_number = gce_submod.get("project_number")
+    if not isinstance(project_number, str) or project_number != policy.project_number:
+        raise CheckError(
+            "invalid_project_number", "submods.gce.project_number mismatch"
+        )
+
+    service_accounts = payload.get("google_service_accounts")
+    if (
+        not isinstance(service_accounts, list)
+        or not all(isinstance(sa, str) for sa in service_accounts)
+        or policy.service_account not in service_accounts
+    ):
+        raise CheckError(
+            "invalid_service_account",
+            "google_service_accounts does not contain expected workload account",
+        )
+
+    container_submod = submods.get("container")
+    if not isinstance(container_submod, dict):
+        raise CheckError(
+            "invalid_image_digest", "submods.container must be an object"
+        )
+    image_digest = _validate_digest(
+        container_submod.get("image_digest"),
+        field="submods.container.image_digest",
+        reason="invalid_image_digest",
+    )
+
+    instance_id = _require_nonempty_str(
+        gce_submod.get("instance_id"),
+        field="submods.gce.instance_id",
+        reason="missing_vm_identity",
+    )
+    zone = _require_nonempty_str(
+        gce_submod.get("zone"),
+        field="submods.gce.zone",
+        reason="missing_vm_identity",
+    )
+
+    return Claims(
+        image_digest=image_digest,
+        nonce=nonce,
+        iat=iat,
+        exp=exp,
+        instance_id=instance_id,
+        zone=zone,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sealing-key document and envelope parsing (checks 1 to 5)
+# ---------------------------------------------------------------------------
+
+
+_ENVELOPE_KEYS = frozenset({"document", "att", "att_kind"})
+
+
+def _parse_signing_key_entry(obj: Any, *, field: str) -> SigningKeyEntry:
+    if not isinstance(obj, dict):
+        raise CheckError("invalid_document", f"{field} must be an object")
+    alg = _require_nonempty_str(
+        obj.get("alg"), field=f"{field}.alg", reason="invalid_document"
+    )
+    pub = _decode_standard_b64(
+        obj.get("public_key"), field=f"{field}.public_key", reason="invalid_document"
+    )
+    if not pub:
+        raise CheckError("invalid_document", f"{field}.public_key must be non-empty")
+    return SigningKeyEntry(alg=alg, public_key=pub)
+
+
+def _parse_held_summary(obj: Any, *, field: str) -> HeldEpochSummary:
+    if not isinstance(obj, dict):
+        raise CheckError("invalid_document", f"{field} entry must be an object")
+    epoch_id = obj.get("epoch_id")
+    if not isinstance(epoch_id, str) or _HEX32_RE.fullmatch(epoch_id) is None:
+        raise CheckError("invalid_document", f"{field}.epoch_id must be 32 lowercase hex")
+    open_not_after = _require_safe_int(
+        obj.get("open_not_after"),
+        field=f"{field}.open_not_after",
+        reason="invalid_document",
+    )
+    possession_key = _parse_signing_key_entry(
+        obj.get("possession_key"), field=f"{field}.possession_key"
+    )
+    return HeldEpochSummary(
+        epoch_id=epoch_id,
+        open_not_after=open_not_after,
+        possession_key=possession_key,
+    )
+
+
+def _parse_epoch_entry(obj: Any) -> EpochEntry:
+    if not isinstance(obj, dict):
+        raise CheckError("invalid_document", "epochs entry must be an object")
+    epoch_id = obj.get("epoch_id")
+    if not isinstance(epoch_id, str) or _HEX32_RE.fullmatch(epoch_id) is None:
+        raise CheckError("invalid_document", "epoch_id must be 32 lowercase hex")
+    created_at = _require_safe_int(
+        obj.get("created_at"), field="created_at", reason="invalid_document"
+    )
+    seal_not_after = _require_safe_int(
+        obj.get("seal_not_after"), field="seal_not_after", reason="invalid_document"
+    )
+    open_not_after = _require_safe_int(
+        obj.get("open_not_after"), field="open_not_after", reason="invalid_document"
+    )
+    if not (created_at < seal_not_after < open_not_after):
+        raise CheckError("invalid_document", "epoch timestamps out of order")
+    rule = _require_nonempty_str(
+        obj.get("rule"), field="rule", reason="invalid_document"
+    )
+    genesis_digest = _validate_digest(
+        obj.get("genesis_digest"), field="genesis_digest", reason="invalid_document"
+    )
+    genesis_list_issued_at = _require_safe_int(
+        obj.get("genesis_list_issued_at"),
+        field="genesis_list_issued_at",
+        reason="invalid_document",
+    )
+
+    raw_keys = obj.get("keys")
+    if not isinstance(raw_keys, list) or not raw_keys:
+        raise CheckError("invalid_document", "epoch keys must be a non-empty list")
+    parsed_keys: list[PublicKeyEntry] = []
+    for kobj in raw_keys:
+        if not isinstance(kobj, dict):
+            raise CheckError("invalid_document", "epoch key entry must be an object")
+        key_id = kobj.get("key_id")
+        if not isinstance(key_id, str) or _HEX32_RE.fullmatch(key_id) is None:
+            raise CheckError("invalid_document", "key_id must be 32 lowercase hex")
+        suite = _require_nonempty_str(
+            kobj.get("suite"), field="suite", reason="invalid_document"
+        )
+        pub = _decode_standard_b64(
+            kobj.get("public_key"), field="keys[].public_key", reason="invalid_document"
+        )
+        if not pub:
+            raise CheckError("invalid_document", "keys[].public_key must be non-empty")
+        parsed_keys.append(PublicKeyEntry(key_id=key_id, suite=suite, public_key=pub))
+
+    result_signing_key = _parse_signing_key_entry(
+        obj.get("result_signing_key"), field="result_signing_key"
+    )
+    possession_key = _parse_signing_key_entry(
+        obj.get("possession_key"), field="possession_key"
+    )
+
+    preferred_raw = obj.get("preferred", False)
+    if not isinstance(preferred_raw, bool):
+        raise CheckError("invalid_document", "preferred must be a boolean")
+
+    return EpochEntry(
+        epoch_id=epoch_id,
+        created_at=created_at,
+        seal_not_after=seal_not_after,
+        open_not_after=open_not_after,
+        rule=rule,
+        genesis_digest=genesis_digest,
+        genesis_list_issued_at=genesis_list_issued_at,
+        keys=tuple(parsed_keys),
+        result_signing_key=result_signing_key,
+        possession_key=possession_key,
+        preferred=preferred_raw,
+    )
+
+
+def parse_sealing_key_document(document: bytes) -> SealingKeyDocument:
+    """Parse a published /sealing-key document.
+
+    Unknown fields are ignored per the design, while duplicate keys,
+    non-standard JSON constants, and malformed known fields are refused.
+    """
+    obj = _loads_strict_object(
+        document,
+        max_bytes=MAX_ENVELOPE_BYTES,
+        too_large_reason="document_too_large",
+        invalid_reason="invalid_document",
+    )
+    v = _require_safe_int(obj.get("v"), field="v", reason="invalid_document")
+    if v != 1:
+        raise CheckError("invalid_document", "document version v must be 1")
+    as_of = _require_safe_int(obj.get("as_of"), field="as_of", reason="invalid_document")
+
+    cl_obj = obj.get("custody_list")
+    if not isinstance(cl_obj, dict):
+        raise CheckError("invalid_document", "custody_list must be an object")
+    cl_issued_at = _require_safe_int(
+        cl_obj.get("issued_at"),
+        field="custody_list.issued_at",
+        reason="invalid_document",
+    )
+    cl_sha_hex = cl_obj.get("sha256")
+    if not isinstance(cl_sha_hex, str) or _HEX64_RE.fullmatch(cl_sha_hex) is None:
+        raise CheckError(
+            "invalid_document", "custody_list.sha256 must be 64 lowercase hex"
+        )
+    cl_ref = CustodyListRef(
+        issued_at=cl_issued_at, sha256=bytes.fromhex(cl_sha_hex)
+    )
+
+    raw_epochs = obj.get("epochs")
+    if not isinstance(raw_epochs, list):
+        raise CheckError("invalid_document", "epochs must be a list")
+    epochs = tuple(_parse_epoch_entry(item) for item in raw_epochs)
+
+    pending: tuple[HeldEpochSummary, ...] = ()
+    if "pending" in obj:
+        raw_pending = obj["pending"]
+        if not isinstance(raw_pending, list):
+            raise CheckError("invalid_document", "pending must be a list")
+        pending = tuple(
+            _parse_held_summary(item, field="pending[]") for item in raw_pending
+        )
+
+    open_only: tuple[HeldEpochSummary, ...] = ()
+    if "open_only" in obj:
+        raw_open_only = obj["open_only"]
+        if not isinstance(raw_open_only, list):
+            raise CheckError("invalid_document", "open_only must be a list")
+        open_only = tuple(
+            _parse_held_summary(item, field="open_only[]") for item in raw_open_only
+        )
+
+    seen_epoch_ids: set[str] = set()
+    for eid in (
+        *(e.epoch_id for e in epochs),
+        *(e.epoch_id for e in pending),
+        *(e.epoch_id for e in open_only),
+    ):
+        if eid in seen_epoch_ids:
+            raise CheckError("invalid_document", f"duplicate epoch_id {eid}")
+        seen_epoch_ids.add(eid)
+
+    return SealingKeyDocument(
+        v=v,
+        as_of=as_of,
+        custody_list=cl_ref,
+        epochs=epochs,
+        pending=pending,
+        open_only=open_only,
+    )
+
+
+def check_envelope(
+    envelope: bytes,
+    *,
+    custody_list: bytes,
+    custody_list_integrated_time: int,
+    keys: KeySource,
+    now: int,
+    policy: Policy = PRODUCTION_POLICY,
+) -> Result:
+    """Run client checks 1 through 5 on a GET /sealing-key envelope, in order."""
+    # Parse envelope strictly (reject unknown fields, duplicate keys, size > 1 MiB).
+    env_obj = _loads_strict_object(
+        envelope,
+        max_bytes=MAX_ENVELOPE_BYTES,
+        too_large_reason="envelope_too_large",
+        invalid_reason="invalid_envelope",
+    )
+    env_keys = set(env_obj)
+    unknown = env_keys - _ENVELOPE_KEYS
+    if unknown:
+        raise CheckError(
+            "envelope_unknown_field",
+            f"unknown envelope fields: {', '.join(sorted(unknown))}",
+        )
+    missing = _ENVELOPE_KEYS - env_keys
+    if missing:
+        raise CheckError(
+            "envelope_missing_field",
+            f"missing envelope fields: {', '.join(sorted(missing))}",
+        )
+
+    att_kind = env_obj["att_kind"]
+    if not isinstance(att_kind, str) or att_kind != EXPECTED_ATT_KIND:
+        raise CheckError("invalid_att_kind", "att_kind must be gcp-cs-jwt")
+
+    att_token = _require_nonempty_str(
+        env_obj["att"], field="att", reason="invalid_envelope"
+    )
+    document_bytes = _decode_standard_b64(
+        env_obj["document"], field="document", reason="invalid_envelope"
+    )
+    if not document_bytes:
+        raise CheckError("invalid_envelope", "document must be non-empty")
+
+    # Check 1: verify the attestation token for the sealing-key audience.
+    claims = verify_token(
+        att_token,
+        audience=SEALING_KEY_AUDIENCE,
+        keys=keys,
+        now=now,
+        policy=policy,
+    )
+
+    # Check 2: the single nonce equals the binding of the exact document bytes.
+    expected_binding = document_binding(document_bytes)
+    if not hmac.compare_digest(claims.nonce, expected_binding):
+        raise CheckError(
+            "document_binding_mismatch",
+            "token nonce does not match document binding",
+        )
+
+    # Check 3: custody list is valid, unexpired, within 300s skew of now and
+    # log integrated time, and at least as new as the document's list (with
+    # equal SHA-256 when issued_at is equal).
+    parsed_list = parse_custody_list(custody_list)
+    integrated_time = _require_safe_int(
+        custody_list_integrated_time,
+        field="custody_list_integrated_time",
+        reason="invalid_integrated_time",
+    )
+    if now >= parsed_list.expires_at:
+        raise CheckError("custody_list_expired", "custody list has expired")
+    if parsed_list.issued_at > now + MAX_CUSTODY_LIST_SKEW_SECONDS:
+        raise CheckError(
+            "custody_list_future_clock",
+            "custody list issued_at is more than 300s ahead of now",
+        )
+    if parsed_list.issued_at > integrated_time + MAX_CUSTODY_LIST_SKEW_SECONDS:
+        raise CheckError(
+            "custody_list_future_log_time",
+            "custody list issued_at is more than 300s ahead of log integrated time",
+        )
+
+    doc = parse_sealing_key_document(document_bytes)
+    if parsed_list.issued_at < doc.custody_list.issued_at:
+        raise CheckError(
+            "custody_list_older_than_document",
+            "verified custody list is older than the list named in the document",
+        )
+    if parsed_list.issued_at == doc.custody_list.issued_at:
+        if not hmac.compare_digest(parsed_list.sha256, doc.custody_list.sha256):
+            raise CheckError(
+                "custody_list_hash_mismatch",
+                "custody list sha256 differs at the same issued_at",
+            )
+
+    # Check 4: the token's image digest is in the custody list.
+    if not parsed_list.contains(claims.image_digest):
+        raise CheckError(
+            "image_digest_not_in_custody_list",
+            f"image digest {claims.image_digest} is not in the custody list",
+        )
+
+    # Check 5: for each advertised epoch, record whether it is inside its seal window.
+    epoch_sealable = {
+        epoch.epoch_id: (now < epoch.seal_not_after) for epoch in doc.epochs
+    }
+
+    return Result(
+        document=doc,
+        claims=claims,
+        custody_list=parsed_list,
+        epoch_sealable=epoch_sealable,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Custody list Sigstore bundle verification (CLI helper)
+# ---------------------------------------------------------------------------
+
+
+def _read_bounded_file(path: Path, *, max_bytes: int, too_large_reason: str) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise CheckError("custody_list_read_error", str(exc)) from exc
+    if len(data) > max_bytes:
+        raise CheckError(too_large_reason, f"{path.name} exceeds {max_bytes} bytes")
+    return data
+
+
+def _extract_bundle_integrated_time(bundle_bytes: bytes) -> int:
+    bundle = _loads_strict_object(
+        bundle_bytes,
+        max_bytes=MAX_CUSTODY_BUNDLE_BYTES,
+        too_large_reason="custody_bundle_too_large",
+        invalid_reason="invalid_custody_bundle",
+    )
+    if bundle.get("mediaType") != SIGSTORE_BUNDLE_MEDIA_TYPE:
+        raise CheckError(
+            "invalid_custody_bundle_media_type",
+            f"bundle mediaType must be {SIGSTORE_BUNDLE_MEDIA_TYPE}",
+        )
+    if "dsseEnvelope" in bundle or not isinstance(bundle.get("messageSignature"), dict):
+        raise CheckError(
+            "invalid_custody_bundle",
+            "bundle must hold a messageSignature and no dsseEnvelope",
+        )
+    material = bundle.get("verificationMaterial")
+    if not isinstance(material, dict):
+        raise CheckError(
+            "invalid_custody_bundle", "bundle missing verificationMaterial"
+        )
+    tlog_entries = material.get("tlogEntries")
+    if not isinstance(tlog_entries, list) or len(tlog_entries) != 1:
+        raise CheckError(
+            "invalid_custody_bundle",
+            "bundle must hold exactly one transparency log entry",
+        )
+    entry = tlog_entries[0]
+    if not isinstance(entry, dict) or "integratedTime" not in entry:
+        raise CheckError(
+            "invalid_custody_bundle", "tlogEntries[0] missing integratedTime"
+        )
+    raw_time = entry["integratedTime"]
+    if isinstance(raw_time, str):
+        if _DIGITS_RE.fullmatch(raw_time) is None:
+            raise CheckError(
+                "invalid_custody_bundle", "integratedTime must be a whole number"
+            )
+        value = int(raw_time, 10)
+    else:
+        value = _require_safe_int(
+            raw_time, field="integratedTime", reason="invalid_custody_bundle"
+        )
+    if value <= 0 or value > MAX_SAFE_INT:
+        raise CheckError("invalid_custody_bundle", "integratedTime out of range")
+    return value
+
+
+def _load_trust_signature_checker() -> Any:
+    script = Path(__file__).with_name("check-trust-signatures.py")
+    spec = importlib.util.spec_from_file_location("check_trust_signatures", script)
+    if spec is None or spec.loader is None:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "could not load tools/check-trust-signatures.py",
+        )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def verify_custody_list_files(
+    list_path: Path,
+    bundle_path: Path,
+    *,
+    cosign: str = "cosign",
+    openssl: str = "openssl",
+) -> tuple[bytes, int]:
+    """Verify custody list + Sigstore bundle via tools/check-trust-signatures.py.
+
+    Returns (custody_list_bytes, integrated_time).
+    """
+    list_bytes = _read_bounded_file(
+        list_path,
+        max_bytes=MAX_CUSTODY_LIST_BYTES,
+        too_large_reason="custody_list_too_large",
+    )
+    bundle_bytes = _read_bounded_file(
+        bundle_path,
+        max_bytes=MAX_CUSTODY_BUNDLE_BYTES,
+        too_large_reason="custody_bundle_too_large",
+    )
+    integrated_time = _extract_bundle_integrated_time(bundle_bytes)
+
+    checker = _load_trust_signature_checker()
+    problem = checker._verify(
+        bundle_path, list_path, "gcp", True, cosign, openssl
+    )
+    if problem is not None:
+        raise CheckError("custody_list_signature_invalid", problem)
+
+    # Confirm the files did not change on disk while cosign verified them.
+    if (
+        _read_bounded_file(
+            list_path,
+            max_bytes=MAX_CUSTODY_LIST_BYTES,
+            too_large_reason="custody_list_too_large",
+        )
+        != list_bytes
+        or _read_bounded_file(
+            bundle_path,
+            max_bytes=MAX_CUSTODY_BUNDLE_BYTES,
+            too_large_reason="custody_bundle_too_large",
+        )
+        != bundle_bytes
+    ):
+        raise CheckError(
+            "custody_list_changed_during_verify",
+            "custody list or bundle changed while verifying",
+        )
+    return list_bytes, integrated_time
+
+
+# ---------------------------------------------------------------------------
+# Direct-to-IP HTTPS fetch and fleet monitor
+# ---------------------------------------------------------------------------
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connects to an explicit IP while using host for TLS SNI and verification."""
+
+    def __init__(
+        self, ip: str, host: str, *, port: int = 443, timeout: float = HTTP_TIMEOUT_SECONDS
+    ) -> None:
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+        self._connect_ip = ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+
+
+def fetch_sealing_key(
+    ip: str, host: str, *, timeout: float = HTTP_TIMEOUT_SECONDS
+) -> FetchResponse:
+    """GET /sealing-key from ip:443 with TLS SNI and HTTP Host set to host."""
+    ipaddress.ip_address(ip)
+    deadline = time.monotonic() + timeout
+    conn = _PinnedHTTPSConnection(ip, host, port=443, timeout=timeout)
+    try:
+        conn.request(
+            "GET",
+            "/sealing-key",
+            headers={
+                "Host": host,
+                "Accept": "application/json",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            return FetchResponse(status=resp.status, body=b"")
+        if resp.status != 200:
+            return FetchResponse(status=resp.status, body=b"")
+        body = _read_bounded_response(
+            resp,
+            sock=conn.sock,
+            max_bytes=MAX_ENVELOPE_BYTES,
+            deadline=deadline,
+            too_large_reason="envelope_too_large",
+        )
+        return FetchResponse(status=resp.status, body=body)
+    finally:
+        conn.close()
+
+
+def monitor_instances(
+    *,
+    host: str,
+    ips: list[str],
+    custody_list: bytes,
+    custody_list_integrated_time: int,
+    keys: KeySource,
+    now: int,
+    policy: Policy = PRODUCTION_POLICY,
+    fetcher: Callable[[str, str], FetchResponse] | None = None,
+) -> MonitorReport:
+    """Query and verify GET /sealing-key across a list of instance IPs."""
+    parsed_list = parse_custody_list(custody_list)
+    fetch_fn = fetcher if fetcher is not None else fetch_sealing_key
+
+    reports: list[InstanceReport] = []
+    for ip in ips:
+        try:
+            resp = fetch_fn(ip, host)
+        except ssl.SSLCertVerificationError:
+            reports.append(
+                InstanceReport(ip=ip, outcome="tls_verification_failed")
+            )
+            continue
+        except CheckError as exc:
+            reports.append(
+                InstanceReport(ip=ip, outcome=exc.reason, detail=exc.detail)
+            )
+            continue
+        except (OSError, http.client.HTTPException, TimeoutError, ValueError):
+            reports.append(InstanceReport(ip=ip, outcome="unavailable"))
+            continue
+
+        if resp.status == 503:
+            reports.append(InstanceReport(ip=ip, outcome="unavailable"))
+            continue
+        if resp.status == 404:
+            reports.append(InstanceReport(ip=ip, outcome="absent"))
+            continue
+        if 300 <= resp.status < 400:
+            reports.append(InstanceReport(ip=ip, outcome="redirect_refused"))
+            continue
+        if resp.status != 200:
+            reports.append(InstanceReport(ip=ip, outcome=f"http_{resp.status}"))
+            continue
+
+        try:
+            result = check_envelope(
+                resp.body,
+                custody_list=custody_list,
+                custody_list_integrated_time=custody_list_integrated_time,
+                keys=keys,
+                now=now,
+                policy=policy,
+            )
+        except CheckError as exc:
+            reports.append(
+                InstanceReport(ip=ip, outcome=exc.reason, detail=exc.detail)
+            )
+            continue
+
+        doc = result.document
+        preferred = next((e.epoch_id for e in doc.epochs if e.preferred), None)
+        reports.append(
+            InstanceReport(
+                ip=ip,
+                outcome="ok",
+                image_digest=result.claims.image_digest,
+                zone=result.claims.zone,
+                instance_id=result.claims.instance_id,
+                custody_list_issued_at=doc.custody_list.issued_at,
+                epochs=tuple(e.epoch_id for e in doc.epochs),
+                preferred_epoch=preferred,
+                pending=tuple(e.epoch_id for e in doc.pending),
+                open_only=tuple(e.epoch_id for e in doc.open_only),
+            )
+        )
+
+    answering = [r for r in reports if r.outcome == "ok"]
+    if answering:
+        common_set = set(answering[0].held_epochs)
+        union_set = set(answering[0].held_epochs)
+        for item in answering[1:]:
+            held = item.held_epochs
+            common_set &= held
+            union_set |= held
+        common_epochs = tuple(sorted(common_set))
+        missing_epochs: dict[str, tuple[str, ...]] = {}
+        for epoch_id in sorted(union_set - common_set):
+            missing_ips = tuple(
+                item.ip for item in answering if epoch_id not in item.held_epochs
+            )
+            if missing_ips:
+                missing_epochs[epoch_id] = missing_ips
+        epochs_match = len(missing_epochs) == 0
+    else:
+        common_epochs = ()
+        missing_epochs = {}
+        epochs_match = False
+
+    all_ok = bool(reports) and all(r.outcome == "ok" for r in reports)
+    return MonitorReport(
+        host=host,
+        custody_list_issued_at=parsed_list.issued_at,
+        custody_list_sha256=parsed_list.sha256_hex,
+        instances=tuple(reports),
+        common_epochs=common_epochs,
+        missing_epochs=missing_epochs,
+        all_ok=all_ok,
+        epochs_match=epochs_match,
+    )
+
+
+def _format_epoch_list(
+    epochs: tuple[str, ...], *, preferred: str | None = None
+) -> str:
+    if not epochs:
+        return "-"
+    parts = [
+        f"{eid[:8]}*" if (preferred is not None and eid == preferred) else eid[:8]
+        for eid in epochs
+    ]
+    return ",".join(parts)
+
+
+def format_monitor_text(report: MonitorReport) -> str:
+    lines: list[str] = []
+    for item in report.instances:
+        if item.outcome == "ok":
+            lines.append(
+                f"{item.ip} ok"
+                f" digest={item.image_digest}"
+                f" zone={item.zone}"
+                f" instance={item.instance_id}"
+                f" list_issued_at={item.custody_list_issued_at}"
+                f" epochs={_format_epoch_list(item.epochs, preferred=item.preferred_epoch)}"
+                f" pending={_format_epoch_list(item.pending)}"
+                f" open_only={_format_epoch_list(item.open_only)}"
+            )
+        else:
+            lines.append(f"{item.ip} {item.outcome}")
+
+    ok_count = sum(1 for item in report.instances if item.outcome == "ok")
+    common_str = (
+        ",".join(eid[:8] for eid in report.common_epochs)
+        if report.common_epochs
+        else "none"
+    )
+    if report.missing_epochs:
+        missing_str = "; ".join(
+            f"{eid[:8]}:{','.join(ips)}"
+            for eid, ips in report.missing_epochs.items()
+        )
+    else:
+        missing_str = "none"
+    lines.append(
+        f"summary: answering={ok_count}/{len(report.instances)}"
+        f" common_epochs={common_str}"
+        f" missing={missing_str}"
+    )
+    return "\n".join(lines)
+
+
+def format_monitor_json(report: MonitorReport) -> str:
+    payload = {
+        "host": report.host,
+        "custody_list_issued_at": report.custody_list_issued_at,
+        "custody_list_sha256": report.custody_list_sha256,
+        "instances": [
+            {
+                "ip": item.ip,
+                "outcome": item.outcome,
+                "image_digest": item.image_digest,
+                "zone": item.zone,
+                "instance_id": item.instance_id,
+                "custody_list_issued_at": item.custody_list_issued_at,
+                "epochs": list(item.epochs),
+                "epochs_short": [eid[:8] for eid in item.epochs],
+                "preferred_epoch": item.preferred_epoch,
+                "pending": list(item.pending),
+                "pending_short": [eid[:8] for eid in item.pending],
+                "open_only": list(item.open_only),
+                "open_only_short": [eid[:8] for eid in item.open_only],
+            }
+            for item in report.instances
+        ],
+        "summary": {
+            "total": len(report.instances),
+            "ok": sum(1 for item in report.instances if item.outcome == "ok"),
+            "all_ok": report.all_ok,
+            "epochs_match": report.epochs_match,
+            "common_epochs": list(report.common_epochs),
+            "common_epochs_short": [eid[:8] for eid in report.common_epochs],
+            "missing_epochs": {
+                eid: list(ips) for eid, ips in report.missing_epochs.items()
+            },
+            "missing_epochs_short": {
+                eid[:8]: list(ips) for eid, ips in report.missing_epochs.items()
+            },
+        },
+    }
+    return json.dumps(payload, indent=2)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Verify and monitor GET /sealing-key across gateway instances."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    mon = sub.add_parser("monitor", help="Query instances and report held epochs.")
+    mon.add_argument(
+        "--host",
+        required=True,
+        help="TLS server name and HTTP Host header (e.g. api.trustedrouter.com).",
+    )
+    mon.add_argument(
+        "--ip",
+        action="append",
+        required=True,
+        dest="ips",
+        help="Instance IP address to query (repeat for multiple instances).",
+    )
+    mon.add_argument(
+        "--custody-list",
+        type=Path,
+        required=True,
+        help="Path to the custody list JSON file.",
+    )
+    mon.add_argument(
+        "--custody-bundle",
+        type=Path,
+        required=True,
+        help="Path to the Sigstore bundle for the custody list.",
+    )
+    mon.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print one JSON object instead of human-readable lines.",
+    )
+    mon.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 if any instance did not verify or instances disagree on epochs.",
+    )
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    verify_list_fn: Callable[[Path, Path], tuple[bytes, int]] = verify_custody_list_files,
+    keys: KeySource | None = None,
+    fetcher: Callable[[str, str], FetchResponse] | None = None,
+    now: int | None = None,
+    policy: Policy = PRODUCTION_POLICY,
+) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        list_bytes, integrated_time = verify_list_fn(
+            args.custody_list, args.custody_bundle
+        )
+    except CheckError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    key_source = keys if keys is not None else GoogleKeys(policy.issuer)
+    current_time = int(time.time()) if now is None else now
+    try:
+        report = monitor_instances(
+            host=args.host,
+            ips=args.ips,
+            custody_list=list_bytes,
+            custody_list_integrated_time=integrated_time,
+            keys=key_source,
+            now=current_time,
+            policy=policy,
+            fetcher=fetcher,
+        )
+    except CheckError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(format_monitor_json(report))
+    else:
+        print(format_monitor_text(report))
+
+    if args.strict and (not report.all_ok or not report.epochs_match):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
