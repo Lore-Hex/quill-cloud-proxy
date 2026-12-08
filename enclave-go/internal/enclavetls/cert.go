@@ -16,8 +16,6 @@ package enclavetls
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -166,7 +164,7 @@ type sniConfigCache struct {
 	configs map[sniConfigSlot]sniConfigEntry
 }
 
-// NewSelfSigned generates an ECDSA P-256 keypair + a self-signed cert with
+// NewSelfSigned generates an ECDSA P-384 keypair + a self-signed cert with
 // `dnsName` as Subject Alternative Name. dnsName may be a comma-separated
 // list when one regional gateway must serve both canonical and regional SNI.
 // The cert is valid for one
@@ -178,7 +176,7 @@ func NewSelfSigned(dnsName string) (*Server, error) {
 		return nil, fmt.Errorf("enclavetls: dns name required")
 	}
 
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv, err := newLeafKey()
 	if err != nil {
 		return nil, fmt.Errorf("enclavetls: generate key: %w", err)
 	}
@@ -626,8 +624,12 @@ func autocertECDSALookup(hello *tls.ClientHelloInfo) *tls.ClientHelloInfo {
 	// autocert also infers the certificate type from TLS 1.2 cipher suites.
 	// A TLS 1.3-only client advertises none. Adapt only autocert's cache
 	// lookup; crypto/tls negotiates against the original ClientHello.
+	// Any ECDSA scheme qualifies, matching autocert's own supportsECDSA(): the
+	// served leaf is P-384 (leafkey.go), so requiring the P-256 scheme here
+	// would send a client that offers only ecdsa_secp384r1_sha384 to the RSA
+	// path, which is the blocking ACME order this function exists to avoid.
 	if !slices.Contains(hello.SupportedVersions, uint16(tls.VersionTLS13)) ||
-		!slices.Contains(hello.SignatureSchemes, tls.ECDSAWithP256AndSHA256) ||
+		!offersECDSAScheme(hello) ||
 		len(hello.CipherSuites) == 0 {
 		return lookup
 	}
@@ -656,9 +658,12 @@ func autocertECDSALookup(hello *tls.ClientHelloInfo) *tls.ClientHelloInfo {
 // An empty list means the client stated no preference, which RFC 8446 leaves
 // open and autocert also treats as ECDSA-capable.
 func clientAcceptsECDSA(hello *tls.ClientHelloInfo) bool {
-	if len(hello.SignatureSchemes) == 0 {
-		return true
-	}
+	return len(hello.SignatureSchemes) == 0 || offersECDSAScheme(hello)
+}
+
+// offersECDSAScheme reports whether signature_algorithms explicitly lists an
+// ECDSA scheme. Unlike clientAcceptsECDSA, an empty list does not count.
+func offersECDSAScheme(hello *tls.ClientHelloInfo) bool {
 	for _, scheme := range hello.SignatureSchemes {
 		switch scheme {
 		case tls.ECDSAWithP256AndSHA256,
