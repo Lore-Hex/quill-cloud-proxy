@@ -473,7 +473,12 @@ The signature is checked first. Then all of these must hold, each read at
 its documented place in the token and nowhere else:
 
 - the header says `RS256` and names a `kid`; the signature verifies under
-  that key from Google's key set for the issuer;
+  that key from Google's key set for the issuer. A header with a `crit`
+  member is refused. Any other header member is ignored and never used: the
+  key always comes from the key set, so a header that carries or points at
+  a key gains nothing. (Refusing unknown members instead would mean that a
+  new member from the issuer stops every hand-off, to the release that
+  fixes it included.)
 - `iss` is exactly `https://confidentialcomputing.googleapis.com`;
 - `aud` is exactly the expected audience (a string, or a list of exactly
   that one string);
@@ -483,13 +488,19 @@ its documented place in the token and nowhere else:
   hex digits;
 - `swname` is `CONFIDENTIAL_SPACE`; `dbgstat` is `disabled-since-boot`;
   `submods.confidential_space.support_attributes` contains `STABLE`;
+- `hwmodel` is `GCP_AMD_SEV`, `GCP_AMD_SEV_ES` or `GCP_INTEL_TDX`, so not a
+  virtual machine whose memory is not encrypted. (The fleet runs on the
+  last. A move to another hardware family takes two releases: the one that
+  accepts the new value must run everywhere before the first such instance
+  starts.)
 - `submods.gce.project_number` is the production project's number;
   `google_service_accounts` contains the workload service account;
-- `submods.container.image_digest` is a well-formed digest.
+- `submods.container.image_digest` is a well-formed digest, and
+  `submods.gce.instance_id` is present.
 
 These are the conditions the workload identity provider already enforces
 before the cloud key service releases today's batch key, plus the time
-window, the audience and the single nonce. They do not by themselves tell a
+window, the audience, the single nonce and the hardware model. They do not by themselves tell a
 gateway from any other image an administrator runs in the project; the
 custody list does that. The verifier returns the image digest, the nonce,
 and the virtual machine's id and zone from the same verified token; the
