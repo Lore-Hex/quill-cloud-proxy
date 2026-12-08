@@ -24,9 +24,9 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
 )
 
-func TestAuctionGrantsMeasuredSwitchDefaultsOff(t *testing.T) {
-	if auctionGrantsEnabled {
-		t.Fatal("auctionGrantsEnabled must default to false in the measured binary")
+func TestAuctionGrantsMeasuredSwitchIsOn(t *testing.T) {
+	if !auctionGrantsEnabled {
+		t.Fatal("auctionGrantsEnabled must be true in the measured binary")
 	}
 }
 

@@ -201,9 +201,16 @@ worker or plaintext persistence.
 
 Pool batches let a buyer submit a batch against a model grade with a price limit
 and a deadline so confidential capacity offered through the control-plane auction
-can execute requests in aggregate grants. The feature is gated behind the
-compiled constant `auctionGrantsEnabled` in `cmd/enclave/auction_config.go`
-(default `false`).
+can execute requests in aggregate grants. The feature is compiled in by the
+constant `auctionGrantsEnabled` in `cmd/enclave/auction_config.go`, which is
+`true` and part of the measured image: no environment variable, instance
+metadata or request can change it. With it on, the image accepts a `pool`
+block and runs the Pool worker wherever the batch service runs. Whether Pool
+does anything is the control plane's decision (its own setting and its list
+of allowed workspaces). While the control plane does not serve Pool, a batch
+with a `pool` block is refused (`503 pool_unavailable`), the worker makes one
+quiet `orders/ready` call a minute and nothing else, and a request or batch
+without a `pool` block is handled as before.
 
 ### Request shape
 

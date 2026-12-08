@@ -272,12 +272,12 @@ func requireAuctionGrantReferences(t *testing.T, want []auctionGrantReference, n
 	}
 }
 
-// The switch is one constant, written `false` in the source, and the client
+// The switch is one constant, written `true` in the source, and the client
 // learns it in one place: main hands that constant, by name, to
 // ConfigureAuctionGrants. Nothing else names the constant, the client's field
-// or the method, so no other code can turn grants on. Turning them on is a
-// change to auction_config.go and to this test.
-func TestAuctionGrantSwitchIsOneFalseConstantHandedToTheClientOnce(t *testing.T) {
+// or the method, so no other code can set it. Changing it is a change to
+// auction_config.go and to this test.
+func TestAuctionGrantSwitchIsOneTrueConstantHandedToTheClientOnce(t *testing.T) {
 	const (
 		grantFile  = "internal/trustedrouter/auction_grant.go"
 		clientFile = "internal/trustedrouter/client.go"
@@ -316,8 +316,8 @@ func TestAuctionGrantSwitchIsOneFalseConstantHandedToTheClientOnce(t *testing.T)
 	if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "auctionGrantsEnabled" || spec.Type != nil || len(spec.Values) != 1 {
 		t.Fatalf("auction_config.go must declare auctionGrantsEnabled alone, with one value and no type")
 	}
-	if value, ok := spec.Values[0].(*ast.Ident); !ok || value.Name != "false" {
-		t.Fatalf("auctionGrantsEnabled must be written as the literal false")
+	if value, ok := spec.Values[0].(*ast.Ident); !ok || value.Name != "true" {
+		t.Fatalf("auctionGrantsEnabled must be written as the literal true")
 	}
 
 	mainSource, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
