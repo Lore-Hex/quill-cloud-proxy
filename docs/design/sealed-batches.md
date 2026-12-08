@@ -197,8 +197,11 @@ release has removed.
 **Signed only once it is on `main`.** A job first pushes the new list to
 `main`; the signing workflow then signs the bytes of the commit that started
 it. A job that stops before its push leaves nothing signed, so there is no
-signed list that the next job cannot see, and every signed list and its
-signature are in the repository's history and the public log. Before it
+signed list that the next job cannot see: a list is in the repository's
+history before it is signed, and its signature follows it there once the
+signing workflow has pushed it. A list on `main` whose signature has not
+arrived yet is still the head; the next job waits for it and never falls
+back to an older list. Before it
 writes a list, the publisher compares its clock with an outside time
 source and writes nothing if they differ by more than a minute.
 
@@ -794,11 +797,16 @@ Options, which combine:
     state**, by an attribute of the virtual machine that only the project's
     administrators can set and that the instance reads from the platform.
     A draining instance makes no epoch and does not start to advertise one.
-    It stays so until it is deleted or the attribute is removed. Draining
-    is never an input to who may receive a key; whoever can set it can
-    delete the instance anyway. An instance's answer says, under its
-    identity key, whether it is draining, and the gate requires it of
-    every instance of the cohort.
+    Draining is never an input to who may receive a key; whoever can set
+    it can delete the instance anyway. An instance's answer says, under
+    its identity key, whether it is draining (the state it has applied,
+    not the attribute it was asked for), and the gate requires it of every
+    instance of the cohort.
+  - **A gate's result permits the deletion only while every instance of
+    the cohort stays drained.** The deploy keeps the attribute set until
+    the instance is deleted. It may remove the attribute only after it has
+    cancelled the replacement, and that voids the gate's result: any later
+    replacement, a recovery included, runs the whole gate again.
   - Every instance of the cohort must give a complete, valid answer. A
     missing, late, ill-formed or unverifiable answer from any of them
     fails the gate; an instance that holds nothing says so in a signed
@@ -809,10 +817,11 @@ Options, which combine:
     gate wait until it has spread.)
   Why this covers what a cohort instance holds when it is deleted: an
   epoch it made, it made before it began to drain, so the epoch is in its
-  answer; an epoch it took in later came from an instance outside the
-  cohort, or from one of the cohort whose answer has it. The gate does
-  not cover a second fault: a keeper that stops by itself after the gate
-  passed.
+  answer; an epoch it took in later reached it, through however many
+  hand-offs, either from an instance of the cohort that already held it
+  when that instance answered, or from an instance outside the cohort.
+  The gate does not cover a second fault: a keeper that stops by itself
+  after the gate passed.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
   can actually fetch and verify is older than three days. If the list does
@@ -1023,7 +1032,7 @@ Field types:
 | response signature input (signed as is) | `trustedrouter-sealed-v1/handoff-response-sig` | the request hash as a hash, `created_at` u64, `enc` bytes, `ciphertext` bytes |
 | document binding (SHA-256) | `trustedrouter-sealed-v1/sealing-key-document` | the exact document bytes |
 | possession message (signed as is, per epoch) | `trustedrouter-sealed-v1/possession` | the nonce as 32 raw bytes, `boot_id` id16, `epoch_id` id16, time u64 |
-| possession answer (signed as is) | `trustedrouter-sealed-v1/possession-answer` | the nonce as 32 raw bytes, `boot_id` id16, time u64, then a list whose elements are each the 80 bytes `epoch_id` followed by that epoch's 64-byte signature |
+| possession answer (signed as is) | `trustedrouter-sealed-v1/possession-answer` | the nonce as 32 raw bytes, `boot_id` id16, time u64, `draining` u64 (0 or 1), then a list whose elements are each the 80 bytes `epoch_id` followed by that epoch's 64-byte signature |
 
 HKDF `info` labels, used as plain ASCII with nothing added:
 `trustedrouter-sealed-v1/epoch/hpke-x25519`,
@@ -1036,8 +1045,9 @@ one purpose. Key pairs come from `DeriveKeyPair` on the 32 derived bytes,
 not from loading those bytes as a private key.
 
 In a possession answer, the identity key signs the nonce, the boot id, the
-time and the per-epoch signatures; the card is tied to that key by its
-token. `time` and `boot_id` in each per-epoch message are the answer's.
+time, whether the instance is draining, and the per-epoch signatures; the
+card is tied to that key by its token. `time` and `boot_id` in each
+per-epoch message are the answer's.
 
 The request signature is Ed25519 over the 32-byte request hash. The
 hand-off HPKE call uses empty additional data.
@@ -1065,7 +1075,7 @@ Field names and order are as shown in the text. Types:
 | token | 16 KiB | compact JWT text |
 | lock | 4 KiB | `v` 1, `boot_id` hex 32 |
 | key envelope | | `document` base64, `att` string, `att_kind` |
-| possession answer | | `v` 1, `nonce` hex 64, `time` integer, `card`, `proofs` [{`epoch_id`, `sig`}] in ascending id order (empty when nothing is held), `sig` |
+| possession answer | | `v` 1, `nonce` hex 64, `time` integer, `draining` 0 or 1, `card`, `proofs` [{`epoch_id`, `sig`}] in ascending id order (empty when nothing is held), `sig` |
 
 Integers are whole numbers from 0 to 2^53. A bundle holds at most 256
 epochs. The inner limits fit the outer ones: a list and its bundle at their
