@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -586,7 +587,7 @@ type custodyListHarness struct {
 	mu      sync.Mutex
 	now     time.Time
 	fetches int
-	script  []func(context.Context) (*sigstore.Client, error)
+	script  []func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)
 	timers  []custodyListTimer
 	logged  bytes.Buffer
 }
@@ -600,7 +601,7 @@ type custodyListTimer struct {
 // newCustodyListHarness builds a verifier on the given compiled root. Each
 // fetch runs the next function of the script; a fetch beyond the script fails
 // the test.
-func newCustodyListHarness(t *testing.T, compiledRoot []byte, script ...func(context.Context) (*sigstore.Client, error)) *custodyListHarness {
+func newCustodyListHarness(t *testing.T, compiledRoot []byte, script ...func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)) *custodyListHarness {
 	t.Helper()
 	h := &custodyListHarness{
 		t:      t,
@@ -630,18 +631,18 @@ func (h *custodyListHarness) logs() string {
 	return h.logged.String()
 }
 
-func (h *custodyListHarness) fetch(ctx context.Context) (*sigstore.Client, error) {
+func (h *custodyListHarness) fetch(ctx context.Context, previous *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 	h.mu.Lock()
 	h.fetches++
 	if len(h.script) == 0 {
 		h.mu.Unlock()
 		h.t.Error("a TUF fetch was started that the test did not expect")
-		return nil, errors.New("unexpected fetch")
+		return nil, nil, errors.New("unexpected fetch")
 	}
 	next := h.script[0]
 	h.script = h.script[1:]
 	h.mu.Unlock()
-	return next(ctx)
+	return next(ctx, previous)
 }
 
 func (h *custodyListHarness) fetchCount() int {
@@ -741,12 +742,14 @@ func custodyListRequest(document, bundle []byte) string {
 	return `{"document":"` + base64.StdEncoding.EncodeToString(document) + `","bundle":"` + base64.StdEncoding.EncodeToString(bundle) + `"}`
 }
 
-func fetchFails(context.Context) (*sigstore.Client, error) {
-	return nil, errors.New("no network in this test")
+func fetchFails(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
+	return nil, nil, errors.New("no network in this test")
 }
 
-func fetchReturns(client *sigstore.Client) func(context.Context) (*sigstore.Client, error) {
-	return func(context.Context) (*sigstore.Client, error) { return client, nil }
+func fetchReturns(client *sigstore.Client) func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
+	return func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
+		return client, sigstore.TUFStateFromRoot([]byte("test-root")), nil
+	}
 }
 
 // The limit after which a fetch that has not returned is given up.
@@ -843,6 +846,29 @@ func TestCustodyListHandlerRefusesMalformedRequests(t *testing.T) {
 	if unpaddedBundle == bundle {
 		t.Fatal("the fixture bundle has no base64 padding to remove")
 	}
+	// Flip one unused bit in the last character before '=' padding. Without
+	// Strict(), StdEncoding decodes this to the exact same signed bundle bytes,
+	// so the request would verify and answer 200. The fixture document has 405
+	// bytes (a multiple of 3), so its base64 encoding has no padding; only the
+	// bundle field has unused padding bits to alter.
+	const stdBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	if strings.HasSuffix(document, "=") {
+		t.Fatal("the fixture document now has base64 padding; add a nonzero-padding-bits case for document too")
+	}
+	lastBundleChar := len(unpaddedBundle) - 1
+	lastBundleIdx := strings.IndexByte(stdBase64Alphabet, unpaddedBundle[lastBundleChar])
+	if lastBundleIdx < 0 {
+		t.Fatalf("unexpected base64 character %q before padding", unpaddedBundle[lastBundleChar])
+	}
+	nonZeroPadBundleBytes := []byte(bundle)
+	nonZeroPadBundleBytes[lastBundleChar] = stdBase64Alphabet[lastBundleIdx^1]
+	nonZeroPadBundle := string(nonZeroPadBundleBytes)
+	if nonZeroPadBundle == bundle {
+		t.Fatal("the test did not alter the bundle padding bits")
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(nonZeroPadBundle); err != nil || !bytes.Equal(decoded, blob.bundle) {
+		t.Fatalf("altered bundle does not decode to the valid bundle without Strict(): err=%v", err)
+	}
 	// Two bytes whose base64 differs between the standard and the URL
 	// alphabet: "+/8=" and "-_8=".
 	urlAlphabet := base64.URLEncoding.EncodeToString([]byte{0xfb, 0xff})
@@ -874,6 +900,7 @@ func TestCustodyListHandlerRefusesMalformedRequests(t *testing.T) {
 		{name: "bundle is a list", body: `{"document":"` + document + `","bundle":["` + bundle + `"]}`, status: http.StatusBadRequest, reason: "not a string"},
 		{name: "base64 with a line break", body: `{"document":"` + document[:8] + `\n` + document[8:] + `","bundle":"` + bundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
 		{name: "base64 without padding", body: `{"document":"` + document + `","bundle":"` + unpaddedBundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
+		{name: "base64 with nonzero padding bits", body: `{"document":"` + document + `","bundle":"` + nonZeroPadBundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
 		{name: "base64 in the URL alphabet", body: `{"document":"` + urlAlphabet + `","bundle":"` + bundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
 		{name: "second object after the first", body: valid + `{}`, status: http.StatusBadRequest, reason: "data after the JSON object"},
 		{name: "text after the object", body: valid + `x`, status: http.StatusBadRequest, reason: "data after the JSON object"},
@@ -1186,12 +1213,19 @@ func TestCustodyListFailedRefreshKeepsTheClient(t *testing.T) {
 	other := azureRolloutBlob(t)
 	for _, test := range []struct {
 		name  string
-		fetch func(context.Context) (*sigstore.Client, error)
+		fetch func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)
 		log   string
 	}{
 		{name: "fetch fails", fetch: fetchFails, log: "no network in this test"},
-		{name: "fetch panics", fetch: func(context.Context) (*sigstore.Client, error) { panic("broken fetch") }, log: "panic: broken fetch"},
-		{name: "fetch returns nothing", fetch: func(context.Context) (*sigstore.Client, error) { return nil, nil }, log: "no client returned"},
+		{name: "fetch panics", fetch: func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
+			panic("broken fetch")
+		}, log: "panic: broken fetch"},
+		{name: "fetch returns nothing", fetch: func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
+			return nil, nil, nil
+		}, log: "no client returned"},
+		{name: "fetch returns client without state", fetch: func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
+			return compiledClient(t), nil, nil
+		}, log: "no state returned"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), test.fetch)
@@ -1235,10 +1269,10 @@ func TestCustodyListRefreshOnDemandGivesUpAfterItsLimit(t *testing.T) {
 	good := compiledClient(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
-	slowFetch := func(context.Context) (*sigstore.Client, error) {
+	slowFetch := func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		close(started)
 		<-release
-		return good, nil
+		return good, sigstore.TUFStateFromRoot([]byte("slow-root")), nil
 	}
 	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), slowFetch)
 	before := h.verifier.current.Load()
@@ -1286,10 +1320,10 @@ func TestCustodyListRequestStopsWaitingWhenItsCallerLeaves(t *testing.T) {
 	blob := gcpBlob(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
-	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), func(context.Context) (*sigstore.Client, error) {
+	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		close(started)
 		<-release
-		return nil, errors.New("released by the test")
+		return nil, nil, errors.New("released by the test")
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	answered := make(chan *httptest.ResponseRecorder, 1)
@@ -1314,9 +1348,9 @@ func TestCustodyListRequestStopsWaitingWhenItsCallerLeaves(t *testing.T) {
 func TestCustodyListVerificationDoesNotWaitForARunningFetch(t *testing.T) {
 	blob := gcpBlob(t)
 	release := make(chan struct{})
-	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(context.Context) (*sigstore.Client, error) {
+	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		<-release
-		return nil, errors.New("released by the test")
+		return nil, nil, errors.New("released by the test")
 	})
 	ended := h.verifier.startRefresh(false)
 	if ended == nil {
@@ -1354,10 +1388,10 @@ func TestCustodyListFetchThatNeverReturnsIsGivenUpAndALaterFetchWorks(t *testing
 	late := sigstoreClient(t, withoutLogs)
 	release := make(chan struct{})
 	contexts := make(chan context.Context, 1)
-	stuck := func(ctx context.Context) (*sigstore.Client, error) {
+	stuck := func(ctx context.Context, _ *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		contexts <- ctx
 		<-release
-		return late, nil
+		return late, sigstore.TUFStateFromRoot([]byte("late-root")), nil
 	}
 	h := newCustodyListHarness(t, withoutLogs, stuck, fetchReturns(good))
 	compiled := h.verifier.current.Load()
@@ -1418,10 +1452,10 @@ func TestCustodyListLoopGoesOnAfterAGivenUpFetch(t *testing.T) {
 	good := compiledClient(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
-	stuck := func(context.Context) (*sigstore.Client, error) {
+	stuck := func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		close(started)
 		<-release
-		return nil, errors.New("released by the test")
+		return nil, nil, errors.New("released by the test")
 	}
 	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), stuck, fetchReturns(good))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1460,7 +1494,7 @@ func TestCustodyListLoopGoesOnAfterAGivenUpFetch(t *testing.T) {
 func TestCustodyListFetchGetsAContextThatEndsAtTheLimit(t *testing.T) {
 	contexts := make(chan context.Context, 1)
 	remaining := make(chan time.Duration, 1)
-	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(ctx context.Context) (*sigstore.Client, error) {
+	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(ctx context.Context, _ *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		deadline, limited := ctx.Deadline()
 		if !limited {
 			remaining <- -1
@@ -1468,7 +1502,7 @@ func TestCustodyListFetchGetsAContextThatEndsAtTheLimit(t *testing.T) {
 			remaining <- time.Until(deadline)
 		}
 		contexts <- ctx
-		return nil, errors.New("no network in this test")
+		return nil, nil, errors.New("no network in this test")
 	})
 	ended := h.verifier.startRefresh(false)
 	if ended == nil {
@@ -1503,10 +1537,10 @@ func (r *recordingRoundTripper) RoundTrip(request *http.Request) (*http.Response
 	return nil, errors.New("no network in this test")
 }
 
-// The fork's bounded constructor must send every request of the TUF fetch
-// with the caller's context. Without that, a deadline on the context would
-// bound nothing.
-func TestNewClientWithContextSendsEveryRequestWithItsContext(t *testing.T) {
+// The fork's bounded stateful constructor must send every request of the TUF
+// fetch with the caller's context. Without that, a deadline on the context
+// would bound nothing.
+func TestNewClientWithStateSendsEveryRequestWithItsContext(t *testing.T) {
 	type markerKey struct{}
 	transport := &recordingRoundTripper{marker: markerKey{}}
 	previous := http.DefaultClient
@@ -1514,9 +1548,9 @@ func TestNewClientWithContextSendsEveryRequestWithItsContext(t *testing.T) {
 	t.Cleanup(func() { http.DefaultClient = previous })
 
 	ctx := context.WithValue(context.Background(), markerKey{}, "this fetch")
-	client, err := sigstore.NewClientWithContext(ctx)
-	if err == nil || client != nil {
-		t.Fatalf("a fetch whose requests all fail returned a client: %v", err)
+	client, state, err := sigstore.NewClientWithState(ctx, nil)
+	if err == nil || client != nil || state != nil {
+		t.Fatalf("a fetch whose requests all fail returned client=%v state=%v err=%v", client, state, err)
 	}
 	if !strings.Contains(err.Error(), "no network in this test") {
 		t.Fatalf("err = %v, want the failure of the request", err)
@@ -1526,8 +1560,8 @@ func TestNewClientWithContextSendsEveryRequestWithItsContext(t *testing.T) {
 	// context's own error.
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := sigstore.NewClientWithContext(ended); !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want the context's cancellation", err)
+	if client, state, err := sigstore.NewClientWithState(ended, nil); !errors.Is(err, context.Canceled) || client != nil || state != nil {
+		t.Fatalf("client=%v state=%v err=%v, want nil, nil and the context's cancellation", client, state, err)
 	}
 
 	transport.mu.Lock()
@@ -1609,10 +1643,10 @@ func TestCustodyListLoopFetchesOncePerTwelveHours(t *testing.T) {
 func TestCustodyListLoopStopsWhileItsFetchIsRunning(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{})
-	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(context.Context) (*sigstore.Client, error) {
+	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		close(started)
 		<-release
-		return nil, errors.New("released by the test")
+		return nil, nil, errors.New("released by the test")
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
@@ -1645,8 +1679,8 @@ func TestCustodyListProductionVerifierUsesTheCompiledRootAndTUF(t *testing.T) {
 	if v.fetch == nil || v.after == nil || v.now == nil {
 		t.Fatal("the production verifier has no fetch, timer or clock")
 	}
-	if !v.lastAttempt.IsZero() || v.running != nil {
-		t.Fatal("constructing the verifier started a fetch")
+	if !v.lastAttempt.IsZero() || v.running != nil || v.tufState != nil {
+		t.Fatal("constructing the verifier started a fetch or populated TUF state")
 	}
 	// Keep this test off the network whatever happens below.
 	v.fetch = fetchFails
@@ -1708,10 +1742,10 @@ func TestCustodyListIsWiredIntoTheSidecarAndReadsNoEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The production verifier starts from the compiled root, fetches through
-	// the fork's TUF client with a context, and runs on the real timer and
-	// clock.
+	// the fork's stateful TUF client with a context, and runs on the real timer
+	// and clock.
 	for _, line := range []string{
-		"\treturn newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithContext)\n",
+		"\treturn newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithState)\n",
 		"\t\tafter: time.After,\n",
 		"\t\tnow:   time.Now,\n",
 	} {
@@ -1723,6 +1757,36 @@ func TestCustodyListIsWiredIntoTheSidecarAndReadsNoEnvironment(t *testing.T) {
 		if strings.Contains(string(source), forbidden) {
 			t.Errorf("custody_list.go uses %s; the check must not depend on the environment or on flags", forbidden)
 		}
+	}
+	// No non-test Go file in the sidecar may mention the test-only root helper
+	// or the removed stateless constructor.
+	goFiles, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecarDir, err := os.OpenRoot(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sidecarDir.Close() }()
+	checked := 0
+	for _, path := range goFiles {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		checked++
+		content, err := sidecarDir.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"TUFStateFromRoot", "NewClientWithContext"} {
+			if strings.Contains(string(content), forbidden) {
+				t.Errorf("%s contains %s", path, forbidden)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no non-test Go files were checked in the sidecar package")
 	}
 }
 

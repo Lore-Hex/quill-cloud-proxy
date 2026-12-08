@@ -70,12 +70,23 @@ are new files. No upstream file and no existing function was changed.
    of the embedded `trusted_root.json`. The sidecar starts from that root and
    replaces it in memory with the one it fetches through TUF. The embedded
    root is a static fallback, not evidence of the current root.
-3. `sigstore/context.go` adds `NewClientWithContext(ctx)`. It is `NewClient`
-   with the same TUF options, the same single attempt per file and the same
-   process-wide HTTP client, except that every request of the fetch is sent
-   with `ctx`. `NewClient` puts no time limit on the fetch; with a deadline on
-   `ctx` the fetch returns an error once the deadline has passed. The TUF
-   metadata is verified exactly as before.
+3. `sigstore/context.go` adds `TUFState`, `TUFStateFromRoot(root)` (for tests
+   using a non-default TUF root), and `NewClientWithState(ctx, previous)`.
+   `NewClientWithState` is `NewClient` with the same single attempt per file
+   and the same process-wide HTTP client, except that every request of the
+   fetch is sent with `ctx` and TUF metadata is carried between refreshes.
+   Each call creates a private temporary directory as the TUF client's cache
+   path (never reading or writing the default cache under the user's home
+   directory) and removes it before returning. When `previous` is non-nil, it
+   seeds that directory with the previous fetch's `timestamp.json`,
+   `snapshot.json`, and `targets.json` and passes the previous `root.json` via
+   `WithRoot`; when `previous` is nil, it starts from the TUF root compiled
+   into sigstore-go. After a full online refresh and target verification
+   succeed, it reads back all four regular metadata files (each bounded to
+   8 MiB) and returns them in a new immutable `TUFState` alongside the client.
+   On any failure it returns `nil, nil, err`. `NewClient` puts no time limit on
+   the fetch; with a deadline on `ctx` the fetch returns an error once the
+   deadline has passed.
 
 None of the additions changes `NewClient`, `VerifyBundle`,
 `VerifyAttestation`, the Tinfoil verification path, a trust root, or this

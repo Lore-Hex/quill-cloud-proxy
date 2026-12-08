@@ -20,6 +20,13 @@
 // last case exists because a list signed after a Sigstore key rotation cannot
 // verify under a root fetched before it. Every fetch has a time limit, so one
 // that hangs cannot keep later ones from starting.
+//
+// Between refreshes the sidecar keeps in memory the verified TUF metadata
+// (root, timestamp, snapshot and targets) that the last successful fetch ended
+// with, and hands it to the next fetch. That lets TUF enforce its monotonic
+// metadata and root rules so that older signed metadata is refused and changes
+// nothing. Because this state lives in memory only, a newly started instance
+// begins again from the roots embedded in the image.
 package main
 
 import (
@@ -95,7 +102,7 @@ type custodyListVerifier struct {
 
 	// fetch, after and now are the TUF fetch, the timer and the clock. Tests
 	// replace them, so that they need neither the network nor real time.
-	fetch func(context.Context) (*sigstore.Client, error)
+	fetch func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)
 	after func(time.Duration) <-chan time.Time
 	now   func() time.Time
 
@@ -107,13 +114,23 @@ type custodyListVerifier struct {
 	// It is nil while no fetch is in progress. A fetch starts only when the
 	// one before it has ended or was given up, so fetches cannot pile up.
 	running chan struct{}
+	// tufState is the verified TUF metadata from the last fetch that succeeded,
+	// nil until the first successful fetch. It lives in memory only, so a newly
+	// started instance begins again from the roots embedded in the image.
+	//
+	// Invariant: tufState is always the state under which current was fetched;
+	// current and tufState only move together, and only forward as TUF judges
+	// it. Because a fetch starts only when the one before it has ended or was
+	// given up, and a given-up fetch can never store anything, changes to
+	// tufState are already one at a time.
+	tufState *sigstore.TUFState
 }
 
 func newCustodyListVerifier() *custodyListVerifier {
-	return newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithContext)
+	return newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithState)
 }
 
-func newCustodyListVerifierFrom(compiledRoot []byte, fetch func(context.Context) (*sigstore.Client, error)) *custodyListVerifier {
+func newCustodyListVerifierFrom(compiledRoot []byte, fetch func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)) *custodyListVerifier {
 	v := &custodyListVerifier{
 		slots: make(chan struct{}, custodyListConcurrency),
 		fetch: fetch,
@@ -163,32 +180,35 @@ func (v *custodyListVerifier) startRefresh(onDemand bool) <-chan struct{} {
 		return nil
 	}
 	v.lastAttempt = now
+	previous := v.tufState
 	ended := make(chan struct{})
 	v.running = ended
-	go v.runRefresh(ended)
+	go v.runRefresh(ended, previous)
 	return ended
 }
 
 // runRefresh makes the fetch that startRefresh started and puts its outcome in
-// place. Only a fetch that returns a client changes the current root; a failed
-// one keeps it. Either way one line is logged.
+// place. Only a fetch that returns both a client and a TUF state changes the
+// current root and retained state, together; a failed one keeps both. Either
+// way one line is logged.
 //
 // A fetch cannot hold up later ones for good. Its context ends at the fetch
 // limit, and the TUF client sends every request with that context, so a fetch
 // that cannot finish returns an error by itself. Should a fetch still not have
 // returned after the grace on top of the limit, it is given up here: the
-// current root stays, running is cleared so that a later fetch may start, and
-// whatever the given-up fetch returns in the end is dropped, never stored.
-// One goroutine stays behind for as long as such a fetch is stuck.
-func (v *custodyListVerifier) runRefresh(ended chan struct{}) {
+// current root and retained state stay, running is cleared so that a later
+// fetch may start, and whatever the given-up fetch returns in the end is
+// dropped, never stored. One goroutine stays behind for as long as such a
+// fetch is stuck.
+func (v *custodyListVerifier) runRefresh(ended chan struct{}, previous *sigstore.TUFState) {
 	ctx, cancel := context.WithTimeout(context.Background(), custodyListRootFetchLimit)
 	defer cancel()
 	returned := make(chan custodyListRootFetch)
 	givenUp := make(chan struct{})
 	go func() {
-		client, err := v.fetchRoot(ctx)
+		client, state, err := v.fetchRoot(ctx, previous)
 		select {
-		case returned <- custodyListRootFetch{client: client, err: err}:
+		case returned <- custodyListRootFetch{client: client, state: state, err: err}:
 		case <-givenUp:
 			log.Printf("custody list: a Sigstore trusted root fetch returned after it was given up; its result is dropped")
 		}
@@ -203,6 +223,7 @@ func (v *custodyListVerifier) runRefresh(ended chan struct{}) {
 	v.mu.Lock()
 	if fetched.err == nil {
 		v.current.Store(fetched.client)
+		v.tufState = fetched.state
 	}
 	v.running = nil
 	v.mu.Unlock()
@@ -216,20 +237,24 @@ func (v *custodyListVerifier) runRefresh(ended chan struct{}) {
 
 type custodyListRootFetch struct {
 	client *sigstore.Client
+	state  *sigstore.TUFState
 	err    error
 }
 
-func (v *custodyListVerifier) fetchRoot(ctx context.Context) (client *sigstore.Client, err error) {
+func (v *custodyListVerifier) fetchRoot(ctx context.Context, previous *sigstore.TUFState) (client *sigstore.Client, state *sigstore.TUFState, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			client, err = nil, fmt.Errorf("panic: %v", recovered)
+			client, state, err = nil, nil, fmt.Errorf("panic: %v", recovered)
 		}
 	}()
-	client, err = v.fetch(ctx)
+	client, state, err = v.fetch(ctx, previous)
 	if err == nil && client == nil {
-		err = errors.New("no client returned")
+		return nil, nil, errors.New("no client returned")
 	}
-	return client, err
+	if err == nil && state == nil {
+		return nil, nil, errors.New("no state returned")
+	}
+	return client, state, err
 }
 
 // handle serves POST /verify-custody-list. Its only 200 answer is built from
