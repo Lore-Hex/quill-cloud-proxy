@@ -180,7 +180,10 @@ policy bind deploy verify` from the release commit, publish the region's
 measurement through a trust PR it merges on green, `--apply narrow` once the
 record is public, then re-enable the endpoint and verify both regions. A failed
 deploy restores the previous key release policy and leaves the region drained;
-any failure leaves the reservation blocked. Its identity is the user-assigned
+any failure leaves the reservation blocked. Before any of it, the preflight
+asks GitHub whether the trust token may open a pull request (opening none): a
+region whose measurement cannot be published must not be replaced. Its identity
+is the user-assigned
 managed identity in `tools/azure-gateway-rollout-identity/` (GitHub environment
 `azure-gateway-rollout`, main only).
 
