@@ -1344,6 +1344,9 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 	}
 	// A hidden orchestration step's failure is redacted under any route.
 	hidden := (hidesUpstreamIdentity(authorization) || errorHidesUpstream(err)) && !isClientInputError(err)
+	// A granted item whose provider is hidden names it under no error at all,
+	// a fault in the request's own input included.
+	grantHidden := authorization.AuctionGranted() && hidesUpstreamIdentity(authorization)
 	funding := prepaidFundingFailure(err)
 	if hidden {
 		d.Message, d.Type, d.Code, d.Param = "upstream provider error", "provider_error", nil, nil
@@ -1352,8 +1355,12 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 		// code and parameter along with its raw body.
 		d.Type, d.Code, d.Param = "provider_error", nil, nil
 	}
+	if grantHidden {
+		// The provider's own error code and parameter name go too.
+		d.Code, d.Param = nil, nil
+	}
 	body := map[string]any{"message": d.Message, "type": d.Type, "code": d.Code, "param": d.Param, "source": source, "status": d.Status}
-	if !hidden && !funding && d.Raw != "" {
+	if !hidden && !funding && !grantHidden && d.Raw != "" {
 		provider := ""
 		if option, ok := invokeAttemptOption(err); ok {
 			provider = option.Provider
@@ -1363,7 +1370,7 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 		}
 		body["metadata"] = map[string]any{"provider_name": provider, "raw": d.Raw}
 	}
-	if requestID := upstreamerror.RequestID(err); requestID != "" && !hidden && !funding {
+	if requestID := upstreamerror.RequestID(err); requestID != "" && !hidden && !funding && !grantHidden {
 		// The provider's request ID lets an operator quote the failed call to
 		// the provider; it is a bounded plain identifier, never content.
 		metadata, _ := body["metadata"].(map[string]any)

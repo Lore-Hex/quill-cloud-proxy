@@ -551,6 +551,7 @@ configure_optional_provider_secret QUILL_DARKBLOOM_SECRET trustedrouter-darkbloo
 configure_optional_provider_secret QUILL_BAIDU_SECRET trustedrouter-baidu-api-key
 configure_optional_provider_secret QUILL_RIVERFLOW_SECRET trustedrouter-riverflow-api-key
 configure_optional_provider_secret QUILL_JUICE_SECRET trustedrouter-juice-api-key
+configure_optional_provider_secret QUILL_PERCEPTRON_INC_SECRET trustedrouter-perceptron-inc-api-key
 
 # Azure Foundry stays dark until its account key exists. An explicitly supplied
 # empty value also keeps it disabled; this prevents an unrelated gateway roll
@@ -636,7 +637,9 @@ next_template_name() {
 retry_read() {
   local attempt output
   for attempt in 1 2 3; do
-    if output="$("$@")"; then
+    # Every read here asks for a value: an empty answer is a read that
+    # failed, and is tried again.
+    if output="$("$@")" && [[ "$output" == *[![:space:]]* ]]; then
       printf '%s' "$output"
       return 0
     fi
@@ -646,38 +649,143 @@ retry_read() {
   done
   return 1
 }
-if ! mig_listing="$(retry_read gc compute instance-groups managed list \
-    --filter="name=${MIG_NAME}" --format=json)"; then
+# A JSON listing, retried as retry_read is. gcloud answers one with JSON ([]
+# for a listing of nothing), never with nothing: an empty answer is a read
+# that failed, and is tried again too. A listing that could not reach some
+# of what it lists still exits 0 with what it did reach, and says so on
+# stderr (tools/check_gcp_balancer_proxy_header.py, INCOMPLETE_LISTING):
+# that is a listing that failed too, never one of fewer groups. So each
+# listing here asks only for the region it reads: one across every region
+# would be refused for a zone elsewhere that could not be reached. What
+# gcloud says on stderr is passed on.
+#
+# Its answer and its stderr go to files in TMPDIR (a bare mktemp on macOS
+# ignores TMPDIR). It is always called in a command substitution, and the
+# trap removes both files when that subshell ends, interrupted or not: the
+# command writes to them directly, as a nested command substitution would
+# keep bash 3.2 from running the trap on SIGTERM. Every return removes them
+# itself (the trap runs after the function's locals are gone), the one for
+# a second file that cannot be made included.
+retry_read_json() {
+  local attempt output="" errors="" answer=""
+  trap 'rm -f -- ${errors:+"$errors"} ${answer:+"$answer"}' EXIT
+  errors="$(mktemp "${TMPDIR:-/tmp}/deploy-gcp-mig.XXXXXX")" || return 1
+  answer="$(mktemp "${TMPDIR:-/tmp}/deploy-gcp-mig.XXXXXX")" || { rm -f -- "$errors"; return 1; }
+  for attempt in 1 2 3; do
+    if "$@" >"$answer" 2>"$errors" && output="$(cat "$answer")" && [[ "$output" == *[![:space:]]* ]] \
+        && ! grep -q -i -E 'did not succeed|unreachable|partial' "$errors"; then
+      cat "$errors" >&2
+      rm -f -- "$errors" "$answer"
+      printf '%s' "$output"
+      return 0
+    fi
+    cat "$errors" >&2
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 2))
+    fi
+  done
+  rm -f -- "$errors" "$answer"
+  return 1
+}
+if ! mig_listing="$(retry_read_json gc compute instance-groups managed list \
+    --regions="${REGION}" --filter="name=${MIG_NAME}" --format=json)"; then
   echo "could not read whether ${MIG_NAME} exists; refusing to roll" >&2
   exit 1
 fi
 # exists(0/1) tls-port(-|N) autoscaled(0/1) size zones redistribution(-|NONE|PROACTIVE|...)
 # other-named-ports(-|a:1,b:2). A group whose update policy names no
 # redistribution type has the API's default, PROACTIVE.
+# gcloud lists no group as []. An answer that is empty, not a list, or holds
+# an entry that is not a group (an object with a name, and a region or zone,
+# each text that is not blank), or one group twice, says nothing about
+# whether this one exists: it refuses the roll, as it would otherwise skip
+# the balancer check below. Read by the value rule every reader here shares
+# (tools/cloud_dns_records.py): a name is not blank, a list that is there is
+# not empty, nothing keyed by a name is listed twice, a type is one it knows.
 mig_facts="$(python3 -c '
-import json, re, sys
+import json, sys
 name, region = sys.argv[1], sys.argv[2]
-groups = [g for g in json.load(sys.stdin)
-          if g.get("name") == name and (g.get("region") or "").rsplit("/", 1)[-1] == region]
-if len(groups) > 1:
-    raise SystemExit("more than one group has this name and region")
+sys.path.insert(0, sys.argv[3])
+from cloud_dns_records import identity, members, one_of, unique
+def place(g):
+    # A region or zone is listed as its URL; its last part is its name.
+    url = g.get("region", g.get("zone"))
+    if not isinstance(url, str):
+        raise ValueError("a region or zone that is not text")
+    return identity(url.rsplit("/", 1)[-1])
+try:
+    listed = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit("the group listing is not JSON") from None
+try:
+    if not isinstance(listed, list) or not all(isinstance(g, dict) for g in listed):
+        raise ValueError("not a list of objects")
+    unique((identity(g.get("name")), place(g)) for g in listed)
+except ValueError:
+    raise SystemExit("the group listing is not a list of groups") from None
+# No two entries share a name and a place (above): at most one is this group.
+groups = [g for g in listed if g["name"] == name and "region" in g and place(g) == region]
 if not groups:
     print("0 - 0 0 0 - -")
     raise SystemExit(0)
 group = groups[0]
-ports = [(p.get("name"), p.get("port")) for p in group.get("namedPorts") or []]
-tls = [port for port_name, port in ports if port_name == "tls"]
-if len(tls) > 1 or any(not isinstance(port, int) for _, port in ports):
-    raise SystemExit("unreadable named ports")
-others = ",".join(f"{port_name}:{port}" for port_name, port in ports if port_name != "tls")
-autoscaled = bool(group.get("autoscaler") or (group.get("status") or {}).get("autoscaler"))
-zones = (group.get("distributionPolicy") or {}).get("zones") or []
-redistribution = (group.get("updatePolicy") or {}).get("instanceRedistributionType") or "PROACTIVE"
-if not isinstance(redistribution, str) or not re.fullmatch(r"[A-Z_]+", redistribution):
-    raise SystemExit("unreadable instance redistribution type")
-print(1, tls[0] if tls else "-", int(autoscaled), int(group["targetSize"]), len(zones), redistribution,
+def part(key):
+    # The API leaves out what a group does not have: an absent part is
+    # empty, one of another shape is unreadable.
+    value = group.get(key, {})
+    if not isinstance(value, dict):
+        raise SystemExit(f"unreadable {key}")
+    return value
+def number(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+def listed_if_any(mapping, key):
+    # What the API leaves out is absent; a list it lists is not empty.
+    return members(mapping[key]) if key in mapping else []
+def port(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+try:
+    # Ports may share a name (tls:443,app:8080,app:8081); no name and port is
+    # listed twice, and each port is one a connection can be sent to.
+    listed_ports = listed_if_any(group, "namedPorts")
+    if not all(isinstance(p, dict) and port(p.get("port")) for p in listed_ports):
+        raise ValueError("a port that is not one")
+    ports = unique((identity(p.get("name")), p["port"]) for p in listed_ports)
+except ValueError:
+    raise SystemExit("unreadable named ports") from None
+tls = [port_number for port_name, port_number in ports if port_name == "tls"]
+if len(tls) > 1:
+    raise SystemExit("the named port tls names more than one port; the gateway load balancer needs tls:443 alone")
+others = ",".join(f"{port_name}:{port_number}" for port_name, port_number in ports if port_name != "tls")
+try:
+    # Where a group has an autoscaler, gcloud adds it to the group (an object
+    # with a name) and the API names it by its URL in the status.
+    autoscalers = []
+    if "autoscaler" in group:
+        if not isinstance(group["autoscaler"], dict):
+            raise ValueError("not an object")
+        autoscalers.append(identity(group["autoscaler"].get("name")))
+    if "autoscaler" in part("status"):
+        autoscalers.append(identity(part("status")["autoscaler"]))
+except ValueError:
+    raise SystemExit("unreadable autoscaler") from None
+autoscaled = bool(autoscalers)
+try:
+    zones = listed_if_any(part("distributionPolicy"), "zones")
+    if not all(isinstance(z, dict) for z in zones):
+        raise ValueError("a zone that is not one")
+    unique(identity(z.get("zone")) for z in zones)
+except ValueError:
+    raise SystemExit("unreadable zones") from None
+try:
+    redistribution = one_of(part("updatePolicy").get("instanceRedistributionType", "PROACTIVE"),
+                            ("NONE", "PROACTIVE"))
+except ValueError:
+    raise SystemExit("unreadable instance redistribution type") from None
+if not number(group.get("targetSize")):
+    raise SystemExit("unreadable target size")
+print(1, tls[0] if tls else "-", int(autoscaled), group["targetSize"], len(zones), redistribution,
       others or "-")
-' "$MIG_NAME" "$REGION" <<<"$mig_listing")" || {
+' "$MIG_NAME" "$REGION" "$SCRIPT_DIR" <<<"$mig_listing")" || {
   echo "could not understand the listing of ${MIG_NAME}; refusing to roll" >&2
   exit 1
 }
@@ -689,14 +797,20 @@ if ! [[ "$mig_exists" =~ ^[01]$ && "$mig_tls_port" =~ ^(-|[0-9]+)$ && "$mig_auto
   echo "could not understand the listing of ${MIG_NAME}: '${mig_facts}'; refusing to roll" >&2
   exit 1
 fi
+# Set once the balancer check below has passed for an existing group: the
+# update branch rolls nothing without it.
+prerolled=0
 if [ "$mig_exists" = 1 ]; then
   if [ "$mig_tls_port" != "-" ] && [ "$mig_tls_port" != "443" ]; then
     echo "${MIG_NAME} has the named port tls:${mig_tls_port}; the gateway load balancer needs tls:443. Refusing to roll" >&2
     exit 1
   fi
   # Refuses when the balancer is published and still sends this region
-  # callers. With the reconciler's setting off it reads the setting and stops.
+  # callers. With the reconciler's setting off it reads the setting, the
+  # balancer's address and the canonical records, and stops there once no
+  # record holds the address (until then callers still reach the balancer).
   python3 "${SCRIPT_DIR}/gcp_gateway_balancer.py" preroll "$REGION" || exit 1
+  prerolled=1
 fi
 
 # Keep the project under its global instance-template quota before adding one.
@@ -746,6 +860,13 @@ require_tls_named_port() {
 
 # 2. Create or update the MIG.
 if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/dev/null 2>&1; then
+  # The group is there now. It is rolled only if the listing read before
+  # anything was created showed it, and its balancer check passed: a group
+  # that listing missed was never checked, and may still serve the balancer.
+  if [ "$mig_exists" != 1 ] || [ "$prerolled" != 1 ]; then
+    echo "${MIG_NAME} exists, but the group listing read before the roll did not show it, so the balancer check did not run; refusing to roll" >&2
+    exit 1
+  fi
   log "updating MIG $MIG_NAME -> template $TEMPLATE (target size $TARGET_SIZE)"
   if [ "$mig_tls_port" = "-" ]; then
     # The balancer sends this group's connections to the port named `tls`.

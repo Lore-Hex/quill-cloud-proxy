@@ -152,6 +152,9 @@ func (c *Client) Heartbeat(ctx context.Context, auth *Authorization, request Hea
 	if auth == nil {
 		return nil, fmt.Errorf("trustedrouter: nil authorization")
 	}
+	if auth.auctionRun != nil || auctionGrantRunFromContext(ctx) != nil {
+		return nil, errAuctionGrantNoControlPlane
+	}
 	if request.AuthorizationID == "" {
 		request.AuthorizationID = auth.AuthorizationID
 	} else if request.AuthorizationID != auth.AuthorizationID {
@@ -205,6 +208,9 @@ func (c *Client) Disposition(ctx context.Context, auth *Authorization) (*Disposi
 	if auth == nil {
 		return nil, fmt.Errorf("trustedrouter: nil authorization")
 	}
+	if auth.auctionRun != nil || auctionGrantRunFromContext(ctx) != nil {
+		return nil, errAuctionGrantNoControlPlane
+	}
 	path := "/internal/gateway/authorizations/" + url.PathEscape(auth.AuthorizationID) + "/disposition"
 	signer := c.stageDBootDigestSigner()
 	if signer == nil {
@@ -232,6 +238,9 @@ func (c *Client) Disposition(ctx context.Context, auth *Authorization) (*Disposi
 }
 
 func (c *Client) getFromControlPlaneWithBootAuth(ctx context.Context, path string, pinnedEndpoint int, bootAuthHeader string) (*http.Response, int, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return nil, -1, auctionGrantControlPlaneForbiddenError(path)
+	}
 	if c != nil && c.configurationError != nil {
 		return nil, -1, c.configurationError
 	}

@@ -307,11 +307,13 @@ func main() {
 		"tinfoil": boot.TinfoilAPIKey,
 	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient)
 	transcriptionProviderGateway = transcription.New(llm.NewProviderHTTPClient(), map[string]string{
-		"openai": boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
+		"deepinfra": boot.DeepInfraAPIKey,
+		"openai":    boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
 		"privatemode": boot.ProviderAPIKeys["privatemode"],
 	}, llm.TinfoilAttestedHTTPClient).WithPrivatemodeAttestation(llm.PrivatemodeAttestedHTTPClient)
 	trGateway := trustedrouter.NewFromBootstrap(boot)
 	trGateway.EnableOpenAISafetyIdentifiers()
+	trGateway.ConfigureAuctionGrants(auctionGrantsEnabled)
 	if configurationErr := trGateway.ProductionConfigurationError(); configurationErr != nil {
 		fmt.Fprintf(os.Stderr, "enclave.control_plane_configuration_rejected err=%q\n", configurationErr.Error())
 		os.Exit(1)
@@ -353,6 +355,22 @@ func main() {
 				// Keep the authorizer available even when native submission is
 				// disabled so a restarted worker can refund durable in-flight holds.
 				nativeAuthorizer := &batchNativeAuthorizer{gateway: trGateway}
+				batchExecutor := &batchEnclaveExecutor{
+					registry:   registry,
+					backend:    br,
+					deviceBlob: deviceBlob,
+					gateway:    trGateway,
+					byok:       byokSecrets,
+				}
+				var auctionOptions *batchapi.AuctionOptions
+				if auctionGrantsEnabled {
+					auctionOptions = &batchapi.AuctionOptions{
+						Orders:   trGateway,
+						Grants:   trGateway,
+						Executor: batchExecutor,
+						Route:    trustedrouter.ConfidentialAuctionRoute,
+					}
+				}
 				batchGateway, err = batchapi.New(batchapi.Options{
 					Store:                 batchapi.NewGCSStoreWithTokenSource(batchConfig.Bucket, identity),
 					Protector:             &batchapi.EnvelopeProtector{KMS: kms, KeyName: batchConfig.KMSKey},
@@ -360,13 +378,8 @@ func main() {
 					NativeAuthorizer:      nativeAuthorizer,
 					NativeProviders:       nativeProviders,
 					NativeSubmitProviders: nativeBatchSubmitProviders(nativeBatchSubmitAllowlist),
-					Executor: &batchEnclaveExecutor{
-						registry:   registry,
-						backend:    br,
-						deviceBlob: deviceBlob,
-						gateway:    trGateway,
-						byok:       byokSecrets,
-					},
+					Auction:               auctionOptions,
+					Executor:              batchExecutor,
 					Logf: func(format string, args ...any) {
 						fmt.Fprintf(os.Stderr, format+"\n", args...)
 					},
@@ -804,7 +817,9 @@ func serveOneRequest(
 			trGateway.BillingBackoff().SetCredentialID(billingKey, requestLogID, requestIdentity.credentialID)
 		}
 		elapsed := phases.End()
-		recordGrowthAttempt(ctx, "end", requestMethod, requestRoute, requestLogID, requestIdentity, status, elapsed)
+		if !trustedrouter.HasAuctionGrant(ctx) {
+			recordGrowthAttempt(ctx, "end", requestMethod, requestRoute, requestLogID, requestIdentity, status, elapsed)
+		}
 		writeRequestEndLog(
 			os.Stderr,
 			requestLogID,
@@ -830,6 +845,8 @@ func serveOneRequest(
 		phases,
 	)
 	processingStartedAt := time.Now()
+	// The usage.cache expiry estimate counts from here, before preprocessing.
+	ctx = withCacheIngress(ctx, processingStartedAt)
 	// A load balancer's PROXY line precedes the first byte of TLS, so the read
 	// above has consumed it. From here on, and before any credential check,
 	// failed sign-ins count against the caller it named. No request header
@@ -992,7 +1009,9 @@ func serveOneRequest(
 	}
 	logAccept()
 	phases.Start()
-	recordGrowthAttempt(ctx, "start", method, routePath, requestLogID, requestIdentity, 0, 0)
+	if !trustedrouter.HasAuctionGrant(ctx) {
+		recordGrowthAttempt(ctx, "start", method, routePath, requestLogID, requestIdentity, 0, 0)
+	}
 	writeRequestStartLog(
 		os.Stderr,
 		requestLogID,
@@ -1473,6 +1492,10 @@ func serveOneRequest(
 			return
 		}
 	}
+	if trustedrouter.HasAuctionGrant(ctx) && req.Response != nil && req.Response.WebSearch != nil {
+		writeOpenAIError(conn, 400, "web_search is not available for this privacy tier", "invalid_request_error", "bad_request", "tools")
+		return
+	}
 	if routeType == "responses" && maybeServeResponsesWebSearch(
 		ctx, conn, &req, br, trGateway, byokSecrets, bearer, requestLogID,
 	) {
@@ -1579,7 +1602,7 @@ func serveOneRequest(
 			spendLeaseReserveRequest = &reserveRequest
 			authorization = spendLeasePlan.Local
 		} else {
-			if !strictRequest {
+			if !strictRequest && !trustedrouter.HasAuctionGrant(ctx) {
 				ctx = predecideSpeculation(ctx, trGateway, bearer, body, attribution.IdempotencyPresent, routeType, confidential, &req, false)
 			}
 			if execution := shadowobserve.FromContext(ctx); execution != nil {
@@ -2079,7 +2102,7 @@ func serveResponsesNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheRequestFor(ctx, anthropicReq), usage)
 	if err == nil {
 		annotatedBody, err = annotatePolyphemusResponse(ctx, annotatedBody)
 	}
@@ -2195,7 +2218,7 @@ func serveChatNonStreaming(
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
-	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, usage)
+	annotatedBody, err := annotateSettledResponseMetadata(body.Bytes(), authorization, settlement, selectedRoute, invokeOptions, result, req.OpenRouterMetadata, cacheRequestFor(ctx, anthropicReq), usage)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.chat_metadata_failed model=%q err=%v\n", req.Model, err)
 		writeSpentError(conn, 500, "chat completion encoding error")
@@ -2667,6 +2690,9 @@ func serveStreaming(
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
+		if routeType != "chat.completions" || chatIncludeUsage(req) {
+			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), routeType)
+		}
 		if beforeTerminal != nil {
 			return beforeTerminal(terminal)
 		}
@@ -2676,17 +2702,9 @@ func serveStreaming(
 		if exposeResponsesUsage {
 			stageDControl.ExposeResponsesUsage = true
 		}
-		if stageDControl != nil {
-			result, err = adapter.TransformResponsesStreamControlled(pr, streamW, requestID, responseModel, trustedrouter.EstimateInputTokens(req), responseTextConfig(req), req.Response, finishHook, stageDControl)
-		} else {
-			result, err = adapter.TransformResponsesStreamWithFinishHook(pr, streamW, requestID, responseModel, trustedrouter.EstimateInputTokens(req), responseTextConfig(req), req.Response, finishHook)
-		}
+		result, err = adapter.TransformResponsesStreamControlled(pr, streamW, requestID, responseModel, trustedrouter.EstimateInputTokens(req), responseTextConfig(req), req.Response, finishHook, stageDControl)
 	} else {
-		if stageDControl != nil {
-			result, err = adapter.TransformStreamCaptureControlled(pr, streamW, requestID, responseModel, chatIncludeUsage(req), routerMetadata, finishHook, stageDControl)
-		} else {
-			result, err = adapter.TransformStreamCaptureWithRouterMetadataAndFinishHook(pr, streamW, requestID, responseModel, chatIncludeUsage(req), routerMetadata, finishHook)
-		}
+		result, err = adapter.TransformStreamCaptureControlled(pr, streamW, requestID, responseModel, chatIncludeUsage(req), routerMetadata, finishHook, stageDControl)
 	}
 	if stageDController != nil {
 		_ = pr.Close()
@@ -2721,7 +2739,7 @@ func serveStreaming(
 		if !trGateway.AsyncSettlementNegotiated(authorization) {
 			terminalSettlement = nil
 		}
-		if writeErr := writeStreamingProviderErrorWithSettlement(statsW, routeType, requestID, responseModel, err, hidesUpstreamIdentity(authorization), terminalSettlement); writeErr == nil {
+		if writeErr := writeStreamingProviderErrorAs(statsW, routeType, requestID, responseModel, err, streamErrorVisibility(authorization), terminalSettlement); writeErr == nil {
 			// An explicit terminal SSE failure is a complete HTTP message,
 			// not a truncated successful stream. Preserve chunk framing only
 			// when the error and terminal event were both delivered.
@@ -2759,6 +2777,10 @@ func serveMessages(
 		return
 	}
 	rampartApplied := bool(native.Deidentify)
+	if rampartApplied && trustedrouter.HasAuctionGrant(ctx) {
+		writeAnthropicError(conn, 400, "No verified private path for this operation.")
+		return
+	}
 	if rampartApplied {
 		var privacyErr error
 		body, br, privacyErr = prepareDeidentified(ctx, true, body, "messages", br)
@@ -2939,7 +2961,7 @@ func serveMessages(
 			writeAnthropicError(conn, 502, "settlement failed")
 			return
 		}
-		responseBody, err := annotateSettlementOnlyUsage(envelope.Bytes(), settlement, authorization, usage)
+		responseBody, err := annotateMessagesUsage(envelope.Bytes(), settlement, authorization, result.Usage, cacheRequestFor(ctx, anthropicReq), usage)
 		if err != nil {
 			writeAnthropicError(conn, 500, "messages encoding error")
 			return
@@ -3030,6 +3052,7 @@ func serveMessages(
 	var beforeTerminal func(adapter.StreamTerminal) error
 	if trEnabled {
 		beforeTerminal = func(terminal adapter.StreamTerminal) error {
+			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), "messages")
 			settledBeforeTerminal = true
 			settleCtx, cancel := context.WithTimeout(ctx, stageDConfigFromEnv().settleBeforeTerminal)
 			defer cancel()
@@ -3052,7 +3075,7 @@ func serveMessages(
 		if trEnabled && !settledBeforeTerminal {
 			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		if writeErr := writeStreamingProviderError(statsW, "messages", messageID, responseModel, err, hidesUpstreamIdentity(authorization)); writeErr == nil {
+		if writeErr := writeStreamingProviderErrorAs(statsW, "messages", messageID, responseModel, err, streamErrorVisibility(authorization), nil); writeErr == nil {
 			_ = chunkW.Complete()
 		}
 		return

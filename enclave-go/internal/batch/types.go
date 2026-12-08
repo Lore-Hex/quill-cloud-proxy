@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 const (
@@ -33,9 +35,11 @@ type Request struct {
 }
 
 type CreateRequest struct {
-	Endpoint string    `json:"endpoint"`
-	Model    string    `json:"model"`
-	Requests []Request `json:"requests"`
+	Endpoint      string    `json:"endpoint"`
+	Model         string    `json:"model"`
+	Requests      []Request `json:"requests"`
+	pool          *auctionPoolConfig
+	auctionBounds []trustedrouter.AuctionRequestBound
 }
 
 type RequestCounts struct {
@@ -95,6 +99,14 @@ type itemStateCheckpoint struct {
 	Region           string `json:"region,omitempty"`
 }
 
+type PoolInfo struct {
+	MaxPrice     string `json:"max_price"`
+	FinishWithin string `json:"finish_within"`
+	OnDeadline   string `json:"on_deadline"`
+	MinPrivacy   string `json:"min_privacy"`
+	OrderID      string `json:"order_id"`
+}
+
 type Batch struct {
 	ID               string        `json:"id"`
 	Object           string        `json:"object"`
@@ -108,6 +120,7 @@ type Batch struct {
 	Usage            *Usage        `json:"usage"`
 	Results          []Result      `json:"results"`
 	Error            any           `json:"error"`
+	Pool             *PoolInfo     `json:"pool,omitempty"`
 }
 
 // PreparedBatch is an authenticated batch read whose terminal results can be
@@ -117,11 +130,13 @@ type PreparedBatch struct {
 	Batch     Batch
 	ResultSet bool
 
-	service *Service
-	batchID string
-	present []bool
-	next    int
-	legacy  []Result
+	service     *Service
+	batchID     string
+	auction     bool
+	present     []bool
+	auctionRuns []string
+	next        int
+	legacy      []Result
 }
 
 // Next returns the next persisted result in request order.
@@ -137,13 +152,37 @@ func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
 		p.next++
 		return result, true, nil
 	}
+	if len(p.auctionRuns) > 0 {
+		for p.next < len(p.auctionRuns) {
+			index := p.next
+			p.next++
+			run := p.auctionRuns[index]
+			if run == "" {
+				continue
+			}
+			stored, err := p.service.store.Get(ctx, auctionItemResultName(p.batchID, index, run))
+			if err != nil {
+				return Result{}, false, err
+			}
+			result, err := p.service.openItemResult(ctx, p.batchID, index, stored.Data)
+			if err != nil {
+				return Result{}, false, err
+			}
+			return result, true, nil
+		}
+		return Result{}, false, nil
+	}
 	for p.next < len(p.present) {
 		index := p.next
 		p.next++
 		if !p.present[index] {
 			continue
 		}
-		stored, err := p.service.store.Get(ctx, itemResultName(p.batchID, index))
+		name := itemResultName(p.batchID, index)
+		if p.auction {
+			name = auctionOldItemResultName(p.batchID, index)
+		}
+		stored, err := p.service.store.Get(ctx, name)
 		if err != nil {
 			return Result{}, false, err
 		}

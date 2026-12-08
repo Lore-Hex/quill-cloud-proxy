@@ -75,18 +75,20 @@ class GcpLaunchPolicyTests(unittest.TestCase):
         assert "ENV QUILL_TLS_MODE=acme" in image.splitlines()
         assert '--metadata="${serving_metadata}"' in deploy_script.read_text()
 
-    def test_only_gcp_multi_binds_the_production_juice_secret(self) -> None:
-        name = "QUILL_JUICE_SECRET"
-        resource = "trustedrouter-juice-api-key"
+    def test_only_gcp_multi_binds_the_gcp_only_provider_secrets(self) -> None:
         images = REPO_ROOT / "enclave-go"
         primary = images / "Dockerfile.enclave.gcp.multi"
-        declarations = re.findall(rf"^ENV {name}=(.*)$", primary.read_text(), re.MULTILINE)
-        self.assertEqual(declarations, [resource])
-        for other in images.glob("Dockerfile.enclave*"):
-            if other != primary and other.is_file():
-                self.assertNotIn(resource, other.read_text(), other.name)
         deploy = (REPO_ROOT / "tools" / "deploy-gcp-mig.sh").read_text().splitlines()
-        self.assertIn(f"configure_optional_provider_secret {name} {resource}", deploy)
+        for name, resource in (
+            ("QUILL_JUICE_SECRET", "trustedrouter-juice-api-key"),
+            ("QUILL_PERCEPTRON_INC_SECRET", "trustedrouter-perceptron-inc-api-key"),
+        ):
+            with self.subTest(resource=resource):
+                self.assertEqual(re.findall(rf"^ENV {name}=(.*)$", primary.read_text(), re.MULTILINE), [resource])
+                for other in images.glob("Dockerfile.enclave*"):
+                    if other != primary and other.is_file():
+                        self.assertNotIn(resource, other.read_text(), other.name)
+                self.assertIn(f"configure_optional_provider_secret {name} {resource}", deploy)
 
 
     def test_settle_outbox_store_and_sweeper_are_on(self) -> None:

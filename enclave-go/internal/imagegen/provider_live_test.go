@@ -4,9 +4,14 @@ package imagegen
 
 import (
 	"context"
+	"errors"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 )
 
 func TestLiveProviderWaveImageModels(t *testing.T) {
@@ -21,7 +26,7 @@ func TestLiveProviderWaveImageModels(t *testing.T) {
 	if keys.Recraft == "" || keys.BFL == "" || keys.Decart == "" {
 		t.Fatal("RECRAFT_API_KEY, BFL_API_KEY, and DECART_API_KEY are required")
 	}
-	registry := NewRegistry(keys, nil)
+	registry := NewRegistry(keys, llm.NewProviderHTTPClient())
 	models := []string{
 		"recraft/recraftv4_1_pro",
 		"recraft/recraftv4_1_utility_pro",
@@ -36,6 +41,7 @@ func TestLiveProviderWaveImageModels(t *testing.T) {
 		"black-forest-labs/flux-2-pro",
 		"black-forest-labs/flux-2-max",
 		"black-forest-labs/flux-2-flex",
+		"black-forest-labs/flux-3-image-klein",
 	}
 	for _, model := range models {
 		t.Run(model, func(t *testing.T) {
@@ -47,7 +53,14 @@ func TestLiveProviderWaveImageModels(t *testing.T) {
 			defer cancel()
 			result, err := registry.Generate(ctx, resolved, "", "provider-wave-live-"+model)
 			if err != nil {
-				t.Fatal(err)
+				var u *url.Error
+				host := ""
+				if errors.As(err, &u) {
+					if parsed, e := url.Parse(u.URL); e == nil && strings.HasSuffix(parsed.Hostname(), ".bfl.ai") {
+						host = parsed.Hostname()
+					}
+				}
+				t.Fatalf("image generation failed: class=%T egress_denied=%t bfl_host=%q", err, llm.IsProviderEgressDenied(err), host)
 			}
 			if len(result.Images) != 1 || result.Images[0].Width <= 0 || result.Images[0].Height <= 0 {
 				t.Fatalf("invalid result metadata: %#v", result)

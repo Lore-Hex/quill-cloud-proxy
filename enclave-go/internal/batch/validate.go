@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 const (
@@ -17,6 +19,10 @@ const (
 // model must appear before requests. A normal struct unmarshal cannot enforce
 // that observable wire behavior.
 func ParseCreate(raw []byte) (CreateRequest, *APIError) {
+	return parseCreate(raw, false)
+}
+
+func parseCreate(raw []byte, allowPool bool) (CreateRequest, *APIError) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	tok, err := dec.Token()
@@ -52,6 +58,22 @@ func ParseCreate(raw []byte) (CreateRequest, *APIError) {
 			if err := dec.Decode(&req.Requests); err != nil {
 				return CreateRequest{}, badRequest("requests must be an array", "requests", "bad_request")
 			}
+		case "pool":
+			if !allowPool {
+				return CreateRequest{}, badRequest(fmt.Sprintf("unknown field %q", name), name, "bad_request")
+			}
+			if seen["requests"] {
+				return CreateRequest{}, badRequest("pool must appear before requests", "pool", "bad_request")
+			}
+			var rawPool json.RawMessage
+			if err := dec.Decode(&rawPool); err != nil {
+				return CreateRequest{}, badRequest("pool must be a JSON object", "pool", "bad_request")
+			}
+			poolCfg, apiErr := parseAuctionPoolBlock(rawPool)
+			if apiErr != nil {
+				return CreateRequest{}, apiErr
+			}
+			req.pool = poolCfg
 		default:
 			return CreateRequest{}, badRequest(fmt.Sprintf("unknown field %q", name), name, "bad_request")
 		}
@@ -78,6 +100,13 @@ func ensureEOF(dec *json.Decoder) error {
 }
 
 func validateCreate(req *CreateRequest) *APIError {
+	if req.pool != nil {
+		grade, err := validateAuctionBatchHeader(req.Endpoint, req.Model)
+		if err != nil {
+			return err
+		}
+		req.pool.Grade = grade
+	}
 	req.Endpoint = strings.TrimSpace(req.Endpoint)
 	req.Model = strings.TrimSpace(req.Model)
 	if _, ok := supportedEndpoints[req.Endpoint]; !ok {
@@ -93,6 +122,9 @@ func validateCreate(req *CreateRequest) *APIError {
 		return badRequest("requests cannot exceed 50000 items", "requests", "batch_too_large")
 	}
 	customIDs := make(map[string]struct{}, len(req.Requests))
+	if req.pool != nil {
+		req.auctionBounds = make([]trustedrouter.AuctionRequestBound, 0, len(req.Requests))
+	}
 	embeddingInputs := 0
 	for i := range req.Requests {
 		item := &req.Requests[i]
@@ -108,6 +140,14 @@ func validateCreate(req *CreateRequest) *APIError {
 		if err != nil {
 			err.Param = param + ".body" + err.Param
 			return err
+		}
+		if req.pool != nil {
+			var bound trustedrouter.AuctionRequestBound
+			body, bound, err = validateAuctionRequest(req.Endpoint, req.pool.MinPrivacy, i, item.CustomID, body)
+			if err != nil {
+				return err
+			}
+			req.auctionBounds = append(req.auctionBounds, bound)
 		}
 		item.Body = body
 		if req.Endpoint == "/v1/embeddings" {

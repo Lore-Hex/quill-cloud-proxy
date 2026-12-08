@@ -57,6 +57,11 @@ func (identity *requestAuditIdentity) resolveFailure(
 	route string,
 	status int,
 ) {
+	// A granted request makes no call to the control plane, so nothing is
+	// looked up for its failure.
+	if trustedrouter.HasAuctionGrant(ctx) {
+		return
+	}
 	if status > 0 && status < 400 {
 		return
 	}

@@ -229,3 +229,38 @@ func TestMessagesRelayForwardsProviderBreakdownUnchanged(t *testing.T) {
 		t.Fatalf("provider breakdown relayed %d times, want 2: %s", got, out.String())
 	}
 }
+
+// The five-minute part of the split is read as the one-hour part is, for
+// usage.cache to show a lifetime: no path writes it to the client.
+func TestFiveMinuteCacheWritesAreReadFromTheNestedBreakdown(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		start, delta string
+		want         int
+	}{
+		{"on message_start", startUsageWithBreakdown, deltaUsageNoBreakdown, 1200},
+		{"on message_delta", startUsageNoBreakdown, deltaUsageWithBreakdown, 1200},
+		{"not reported", startUsageNoBreakdown, deltaUsageNoBreakdown, 0},
+		{"not an object", `{"input_tokens":14,"cache_creation":1200}`, deltaUsageNoBreakdown, 0},
+	} {
+		for _, path := range oneHourCachePaths {
+			t.Run(tc.name+"/"+path.name, func(t *testing.T) {
+				result, written, err := path.run(oneHourCacheStream(tc.start, tc.delta))
+				if err != nil || result.Usage == nil {
+					t.Fatalf("usage = %v, err = %v", result.Usage, err)
+				}
+				if got := result.Usage.CacheCreation5mInputTokens; got != tc.want {
+					t.Fatalf("five-minute cache writes = %d, want %d", got, tc.want)
+				}
+				if !path.relay && strings.Contains(written, "1200") {
+					t.Fatalf("the split reached the client: %s", written)
+				}
+			})
+		}
+	}
+	var usage *StreamUsage
+	mergeUsage(&usage, map[string]any{"cache_creation": map[string]any{"ephemeral_5m_input_tokens": float64(5)}})
+	if usage != nil {
+		t.Fatalf("a split alone made usage: %+v", usage)
+	}
+}

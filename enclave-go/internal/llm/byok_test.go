@@ -856,6 +856,36 @@ func TestDirectModelIDRejectsUnmappedPhalaPassThrough(t *testing.T) {
 	}
 }
 
+func TestPhalaQwen4UncensoredWireIdentity(t *testing.T) {
+	const exact = "phala/qwen4-35b-a3b-uncensored"
+	for _, tc := range []struct{ model, upstream string }{
+		{exact, exact}, {exact, ""}, {exact, "qwen/qwen4-35b-a3b"},
+		{"qwen/qwen4-35b-a3b", exact}, {exact, "lyber/qwen4-35b-a3b-abliterated"},
+		{exact, "phala/glm-5.2"}, {"z-ai/glm-5.2", exact},
+	} {
+		req := &qtypes.OpenAIChatRequest{Model: tc.model,
+			Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: "test"}}}
+		body, err := adapter.ToAnthropic(req, req.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := PrepareChatRequest("phala", tc.upstream, req, body, []ChatMessage{{Role: "user", Content: "test"}}, ChatPreparationOptions{})
+		if tc.model != exact || tc.upstream != exact {
+			if err == nil {
+				t.Errorf("accepted mismatched route: %q / %q", tc.model, tc.upstream)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire openAICompatibleRequest
+		if err := json.Unmarshal(p.Bytes, &wire); err != nil || wire.Model != exact || p.Path != "/chat/completions" {
+			t.Errorf("incorrect Phala wire request: model=%q path=%q err=%v", wire.Model, p.Path, err)
+		}
+	}
+}
+
 func TestPhalaGLM52PreservesReviewedAuthorizedRoute(t *testing.T) {
 	cases := []struct {
 		name, upstream, want string

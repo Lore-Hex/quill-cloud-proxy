@@ -28,6 +28,8 @@ func TestBasetenDecisionModelsAreHosted(t *testing.T) {
 		"decision-models/baseten-elephant-9b-latest",
 		basetenMammoth,
 		"decision-models/baseten-joey-2b-latest",
+		"decision-models/baseten-bison-latest",
+		"decision-models/baseten-groundhog-latest",
 	} {
 		if !decide.IsHostedModel(model) || !isBasetenSystemOneModel(model) {
 			t.Errorf("%s must take the hosted System One path", model)
@@ -36,6 +38,26 @@ func TestBasetenDecisionModelsAreHosted(t *testing.T) {
 	for _, model := range []string{"decision-models/baseten-future", "moonshotai/Kimi-K3", "typesafe-ai/jev"} {
 		if isBasetenSystemOneModel(model) {
 			t.Errorf("%s is not a reviewed Baseten System One model", model)
+		}
+	}
+}
+
+func TestBasetenExactServingIdentities(t *testing.T) {
+	pairs := map[string]string{
+		"decision-models/baseten-bison-latest":     "decision-models/baseten-bison-31b-latest",
+		"decision-models/baseten-groundhog-latest": "decision-models/baseten-groundhog-26b-latest",
+		"decision-models/baseten-joey-2b-latest":   "decision-models/baseten-joey-latest",
+	}
+	for requested, canonical := range pairs {
+		for _, returned := range pairs {
+			if basetenDecisionIdentity(requested, returned) != (returned == canonical) {
+				t.Fatalf("cross-family identity accepted or exact pair rejected: %q / %q", requested, returned)
+			}
+		}
+		for _, rejected := range []string{"", canonical + "-beta", "decision-models/baseten-future"} {
+			if basetenDecisionIdentity(requested, rejected) {
+				t.Fatalf("unexpected response accepted: %q / %q", requested, rejected)
+			}
 		}
 	}
 }

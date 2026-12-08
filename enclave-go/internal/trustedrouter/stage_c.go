@@ -55,6 +55,9 @@ func (c *Client) PrepareSpendLeaseAdmission(
 	routeType string,
 	now time.Time,
 ) (*SpendLeaseAdmissionPlan, error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return nil, nil
+	}
 	if c != nil && c.shadow != nil {
 		return nil, nil
 	}
@@ -231,6 +234,9 @@ func (c *Client) ReserveSpendLeaseAdmission(
 	plan *SpendLeaseAdmissionPlan,
 	req *qtypes.OpenAIChatRequest,
 ) (authorization *Authorization, marked bool, err error) {
+	if auctionGrantRunFromContext(ctx) != nil {
+		return nil, false, auctionGrantControlPlaneForbiddenError(spendlease.AuthorizePath)
+	}
 	if c == nil || plan == nil || plan.admission == nil || req == nil {
 		return nil, false, errors.New("trustedrouter: invalid spend-lease admission plan")
 	}

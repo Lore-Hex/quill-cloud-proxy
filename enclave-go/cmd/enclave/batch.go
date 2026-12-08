@@ -108,6 +108,14 @@ func writePreparedBatch(ctx context.Context, w io.Writer, prepared *batchapi.Pre
 	if err != nil {
 		return err
 	}
+	var poolSuffix []byte
+	if batch.Pool != nil {
+		poolJSON, err := json.Marshal(batch.Pool)
+		if err != nil {
+			return err
+		}
+		poolSuffix = append([]byte(`,"pool":`), poolJSON...)
+	}
 	if len(prefix) == 0 || prefix[len(prefix)-1] != '}' {
 		return errors.New("batch response prefix is invalid")
 	}
@@ -145,7 +153,10 @@ func writePreparedBatch(ctx context.Context, w io.Writer, prepared *batchapi.Pre
 		}
 		clear(encoded)
 	}
-	if _, err := chunked.Write(append([]byte(`],"error":`), append(errorJSON, '}')...)); err != nil {
+	trailer := append([]byte(`],"error":`), errorJSON...)
+	trailer = append(trailer, poolSuffix...)
+	trailer = append(trailer, '}')
+	if _, err := chunked.Write(trailer); err != nil {
 		return err
 	}
 	return chunked.Complete()

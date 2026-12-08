@@ -23,15 +23,25 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import urllib.error
 import urllib.parse
 from pathlib import Path
+from typing import Callable
 from unittest import mock
 
 import gcp_gateway_balancer as balancer
+from malformed_answers import (NOT_AN_OBJECT, NOTHING, SENTINEL, cloud_dns_absent, cloud_dns_listings,
+                               drain_payloads, leaks, value_shapes)
 
 ROOT = Path(__file__).resolve().parents[1]
+# A mutation run's watch (check_balancer_mutations.run_gate), carried into
+# every environment a test makes from nothing, so that what it starts runs
+# under the watch too, and writes no bytecode where none is to be written
+# (check_fresh_environments). Empty outside a run that asks for neither.
+WATCH = {key: os.environ[key] for key in ("PYTHONPATH", "BALANCER_MUTANT_WATCH", "PYTHONDONTWRITEBYTECODE")
+         if key in os.environ and ("BALANCER_MUTANT_WATCH" in os.environ or key == "PYTHONDONTWRITEBYTECODE")}
 COMPUTE = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy"
 # A documentation address stands in for the balancer's (RFC 5737).
 ADDRESS = "203.0.113.9"
@@ -76,6 +86,10 @@ class FakeGcloud:
         self.capacities = {region: 1.0 for region in GROUPS} if capacities is None else dict(capacities)
         self.commands: list[list[str]] = []
         self.state_values: list[str] = []
+        # The canonical A records: name -> record set (rrdatas, or a routing policy).
+        self.a_records: dict[str, dict] = {}
+        # When set, every A list answers this instead (an answer that is not a list).
+        self.a_list_answer: object = None
         self.fail: dict[str, int] = {}
         self.update_takes_effect = True
         self.conflicts = 0
@@ -100,6 +114,12 @@ class FakeGcloud:
             if self.update_takes_effect:
                 self.capacities[region] = float(value)
             return completed("")
+        if "dns record-sets list" in words and command[command.index("--type") + 1] == "A":
+            if self.a_list_answer is not None:
+                return completed(self.a_list_answer)
+            name = command[command.index("--name") + 1]
+            record = self.a_records.get(name)
+            return completed([{"name": name, "type": "A", **record}] if record is not None else [])
         if "dns record-sets list" in words:
             rows = [{"name": balancer.STATE_RECORD, "type": "TXT", "rrdatas": self.state_values}]
             return completed(rows if self.state_values else [])
@@ -177,6 +197,17 @@ class ReadTests(ModuleTest):
         with self.assertRaises(balancer.Unreadable):
             balancer.current_mode()
 
+    def test_a_drain_record_of_another_shape_is_never_off(self) -> None:
+        # No list of values (none, or text that would read as no value), an
+        # empty answer, and two rows: each value counts, the last row does
+        # not stand for the others.
+        row = {"name": balancer.STATE_RECORD, "type": "TXT"}
+        for answer in ([dict(row, rrdatas=None)], [dict(row, rrdatas="")], [dict(row)], None,
+                       [dict(row, rrdatas=['"v3;balancer=only"']), dict(row, rrdatas=['"v2"'])]):
+            with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", return_value=answer):
+                balancer.current_mode()
+
     def test_a_read_is_retried_and_then_gives_up_without_quoting_gcloud(self) -> None:
         self.gcloud.fail = {"addresses describe": 2}
         self.assertEqual(balancer.address(), ADDRESS)
@@ -205,10 +236,16 @@ class ReadTests(ModuleTest):
         cases = {
             # Unbounded: three full attempts and both backoffs.
             None: ([15, 15, 15], 48.0, "failed after 3 attempts"),
-            # The second attempt is cut to what is left.
+            # Time enough for all of it.
+            148.0: ([15, 15, 15], 48.0, "failed after 3 attempts"),
+            # The last attempt, with no backoff after it, is cut to what is left.
+            140.0: ([15, 15, 7], 40.0, "reached its deadline after 3 attempts"),
+            # The second is.
             125.0: ([15, 9], 25.0, "reached its deadline after 2 attempts"),
             # The backoff would pass it: no second attempt.
             115.5: ([15], 15.0, "reached its deadline after 1 attempts"),
+            # Nor would a backoff that ends at it be waited out.
+            116.0: ([15], 15.0, "reached its deadline after 1 attempts"),
             # Already passed: no attempt at all.
             100.0: ([], 0.0, "reached its deadline after 0 attempts"),
         }
@@ -229,6 +266,8 @@ class ReadTests(ModuleTest):
                 if deadline is not None:
                     self.assertLessEqual(clock[0], deadline)
                 self.assertIn(said, str(failure.exception))
+                self.assertIs(type(failure.exception),
+                              balancer.DeadlineReached if "deadline" in said else balancer.Unreadable)
         # The groups' read passes its deadline to every read.
         with mock.patch.object(balancer, "gcloud_json", return_value=[]) as read:
             balancer.instances_leaving({"us-east4": "g4", "us-central1": "g1"}, deadline=150.0)
@@ -261,6 +300,16 @@ class ReadTests(ModuleTest):
                 balancer.backends(bad)
         self.assertIsNone(balancer.backends(
             {"backends": [{"group": group_url("us-east4"), "capacityScaler": True}]})[0].capacity)
+        # A capacity is a share from 0 to 1 (both reviewers, round 8): any
+        # other number is none this can read, never one above 0 or 0.
+        for raw in (float("nan"), float("inf"), float("-inf"), -1, -0.5, 1.5, 2, False, 10 ** 400,
+                    json.loads("1e400")):
+            with self.subTest(capacity=raw):
+                self.assertIsNone(balancer.backends(
+                    {"backends": [{"group": group_url("us-east4"), "capacityScaler": raw}]})[0].capacity)
+        for raw, read in ((0, 0.0), (0.0, 0.0), (0.5, 0.5), (1, 1.0)):
+            self.assertEqual(balancer.backends(
+                {"backends": [{"group": group_url("us-east4"), "capacityScaler": raw}]})[0].capacity, read)
 
     def test_the_marker_says_terraform_leaves_the_backends_alone(self) -> None:
         self.assertTrue(balancer.capacity_is_owned_by_the_rollout(service()))
@@ -285,9 +334,8 @@ class ReadTests(ModuleTest):
             })
         read.assert_called_once_with(
             ["compute", "backend-services", "get-health", balancer.BACKEND_SERVICE, "--global"])
-        with mock.patch.object(balancer, "gcloud_json", return_value=None):
-            self.assertEqual(balancer.health(), {})
-        for bad in ({}, [{"backend": "nowhere"}],
+        # An empty answer (gcloud lists none as []) is not "no backend".
+        for bad in (None, {}, [{"backend": "nowhere"}],
                     [{"backend": group_url("us-east4"), "status": {"healthStatus": [{"instance": "x"}]}}],
                     [{"backend": group_url("us-east4"), "status": {"healthStatus": [
                         {"instance": f"{COMPUTE}/zones/z/instances/a"}]}}]):
@@ -340,7 +388,7 @@ class ReadTests(ModuleTest):
     def test_a_listing_that_cannot_be_trusted_is_unreadable(self) -> None:
         digest = "sha256:" + "c" * 64
         outside = {"tags": [self.tag("gcp-release-1", digest)]}
-        runaway = {"tags": [], "nextPageToken": "again"}
+        runaway = {"nextPageToken": "again"}
         for name, run, get in (
             ("no token", completed("", 1), None),
             ("empty token", completed("\n"), None),
@@ -359,10 +407,12 @@ class ReadTests(ModuleTest):
             with self.subTest(name), \
                     mock.patch.object(balancer, "_run", return_value=run), \
                     mock.patch.object(balancer, "_get_json", side_effect=side, return_value=get) as fetch, \
-                    mock.patch.object(balancer, "_sleep"):
+                    mock.patch.object(balancer, "_sleep") as slept:
                 with self.assertRaises(balancer.Unreadable) as raised:
                     balancer.capable_digests()
                 self.assertIn("the capability tags could not be listed", str(raised.exception))
+                # A second's wait before the first retry, two before the second.
+                self.assertEqual(slept.call_args_list, [mock.call(1.0), mock.call(2.0)])
                 if name == "runaway pages":
                     self.assertEqual(fetch.call_count, balancer.READ_ATTEMPTS * balancer.CAPABLE_LISTING_MAX_PAGES)
 
@@ -377,7 +427,6 @@ class ReadTests(ModuleTest):
             {"name": f"{self.TAGS}/gcp-proxy-line-3", "version": f"{package}/versions/{'sha256:' + 'f' * 64}x"},
             {"name": f"{self.TAGS}/gcp-proxy-line-4", "version": f"x{package}/versions/{'sha256:' + '1' * 64}"},
             {"name": f"{self.TAGS}/gcp-proxy-line-5", "version": f"{package}/versions/{'sha256:' + 'A' * 64}"},
-            {"name": f"{self.TAGS}/gcp-proxy-line-6"},
             {"name": f"{self.TAGS}/gcp-proxy-line-7", "version": "sha256:" + "2" * 64},
             # The API's filter ignores case: such a tag is answered, and left out.
             {"name": f"{self.TAGS}/GCP-Proxy-Line-8", "version": f"{package}/versions/{'sha256:' + '3' * 64}"},
@@ -389,7 +438,8 @@ class ReadTests(ModuleTest):
 
     def test_every_page_shares_the_one_deadline(self) -> None:
         clock = iter([100.0])
-        pages = [{"tags": [], "nextPageToken": "a"}, {"tags": [], "nextPageToken": "b"}, {"tags": []}]
+        # The API leaves out a page's tags when it has none.
+        pages = [{"nextPageToken": "a"}, {"nextPageToken": "b"}, {}]
         with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
                 mock.patch.object(balancer, "_get_json", side_effect=pages) as get, \
                 mock.patch.object(balancer, "_monotonic", side_effect=lambda: next(clock)):
@@ -622,8 +672,9 @@ class ListingOverHttpTests(unittest.TestCase):
         )
         began = time.monotonic()
         try:
-            done = subprocess.run([sys.executable, "-I", "-c", child, str(Path(balancer.__file__).parent), self.url],
-                                  capture_output=True, text=True, timeout=10)
+            # -s -P, not -I: a mutation run's watch is on the path it is handed.
+            done = subprocess.run([sys.executable, "-s", "-P", "-c", child, str(Path(balancer.__file__).parent),
+                                   self.url], capture_output=True, text=True, timeout=10)
         except subprocess.TimeoutExpired:
             self.fail("the process was still running 10 s after its listing's 0.3 s deadline")
         self.assertEqual((done.returncode, done.stdout), (0, "timed out\n"), done.stderr)
@@ -657,7 +708,7 @@ class ListingOverHttpTests(unittest.TestCase):
 
     def test_an_answer_over_the_cap_is_refused(self) -> None:
         cap = 64
-        exactly = b'{"tags": []}'.ljust(cap)
+        exactly = b'{}'.ljust(cap)
         with mock.patch.object(balancer, "CAPABLE_LISTING_MAX_BYTES", cap):
             for kind in ("sized", "unsized"):
                 with self.subTest(kind=kind):
@@ -771,7 +822,7 @@ class LeavingTests(unittest.TestCase):
                                           managed("e-3", "ABANDONING"), managed("e-4", "CREATING")],
             "quill-enclave-mig-us": [managed("c-1", "RECREATING", "us-central1-b"),
                                      managed("c-2", "VERIFYING", "us-central1-b")],
-            "quill-enclave-mig-eu": None,  # an empty group answers nothing
+            "quill-enclave-mig-eu": [],  # gcloud lists an empty group as []
         }
         asked: list[list[str]] = []
 
@@ -798,7 +849,11 @@ class LeavingTests(unittest.TestCase):
             self.assertEqual(balancer.instances_leaving({}), set())
 
     def test_an_answer_that_cannot_be_understood_is_never_nothing_leaving(self) -> None:
-        for answer in ({}, "x", [{"currentAction": "DELETING"}], [{"instance": "nowhere", "currentAction": "NONE"}],
+        # An empty answer (exit 0, nothing printed) included (group_members):
+        # it would keep an instance its group is deleting in the membership
+        # records.
+        for answer in (None, {}, "x", [{"currentAction": "DELETING"}],
+                       [{"instance": "nowhere", "currentAction": "NONE"}],
                        [dict(managed("e-1", "DELETING"), currentAction=None)],
                        [dict(managed("e-1", "DELETING"), currentAction="")], [7]):
             with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
@@ -807,6 +862,38 @@ class LeavingTests(unittest.TestCase):
         with self.assertRaises(balancer.Unreadable), mock.patch.object(
                 balancer, "gcloud_json", side_effect=balancer.Unreadable("failed after 3 attempts")):
             balancer.instances_leaving({"us-east4": "quill-enclave-mig-useast4"})
+
+
+class GroupMembersTests(unittest.TestCase):
+    def test_each_instance_with_the_action_its_group_names(self) -> None:
+        listing = [managed("e-1", "DELETING"), managed("e-2", "NONE"), managed("e-3", "ABANDONING"),
+                   managed("e-4", "CREATING"), managed("e-5", "VERIFYING"), managed("e-6", "RECREATING")]
+        with mock.patch.object(balancer, "gcloud_json", return_value=listing) as read:
+            members = balancer.group_members("us-east4", "quill-enclave-mig-useast4")
+        self.assertEqual(members, {"e-1": "DELETING", "e-2": "NONE", "e-3": "ABANDONING",
+                                   "e-4": "CREATING", "e-5": "VERIFYING", "e-6": "RECREATING"})
+        read.assert_called_once_with(["compute", "instance-groups", "managed", "list-instances",
+                                      "quill-enclave-mig-useast4", "--region", "us-east4"], deadline=None)
+        self.assertEqual(balancer.LEAVING_ACTIONS, frozenset({"DELETING", "ABANDONING"}))
+        self.assertEqual(balancer.STAYING_ACTIONS, frozenset({"NONE", "VERIFYING", "REFRESHING"}))
+        self.assertFalse(balancer.LEAVING_ACTIONS & balancer.STAYING_ACTIONS)
+        # gcloud lists an empty group as [].
+        with mock.patch.object(balancer, "gcloud_json", return_value=[]):
+            self.assertEqual(balancer.group_members("us-east4", "quill-enclave-mig-useast4"), {})
+
+    def test_an_answer_that_cannot_be_understood_is_never_an_empty_group(self) -> None:
+        # An empty answer (exit 0, nothing printed) included: it would list
+        # no instance as leaving, and confirm none as gone.
+        for answer in (None, {}, "x", [{"currentAction": "DELETING"}],
+                       [{"instance": "nowhere", "currentAction": "NONE"}],
+                       [dict(managed("e-1", "DELETING"), currentAction=None)],
+                       [dict(managed("e-1", "DELETING"), currentAction="")], [7]):
+            with self.subTest(answer=answer), self.assertRaises(balancer.Unreadable), \
+                    mock.patch.object(balancer, "gcloud_json", return_value=answer):
+                balancer.group_members("us-east4", "quill-enclave-mig-useast4")
+        with self.assertRaises(balancer.Unreadable), mock.patch.object(
+                balancer, "gcloud_json", side_effect=balancer.Unreadable("failed after 3 attempts")):
+            balancer.group_members("us-east4", "quill-enclave-mig-useast4")
 
 
 class ProxyHeaderTests(unittest.TestCase):
@@ -825,11 +912,12 @@ class ProxyHeaderTests(unittest.TestCase):
 
         with mock.patch.object(gate, "check", side_effect=check) as checked, \
                 mock.patch.object(balancer, "gcloud_json", return_value=proxy), \
-                mock.patch.object(balancer, "_sleep"):
+                mock.patch.object(balancer, "_sleep") as slept:
             try:
                 balancer.require_proxies_write_the_line()
             finally:
                 self.calls = checked.call_count
+                self.slept = [call.args[0] for call in slept.call_args_list]
         return []
 
     def test_passes_when_every_proxy_writes_the_line_and_ours_fronts_our_service(self) -> None:
@@ -842,6 +930,8 @@ class ProxyHeaderTests(unittest.TestCase):
         with self.assertRaises(balancer.Refused):
             self.require(self.proxy(), check=gate.Refused("target TCP proxy x does not write the PROXY line"))
         self.assertEqual(self.calls, balancer.READ_ATTEMPTS)
+        # A second's wait before the first retry, two before the second.
+        self.assertEqual(self.slept, [1.0, 2.0])
         # One failed read does not withdraw the balancer.
         self.require(self.proxy(), check=[gate.Refused("could not run gcloud"), ["ok"]])
         self.assertEqual(self.calls, 2)
@@ -855,6 +945,269 @@ class ProxyHeaderTests(unittest.TestCase):
         for proxy in (None, [], {"name": "another"}):
             with self.subTest(proxy=proxy), self.assertRaises(balancer.Unreadable):
                 self.require(proxy)
+
+
+# A key MembershipTests.document leaves out.
+ABSENT = object()
+
+
+class MembershipTests(unittest.TestCase):
+    """What a reconcile pass hands the Route 53 copy: where it is kept, what is
+    written, and every way a file is refused."""
+
+    PUBLISHED = [{"zone": "trustedrouter-com", "record": "api.trustedrouter.com.",
+                  "addresses": ["203.0.113.1", "203.0.113.2"]}]
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.path = self.directory / "membership.json"
+        patch = mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": str(self.path)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def document(self, **changes: object) -> None:
+        document = {"version": 3, "written_at": time.time(), "mode": "mixed", "drained": ["us-east4"],
+                    "published": self.PUBLISHED, "addresses": ["203.0.113.1", "203.0.113.2"], **changes}
+        for key in [key for key, value in changes.items() if value is ABSENT]:
+            del document[key]
+        self.path.write_text(json.dumps(document), encoding="utf-8")
+        self.path.chmod(0o600)
+
+    def test_a_file_one_value_away_from_a_good_one_is_refused(self) -> None:
+        """The value rule (malformed_answers.value_shapes): a record or zone
+        that is blank, an address or a drained region that is blank or
+        listed twice, a record listed twice in either order, and addresses
+        listed but none, are refused, never read. What may be empty is: no
+        drains, nothing published, and a record published empty (a policy
+        name whose backup names are deleted)."""
+        good = {"version": 3, "written_at": time.time(), "mode": "mixed", "drained": ["us-east4", "europe-west4"],
+                "published": [*self.PUBLISHED, {"zone": "quillrouter-com", "record": "api.quillrouter.com.",
+                                                "addresses": ["203.0.113.1"]}],
+                "addresses": ["203.0.113.1", "203.0.113.2"]}
+        self.document(**good)
+        self.assertEqual(len(balancer.read_membership().published), 2)
+        for empty in ({"drained": []}, {"published": []},
+                      {"published": [dict(self.PUBLISHED[0], addresses=[])]}):
+            with self.subTest(may_be_empty=empty):
+                self.document(**dict(good, **empty))
+                balancer.read_membership()
+        for label, answer in value_shapes(good, keys={"published": ("zone", "record")},
+                                          may_be_empty=frozenset({"drained", "published", "published[].addresses"})):
+            with self.subTest(value_rule=label):
+                self.document(**answer)
+                with self.assertRaises(ValueError) as raised:
+                    balancer.read_membership()
+                self.assertNotIsInstance(raised.exception, balancer.MembershipAbsent)
+                self.assertNotIn("203.0.113", str(raised.exception))
+
+    def test_where_it_is_kept(self) -> None:
+        with mock.patch.dict(os.environ, {"QUILL_MEMBERSHIP_FILE": "/somewhere/m.json", "RUNNER_TEMP": "/runner"}):
+            self.assertEqual(balancer.membership_file(), Path("/somewhere/m.json"))
+        # Only where the caller says: a workflow's RUNNER_TEMP is no default,
+        # since a file there would outlive the pass that wrote it.
+        for unset in ({"QUILL_MEMBERSHIP_FILE": "", "RUNNER_TEMP": "/runner"},
+                      {"QUILL_MEMBERSHIP_FILE": " ", "RUNNER_TEMP": ""}):
+            with self.subTest(unset=unset), mock.patch.dict(os.environ, unset):
+                self.assertIsNone(balancer.membership_file())
+                # Nothing is written or removed then, and nothing can be read:
+                # that is a failure, not "nothing handed over".
+                balancer.write_membership(["203.0.113.1"], [], mode="mixed")
+                balancer.clear_membership()
+                with self.assertRaisesRegex(ValueError, "no handover file is configured") as refused:
+                    balancer.read_membership()
+                self.assertNotIsInstance(refused.exception, balancer.MembershipAbsent)
+        self.assertFalse(Path("/runner").exists())
+
+    def test_what_is_written_is_read_back(self) -> None:
+        balancer.write_membership(
+            ["203.0.113.2", "203.0.113.1"], {"us-east4": "rollout:7"}, now=1000.0, mode="only",
+            published={("trustedrouter-com", "api.trustedrouter.com."): ["203.0.113.2", "203.0.113.1"],
+                       ("trustedrouter-com", "api.trusted.trustedrouter.com."): []})
+        self.assertTrue(self.path.is_file(), "the membership is written at its own path")
+        self.assertEqual(json.loads(self.path.read_text()), {
+            "version": 3, "written_at": 1000.0, "mode": "only", "drained": ["us-east4"],
+            "published": [
+                {"zone": "trustedrouter-com", "record": "api.trusted.trustedrouter.com.", "addresses": []},
+                {"zone": "trustedrouter-com", "record": "api.trustedrouter.com.",
+                 "addresses": ["203.0.113.1", "203.0.113.2"]}],
+            "addresses": ["203.0.113.1", "203.0.113.2"]})
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(item.name for item in self.directory.iterdir()), ["membership.json"])
+        read = balancer.read_membership(now=1600.0)
+        self.assertEqual(read.addresses, ["203.0.113.1", "203.0.113.2"])
+        self.assertEqual(read.mode, "only")
+        self.assertEqual(read.drained, frozenset({"us-east4"}))
+        self.assertEqual(read.published_in("trustedrouter-com", "api.trustedrouter.com."),
+                         frozenset({"203.0.113.1", "203.0.113.2"}))
+        self.assertEqual(read.published_in("trustedrouter-com", "api.trusted.trustedrouter.com."), frozenset())
+        # A record the pass did not reconcile, or one of the same name in
+        # another zone, is not one it published anything in.
+        self.assertIsNone(read.published_in("trustedrouter-com", "api.confidential.trustedrouter.com."))
+        self.assertIsNone(read.published_in("quillrouter-com", "api.trustedrouter.com."))
+        # As fresh as allowed both ways: ten minutes old, a minute ahead.
+        balancer.read_membership(now=940.0)
+        # No membership handed over (the setting off): published records still are.
+        balancer.write_membership(None, [], now=1000.0, mode="off", published={("z", "r."): ["203.0.113.9"]})
+        read = balancer.read_membership(now=1000.0)
+        self.assertIsNone(read.addresses)
+        self.assertEqual(read.mode, "off")
+        self.assertEqual(read.published_in("z", "r."), frozenset({"203.0.113.9"}))
+        # A pass runs under one of the settings; anything else is refused,
+        # and nothing is written.
+        for mode in ("on", "", "OFF", None):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "one of the settings"):
+                balancer.write_membership(None, [], now=1200.0, mode=mode)  # type: ignore[arg-type]
+            self.assertEqual(json.loads(self.path.read_text())["written_at"], 1000.0)
+        balancer.clear_membership()
+        self.assertFalse(self.path.exists())
+        balancer.clear_membership()  # nothing there: nothing happens
+
+    def test_nothing_current_is_told_apart_from_a_file_that_cannot_be_used(self) -> None:
+        now = time.time()
+        absent = {
+            "it is not there": (lambda: None, "no reconcile pass in this job handed anything over"),
+            "it is too old": (lambda: self.document(written_at=now - 601), "601 s old"),
+        }
+        for name, (make, reason) in absent.items():
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                make()
+                with self.assertRaisesRegex(balancer.MembershipAbsent, reason):
+                    balancer.read_membership(now=now)
+
+    def test_every_other_file_is_refused(self) -> None:
+        now = time.time()
+        cases = {
+            "it is from the future": (lambda: self.document(written_at=now + 61), "-61 s old"),
+            "it has no time": (lambda: self.document(written_at=None), "has no time"),
+            "its time is a truth value": (lambda: self.document(written_at=True), "has no time"),
+            # json writes and reads NaN and Infinity; NaN passes every age check.
+            "its time is not a number": (lambda: self.document(written_at=float("nan")), "has no time"),
+            "its time is infinitely old": (lambda: self.document(written_at=float("-inf")), "has no time"),
+            "its time is infinitely late": (lambda: self.document(written_at=float("inf")), "has no time"),
+            # An integer no float holds is no time either (round 8).
+            "its time is too large for a float": (lambda: self.document(written_at=10 ** 400), "has no time"),
+            # Version 2 said nothing of the setting the pass ran under.
+            "it is of the version before": (lambda: self.document(version=2), "not of a version this reads"),
+            "it is of an older version": (lambda: self.document(version=1), "not of a version this reads"),
+            "it is of another version": (lambda: self.document(version=4), "not of a version this reads"),
+            # JSON true equals 1 in Python.
+            "its version is a truth value": (lambda: self.document(version=True), "not of a version this reads"),
+            "it has no version": (lambda: self.document(version=None), "not of a version this reads"),
+            "it is not JSON": (lambda: self.path.write_text("{", encoding="utf-8"), "is not JSON"),
+            "it is not an object": (lambda: self.path.write_text("[]", encoding="utf-8"),
+                                    "not of a version this reads"),
+            "its addresses are not a list": (lambda: self.document(addresses="203.0.113.1"), "cannot be understood"),
+            "its addresses are an empty list": (lambda: self.document(addresses=[]), "cannot be understood"),
+            "an address is not text": (lambda: self.document(addresses=["203.0.113.1", 7]), "cannot be understood"),
+            "its drains are not a list": (lambda: self.document(drained=None), "cannot be understood"),
+            # Never taken for `off` (or for a setting that is on): the copy
+            # goes on without the balancer's address only after `off`.
+            "it names no setting": (lambda: self.document(mode=ABSENT), "cannot be understood"),
+            "its setting is none": (lambda: self.document(mode=None), "cannot be understood"),
+            "its setting is not one": (lambda: self.document(mode="on"), "cannot be understood"),
+            "its setting is not text": (lambda: self.document(mode=["off"]), "cannot be understood"),
+            "it has no published records": (lambda: self.document(published=None), "cannot be understood"),
+            "a published record has no zone": (
+                lambda: self.document(published=[{"record": "r.", "addresses": []}]), "cannot be understood"),
+            "a published record has more": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], drained=[])]), "cannot be understood"),
+            "a published address is not text": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], addresses=[7])]), "cannot be understood"),
+            "a published record is not an object": (
+                lambda: self.document(published=["api.trustedrouter.com."]), "cannot be understood"),
+            "a published record is a list of its field names": (
+                lambda: self.document(published=[["zone", "record", "addresses"]]), "cannot be understood"),
+            "a published zone is not text": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], zone=5)]), "cannot be understood"),
+            "a published record name is not text": (
+                lambda: self.document(published=[dict(self.PUBLISHED[0], record=["r."])]), "cannot be understood"),
+            "a record is published twice": (
+                lambda: self.document(published=self.PUBLISHED * 2), "names a record twice"),
+            "others can write it": (lambda: (self.document(), self.path.chmod(0o620)), "no one else can write"),
+            "anyone can write it": (lambda: (self.document(), self.path.chmod(0o602)), "no one else can write"),
+            "it is a directory": (lambda: self.path.mkdir(), "not a plain file"),
+            # Refused before it is opened: a read of a pipe with no writer
+            # would wait for ever.
+            "it is a pipe": (lambda: os.mkfifo(self.path, 0o600), "not a plain file"),
+            "it is larger than a membership can be": (
+                lambda: self.document(addresses=["203.0.113.1"] * 6000), "larger than 65536 bytes"),
+            "it is not text": (lambda: self.path.write_bytes(b"\xff\xfe"), "could not be read"),
+        }
+        for name, (make, reason) in cases.items():
+            with self.subTest(name):
+                if self.path.is_dir() and not self.path.is_symlink():
+                    self.path.rmdir()
+                else:
+                    self.path.unlink(missing_ok=True)
+                make()
+                with self.assertRaisesRegex(ValueError, reason) as refused:
+                    balancer.read_membership(now=now)
+                # Something is wrong: never "nothing handed over".
+                self.assertNotIsInstance(refused.exception, balancer.MembershipAbsent)
+                # It says why, never what the file holds.
+                self.assertNotIn("203.0.113", str(refused.exception))
+
+    def test_a_write_leaves_nothing_behind_and_follows_no_name_left_for_it(self) -> None:
+        # A write that fails part way leaves no temporary file, and the old
+        # membership, if any, stands as it was.
+        self.document()
+        before = self.path.read_bytes()
+        for failing in ("json.dump", "os.replace"):
+            with self.subTest(failing=failing):
+                target = balancer.json if failing == "json.dump" else balancer.os
+                with mock.patch.object(target, failing.split(".")[1], side_effect=OSError(28, "no space")), \
+                        self.assertRaises(OSError):
+                    balancer.write_membership(["203.0.113.9"], [], mode="mixed")
+                self.assertEqual(sorted(item.name for item in self.directory.iterdir()), ["membership.json"])
+                self.assertEqual(self.path.read_bytes(), before)
+        # The temporary file is a new one of its own, made exclusively: a
+        # link someone left under the name the old code used is not
+        # followed, and its target is untouched.
+        target = self.directory / "elsewhere"
+        target.write_text("untouched", encoding="utf-8")
+        (self.directory / f"membership.json.{os.getpid()}.tmp").symlink_to(target)
+        balancer.write_membership(["203.0.113.1", "203.0.113.2"], [], mode="mixed")
+        self.assertEqual(target.read_text(encoding="utf-8"), "untouched")
+        self.assertEqual(balancer.read_membership().addresses, ["203.0.113.1", "203.0.113.2"])
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_link_or_a_file_of_another_user_is_refused_before_a_byte_is_read(self) -> None:
+        self.document()
+        target = self.directory / "elsewhere.json"
+        self.path.rename(target)
+        self.path.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "is a link"):
+            balancer.read_membership()
+        self.path.unlink()
+        target.rename(self.path)
+        balancer.read_membership()
+        opened: list[str] = []
+        real_fdopen = balancer.os.fdopen
+
+        def fdopen(*args: object, **kwargs: object):
+            handle = real_fdopen(*args, **kwargs)
+            read = handle.read
+
+            def reading(*a: object) -> bytes:
+                opened.append("read")
+                return read(*a)
+
+            handle.read = reading  # type: ignore[method-assign]
+            return handle
+
+        for name, patch in (("another user", mock.patch.object(balancer.os, "getuid", return_value=os.getuid() + 1)),
+                            ("others can write it", contextlib.nullcontext())):
+            with self.subTest(name):
+                if name == "others can write it":
+                    self.path.chmod(0o622)
+                opened.clear()
+                with patch, mock.patch.object(balancer.os, "fdopen", side_effect=fdopen), \
+                        self.assertRaisesRegex(ValueError, "not a plain file of this user's"):
+                    balancer.read_membership()
+                self.assertEqual(opened, [])
 
 
 class CapacityTests(ModuleTest):
@@ -886,6 +1239,8 @@ class CapacityTests(ModuleTest):
         self.gcloud.conflicts = 2
         self.assertEqual(balancer.set_capacity("us-east4", 0), "changed")
         self.assertEqual(len(self.gcloud.mutations()), 3)
+        # A change waits twice a read's backoff: two seconds, then four.
+        self.assertEqual(balancer._sleep.call_args_list, [mock.call(2.0), mock.call(4.0)])
 
     def test_a_change_that_does_not_read_back_is_a_failure(self) -> None:
         self.gcloud.update_takes_effect = False
@@ -915,10 +1270,77 @@ class PrerollTests(ModuleTest):
             code = balancer.main(["preroll", region])
         return code, err.getvalue()
 
-    def test_with_the_setting_off_it_reads_the_setting_and_nothing_else(self) -> None:
+    def test_with_the_setting_off_it_reads_the_setting_and_the_canonical_records_and_nothing_else(self) -> None:
+        self.gcloud.a_records = {"api.trustedrouter.com.": {"rrdatas": ["203.0.113.1", "203.0.113.2"]}}
         self.assertEqual(self.run_preroll(), (0, ""))
-        self.assertEqual(len(self.gcloud.commands), 1)
-        self.assertIn("record-sets", self.gcloud.commands[0])
+        tail = ["--project", "quill-cloud-proxy", "--format=json"]
+        self.assertEqual(self.gcloud.commands, [
+            ["gcloud", "dns", "record-sets", "list", "--zone", "trustedrouter-com", "--name",
+             balancer.STATE_RECORD, "--type", "TXT", *tail],
+            ["gcloud", "compute", "addresses", "describe", balancer.ADDRESS, "--global", *tail],
+            ["gcloud", "dns", "record-sets", "list", "--zone", "trustedrouter-com", "--name",
+             "api.trustedrouter.com.", "--type", "A", *tail],
+            ["gcloud", "dns", "record-sets", "list", "--zone", "quillrouter-com", "--name",
+             "api.quillrouter.com.", "--type", "A", *tail],
+            ["gcloud", "dns", "record-sets", "list", "--zone", "exchange-nytokenexchange-com", "--name",
+             "api.nytokenexchange.com.", "--type", "A", *tail],
+        ])
+
+    def test_with_the_setting_off_a_record_that_still_holds_the_address_needs_capacity_0(self) -> None:
+        # The way back is not finished: callers still reach the balancer.
+        for name, record in (("api.trustedrouter.com.", {"rrdatas": [ADDRESS]}),
+                             ("api.quillrouter.com.", {"rrdatas": ["203.0.113.1", ADDRESS]}),
+                             # The plain NYTE name takes it under `mixed` and `only` too.
+                             ("api.nytokenexchange.com.", {"rrdatas": [ADDRESS]}),
+                             ("api.trustedrouter.com.", {"routingPolicy": {"geo": {"items": [
+                                 {"location": "us-east4", "rrdatas": [ADDRESS]}]}}}),
+                             # A GEO item's health-checked targets are addresses too.
+                             ("api.trustedrouter.com.", {"routingPolicy": {"geo": {"items": [
+                                 {"location": "us-east4",
+                                  "healthCheckedTargets": {"externalEndpoints": [ADDRESS]}}]}}})):
+            with self.subTest(name=name, record=record):
+                self.gcloud.a_records = {name: record}
+                self.gcloud.capacities["us-east4"] = 1.0
+                code, message = self.run_preroll()
+                self.assertEqual(code, 1)
+                self.assertIn(f"the balancer is published (off, but {name} still hold its address)", message)
+                self.assertNotIn(ADDRESS, message)
+                self.gcloud.capacities["us-east4"] = 0.0
+                self.assertEqual(self.run_preroll(), (0, ""))
+        # Unknown is not "out of every record".
+        self.gcloud.capacities["us-east4"] = 1.0
+        for failing in ("addresses describe", "--type A"):
+            with self.subTest(failing=failing):
+                self.gcloud.fail = {failing: 99}
+                self.assertEqual(self.run_preroll()[0], 1)
+        self.gcloud.fail = {}
+        with self.subTest("an answer that is not a list"):
+            self.gcloud.a_list_answer = {"name": "api.trustedrouter.com.", "rrdatas": [ADDRESS]}
+            code, message = self.run_preroll()
+            self.assertEqual(code, 1)
+            self.assertIn("could not be read: the answer is not a list of record sets", message)
+        self.gcloud.a_list_answer = None
+        # An empty answer is not an absent record, and a record that cannot
+        # be understood is not one without the address.
+        for answer, reason in ((None, "not a list of record sets"),
+                               ([{"name": "api.trustedrouter.com.", "type": "A", "rrdatas": None}],
+                                "has no list of values"),
+                               ([{"name": "api.trustedrouter.com.", "type": "A",
+                                  "routingPolicy": {"wrr": {}}}], "unsupported DNS routing policy")):
+            with self.subTest(answer=answer), mock.patch.object(balancer, "gcloud_json", return_value=answer), \
+                    self.assertRaisesRegex(balancer.Unreadable, reason) as raised:
+                balancer.records_holding(ADDRESS)
+            self.assertNotIn(ADDRESS, str(raised.exception))
+        # Through the real reader: gcloud's empty answer and one that is
+        # not a list are a record that cannot be read, never an absent one.
+        for stdout in ("", "  \n", "{}", '{"error": 1}', "null"):
+            with self.subTest(stdout=stdout), \
+                    mock.patch.object(balancer, "_run", return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=stdout, stderr="")), mock.patch.object(balancer, "_sleep"), \
+                    self.assertRaisesRegex(balancer.Unreadable, "could not be read|empty|not JSON") as raised:
+                balancer.records_holding(ADDRESS)
+            self.assertNotIn(ADDRESS, str(raised.exception))
+        self.assertEqual(self.gcloud.mutations(), [])
 
     def test_a_published_balancer_needs_the_region_at_capacity_0(self) -> None:
         self.gcloud.state_values = ['"v3;balancer=mixed"']
@@ -1141,7 +1563,7 @@ class TagScriptTests(unittest.TestCase):
             result = subprocess.run(
                 ["/bin/bash", str(ROOT / "tools/tag-proxy-line-image.sh"),
                  *(arguments or [REPOSITORY, DIGEST, "abc1234"])],
-                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "COMMAND_LOG": str(log),
+                env={**WATCH, "PATH": f"{bin_dir}:/usr/bin:/bin", "COMMAND_LOG": str(log),
                      "TMPDIR": tempfile.gettempdir(),
                      "TAGS": json.dumps({"Tags": tags if tags is not None else ["gcp-release-abc1234"]}),
                      **environment},
@@ -1210,6 +1632,434 @@ class TagScriptTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", build)
         self.assertIn('      - "tools/tag-proxy-line-image.sh"\n', workflow)
         self.assertEqual(len(balancer.FLOOR_COMMIT), 40)
+
+
+class StrictReaderTests(unittest.TestCase):
+    """Every reader of this module, fed every answer that says nothing
+    (malformed_answers) through its real command runner (gcloud_json over
+    _run): each raises Unreadable (or Refused), and each guard on top of it
+    refuses: no roll into a region the balancer may still serve, no
+    capacity reported set that did not read back. Nothing raised or printed
+    says what the answer held. Only a well-formed empty listing is an absent
+    record, and a well-formed answer still reads."""
+
+    STATE, CANONICAL = balancer.STATE_RECORD, balancer.CANONICAL_RECORDS[0][1]
+
+    def setUp(self) -> None:
+        patch = mock.patch.object(balancer, "_sleep")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_read_that_fails_by_itself_near_a_deadline_is_not_one_the_deadline_cut(self) -> None:
+        # Every attempt gets less than its own timeout, and none is cut: the
+        # command does not start.
+        with mock.patch.object(balancer, "_monotonic", return_value=1000.0), \
+                mock.patch.object(balancer, "_run", side_effect=FileNotFoundError("gcloud")) as run, \
+                self.assertRaises(balancer.Unreadable) as raised:
+            balancer.gcloud_json(["compute", "addresses", "describe"], deadline=1009.0)
+        self.assertEqual([call.args[1] for call in run.call_args_list], [9.0] * 3)
+        self.assertIs(type(raised.exception), balancer.Unreadable)
+
+    def test_the_last_attempt_alone_says_whether_the_deadline_cut_the_read_short(self) -> None:
+        # An attempt that the deadline cut short, then two that failed by
+        # themselves, on a clock that does not move: the read failed. In any
+        # other order the last attempt is the one cut short, or none is.
+        cut = subprocess.TimeoutExpired(["gcloud"], 9.0)
+        failed = subprocess.CompletedProcess(["gcloud"], 1, "", "")
+        missing = FileNotFoundError("gcloud")
+        for attempts, kind, said in (
+            ((cut, failed, failed), balancer.Unreadable, "failed after 3 attempts (exit status 1)"),
+            ((cut, cut, failed), balancer.Unreadable, "failed after 3 attempts (exit status 1)"),
+            ((failed, cut, missing), balancer.Unreadable, "failed after 3 attempts (FileNotFoundError)"),
+            ((failed, failed, cut), balancer.DeadlineReached, "reached its deadline after 3 attempts (TimeoutExpired)"),
+            ((cut, failed, cut), balancer.DeadlineReached, "reached its deadline after 3 attempts (TimeoutExpired)"),
+        ):
+            with self.subTest(attempts=attempts), \
+                    mock.patch.object(balancer, "_monotonic", return_value=1000.0), \
+                    mock.patch.object(balancer, "_run", side_effect=attempts):
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.gcloud_json(["compute", "addresses", "describe"], deadline=1009.0)
+                self.assertIs(type(raised.exception), kind)
+                self.assertEqual(str(raised.exception), f"gcloud compute addresses describe {said}")
+
+    def read(self, answer_for: Callable[[list[str]], str], call: Callable[[], object]) -> tuple[object, str]:
+        """call(), with gcloud printing `answer_for(command)`: what it
+        returned or raised, and what it printed."""
+        printed = io.StringIO()
+        with mock.patch.object(balancer, "_run", side_effect=lambda command, timeout: completed(answer_for(command))), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                outcome: object = call()
+            except Exception as exc:  # noqa: BLE001 - the outcome under test
+                outcome = exc
+        return outcome, printed.getvalue()
+
+    def assert_unreadable(self, outcome: object, printed: str,
+                          kinds: tuple[type, ...] = (balancer.Unreadable,)) -> None:
+        self.assertIsInstance(outcome, kinds)
+        assert isinstance(outcome, BaseException)
+        shown = "".join(traceback.format_exception(type(outcome), outcome, outcome.__traceback__))
+        self.assertFalse(leaks(shown + printed), shown + printed)
+
+    @staticmethod
+    def production(state: str = "[]", canonical: str = "[]", address: str | None = None,
+                   backend: str | None = None) -> Callable[[list[str]], str]:
+        """gcloud's answers: the drain record, the canonical record (the
+        others are absent), the address resource and the backend service."""
+        address = json.dumps({"name": balancer.ADDRESS, "address": ADDRESS}) if address is None else address
+        backend = json.dumps(service()) if backend is None else backend
+
+        def answer(command: list[str]) -> str:
+            if "record-sets" in command:
+                name = command[command.index("--name") + 1]
+                return {StrictReaderTests.STATE: state, StrictReaderTests.CANONICAL: canonical}.get(name, "[]")
+            if "addresses" in command:
+                return address
+            if "backend-services" in command:
+                return backend
+            raise AssertionError(f"unexpected command: {command}")
+        return answer
+
+    def test_an_empty_answer_is_a_read_that_failed_and_is_tried_again(self) -> None:
+        answers = iter(["", " \n", "[]"])
+        self.assertEqual(self.read(lambda command: next(answers), lambda: balancer.gcloud_json(["x"]))[0], [])
+        for label, answer in NOTHING:
+            with self.subTest(answer=label):
+                calls: list[list[str]] = []
+                outcome, printed = self.read(lambda command: calls.append(command) or answer,
+                                             lambda: balancer.gcloud_json(["dns", "record-sets", "list"]))
+                self.assert_unreadable(outcome, printed)
+                self.assertEqual(len(calls), balancer.READ_ATTEMPTS)
+
+    def test_a_setting_that_says_nothing_is_not_off(self) -> None:
+        for label, answer in (*cloud_dns_listings(self.STATE, "TXT", '"v2"'), *drain_payloads(self.STATE)):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(self.production(state=answer), balancer.current_mode))
+        for label, answer in cloud_dns_absent(self.STATE, "TXT", '"v3;balancer=only"'):
+            with self.subTest(absent=label):
+                self.assertEqual(self.read(self.production(state=answer), balancer.current_mode)[0], "off")
+        mixed = json.dumps([{"name": self.STATE, "type": "TXT", "rrdatas": ['"v3;balancer=mixed"']}])
+        self.assertEqual(self.read(self.production(state=mixed), balancer.current_mode)[0], "mixed")
+
+    def test_a_canonical_record_that_says_nothing_is_not_one_without_the_balancer(self) -> None:
+        for label, answer in cloud_dns_listings(self.CANONICAL, "A", "203.0.113.5"):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(self.production(canonical=answer),
+                                                  lambda: balancer.records_holding(ADDRESS)))
+        for label, answer in cloud_dns_absent(self.CANONICAL, "A", ADDRESS):
+            with self.subTest(absent=label):
+                self.assertEqual(self.read(self.production(canonical=answer),
+                                           lambda: balancer.records_holding(ADDRESS))[0], [])
+        holding = json.dumps([{"name": self.CANONICAL, "type": "A", "rrdatas": ["203.0.113.5", ADDRESS]}])
+        self.assertEqual(self.read(self.production(canonical=holding),
+                                   lambda: balancer.records_holding(ADDRESS))[0], [self.CANONICAL])
+
+    def test_the_roll_guard_refuses_whatever_says_nothing(self) -> None:
+        off = json.dumps([{"name": self.STATE, "type": "TXT", "rrdatas": ['"v2"']}])
+        mixed = json.dumps([{"name": self.STATE, "type": "TXT", "rrdatas": ['"v3;balancer=mixed"']}])
+        holding = json.dumps([{"name": self.CANONICAL, "type": "A", "rrdatas": [ADDRESS]}])
+        drained = json.dumps(service({"us-east4": 0.0}))
+        cases: list[tuple[str, Callable[[list[str]], str]]] = []
+        cases += [(f"the setting: {label}", self.production(state=answer, backend=drained))
+                  for label, answer in cloud_dns_listings(self.STATE, "TXT", '"v2"')]
+        cases += [(f"off, the canonical record: {label}", self.production(state=off, canonical=answer))
+                  for label, answer in cloud_dns_listings(self.CANONICAL, "A", "203.0.113.5")]
+        cases += [(f"off, the address: {label}", self.production(state=off, address=answer))
+                  for label, answer in (*NOT_AN_OBJECT, ("no address", json.dumps({"name": balancer.ADDRESS})),
+                                        ("an address that is not text", json.dumps({"address": [SENTINEL]})),
+                                        ("an address that is not one", json.dumps({"address": SENTINEL + ".1"})))]
+        backend_shapes = [*NOT_AN_OBJECT, ("no name", json.dumps({"backends": []})),
+                          ("backends that are not a list", json.dumps(service(backends=SENTINEL))),
+                          ("backends null", json.dumps(service(backends=None))),
+                          ("backends a number", json.dumps(service(backends=5))),
+                          ("a backend that is not an object", json.dumps(service(backends=[SENTINEL]))),
+                          ("a backend without a group", json.dumps(service(backends=[{"capacityScaler": 0}]))),
+                          ("a group that is not text", json.dumps(service(backends=[{"group": 5}])))]
+        for label, answer in backend_shapes:
+            cases.append((f"mixed, the backend service: {label}", self.production(state=mixed, backend=answer)))
+            cases.append((f"off and held, the backend service: {label}",
+                          self.production(state=off, canonical=holding, backend=answer)))
+        # The value rule: a backend service and an address one value away
+        # from well-formed ones (a blank name or group, no backends listed,
+        # a region listed twice, a blank address) refuse the roll.
+        served = service({"us-central1": 1.0, "us-east4": 0.0, "europe-west4": 1.0})
+        for label, answer in value_shapes(served, keys={"backends": ("group",)},
+                                          unread=frozenset({"description", "backends[].balancingMode"})):
+            cases.append((f"mixed, the backend service, the value rule: {label}",
+                          self.production(state=mixed, backend=json.dumps(answer))))
+        for label, answer in value_shapes({"name": balancer.ADDRESS, "address": ADDRESS},
+                                          unread=frozenset({"name"})):
+            cases.append((f"off, the address, the value rule: {label}",
+                          self.production(state=off, address=json.dumps(answer))))
+        # A capacity that is not a number is unknown: neither drained nor serving.
+        for label, capacity in (("text", "0"), ("true", True), ("false", False), ("null", None),
+                                ("missing", "missing")):
+            backend = {"group": group_url("us-east4")}
+            if capacity != "missing":
+                backend["capacityScaler"] = capacity
+            cases.append((f"mixed, a capacity that is {label}",
+                          self.production(state=mixed, backend=json.dumps(service(backends=[backend])))))
+        for label, answer_for in cases:
+            with self.subTest(case=label):
+                code, printed = self.read(answer_for, lambda: balancer.preroll("us-east4"))
+                self.assertEqual(code, 1, printed)
+                self.assertFalse(leaks(printed) or ADDRESS in printed, printed)
+        # Positive controls: under off with no record holding the address it
+        # rolls without reading the backends; drained, it rolls; a region
+        # that is no backend (a service that lists none) is not served.
+        for label, answer_for in (
+                ("off, held by no record", self.production(state=off, backend="not read")),
+                ("absent setting, held by no record", self.production(backend="not read")),
+                ("mixed, drained", self.production(state=mixed, backend=drained)),
+                ("mixed, drained among others", self.production(state=mixed, backend=json.dumps(served))),
+                ("off and held, drained", self.production(state=off, canonical=holding, backend=drained)),
+                ("mixed, no backends", self.production(state=mixed, backend=json.dumps(
+                    {"name": balancer.BACKEND_SERVICE})))):
+            with self.subTest(well_formed=label):
+                self.assertEqual(self.read(answer_for, lambda: balancer.preroll("us-east4")), (0, ""))
+
+    def test_a_health_listing_that_says_nothing_is_not_an_empty_one(self) -> None:
+        instance = f"{COMPUTE}/zones/us-east4-a/instances/e-1"
+
+        def entry(**fields: object) -> dict[str, object]:
+            return {"backend": group_url("us-east4"),
+                    "status": {"healthStatus": [{"instance": instance, "healthState": "HEALTHY"}]}, **fields}
+
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("[null]", "[null]"), ("[1]", "[1]"),
+                  ("[{}]", "[{}]")]
+        shapes += [(label, json.dumps([value])) for label, value in (
+            ("a backend that is not text", entry(backend=5)),
+            ("no status", {"backend": group_url("us-east4")}),
+            ("a status that is not an object", entry(status=SENTINEL)),
+            ("health that is not a list", entry(status={"healthStatus": SENTINEL})),
+            ("health of [1]", entry(status={"healthStatus": [1]})),
+            ("health of [{}]", entry(status={"healthStatus": [{}]})),
+            ("an instance that is not text", entry(status={"healthStatus": [{"instance": 5, "healthState": "HEALTHY"}]})),
+            ("a state that is not text", entry(status={"healthStatus": [{"instance": instance, "healthState": 5}]})),
+        )]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer, balancer.health))
+        # Positive controls: a group with no instances lists no healthStatus.
+        self.assertEqual(self.read(lambda command: json.dumps([entry(status={"kind": "health"})]), balancer.health)[0],
+                         {"us-east4": []})
+        self.assertEqual(self.read(lambda command: json.dumps([entry()]), balancer.health)[0],
+                         {"us-east4": [("e-1", "HEALTHY")]})
+        self.assertEqual(self.read(lambda command: "[]", balancer.health)[0], {})
+        # The value rule (malformed_answers.value_shapes): every listing one
+        # value away from a well-formed one is unreadable. A blank state (the
+        # round 7 reviewers' repro) is not one the balancer judges unhealthy;
+        # a region or an instance listed twice is not one listing of it; a
+        # healthStatus that is listed is never empty (the API leaves it out).
+        def member(name: str, zone: str, state: str) -> dict[str, str]:
+            return {"instance": f"{COMPUTE}/zones/{zone}/instances/{name}", "healthState": state}
+
+        good = [entry(status={"healthStatus": [member("e-1", "us-east4-a", "HEALTHY"),
+                                               member("e-2", "us-east4-b", "UNHEALTHY")]}),
+                {"backend": group_url("europe-west4"),
+                 "status": {"healthStatus": [member("e-3", "europe-west4-a", "HEALTHY")]}}]
+        self.assertEqual(self.read(lambda command: json.dumps(good), balancer.health)[0],
+                         {"us-east4": [("e-1", "HEALTHY"), ("e-2", "UNHEALTHY")],
+                          "europe-west4": [("e-3", "HEALTHY")]})
+        for label, answer in value_shapes(good, keys={"": ("backend",), "[].status.healthStatus": ("instance",)},
+                                          enums={"[].status.healthStatus[].healthState": balancer.HEALTH_STATES},
+                                          may_be_empty=frozenset({""})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer), balancer.health))
+
+    def test_a_health_check_that_says_nothing_cannot_be_the_readiness_answer(self) -> None:
+        backend = service(healthChecks=[HEALTH_CHECK_URL])
+        for label, answer in (*NOT_AN_OBJECT, ("no name", json.dumps({"type": "HTTP"}))):
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer,
+                                                  lambda: balancer.health_check_requires_readiness(backend)))
+        # The backend service's own list of health checks.
+        for label, checks in (("missing", None), ("text", HEALTH_CHECK_URL), ("an object", {"0": HEALTH_CHECK_URL}),
+                              ("[null]", [None]), ("[5]", [5]), ("two", [HEALTH_CHECK_URL, HEALTH_CHECK_URL])):
+            with self.subTest(health_checks=label):
+                named = service() if checks is None else service(healthChecks=checks)
+                self.assert_unreadable(*self.read(lambda command: json.dumps(health_check()),
+                                                  lambda: balancer.health_check_requires_readiness(named)))
+        # An HTTP check whose HTTP settings cannot be read is not the
+        # readiness answer.
+        for label, http in (("missing", "missing"), ("null", None), ("text", SENTINEL), ("a list", [SENTINEL])):
+            check = {key: value for key, value in health_check().items() if key != "httpHealthCheck"}
+            if http != "missing":
+                check["httpHealthCheck"] = http
+            with self.subTest(http=label):
+                self.assertIs(self.read(lambda command: json.dumps(check),
+                                        lambda: balancer.health_check_requires_readiness(backend))[0], False)
+        # Positive controls: the API leaves out a field at its default.
+        for check in (health_check(), health_check(portSpecification=None, proxyHeader=None)):
+            self.assertIs(self.read(lambda command: json.dumps(check),
+                                    lambda: balancer.health_check_requires_readiness(backend))[0], True)
+        # The value rule: a check one value away from the readiness answer
+        # is unreadable or is not the readiness answer (False, a refusal),
+        # and so is a service whose list of checks is.
+        for label, answer in value_shapes(health_check(), enums={
+                "type": frozenset({"HTTP", "HTTPS", "HTTP2", "TCP", "SSL", "GRPC"}),
+                "httpHealthCheck.proxyHeader": frozenset({"NONE", "PROXY_V1"})}):
+            with self.subTest(value_rule=label):
+                outcome, printed = self.read(lambda command: json.dumps(answer),
+                                             lambda: balancer.health_check_requires_readiness(backend))
+                if outcome is not False:
+                    self.assert_unreadable(outcome, printed)
+        for label, named in value_shapes(backend, keys={}, unread=frozenset({"name", "description", "backends"})):
+            with self.subTest(value_rule_of_the_service=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(health_check()),
+                                                  lambda: balancer.health_check_requires_readiness(named)))
+
+    def test_a_group_listing_that_says_nothing_is_not_an_empty_group(self) -> None:
+        shapes = [*NOTHING, ("null", "null"), ("an object", "{}"), ("[null]", "[null]"), ("[1]", "[1]"),
+                  ("[{}]", "[{}]"), ("no action", json.dumps([dict(managed("e-1", "NONE"), currentAction=None)])),
+                  ("an empty action", json.dumps([dict(managed("e-1", "NONE"), currentAction="")])),
+                  ("an action that is a number", json.dumps([dict(managed("e-1", "NONE"), currentAction=5)])),
+                  ("an action that is a list", json.dumps([dict(managed("e-1", "NONE"), currentAction=["NONE"])])),
+                  ("an instance that is not text", json.dumps([dict(managed("e-1", "NONE"), instance=5)]))]
+        for label, answer in shapes:
+            with self.subTest(answer=label):
+                self.assert_unreadable(*self.read(lambda command: answer,
+                                                  lambda: balancer.group_members("us-east4", GROUPS["us-east4"])))
+        self.assertEqual(self.read(lambda command: "[]",
+                                   lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0], {})
+        self.assertEqual(self.read(lambda command: json.dumps([managed("e-1", "NONE")]),
+                                   lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0], {"e-1": "NONE"})
+        # The value rule: every listing one value away from a well-formed
+        # one is unreadable. An instance listed deleting and then not (the
+        # round 7 reviewers' repro), or the other way round, is not one
+        # instance under one action; an action the API does not name is not
+        # one whose meaning is known.
+        good = [managed("e-1", "NONE"), managed("e-2", "DELETING")]
+        self.assertEqual(self.read(lambda command: json.dumps(good),
+                                   lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0],
+                         {"e-1": "NONE", "e-2": "DELETING"})
+        for label, answer in value_shapes(good, keys={"": ("instance",)},
+                                          enums={"[].currentAction": balancer.KNOWN_ACTIONS},
+                                          may_be_empty=frozenset({""}),
+                                          unread=frozenset({"[].instanceStatus", "[].name", "[].version"})):
+            with self.subTest(value_rule=label):
+                self.assert_unreadable(*self.read(lambda command: json.dumps(answer),
+                                                  lambda: balancer.group_members("us-east4", GROUPS["us-east4"])))
+        # Every action the API names is read as it is.
+        for action in sorted(balancer.KNOWN_ACTIONS):
+            with self.subTest(known=action):
+                self.assertEqual(self.read(lambda command: json.dumps([managed("e-1", action)]),
+                                           lambda: balancer.group_members("us-east4", GROUPS["us-east4"]))[0],
+                                 {"e-1": action})
+
+    def test_a_target_proxy_that_says_nothing_does_not_write_the_line(self) -> None:
+        import check_gcp_balancer_proxy_header as gate
+
+        proxy = {"name": balancer.TARGET_PROXY, "proxyHeader": "PROXY_V1",
+                 "service": f"{COMPUTE}/global/backendServices/{balancer.BACKEND_SERVICE}"}
+        with mock.patch.object(gate, "check"):
+            for label, answer in (*NOT_AN_OBJECT, ("no name", json.dumps({"proxyHeader": "PROXY_V1"})),
+                                  ("a header that is not text", json.dumps(dict(proxy, proxyHeader=[1]))),
+                                  ("a service that is not text", json.dumps(dict(proxy, service=5)))):
+                with self.subTest(answer=label):
+                    self.assert_unreadable(*self.read(lambda command: answer, balancer.require_proxies_write_the_line),
+                                           kinds=(balancer.Unreadable, balancer.Refused))
+            self.assertIsNone(self.read(lambda command: json.dumps(proxy), balancer.require_proxies_write_the_line)[0])
+            # The value rule: a proxy one value away from ours, a header the
+            # API does not name among them, is unreadable or refused.
+            for label, answer in value_shapes(proxy, enums={"proxyHeader": frozenset({"NONE", "PROXY_V1"})}):
+                with self.subTest(value_rule=label):
+                    self.assert_unreadable(*self.read(lambda command: json.dumps(answer),
+                                                      balancer.require_proxies_write_the_line),
+                                           kinds=(balancer.Unreadable, balancer.Refused))
+
+    def test_a_tag_listing_that_says_nothing_names_no_capable_image(self) -> None:
+        tags = ReadTests.TAGS
+        digest = "sha256:" + "d" * 64
+        good = {"name": f"{tags}/gcp-proxy-line-1", "version": f"{tags[:-5]}/versions/{digest}"}
+        for label, answer in (("null", None), ("a list", []), ("a string", SENTINEL), ("a number", 5),
+                              ("tags that are not a list", {"tags": SENTINEL}), ("tags of [1]", {"tags": [1]}),
+                              ("tags null", {"tags": None}), ("tags an empty object", {"tags": {}}),
+                              ("tags an empty string", {"tags": ""}),
+                              ("tags of [{}]", {"tags": [{}]}),
+                              ("a tag without a version", {"tags": [{"name": good["name"]}]}),
+                              ("a version that is not text", {"tags": [dict(good, version=[SENTINEL])]}),
+                              ("a name that is not text", {"tags": [dict(good, name=5)]}),
+                              ("a page token that is not text", {"tags": [good], "nextPageToken": 5})):
+            with self.subTest(answer=label), mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", return_value=answer) as fetched:
+                with self.assertRaises(balancer.Unreadable) as raised:
+                    balancer.capable_digests()
+                self.assertFalse(leaks(str(raised.exception)))
+                # Each attempt stops at the page it cannot read: a page token
+                # that is not text is not followed.
+                self.assertEqual(fetched.call_count, balancer.READ_ATTEMPTS)
+        # An access token that is empty or blank is a read that failed too
+        # (_access_token, swept as text).
+        for token in ("", " \n"):
+            with self.subTest(token=token), mock.patch.object(balancer, "_run", return_value=completed(token)), \
+                    mock.patch.object(balancer, "_get_json", return_value={"tags": [good]}) as fetched, \
+                    self.assertRaises(balancer.Unreadable):
+                balancer.capable_digests()
+            fetched.assert_not_called()
+        # Positive controls: a page with no tags lists none.
+        for answer, expected in (({}, set()), ({"tags": [good]}, {digest})):
+            with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", return_value=answer):
+                self.assertEqual(balancer.capable_digests(), expected)
+        # The value rule: a page one value away from a well-formed one (a
+        # blank name or version, tags listed but none, a tag listed twice in
+        # either order) is unreadable, never a page of fewer tags.
+        other = {"name": f"{tags}/gcp-proxy-line-2", "version": f"{tags[:-5]}/versions/sha256:{'e' * 64}"}
+        page = {"tags": [good, other]}
+        shapes = [(label, answer) for label, answer in value_shapes(page, keys={"tags": ("name",)})]
+        # A tag listed on one page and again on the next is listed twice too.
+        shapes.append(("a tag on two pages", [{"tags": [good], "nextPageToken": "next"}, {"tags": [good]}]))
+        # The last page names no next one (None, or the API's default "");
+        # a page token that is anything else and not text, or is blank, is
+        # not taken for the last page (the round 7 nit), and not followed.
+        shapes += [(f"a page token {token!r}", {"tags": [good], "nextPageToken": token})
+                   for token in (0, False, [], {}, " \t", 5)]
+        for label, answer in shapes:
+            pages = answer if isinstance(answer, list) else [answer]
+            with self.subTest(value_rule=label), mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", side_effect=pages * balancer.READ_ATTEMPTS), \
+                    self.assertRaises(balancer.Unreadable) as raised:
+                balancer.capable_digests()
+            self.assertFalse(leaks(str(raised.exception)))
+        for token in (None, ""):
+            with mock.patch.object(balancer, "_run", return_value=completed("t\n")), \
+                    mock.patch.object(balancer, "_get_json", return_value={"tags": [good, other], "nextPageToken": token}):
+                self.assertEqual(balancer.capable_digests(), {digest, "sha256:" + "e" * 64})
+
+    def test_a_capacity_that_reads_back_as_nothing_is_not_set(self) -> None:
+        for label, answer in (*NOT_AN_OBJECT, ("no name", json.dumps({"backends": []})),
+                              ("backends that are not a list", json.dumps(service(backends=SENTINEL))),
+                              ("a capacity that is not a number",
+                               json.dumps(service(backends=[{"group": group_url("us-east4"), "capacityScaler": "0"}])))):
+            describes = iter([json.dumps(service({"us-east4": 1.0}))])
+
+            def answer_for(command: list[str], answer: str = answer) -> str:
+                if "update-backend" in command:
+                    return ""
+                return next(describes, answer)
+
+            with self.subTest(answer=label):
+                outcome, printed = self.read(answer_for, lambda: balancer.set_capacity("us-east4", 0))
+                self.assert_unreadable(outcome, printed)
+        # The value rule: a read-back one value away from a well-formed one
+        # (a blank name or group, no backends listed, a region listed twice)
+        # is unreadable, never a capacity set.
+        for label, answer in value_shapes(service({"us-east4": 0.0, "europe-west4": 1.0}),
+                                          keys={"backends": ("group",)},
+                                          unread=frozenset({"description", "backends[].balancingMode"})):
+            describes = iter([json.dumps(service({"us-east4": 1.0, "europe-west4": 1.0}))])
+
+            def answer_for(command: list[str], answer: str = json.dumps(answer)) -> str:
+                return "" if "update-backend" in command else next(describes, answer)
+
+            with self.subTest(value_rule=label):
+                outcome, printed = self.read(answer_for, lambda: balancer.set_capacity("us-east4", 0))
+                self.assert_unreadable(outcome, printed)
+        # Positive control: one that reads back.
+        describes = iter([json.dumps(service({"us-east4": 1.0})), json.dumps(service({"us-east4": 0.0}))])
+        self.assertEqual(self.read(lambda command: "" if "update-backend" in command else next(describes),
+                                   lambda: balancer.set_capacity("us-east4", 0))[0], "changed")
 
 
 if __name__ == "__main__":

@@ -146,6 +146,7 @@ func TestPrivateProxyResponseMetadataMasksBackingRoute(t *testing.T) {
 		[]llm.InvokeOptions{option},
 		adapter.StreamResult{},
 		true,
+		cacheRequest{},
 	)
 	if err != nil {
 		t.Fatalf("annotateSettledResponseMetadata: %v", err)
@@ -295,7 +296,7 @@ func TestCrossCloudGatewayRegionMetadataDoesNotUseAccountingLocation(t *testing.
 			}
 			body, err := annotateSettledResponseMetadata(
 				[]byte(`{"usage":{"prompt_tokens":11,"completion_tokens":3,"provider_usage":{"gateway_region":"forged-upstream"}}}`),
-				auth, settled, newSelectedRouteTracker(), nil, adapter.StreamResult{}, true,
+				auth, settled, newSelectedRouteTracker(), nil, adapter.StreamResult{}, true, cacheRequest{},
 			)
 			if err != nil {
 				t.Fatal(err)

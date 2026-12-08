@@ -206,6 +206,7 @@ _SAME_TLS_SOCKET_TIMEOUT_SECONDS = 40.0
 FUTURE_SAMPLE_SKEW_SECONDS = 60
 RECEIPT_TYPE = "inference-receipt+jws"
 RECEIPT_KEY_COMMITMENT_DOMAIN = b"inference-receipt-key-v1"
+GCP_RECEIPT_KEY_NONCE_PREFIX = "rkv1"
 RECEIPT_ATTESTATION_KINDS = frozenset(
     {"gcp-cs-jwt", "aws-nitro-cose", "azure-maa-jwt"}
 )
@@ -215,8 +216,80 @@ class ReceiptVerificationError(ValueError):
     """A receipt failure that should be reported without a traceback."""
 
 
+def _receipt_print(line: str) -> None:
+    """Print one line of a receipt verdict on any output stream.
+
+    A verdict line quotes what the receipt or its document said, and that
+    text can hold characters the stream cannot encode: a lone surrogate
+    from a JSON ``\\ud800`` escape on UTF-8, any accented letter on ASCII.
+    Those are shown as escapes. A verdict is never lost to an encoding error.
+    """
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        print(line.encode("ascii", "backslashreplace").decode("ascii"))
+
+
+def _receipt_tolerant_stdout() -> None:
+    """Have standard output show what it cannot encode as escapes.
+
+    A stream that can do this keeps every character it can encode and shows
+    only the others as escapes. A stream is free not to offer it, or to
+    refuse in whatever way it likes (no ``reconfigure``, one that is no
+    function or takes no options, an error of any kind): it is then written
+    to as it is, and a line it cannot encode is printed again in ASCII.
+    """
+    try:
+        sys.stdout.reconfigure(errors="backslashreplace")
+    except Exception:
+        pass
+
+
+def _receipt_shown(message: str) -> str:
+    """A verdict message as it is printed: one that quoted text cannot extend.
+
+    A message quotes what the receipt or its document said, and that text is
+    the sender's. Each line after the first is indented by two spaces, and
+    each character that does not print (a carriage return, an escape, a line
+    or paragraph separator, a lone surrogate) is shown as an escape. So only
+    the first line of a message starts at the margin, and quoted text can add
+    neither a ``[FAIL]`` or ``[PASS]`` mark nor a verdict line of its own.
+    """
+    lines = []
+    for number, line in enumerate(message.split("\n")):
+        shown = "".join(
+            char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+            for char in line
+        )
+        lines.append(shown if number == 0 else "  " + shown)
+    return "\n".join(lines)
+
+
+def _inline_text(value: str) -> str:
+    """Text a token or a document supplied, as one report line can hold it.
+
+    Printable ASCII is kept; every other character is shown as an escape.
+    The checks that receipt mode shares with live mode print their passing
+    lines with plain ``print``. Quoted this way, such a line stays one line,
+    and a stream that takes only ASCII can print it.
+    """
+    return "".join(
+        char if char.isascii() and char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in value
+    )
+
+
+def _receipt_refused(message: str) -> int:
+    """Report a refused receipt: the reason, marked ``[FAIL]`` once, then the verdict."""
+    _receipt_print(
+        _receipt_shown(message if message.startswith("[FAIL]") else f"[FAIL] {message}")
+    )
+    _receipt_print("\nReceipt verification FAILED.")
+    return 1
+
+
 def _receipt_pass(message: str) -> None:
-    print(f"[PASS] {message}")
+    _receipt_print(_receipt_shown(f"[PASS] {message}"))
 
 
 def _receipt_fail(message: str) -> None:
@@ -285,12 +358,21 @@ def _canonical_https_origin(value: str, what: str) -> str:
 
     if not value:
         _receipt_fail(f"{what} check failed: empty origin")
+    # An origin is written in printable ASCII, with no space. The parser
+    # below drops a tab or a line break wherever it stands and control
+    # characters and spaces at the start, and lowercasing turns a few
+    # letters outside ASCII into ASCII ones (the Kelvin sign into "k"): left
+    # to them, text that is not the expected origin would compare equal to it.
+    if re.fullmatch(r"[!-~]+", value) is None:
+        _receipt_fail(f"{what} check failed: origin holds a character that is not printable ASCII")
     parts = urlsplit(value if "://" in value else "https://" + value)
     if parts.scheme != "https":
         _receipt_fail(f"{what} check failed: origin must use https")
     if not parts.hostname:
         _receipt_fail(f"{what} check failed: origin has no host")
-    if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username:
+    # "@" in the authority means user information, with or without a name
+    # before it: "https://:secret@host" has an empty name and a password.
+    if parts.path not in ("", "/") or parts.query or parts.fragment or "@" in parts.netloc:
         _receipt_fail(f"{what} check failed: origin must be scheme://host[:port] only")
     host = parts.hostname.lower()
     if parts.port and parts.port != 443:
@@ -581,9 +663,17 @@ def looks_like_jwt(blob: bytes) -> bool:
     return blob.count(b".") == 2 and blob[:1] in {b"e", b"E"}
 
 
+def jwt_segments(blob: bytes) -> list[str]:
+    """The three dot-separated parts of a compact JWT, and never more or fewer."""
+    parts = blob.decode("ascii").split(".")
+    if len(parts) != 3:
+        raise ValueError(f"expected 3 dot-separated parts, found {len(parts)}")
+    return parts
+
+
 def parse_jwt_payload(blob: bytes) -> dict[str, Any]:
     try:
-        _, payload_b64, _ = blob.decode("ascii").split(".", 2)
+        _, payload_b64, _ = jwt_segments(blob)
         payload = json.loads(b64url_decode(payload_b64))
     except Exception as exc:
         sys.exit(f"[FAIL] invalid JWT attestation: {exc}")
@@ -594,7 +684,7 @@ def parse_jwt_payload(blob: bytes) -> dict[str, Any]:
 
 def parse_jwt_header(blob: bytes) -> dict[str, Any]:
     try:
-        header_b64, _, _ = blob.decode("ascii").split(".", 2)
+        header_b64, _, _ = jwt_segments(blob)
         header = json.loads(b64url_decode(header_b64))
     except Exception as exc:
         sys.exit(f"[FAIL] invalid JWT header: {exc}")
@@ -623,8 +713,12 @@ def fetch_gcp_jwks() -> dict[str, Any]:
 def rsa_key_from_jwk(jwk: dict[str, Any]) -> rsa.RSAPublicKey:
     if jwk.get("kty") != "RSA":
         sys.exit(f"[FAIL] unsupported GCP JWT key type: {jwk.get('kty')!r}")
-    n = int.from_bytes(b64url_decode(str(jwk["n"])), "big")
-    e = int.from_bytes(b64url_decode(str(jwk["e"])), "big")
+    modulus, exponent = jwk.get("n"), jwk.get("e")
+    # A number, a list or nothing at all is not read through its text form.
+    if not isinstance(modulus, str) or not isinstance(exponent, str):
+        sys.exit("[FAIL] JWT signing key has no modulus and exponent as text")
+    n = int.from_bytes(b64url_decode(modulus), "big")
+    e = int.from_bytes(b64url_decode(exponent), "big")
     return rsa.RSAPublicNumbers(e=e, n=n).public_key()
 
 
@@ -638,11 +732,25 @@ def verify_gcp_jwt_signature(blob: bytes) -> None:
     jwks = fetch_gcp_jwks()
     key = next((item for item in jwks["keys"] if isinstance(item, dict) and item.get("kid") == kid), None)
     if key is None:
-        sys.exit(f"[FAIL] GCP JWT kid not found in issuer JWKS: {kid}")
+        sys.exit(f"[FAIL] GCP JWT kid not found in issuer JWKS: {kid!r}")
     signing_input, signature_b64 = blob.rsplit(b".", 1)
-    signature = b64url_decode(signature_b64.decode("ascii"))
+    signature_text = signature_b64.decode("ascii")
+    # The signature does not cover the token's third part, so that part is
+    # read as unpadded base64url and nothing else. The decoder below passes
+    # over any other character and takes "+" and "/" for "-" and "_": left
+    # to it, a part that is not the signature would verify like the signature.
+    if re.fullmatch(r"[A-Za-z0-9_-]+", signature_text) is None:
+        sys.exit("[FAIL] GCP JWT signature part is not unpadded base64url")
+    try:
+        signature = b64url_decode(signature_text)
+    except ValueError:
+        signature = b""
+    # Nor is it another spelling of the same bytes: the last character of an
+    # encoding can hold bits that stand for nothing, and those are zero.
+    if _b64url_encode(signature) != signature_text:
+        sys.exit("[FAIL] GCP JWT signature part is not canonical unpadded base64url")
     rsa_key_from_jwk(key).verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
-    print(f"[ok] GCP JWT signature validates against issuer JWKS kid={kid[:12]}...")
+    print(f"[ok] GCP JWT signature validates against issuer JWKS kid={_inline_text(kid[:12])}...")
 
 
 def check_pcr0_pin(pcr0: str, expected_pcr0: str | None) -> None:
@@ -1319,6 +1427,21 @@ def first_claim(payload: dict[str, Any], *paths: str) -> Any:
     return None
 
 
+def gcp_receipt_image_digest_claim(payload: dict[str, Any]) -> Any:
+    """The claim that names the image, for receipt verification.
+
+    A top-level ``image_digest`` decides whenever the token has that key at
+    all, whatever its value. Only a token without the key is read at
+    ``submods.container.image_digest``, where Confidential Space puts the
+    digest. An unusable top-level value (null, empty, not a string) is
+    therefore refused by the caller, never skipped in favour of the second
+    place.
+    """
+    if "image_digest" in payload:
+        return payload["image_digest"]
+    return claim_path(payload, "submods.container.image_digest")
+
+
 def walk_values(obj: Any) -> Iterable[tuple[str, Any]]:
     if isinstance(obj, dict):
         for key, value in obj.items():
@@ -1350,6 +1473,21 @@ def gcp_nonce_values(payload: dict[str, Any]) -> list[str]:
     return [v.lower() for v in values]
 
 
+def gcp_top_level_eat_nonce_entries(payload: dict[str, Any]) -> list[str]:
+    """Return the string elements of the top-level JWT `eat_nonce` list.
+
+    The receipt-key commitment check reads only this one claim: it does not
+    walk nested claims, does not read a `nonces` claim, and keeps case for an
+    exact comparison. A receipt-key document always carries at least four
+    entries, so the claim is always a list there. Any other shape (a lone
+    string, a number, an object, a missing claim) yields no entries.
+    """
+    raw = payload.get("eat_nonce")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str)]
+
+
 def verify_no_gcp_debug(payload: dict[str, Any]) -> None:
     debug_values: list[Any] = []
     for key, value in walk_values(payload):
@@ -1365,7 +1503,7 @@ def verify_no_gcp_debug(payload: dict[str, Any]) -> None:
     ]
     if bad:
         sys.exit(f"[FAIL] Confidential Space debug status is enabled: {bad!r}")
-    print(f"[ok] GCP dbgstat not enabled ({debug_values!r})")
+    print(f"[ok] GCP dbgstat not enabled ({debug_values!a})")
 
 
 def verify_gcp_jwt(
@@ -1696,7 +1834,10 @@ def verify_maa_jwt_signature(blob: bytes, *, expect_issuer: str | None, quiet: b
     except Exception as exc:
         sys.exit(f"[FAIL] MAA JWT signature does not validate against issuer JWKS kid={kid}: {exc!r}")
     if not quiet:
-        print(f"[ok] MAA JWT signature validates against {issuer} JWKS kid={kid[:12]}...")
+        print(
+            f"[ok] MAA JWT signature validates against {_inline_text(issuer)} "
+            f"JWKS kid={_inline_text(kid[:12])}..."
+        )
     return issuer
 
 
@@ -2182,8 +2323,33 @@ def _verify_gcp_receipt_attestation(blob: bytes, args: argparse.Namespace) -> di
     audiences = audience if isinstance(audience, list) else [audience]
     if GCP_AUDIENCE not in audiences:
         sys.exit(f"[FAIL] GCP audience mismatch: {audience!r}")
-    digest = first_claim(payload, "image_digest", "submods.container.image_digest")
-    if args.expect_digest is not None:
+    digest = gcp_receipt_image_digest_claim(payload)
+    # Only a string with something in it names an image: an empty string or
+    # one that is only whitespace does not. A claim of another JSON type
+    # (true, 123, a list) is never compared through its text form, and a token
+    # that names no image is refused whether or not a pin is compared. The
+    # value itself is never trimmed: the comparison below is on the whole
+    # string.
+    digest_usable = isinstance(digest, str) and bool(digest.strip())
+    if args.expect_digest is None:
+        if not getattr(args, "allow_unpinned_image", False):
+            sys.exit(
+                "[FAIL] GCP receipt verification requires --expect-digest to pin the "
+                "Confidential Space image_digest (without an image pin any Confidential "
+                "Space workload could mint the attestation; pass --allow-unpinned-image "
+                "to knowingly allow an unpinned image)"
+            )
+        if not digest_usable:
+            sys.exit(
+                f"[FAIL] GCP attestation has no usable image_digest claim (got {digest!r}); "
+                "--allow-unpinned-image waives the pin, not the claim"
+            )
+        _receipt_print(
+            "[warn] --allow-unpinned-image: skipping GCP image_digest pin "
+            f"(attestation image_digest={digest!r}; any Confidential Space workload "
+            "could have minted this document)"
+        )
+    else:
         allowed = {
             value.strip().lower()
             for value in args.expect_digest.split(",")
@@ -2191,11 +2357,12 @@ def _verify_gcp_receipt_attestation(blob: bytes, args: argparse.Namespace) -> di
         }
         if not allowed:
             sys.exit("[FAIL] expected image digest pin is empty or malformed")
-        if str(digest).lower() not in allowed:
+        if not digest_usable or digest.lower() not in allowed:
             sys.exit(
                 f"[FAIL] image_digest mismatch: attestation={digest!r}, "
                 f"expected one of {sorted(allowed)}"
             )
+        _receipt_pass(f"GCP image_digest matches --expect-digest ({digest[:24]}...)")
     if args.device_blob_sha is not None:
         expected_device = args.device_blob_sha.strip().lower()
         if expected_device not in gcp_nonce_values(payload):
@@ -2346,8 +2513,19 @@ def verify_receipt_key_commitment(
     if kind == "gcp-cs-jwt":
         if not isinstance(evidence, dict):
             _receipt_fail("GCP attestation payload is not an object")
-        committed_values = set(gcp_nonce_values(evidence))
-        member = commitment_hex in committed_values
+        expected_entry = GCP_RECEIPT_KEY_NONCE_PREFIX + commitment_hex
+        entries = gcp_top_level_eat_nonce_entries(evidence)
+        if expected_entry not in entries:
+            _receipt_fail(
+                "GCP attestation top-level eat_nonce does not carry the labelled "
+                f"receipt-key entry ({GCP_RECEIPT_KEY_NONCE_PREFIX}<lowercase-hex>); "
+                "plain hex(C) is no longer accepted, and documents minted by gateway "
+                "images older than this change cannot be used"
+            )
+        _receipt_pass(
+            f"receipt public-key commitment is present as labelled GCP eat_nonce entry ({GCP_RECEIPT_KEY_NONCE_PREFIX})"
+        )
+        return
     elif kind == "aws-nitro-cose":
         if not isinstance(evidence, dict):
             _receipt_fail("AWS attestation payload is not a map")
@@ -2357,10 +2535,14 @@ def verify_receipt_key_commitment(
             _receipt_fail(
                 f"AWS receipt attestation user_data must be 128 bytes; got {length}"
             )
-        committed_values = {
-            bytes(user_data[offset : offset + 32]) for offset in range(0, 128, 32)
-        }
-        member = commitment in committed_values
+        # certFP(32) || deviceHash(32) || exporter-or-zeros(32) || C(32): the
+        # commitment has one place, the last 32 bytes.
+        if bytes(user_data[96:128]) != commitment:
+            _receipt_fail(
+                "receipt public-key commitment is not in AWS user_data[96:128], "
+                "the one place the attestation carries it"
+            )
+        member = True
     elif kind == "azure-maa-jwt":
         if not isinstance(evidence, dict):
             _receipt_fail("Azure runtime_data is not an object")
@@ -2376,6 +2558,7 @@ def verify_receipt_key_commitment(
 
 
 def verify_receipt(args: argparse.Namespace) -> int:
+    _receipt_tolerant_stdout()
     try:
         try:
             receipt_blob = Path(args.verify_receipt).read_bytes()
@@ -2403,9 +2586,10 @@ def verify_receipt(args: argparse.Namespace) -> int:
         if args.expected_issuer is None:
             _receipt_fail("--expected-issuer is required (spec §8.1)")
         expected_origin = _canonical_https_origin(args.expected_issuer, "--expected-issuer")
-        claimed_origin = _canonical_https_origin(
-            str(receipt["claims"].get("iss", "")), "iss"
-        )
+        claimed_issuer = receipt["claims"].get("iss", "")
+        if not isinstance(claimed_issuer, str):
+            _receipt_fail("iss check failed: receipt issuer is not a string")
+        claimed_origin = _canonical_https_origin(claimed_issuer, "iss")
         if claimed_origin != expected_origin:
             _receipt_fail(
                 f"iss check failed: receipt issuer {claimed_origin!r} does not "
@@ -2429,21 +2613,12 @@ def verify_receipt(args: argparse.Namespace) -> int:
         kind, attestation_blob = receipt_attestation_document(receipt, args)
         evidence = verify_receipt_attestation_chain(kind, attestation_blob, args)
         verify_receipt_key_commitment(kind, evidence, raw_public_key)
-    except ReceiptVerificationError as exc:
-        print(f"[FAIL] {exc}")
-        print("\nReceipt verification FAILED.")
-        return 1
-    except SystemExit as exc:
-        message = str(exc)
-        print(message if message.startswith("[FAIL]") else f"[FAIL] {message}")
-        print("\nReceipt verification FAILED.")
-        return 1
+    except (ReceiptVerificationError, SystemExit) as exc:
+        return _receipt_refused(str(exc))
     except Exception as exc:
-        print(f"[FAIL] receipt verification error: {exc}")
-        print("\nReceipt verification FAILED.")
-        return 1
+        return _receipt_refused(f"receipt verification error: {exc}")
 
-    print("\nReceipt verification PASSED.")
+    _receipt_print("\nReceipt verification PASSED.")
     return 0
 
 
@@ -2760,6 +2935,13 @@ def build_parser() -> argparse.ArgumentParser:
         "(signature-only; proves nothing about your traffic)",
     )
     parser.add_argument(
+        "--allow-unpinned-image",
+        action="store_true",
+        help="explicitly permit GCP receipt verification without --expect-digest "
+        "(weak check: any Confidential Space workload could have minted the attestation, "
+        "labelled receipt-key entry included)",
+    )
+    parser.add_argument(
         "--max-age-seconds",
         type=int,
         metavar="S",
@@ -2799,7 +2981,13 @@ def build_parser() -> argparse.ArgumentParser:
         "Azure tenant, each serving its own signing keys, so without this the verifier would fetch "
         "its trust anchor from whatever host the unverified token names.",
     )
-    parser.add_argument("--expect-digest", default=None, help="GCP Confidential Space image_digest(s); comma-separated to accept any of a set (e.g. published trust digest + incoming release during a rollout)")
+    parser.add_argument(
+        "--expect-digest",
+        default=None,
+        help="GCP Confidential Space image_digest(s); comma-separated to accept any of a set "
+        "(e.g. published trust digest + incoming release during a rollout). "
+        "Required for GCP --verify-receipt unless --allow-unpinned-image is set.",
+    )
     parser.add_argument("--device-blob-sha", default=None, help="hex SHA-256 of canonical device-key blob")
     parser.add_argument(
         "--allow-debug",
@@ -2842,11 +3030,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.verify_receipt is not None:
+        # Receipt mode is decided before anything else, so that each of its
+        # refusals, an option of another mode included, is reported one way.
+        if args.blob is not None:
+            return _receipt_refused("positional attestation blob and --verify-receipt are mutually exclusive")
+        if args.binding_stress:
+            return _receipt_refused("--binding-stress and --verify-receipt are mutually exclusive")
+        if args.require_confidential_host is not None:
+            return _receipt_refused("--require-confidential-host and --verify-receipt are mutually exclusive")
+        return verify_receipt(args)
+
     require_exporter = args.require_exporter_binding
     if args.require_confidential_host in TRUSTED_API_HOSTS and (args.require_confidential_host != args.api_host or not args.ca_trust or not args.expect_digest or args.allow_debug):
         sys.exit("[FAIL] Trusted publication requires matching SNI, public TLS, production mode and an approved GCP digest")
 
-    if args.require_confidential_host and (require_exporter or args.blob or args.binding_stress or args.verify_receipt):
+    if args.require_confidential_host and (require_exporter or args.blob or args.binding_stress):
         sys.exit("[FAIL] --require-confidential-host requires live --no-require-exporter-binding mode")
 
     receipt_only_values = (
@@ -2854,20 +3053,12 @@ def main() -> int:
         args.response_body,
         args.response_stream,
         args.expected_nonce,
+        args.expected_issuer,
         args.max_age_seconds,
         args.attestation,
     )
-    if args.verify_receipt is not None:
-        if args.blob is not None:
-            print("[FAIL] positional attestation blob and --verify-receipt are mutually exclusive")
-            print("\nReceipt verification FAILED.")
-            return 1
-        if args.binding_stress:
-            print("[FAIL] --binding-stress and --verify-receipt are mutually exclusive")
-            print("\nReceipt verification FAILED.")
-            return 1
-        return verify_receipt(args)
-    if any(value is not None for value in receipt_only_values):
+    receipt_only_switches = (args.allow_unbound, args.allow_unpinned_image)
+    if any(value is not None for value in receipt_only_values) or any(receipt_only_switches):
         sys.exit("[FAIL] receipt verification options require --verify-receipt RECEIPT_FILE")
 
     if args.binding_stress:

@@ -27,8 +27,9 @@ reconciler's setting, carried in the persistent drain record:
 
   off    (the default, and what a missing record means) this reconciler takes
          no balancer branch at all: no probe, the records of the paragraphs
-         above. It reads two things beside them: the balancer's address, at
-         the start of the run and only so that nothing it prints names it
+         above, save the reads that finish the way back (next paragraph). It
+         reads two things beside them: the balancer's address, at the start
+         of the run and only so that nothing it prints names it
          (read_balancer_address: a record can still hold it after the way
          back), and which instances the members' groups are deleting or
          abandoning, for the membership records alone (reconcile_membership).
@@ -37,12 +38,23 @@ reconciler's setting, carried in the persistent drain record:
 
 `mixed` and `only` apply to the canonical name and the names derived from it;
 per-region names and policy names (confidential, trusted, NYTE confidential)
-always keep instance addresses. The balancer's address is
-published under a name only in a pass that verified it (evaluate_balancer and
-BalancerPublisher below); any failure publishes instance addresses, exactly as
-`off` would, less what the next sentence leaves out. With the setting on, an
-instance its group is deleting or abandoning is left out of every name, and
-an instance the balancer reports not healthy is judged only if it attested
+always keep instance addresses, and so do the Route 53 backup names
+(tools/sync-route53-api-aliases.py). Each pass hands the copy after it what
+it published, under the drains it published it under, and with the setting
+on the attested membership that takes the place of a record that is the
+balancer's address alone (_hand_over, balancer.write_membership). Below the floor, `mixed`
+and `off` take the balancer's address out of a last-good canonical record
+that holds instances beside it; a record that is the balancer's address
+alone is kept under `only`, kept as an error under `mixed`, and under `off`
+replaced by the instances that attest in the pass, even one, or kept as an
+error if there are none (canonical_below_the_floor). Until no canonical
+record holds the address, `off` still keeps the drains in the balancer
+(balancer_engaged). The balancer's address is published under a
+name only in a pass that verified it (evaluate_balancer and BalancerPublisher
+below); any failure publishes instance addresses, exactly as `off` would,
+less what the next sentence leaves out. With the setting on, an instance its
+group is deleting or abandoning is left out of every name, and an instance
+the balancer reports not healthy is judged only if it attested
 (evaluate_balancer, P4). Setting, drains and the way back:
 docs/runbooks/gateway-balancer.md.
 
@@ -74,12 +86,15 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import functools
 import hashlib
 import http.client
 import json
+import math
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -91,10 +106,10 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Callable, Iterator, NamedTuple, NoReturn, TypeVar
+from typing import Callable, Iterable, Iterator, NamedTuple, NoReturn, TypeVar
 
 import gcp_gateway_balancer as balancer
-from cloud_dns_records import record_ips
+from cloud_dns_records import identity, listed_record, members, record_ips, unique
 from dns_geo_health import verify_health_check
 
 GCP_ENCLAVE_INVENTORY = Path(__file__).with_name("gcp-enclave-migs.txt")
@@ -208,8 +223,224 @@ CANONICAL_GEO = os.environ.get("QUILL_CANONICAL_GEO", "0") == "1"
 GEO_HEALTH_CHECK = os.environ.get("QUILL_GEO_HEALTH_CHECK", "").strip()
 GCLOUD_ATTEMPTS = _setting("QUILL_GCLOUD_ATTEMPTS", "3", int)
 GCLOUD_TIMEOUT_SECONDS = _setting("QUILL_GCLOUD_TIMEOUT_SECONDS", "10", float)
+# The wait before a gcloud read's first retry; it doubles at each retry after.
+GCLOUD_RETRY_SECONDS = 0.5
+# How many attestations a probe asks for. Raising it needs
+# PROBE_REGION_PER_MINUTE, below, lowered to match: what that leaves of the
+# quota is worked out at one.
 ATTESTATION_SAMPLES = _setting("QUILL_ATTESTATION_SAMPLES", "1", int)
 ATTESTATION_TIMEOUT_SECONDS = _setting("QUILL_ATTESTATION_TIMEOUT_SECONDS", "30", float)
+# How fast one pass may ask one region's instances for attestations
+# (ProbeLimiter). Every attestation makes the instance mint a token, which
+# costs its region one CreateChallenge and one VerifyConfidentialSpace call,
+# against a quota of 300 a minute per region that every client's attestation
+# shares. The figures here hold at the default of one sample, where a probe
+# is one attestation. Two passes can overlap (this job and the five-minute
+# workflow, or a rollout's), and two at 90 leave 120 a minute to everything
+# else, less the checks through the balancer, which are not paced here: at
+# most two a pass, each two attestations a sample (the same-socket
+# follow-up), in the region the balancer sends the job to. More samples
+# (ATTESTATION_SAMPLES) need this lowered to match: what is paced here stays
+# at the rate, and those checks multiply. A pass makes 13 probes per instance
+# (canonical, NYTE 2, confidential 4, trusted 5, regional 1), so at 8
+# instances a region one pass needs 104 starts there, which this spreads
+# over about 70 seconds. A rate, not a count of probes in flight: a region's
+# probes get faster and slower, and a cap on how many are in flight lets the
+# rate climb with them. Raise it with the quota.
+PROBE_REGION_PER_MINUTE = _setting("QUILL_PROBE_REGION_PER_MINUTE", "90", float)
+
+
+def _default_probes_in_flight() -> int:
+    """Eight verifier processes per CPU, at most 32: what CPU and memory allow.
+
+    Each probe is a Python process of its own, about a quarter of a CPU-second
+    and some 30 MB, most of its two seconds spent waiting on the network.
+    """
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(4, min(32, 8 * cpus))
+
+
+PROBE_IN_FLIGHT = _setting("QUILL_PROBE_IN_FLIGHT", "0", int) or _default_probes_in_flight()
+
+
+class ProbesClosed(Exception):
+    """The run that owned these probes is over; a probe not yet started never starts."""
+
+
+class ProbesHalted(Exception):
+    """An instance's probes started ahead were stopped before this one began."""
+
+
+class ProbeLimiter:
+    """When an attestation probe may start: every verifier attest() runs passes here.
+
+    Three rules, all of them only delays:
+      * one probe at a time per address. The instance's launcher mints one
+        token at a time behind a short queue that clients share; this is what
+        the pools did per tier, now held across tiers and the balancer's checks.
+      * `per_minute` attestations a minute per region, spaced evenly
+        (PROBE_REGION_PER_MINUTE): the region's attestation quota. A probe
+        that asks for `cost` attestations (the verifier's samples) holds the
+        region's next start back `cost` spacings, so any 60 s hold at most
+        one probe more than `per_minute / cost`. A region starts its probes
+        in the order they were asked, so that a probe asked as another ends
+        cannot go ahead of one already waiting, and no instance is left with
+        a run of its probes after the others.
+      * at most `in_flight` probes at once in all (PROBE_IN_FLIGHT): CPU and memory.
+    An address whose region is not registered (the balancer's own, or any
+    call outside a pass) has the first rule only: a pass checks through the
+    balancer at most twice (the canonical name, and the plain NYTE name),
+    and the steps after them wait on them. At the default of one sample each
+    check is two attestations (the verifier's same-socket follow-up), four a
+    pass; more samples multiply them, and need PROBE_REGION_PER_MINUTE
+    lowered to match. What a probe checks, and its timeout, which starts
+    once it does, are the verifier's.
+    """
+
+    def __init__(self, per_minute: float | None = None, in_flight: int | None = None) -> None:
+        per_minute = PROBE_REGION_PER_MINUTE if per_minute is None else per_minute
+        in_flight = PROBE_IN_FLIGHT if in_flight is None else in_flight
+        if not math.isfinite(per_minute) or per_minute <= 0 or in_flight < 1:
+            raise ValueError("probe limits must be positive and finite")
+        self.spacing = 60.0 / per_minute
+        self.in_flight = in_flight
+        self._condition = threading.Condition()
+        self._regions: dict[str, str] = {}
+        self._busy: set[str] = set()
+        self._running = 0
+        self._next_start: dict[str, float] = {}
+        # Probes still waiting, by ticket, in the order they were asked.
+        self._waiting: dict[int, str] = {}
+        self._tickets = 0
+        self._closed = False
+        # Addresses whose probe ran to the verifier's own timeout this run (attest).
+        self._timed_out: set[str] = set()
+
+    def register(self, instances: list[dict]) -> None:
+        """Know each instance's region by its address (discover_instances)."""
+        with self._condition:
+            self._regions = {inst["ip"]: inst["region"] for inst in instances
+                             if inst.get("ip") and inst.get("region")}
+
+    def close(self) -> None:
+        """Start nothing more: a probe still waiting raises ProbesClosed."""
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+    @property
+    def closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
+    def wake(self) -> None:
+        """Have every waiting probe ask again whether it may start: one whose
+        `halted` now says so leaves the queue (slot)."""
+        with self._condition:
+            self._condition.notify_all()
+
+    def timed_out(self, ip: str) -> None:
+        """Note that a probe of `ip` ran to the verifier's own timeout."""
+        with self._condition:
+            self._timed_out.add(ip)
+
+    def ran_to_timeout(self) -> frozenset[str]:
+        """The addresses timed_out() has noted this run."""
+        with self._condition:
+            return frozenset(self._timed_out)
+
+    def _behind(self, ticket: int, region: str) -> bool:
+        """Whether a probe of `region` asked before `ticket` could start; it goes first."""
+        for earlier, ip in self._waiting.items():
+            if earlier >= ticket:
+                return False
+            if ip not in self._busy and self._regions.get(ip) == region:
+                return True
+        return False
+
+    @contextlib.contextmanager
+    def slot(self, ip: str, cost: int = 1, deadline: float | None = None,
+             halted: Callable[[], bool] | None = None) -> Iterator[None]:
+        """Hold a start for `ip`; raises DeadlineExceeded if none comes by
+        `deadline` (balancer._monotonic), when one is given, and
+        ProbesHalted once `halted` says so (asked whenever the probe could
+        start, and again right before it does: the caller wakes it, wake())."""
+        if cost < 1:
+            raise ValueError("a probe costs at least one attestation")
+        with self._condition:
+            region = self._regions.get(ip)
+            self._tickets += 1
+            ticket = self._tickets
+            self._waiting[ticket] = ip
+            try:
+                while True:
+                    if self._closed:
+                        raise ProbesClosed(ip)
+                    if halted is not None and halted():
+                        # Those behind it in its region may go now.
+                        self._condition.notify_all()
+                        raise ProbesHalted(ip)
+                    left = None if deadline is None else deadline - balancer._monotonic()
+                    if left is not None and left <= 0:
+                        # Those behind it in its region may go now.
+                        self._condition.notify_all()
+                        raise _deadline_reached()
+                    now = time.monotonic()
+                    wait: float | None = None
+                    if ip in self._busy or (region is not None and (
+                            self._running >= self.in_flight or self._behind(ticket, region))):
+                        wait = None
+                    elif region is not None and now < self._next_start.get(region, now):
+                        wait = self._next_start[region] - now
+                    else:
+                        break
+                    if left is not None:
+                        wait = left if wait is None else min(wait, left)
+                    self._condition.wait(wait)
+            finally:
+                del self._waiting[ticket]
+            self._busy.add(ip)
+            self._running += 1
+            if region is not None:
+                self._next_start[region] = now + self.spacing * cost
+                # The region's next probe in line no longer waits behind this one.
+                self._condition.notify_all()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._busy.discard(ip)
+                self._running -= 1
+                self._condition.notify_all()
+
+
+# The limiter attest() asks. main() gives each run its own and closes it on
+# the way out, so that no probe a run left queued starts after it.
+_PROBES = ProbeLimiter()
+# What a run started in the background (the certificate delegations, the
+# probes started ahead and the balancer's check), each with whether its work
+# is finished if it has not begun; main() cancels the rest of what has not
+# begun and waits for what has on the way out (_end_run), which takes them
+# off this list first.
+_RUN_EXECUTORS: list[tuple[concurrent.futures.ThreadPoolExecutor, bool]] = []
+
+
+def _background(name: str, workers: int = 1, *, finish: bool = False) -> concurrent.futures.ThreadPoolExecutor:
+    """Workers for what a run starts in the background, until main() ends the
+    run. `finish`: what they were given is finished then, begun or not."""
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
+    _RUN_EXECUTORS.append((executor, finish))
+    return executor
+
+
+def _probe_threads(count: int) -> int:
+    """Threads for a pool of `count` probe tasks; ProbeLimiter decides how many run."""
+    return max(1, min(count, 128))
+
+
 RECONCILE_LOCK_BUCKET = os.environ.get("QUILL_RECONCILE_LOCK_BUCKET", "").strip()
 RECONCILE_LOCK_OBJECT = os.environ.get(
     "QUILL_RECONCILE_LOCK_OBJECT",
@@ -336,10 +567,12 @@ DRAIN_RECORD = os.environ.get(
     f"_rollout-drain.{API_HOST.rstrip('.')}.",
 )
 DRAIN_TTL = _setting("QUILL_DRAIN_TTL", "30", int)
-_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+# The drain record's grammar is the balancer module's (state_drains), so
+# that every tool reads the record by one rule.
+_REGION_RE = balancer.REGION_RE
 _DRAIN_VERSION = "v2"
-_LEGACY_DRAIN_VERSION = "v1"
-_DRAIN_ORIGIN_RE = re.compile(r"^(?:operator|rollout:[1-9][0-9]*)$")
+_LEGACY_DRAIN_VERSION = balancer.LEGACY_DRAIN_VERSION
+_DRAIN_ORIGIN_RE = balancer.DRAIN_ORIGIN_RE
 # The drain record also carries the balancer setting (module docstring). `off`
 # is the payload above, byte for byte; `mixed` and `only` are written as
 # `v3;balancer=<mode>;<region>=<origin>;...` (gcp_gateway_balancer.py
@@ -371,6 +604,43 @@ MEMBERSHIP_FAILED_STATUS = 4
 # replaces, and prints, records that a pass under `mixed` or `only` left
 # holding it.
 _BALANCER_ADDRESS: str | None = None
+# The time to live that marks a canonical record (or a mirror) the floor
+# fallback of the setting `off` published: the instances that attested then,
+# in place of a record that was the balancer's address alone
+# (canonical_below_the_floor). A later pass below the floor under `off`
+# replaces it with the instances that attest then; the first pass above the
+# floor republishes it at TTL, and with that it is an ordinary record again
+# (reconcile_dns_record). Carried by the record itself, in the same write, so
+# no other record has to agree with it.
+FLOOR_FALLBACK_TTL = TTL - 1 if TTL > 1 else 2
+# What this pass published, or found already published, in each record it
+# reconciled: (zone, record) -> addresses, under the drains it pinned. Handed
+# to the Route 53 copy (_hand_over), which copies from a source record only
+# what this pass published in it.
+_PUBLISHED: dict[tuple[str, str], list[str]] = {}
+
+
+def _published(zone: str, record: str, ips: list[str]) -> None:
+    _PUBLISHED[(zone, record)] = sorted(set(ips))
+
+
+def _hand_over(addresses: list[str] | None, drained: dict[str, str], *, mode: str, drains_moved: bool) -> None:
+    """Hand the Route 53 copy what this pass published (balancer.write_membership),
+    and the setting it ran under.
+
+    Nothing after the drains changed under the pass: what it published was
+    computed under drains that are no longer the drains. A write that fails
+    is an error and fails nothing: DNS is reconciled, and the copy then
+    finds nothing and copies nothing.
+    """
+    try:
+        if drains_moved:
+            balancer.clear_membership()
+        else:
+            balancer.write_membership(addresses, drained, mode=mode, published=_PUBLISHED)
+    except OSError as exc:
+        _error(f"reconcile: nothing was handed to the Route 53 copy ({type(exc).__name__}); every "
+               "backup name keeps what it has")
 # Set until this run has read it, and when it could not. Any address could
 # then be the balancer's, so none is printed (_redacted), and a record's
 # addresses are printed as a count (_shown). Unknown is the state a run starts
@@ -437,7 +707,10 @@ def read_balancer_address() -> None:
 
 
 def log(msg: str) -> None:
-    print(_redacted(msg), file=sys.stderr, flush=True)
+    # In one write: print() makes a second one for the newline, and another
+    # thread's line could come between the two.
+    sys.stderr.write(_redacted(msg) + "\n")
+    sys.stderr.flush()
 
 
 def _storage_access_token() -> str:
@@ -675,43 +948,67 @@ def reconcile_singleflight() -> Iterator[bool]:
         finish_reconcile_lease(lease, succeeded=True)
 
 
-# The deadline that every bounded call below honours while it is set, and
-# the phase it ends, which a DeadlineExceeded names. The membership records'
-# phase always has one (reconcile_membership, membership_deadline), so that
-# no retry of theirs can keep a pass from reaching the canonical names. In the
-# scheduled job (job_started) the derived names and the canonical phase have
-# one each too (derived_deadline, canonical_deadline), so that the pass ends,
-# its lease released, before the job's timeout. It is None otherwise, and
-# then every call is bounded by its own timeout alone, as it always was.
-_CALL_DEADLINE: float | None = None
-_CALL_PHASE = "the membership phase"
+class _CallBounds(threading.local):
+    """The deadline that every bounded call below honours while it is set,
+    and the phase it ends, which a DeadlineExceeded names: each thread's own.
+
+    The membership records' phase always has one (reconcile_membership,
+    membership_deadline), so that no retry of theirs can keep a pass from
+    reaching the canonical names. In the scheduled job (job_started) the
+    derived names and the canonical phase, or below the floor the floor phase
+    in its place, have one each too (derived_deadline, canonical_deadline), so
+    that the pass ends, its lease released, before the job's timeout. It is
+    None otherwise, and then every call is bounded by its own timeout alone,
+    as it always was.
+
+    A thread starts with none. What a run starts beside a phase is given its
+    own (_call_until); what a phase spreads over threads keeps the phase's
+    (_bounded_as_here).
+    """
+
+    deadline: float | None = None
+    phase = "the membership phase"
+
+
+_CALL = _CallBounds()
 
 
 class DeadlineExceeded(RuntimeError):
-    """The phase that set _CALL_DEADLINE ran out of time."""
+    """The phase that set the calling thread's deadline (_CALL) ran out of time."""
 
 
 @contextlib.contextmanager
 def _calls_until(deadline: float | None, phase: str = "the membership phase") -> Iterator[None]:
-    """Bound every call made inside by `deadline` (balancer._monotonic), if one is given.
+    """Bound every call this thread makes inside by `deadline` (balancer._monotonic), if one is given.
 
     A call that the deadline cuts short raises DeadlineExceeded, which says
     that `phase` reached its deadline.
     """
-    global _CALL_DEADLINE, _CALL_PHASE
-    previous = _CALL_DEADLINE, _CALL_PHASE
-    _CALL_DEADLINE, _CALL_PHASE = deadline, phase
+    previous = _CALL.deadline, _CALL.phase
+    _CALL.deadline, _CALL.phase = deadline, phase
     try:
         yield
     finally:
-        _CALL_DEADLINE, _CALL_PHASE = previous
-
-
-def _deadline_reached() -> DeadlineExceeded:
-    return DeadlineExceeded(f"{_CALL_PHASE} reached its deadline")
+        _CALL.deadline, _CALL.phase = previous
 
 
 _Answer = TypeVar("_Answer")
+
+
+def _call_until(deadline: float | None, phase: str, call: Callable[..., _Answer], /,
+                *args: object, **kwargs: object) -> _Answer:
+    """call(*args, **kwargs), bounded by `deadline` (_calls_until), on whatever thread runs it."""
+    with _calls_until(deadline, phase):
+        return call(*args, **kwargs)
+
+
+def _bounded_as_here(call: Callable[..., _Answer]) -> Callable[..., _Answer]:
+    """`call`, for another thread to run, bounded as this thread is now."""
+    return functools.partial(_call_until, _CALL.deadline, _CALL.phase, call)
+
+
+def _deadline_reached() -> DeadlineExceeded:
+    return DeadlineExceeded(f"{_CALL.phase} reached its deadline")
 
 
 def _answer_by(deadline: float, call: Callable[[], _Answer], cut: str, *, worker: str) -> _Answer:
@@ -748,25 +1045,39 @@ def _answer_by(deadline: float, call: Callable[[], _Answer], cut: str, *, worker
     return value  # type: ignore[return-value]
 
 
+def _answer_of(future: concurrent.futures.Future[_Answer]) -> _Answer:
+    """`future`'s answer, returned, or raised; waited for, while _CALL.deadline
+    is set, only until then (DeadlineExceeded)."""
+    left = None if _CALL.deadline is None else max(0.0, _CALL.deadline - balancer._monotonic())
+    if not concurrent.futures.wait([future], timeout=left).done:
+        raise _deadline_reached()
+    return future.result()
+
+
 def _bounded(timeout: float) -> float:
-    """`timeout`, cut to what is left before _CALL_DEADLINE; raises once it has passed."""
-    if _CALL_DEADLINE is None:
+    """`timeout`, cut to what is left before _CALL.deadline; raises once it has passed."""
+    if _CALL.deadline is None:
         return timeout
-    left = _CALL_DEADLINE - balancer._monotonic()
+    left = _CALL.deadline - balancer._monotonic()
     if left <= 0:
         raise _deadline_reached()
     return min(timeout, left)
 
 
 def _sleep_bounded(seconds: float) -> None:
-    """Sleep `seconds` before a retry; raises instead if that would pass _CALL_DEADLINE."""
-    if _CALL_DEADLINE is not None and balancer._monotonic() + seconds >= _CALL_DEADLINE:
+    """Sleep `seconds` before a retry; raises instead if that would pass _CALL.deadline."""
+    if _CALL.deadline is not None and balancer._monotonic() + seconds >= _CALL.deadline:
         raise _deadline_reached()
     time.sleep(seconds)
 
 
-def _run_by_the_deadline(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-    """subprocess.run(command, **kwargs), bounded by _CALL_DEADLINE while one is set.
+def _run_by_the_deadline(
+    command: list[str],
+    *,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    **kwargs: object,
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run(command, **kwargs), bounded by _CALL.deadline while one is set.
 
     Outside a phase this is subprocess.run, its own `timeout` (if any)
     alone, as it always was. Inside one the run gets at most what is left
@@ -776,13 +1087,16 @@ def _run_by_the_deadline(command: list[str], **kwargs: object) -> subprocess.Com
     may take it for an answer. A probe cut short is not an instance that
     failed its probe (attest), and a name whose probes were cut short is not
     a name with no qualified instance: it keeps its last-good record.
+
+    `run`, if given, runs the command in subprocess.run's place (_run_verifier).
     """
-    if _CALL_DEADLINE is None:
-        return subprocess.run(command, **kwargs)
+    run = subprocess.run if run is None else run
+    if _CALL.deadline is None:
+        return run(command, **kwargs)
     own = kwargs.get("timeout")
     left = _bounded(float("inf") if own is None else float(own))
     try:
-        return subprocess.run(command, **{**kwargs, "timeout": left})
+        return run(command, **{**kwargs, "timeout": left})
     except subprocess.TimeoutExpired:
         if own is None or left < own:
             raise _deadline_reached() from None
@@ -790,12 +1104,13 @@ def _run_by_the_deadline(command: list[str], **kwargs: object) -> subprocess.Com
 
 
 def gcloud_json(args: list[str]) -> object:
-    """Run a bounded read with retries and preserve the useful error text.
+    """Run a bounded read with retries; its errors never carry gcloud's output.
 
     The reconciler is a fail-closed control loop, but one transient metadata,
     token, or Google API timeout must not discard a complete attestation pass.
     Every attempt is bounded so retries cannot outlive the Cloud Run job, and
-    by _CALL_DEADLINE while one is set.
+    by _CALL.deadline while one is set. An attempt that runs to that
+    deadline raises DeadlineExceeded, whichever attempt it was.
     """
     if GCLOUD_ATTEMPTS < 1:
         raise ValueError("QUILL_GCLOUD_ATTEMPTS must be positive")
@@ -822,20 +1137,28 @@ def gcloud_json(args: list[str]) -> object:
             cut = isinstance(exc, subprocess.TimeoutExpired) and timeout < GCLOUD_TIMEOUT_SECONDS
         else:
             if result.returncode == 0:
-                try:
-                    return json.loads(result.stdout or "[]")
-                except json.JSONDecodeError as exc:
-                    last_error = f"invalid JSON: {exc}"
+                # gcloud answers an empty listing with [] and a describe
+                # with an object, never with nothing. An empty answer says
+                # nothing: read as [] it would be "no such record", and a
+                # canonical record that still holds the balancer's address
+                # would read as one that does not (balancer_engaged).
+                if not (result.stdout and result.stdout.strip()):
+                    last_error = "the answer was empty"
+                else:
+                    try:
+                        return json.loads(result.stdout)
+                    except json.JSONDecodeError as exc:
+                        last_error = f"invalid JSON: {exc}"
             else:
-                last_error = (result.stderr or result.stdout).strip() or (
-                    f"exit status {result.returncode}"
-                )
+                # Not what gcloud said: an error about a record can quote
+                # what the record holds, the balancer's address included.
+                last_error = f"exit status {result.returncode}"
         log(
             "reconcile: gcloud read failed "
             f"attempt={attempt}/{GCLOUD_ATTEMPTS} error={_redacted(last_error)[:500]}"
         )
         if attempt < GCLOUD_ATTEMPTS:
-            _sleep_bounded(0.5 * (2 ** (attempt - 1)))
+            _sleep_bounded(GCLOUD_RETRY_SECONDS * 2 ** (attempt - 1))
     if cut:
         # The last attempt was cut short: a read the deadline ended, as the
         # backoff before another attempt would have said.
@@ -846,34 +1169,89 @@ def gcloud_json(args: list[str]) -> object:
     )
 
 
-def discover_instances() -> list[dict]:
-    """RUNNING enclave instances, in a serving or pending region, with an external IP."""
-    rows = gcloud_json([
+def _running_enclave_rows() -> object:
+    """Every RUNNING enclave instance, as gcloud lists it."""
+    return gcloud_json([
         "compute", "instances", "list",
         "--filter", f"tags.items={ENCLAVE_TAG} AND status=RUNNING",
     ])
+
+
+def _access_configs(nic: object) -> list[dict]:
+    """An interface's access configs: none when the API leaves them out,
+    else a list that is not empty, of objects (ValueError otherwise)."""
+    if not isinstance(nic, dict):
+        raise ValueError("an interface that is not an object")
+    configs = members(nic["accessConfigs"]) if "accessConfigs" in nic else []
+    if not all(isinstance(config, dict) for config in configs):
+        raise ValueError("an access config that is not an object")
+    return configs
+
+
+def _running_instances(ignoring: Callable[[str, str], None] = lambda _name, _region: None) -> list[dict]:
+    """RUNNING enclave instances, in a serving or pending region, with an
+    external IP, as gcloud lists them now; RuntimeError for a listing that
+    cannot be understood. `ignoring` is called with the name and the region of
+    each one in any other region.
+
+    The pass's fleet (discover_instances), and every read of it after that
+    (instances_staying): what the first would refuse, the others refuse.
+    """
+    rows = _running_enclave_rows()
+    # gcloud lists no instance as []. Anything else that is not a list of
+    # instances, each named once, in a zone, with its interfaces, says
+    # nothing about the fleet (cloud_dns_records' value rule). The API
+    # leaves out what is not there: an interface with no external address
+    # lists no accessConfigs, and one whose address is not assigned no
+    # natIP; neither is ever listed empty. Every interface is read, not
+    # only those before the first address.
+    #
+    # Compute Engine names an instance once in its zone: no zone and name
+    # may be listed twice. The fleet is keyed by name (its addresses, its
+    # groups' members), so no name may be in it twice either; two instances
+    # of one name in zones the inventory leaves out are ignored as any
+    # instance there is.
+    if not isinstance(rows, list):
+        raise RuntimeError("the instance listing could not be understood")
     known_regions = known_enclave_regions()
     fleet = []
+    places: list[tuple[str, str]] = []
     for r in rows:
-        ip = None
-        for nic in r.get("networkInterfaces", []):
-            for ac in nic.get("accessConfigs", []) or []:
-                if ac.get("natIP"):
-                    ip = ac["natIP"]
-                    break  # first external IP wins — deterministic on multi-NIC
-            if ip:
-                break
-        zone = (r.get("zone") or "").rsplit("/", 1)[-1]
+        try:
+            if not isinstance(r, dict):
+                raise ValueError("an instance that is not an object")
+            name = identity(r.get("name"))
+            # A zone is listed as its URL; its last part is its name.
+            zone_url = r.get("zone")
+            if not isinstance(zone_url, str):
+                raise ValueError("a zone that is not text")
+            zone = identity(zone_url.rsplit("/", 1)[-1])
+            places.append((zone, name))
+            addresses = [identity(config["natIP"]) for nic in members(r.get("networkInterfaces"))
+                         for config in _access_configs(nic) if "natIP" in config]
+        except ValueError:
+            raise RuntimeError("the instance listing could not be understood") from None
+        # The first external address wins: deterministic on multi-NIC.
+        ip = addresses[0] if addresses else None
         region = zone.rsplit("-", 1)[0]
         if region not in known_regions:
-            log(
-                f"reconcile: ignoring {r['name']} in non-inventory region "
-                f"{region}"
-            )
+            ignoring(name, region)
             continue
         if ip:
-            fleet.append({"name": r["name"], "zone": zone,
+            fleet.append({"name": name, "zone": zone,
                           "region": region, "ip": ip})
+    try:
+        unique(places)
+        unique(instance["name"] for instance in fleet)
+    except ValueError:
+        raise RuntimeError("the instance listing could not be understood") from None
+    return fleet
+
+
+def discover_instances() -> list[dict]:
+    """The pass's fleet (_running_instances), which the probes are paced by (ProbeLimiter.register)."""
+    fleet = _running_instances(lambda name, region: log(f"reconcile: ignoring {name} in non-inventory region {region}"))
+    _PROBES.register(fleet)
     return fleet
 
 
@@ -930,7 +1308,7 @@ def recent_release_digests() -> list[str]:
                 f"attempt={attempt + 1}/3 exit={result.returncode}"
             )
         if attempt < 2:
-            time.sleep(0.5 * (2**attempt))
+            time.sleep(GCLOUD_RETRY_SECONDS * 2**attempt)
     return []
 
 
@@ -961,6 +1339,131 @@ def verifier_command(
             *(["--require-confidential-host", confidential_host] if confidential_host else [])]
 
 
+def attestations_per_probe(*, require_exporter: bool) -> int:
+    """How many attestations one verifier run asks its instance for.
+
+    One a sample (ATTESTATION_SAMPLES, each on a fresh connection), and with
+    the exporter binding a second on the same connection, the pin follow-up
+    (verify-attestation.py). ProbeLimiter charges the region for each.
+    """
+    return max(1, ATTESTATION_SAMPLES) * (2 if require_exporter else 1)
+
+
+# How long a killed verifier's process group has to close its output.
+VERIFIER_DRAIN_SECONDS = 2.0
+# How long after its probe's timeout a verifier ends by itself, whatever has
+# become of the reconciler (_VERIFIER_LIMIT).
+VERIFIER_LIMIT_GRACE_SECONDS = 5.0
+
+# What _run_verifier starts, as the leader of the verifier's process group:
+# it runs the verifier command in that group, and kills the whole group,
+# itself included, its first argument's seconds after it started. The
+# reconciler kills the group at the probe's timeout; this is for when it
+# cannot: a second Ctrl-C that cuts that kill short, one that lands before
+# Popen() has returned, or a reconciler that is gone (SIGKILL). Its exit
+# status is the command's, 128 + n for one a signal n ended; one that cannot
+# be started is reported on its standard error after _CANNOT_START, as the
+# OSError's arguments.
+_CANNOT_START = "verifier: cannot start: "
+_VERIFIER_LIMIT = f"""\
+import json, os, signal, subprocess, sys
+signal.signal(signal.SIGALRM, lambda *_: os.killpg(0, signal.SIGKILL))
+signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]))
+try:
+    code = subprocess.call(sys.argv[2:])
+except OSError as exc:
+    sys.exit({_CANNOT_START!r} + json.dumps([exc.errno, exc.strerror, exc.filename]))
+sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
+def _run_verifier(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run(argv, capture_output=True, text=True, timeout=timeout),
+    with the command in a process group of its own that is killed whole if
+    the run times out or is interrupted, before this raises, and that ends
+    by itself VERIFIER_LIMIT_GRACE_SECONDS after the timeout if it is not.
+
+    `uv run` starts the verifier as a child of its own and cannot pass on a
+    SIGKILL, which is what subprocess.run sends at its timeout. Killing `uv`
+    alone left the verifier running: still probing its instance after
+    attest() had given that address and its start to the next probe, and
+    after the run had ended and released its lease. Every process in the
+    group gets SIGKILL, which none can catch, and the group's leader is
+    reaped (_end_verifier), so attest() gives back its slot once nothing of
+    the probe can run, unless that kill is cut short or refused:
+
+    A Ctrl-C is raised where it lands. One that lands before Popen() has
+    returned, a second one that cuts _end_verifier short, or a kill that is
+    refused leaves the group to its leader (_VERIFIER_LIMIT), which kills it at
+    `timeout` + VERIFIER_LIMIT_GRACE_SECONDS from its start, as it does if
+    the reconciler is gone. A terminal's Ctrl-C does not reach the group:
+    it has a session of its own. Output is decoded with errors="replace": a
+    character the kill cut in half is no reason to lose the timeout.
+    """
+    process = None
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", _VERIFIER_LIMIT,
+             str(timeout + VERIFIER_LIMIT_GRACE_SECONDS), *argv],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace", start_new_session=True)
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        if process is not None:
+            _end_verifier(process)
+        raise
+    if process.returncode == 1 and stderr.startswith(_CANNOT_START):
+        # What Popen() would have raised with the command run directly
+        # (OSError picks the subclass its errno names).
+        raise OSError(*json.loads(stderr.removeprefix(_CANNOT_START)))
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _end_verifier(process: subprocess.Popen) -> None:
+    """Kill `process`'s group, read its output for a moment, close it, reap `process`.
+
+    `process` is the group's leader (_VERIFIER_LIMIT). The group is signalled
+    only while that leader is unreaped: until it is reaped its pid, the
+    group's id, cannot be another process's, and nothing but this call
+    reaps it. communicate() reaps it itself if it ends while a Ctrl-C is
+    raised (it waits a moment for it): then nothing is sent, as the leader
+    has ended, and `uv` and the verifier before it.
+
+    The leader is waited for only once the kill was sent (or the group was
+    found gone): a Ctrl-C that lands before it, or a kill that is refused,
+    leaves the group to its leader's limit and returns, or raises, without
+    waiting for it. A Ctrl-C can cut this short anywhere; the group then
+    ends at its leader's limit.
+    """
+    killed = False
+    try:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+                killed = True
+            except ProcessLookupError:
+                killed = True
+            except PermissionError:
+                # Refused (macOS refuses a group whose leader has ended and
+                # is not reaped yet): waited for only if it has ended.
+                killed = process.poll() is not None
+            if killed:
+                # Reaps the leader, and reads what the group wrote until it has all exited.
+                process.communicate(timeout=VERIFIER_DRAIN_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        # Something that left the group holds the output open, or it could
+        # not be read: stop reading.
+        pass
+    finally:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                # One that cannot be closed keeps neither the other open nor the leader unreaped.
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        if killed and process.returncode is None:
+            process.wait()
+
+
 def attest(
     ip: str,
     digest: str,
@@ -968,6 +1471,7 @@ def attest(
     *,
     confidential_host: str | None = None,
     require_exporter: bool = False,
+    halted: Callable[[], bool] | None = None,
 ) -> bool:
     """True iff the instance at `ip` passes full attestation for `api_host`.
 
@@ -976,10 +1480,14 @@ def attest(
     question is whether TLS ends in the workload or in something in front of
     it, and a failure only returns the name to instance addresses.
 
-    Inside a phase the probe is bounded by its deadline as well, and one the
-    deadline cuts short raises DeadlineExceeded rather than returning False
-    (_run_by_the_deadline): it says nothing of the instance, and a False
-    here takes the instance out of a name, or empties a policy name.
+    Inside a phase the probe is bounded by its deadline as well, its wait for
+    a start included, and one the deadline cuts short raises
+    DeadlineExceeded rather than returning False (_run_by_the_deadline): it
+    says nothing of the instance, and a False here takes the instance out of
+    a name, or empties a policy name. `halted`, asked until the probe starts
+    (ProbeLimiter.slot), raises ProbesHalted instead of starting it. A probe
+    that runs to the verifier's own timeout is unhealthy, and noted
+    (ProbeLimiter.timed_out).
     """
     try:
         # DNS membership gates on image-digest attestation identity + liveness:
@@ -989,12 +1497,21 @@ def attest(
         # against not-yet-upgraded instances before the MIG can roll, recreating
         # the G6 deploy deadlock. Strict binding remains covered by client
         # --samples / --binding-stress and the standalone trust check.
-        p = _run_by_the_deadline(
-            verifier_command(ip, digest, api_host, confidential_host=confidential_host,
-                             require_exporter=require_exporter),
-            capture_output=True, text=True, timeout=ATTESTATION_TIMEOUT_SECONDS,
-        )
+        probes = _PROBES
+        with probes.slot(ip, attestations_per_probe(require_exporter=require_exporter), _CALL.deadline, halted):
+            try:
+                p = _run_by_the_deadline(
+                    verifier_command(ip, digest, api_host, confidential_host=confidential_host,
+                                     require_exporter=require_exporter),
+                    run=_run_verifier, timeout=ATTESTATION_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                probes.timed_out(ip)
+                raise
         return p.returncode == 0
+    except ProbesClosed:
+        # Its run is over and nothing reads this answer; unhealthy all the same.
+        return False
     except (subprocess.TimeoutExpired, OSError) as e:
         # A probe failure (timeout, or an OSError such as a missing `uv`/verifier
         # or EMFILE under the thread pool) is a LOCALIZED unhealthy, not a crash
@@ -1007,18 +1524,30 @@ def _attest_instances(
     fleet: list[dict],
     digest: str,
 ) -> list[tuple[dict, bool]]:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-        return list(ex.map(lambda instance: (instance, attest(instance["ip"], digest)), fleet))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(fleet))) as ex:
+        return list(ex.map(_bounded_as_here(lambda instance: (instance, attest(instance["ip"], digest))), fleet))
 
 
 def attest_fleet_with_release_fallback(
     fleet: list[dict],
     trusted: list[str],
 ) -> tuple[list[tuple[dict, bool]], list[str]]:
-    """Attest against signed trust first; consult Artifact Registry only on failure."""
+    """Attest against signed trust first; consult Artifact Registry only on failure.
+
+    An instance whose probe ran to the verifier's own timeout is not
+    attested again: it never answered, and a wider digest set cannot change
+    that. Each retry of one would cost the pass that timeout again, before
+    any name is reached. It is probed again next pass, from the start.
+    """
     allowed = list(dict.fromkeys(trusted))
     results = _attest_instances(fleet, ",".join(allowed))
-    failed_indices = [index for index, (_instance, ok) in enumerate(results) if not ok]
+    hung = _PROBES.ran_to_timeout()
+    failed_indices = [index for index, (instance, ok) in enumerate(results)
+                      if not ok and instance["ip"] not in hung]
+    timed_out = sorted(instance["name"] for instance, ok in results if not ok and instance["ip"] in hung)
+    if timed_out:
+        log(f"reconcile: not attesting {timed_out} again against recent releases: "
+            "their probe ran to its timeout")
     if not failed_indices:
         return results, allowed
 
@@ -1038,14 +1567,22 @@ def current_dns_record(
     record: str,
     record_type: str,
 ) -> dict | None:
+    """The record set `record` of `record_type`; None only if gcloud lists none.
+
+    Read by the one rule every tool here reads a record set by
+    (cloud_dns_records.listed_record): an answer that is empty, not a list
+    of record sets, names the record twice, or gives it no values raises
+    RuntimeError, never "absent". What the answer held is not said, since
+    it can be the balancer's address.
+    """
     rows = gcloud_json([
         "dns", "record-sets", "list", "--zone", zone,
         "--name", record, "--type", record_type,
     ])
-    for r in rows:
-        if r.get("name") == record and r.get("type") == record_type:
-            return dict(r)
-    return None
+    try:
+        return listed_record(rows, record, record_type)
+    except ValueError as exc:
+        raise RuntimeError(f"the {record_type} record {record} could not be read: {exc}") from None
 
 
 def current_dns_ips(zone: str, record: str) -> list[str]:
@@ -1056,14 +1593,10 @@ def current_dns_ips(zone: str, record: str) -> list[str]:
 
 
 def current_dns_txt(zone: str, record: str) -> list[str]:
-    rows = gcloud_json([
-        "dns", "record-sets", "list", "--zone", zone,
-        "--name", record, "--type", "TXT",
-    ])
-    for row in rows:
-        if row.get("name") == record and row.get("type") == "TXT":
-            return list(row.get("rrdatas", []))
-    return []
+    """The TXT values of `record`: [] only if gcloud lists no such record
+    (current_dns_record); never [] for one it lists without values."""
+    row = current_dns_record(zone, record, "TXT")
+    return [] if row is None else list(row["rrdatas"])
 
 
 def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
@@ -1082,39 +1615,17 @@ def parse_drain_record(rrdatas: list[str]) -> tuple[str, dict[str, str]]:
         )
     payload = rrdatas[0].strip().strip('"')
     try:
-        mode, entries = balancer.split_state_payload(payload)
+        balancer.split_state_payload(payload)
     except ValueError:
         raise RuntimeError(
-            f"{DRAIN_RECORD} has unsupported payload {payload!r}"
+            f"{DRAIN_RECORD} has unsupported payload (not shown)"
         ) from None
-
-    drains: dict[str, str] = {}
-    if payload.split(";")[0] == _LEGACY_DRAIN_VERSION:
-        drains = {part: "operator" for part in entries if part}
-    else:
-        for entry in entries:
-            if not entry:
-                continue
-            region, separator, origin = entry.partition("=")
-            if not separator or region in drains:
-                raise RuntimeError(
-                    f"{DRAIN_RECORD} has invalid drain entry {entry!r}"
-                )
-            drains[region] = origin
-
-    invalid = sorted(region for region in drains if not _REGION_RE.fullmatch(region))
-    if invalid:
-        raise RuntimeError(f"{DRAIN_RECORD} has invalid region(s): {invalid}")
-    invalid_origins = sorted(
-        f"{region}={origin}"
-        for region, origin in drains.items()
-        if not _DRAIN_ORIGIN_RE.fullmatch(origin)
-    )
-    if invalid_origins:
-        raise RuntimeError(
-            f"{DRAIN_RECORD} has invalid drain origin(s): {invalid_origins}"
-        )
-    return mode, drains
+    try:
+        return balancer.state_drains(payload)
+    except ValueError as exc:
+        # Its message never says what the record holds (state_drains): an
+        # entry, a region or an origin can be anything.
+        raise RuntimeError(f"{DRAIN_RECORD} has {exc}") from None
 
 
 def parse_drain_rrdatas(rrdatas: list[str]) -> dict[str, str]:
@@ -1268,6 +1779,60 @@ def _check_pinned_drains() -> None:
         require_drains_unchanged(_PINNED_DRAINS, mode=_PINNED_MODE)
 
 
+def records_holding_the_balancer() -> list[str]:
+    """The canonical record, its mirrors and the plain NYTE name (where this
+    reconciler publishes it, reconcile_nyte) that hold the balancer's address
+    now.
+
+    Raises if the address or a record cannot be read: then it is not known.
+    An empty answer, or one that is not a list of record sets, is a record
+    that cannot be read (current_dns_record), never one that is absent.
+    """
+    global _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
+    # The run's read (read_balancer_address), or, if that one failed, a read
+    # with the full retries, kept for the rest of the run.
+    address = _BALANCER_ADDRESS or balancer.address()
+    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
+    held: list[str] = []
+    records = [(DNS_ZONE, RECORD), *CANONICAL_MIRRORS]
+    if NYTE_API_ALIASES_ENABLED and API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}:
+        records.append((NYTE_API_ZONE, NYTE_API_HOSTS[0] + "."))
+    for zone, record in records:
+        current = current_dns_record(zone, record, "A")
+        if current is not None and address in record_ips(current):
+            held.append(record)
+    return held
+
+
+def balancer_engaged(mode: str) -> bool:
+    """Do drains still have to follow the balancer (its backend capacities)?
+
+    With `mixed` or `only`, always. With `off`, until no canonical record
+    holds its address: `off` takes the address out at the next pass that
+    has an attested instance to publish in its place (canonical_below_the_floor),
+    and until then callers still reach it, so a drained region must still be
+    out of it. If that cannot be read, yes. Once the records are read without
+    it, `off` is what it always was.
+    """
+    if mode != "off":
+        return True
+    try:
+        held = records_holding_the_balancer()
+    except (balancer.Unreadable, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        _warn(
+            "balancer: the setting is off, but whether a canonical record still holds the "
+            f"balancer's address could not be read ({exc}); drains still follow the balancer"
+        )
+        return True
+    if held:
+        log(
+            f"balancer: the setting is off, but {held} still hold the balancer's address; "
+            "drains still follow the balancer until a pass takes it out"
+        )
+        return True
+    return False
+
+
 def update_persistent_drain(
     region: str,
     *,
@@ -1288,11 +1853,12 @@ def update_persistent_drain(
             drains[region] = origin
     else:
         drains.pop(region, None)
-    if mode == "off":
+    if mode == "off" and not balancer_engaged(mode):
         set_dns_txt(DNS_ZONE, DRAIN_RECORD, encode_drain_rrdatas(drains))
         return drains
-    # The balancer is published, so "drained" has to mean out of the balancer
-    # too. The order keeps an interruption on the safe side: a region is taken
+    # The balancer is published (or, with `off`, a canonical record still
+    # holds its address: balancer_engaged), so "drained" has to mean out of
+    # the balancer too. The order keeps an interruption on the safe side: a region is taken
     # out of the balancer BEFORE its drain is recorded and put back only AFTER
     # the drain is cleared, so what a crash can leave is "capacity 0, not
     # marked drained" (less capacity), never "marked drained, still a target".
@@ -1438,24 +2004,194 @@ class BalancerVerdict(NamedTuple):
     unsent: tuple[str, ...] = ()
 
 
-def leaving_instances(results: list[tuple[dict, bool]]) -> frozenset[str] | None:
-    """Instances that their group is deleting or abandoning, or None if unknown.
+class GroupListing(NamedTuple):
+    """What the gateway groups said about their instances in one pass."""
 
-    Only the groups of regions with an instance in `results` are read: an
-    instance outside them is not one this pass could publish. None means a
-    group could not be read; the caller then leaves nothing out, which is
-    what every pass did before groups were read at all.
+    # (region, instance name) -> current action, for every instance of every
+    # group that was read.
+    actions: dict[tuple[str, str], str]
+    # The regions whose group was read.
+    read: frozenset[str]
+    # The regions of the inventory, each holding one of the instances asked
+    # about, whose group could not be read.
+    unread: frozenset[str] = frozenset()
+
+
+def read_groups(instances: Iterable[dict], *, again: bool = False) -> GroupListing:
+    """The groups of the inventory's regions that hold one of `instances`,
+    each read on its own, all at once.
+
+    Together they take as long as the slowest of them: 48 s at most, for one
+    that never answers (balancer.gcloud_json: three attempts of 15 s and the
+    backoffs between them). A group that cannot be read is logged and left out
+    of `read`: what it says of its own instances is then unknown, and every
+    other region's instances are still judged by their own group. An instance
+    in a region with no group of the inventory is in none. `again` is a read
+    after the pass's first (instances_staying): it leaves instances out and
+    confirms none as staying, and what it logs says so.
+
+    Where there is a deadline (_CALL: the scheduled job's floor phase, and
+    every read of who is staying, instances_staying) the reads have until
+    then, and one that it cuts short is no group that cannot be read: it raises
+    DeadlineExceeded, so that no listing is returned without it.
     """
     groups = gcp_enclave_groups()
-    regions = sorted({inst["region"] for inst, _ok in results if inst["region"] in groups})
-    try:
-        return frozenset(balancer.instances_leaving({region: groups[region] for region in regions}))
-    except (balancer.Unreadable, ValueError) as exc:
-        log(
-            "reconcile: could not read which instances their groups are deleting "
-            f"({exc}); none is left out this pass"
-        )
-        return None
+    regions = sorted({inst["region"] for inst in instances if inst["region"] in groups})
+    deadline = _CALL.deadline
+    actions: dict[tuple[str, str], str] = {}
+    read: set[str] = set()
+    unread: set[str] = set()
+    # Each read is given the phase's deadline, and what it answered, or raised,
+    # is taken on this thread, in the regions' order. The pool waits for every
+    # read, however it is left.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(regions)), thread_name_prefix="groups") as pool:
+        answers = [pool.submit(balancer.group_members, region, groups[region], deadline=deadline)
+                   for region in regions]
+        for region, answer in zip(regions, answers):
+            try:
+                members = answer.result()
+            except balancer.DeadlineReached as exc:
+                raise DeadlineExceeded(f"{_deadline_reached()}: {exc}") from exc
+            except (balancer.Unreadable, ValueError) as exc:
+                log(f"reconcile: the instances of {groups[region]} could not be read ({exc}); " + (
+                    f"no more of {region} is left out as leaving this pass" if again else
+                    f"none of {region} is left out as leaving, or confirmed as staying, this pass"))
+                unread.add(region)
+                continue
+            actions.update({(region, name): action for name, action in members.items()})
+            read.add(region)
+    return GroupListing(actions, frozenset(read), frozenset(unread))
+
+
+def leaving_instances(listing: GroupListing) -> frozenset[str]:
+    """The instances that their group is deleting or abandoning."""
+    return frozenset(name for (_region, name), action in listing.actions.items()
+                     if action in balancer.LEAVING_ACTIONS)
+
+
+def staying_instances(listing: GroupListing, instances: list[dict]) -> tuple[list[dict], list[str]]:
+    """(staying, unconfirmed): the instances of `instances` that their own
+    region's group, read in this pass, lists under one of STAYING_ACTIONS,
+    and each other one as "<name> (<why>)".
+
+    An instance attests by its address, and it can leave its group after
+    that and before the group is read: one the group no longer lists, or
+    lists as leaving it, restarting or recreating it, is no member that
+    stands in for the balancer or survives below the floor. Nor is one
+    whose group could not be read.
+    """
+    staying: list[dict] = []
+    unconfirmed: list[str] = []
+    for inst in instances:
+        action = listing.actions.get((inst["region"], inst["name"]))
+        if inst["region"] not in listing.read:
+            unconfirmed.append(f"{inst['name']} (its region's group was not read)")
+        elif action is None:
+            unconfirmed.append(f"{inst['name']} (its group does not list it)")
+        elif action not in balancer.STAYING_ACTIONS:
+            unconfirmed.append(f"{inst['name']} (its group is {action} it)")
+        else:
+            staying.append(inst)
+    return staying, unconfirmed
+
+
+class StayingUnknown(RuntimeError):
+    """Which instances are still running and staying could not be read."""
+
+
+# How long that read may take, its retries included, in a pass with no
+# deadline of its own (any but the scheduled job's): such a pass goes on
+# without it (_probe_results), and the steps it runs in have timeouts.
+STAYING_READ_SECONDS = 10.0
+
+
+def instances_staying(instances: list[dict], mode: str, unread: set[str] | None = None) -> frozenset[str]:
+    """The names of `instances` still running at their address and, with the
+    setting on, that no group is deleting or abandoning.
+
+    Read for each derived name's step once its probes, started ahead
+    (start_derived_probes), have answered, and just before it writes
+    (DerivedProbes.read). An instance that stopped, was deleted or replaced,
+    or, with the setting on, began leaving its group since its probes ran is
+    left out of that name: its own probes, run when the step was reached,
+    left out an instance that had stopped answering, and the pass leaves
+    out one its group is deleting or abandoning. The running instances are
+    listed in every setting (_running_instances, as the pass's fleet was);
+    with the setting on, the groups of the instances' regions are read too,
+    beside that list, by the rule of the pass's first read of them
+    (read_groups): one that cannot be read leaves nothing of its own region
+    out, and every other region is judged by its own group.
+
+    `unread` holds the regions whose group the pass has already failed to
+    read, and gains those this read fails on. Their groups are not read again
+    here: one that never answers takes 48 s to fail (read_groups), and read
+    again for each name it would use up the phases that write them.
+
+    In the job every read is bounded by the phase's deadline (_CALL), and one
+    it cuts short raises DeadlineExceeded. Outside it, reads that are not all
+    in after STAYING_READ_SECONDS raise StayingUnknown: a group they cut
+    short is not one that cannot be read. So does a list of running instances
+    that fails, or that names none of `instances`, which this pass found
+    running moments ago: an empty answer is not taken as all of them gone.
+    Both reads are waited for, and a deadline that either of them reached is
+    what is raised, whatever the other did.
+    """
+    phase_ends = _CALL.deadline
+    deadline = balancer._monotonic() + STAYING_READ_SECONDS if phase_ends is None else phase_ends
+    failed = set() if unread is None else unread
+    asked = [inst for inst in instances if inst["region"] not in failed] if mode != "off" else []
+
+    def leaving_now() -> frozenset[str]:
+        listing = read_groups(asked, again=True)
+        failed.update(listing.unread)
+        return leaving_instances(listing)
+
+    # What each read raised: neither is lost because the other failed too.
+    listed: list[dict] = []
+    gone: frozenset[str] = frozenset()
+    errors: list[Exception] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="staying") as executor:
+        leaving = executor.submit(_call_until, deadline, _CALL.phase, leaving_now) if asked else None
+        try:
+            with _calls_until(deadline, _CALL.phase):
+                listed = _running_instances()
+            if instances and not {inst["name"] for inst in instances} & {row["name"] for row in listed}:
+                raise ValueError("the running instances' list names none of them")
+        except _READ_ERRORS as exc:
+            errors.append(exc)
+        if leaving is not None:
+            try:
+                gone = leaving.result()
+            except _READ_ERRORS as exc:
+                errors.append(exc)
+    for exc in errors:
+        if isinstance(exc, DeadlineExceeded):
+            if phase_ends is None:
+                raise StayingUnknown(
+                    "could not read again which instances are still running and staying "
+                    f"in {STAYING_READ_SECONDS:.0f} s"
+                ) from exc
+            raise DeadlineExceeded(
+                f"{_CALL.phase} reached its deadline while it read again which instances "
+                "are still running and staying"
+            ) from exc
+    if errors:
+        raise StayingUnknown(
+            "could not read again which instances are still running and staying "
+            f"({'; '.join(map(str, errors))})"
+        ) from errors[0]
+    running = {(row["name"], row["ip"]) for row in listed}
+    return frozenset(inst["name"] for inst in instances
+                     if (inst["name"], inst["ip"]) in running and inst["name"] not in gone)
+
+
+def staying_addresses(instances: list[dict], mode: str, unread: set[str] | None = None) -> frozenset[str]:
+    """The addresses of those of `instances` still running and staying
+    (instances_staying, and what it raises); none if there are none."""
+    if not instances:
+        return frozenset()
+    names = instances_staying(instances, mode, unread)
+    return frozenset(inst["ip"] for inst in instances if inst["name"] in names)
 
 
 def evaluate_balancer(
@@ -1533,11 +2269,19 @@ def evaluate_balancer(
         _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False
     except balancer.Unreadable as exc:
         reasons.append(str(exc))
-    # The alarm first, so that no other read can keep it from being raised.
+    # The alarm first, so that no other read can keep it from being raised,
+    # and said here: nothing reads the verdict of a pass that is stopped, or
+    # of a check that its deadline cuts short, before the verdict is in.
     if address is not None:
         if balancer.spoof_handshake(address, API_HOST.rstrip(".")):
             emergency = True
             reasons.append("the gateway path check failed (B7)")
+            # Terse on purpose: a rollout's and the five-minute workflow's logs
+            # are public. The runbook says what B7 is.
+            log(
+                "reconcile: EMERGENCY gateway path check failed (B7); see "
+                "docs/runbooks/gateway-balancer.md"
+            )
         elif not balancer.control_handshake(address, API_HOST.rstrip(".")):
             reasons.append("a plain TLS handshake through the balancer did not complete")
     try:
@@ -1583,12 +2327,16 @@ def evaluate_balancer(
                 )
         elif backend.capacity > 0:
             serving.append(backend)
-        else:
+        elif backend.capacity == 0:
             log(
                 f"reconcile: balancer: {backend.region} is not drained but its backend "
                 f"is at capacity 0, so it is out of the balancer; --clear-drain-region "
                 f"{backend.region} re-admits it"
             )
+        else:
+            # Neither above 0 nor 0 (balancer.backends reads no such capacity):
+            # not a region out of the balancer.
+            reasons.append(f"{backend.region}'s backend has no readable capacity")
 
     attested = {inst["name"]: (inst, ok) for inst, ok in results}
     healthy = 0
@@ -1750,37 +2498,84 @@ class BalancerPublisher:
         return sorted({*qualified_ips, self.verdict.address})
 
 
-def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bool) -> None:
-    """Below the floor nothing is reconciled, so the balancer's address is taken out here.
+def _error(message: str) -> None:
+    # An error annotation in a workflow run; a plain line anywhere else.
+    prefix = "::error::" if os.environ.get("GITHUB_ACTIONS") == "true" else "ERROR: "
+    log(prefix + message)
+
+
+def canonical_below_the_floor(
+    mode: str,
+    verdict: BalancerVerdict | None,
+    *,
+    apply: bool,
+    survivors: Callable[[], tuple[list[str], str | None]] = lambda: ([], "nothing was asked"),
+) -> bool:
+    """Below the floor nothing is reconciled, so the balancer's address is handled here.
 
     The floor leaves the last-good canonical records in place when fewer than
-    MIN_HEALTHY instances attest. With the setting on, such a record can hold
-    the balancer's address from an earlier pass, and this pass verified
-    nothing that stands behind it: fewer than MIN_HEALTHY attested instances
-    cannot satisfy P4, and the caller's-line finding (B7) ends here too. The
-    instance addresses stay, as the floor has always left them; the
-    balancer's goes.
+    MIN_HEALTHY instances attest. Such a record can hold the balancer's
+    address from an earlier pass, and this pass verified nothing that stands
+    behind it: fewer than MIN_HEALTHY attested instances cannot satisfy P4,
+    and the caller's-line finding (B7) ends here too.
 
-    A record that is the balancer's address alone (the setting `only`) is
-    left as it is: nothing attested can take its place, and keeping it is
-    what `only` does below the floor. The way back is `off`
-    (docs/runbooks/gateway-balancer.md, "Below the floor").
+      only   The records are left as they are, the balancer's address
+             included: it is what the setting publishes, and the balancer
+             itself sends connections only to instances its readiness check
+             reports ready. The way back is `off`. Except in the B7
+             emergency (the balancer takes a caller's PROXY line for its
+             own): then as `mixed`, below.
+      mixed  The balancer's address goes from a record that holds instance
+             addresses beside it; they stay, as the floor has always left
+             them. A record that is the balancer's address alone is left as
+             it is, and that is logged as an error.
+      off    The operator's way away from the balancer, which may be what is
+             broken, so its address goes in every case where something can
+             take its place. From a record that holds instance addresses
+             beside it, as with `mixed`. A record that is the balancer's
+             address alone gets `survivors()`: the instances that attest in
+             this pass, outside drained, pending and excluded regions, that
+             their own group lists as staying. One is enough: one attested
+             instance serves callers, a balancer the operator turned away
+             from may not. It is written at FLOOR_FALLBACK_TTL, and every
+             later pass below the floor under `off` gives a record that
+             carries it the survivors of that pass in turn, until a pass
+             above the floor republishes it: an instance that stops
+             attesting does not stay the one address callers get. With no
+             survivors the record is left and that is logged as an error.
+             The address is the one the run read at its start
+             (read_balancer_address): if that read failed it is not read
+             again, so no record is known to hold it and none is changed for
+             it (that is logged as an error), while a floor fallback still
+             follows the survivors.
 
-    A failed read or write is logged and not raised: the caller exits
-    non-zero either way. A drain set or a setting that changed meanwhile
-    still stops the pass (DrainsChangedError, from the write's own re-check).
+    No older list of addresses (the per-region records, say) ever takes the
+    balancer's place: it can hold instances that no longer attest or are
+    being deleted.
+
+    True if a record is the floor fallback after this pass (written now, or
+    left as it was because it already held the survivors). A failed read or
+    write is an error and is not raised: the caller exits non-zero either
+    way. A drain set or a setting that changed meanwhile still stops the
+    pass (DrainsChangedError, from the write's own re-check). So does the
+    deadline this runs under in the scheduled job (canonical_deadline): a
+    read, a group's read or a write that it cuts short is none of those
+    failures, says nothing of what a record or a group holds, and raises
+    DeadlineExceeded; nothing more is read or written.
     """
-    # Read once a run: evaluate_balancer, which this pass ran, read it or
-    # failed to with the full retries; that failure is not waited out again.
-    address = publisher.verdict.address
-    if address is None:
+    if mode == "only" and not (verdict is not None and verdict.emergency):
         log(
-            "reconcile: floor: the last-good records were not checked for the "
-            "balancer's address: it could not be read in this run"
+            "reconcile: floor: setting only: the canonical records are left as they "
+            "are, the balancer's address included; `--set-balancer-mode off` is the "
+            "way back (docs/runbooks/gateway-balancer.md, \"Below the floor\")"
         )
-        return
+        return False
     records = [(DNS_ZONE, RECORD, "canonical")]
     records += [(zone, record, "compatibility mirror") for zone, record in CANONICAL_MIRRORS]
+    # The plain NYTE name is not here: reconcile_nyte qualifies its own
+    # instances in every pass, below the floor included, and never keeps the
+    # balancer's address there (it needs a publishable balancer).
+    published: list[tuple[str, str, str, list[str], bool]] = []
     for zone, record, label in records:
         try:
             current = current_dns_record(zone, record, "A")
@@ -1788,29 +2583,94 @@ def withdraw_balancer_below_the_floor(publisher: BalancerPublisher, *, apply: bo
             if current is None or "routingPolicy" in current:
                 continue
             ips = record_ips(current)
-            if address not in ips:
-                continue
+        except DeadlineExceeded:
+            raise
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            _error(f"reconcile: floor: {label} {record} could not be read: {exc}")
+            continue
+        if ips:
+            published.append((zone, record, label, ips, current.get("ttl") == FLOOR_FALLBACK_TTL))
+    if not published:
+        return False
+    if verdict is not None:
+        # Read once a run: evaluate_balancer, which this pass ran, read it or
+        # failed to with the full retries; that failure is not waited out again.
+        address, unread = verdict.address, "it could not be read in this run"
+    else:
+        # `off` ran no evaluate_balancer: the run's own read, at its start
+        # (read_balancer_address: one attempt, within REDACTION_READ_SECONDS),
+        # and no other. If that one failed, no read with the retries follows:
+        # the way back does not wait on it. A record that holds the address
+        # then keeps it (said below), and the floor fallback still follows
+        # the survivors, since it holds only instances a pass published.
+        address, unread = _BALANCER_ADDRESS, "it could not be read at the start of this run"
+    if address is None:
+        _error(
+            "reconcile: floor: the last-good records were not checked for the "
+            f"balancer's address, so one that holds it keeps it: {unread}"
+        )
+        if mode != "off":
+            return False
+        # The floor fallback holds only instances a pass published, never
+        # the balancer's address: it still follows the survivors (below,
+        # `marked`). No other record is touched: none is `alone`.
+    standing: tuple[list[str], str | None] | None = None
+    fallback = False
+    for zone, record, label, ips, marked in published:
+        alone = address is not None and set(ips) == {address}
+        ttl: int | None = None
+        if address is not None and address in ips and not alone:
             kept = sorted(ip for ip in ips if ip != address)
+            change = (f"withdrawing the balancer's address from {label} {record}; the "
+                      f"last-good instance addresses {kept} stay")
+        elif mode == "off" and (alone or marked):
+            what = "the balancer's address alone" if alone else "the floor fallback"
+            if standing is None:
+                standing = survivors()
+            kept, unconfirmed = standing
             if not kept:
-                log(
-                    f"reconcile: floor: {label} {record} is the balancer's address "
-                    "alone; left in place, nothing attested can replace it"
+                why = unconfirmed or "no instance attests outside drained, pending and excluded regions"
+                _error(
+                    f"reconcile: floor: {label} {record} is {what} and the setting is off, but "
+                    f"nothing can take its place ({why}); left in place"
+                    + (", so callers still reach the balancer" if alone else "")
+                    + ". See docs/runbooks/gateway-balancer.md, \"Below the floor\""
                 )
                 continue
-            log(
-                f"reconcile: floor: withdrawing the balancer's address from {label} "
-                f"{record}; the last-good instance addresses {kept} stay"
+            if marked and sorted(ips) == kept:
+                fallback = True
+                log(f"reconcile: floor: {label} {record} is the floor fallback and holds the "
+                    f"{len(kept)} instance(s) that attest in this pass; left as it is")
+                continue
+            ttl = FLOOR_FALLBACK_TTL
+            change = (f"{label} {record} is {what} and the setting is off: publishing the "
+                      f"{len(kept)} instance(s) that attest in this pass {kept} in its place, "
+                      f"below the floor of {MIN_HEALTHY} (the floor fallback, TTL {ttl})")
+        elif alone:
+            _error(
+                f"reconcile: floor: {label} {record} is the balancer's address alone "
+                f"(setting {mode}), and fewer than {MIN_HEALTHY} instances attest, so "
+                "nothing current can take its place; left in place. See "
+                "docs/runbooks/gateway-balancer.md, \"Below the floor\""
             )
+            continue
+        else:
+            continue
+        try:
+            log(f"reconcile: floor: {change}")
             if apply:
-                set_dns_ips(zone, record, kept)
+                set_dns_ips(zone, record, kept, **({} if ttl is None else {"ttl": ttl}))
+                fallback = fallback or ttl is not None
                 log(f"reconcile: floor: APPLIED {label} {record}")
             else:
                 log(f"reconcile: floor: DRY-RUN {label} {record} (pass --apply to change DNS)")
+        except DeadlineExceeded:
+            raise
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            log(
-                f"reconcile: floor: could not withdraw the balancer's address from "
-                f"{label} {record}: {exc}"
-            )
+            what = ("publish the floor fallback in" if ttl is not None
+                    else "withdraw the balancer's address from")
+            _error(f"reconcile: floor: could not {what} {label} {record}: {exc}")
+    return fallback
 
 
 def replace_cname_with_ips(
@@ -1818,12 +2678,24 @@ def replace_cname_with_ips(
     record: str,
     cname: dict,
     ips: list[str],
+    *,
+    ttl: int | None = None,
 ) -> None:
-    """Atomically replace an existing CNAME with an attested A record."""
-    cname_values = [str(value) for value in cname.get("rrdatas", [])]
-    cname_ttl = int(cname.get("ttl") or TTL)
-    if not cname_values:
-        raise RuntimeError(f"CNAME {record} has no rrdatas")
+    """Atomically replace an existing CNAME with an attested A record.
+
+    `cname` is the record set as current_dns_record read it. What the
+    transaction removes must be exactly what the record holds, so both are
+    read here by the value rule: its rrdatas a non-empty list of names that
+    are not blank, none twice, and its TTL, if listed, a whole number of
+    seconds (0 included; absent is TTL). Anything else raises RuntimeError,
+    which does not say what it held, before any transaction starts."""
+    try:
+        cname_values = unique(identity(value) for value in members(cname.get("rrdatas")))
+    except ValueError:
+        raise RuntimeError(f"the CNAME {record} could not be read: it has no list of values") from None
+    cname_ttl = cname.get("ttl", TTL)
+    if isinstance(cname_ttl, bool) or not isinstance(cname_ttl, int) or cname_ttl < 0:
+        raise RuntimeError(f"the CNAME {record} could not be read: its TTL is not a number of seconds")
 
     with tempfile.TemporaryDirectory(prefix="quill-dns-transaction-") as temp_dir:
         transaction_file = str(Path(temp_dir) / "transaction.yaml")
@@ -1856,7 +2728,7 @@ def replace_cname_with_ips(
             "add", *ips,
             "--name", record,
             "--type", "A",
-            "--ttl", str(TTL),
+            "--ttl", str(TTL if ttl is None else ttl),
         ])
         # The transaction file is local until this call; nothing has changed
         # in the zone yet, so this is the last moment the drains can be checked.
@@ -1864,7 +2736,7 @@ def replace_cname_with_ips(
         _run(["execute"])
 
 
-def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
+def set_dns_ips(zone: str, record: str, ips: list[str], *, ttl: int | None = None) -> None:
     """Atomically set the A record to `ips` (replace; no transaction race).
 
     `record-sets update` overwrites the record's rrdatas + ttl regardless of the
@@ -1881,7 +2753,7 @@ def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
     cname = current_dns_record(zone, record, "CNAME")
     if cname is not None:
         try:
-            replace_cname_with_ips(zone, record, cname, ips)
+            replace_cname_with_ips(zone, record, cname, ips, **({} if ttl is None else {"ttl": ttl}))
             return
         except DeadlineExceeded:
             # Cut short by the phase's deadline: not a promotion that lost a
@@ -1905,7 +2777,7 @@ def set_dns_ips(zone: str, record: str, ips: list[str]) -> None:
         return _run_by_the_deadline(
             ["gcloud", "dns", "record-sets", verb, record,
              "--zone", zone, "--project", PROJECT,
-             "--type", "A", "--ttl", str(TTL), "--rrdatas", ",".join(ips)],
+             "--type", "A", "--ttl", str(TTL if ttl is None else ttl), "--rrdatas", ",".join(ips)],
             capture_output=True, text=True)
 
     verb = "update" if cur else "create"
@@ -1927,16 +2799,26 @@ def reconcile_dns_record(
     apply: bool,
     label: str,
     current_ips: list[str] | None = None,
+    floor_fallback: bool = False,
 ) -> None:
-    """Reconcile one canonical or compatibility record to one healthy set."""
+    """Reconcile one canonical or compatibility record to one healthy set.
+
+    `floor_fallback`: the record carries FLOOR_FALLBACK_TTL, and is written
+    again, at TTL, even if it holds `healthy_ips` already, so that a later
+    pass below the floor does not take it for the fallback. Applied, what
+    the record holds is handed to the Route 53 copy (_published)."""
     current = sorted(current_dns_ips(zone, record) if current_ips is None else current_ips)
-    if current == healthy_ips:
+    if current == healthy_ips and not floor_fallback:
         log(f"reconcile: {label} {record} already correct ({len(healthy_ips)} A)")
+        if apply:
+            _published(zone, record, healthy_ips)
         return
 
-    log(f"reconcile: {label} {record} {_shown(current)} -> {_shown(healthy_ips)}")
+    log(f"reconcile: {label} {record} {_shown(current)} -> {_shown(healthy_ips)}"
+        + (f" (the floor fallback, at TTL {TTL} again)" if floor_fallback else ""))
     if apply:
         set_dns_ips(zone, record, healthy_ips)
+        _published(zone, record, healthy_ips)
         log(f"reconcile: APPLIED {label} {record}")
     else:
         log(f"reconcile: DRY-RUN {label} {record} (pass --apply to change DNS)")
@@ -1967,7 +2849,8 @@ def verify_geo_zones(healthy: list[dict]) -> None:
         config = gcloud_json(["dns", "managed-zones", "describe", zone])
         if not isinstance(config, dict) or config.get("visibility") != "public":
             raise ValueError("GEO external health checks require a public managed zone")
-        dnssec = config.get("dnssecConfig", {}).get("state")
+        dnssec_config = config.get("dnssecConfig")
+        dnssec = dnssec_config.get("state") if isinstance(dnssec_config, dict) else None
         if dnssec not in {"off", "on"}:
             raise ValueError("GEO requires a known managed-zone DNSSEC state")
         if dnssec == "on" and any(len(ips) > 1 for ips in counts.values()):
@@ -2034,13 +2917,15 @@ def submit_dns_change(zone: str, change: dict) -> None:
     )
     # Token acquisition can take time; check immediately before the mutation.
     _check_pinned_drains()
-    if _CALL_DEADLINE is None:
+    if _CALL.deadline is None:
         with urllib.request.urlopen(request, timeout=_bounded(GCLOUD_TIMEOUT_SECONDS)) as response:
             result = json.load(response)
     else:
-        result = json.loads(_dns_change_by_the_deadline(request, _CALL_DEADLINE))
-    if not result.get("id"):
-        raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying")
+        result = json.loads(_dns_change_by_the_deadline(request, _CALL.deadline))
+    try:
+        identity(result.get("id") if isinstance(result, dict) else None)
+    except ValueError:
+        raise RuntimeError("Cloud DNS returned no change ID; re-read before retrying") from None
 
 
 # The most one receive of a change request's answer asks for
@@ -2051,7 +2936,8 @@ _DNS_CHANGE_READ_BYTES = 65536
 
 def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline: float, phase: str) -> bytes:
     """Send one change request and read its answer: the worker thread of
-    _dns_change_by_the_deadline.
+    _dns_change_by_the_deadline, for the caller's `phase` (this thread has
+    no _CALL of its own).
 
     `timeout` bounds each socket operation, as urlopen's always did. The
     body is read one receive at a time (read1), and the deadline is checked
@@ -2076,7 +2962,7 @@ def _dns_change_answer(request: urllib.request.Request, timeout: float, deadline
 
 
 def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float) -> bytes:
-    """A change request's answer, returned, or raised, by `deadline` (_CALL_DEADLINE).
+    """A change request's answer, returned, or raised, by `deadline` (_CALL.deadline).
 
     The request runs on a worker thread (_dns_change_answer), which this
     waits for only until the deadline (_answer_by), whatever the request is
@@ -2090,7 +2976,7 @@ def _dns_change_by_the_deadline(request: urllib.request.Request, deadline: float
     the deadline too, then, and is raised as that.
     """
     timeout = _bounded(GCLOUD_TIMEOUT_SECONDS)
-    phase = _CALL_PHASE
+    phase = _CALL.phase
     cut = f"{phase} reached its deadline before the change request answered"
     try:
         return _answer_by(deadline, lambda: _dns_change_answer(request, timeout, deadline, phase),
@@ -2111,8 +2997,11 @@ def replace_dns_record(zone: str, desired: dict, *, conflict_rereads: int = 1) -
     (reconcile_membership_record), passes 0, so that each of its attempts is
     one change request.
     """
-    if not record_ips(desired):
-        raise ValueError("refusing to publish an empty canonical record")
+    try:
+        record_ips(desired)
+    except ValueError as exc:
+        # record_ips raises for a policy that holds no address.
+        raise ValueError(f"refusing to publish an empty canonical record ({exc})") from None
     for attempt in range(conflict_rereads + 1):
         current = current_dns_record(zone, desired["name"], "A")
         if _same_dns_record(current, desired):
@@ -2145,16 +3034,20 @@ def reconcile_canonical_record(
     if not CANONICAL_GEO and not (current and "routingPolicy" in current):
         # Preserve the default flat writer and logs, including its race retry.
         reconcile_dns_record(zone, record, healthy_ips, apply=apply, label=label,
-                             current_ips=record_ips(current) if current else [])
+                             current_ips=record_ips(current) if current else [],
+                             floor_fallback=bool(current) and current.get("ttl") == FLOOR_FALLBACK_TTL)
         return
     desired = (canonical_geo_record(record, healthy) if CANONICAL_GEO and not force_flat else
                {"name": record, "type": "A", "ttl": TTL, "rrdatas": healthy_ips})
     if _same_dns_record(current, desired):
         log(f"reconcile: {label} {record} already correct")
+        if apply:
+            _published(zone, record, record_ips(desired))
         return
     log(f"reconcile: {label} {record} -> {json.dumps(desired, sort_keys=True)}")
     if apply:
         replace_dns_record(zone, desired)
+        _published(zone, record, record_ips(desired))
         log(f"reconcile: APPLIED {label} {record}")
     else:
         log(f"reconcile: DRY-RUN {label} {record} (pass --apply to change DNS)")
@@ -2235,7 +3128,9 @@ MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
 #   80.4 s), and the run began a little before the lease.
 #
 #   The canonical phase, the canonical name, its mirrors and the regional
-#   names (canonical_deadline), ends CANONICAL_RESERVED_SECONDS before it.
+#   names (canonical_deadline), ends CANONICAL_RESERVED_SECONDS before it. So
+#   does the floor phase, which takes its place below the floor
+#   (canonical_below_the_floor).
 #
 #   The lease's release (cleanup_deadline), after the [FAIL] lines, ends
 #   CLEANUP_RESERVED_SECONDS before it. What is left is for the task's
@@ -2244,7 +3139,11 @@ MEMBERSHIP_RECORD_RETRY_SECONDS = 2.0
 #   CLEANUP_MINIMUM_SECONDS.
 #
 # Every probe, read, write and backoff of a phase, a change request's answer
-# included, is bounded by its deadline (_calls_until, _run_by_the_deadline).
+# included, is bounded by its deadline (_calls_until, _run_by_the_deadline),
+# and so is what runs beside the phases: the derived names' probes, started
+# ahead, and the certificate delegations by derived_deadline, the regional
+# names' probes and the balancer's check by canonical_deadline (_call_until,
+# _answer_by). All of it has ended before the lease is released (_end_run).
 # A name that a deadline cuts short keeps its last-good record, and the pass
 # fails, with a `[FAIL]` line after every other name.
 MEMBERSHIP_PHASE_SECONDS = 45.0
@@ -2571,6 +3470,12 @@ def membership_deadline(run_started: float) -> float:
                run_started + RECONCILE_JOB_SECONDS - MEMBERSHIP_RESERVED_SECONDS)
 
 
+# How long a derived name's step waits for its tier's probes before it reads
+# again who is running and staying (DerivedProbes.read), so that it stops
+# waiting for an instance that stopped while its probes were out.
+DERIVED_RECHECK_SECONDS = 15.0
+
+
 def derived_deadline(started: float | None) -> float | None:
     """When the derived names' phase must be over (balancer._monotonic):
     DERIVED_RESERVED_SECONDS before the timeout of the scheduled job, which
@@ -2580,7 +3485,8 @@ def derived_deadline(started: float | None) -> float | None:
 
 def canonical_deadline(started: float | None) -> float | None:
     """When the canonical phase (the canonical name, its mirrors and the
-    regional names) must be over (balancer._monotonic):
+    regional names), or below the floor the floor phase in its place
+    (canonical_below_the_floor), must be over (balancer._monotonic):
     CANONICAL_RESERVED_SECONDS before the timeout of the scheduled job, which
     `started` (job_started). None in any other pass, which has no timeout."""
     return None if started is None else started + RECONCILE_JOB_SECONDS - CANONICAL_RESERVED_SECONDS
@@ -2715,11 +3621,97 @@ def provision_challenge_delegations(zone_hosts, *, apply: bool) -> None:
             raise RuntimeError(f"refusing to overwrite unrelated certificate delegation: {record}")
         log(f"reconcile: certificate delegation {record} -> {target}")
         if apply:
-            subprocess.run(
+            _run_by_the_deadline(
                 ["gcloud", "dns", "record-sets", "create", record, "--zone", zone,
                  "--project", PROJECT, "--type", "CNAME", "--ttl", str(TTL), "--rrdatas", target],
                 check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
             )
+
+
+class Probed(NamedTuple):
+    """One tier's probes, started before the step that reads them
+    (start_derived_probes), with what they were started for: `probes`
+    holds the answers, `tier` names this one's."""
+
+    ips: tuple[str, ...]
+    digest: str
+    hosts: tuple[str, ...]
+    probes: "DerivedProbes"
+    tier: str
+
+
+def _probed_ips(healthy: list[dict]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(instance["ip"] for instance in healthy))
+
+
+def _probe_results(probed: Probed | None, healthy: list[dict], digest: str,
+                   hosts: tuple[str, ...], probe, ip_of: Callable[[tuple], str]):
+    """`probed`'s answers for those of these instances still running and
+    staying (DerivedProbes.read), if it was started for them, this digest
+    and these names; otherwise the same probes, run now. `ip_of` is the
+    address a result is for.
+
+    When who is still running and staying cannot be read, the answers are
+    not used. The job's step then fails (StayingUnknown) and its names keep
+    what they hold until the next pass, minutes later. Any other pass, which
+    a rollout or a recovery may be waiting for, probes now, as every pass
+    did before probes were started ahead: whoever the pass began with, less
+    those that a read which answered has found gone (DerivedProbes.drop).
+    """
+    if probed is not None:
+        ips = set(_probed_ips(healthy))
+        if (probed.digest, probed.hosts) != (digest, hosts) or not ips <= set(probed.ips):
+            log("reconcile: probes started ahead were for other instances, digests or names; probing now")
+        else:
+            try:
+                return [result for result in probed.probes.read(probed.tier, healthy) if ip_of(result) in ips]
+            except StayingUnknown as exc:
+                if probed.probes.deadline is not None:  # the job, which alone gives them one
+                    raise
+                log(f"reconcile: {exc}; not using the {probed.tier} probes started ahead, probing now")
+            probed.probes.stop()
+            gone = probed.probes.dropped()
+            healthy = [inst for inst in healthy if inst["ip"] not in gone]
+    return probe(healthy, digest)
+
+
+def nyte_published() -> bool:
+    return NYTE_API_ALIASES_ENABLED and API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}
+
+
+def _halt(halted: Callable[[], bool] | None) -> None:
+    """Raise ProbesHalted if `halted` says the probes started ahead were stopped."""
+    if halted is not None and halted():
+        raise ProbesHalted()
+
+
+def _ahead(halted: Callable[[], bool] | None) -> dict:
+    """attest()'s argument for a probe started ahead: `halted` stops it until
+    it starts. None for a probe run where its step is."""
+    return {} if halted is None else {"halted": halted}
+
+
+def _nyte_instance(ip: str, digest: str,
+                   halted: Callable[[], bool] | None = None) -> list[tuple[str, str, bool]]:
+    """(host, ip, passed) for each NYTE name on one instance, one after another.
+
+    `halted`, asked before each probe and until it starts, stops the rest
+    (ProbesHalted)."""
+    results = []
+    for host in NYTE_API_HOSTS:
+        _halt(halted)
+        results.append((host, ip, attest(ip, digest, api_host=host, **(
+            {"confidential_host": host} if host == NYTE_API_HOSTS[1] else {}
+        ), **_ahead(halted))))
+    return results
+
+
+def nyte_probes(healthy: list[dict], digest: str) -> list[tuple[str, str, bool]]:
+    """(host, ip, passed) for each NYTE name on each instance, instances side by side."""
+    ips = _probed_ips(healthy)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(ips))) as executor:
+        probe = _bounded_as_here(lambda ip: _nyte_instance(ip, digest))
+        return [item for batch in executor.map(probe, ips) for item in batch]
 
 
 def reconcile_nyte(
@@ -2728,6 +3720,7 @@ def reconcile_nyte(
     *,
     apply: bool,
     publisher: BalancerPublisher | None = None,
+    probed: Probed | None = None,
 ) -> None:
     """Qualify NYTE independently so its rollout cannot remove existing TR hosts.
 
@@ -2735,19 +3728,13 @@ def reconcile_nyte(
     the confidential alias additionally proves fail-closed privacy enforcement.
     The input already excludes drained/pending regions. Every DNS write uses
     the enclosing pinned-drain snapshot just like the canonical records.
+    `probed` is these probes started earlier in the pass (start_derived_probes).
     """
-    if not NYTE_API_ALIASES_ENABLED or API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
+    if not nyte_published():
         return
 
-    def check_instance(ip: str) -> list[tuple[str, str, bool]]:
-        return [(host, ip, attest(ip, digest, api_host=host, **(
-            {"confidential_host": host} if host == NYTE_API_HOSTS[1] else {}
-        ))) for host in NYTE_API_HOSTS]
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
-        results = [item for batch in executor.map(
-            check_instance, dict.fromkeys(instance["ip"] for instance in healthy),
-        ) for item in batch]
+    results = _probe_results(probed, healthy, digest, NYTE_API_HOSTS, nyte_probes,
+                             lambda result: result[1])
     for host in NYTE_API_HOSTS:
         ips = sorted({ip for name, ip, ok in results if name == host and ok})
         record = host + "."
@@ -2783,12 +3770,39 @@ def provision_confidential_challenge_delegation(*, apply: bool) -> None:
         return
     log(f"reconcile: confidential certificate delegation {record} -> {target}")
     if apply:
-        subprocess.run(
+        _run_by_the_deadline(
             ["gcloud", "dns", "record-sets", "update" if current else "create", record,
              "--zone", "quillrouter-com", "--project", PROJECT, "--type", "CNAME",
              "--ttl", str(TTL), "--rrdatas", target],
             check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
         )
+
+
+def policy_names_published() -> bool:
+    return API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}
+
+
+def _policy_instance(ip: str, digest: str, hosts: tuple[str, ...],
+                     halted: Callable[[], bool] | None = None) -> list[tuple[str, bool]]:
+    """(ip, passed) for each policy name of a tier on one instance.
+
+    `halted`, asked before each probe and until it starts, stops the rest
+    (ProbesHalted)."""
+    # One launcher serializes issuance for every SNI on this gateway.
+    # Keep fresh, independent proofs without flooding its bounded queue.
+    results = []
+    for name in hosts:
+        _halt(halted)
+        results.append((ip, attest(ip, digest, api_host=name, confidential_host=name, **_ahead(halted))))
+    return results
+
+
+def policy_probes(healthy: list[dict], digest: str, hosts: tuple[str, ...]) -> list[tuple[str, bool]]:
+    """(ip, passed) for each policy name of a tier on each instance, instances side by side."""
+    ips = _probed_ips(healthy)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(ips))) as executor:
+        probe = _bounded_as_here(lambda ip: _policy_instance(ip, digest, hosts))
+        return [result for results in executor.map(probe, ips) for result in results]
 
 
 def reconcile_confidential(
@@ -2798,29 +3812,24 @@ def reconcile_confidential(
     apply: bool,
     trusted_only: bool = False,
     publisher: BalancerPublisher | None = None,
+    probed: Probed | None = None,
 ) -> None:
     """Never mirror old attested binaries that lack confidential-host enforcement.
 
     Rollout drains also apply here. Unlike the general liveness records, an
     empty policy-qualified set removes the record rather than retaining an
     unsafe last-good set. A failed probe cannot relax the privacy guarantee.
+    `probed` is these probes started earlier in the pass (start_derived_probes).
     """
-    if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
+    if not policy_names_published():
         return
     hosts = TRUSTED_HOSTS if trusted_only else CONFIDENTIAL_HOSTS
     zones = TRUSTED_GCP_ZONES if trusted_only else (("trustedrouter-com", hosts[0]), ("quillrouter-com", hosts[1]))
     tier = "trusted" if trusted_only else "confidential"
 
-    def check_instance(ip: str) -> list[tuple[str, bool]]:
-        # One launcher serializes issuance for every SNI on this gateway.
-        # Keep fresh, independent proofs without flooding its bounded queue.
-        return [(ip, attest(ip, digest, api_host=name, confidential_host=name))
-                for name in hosts]
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
-        eligible = [result for results in executor.map(
-            check_instance, dict.fromkeys(instance["ip"] for instance in healthy),
-        ) for result in results]
+    eligible = _probe_results(probed, healthy, digest, hosts,
+                              lambda instances, digests: policy_probes(instances, digests, hosts),
+                              lambda result: result[0])
     failed = {ip for ip, ok in eligible if not ok}
     ips = sorted({ip for ip, ok in eligible if ok} - failed)
     log(f"reconcile: {tier} readiness qualified={len(ips)}/{len(healthy)}")
@@ -2842,6 +3851,9 @@ def reconcile_confidential(
                      "--project", PROJECT, "--type", "A", "--quiet"],
                     check=True, capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS,
                 )
+                _published(zone, record, [])
+        elif apply:
+            _published(zone, record, [])
     if not ips:
         log(f"reconcile: ERROR: no policy-qualified {tier} gateway; {tier} DNS remains fail-closed")
 
@@ -2852,18 +3864,297 @@ def reconcile_trusted(
     *,
     apply: bool,
     publisher: BalancerPublisher | None = None,
+    probed: Probed | None = None,
 ) -> None:
-    if API_HOST not in {"api.trustedrouter.com", "api.quillrouter.com"}:
+    if not policy_names_published():
         return
     if not signed_digests:
         raise RuntimeError("no approved gateway digest available for Trusted API verification")
     extra = {} if publisher is None else {"publisher": publisher}
+    if probed is not None:
+        extra["probed"] = probed
     reconcile_confidential(healthy, ",".join(signed_digests), apply=apply, trusted_only=True, **extra)
+
+
+class DerivedProbes:
+    """The NYTE, confidential and trusted probes of one pass, started ahead.
+
+    Each instance has one chain: its NYTE names, then its confidential
+    names, then its trusted names, one probe at a time, as the steps ask
+    them. Each instance's answer for each tier is its own, so a tier's step
+    waits only for the instances still in it, and no instance waits for the
+    slowest one between tiers.
+
+    A step reads its tier with read(), which waits for the tier's answers
+    and then reads which instances are still running and staying
+    (instances_staying) right before the step writes. An instance that read
+    leaves out is dropped: it starts no more probes (each probe asks first,
+    and keeps asking while it waits for its start, ProbeLimiter.slot), no
+    later tier waits for it, and nothing it answered or raised is read.
+    stop() drops every instance. Every answer is set, and cancelled, under
+    one lock. Every probe, wait and read ends by `deadline`, if there is one
+    (derived_deadline, in the job): a probe the deadline cuts short, or that
+    could not start by it, answers nothing. wait_ended() waits for every
+    chain to end, its last tier answered or its instance dropped, stopped or
+    out of time.
+    """
+
+    def __init__(self, healthy: list[dict], tiers: list[tuple[str, Callable]], *,
+                 mode: str, unread: set[str] | None = None, deadline: float | None) -> None:
+        self.ips = _probed_ips(healthy)
+        self.mode = mode
+        self._unread = set() if unread is None else unread
+        self.deadline = deadline
+        self._tiers = tiers
+        self._answers = {name: {ip: concurrent.futures.Future() for ip in self.ips} for name, _probe in tiers}
+        self._dropped: set[str] = set()
+        self._stopped = False
+        # A read of who is staying that failed, or was cut short: no answer
+        # is used after it this pass (read()).
+        self._unknown: StayingUnknown | DeadlineExceeded | None = None
+        self._lock = threading.Lock()
+        # The chains not yet ended, and an event set once none is left.
+        self._running = len(self.ips)
+        self._ended = threading.Event()
+        if not self._running:
+            self._ended.set()
+
+    def start(self) -> None:
+        if self.ips:
+            executor = _background("derived-probes", workers=_probe_threads(len(self.ips)))
+            for ip in self.ips:
+                executor.submit(self._chain, ip)
+
+    def wait_ended(self, deadline: float | None) -> bool:
+        """Wait, until `deadline` at most if there is one, for every chain to end; True if all have."""
+        return self._ended.wait(None if deadline is None else max(0.0, deadline - balancer._monotonic()))
+
+    def _halted(self, ip: str) -> bool:
+        with self._lock:
+            return self._stopped or ip in self._dropped
+
+    def _chain(self, ip: str) -> None:
+        try:
+            _call_until(self.deadline, "the derived phase", self._probe_tiers, ip)
+        finally:
+            with self._lock:
+                self._running -= 1
+                if not self._running:
+                    self._ended.set()
+
+    def _probe_tiers(self, ip: str) -> None:
+        for name, probe in self._tiers:
+            answer = self._answers[name][ip]
+            try:
+                batch = probe(ip, lambda: self._halted(ip))
+            except (ProbesHalted, DeadlineExceeded):
+                # Dropped or stopped, its answers cancelled with it; or cut
+                # short by the deadline, as every later probe would be: no
+                # answer, so a step still waiting for one writes nothing
+                # (read()).
+                return
+            except BaseException as exc:  # noqa: BLE001 - handed to the step, which raises it
+                # What that step would have raised when it probed, raised
+                # there; the instance's later tiers are probed all the same.
+                with self._lock:
+                    if not answer.done():
+                        answer.set_exception(exc)
+                continue
+            with self._lock:
+                if not answer.done():
+                    answer.set_result(batch)
+
+    def drop(self, ips: set[str]) -> None:
+        """Start no more probes for `ips`, those waiting for a start
+        included, and wait for none of theirs."""
+        with self._lock:
+            self._dropped |= ips
+            for answers in self._answers.values():
+                for ip in ips & answers.keys():
+                    answers[ip].cancel()
+        # After the lock: a waiting probe asks _halted() under the limiter's.
+        _PROBES.wake()
+
+    def stop(self) -> None:
+        """Start no more probes at all, those waiting for a start included,
+        and wait for none."""
+        with self._lock:
+            self._stopped = True
+            for answers in self._answers.values():
+                for answer in answers.values():
+                    answer.cancel()
+        _PROBES.wake()
+
+    def _check_known(self) -> None:
+        """Raise the StayingUnknown or DeadlineExceeded that a read of who is
+        staying ended with, if one has."""
+        with self._lock:
+            unknown = self._unknown
+        if unknown is not None:
+            raise unknown
+
+    def _left_in(self, instances: list[dict]) -> list[dict]:
+        """Those of `instances` not dropped; raises StayingUnknown once stopped."""
+        with self._lock:
+            if self._stopped:
+                raise StayingUnknown("the probes started ahead were stopped")
+            return [inst for inst in instances if inst["ip"] not in self._dropped]
+
+    def _keep_staying(self, tier: str, instances: list[dict]) -> None:
+        """Drop those of `instances` no longer running and staying; raises
+        StayingUnknown, or DeadlineExceeded at the deadline.
+
+        A read that fails is remembered: the gcloud read behind it has
+        already been retried, and each later step would spend as long
+        failing again, so none of them uses its answers this pass either."""
+        self._check_known()
+        left = self._left_in(instances)
+        if not left:
+            return
+        try:
+            staying = instances_staying(left, self.mode, self._unread)
+        except (StayingUnknown, DeadlineExceeded) as exc:
+            with self._lock:
+                self._unknown = exc
+            raise
+        gone = [inst for inst in left if inst["name"] not in staying]
+        if gone:
+            label = "NYTE" if tier == "nyte" else tier
+            log(
+                f"reconcile: leaving {sorted(inst['name'] for inst in gone)} out of the {label} names "
+                "and every name after them: since their probes started, they stopped running or "
+                "began leaving their group"
+            )
+            self.drop({inst["ip"] for inst in gone})
+
+    def check_used(self) -> None:
+        """Raise the StayingUnknown after which, outside the job, no name is
+        written from probes started ahead, if a read has failed so (_probe_results)."""
+        if self.deadline is None:
+            self._check_known()
+
+    def dropped(self) -> frozenset[str]:
+        """The addresses of the instances dropped so far."""
+        with self._lock:
+            return frozenset(self._dropped)
+
+    def read(self, tier: str, healthy: list[dict]) -> list:
+        """`tier`'s answers for those of `healthy` still running and staying.
+
+        Waits for the tier's answers from every instance not dropped. While
+        some are still out after DERIVED_RECHECK_SECONDS, reads who is
+        running and staying, so that one that stopped meanwhile is waited
+        for no longer. Once all are in, reads it again, just before the
+        step writes, and drops whoever left. Raises DeadlineExceeded if the
+        answers or that last read are not in by the deadline, and
+        StayingUnknown if any such read fails (this pass, for any tier): no
+        answer is used then (_probe_results). An answer that raised is
+        raised here, as the step's own probe would have raised it.
+        """
+        # What it waited for would not be read.
+        self._check_known()
+        wanted = [inst for inst in healthy if inst["ip"] in self._answers[tier]]
+        while True:
+            out = [answer for answer in (self._answers[tier][inst["ip"]] for inst in self._left_in(wanted))
+                   if not answer.done()]
+            if not out:
+                break
+            wait = DERIVED_RECHECK_SECONDS
+            if self.deadline is not None:
+                wait = min(wait, self.deadline - balancer._monotonic())
+                if wait <= 0:
+                    raise DeadlineExceeded(
+                        f"the derived phase reached its deadline before the {tier} probes were all answered")
+            _done, still_out = concurrent.futures.wait(out, timeout=wait)
+            if still_out:
+                self._keep_staying(tier, wanted)
+        self._keep_staying(tier, wanted)
+        results = []
+        for inst in self._left_in(wanted):
+            try:
+                results.extend(self._answers[tier][inst["ip"]].result(timeout=0))
+            except concurrent.futures.CancelledError as exc:
+                raise StayingUnknown(f"the {tier} probes were stopped") from exc
+        return results
+
+
+def start_derived_probes(
+    healthy: list[dict],
+    digest: str,
+    signed_digests: list[str],
+    *,
+    mode: str = "off",
+    unread: set[str] | None = None,
+    deadline: float | None = None,
+) -> dict[str, Probed]:
+    """Start the NYTE, confidential and trusted probes now, in the background.
+
+    The same probes, with the same arguments, that reconcile_nyte,
+    reconcile_confidential and reconcile_trusted would run when they are
+    reached: each reads its own (Probed, matched by instances, digest and
+    names) and writes exactly as it would have, for the instances still
+    running and staying when its probes have answered (DerivedProbes.read).
+    Started once the pass knows `healthy` (after the drain snapshot and the
+    leaving read), they run while the pass checks the balancer and writes
+    the records before them, instead of after. Only the tiers the pass will
+    reach are started. `mode` is the balancer setting and `unread` the regions
+    whose group could not be read this pass (which instances are staying:
+    instances_staying), `deadline` when every answer must be in
+    (derived_deadline; None outside the job, where each probe has its own
+    timeout alone).
+    """
+    tiers: list[tuple[str, str, tuple[str, ...], Callable]] = []
+    if nyte_published():
+        tiers.append(("nyte", digest, NYTE_API_HOSTS,
+                      lambda ip, halted: _nyte_instance(ip, digest, halted)))
+    if policy_names_published():
+        tiers.append(("confidential", digest, CONFIDENTIAL_HOSTS,
+                      lambda ip, halted: _policy_instance(ip, digest, CONFIDENTIAL_HOSTS, halted)))
+        if signed_digests:
+            signed = ",".join(signed_digests)
+            tiers.append(("trusted", signed, TRUSTED_HOSTS,
+                          lambda ip, halted: _policy_instance(ip, signed, TRUSTED_HOSTS, halted)))
+    if not tiers:
+        return {}
+    probes = DerivedProbes(healthy, [(name, probe) for name, _digest, _hosts, probe in tiers],
+                           mode=mode, unread=unread, deadline=deadline)
+    probes.start()
+    return {name: Probed(probes.ips, tier_digest, hosts, probes, name)
+            for name, tier_digest, hosts, _probe in tiers}
+
+
+def stop_derived_probes(derived: dict[str, Probed]) -> None:
+    """Start no more of the probes started ahead, and wait for none of them.
+
+    A probe still waiting for its start leaves the queue without starting
+    (ProbeLimiter.slot), so that nothing queued behind it, the regional
+    probes included, waits for it. One already running ends at its own
+    timeout, or at derived_deadline in the job (ProbeLimiter holds its
+    address meanwhile); every answer not yet in is cancelled.
+    """
+    for probed in derived.values():
+        probed.probes.stop()
 
 
 def provision_trusted_delegations(*, apply: bool) -> None:
     if API_HOST in {"api.trustedrouter.com", "api.quillrouter.com"}:
         provision_challenge_delegations(TRUSTED_GCP_ZONES[1:], apply=apply)
+
+
+def provision_delegations(*, apply: bool) -> bool:
+    """Every certificate delegation, in order; True if any failed (logged, not raised)."""
+    failed = False
+    for label, provision in (
+        ("NYTE", provision_nyte_challenge_delegation),
+        ("confidential", provision_confidential_challenge_delegation),
+        ("Trusted", provision_trusted_delegations),
+    ):
+        try:
+            provision(apply=apply)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            failed = True
+            log(f"reconcile: {label} certificate delegation failed: {exc}")
+    return failed
 
 
 def regional_host(region: str) -> str:
@@ -2882,6 +4173,19 @@ def attest_regional_instances(
     api-<region>.quillrouter.com at that point creates regional-only
     RemoteProtocolError failures during deploys.
     """
+    return regional_attested(probe_regional_instances(healthy, digest))
+
+
+def probe_regional_instances(
+    healthy: list[dict],
+    digest: str,
+) -> list[tuple[dict, str, bool]]:
+    """attest_regional_instances' probes: (instance, regional name, passed), logging nothing.
+
+    main() starts them in the background once the derived names' probes have
+    ended (probe_regional_after), and logs them in their place
+    (regional_attested).
+    """
     known_regions = known_enclave_regions()
     regional_candidates = [
         (inst, regional_host(inst["region"]))
@@ -2889,20 +4193,45 @@ def attest_regional_instances(
         if inst["region"] in known_regions
     ]
     if not regional_candidates:
-        return {}
+        return []
 
+    def probe(item: tuple[dict, str]) -> tuple[dict, str, bool]:
+        inst, host = item
+        return inst, host, attest(inst["ip"], digest, host)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_probe_threads(len(regional_candidates))) as ex:
+        return list(ex.map(_bounded_as_here(probe), regional_candidates))
+
+
+def probe_regional_after(
+    healthy: list[dict],
+    digest: str,
+    ahead: DerivedProbes | None,
+) -> list[tuple[dict, str, bool]]:
+    """probe_regional_instances, once the probes started ahead have ended.
+
+    main() starts this as it starts the derived names' probes, so that the
+    regional probes run as soon as no derived probe is left to wait behind
+    on its address (one probe per address, ProbeLimiter), and not after the
+    trusted names are written: a pass whose derived writes run long still
+    has its regional probes in by the canonical phase's deadline, which bounds
+    them (_CALL; none outside the job). An instance those probes dropped by
+    then, stopped or leaving its group, is not probed; main() leaves out
+    whoever the derived reads drop later, and the regional writes read again
+    who is staying (reconcile_regional). Raises StayingUnknown, and probes
+    nothing, once those probes are not used (DerivedProbes.check_used).
+    """
+    gone: frozenset[str] = frozenset()
+    if ahead is not None:
+        ahead.wait_ended(_CALL.deadline)
+        ahead.check_used()
+        gone = ahead.dropped()
+    return probe_regional_instances([inst for inst in healthy if inst["ip"] not in gone], digest)
+
+
+def regional_attested(results: list[tuple[dict, str, bool]]) -> dict[str, list[str]]:
+    """Region -> the addresses that passed, from probe_regional_instances; logs each."""
     by_region: dict[str, list[str]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-        results = list(
-            ex.map(
-                lambda item: (
-                    item[0],
-                    item[1],
-                    attest(item[0]["ip"], digest, item[1]),
-                ),
-                regional_candidates,
-            )
-        )
     for inst, host, ok in results:
         mark = "ok " if ok else "FAIL"
         log(
@@ -2919,6 +4248,7 @@ def reconcile_regional(
     apply: bool,
     *,
     drained_regions: set[str] | None = None,
+    staying: Callable[[], frozenset[str]] | None = None,
 ) -> None:
     """Publish api-<gcp-region>.<suffix> A = that region's healthy IPs.
 
@@ -2926,7 +4256,21 @@ def reconcile_regional(
     regional SNI (i.e. that region's VMs). Safety floor: never SHRINK a regional
     record below MIN_HEALTHY_REGIONAL (default 1) — a region with 0 healthy IPs,
     or fewer than the floor when it currently has more, is left at last-good
-    rather than blanked/shrunk. Growing a record is always allowed."""
+    rather than blanked/shrunk. Growing a record is always allowed.
+
+    `staying`, if given, is called once, after the probes have answered and
+    beside the reads of the regions' current records, just before the writes:
+    it returns the addresses still running and staying (staying_addresses),
+    and a region is published with those alone. If it raises (StayingUnknown,
+    or the phase's DeadlineExceeded), no region is written.
+
+    Otherwise the regions are taken in order, each as soon as its own record
+    has been read: one whose record could not be read is left as it is, each
+    other is written, and a write that fails stops those after it. A read or a
+    write that failed is raised at the end: one that reached the phase's
+    deadline (DeadlineExceeded) before any other, StayingUnknown included, and
+    else the first. Drains that changed under the pass (DrainsChangedError)
+    stop it at once."""
     drained = drained_regions or set()
     # A pending region is published here like a serving one: same cold-CNAME
     # hold, same promotion override, same floor. Only canonical DNS differs.
@@ -2934,49 +4278,104 @@ def reconcile_regional(
     ignored_regions = set(by_region) - known_regions
     for region in sorted(ignored_regions):
         log(f"  regional {region}: retired/non-inventory region ignored")
-    for region in sorted(set(by_region) & known_regions):
-        ips = sorted(set(by_region[region]))
-        if not ips:
-            continue  # never publish/blank to an empty record
+    # Never publish, or blank to, an empty record.
+    regions = [region for region in sorted(set(by_region) & known_regions) if by_region[region]]
+    if not regions:
+        # Nothing to write: who is staying is not read either.
+        return
+
+    def held(region: str) -> list[str] | None:
+        """The region's record as it is: None while a rollout drain holds its
+        cold CNAME. First-deploy safety: do not turn a cold alias into a live
+        regional endpoint until the deploy workflow has directly attested and
+        invoked every new instance. Existing A records continue normal
+        reconciliation during later rollouts."""
         record = regional_host(region) + "."
-        # First-deploy safety: do not turn a cold alias into a live regional
-        # endpoint until the deploy workflow has directly attested and invoked
-        # every new instance. Existing A records continue normal reconciliation
-        # during later rollouts.
         if (
             region in drained
             and region not in ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS
             and current_dns_record(REGIONAL_ZONE, record, "CNAME") is not None
         ):
+            return None
+        return sorted(current_dns_ips(REGIONAL_ZONE, record))
+
+    live: frozenset[str] | None = None
+
+    def publish(region: str, cur: list[str] | None) -> None:
+        """Change the region's record, which holds `cur` (held), if it has to."""
+        record = regional_host(region) + "."
+        if cur is None:
             log(
                 f"  regional {record}: rollout drain holds cold CNAME until "
                 "the direct canary passes"
             )
-            continue
-        cur = sorted(current_dns_ips(REGIONAL_ZONE, record))
+            return
+        ips = sorted(set(by_region[region]))
+        if live is not None:
+            left = sorted(set(ips) - live)
+            if left:
+                log(f"  regional {record}: leaving out {left}: since their probes, they "
+                    "stopped running or began leaving their group")
+                ips = sorted(set(ips) & live)
+                if not ips:
+                    return
         if len(ips) < MIN_HEALTHY_REGIONAL and len(ips) < len(cur):
             log(f"  regional {record}: {len(ips)} healthy < floor "
                 f"{MIN_HEALTHY_REGIONAL} and < current {len(cur)} — leaving last-good")
-            continue
+            return
         if cur == ips:
             log(f"  regional {record} already correct ({len(ips)} A)")
-            continue
+            return
         log(f"  regional {record} {cur} -> {ips}")
         if apply:
             set_dns_ips(REGIONAL_ZONE, record, ips)
             log(f"  regional {record} APPLIED")
 
+    # The records are read on their own threads, each bounded as this one
+    # is, while this one reads who is staying. Nothing is written before that
+    # has answered. Each region then is, in order, as soon as its own record
+    # has been read: no read after it, however long, holds it up.
+    unknown: StayingUnknown | None = None
+    unwritten: list[Exception] = []
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(regions), thread_name_prefix="regional")
+    try:
+        current = {region: executor.submit(_bounded_as_here(held), region) for region in regions}
+        if staying is not None:
+            try:
+                live = staying()
+            except StayingUnknown as exc:
+                unknown = exc
+        for region in regions if unknown is None else []:
+            record = regional_host(region) + "."
+            error = current[region].exception()
+            if error is not None:
+                log(f"  regional {record}: left as it is, unread: {_text(error)}")
+                continue
+            try:
+                publish(region, current[region].result())
+            except DrainsChangedError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - raised below
+                log(f"  regional {record}: its write failed, and stops those after it: {_text(exc)}")
+                unwritten.append(exc)
+                break
+    finally:
+        # However this is left, a read that has not begun never does, and one
+        # that has ends as it is bounded: in the job, by the phase's deadline.
+        executor.shutdown(wait=True, cancel_futures=True)
+    unread = [error for answer in current.values()
+              if not answer.cancelled() and (error := answer.exception()) is not None]
+    failed: list[BaseException] = [unknown, *unread] if unknown is not None else [*unread, *unwritten]
+    if failed:
+        # The phase's deadline, if one of them reached it, else the first.
+        # That decides what is raised, and nothing that is written.
+        raise next((exc for exc in failed if isinstance(exc, DeadlineExceeded)), failed[0])
+
 
 def log_balancer_verdict(publisher: BalancerPublisher) -> None:
-    """One line per pass for monitoring; alert policies match the two prefixes."""
+    """One line per pass for monitoring. Alert policies match two prefixes:
+    this one's BALANCER WITHDRAWN, and the EMERGENCY that evaluate_balancer logs."""
     verdict = publisher.verdict
-    if verdict.emergency:
-        # Terse on purpose: a rollout's and the five-minute workflow's logs
-        # are public. The runbook says what B7 is.
-        log(
-            "reconcile: EMERGENCY gateway path check failed (B7); see "
-            "docs/runbooks/gateway-balancer.md"
-        )
     if publisher.eligible:
         log(
             f"reconcile: balancer setting is {publisher.mode}; verified with "
@@ -3003,7 +4402,7 @@ def assess_balancer(mode: str) -> BalancerPublisher:
         sys.exit("[FAIL] no running enclave instances discovered")
     results, allowed = attest_fleet_with_release_fallback(fleet, trusted)
     excluded = canonical_excluded_regions() | set(persistent_drains())
-    leaving = leaving_instances(results) or frozenset()
+    leaving = leaving_instances(read_groups(inst for inst, _ok in results))
     publisher = BalancerPublisher(mode, evaluate_balancer(results, allowed, excluded, leaving))
     publisher.require_canonical(API_HOST.rstrip("."))
     return publisher
@@ -3042,18 +4441,45 @@ _TEMPLATE_IMAGE_KEY = "tee-image-reference"
 
 
 def _template_image_digest(template: dict) -> str | None:
-    items = ((template.get("properties") or {}).get("metadata") or {}).get("items") or []
-    references = [item.get("value") for item in items
-                  if isinstance(item, dict) and item.get("key") == _TEMPLATE_IMAGE_KEY]
-    if len(references) != 1 or not isinstance(references[0], str):
+    """The digest of the image `template` runs; None (a refusal) if it cannot be read.
+
+    Its metadata items must be a list of objects, each with a key of its
+    own (cloud_dns_records' value rule), one of them the image's, whose
+    value is text that is not blank; an item that is not an object is not
+    skipped."""
+    properties = template.get("properties")
+    metadata = properties.get("metadata") if isinstance(properties, dict) else None
+    items = metadata.get("items") if isinstance(metadata, dict) else None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         return None
-    reference = references[0]
+    try:
+        # Each key once, as the API keeps them, and the image's value text.
+        keys = unique(identity(item.get("key")) for item in items)
+        reference = identity(items[keys.index(_TEMPLATE_IMAGE_KEY)].get("value"))
+    except ValueError:
+        return None
     pinned = re.search(r"@(sha256:[0-9a-f]{64})$", reference)
     if pinned:
         return pinned.group(1)
     described = balancer.gcloud_json(["artifacts", "docker", "images", "describe", reference])
-    digest = (described.get("image_summary") or {}).get("digest") if isinstance(described, dict) else None
+    summary = described.get("image_summary") if isinstance(described, dict) else None
+    digest = summary.get("digest") if isinstance(summary, dict) else None
     return digest if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
+
+
+def _template_names(templates: list, prefix: str) -> list[str]:
+    """The names of an instance template listing: each an object named
+    `<prefix>-<n>`, none twice. ValueError, saying no name, otherwise."""
+    names: list[str] = []
+    for template in templates:
+        if not isinstance(template, dict):
+            raise ValueError("a template that is not an object")
+        # Text of the region's pattern, which no blank name is.
+        name = template.get("name")
+        if not isinstance(name, str) or not re.fullmatch(rf"{re.escape(prefix)}-[0-9]+", name):
+            raise ValueError("a template named otherwise")
+        names.append(name)
+    return unique(names)
 
 
 def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
@@ -3078,9 +4504,16 @@ def rollback_template_refusals(backends: list[balancer.Backend]) -> list[str]:
         if not isinstance(templates, list) or not templates:
             refusals.append(f"{backend.region}: no instance template was found")
             continue
+        # Each an object named as asked for, and none twice: a name is said
+        # below only once it is known to be one of these.
+        try:
+            _template_names(templates, prefix)
+        except ValueError:
+            refusals.append(f"{backend.region}: the instance template listing could not be understood")
+            continue
         for template in templates:
-            name = template.get("name") if isinstance(template, dict) else None
-            digest = _template_image_digest(template) if isinstance(template, dict) else None
+            name = template["name"]
+            digest = _template_image_digest(template)
             if digest is None or digest not in capable:
                 refusals.append(
                     f"{backend.region}: template {name} carries an image that is not "
@@ -3307,28 +4740,37 @@ def _main_unlocked() -> int:
     if args.set_balancer_mode:
         return set_balancer_mode(args.set_balancer_mode)
 
+    # Before anything is read: a pass that fails before its records are
+    # published, or whose drains change under it, hands the Route 53 copy
+    # nothing (balancer.membership_file, written below). A dry run changes
+    # nothing, this file included. Every caller names a new file for each
+    # pass (enclave-rollout-drain-lib.sh, new_pass_handover), so there is
+    # nothing to remove; a file named again by hand that cannot be removed
+    # is an error, and the pass goes on, since DNS comes first. Such a file
+    # may well not be replaceable either (a directory, say): never name the
+    # same file for two passes.
+    _PUBLISHED.clear()
+    if args.apply:
+        try:
+            balancer.clear_membership()
+        except OSError as exc:
+            _error(f"reconcile: the file an earlier pass handed over could not be removed "
+                   f"({type(exc).__name__}); see QUILL_MEMBERSHIP_FILE")
+
     # DNS membership is gated first on the signed trust digest set. Artifact
     # Registry is a recovery-only fallback: consult it only when a live instance
     # fails the signed set, rather than scanning release history every two
     # minutes during steady state.
-    confidential_failed = False
     # The membership records that fail the pass, as reconcile_membership finds them.
     membership_failed: list[str] = []
-    try:
-        provision_nyte_challenge_delegation(apply=args.apply)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        confidential_failed = True
-        log(f"reconcile: NYTE certificate delegation failed: {exc}")
-    try:
-        provision_confidential_challenge_delegation(apply=args.apply)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        confidential_failed = True
-        log(f"reconcile: confidential certificate delegation failed: {exc}")
-    try:
-        provision_trusted_delegations(apply=args.apply)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        confidential_failed = True
-        log(f"reconcile: Trusted certificate delegation failed: {exc}")
+    # The certificate delegations touch no A record and need nothing below,
+    # so they run beside the attestation round. They are waited for before
+    # the first A record is written (pinned_drains, below): they still end
+    # before any A record changes, as they did when they ran first. In the
+    # job they end by the derived names' deadline, so that none is created
+    # after the lease is released.
+    delegated = _background("delegations").submit(
+        _call_until, derived_deadline(started), "the derived phase", provision_delegations, apply=args.apply)
     trusted = trust_digests()
     fleet = discover_instances()
     if not fleet:
@@ -3360,15 +4802,25 @@ def _main_unlocked() -> int:
     # names included, and is no balancer target. The tooling never lets an
     # autoscaler scale in (tools/gcp-mig-autoscaler.sh); a roll, the stockout
     # relief or the group itself can still remove an instance. With `off`
-    # the groups are read for the membership records alone (reconcile_membership,
-    # below), and every other name is what it always was.
+    # the groups are not read here (below the floor, canonical_below_the_floor
+    # reads them; above it, reconcile_membership reads the members' groups
+    # for the membership records alone), and every other name is what it
+    # always was. Each region's group is read on its own (read_groups): one
+    # that cannot be read leaves nothing of its own region out, and none of
+    # its instances is in the attested membership handed to the Route 53
+    # copy (staying_instances). Nor is it read again for the derived and
+    # regional names (unread_groups, instances_staying).
     leaving: frozenset[str] = frozenset()
-    # What the groups said, kept for the membership records: None if they
-    # could not be read (or, with `off`, were not read here).
+    listing = GroupListing({}, frozenset())
+    # What the groups said, kept for the membership records: None if one
+    # could not be read (or, with `off`, they were not read here); the
+    # membership then reads its members' own groups (membership_leaving).
     leaving_read: frozenset[str] | None = None
     if balancer_mode != "off":
-        leaving_read = leaving_instances(results)
-        leaving = leaving_read or frozenset()
+        listing = read_groups(inst for inst, _ok in results)
+        leaving = leaving_instances(listing)
+        if not listing.unread:
+            leaving_read = leaving
         gone = sorted(inst["name"] for inst in healthy if inst["name"] in leaving)
         if gone:
             log(
@@ -3385,17 +4837,50 @@ def _main_unlocked() -> int:
         i for i in healthy if i["region"] not in canonical_excludes
     ]
     healthy_ips = sorted({i["ip"] for i in canonical_healthy})
+    # The derived names' probes start here, on the instances and digests
+    # they would get below, and run while the balancer is checked and the
+    # records before them are written (start_derived_probes). Each step
+    # then writes for the instances still running and staying once its
+    # probes have answered, and has until derived_deadline to get there.
+    unread_groups = set(listing.unread)
+    derived = start_derived_probes(canonical_healthy, digest, trusted, mode=balancer_mode,
+                                   unread=unread_groups, deadline=derived_deadline(started))
+    # The regional probes start once the derived ones have ended, and run as
+    # the derived names, the canonical name and its mirrors are written; they
+    # are read, and logged, where they always were (probe_regional_after).
+    regional_probes: concurrent.futures.Future | None = None
+    if PUBLISH_REGIONAL:
+        ahead = next(iter(derived.values())).probes if derived else None
+        regional_probes = _background("regional-probes").submit(
+            _call_until, canonical_deadline(started), "the canonical phase",
+            probe_regional_after, healthy, digest, ahead)
     # With the setting `off` nothing below knows a balancer exists: no read
     # (but of its address, for redaction, at the start of the run), no probe,
-    # no extra argument, the records of every pass before it.
+    # no extra argument, the records of every pass before it. The
+    # one exception is below the floor, where a last-good canonical record is
+    # checked against the balancer's address (canonical_below_the_floor): the
+    # address goes from a record that holds instances beside it, and a record
+    # that is the balancer's address alone gets the instances that attest
+    # now and are confirmed not to be leaving (floor_survivors), or is
+    # reported as an error.
+    # Otherwise the balancer is checked from here on, in the background:
+    # the check only reads and probes, and the membership records, which
+    # never hold the balancer's address, are written meanwhile. Nothing
+    # that publishes the balancer is written before its verdict
+    # (with_publisher, below). In the job it is waited for until
+    # canonical_deadline at most, by the run's end too (_end_run): its reads
+    # have their own timeouts alone, so it runs on a thread that can be left
+    # behind (_answer_by), and its probes end then too.
     publisher: BalancerPublisher | None = None
+    checked: concurrent.futures.Future | None = None
     if balancer_mode != "off":
-        publisher = BalancerPublisher(
-            balancer_mode, evaluate_balancer(results, allowed, canonical_excludes, leaving)
-        )
-        publisher.require_canonical(API_HOST.rstrip("."))
-        log_balancer_verdict(publisher)
-    with_publisher = {} if publisher is None else {"publisher": publisher}
+        ends = canonical_deadline(started)
+        check = functools.partial(_call_until, ends, "the balancer's check",
+                                  evaluate_balancer, results, allowed, canonical_excludes, leaving)
+        if ends is not None:
+            check = functools.partial(_answer_by, ends, check, "the balancer's check reached its deadline",
+                                      worker="balancer-check")
+        checked = _background("balancer-check", finish=True).submit(check)
     regions = sorted(by_region)
     log(f"reconcile: {len(healthy_ips)} healthy across {len(regions)} regions {regions}")
     if GCP_ENCLAVE_PENDING_REGIONS:
@@ -3417,8 +4902,30 @@ def _main_unlocked() -> int:
             )
         )
 
-    # Nothing below changes healthy_ips before the floor reads it, so the
-    # floor is known here, before the derived names.
+    def probed(tier: str) -> dict[str, Probed]:
+        return {"probed": derived[tier]} if tier in derived else {}
+
+    def with_publisher() -> dict[str, BalancerPublisher]:
+        """The balancer's verdict, for what writes a name that may hold its
+        address: waited for, once, by the first that needs it. Nothing with
+        the setting `off`.
+
+        In the job the wait, and the probe through the balancer after it,
+        end at the calling phase's deadline (DeadlineExceeded). A check cut
+        short says nothing of the balancer: the names that wait for it keep
+        what they hold, and none is written as if it had been withdrawn.
+        """
+        nonlocal publisher
+        if checked is not None and publisher is None:
+            verified = BalancerPublisher(balancer_mode, _answer_of(checked))
+            verified.require_canonical(API_HOST.rstrip("."))
+            log_balancer_verdict(verified)
+            publisher = verified
+        return {} if publisher is None else {"publisher": publisher}
+
+    confidential_failed = delegated.result()
+    # The floor, as the first round leaves it: known here, before the derived
+    # names, whose reads can only lower it (below).
     below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)
 
     # Where the membership records are written. They need nothing the derived
@@ -3446,7 +4953,15 @@ def _main_unlocked() -> int:
     # Whether the derived names' or the canonical phase's deadline cut it
     # short, and whether the canonical phase got to its end.
     derived_cut = canonical_cut = canonical_reconciled = False
+    # Whether the regional names kept what they held because who is still
+    # running and staying could not be read (reconcile_regional).
+    regional_unknown = False
     geo_degraded = False
+    # The attested membership handed to the Route 53 copy with what this pass
+    # published (_hand_over, below); set only with the setting on, above the
+    # floor.
+    handed_over: list[str] | None = None
+    drains_moved = False
     try:
         with pinned_drains(persistent, mode=balancer_mode):
             if membership_first:
@@ -3458,28 +4973,94 @@ def _main_unlocked() -> int:
             # Every derived name after the cut fails at its first call.
             with _calls_until(derived_deadline(started), phase="the derived phase"):
                 try:
-                    reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher)
+                    reconcile_nyte(canonical_healthy, digest, apply=args.apply, **with_publisher(),
+                                   **probed("nyte"))
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     confidential_failed = True
                     derived_cut |= isinstance(exc, DeadlineExceeded)
                     log(f"reconcile: NYTE membership update failed: {exc}")
                 try:
-                    reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher)
+                    reconcile_confidential(canonical_healthy, digest, apply=args.apply, **with_publisher(),
+                                           **probed("confidential"))
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     confidential_failed = True
                     derived_cut |= isinstance(exc, DeadlineExceeded)
                     log(f"reconcile: confidential membership update failed: {exc}")
 
                 try:
-                    reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher)
+                    reconcile_trusted(canonical_healthy, trusted, apply=args.apply, **with_publisher(),
+                                      **probed("trusted"))
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     confidential_failed = True
                     derived_cut |= isinstance(exc, DeadlineExceeded)
                     log(f"reconcile: Trusted membership update failed: {exc}")
+            stop_derived_probes(derived)
+            # An instance a derived name's read found stopped, replaced or
+            # leaving its group since the first round (DerivedProbes.read)
+            # leaves the canonical names too: they are written after those
+            # reads, and that is the last word on who is running. If no read
+            # got that far, the canonical names are what the first round
+            # found, as they always were.
+            gone: set[str] = set().union(*(probed.probes.dropped() for probed in derived.values()))
+            first_round_ips = healthy_ips
+            left = sorted(inst["name"] for inst in canonical_healthy if inst["ip"] in gone)
+            if left:
+                log(f"reconcile: leaving {left} out of the canonical names: since the first round, "
+                    "they stopped running or began leaving their group")
+                canonical_healthy = [inst for inst in canonical_healthy if inst["ip"] not in gone]
+                healthy_ips = sorted({inst["ip"] for inst in canonical_healthy})
+                below_the_floor = not healthy_ips or (not CANONICAL_GEO and len(healthy_ips) < MIN_HEALTHY)
 
             if below_the_floor:
-                if publisher is not None:
-                    withdraw_balancer_below_the_floor(publisher, apply=args.apply)
+
+                def floor_survivors() -> tuple[list[str], str | None]:
+                    # Only `off` asks, and with `off` the groups were not read.
+                    # Each survivor is one its own group lists as staying.
+                    staying, unconfirmed = staying_instances(read_groups(canonical_healthy),
+                                                             canonical_healthy)
+                    if unconfirmed:
+                        log(f"reconcile: floor: not confirmed as staying in their group: {unconfirmed}")
+                    survivors = sorted({inst["ip"] for inst in staying})
+                    if not survivors and unconfirmed:
+                        return [], "no instance that attests is confirmed as staying in its group"
+                    return survivors, None
+
+                # The floor phase, in the canonical phase's place, and in the
+                # job until the same deadline. Cut short, it has answered for
+                # no record it had not finished with, so the line the pass
+                # ends with does not say what those hold.
+                replaced = floor_cut = False
+                try:
+                    with _calls_until(canonical_deadline(started), phase="the floor phase"):
+                        # The balancer's verdict, if the derived phase ended without it.
+                        with_publisher()
+                        replaced = canonical_below_the_floor(
+                            balancer_mode,
+                            None if publisher is None else publisher.verdict,
+                            apply=args.apply,
+                            survivors=floor_survivors,
+                        )
+                except DeadlineExceeded as exc:
+                    floor_cut = True
+                    log(f"reconcile: ERROR: {exc}; the canonical and mirror records it had not "
+                        "finished with are as they were, unless a write it cut short landed")
+                if publisher is not None and publisher.verdict.emergency:
+                    # The floor fails the pass as it always has; the B7
+                    # emergency keeps its own status (BALANCER_EMERGENCY_STATUS),
+                    # raised so the lease is still released as failed.
+                    log(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
+                        + ("the floor phase reached its deadline (the ERROR line above)" if floor_cut
+                           else "the last-good record is left in place")
+                        + ", and the B7 emergency stands")
+                    sys.exit(BALANCER_EMERGENCY_STATUS)
+                if floor_cut:
+                    sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
+                             "the floor phase reached its deadline (the ERROR line above)")
+                if replaced:
+                    sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
+                             "the canonical record is the floor fallback of the setting off (the "
+                             "instances that attest now, in the balancer's place), not a last-good "
+                             "record")
                 sys.exit(f"[FAIL] only {len(healthy_ips)} healthy (< MIN_HEALTHY={MIN_HEALTHY}); "
                          "refusing to shrink DNS — leaving last-good record in place")
             # The canonical phase: the canonical name, its mirrors and the
@@ -3488,15 +5069,24 @@ def _main_unlocked() -> int:
             # its [FAIL] line and its lease released, before the job's timeout.
             try:
                 with _calls_until(canonical_deadline(started), phase="the canonical phase"):
+                    # The balancer's verdict, if the derived phase ended without it.
+                    with_publisher()
                     # The floor above counts attested instances, not addresses in the
                     # record, so it holds in every setting: the balancer's address
                     # alone is a record of one, published only with MIN_HEALTHY
                     # attested, healthy instances behind it (evaluate_balancer).
                     canonical_ips = healthy_ips
                     if publisher is not None:
-                        canonical_ips = publisher.addresses(
-                            "canonical", [API_HOST.rstrip(".")], healthy_ips,
-                        )
+                        # Whether the balancer's address goes out is decided on the
+                        # set the balancer's verdict was checked against, the first
+                        # round's (Q1), as it always was: an instance found gone since
+                        # is still one the balancer may send to until its own health
+                        # check says otherwise, and the next pass, which reads it
+                        # leaving or gone, counts it out of the targets. Only the
+                        # instance addresses leave it out now.
+                        canonical_ips = [ip for ip in publisher.addresses(
+                            "canonical", [API_HOST.rstrip(".")], first_round_ips,
+                        ) if ip not in gone]
 
                     if CANONICAL_GEO:
                         try:
@@ -3536,14 +5126,64 @@ def _main_unlocked() -> int:
                             label="compatibility mirror",
                             force_flat=geo_degraded,
                         )
+                    # The canonical record is published above the floor: the copy
+                    # that runs next gets, in place of a record that is the
+                    # balancer's address alone, what attested in this pass and its
+                    # own group lists as staying (staying_instances): each instance
+                    # handed over is confirmed by name. With the setting on only,
+                    # where the groups are read; `off` never publishes the
+                    # balancer's address alone. At least MIN_HEALTHY, or none.
+                    if args.apply and publisher is not None:
+                        staying, unconfirmed = staying_instances(listing, canonical_healthy)
+                        if unconfirmed:
+                            _warn(f"reconcile: left out of the attested membership handed to the Route 53 "
+                                  f"copy, as not confirmed staying in their group: {unconfirmed}")
+                        confirmed = sorted({inst["ip"] for inst in staying})
+                        if len(confirmed) >= MIN_HEALTHY:
+                            handed_over = confirmed
+                        else:
+                            _warn(f"reconcile: no attested membership is handed to the Route 53 copy: "
+                                  f"{len(confirmed)} instance(s) confirmed staying (< MIN_HEALTHY="
+                                  f"{MIN_HEALTHY}); a backup name copied from a record that is the "
+                                  "balancer's address alone keeps what it has")
 
-                    if PUBLISH_REGIONAL:
-                        regional_by_region = attest_regional_instances(healthy, digest)
-                        reconcile_regional(
-                            regional_by_region,
-                            args.apply,
-                            drained_regions=persistent_excludes,
-                        )
+                    if regional_probes is not None:
+                        if gone:
+                            log(f"reconcile: leaving {sorted(i['name'] for i in healthy if i['ip'] in gone)} out "
+                                "of the regional names: they stopped running or began leaving their group")
+                        try:
+                            if ahead is not None:
+                                ahead.check_used()
+                            # An instance the derived names found stopped, replaced
+                            # or leaving its group since the first round is left out,
+                            # if its regional probe ran before the read that found it.
+                            regional_results = [result for result in _answer_of(regional_probes)
+                                                if result[0]["ip"] not in gone]
+                            # Who is still running and staying is read again once the
+                            # probes have answered and the canonical and mirror names
+                            # are written, right before the regional writes.
+                            passing = [inst for inst, _host, ok in regional_results if ok]
+                            reconcile_regional(
+                                regional_attested(regional_results),
+                                args.apply,
+                                drained_regions=persistent_excludes,
+                                staying=lambda: staying_addresses(passing, balancer_mode, unread_groups),
+                            )
+                        except StayingUnknown as exc:
+                            if started is not None:
+                                regional_unknown = True
+                                log(f"reconcile: ERROR: {exc}; the regional names keep their last-good records")
+                            else:
+                                # As the derived names are (_probe_results): probed
+                                # here, where they are written. A read that failed for
+                                # one of those is not tried again (check_used).
+                                log(f"reconcile: {exc}; not using the regional probes started ahead, probing now")
+                                reconcile_regional(
+                                    attest_regional_instances(
+                                        [inst for inst in healthy if inst["ip"] not in gone], digest),
+                                    args.apply,
+                                    drained_regions=persistent_excludes,
+                                )
             except DeadlineExceeded as exc:
                 canonical_cut = True
                 log(f"reconcile: ERROR: {exc}; the canonical, mirror and regional names "
@@ -3551,6 +5191,7 @@ def _main_unlocked() -> int:
             else:
                 canonical_reconciled = True
     except DrainsChangedError as exc:
+        drains_moved = True
         if "balancer setting" in str(exc):
             log(
                 f"reconcile: REFUSED: {exc}. Nothing more is written from the "
@@ -3594,6 +5235,11 @@ def _main_unlocked() -> int:
             log("[FAIL] the canonical phase reached its deadline (the ERROR line above): "
                 "the canonical, mirror and regional names it had not reconciled keep their "
                 "last-good records")
+        # Below the floor and after a failure in the records too: the copy
+        # copies what this pass did publish, and nothing of a record it did
+        # not (the canonical record below the floor).
+        if args.apply:
+            _hand_over(handed_over, persistent, mode=balancer_mode, drains_moved=drains_moved)
     if publisher is not None:
         # A balancer that was not published is not a failed pass: instance
         # addresses went out, as they would with `off`, and the withdrawal
@@ -3604,9 +5250,10 @@ def _main_unlocked() -> int:
             return BALANCER_EMERGENCY_STATUS
         if publisher.verdict.inconsistent:
             return 1
-    if membership_failed and not (confidential_failed or geo_degraded or canonical_cut):
+    failed = confidential_failed or geo_degraded or canonical_cut or regional_unknown
+    if membership_failed and not failed:
         return MEMBERSHIP_FAILED_STATUS
-    return 1 if confidential_failed or geo_degraded or canonical_cut else 0
+    return 1 if failed else 0
 
 
 def _printed(exc: BaseException) -> str:
@@ -3704,15 +5351,75 @@ _RUN_STARTED: float | None = None
 
 
 def main() -> int:
-    global _RUN_STARTED, _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
+    global _RUN_STARTED, _PROBES, _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD
     _RUN_STARTED = balancer._monotonic()
+    _PROBES = run_probes = ProbeLimiter()
     # Unknown until this run reads it (read_balancer_address, after the
     # lease): nothing printed or raised before then names an address.
     _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = None, True
+
+    def run() -> int:
+        # The run's end is checked too: what it raises goes through the
+        # same redaction as the run.
+        try:
+            return _main_once()
+        finally:
+            _end_run(run_probes)
+
     try:
-        return _without_the_address(_main_once)
+        return _without_the_address(run)
     finally:
         _RUN_STARTED = None
+
+
+def _end_run(run_probes: ProbeLimiter) -> None:
+    """Leave nothing of a run behind (_main_once, inside the lease, and main()).
+
+    Ending a run twice is ending it once. A probe the run left waiting (one
+    started ahead for a step an early exit never reached) returns unhealthy
+    at once instead of running after the run ended; one already running
+    finishes within its own timeout and is waited for, as is background
+    work that has begun (the balancer check and the delegations finish
+    their remaining calls); the rest is cancelled, newest executor first,
+    but for the balancer check, which is run and waited for even if its
+    worker had not begun it: it is what raises the B7 alarm, however early
+    the pass was stopped (evaluate_balancer). A Ctrl-C cancels that too.
+    On a run's ordinary end, the lease is released after this. In the
+    scheduled job all of it ends by canonical_deadline, so the release
+    still has the time it was left (cleanup_deadline): every probe, read
+    and write of it is bounded (_call_until), and the balancer check, whose
+    reads are not, is waited for no longer than that. It is then left to a
+    daemon thread, which does not keep the process and can only read: the
+    deadline of its probes has passed, so it starts none.
+
+    A Ctrl-C can cut a join short. Then what has not begun is cancelled
+    in every executor, nothing is waited for again (the executors were
+    taken off the list before the first join, so main()'s end finds none),
+    and the run's limiter stays the one attest() asks, closed, so what is
+    still running starts no probe. The lease is then released as failed
+    (reconcile_singleflight), or expires. What is still running ends within
+    its own bound: a probe at its timeout, a verifier whose kill was cut
+    short at its limit (_VERIFIER_LIMIT); Python joins those threads as the
+    process exits, as it joins every pool's, until a further Ctrl-C.
+    """
+    global _PROBES
+    ending = not run_probes.closed
+    interrupted = isinstance(sys.exc_info()[1], KeyboardInterrupt)
+    # Taken in one statement that calls nothing, so that a Ctrl-C leaves
+    # them either all listed (for a later end) or all in hand here.
+    executors, _RUN_EXECUTORS[:] = _RUN_EXECUTORS[::-1], []
+    try:
+        run_probes.close()
+        for executor, finish in executors:
+            executor.shutdown(wait=True, cancel_futures=interrupted or not finish)
+    except BaseException:
+        run_probes.close()
+        for executor, _finish in executors:
+            executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    if ending:
+        # Nothing of this run runs any more: what attest() asks next is open.
+        _PROBES = ProbeLimiter()
 
 
 def _main_once() -> int:
@@ -3726,16 +5433,33 @@ def _main_once() -> int:
     }
     if any(arg.split("=", 1)[0] in drain_flags for arg in sys.argv[1:]):
         return _without_the_address(_main_unlocked)
+    status = 0
     try:
         with reconcile_singleflight() as acquired:
             if not acquired:
                 return 0
-            return _without_the_address(_main_unlocked)
+            try:
+                status = _without_the_address(_main_unlocked)
+            finally:
+                # Before the lease is released, on every way out: no probe
+                # or delegation of this run may still be running, or start,
+                # once another run can take the lease (but for what a Ctrl-C
+                # in this very wait leaves running: _end_run).
+                _end_run(_PROBES)
     except DrainsChangedError:
         # The lease was released with succeeded=False on the way out, so the
         # next execution may retry after the failure cooldown, not the
         # success interval.
         return 1
+    except Exception as exc:
+        # A pass that found the B7 emergency keeps its status, as below the
+        # floor (reconcile_singleflight), when the release after it fails or
+        # its deadline cuts it short. After any other status, and in a pass
+        # that had none, what was raised is how the run ends.
+        if status != BALANCER_EMERGENCY_STATUS:
+            raise
+        log(f"reconcile: failed to release the lease: {exc}")
+    return status
 
 
 if __name__ == "__main__":
