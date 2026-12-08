@@ -561,6 +561,34 @@ fi
                 harness = Harness(Path(tempfile.mkdtemp(dir=self.h.root)).resolve())
                 self.assertEqual(harness.run("transitional", DIGEST_A, FAKE_OUTSIDE_CLOCK=clock).returncode, 0)
 
+    def test_a_list_the_next_steps_cannot_be_told_about_is_not_left_staged(self) -> None:
+        # The checkout is main's head, so the list is staged; then the step
+        # cannot write its output, or cannot write the next steps' environment.
+        unwritable = self.h.root / "a-directory"
+        unwritable.mkdir()
+        for name in ("GITHUB_OUTPUT", "GITHUB_ENV"):
+            with self.subTest(unwritable=name):
+                result = self.h.run("transitional", DIGEST_A, **{name: str(unwritable)})
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("could not hand the prepared custody list to the release commit step", result.stderr)
+                self.assertEqual(self.h.changed(), [])
+                self.assertIsNone(self.h.state())
+                for path in (LIST, MIRROR):
+                    self.assertFalse((self.h.work / path).exists())
+        # The step's own output is written first: when only the environment
+        # could not be written, the confirm step runs and finds no list.
+        self.assertEqual(self.h.outputs(), {"prepared": "true"})
+        self.assertEqual(self.h.run("confirm").returncode, 1)
+        # With a previous list in the checkout, both copies are that list again.
+        previous = a_list([DIGEST_B], self.started - 3600)
+        self.h.publish_list(previous)
+        self.h.update_checkout()
+        result = self.h.run("transitional", DIGEST_A, GITHUB_ENV=str(unwritable))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.h.changed(), [])
+        for path in (LIST, MIRROR):
+            self.assertEqual((self.h.work / path).read_bytes(), previous)
+
     def test_without_cosign_a_signed_list_cannot_be_built_on(self) -> None:
         self.h.publish_list(a_list([DIGEST_B], self.started - 3600))
         (self.h.bin / "cosign").unlink()
@@ -849,6 +877,16 @@ class Final(StepCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("the two copies of the custody list on origin/main differ", result.stderr)
         self.assert_nothing_prepared()
+
+    def test_a_final_list_the_next_steps_cannot_be_told_about_is_a_failure(self) -> None:
+        transitional = self.transitional_on_main()
+        unwritable = self.h.root / "a-directory"
+        unwritable.mkdir()
+        result = self.h.run("final", DIGEST_A, sha256(transitional), GITHUB_ENV=str(unwritable))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not hand the prepared custody list to the release commit step", result.stderr)
+        self.assertEqual(self.h.changed(), [])
+        self.assertIsNone(self.h.state())
 
     def test_a_wrong_clock_writes_no_final_list(self) -> None:
         transitional = self.transitional_on_main()

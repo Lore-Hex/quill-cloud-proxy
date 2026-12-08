@@ -536,7 +536,11 @@ jobs:
       # from the cloud project, which is why the Stage D policy cannot decide
       # who is handed a key. This step only prepares the list, outside the
       # checkout, and stages it; it rides in the release commit below, and
-      # publish-trust-gcp.yml signs it once that commit is on main.
+      # publish-trust-gcp.yml signs it once that commit is on main. It takes
+      # a few seconds: one fetch, one signature check, one look at an outside
+      # clock. Only when main's list is ahead of its signature does it wait
+      # for the signing workflow, ten minutes at most, and it is ended after
+      # fifteen whatever it is doing.
       - id: custody-transition
         name: Prepare the transitional custody list
         if: ${{ env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required' }}

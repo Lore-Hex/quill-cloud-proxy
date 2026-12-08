@@ -122,7 +122,7 @@ blob_sha() {
 
 output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    echo "$1" >> "${GITHUB_OUTPUT}"
+    echo "$1" >> "${GITHUB_OUTPUT}" || return 1
   else
     echo "output: $1"
   fi
@@ -261,13 +261,16 @@ save_state() {
   printf '%s\n' "${PRIOR_SHA}" > "${state}/prior.sha256"
 }
 
-# Only now do later steps of the job see the prepared list.
+# Only now do later steps of the job see the prepared list. The step's own
+# output first, the environment of the release commit step last: if either
+# write fails, that step's custody line never runs. Every command is checked
+# by hand, because the caller tests this function's status.
 announce_state() {
   local state="$1"
+  output "prepared=true" || return 1
   if [ -n "${GITHUB_ENV:-}" ]; then
-    echo "CUSTODY_LIST_STATE=${state}" >> "${GITHUB_ENV}"
+    echo "CUSTODY_LIST_STATE=${state}" >> "${GITHUB_ENV}" || return 1
   fi
-  output "prepared=true"
 }
 
 # On any doubt both copies go back to what REV holds: a release commit built
@@ -318,7 +321,13 @@ prepare_transitional() {
   fi
   save_state "${state}"
   CUSTODY_LIST_STATE="${state}" settle HEAD
-  announce_state "${state}"
+  # A list that later steps were not told about must not ride in the release
+  # commit: it would be committed without the settle after a rebase and
+  # without the confirm.
+  if ! announce_state "${state}"; then
+    restore_pair HEAD || true
+    die "could not hand the prepared custody list to the release commit step; both copies are back to the checkout's"
+  fi
 }
 
 prepare_final() {
@@ -338,7 +347,7 @@ prepare_final() {
   now="$(checked_now "${state}")"
   "${TOOL[@]}" final --incoming "${digest}" --prior "${PRIOR_FILE}" --out "${candidate}" --now "${now}"
   save_state "${state}"
-  announce_state "${state}"
+  announce_state "${state}" || die "could not hand the prepared custody list to the release commit step"
 }
 
 confirm() {
@@ -399,7 +408,7 @@ choose_push_remote() {
 }
 
 publish() {
-  local kind="${1:-}" attempt candidate now digest count wanted
+  local kind="${1:-}" attempt candidate now digest count wanted pushed_sha
   local -a keep
   keep=()
   case "${kind}" in
@@ -444,9 +453,10 @@ publish() {
     count="$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["image_digests"]))' "${candidate}")"
     git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
       commit --quiet -m "[bot] custody list: ${kind} at ${now} (${count} digests)"
+    pushed_sha="$(sha256_file "${candidate}")"
     if git push "${PUSH_REMOTE}" HEAD:main; then
       note "pushed the ${kind} list on top of ${MAIN_HEAD}"
-      output "list_sha256=$(sha256_file "${candidate}")"
+      output "list_sha256=${pushed_sha}"
       return 0
     fi
     note "the push was refused (attempt ${attempt}): main moved; reading its head again and computing the list again"
