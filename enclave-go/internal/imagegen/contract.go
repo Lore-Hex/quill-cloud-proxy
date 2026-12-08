@@ -214,6 +214,12 @@ func recraftSpec(id, upstreamID, resolution, nativeSize string, price int) Model
 	}
 }
 
+func byteplusSquareSpec(id, upstream string, price int) ModelSpec {
+	spec := fixedSquareSpec(id, "byteplus", upstream, "jpeg", map[string]int{"2k": price})
+	spec.Resolutions = []string{"2K"}
+	return spec
+}
+
 func nscaleSpec() ModelSpec {
 	return ModelSpec{
 		ID: "black-forest-labs/flux.1-schnell", Provider: "nscale",
@@ -303,6 +309,12 @@ var modelSpecs = func() map[string]ModelSpec {
 		fixedSquareSpec("qwen/qwen-image-3-pro", "alibaba", "qwen-image-3.0-pro", "png", map[string]int{"1k": 34_380}),
 		fixedSquareSpec("qwen/qwen-image-2.1-pro", "alibaba", "qwen-image-2.1-pro", "png", map[string]int{"1k": 35_333}),
 		fixedSquareSpec("krea/krea-2-medium", "krea", "krea/krea-2/medium", "", map[string]int{"1k": 30_000}),
+		fixedSquareSpec("krea/krea-2-large", "krea", "krea/krea-2/large", "", map[string]int{"1k": 60_000}),
+		fixedSquareSpec("krea/krea-2-medium-turbo", "krea", "krea/krea-2/medium-turbo", "", map[string]int{"1k": 15_000}),
+		recraftSpec("recraft/recraft-v4.1-flash-v2", "recraftv4_1_flash_v2", "1K", "1024x1024", 7_000),
+		byteplusSquareSpec("bytedance-seed/seedream-4.5", "seedream-4-5-251128", 40_000),
+		byteplusSquareSpec("bytedance-seed/seedream-5-0-flash", "dola-seedream-5-0-flash-260915", 18_000),
+		byteplusSquareSpec("bytedance-seed/seedream-5-0-pro", "dola-seedream-5-0-pro-260628", 90_000),
 		falSpec(),
 		riverflowSpec(),
 		decartSpec(),
