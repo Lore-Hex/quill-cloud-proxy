@@ -208,7 +208,7 @@ func TestShadowProviderStreamPaths(t *testing.T) {
 							t.Fatal("shadow bound async")
 						}
 						var out bytes.Buffer
-						serveStreaming(t.Context(), &out, shadowStreamProvider{tier: reported, missing: tier == "missing", fail: tier == "failure"}, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, route, "shadow-stream", auth.Model)
+						serveStreaming(withCacheIngress(t.Context(), time.Now()), &out, shadowStreamProvider{tier: reported, missing: tier == "missing", fail: tier == "failure"}, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, route, "shadow-stream", auth.Model)
 						server.Close()
 						if settles != 1 {
 							t.Fatalf("settles=%d", settles)
@@ -234,10 +234,11 @@ func TestShadowProviderStreamPaths(t *testing.T) {
 							want = []byte(shadowChatTranscriptWithRouting(t, string(want)))
 						}
 						if tier != "failure" {
-							want = []byte(shadowTranscriptWithUsageCache(t, string(want)))
-						}
-						if tier != "failure" {
 							want = []byte(shadowTranscriptWithFinalCostStatus(t, string(want)))
+						}
+						// A provider that reported no usage leaves main's bytes.
+						if tier != "failure" && tier != "missing" {
+							want = []byte(shadowTranscriptWithUsageCache(t, string(want)))
 						}
 						if transcript != string(want) {
 							t.Fatalf("shadow=%v stream/body differ from frozen main\ngot %s\nwant %s", enabled, transcript, want)
@@ -338,51 +339,23 @@ func shadowTranscriptWithFinalCostStatus(t *testing.T, frozen string) string {
 	return updated
 }
 
-// shadowTranscriptWithUsageCache adds the display-only usage.cache object
-// (cache_info.go) to the terminal usage of either route: the chat usage chunk
-// or the Responses response.completed event. The frozen provider reports no
-// cache use, so it is the implicit "none" shape; the LEGACY SETTLE body is
-// untouched.
+// usage.cache is the one addition to the frozen frames: a Messages-wire
+// provider that was sent no marker and cached nothing. It goes first in its
+// usage object, whose keys are sorted, so it is put in as text: no other byte
+// of the frame passes through JSON. The LEGACY SETTLE body has no such frame.
 func shadowTranscriptWithUsageCache(t *testing.T, frozen string) string {
 	t.Helper()
-	pattern := regexp.MustCompile(`(?m)^([0-9a-f]+)\r\n((?:event: [^\n]+\n)?data: )?(\{[^\r\n]*\})(\n\n)?\r\n`)
-	changed := 0
-	updated := pattern.ReplaceAllStringFunc(frozen, func(frame string) string {
-		parts := pattern.FindStringSubmatch(frame)
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(parts[3]), &payload); err != nil {
-			t.Fatal(err)
-		}
-		container := payload
-		if response, ok := payload["response"].(map[string]any); ok {
-			container = response
-		}
-		usage, ok := container["usage"].(map[string]any)
-		if !ok {
-			return frame
-		}
-		if _, exists := usage["cache"]; exists {
-			t.Fatal("frozen transcript already has cache metadata")
-		}
-		usage["cache"] = map[string]any{
-			"status": "none", "cached_tokens": 0, "cache_write_tokens": 0,
-			"mode": "implicit", "best_effort": true, "ttl_seconds": nil, "estimated_expires_at": nil,
-		}
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		length, err := strconv.ParseInt(parts[1], 16, 64)
-		if err != nil {
-			t.Fatal(err)
-		}
-		changed++
-		return fmt.Sprintf("%x\r\n%s%s%s\r\n", length+int64(len(encoded)-len(parts[3])), parts[2], encoded, parts[4])
-	})
-	if changed != 1 {
-		t.Fatalf("expected one terminal usage object, got %d", changed)
+	const cache = `"cache":{"cache_write_tokens":0,"cached_tokens":0,"estimated_expires_at":null,"mode":"none","status":"none","ttl_seconds":null,"ttl_source":null},`
+	pattern := regexp.MustCompile(`(?m)^([0-9a-f]+)(\r\n(?:data: )?\{[^\r\n]*"usage":\{)`)
+	frames := pattern.FindAllStringSubmatch(frozen, -1)
+	if len(frames) != 1 || strings.Contains(frozen, `"cache":`) {
+		t.Fatalf("want one usage frame without cache metadata, got %d", len(frames))
 	}
-	return updated
+	length, err := strconv.ParseInt(frames[0][1], 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Replace(frozen, frames[0][0], fmt.Sprintf("%x%s%s", length+int64(len(cache)), frames[0][2], cache), 1)
 }
 
 func TestShadowStreamOraclePins(t *testing.T) {

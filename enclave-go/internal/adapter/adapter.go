@@ -643,6 +643,10 @@ type StreamUsage struct {
 	// five-minute writes. It is stored as reported; applyCacheUsage clamps it to
 	// the total. It is a billing field and is never public output.
 	CacheCreation1hInputTokens int
+	// CacheCreation5mInputTokens is the five-minute part of the same split
+	// (ephemeral_5m_input_tokens), as reported. Only usage.cache reads it, for
+	// the lifetime it shows; settlement never gets it.
+	CacheCreation5mInputTokens int
 	// InputExcludesCache is true when InputTokens counts ONLY the uncached
 	// prompt remainder (the Anthropic convention: input_tokens excludes cache
 	// reads/writes, which are reported separately). It is false for
@@ -844,9 +848,6 @@ type StreamControl struct {
 	BeforeTerminal       func(StreamTerminal) error
 	// ToolCallID rewrites the call_id the client sees for each function call.
 	ToolCallID func(string) string
-	// Opt-in: the chat usage chunk reports cache writes as
-	// prompt_tokens_details.cache_write_tokens (see AddCacheWriteTokens).
-	ExposeCacheWriteTokens bool
 	// HideUpstreamIdentity is for routes that hide what serves them. The
 	// stream publishes NeutralServiceTier in place of the provider's service
 	// tier, and none of a provider's own extensions: no search result's
@@ -1076,7 +1077,7 @@ func TransformStreamCaptureControlled(
 					public.ServiceTier = control.publicServiceTier(usage.ServiceTier)
 					chunkUsage = &public
 				}
-				if err := writeUsageChunk(w, requestID, model, created, chunkUsage, usageFields, control != nil && control.ExposeCacheWriteTokens); err != nil {
+				if err := writeUsageChunk(w, requestID, model, created, chunkUsage, usageFields); err != nil {
 					return err
 				}
 			}
@@ -1594,6 +1595,7 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	// The one-hour count only splits the total above, so it does not by itself
 	// make a usage object non-empty. A missing or non-object breakdown reads 0.
 	cacheCreation1h := getInt(getMap(m, "cache_creation"), "ephemeral_1h_input_tokens")
+	cacheCreation5m := getInt(getMap(m, "cache_creation"), "ephemeral_5m_input_tokens")
 	serviceTier := getString(m, "service_tier")
 	if in == 0 && out == 0 && reasoning == 0 && priceTierInput == 0 && cacheRead == 0 && cacheCreation == 0 && serviceTier == "" {
 		return
@@ -1621,6 +1623,9 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	}
 	if cacheCreation1h > 0 {
 		(*usage).CacheCreation1hInputTokens = cacheCreation1h
+	}
+	if cacheCreation5m > 0 {
+		(*usage).CacheCreation5mInputTokens = cacheCreation5m
 	}
 	if serviceTier != "" {
 		(*usage).ServiceTier = serviceTier
@@ -1683,33 +1688,13 @@ func chatCompletionUsage(inputTokens, outputTokens, cachedTokens, cacheCreationT
 	return body
 }
 
-// AddCacheWriteTokens reports cache writes in a chat usage object as
-// prompt_tokens_details.cache_write_tokens, OpenRouter's field name. It is
-// opt-in per route, never part of chatCompletionUsage: only Anthropic-shaped
-// backends report cache writes, so the field names the serving model family,
-// and the gateway withholds it on routes that hide that family.
-func AddCacheWriteTokens(usageBody map[string]any, cacheWriteTokens int) {
-	if usageBody == nil || cacheWriteTokens <= 0 {
-		return
-	}
-	details, _ := usageBody["prompt_tokens_details"].(map[string]any)
-	if details == nil {
-		details = map[string]any{}
-		usageBody["prompt_tokens_details"] = details
-	}
-	details["cache_write_tokens"] = cacheWriteTokens
-}
-
 // writeUsageChunk writes the stream_options.include_usage final chunk:
 // empty choices, populated usage — matching OpenAI's documented shape.
-func writeUsageChunk(w io.Writer, id, model string, created int64, usage *StreamUsage, fields map[string]any, exposeCacheWrites bool) error {
+func writeUsageChunk(w io.Writer, id, model string, created int64, usage *StreamUsage, fields map[string]any) error {
 	if usage == nil {
 		usage = &StreamUsage{}
 	}
 	usageBody := chatCompletionUsage(usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.ReasoningTokens, usage.InputExcludesCache)
-	if exposeCacheWrites {
-		AddCacheWriteTokens(usageBody, usage.CacheCreationInputTokens)
-	}
 	for key, value := range fields {
 		usageBody[key] = value
 	}

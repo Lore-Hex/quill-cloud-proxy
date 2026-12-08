@@ -110,35 +110,3 @@ func TestChatCompletionUsageNoCacheUnchanged(t *testing.T) {
 		}
 	}
 }
-
-// AddCacheWriteTokens reports only a positive write count, under OpenRouter's
-// name, next to whatever prompt_tokens_details already holds.
-func TestAddCacheWriteTokens(t *testing.T) {
-	writeTurn := chatCompletionUsage(3, 10, 0, 6034, 0, true)
-	AddCacheWriteTokens(writeTurn, 6034)
-	details, _ := writeTurn["prompt_tokens_details"].(map[string]any)
-	if len(details) != 1 || details["cache_write_tokens"] != 6034 {
-		t.Fatalf("pure write turn details = %#v, want only cache_write_tokens", writeTurn)
-	}
-	hitAndWrite := chatCompletionUsage(3, 10, 900, 120, 0, true)
-	AddCacheWriteTokens(hitAndWrite, 120)
-	details, _ = hitAndWrite["prompt_tokens_details"].(map[string]any)
-	if len(details) != 2 || details["cached_tokens"] != 900 || details["cache_write_tokens"] != 120 {
-		t.Fatalf("hit and write details = %#v", hitAndWrite)
-	}
-	// OpenAI and Gemini hits report no writes: details stay exactly as before.
-	for _, written := range []int{0, -1} {
-		implicitHit := chatCompletionUsage(1200, 5, 1024, 0, 0, false)
-		AddCacheWriteTokens(implicitHit, written)
-		details, _ = implicitHit["prompt_tokens_details"].(map[string]any)
-		if len(details) != 1 || details["cached_tokens"] != 1024 {
-			t.Fatalf("implicit hit details with %d writes = %#v", written, implicitHit)
-		}
-	}
-	noCache := chatCompletionUsage(10, 5, 0, 0, 0, false)
-	AddCacheWriteTokens(noCache, 0)
-	if _, ok := noCache["prompt_tokens_details"]; ok {
-		t.Fatalf("no-cache usage gained details: %#v", noCache)
-	}
-	AddCacheWriteTokens(nil, 5)
-}

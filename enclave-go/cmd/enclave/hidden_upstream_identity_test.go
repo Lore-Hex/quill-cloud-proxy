@@ -413,8 +413,7 @@ func TestCustomModelReceiptMasksBackingRoute(t *testing.T) {
 // booked one does.
 func TestHiddenPendingSettlementMetadata(t *testing.T) {
 	// A tier only one provider has is omitted, not relayed.
-	flexAuth := &trustedrouter.Authorization{HidePublicMetadata: true}
-	flex, err := annotateSettledResponseMetadata([]byte(`{"service_tier":"flex","usage":{}}`), flexAuth, &trustedrouter.SettleResult{}, nil, nil, adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: "flex"}}, false, cacheHintsForRequest(nil, nil, flexAuth, time.Time{}))
+	flex, err := annotateSettledResponseMetadata([]byte(`{"service_tier":"flex","usage":{}}`), &trustedrouter.Authorization{HidePublicMetadata: true}, &trustedrouter.SettleResult{}, nil, nil, adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: "flex"}}, false, cacheRequest{})
 	if err != nil || bytes.Contains(flex, []byte("service_tier")) {
 		t.Fatalf("provider-only tier on a hidden route: %s, %v", flex, err)
 	}
@@ -423,7 +422,7 @@ func TestHiddenPendingSettlementMetadata(t *testing.T) {
 		pending := &trustedrouter.PendingSettlement{V: 1, SettlementID: "auth.settle", SettlementStatus: "pending", CostMicrodollars: 2, StatusURL: "/v1/settlements/auth.settle", PollAfterMS: 1000}
 		settlement := &trustedrouter.SettleResult{TrustedRouterSettlement: pending, CostMicrodollars: 2, CostMicrodollarsKnown: true, Model: routedIdentityModel, Provider: routedIdentityProvider}
 		result := adapter.StreamResult{Usage: &adapter.StreamUsage{InputTokens: 1, OutputTokens: 1, ServiceTier: "standard"}}
-		body, err := annotateSettledResponseMetadata([]byte(`{"service_tier":"standard","usage":{"prompt_tokens":1,"completion_tokens":1}}`), auth, settlement, nil, nil, result, false, cacheHintsForRequest(nil, nil, auth, time.Time{}))
+		body, err := annotateSettledResponseMetadata([]byte(`{"service_tier":"standard","usage":{"prompt_tokens":1,"completion_tokens":1}}`), auth, settlement, nil, nil, result, false, cacheRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}

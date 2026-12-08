@@ -19,7 +19,7 @@ func annotateSettledResponseMetadata(
 	invokeOptions []llm.InvokeOptions,
 	result adapter.StreamResult,
 	includeOpenRouterMetadata bool,
-	cacheHints cacheRequestHints,
+	cache cacheRequest,
 	billedUsage ...trustedrouter.Usage,
 ) ([]byte, error) {
 	if len(body) == 0 {
@@ -37,9 +37,7 @@ func annotateSettledResponseMetadata(
 	if len(billedUsage) > 0 {
 		annotateEstimatedTokenUsage(usage, billedUsage[0])
 	}
-	// Fail closed: a hidden authorization hides the cache detail whatever
-	// hints the caller built, so every cache write below keys on HideRoute.
-	cacheHints = cacheHints.hiddenFor(authorization)
+	annotateCache(usage, result.Usage, authorization, cache, payload["object"] == "chat.completion")
 
 	routeUsage := selectedRouteUsage(authorization, settlement, selectedRoute, invokeOptions)
 	cacheRead := 0
@@ -50,9 +48,7 @@ func annotateSettledResponseMetadata(
 			usage["cache_read_input_tokens"] = cacheRead
 			routeUsage["cache_read_input_tokens"] = cacheRead
 		}
-		// Only Anthropic-shaped backends report cache writes, so a route
-		// that hides its model family shows none (cache_info.go).
-		if cacheCreated > 0 && !cacheHints.HideRoute {
+		if cacheCreated > 0 {
 			usage["cache_creation_input_tokens"] = cacheCreated
 			routeUsage["cache_creation_input_tokens"] = cacheCreated
 		}
@@ -96,19 +92,6 @@ func annotateSettledResponseMetadata(
 		if settlement.UsageType != "" {
 			routeUsage["usage_type"] = settlement.UsageType
 		}
-	}
-	cacheUsage := trustedrouter.Usage{}
-	if len(billedUsage) > 0 {
-		cacheUsage = billedUsage[0]
-	} else if result.Usage != nil {
-		cacheUsage.CacheReadInputTokens = result.Usage.CacheReadInputTokens
-		cacheUsage.CacheCreationInputTokens = result.Usage.CacheCreationInputTokens
-		cacheUsage.CacheCreation1hInputTokens = result.Usage.CacheCreation1hInputTokens
-		cacheUsage.SelectedModel, _ = routeUsage["selected_model"].(string)
-	}
-	annotateCacheInfo(usage, cacheUsage, cacheHints)
-	if payload["object"] == "chat.completion" {
-		annotateCacheWriteTokens(usage, cacheUsage, cacheHints)
 	}
 	routeUsage = pruneEmptyProviderUsage(routeUsage)
 	selectedEndpoint, _ := routeUsage["selected_endpoint"].(string)
@@ -189,6 +172,19 @@ func annotateSettlementOnlyUsage(
 	authorization *trustedrouter.Authorization,
 	billedUsage ...trustedrouter.Usage,
 ) ([]byte, error) {
+	return annotateMessagesUsage(body, settlement, authorization, nil, cacheRequest{}, billedUsage...)
+}
+
+// annotateMessagesUsage is annotateSettlementOnlyUsage for a native Messages
+// reply, which gains usage.cache in the same JSON pass.
+func annotateMessagesUsage(
+	body []byte,
+	settlement *trustedrouter.SettleResult,
+	authorization *trustedrouter.Authorization,
+	reported *adapter.StreamUsage,
+	cache cacheRequest,
+	billedUsage ...trustedrouter.Usage,
+) ([]byte, error) {
 	if settlement == nil || len(body) == 0 {
 		return body, nil
 	}
@@ -205,6 +201,7 @@ func annotateSettlementOnlyUsage(
 	if len(billedUsage) > 0 {
 		annotateEstimatedTokenUsage(usage, billedUsage[0])
 	}
+	annotateCache(usage, reported, authorization, cache, false)
 	providerUsage, _ := usage["provider_usage"].(map[string]any)
 	if providerUsage == nil {
 		providerUsage = map[string]any{}

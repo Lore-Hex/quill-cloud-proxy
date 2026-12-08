@@ -52,8 +52,6 @@ func advisorPublicProviderUsage(details map[string]any) map[string]any {
 	if len(full) == 0 {
 		return nil
 	}
-	// No cache writes: only Anthropic-shaped backends report them, so they
-	// would name the hidden model family (cache_info.go).
 	out := map[string]any{
 		"orchestration":                 true,
 		"router":                        providerUsageOrDefault(details["router"], trustedRouterAdvisorModel),
@@ -69,6 +67,7 @@ func advisorPublicProviderUsage(details map[string]any) map[string]any {
 		"advisor_final_attempt_count":   full["advisor_final_attempt_count"],
 		"reasoning_tokens":              full["reasoning_tokens"],
 		"cache_read_input_tokens":       full["cache_read_input_tokens"],
+		"cache_creation_input_tokens":   full["cache_creation_input_tokens"],
 		"cost_microdollars":             full["cost_microdollars"],
 		"total_cost_microdollars":       full["total_cost_microdollars"],
 		"contains_prompt_or_completion": false,

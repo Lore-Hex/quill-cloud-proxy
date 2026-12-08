@@ -466,40 +466,10 @@ type AnthropicRelayOptions struct {
 	// rewritten, from the relay's own reading of the stream, the same on both
 	// routes.
 	HideUpstreamIdentity bool
-	// HideCacheWrites removes cache-write counts (StripCacheWriteUsage) from
-	// the relayed message_start and message_delta usage, however the event is
-	// published: relayed, re-encoded, or read again by a hidden route. The
-	// returned StreamResult still carries them for settlement.
-	HideCacheWrites bool
-}
-
-// StripCacheWriteUsage removes Anthropic's cache-write counts from a usage
-// object and reports whether it removed any. Only Anthropic-shaped backends
-// report cache writes, so a route that hides its serving model family must
-// not show them.
-func StripCacheWriteUsage(usage map[string]any) bool {
-	_, total := usage["cache_creation_input_tokens"]
-	_, split := usage["cache_creation"]
-	delete(usage, "cache_creation_input_tokens")
-	delete(usage, "cache_creation")
-	return total || split
-}
-
-// stripEventCacheWrites applies StripCacheWriteUsage to the usage a
-// message_start or message_delta event carries, reporting whether it
-// removed any count.
-func stripEventCacheWrites(eventName string, payload map[string]any) bool {
-	switch eventName {
-	case "message_start":
-		return StripCacheWriteUsage(getMap(getMap(payload, "message"), "usage"))
-	case "message_delta":
-		return StripCacheWriteUsage(getMap(payload, "usage"))
-	}
-	return false
 }
 
 // RelayAnthropicStreamWithOptions is RelayAnthropicStream with a terminal
-// hook, upstream-identity redaction and cache-write redaction.
+// hook and upstream-identity redaction.
 func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model string, options AnthropicRelayOptions) (StreamResult, error) {
 	beforeTerminal := options.BeforeTerminal
 	scanner := bufio.NewScanner(r)
@@ -554,11 +524,9 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			return emit()
 		}
 		// Translated and native providers may omit usage. Attach the map
-		// before the hook so settled cost is encoded by emit as well, and
-		// drop it again if the hook added nothing.
+		// before the hook so settled cost is encoded by emit as well.
 		usageFields := getMap(payload, "usage")
-		attached := usageFields == nil
-		if attached {
+		if usageFields == nil {
 			usageFields = map[string]any{}
 			if payload != nil {
 				payload["usage"] = usageFields
@@ -566,13 +534,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		}
 		return beforeTerminal(StreamTerminal{
 			Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
-			UsageFields: usageFields, FinishReason: finishReason,
-			Emit: func() error {
-				if attached && payload != nil && len(usageFields) == 0 {
-					delete(payload, "usage")
-				}
-				return emit()
-			},
+			UsageFields: usageFields, FinishReason: finishReason, Emit: emit,
 		})
 	}
 	ensureStarted := func() error {
@@ -607,7 +569,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	terminalHeld := false // a terminal message_delta awaits message_stop or EOF
 	var terminalDelta map[string]any
 	var terminalRaw string
-	hidden := hiddenRelay{messageID: messageID, model: model, hideCacheWrites: options.HideCacheWrites}
+	hidden := hiddenRelay{messageID: messageID, model: model}
 	// flushTerminal writes the held terminal event, and runs the settlement
 	// hook, at most once: it consumes the hold before writing.
 	flushTerminal := func() error {
@@ -654,10 +616,6 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			// the chat and non-streaming paths — otherwise a full cache hit
 			// (input_tokens:0) would settle on the chars/4 estimate here.
 			mergeMessageStartUsage(&usage, getMap(dataJSON, "message"))
-			if options.HideCacheWrites && stripEventCacheWrites(name, dataJSON) {
-				// Settlement has already read the counts.
-				rewritten = true
-			}
 		case "content_block_start":
 			if block := getMap(dataJSON, "content_block"); block != nil && getString(block, "type") == "tool_use" {
 				index := getInt(dataJSON, "index")
@@ -688,9 +646,6 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			mergeUsage(&usage, usageBody)
 			if _, private := usageBody["price_tier_input_tokens"]; private {
 				delete(usageBody, "price_tier_input_tokens")
-				rewritten = true
-			}
-			if options.HideCacheWrites && StripCacheWriteUsage(usageBody) {
 				rewritten = true
 			}
 		}
@@ -955,7 +910,6 @@ func publicSSEBlock(block []byte, payload map[string]any, rewritten bool) ([]byt
 // drops nothing, no map is allocated.
 type hiddenRelay struct {
 	messageID, model string
-	hideCacheWrites  bool             // every reading loses its cache-write counts (StripCacheWriteUsage)
 	dropped          map[int]struct{} // upstream indexes of blocks not published
 	numbered         int              // blocks numbered so far
 	remap            map[int]int      // upstream index to number, once one differs
@@ -1040,9 +994,6 @@ func plainSSEData(block []byte) []byte {
 func (h *hiddenRelay) hide(name string, payload map[string]any, track, renumber bool) (changed, keep bool) {
 	var unknown uint64
 	changed, keep = hideAnthropicEventIdentity(name, payload, h.messageID, h.model, &unknown)
-	if h.hideCacheWrites && stripEventCacheWrites(name, payload) {
-		changed = true
-	}
 	if track && unknown > 0 {
 		h.unknown += unknown
 		noteHiddenUnknownTypes(unknown)

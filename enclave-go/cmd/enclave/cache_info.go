@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
@@ -15,414 +14,201 @@ import (
 //
 // Developers pay roughly 10x more for a prompt-cache miss than for a hit, and
 // no router tells them whether the cache is still warm. usage.cache reports
-// what the provider did with the cache on this request and, only where the
-// lifetime is deterministic, when the entry is expected to expire.
+// what the provider did with its cache on this request and, where the
+// lifetime is known, when the entry it wrote is expected to expire.
 //
-// It is display-only. It is built from counts the provider already reported
-// and that settlement already received; it never feeds settlement, pricing or
-// routing, and it carries no content, cache key or affinity digest.
-//
-// Lifetimes are stated only for Anthropic-style explicit breakpoints
-// (cache_control), where the provider documents them: 5 minutes by default,
-// 1 hour with ttl "1h", refreshed by every read. They are stated only for
-// entries the request wrote: a read refreshes an existing entry for the
-// lifetime it was written with, which the reading request's cache_control
-// does not reveal (a 5-minute entry read by a request now marked ttl "1h"
-// still lives 5 minutes), so a read-only hit states no lifetime or expiry.
-// The estimate is anchored at
-// the time the enclave finished reading the request (cacheEstimateAnchor),
-// before any preprocessing, and is labelled an estimate. The provider starts
-// or refreshes an entry when it processes the prompt, which is later, so
-// neither preprocessing nor a long generation makes the estimate optimistic.
-// Implicit caches (Gemini, OpenAI, most open-weight hosts) are best effort
-// with no documented lifetime, so they report best_effort and no expiry
-// rather than a guess.
-//
-// Routes that hide their serving model family (hidesServingModelFamily)
-// report cache reads only: no mode, lifetime or expiry, and no cache writes
-// in any field (usage.cache, cache_write_tokens, cache_creation_input_tokens,
-// provider_usage, native Messages usage), because only Anthropic-shaped
-// backends report writes. Settlement still receives the writes.
-
-const (
-	cacheTTLNone = 0
-	cacheTTL5m   = 300
-	cacheTTL1h   = 3600
-	// cacheTTLUnknown covers mixed 5m/1h breakpoints and TTL values we do
-	// not recognise: the lifetime is not stated rather than guessed.
-	cacheTTLUnknown = -1
-)
-
-// cacheRequestHints is what the request itself says about prompt caching.
-type cacheRequestHints struct {
-	// HasBreakpoints reports at least one cache_control breakpoint. It is a
-	// flag, not a count: a chat request's breakpoints appear both in its chat
-	// messages and in their Anthropic translation.
-	HasBreakpoints bool
-	TTLSeconds     int // cacheTTL5m, cacheTTL1h, cacheTTLUnknown, or cacheTTLNone without breakpoints
-	// HideRoute withholds anything that would reveal the serving model
-	// family (see hidesServingModelFamily).
-	HideRoute bool
-	// Started is when the enclave received the request (cacheEstimateAnchor).
-	// It anchors estimated_expires_at; a zero value states no expiry.
-	Started time.Time
-}
+// It is display only: built from counts the provider reported, it feeds no
+// settlement, price or route. A reply only ever gains it, and only beside
+// token counts the reply already carries.
 
 type cacheIngressKey struct{}
 
 // withCacheIngress records when the enclave finished reading the request,
 // before authentication, de-identification and other preprocessing. It is
-// used only for the usage.cache expiry estimate, never for billing timing.
+// used only for usage.cache, never for billing timing.
 func withCacheIngress(ctx context.Context, received time.Time) context.Context {
 	return context.WithValue(ctx, cacheIngressKey{}, received)
 }
 
-// cacheEstimateAnchor is the time the expiry estimate counts from: the
-// request's ingress time when serveOneRequest recorded one, otherwise
-// fallback (a handler's own start time, for callers that bypass
-// serveOneRequest). Preprocessing can take seconds and the provider may write
-// the entry as soon as it is called, so a later anchor would overstate the
-// remaining lifetime.
-func cacheEstimateAnchor(ctx context.Context, fallback time.Time) time.Time {
-	if received, ok := ctx.Value(cacheIngressKey{}).(time.Time); ok && !received.IsZero() {
-		return received
-	}
-	return fallback
+// cacheRequest is what usage.cache needs to know of the request. The zero
+// value gives a reply no cache fields.
+type cacheRequest struct {
+	received time.Time
+	// sent is the request as a provider that speaks Anthropic's Messages API
+	// gets it. Every other provider gets a translation without its markers.
+	sent *types.AnthropicMessagesRequest
 }
 
-// hidesServingModelFamily is the redaction rule every public reply follows
-// (hidesUpstreamIdentity): private-proxy models (HidePublicMetadata) and
-// custom models both hide what serves them.
-func hidesServingModelFamily(authorization *trustedrouter.Authorization) bool {
-	return hidesUpstreamIdentity(authorization)
+func cacheRequestFor(ctx context.Context, sent *types.AnthropicMessagesRequest) cacheRequest {
+	received, _ := ctx.Value(cacheIngressKey{}).(time.Time)
+	return cacheRequest{received: received, sent: sent}
 }
 
-// hiddenFor returns the hints with HideRoute also set when authorization
-// hides its serving model family. Hints can only add hiding, never lift it:
-// a caller that holds an authorization applies this, so zero-value hints or
-// hints built from another authorization still hide a hidden route.
-func (hints cacheRequestHints) hiddenFor(authorization *trustedrouter.Authorization) cacheRequestHints {
-	hints.HideRoute = hints.HideRoute || hidesServingModelFamily(authorization)
-	return hints
+// annotateCache adds usage.cache to a reply's usage and, when a chat reply's
+// provider wrote to its cache, prompt_tokens_details.cache_write_tokens
+// (OpenRouter's field). It adds neither on a route that hides what serves it,
+// nor without an authorization to say so, nor when the provider reported no
+// token counts, whatever settlement estimated.
+func annotateCache(usage map[string]any, reported *adapter.StreamUsage, authorization *trustedrouter.Authorization, request cacheRequest, chat bool) {
+	if usage == nil || request.received.IsZero() || authorization == nil || hidesUpstreamIdentity(authorization) {
+		return
+	}
+	if reported == nil || reported.InputTokens+reported.OutputTokens+reported.CacheReadInputTokens+reported.CacheCreationInputTokens == 0 {
+		return
+	}
+	usage["cache"] = cacheInfo(*reported, request)
+	if !chat || reported.CacheCreationInputTokens == 0 {
+		return
+	}
+	details, _ := usage["prompt_tokens_details"].(map[string]any)
+	if details == nil {
+		details = map[string]any{}
+		if reported.CacheReadInputTokens > 0 {
+			// A stream's fields replace the object the adapter writes.
+			details["cached_tokens"] = reported.CacheReadInputTokens
+		}
+		usage["prompt_tokens_details"] = details
+	}
+	details["cache_write_tokens"] = reported.CacheCreationInputTokens
 }
 
-func cacheHintsForRequest(req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, authorization *trustedrouter.Authorization, started time.Time) cacheRequestHints {
-	hints := cacheRequestHints{Started: started}.hiddenFor(authorization)
-	seen5m, seen1h, seenUnknown := false, false, false
-	visit := func(control any) {
-		ttl, ok := cacheControlTTL(control)
-		if !ok {
-			return
-		}
-		hints.HasBreakpoints = true
-		switch ttl {
-		case cacheTTL1h:
-			seen1h = true
-		case cacheTTL5m:
-			seen5m = true
-		default:
-			seenUnknown = true
-		}
+// annotateTerminalCache is annotateCache for a stream's final usage, before
+// any settlement hook adds to it. A stream the gateway cut short gains
+// nothing, nor does a Responses or Messages frame with no token counts of its
+// own. A chat stream's fields are laid over the counts the adapter writes.
+func annotateTerminalCache(terminal adapter.StreamTerminal, authorization *trustedrouter.Authorization, request cacheRequest, routeType string) {
+	chat := routeType == "chat.completions"
+	if terminal.TRFinishReason != "" || !chat && tokenCountFromUsage(terminal.UsageFields, "input_tokens", "output_tokens") == 0 {
+		return
 	}
-	if req != nil {
-		for _, message := range req.Messages {
-			content := message.Content
-			if message.Role == "tool" {
-				// A tool message is sent as a tool_result block's content,
-				// where only the last block's marker counts
-				// (visitBlockCacheControls).
-				content = lastContentBlock(content)
-			}
-			visitContentCacheControls(content, visit)
-		}
-	}
-	if anthropicReq != nil {
-		// Native /v1/messages keeps a block-form system prompt (the most
-		// common breakpoint) in SystemRaw. Tool definitions are not counted:
-		// AnthropicTool does not forward cache_control upstream.
-		visitContentCacheControls(anthropicReq.SystemRaw, visit)
-		for _, message := range anthropicReq.Messages {
-			visitContentCacheControls(message.Content, visit)
-		}
-	}
-	switch {
-	case seenUnknown || (seen1h && seen5m):
-		hints.TTLSeconds = cacheTTLUnknown
-	case seen1h:
-		hints.TTLSeconds = cacheTTL1h
-	case seen5m:
-		hints.TTLSeconds = cacheTTL5m
-	}
-	return hints
+	annotateCache(terminal.UsageFields, terminal.Result.Usage, authorization, request, chat)
 }
 
-// visitContentCacheControls calls visit for each content block's
-// cache_control, across the shapes the enclave carries: plain strings (none),
-// typed chat parts, and decoded JSON block lists.
-func visitContentCacheControls(content any, visit func(any)) {
-	switch blocks := content.(type) {
-	case []types.ChatContentPart:
-		for _, part := range blocks {
-			if part.CacheControl != nil {
-				visit(part.CacheControl)
-			}
-		}
-	case []any:
-		for _, block := range blocks {
-			if m, ok := block.(map[string]any); ok {
-				visitBlockCacheControls(m, visit)
-			}
-		}
-	case []map[string]any:
-		for _, m := range blocks {
-			visitBlockCacheControls(m, visit)
-		}
-	}
-}
-
-// visitBlockCacheControls visits a block's own cache_control and the nested
-// placements Anthropic promotes to the block: a marker on the last block of a
-// tool_result's content or of a content-type document source
-// (document.source.content).
-func visitBlockCacheControls(block map[string]any, visit func(any)) {
-	if control, ok := block["cache_control"]; ok {
-		visit(control)
-	}
-	var nested any
-	switch kind, _ := block["type"].(string); kind {
-	case "tool_result":
-		nested = block["content"]
-	case "document":
-		if source, ok := block["source"].(map[string]any); ok {
-			if sourceType, _ := source["type"].(string); sourceType == "content" {
-				nested = source["content"]
-			}
-		}
-	}
-	visitContentCacheControls(lastContentBlock(nested), visit)
-}
-
-// lastContentBlock returns a block list holding only the last block of
-// content, or nil when content is not a non-empty block list.
-func lastContentBlock(content any) any {
-	switch blocks := content.(type) {
-	case []types.ChatContentPart:
-		if len(blocks) > 0 {
-			return blocks[len(blocks)-1:]
-		}
-	case []any:
-		if len(blocks) > 0 {
-			return blocks[len(blocks)-1:]
-		}
-	case []map[string]any:
-		if len(blocks) > 0 {
-			return blocks[len(blocks)-1:]
-		}
-	}
-	return nil
-}
-
-// cacheControlTTL reads an Anthropic cache_control marker. Anything that is
-// not an object with type "ephemeral" is not counted as a breakpoint.
-func cacheControlTTL(control any) (int, bool) {
-	m, ok := control.(map[string]any)
-	if !ok {
-		return 0, false
-	}
-	if kind, _ := m["type"].(string); kind != "ephemeral" {
-		return 0, false
-	}
-	raw, present := m["ttl"]
-	if !present {
-		return cacheTTL5m, true
-	}
-	switch ttl, _ := raw.(string); ttl {
-	case "5m":
-		return cacheTTL5m, true
-	case "1h":
-		return cacheTTL1h, true
-	default:
-		// A breakpoint with a TTL we do not recognise: counted, lifetime unknown.
-		return cacheTTLUnknown, true
-	}
-}
-
-// explicitCacheModel reports models whose provider honours cache_control
-// breakpoints with documented lifetimes (Claude on Anthropic, Bedrock and
-// Vertex). Other models may cache, but implicitly.
-func explicitCacheModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "claude")
-}
-
-// explicitCacheTTL prefers the provider's report to the request. On a write,
-// the one-hour count (Anthropic's cache_creation.ephemeral_1h_input_tokens)
-// says what lifetime the new entries got: all one hour, or a mix. Anthropic
-// orders 1h breakpoints before 5m ones, so writes that are all one hour leave
-// no 5m entry after them. A zero one-hour count cannot be told apart from a
-// provider that does not report the split, so the request's TTL stands.
-func explicitCacheTTL(usage trustedrouter.Usage, hints cacheRequestHints) (int, string) {
-	cacheWrite := max(usage.CacheCreationInputTokens, 0)
-	oneHour := min(max(usage.CacheCreation1hInputTokens, 0), cacheWrite)
-	switch {
-	case oneHour > 0 && oneHour == cacheWrite:
-		return cacheTTL1h, "provider"
-	case oneHour > 0:
-		return cacheTTLUnknown, "provider"
-	}
-	return hints.TTLSeconds, "request"
-}
-
-// buildCacheInfo returns the usage.cache object. Status vocabulary:
-// hit (read, no write), hit_and_write (read a prefix and extended the cache),
-// write (new entry, nothing read), none (the provider reported no cache read
-// or write). A hidden route reports no writes, so its status is hit or none,
-// and none there means the provider reported no cache read.
-func buildCacheInfo(usage trustedrouter.Usage, hints cacheRequestHints) map[string]any {
-	cacheRead, cacheWrite := max(usage.CacheReadInputTokens, 0), max(usage.CacheCreationInputTokens, 0)
-	if hints.HideRoute {
-		status := "none"
-		if cacheRead > 0 {
-			status = "hit"
-		}
-		return map[string]any{"status": status, "cached_tokens": cacheRead}
-	}
-	status := "none"
-	switch {
-	case cacheRead > 0 && cacheWrite > 0:
-		status = "hit_and_write"
-	case cacheRead > 0:
-		status = "hit"
-	case cacheWrite > 0:
-		status = "write"
-	}
+// cacheInfo is the usage.cache object. Every key is always present; null is
+// unknown.
+//
+//   - status: hit (read, no write), hit_and_write, write, or none (the
+//     provider reported neither).
+//   - mode: explicit (the provider was sent cache_control markers), implicit
+//     (it caches by itself), or none (it caches only what is marked, and
+//     nothing was).
+//   - ttl_seconds: the lifetime of what this request wrote. A read keeps the
+//     lifetime its entry was written with, which this request cannot tell.
+//   - ttl_source: provider (its own split of the writes) or request (its
+//     markers).
+//   - estimated_expires_at: that lifetime from when the enclave had read the
+//     request. The provider starts it later, so the estimate is never late.
+func cacheInfo(reported adapter.StreamUsage, request cacheRequest) map[string]any {
+	read, written := reported.CacheReadInputTokens, reported.CacheCreationInputTokens
 	info := map[string]any{
-		"status":             status,
-		"cached_tokens":      cacheRead,
-		"cache_write_tokens": cacheWrite,
+		"status": "none", "cached_tokens": read, "cache_write_tokens": written,
+		"mode": "implicit", "ttl_seconds": nil, "ttl_source": nil, "estimated_expires_at": nil,
 	}
-	explicit := hints.HasBreakpoints && explicitCacheModel(usage.SelectedModel)
-	if !explicit {
-		info["mode"] = "implicit"
-		info["best_effort"] = true
-		info["ttl_seconds"] = nil
-		info["estimated_expires_at"] = nil
+	switch {
+	case read > 0 && written > 0:
+		info["status"] = "hit_and_write"
+	case read > 0:
+		info["status"] = "hit"
+	case written > 0:
+		info["status"] = "write"
+	}
+	// InputExcludesCache is the winning stream's own word that it speaks
+	// Anthropic's Messages API: only such a stream opens with a message_start.
+	// A model's name is not: an OpenAI-compatible host of Claude drops markers.
+	if !reported.InputExcludesCache {
+		return info
+	}
+	marked, fiveMinutes := cacheMarkers(request.sent)
+	if !marked {
+		info["mode"] = "none"
+		if read > 0 || written > 0 {
+			info["mode"] = nil // cached, but not by a marker of this request
+		}
 		return info
 	}
 	info["mode"] = "explicit"
-	info["best_effort"] = false
-	info["ttl_seconds"] = nil
-	info["estimated_expires_at"] = nil
-	if cacheWrite == 0 {
-		// Nothing written: a read-only hit refreshed an entry whose lifetime
-		// was set by the request that wrote it, and none means no entry.
+	if written == 0 {
 		return info
 	}
-	if ttl, source := explicitCacheTTL(usage, hints); ttl == cacheTTL5m || ttl == cacheTTL1h {
-		info["ttl_seconds"] = ttl
-		info["ttl_source"] = source
-		if !hints.Started.IsZero() {
-			info["estimated_expires_at"] = hints.Started.UTC().Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
-		}
+	ttl, source := 0, "provider"
+	switch oneHour, fiveMinute := reported.CacheCreation1hInputTokens, reported.CacheCreation5mInputTokens; {
+	case oneHour == written && fiveMinute == 0:
+		ttl = 3600
+	case fiveMinute == written && oneHour == 0:
+		ttl = 300
+	case oneHour == 0 && fiveMinute == 0 && fiveMinutes:
+		// No split reported. One-hour markers alone do not prove the provider
+		// honored them, so only the shorter lifetime is taken from the request.
+		ttl, source = 300, "request"
+	}
+	if ttl > 0 {
+		info["ttl_seconds"], info["ttl_source"] = ttl, source
+		info["estimated_expires_at"] = request.received.UTC().Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
 	}
 	return info
 }
 
-// annotateCacheInfo adds usage.cache to an existing usage object. It never
-// creates a usage object, so stream framing and usage opt-out are unchanged.
-func annotateCacheInfo(fields map[string]any, usage trustedrouter.Usage, hints cacheRequestHints) {
-	if fields == nil {
-		return
+// cacheMarkers reports whether the request carries any cache_control marker,
+// and whether every one asks for five minutes, the default. Tool definitions
+// have none: AnthropicTool does not forward theirs.
+func cacheMarkers(sent *types.AnthropicMessagesRequest) (marked, fiveMinutes bool) {
+	if sent == nil {
+		return false, false
 	}
-	fields["cache"] = buildCacheInfo(usage, hints)
+	fiveMinutes = true
+	visit := func(control any) {
+		marker, _ := control.(map[string]any)
+		if marker["type"] != "ephemeral" {
+			return
+		}
+		marked = true
+		if ttl, stated := marker["ttl"]; stated && ttl != "5m" {
+			fiveMinutes = false
+		}
+	}
+	visitCacheControls(sent.SystemRaw, visit)
+	for _, message := range sent.Messages {
+		visitCacheControls(message.Content, visit)
+	}
+	return marked, fiveMinutes
 }
 
-// annotateCacheWriteTokens adds prompt_tokens_details.cache_write_tokens to a
-// chat usage object, except on a route that hides its model family.
-func annotateCacheWriteTokens(chatUsage map[string]any, usage trustedrouter.Usage, hints cacheRequestHints) {
-	if hints.HideRoute {
-		return
-	}
-	adapter.AddCacheWriteTokens(chatUsage, usage.CacheCreationInputTokens)
-}
-
-// annotateJSONCacheInfo adds usage.cache to a JSON response body's existing
-// usage object, for shapes that do not pass through
-// annotateSettledResponseMetadata (native Messages). On a hidden route it
-// also removes the native cache-write counts.
-func annotateJSONCacheInfo(body []byte, usage trustedrouter.Usage, hints cacheRequestHints) ([]byte, error) {
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	fields, _ := payload["usage"].(map[string]any)
-	if fields == nil {
-		return body, nil
-	}
-	if hints.HideRoute {
-		adapter.StripCacheWriteUsage(fields)
-	}
-	annotateCacheInfo(fields, usage, hints)
-	return json.Marshal(payload)
-}
-
-// streamCacheUsage is the display view of a stream's provider-reported cache
-// counts, bounded as applyCacheUsage bounds them. It never feeds settlement.
-func streamCacheUsage(result adapter.StreamResult, selectedModel string) trustedrouter.Usage {
-	usage := trustedrouter.Usage{SelectedModel: selectedModel}
-	if result.Usage != nil {
-		usage.CacheReadInputTokens = result.Usage.CacheReadInputTokens
-		usage.CacheCreationInputTokens = result.Usage.CacheCreationInputTokens
-		usage.CacheCreation1hInputTokens = max(min(result.Usage.CacheCreation1hInputTokens, result.Usage.CacheCreationInputTokens), 0)
-	}
-	return usage
-}
-
-// cacheInfoTerminalHook adds usage.cache to a chat or Responses stream's
-// terminal usage when the terminal is emitted, after any settlement hook has
-// run. It is display-only and needs no settlement, so streams without a
-// gateway report it too. There UsageFields is laid over the usage the adapter
-// builds from the provider's report, so it annotates when the provider
-// reported usage or a settlement hook added fields: it never creates a usage
-// frame, and the client's usage opt-out still drops it.
-func cacheInfoTerminalHook(before func(adapter.StreamTerminal) error, hints cacheRequestHints, selectedModel func() string) func(adapter.StreamTerminal) error {
-	return cacheInfoHook(before, hints, selectedModel, false)
-}
-
-// messagesCacheInfoTerminalHook is cacheInfoTerminalHook for a native
-// Messages stream, where UsageFields is the terminal message_delta's own
-// usage object. It annotates only an object that already has fields (the
-// provider's, or a settlement hook's): usage reported on message_start alone
-// never creates a usage object on a message_delta that had none.
-func messagesCacheInfoTerminalHook(before func(adapter.StreamTerminal) error, hints cacheRequestHints, selectedModel func() string) func(adapter.StreamTerminal) error {
-	return cacheInfoHook(before, hints, selectedModel, true)
-}
-
-func cacheInfoHook(before func(adapter.StreamTerminal) error, hints cacheRequestHints, selectedModel func() string, fieldsAreFrameUsage bool) func(adapter.StreamTerminal) error {
-	return func(terminal adapter.StreamTerminal) error {
-		emit, fields, result := terminal.Emit, terminal.UsageFields, terminal.Result
-		terminal.Emit = func() error {
-			if len(fields) > 0 || (result.Usage != nil && !fieldsAreFrameUsage) {
-				annotateCacheInfo(fields, streamCacheUsage(result, selectedModel()), hints)
+// visitCacheControls visits each block's cache_control, and those nested in a
+// tool_result's content or a document's source. It skips blank text blocks,
+// which are never sent.
+func visitCacheControls(content any, visit func(any)) {
+	switch blocks := content.(type) {
+	case []types.ChatContentPart:
+		for _, part := range blocks {
+			if part.Type != "text" || strings.TrimSpace(part.Text) != "" {
+				visit(part.CacheControl)
 			}
-			return emit()
 		}
-		if before != nil {
-			return before(terminal)
+	case []map[string]any:
+		for _, block := range blocks {
+			visitBlockCacheControls(block, visit)
 		}
-		return terminal.Emit()
+	case []any:
+		for _, item := range blocks {
+			if block, ok := item.(map[string]any); ok {
+				visitBlockCacheControls(block, visit)
+			}
+		}
 	}
 }
 
-// withCacheInfo installs cacheInfoTerminalHook on a chat or Responses stream.
-// Exposing the Responses terminal usage object to hooks changes no bytes by
-// itself.
-func withCacheInfo(control *adapter.StreamControl, routeType string, hints cacheRequestHints, selectedModel func() string) *adapter.StreamControl {
-	if control == nil {
-		control = &adapter.StreamControl{}
+func visitBlockCacheControls(block map[string]any, visit func(any)) {
+	switch block["type"] {
+	case nil, "", "text", "input_text":
+		if text, _ := block["text"].(string); strings.TrimSpace(text) == "" {
+			return
+		}
+	case "tool_result":
+		visitCacheControls(block["content"], visit)
+	case "document":
+		if source, ok := block["source"].(map[string]any); ok {
+			visitCacheControls(source["content"], visit)
+		}
 	}
-	if routeType == "responses" {
-		control.ExposeResponsesUsage = true
-	}
-	control.BeforeTerminal = cacheInfoTerminalHook(control.BeforeTerminal, hints, selectedModel)
-	return control
+	visit(block["cache_control"])
 }
