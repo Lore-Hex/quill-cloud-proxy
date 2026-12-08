@@ -244,6 +244,8 @@ class ReadTests(ModuleTest):
             125.0: ([15, 9], 25.0, "reached its deadline after 2 attempts"),
             # The backoff would pass it: no second attempt.
             115.5: ([15], 15.0, "reached its deadline after 1 attempts"),
+            # Nor would a backoff that ends at it be waited out.
+            116.0: ([15], 15.0, "reached its deadline after 1 attempts"),
             # Already passed: no attempt at all.
             100.0: ([], 0.0, "reached its deadline after 0 attempts"),
         }
@@ -405,10 +407,12 @@ class ReadTests(ModuleTest):
             with self.subTest(name), \
                     mock.patch.object(balancer, "_run", return_value=run), \
                     mock.patch.object(balancer, "_get_json", side_effect=side, return_value=get) as fetch, \
-                    mock.patch.object(balancer, "_sleep"):
+                    mock.patch.object(balancer, "_sleep") as slept:
                 with self.assertRaises(balancer.Unreadable) as raised:
                     balancer.capable_digests()
                 self.assertIn("the capability tags could not be listed", str(raised.exception))
+                # A second's wait before the first retry, two before the second.
+                self.assertEqual(slept.call_args_list, [mock.call(1.0), mock.call(2.0)])
                 if name == "runaway pages":
                     self.assertEqual(fetch.call_count, balancer.READ_ATTEMPTS * balancer.CAPABLE_LISTING_MAX_PAGES)
 
@@ -908,11 +912,12 @@ class ProxyHeaderTests(unittest.TestCase):
 
         with mock.patch.object(gate, "check", side_effect=check) as checked, \
                 mock.patch.object(balancer, "gcloud_json", return_value=proxy), \
-                mock.patch.object(balancer, "_sleep"):
+                mock.patch.object(balancer, "_sleep") as slept:
             try:
                 balancer.require_proxies_write_the_line()
             finally:
                 self.calls = checked.call_count
+                self.slept = [call.args[0] for call in slept.call_args_list]
         return []
 
     def test_passes_when_every_proxy_writes_the_line_and_ours_fronts_our_service(self) -> None:
@@ -925,6 +930,8 @@ class ProxyHeaderTests(unittest.TestCase):
         with self.assertRaises(balancer.Refused):
             self.require(self.proxy(), check=gate.Refused("target TCP proxy x does not write the PROXY line"))
         self.assertEqual(self.calls, balancer.READ_ATTEMPTS)
+        # A second's wait before the first retry, two before the second.
+        self.assertEqual(self.slept, [1.0, 2.0])
         # One failed read does not withdraw the balancer.
         self.require(self.proxy(), check=[gate.Refused("could not run gcloud"), ["ok"]])
         self.assertEqual(self.calls, 2)
@@ -1232,6 +1239,8 @@ class CapacityTests(ModuleTest):
         self.gcloud.conflicts = 2
         self.assertEqual(balancer.set_capacity("us-east4", 0), "changed")
         self.assertEqual(len(self.gcloud.mutations()), 3)
+        # A change waits twice a read's backoff: two seconds, then four.
+        self.assertEqual(balancer._sleep.call_args_list, [mock.call(2.0), mock.call(4.0)])
 
     def test_a_change_that_does_not_read_back_is_a_failure(self) -> None:
         self.gcloud.update_takes_effect = False

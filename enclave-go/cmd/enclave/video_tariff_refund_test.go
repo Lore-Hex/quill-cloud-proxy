@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -135,34 +134,18 @@ func TestVideoTariffRefundAfterAuthorizationFailover(t *testing.T) {
 	for _, seeded := range []bool{false, true} {
 		t.Run(fmt.Sprint(seeded), func(t *testing.T) {
 			var primaryCalls atomic.Int32
-			// Reserve a loopback address, then close it to cause a real tagged dial failure.
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			address := listener.Addr().String()
-			if err := listener.Close(); err != nil {
-				t.Fatal(err)
-			}
-			primary := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The primary listens for the whole test; only the transport below makes its
+			// first dial fail. Freeing its port to listen on it again later would let
+			// another test take the port in between.
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				primaryCalls.Add(1)
 				w.WriteHeader(404)
 			}))
 			defer primary.Close()
+			address := primary.Listener.Addr().String()
 			a := newRefundAuthority(t)
 			a.tariff = true
 			secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.URL.Path, "/authorize") {
-					restored, err := net.Listen("tcp", address)
-					if err != nil {
-						t.Error(err)
-						w.WriteHeader(500)
-						return
-					}
-					_ = primary.Listener.Close()
-					primary.Listener = restored
-					primary.Start()
-				}
 				response, err := a.RoundTrip(r)
 				if err != nil {
 					t.Error(err)
@@ -177,7 +160,8 @@ func TestVideoTariffRefundAfterAuthorizationFailover(t *testing.T) {
 			// Capture an actual tagged dial failure with no listening authority.
 			// On Nitro this is the transport's loopback allowlist rejection;
 			// on the other clouds it is TCP connection refused.
-			probe := trustedrouter.New("http://"+address, "internal", nil)
+			// Port 1 is reserved and below the range the kernel hands out.
+			probe := trustedrouter.New("http://127.0.0.1:1", "internal", nil)
 			_, _, dialErr := probe.AuthorizeVideo(t.Context(), "test", "bytedance/seedance-2.5", "1080p", "probe", strings.Repeat("a", 64), nil, 0, 400000)
 			if dialErr == nil {
 				t.Fatal("expected primary dial failure")

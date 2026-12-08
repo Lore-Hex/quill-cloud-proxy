@@ -502,7 +502,7 @@ Log lines (the address is shown as `<balancer>`):
 |---|---|---|
 | `reconcile: balancer setting is mixed; verified with N ...` | published | 0 |
 | `reconcile: BALANCER WITHDRAWN (setting ...): <reasons>` | not published this pass; instance addresses went out | 0, or 1 if a drained region is still a balancer target |
-| `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3 |
+| `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3, or 1 if the pass ended before the rest of the check was in |
 
 A withdrawal that lasts is alerted on. The usual cause is an instance that
 does not attest: the reasons name it. Either drain its region (below), after
@@ -872,7 +872,11 @@ judged by attestation like any other.
   as staying, this pass`). Every other region's group is still read and
   used on its own. The groups are read all at once, so any number that do not
   answer cost a pass what one does: 48 s at most (three attempts of 15 s each
-  and the waits between them).
+  and the waits between them). The pass's later reads of the groups, before
+  it writes the derived and the regional names ("The membership record",
+  below), go by the same rule, and do not read again a group that could not
+  be read. Their line ends `no more of <region> is left out as leaving this
+  pass`: only the first read confirms who is staying.
 - A region whose every instance is leaving keeps its last-good regional
   record, as a region with no attested instance always has.
 - With the setting `off` no name is read from the groups, and every name is
@@ -993,6 +997,24 @@ a verifying pass changed, is refused rather than trusted.
   its step's own timeout, can stop a rollout or a recovery with a region
   drained. What tells the two apart is `CLOUD_RUN_EXECUTION`, which Cloud Run
   sets in the job and nothing else does.
+- Right before it writes the derived names, and again before the regional
+  names, a pass reads which instances are still running and, with the setting
+  on, which of them their groups are deleting or abandoning, because the
+  probes it writes those names from were started earlier. A group that cannot
+  be read leaves nothing of its own region out, as in the pass's first read of
+  the groups ("Instances a group is removing", above). When the list of
+  running instances cannot be read, or answers what cannot be understood, no
+  instance is taken to be gone: the job keeps those names' last-good records
+  and exits 1, with no `[FAIL]` line, unless a read beside that one reached the
+  phase's deadline, which has its own. A regional record whose own read fails,
+  or reaches that deadline, keeps what it holds (`regional <name>: left as it
+  is, unread: ...`). The regions are written in order: those before it without
+  waiting for it, those after it in the time it leaves, until a write fails.
+  The pass then fails as that read or write did.
+  Any other pass, for the same reason as above, does not fail: then, or after
+  10 s (`STAYING_READ_SECONDS`) without every answer, it logs `not using the
+  ... probes started ahead, probing now`, probes the instances it began with
+  where it writes each name, and goes on.
 - Only two failures may wait for the next pass: a read that failed (the
   groups', or the record's own before any write), and a marker that alone
   could not be rewritten. Each is a warning while the record's marker is
@@ -1159,15 +1181,38 @@ It runs in every reconcile pass while the setting is on (page from the
 reconciler job's log line), and in every setting from the five-minute DNS
 workflow, whose step then fails with a generic message.
 
-1. The reconciler has already withdrawn the balancer from every name. Leave
-   the setting; do not turn it back on by hand.
+1. Check that the balancer is withdrawn; the alarm does not say so. With the
+   setting on, a pass that finds B7 takes the balancer's address out of the
+   three names that can hold it: the canonical name, its mirror and the plain
+   NYTE name. One that is stopped, or cut short by its deadline, before the
+   rest of its check is in logs the alarm, exits 1 and leaves them as they
+   were, and `--balancer-status` logs the alarm and changes nothing. So look in
+   the scheduled job's log (newest line first) for a pass that logged
+   `reconcile: BALANCER WITHDRAWN` and, after it, `APPLIED` or `already correct`
+   for `canonical`, `compatibility mirror` and `NYTE API api.nytokenexchange.com.`:
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="enclave-dns-reconciler"' \
+     --project=quill-cloud-proxy --limit=1000 --freshness=10m --format='value(timestamp,textPayload)' \
+     | grep -E 'B7|BALANCER WITHDRAWN|canonical|compatibility mirror|NYTE API'
+   ```
+
+   - If the pass that logged the alarm, or a later one, has, leave the setting;
+     do not turn it back on by hand.
+   - If neither of the next two passes (two minutes apart) has, set `off`
+     ("The way back", above). It is never refused, and a pass under it runs no
+     check of the balancer, so it logs no `BALANCER WITHDRAWN`: look for the
+     other three lines. Below the floor, see "Below the floor" (above) for what
+     `off` takes out there, and for what is left to do by hand.
+   - If the setting was `off` already (`--balancer-mode`, above), look for
+     those three lines alone.
 2. Read the proxy: `gcloud compute target-tcp-proxies describe
    tr-gateway-tcp-proxy --global --format='value(proxyHeader)'` must print
    `PROXY_V1`. If it does not, find what changed it (audit log) and re-apply
    quill-router's infra root.
 3. Never "fix" this by making gateways accept connections without a line.
-4. While it stands, no gateway rollout starts: the deploy's own preflight and
-   every reconcile step refuse.
+4. While it stands, with the setting on, no gateway rollout starts: the
+   deploy's own preflight and every reconcile step refuse.
 
 ## Drains
 

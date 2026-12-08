@@ -425,6 +425,7 @@ _TEMPLATE_TEST = ("shapes", f"{_DNS}.test_a_template_or_an_image_that_says_nothi
 _CNAME_TEST = ("shapes", f"{_DNS}.test_a_cname_that_says_nothing_is_neither_replaced_nor_overwritten")
 _MARKER_TEST = ("shapes", f"{_DNS}.test_a_membership_marker_that_says_nothing_is_one_no_reader_trusts")
 _INSTANCES_TEST = ("shapes", f"{_DNS}.test_an_instance_listing_that_says_nothing_is_not_an_empty_fleet")
+_STAYING_TEST = ("shapes", f"{_DNS}.test_an_instance_listing_that_says_nothing_finds_no_instance_gone")
 _GUARD_TEST = ("shapes", f"{_BALANCER}.test_the_roll_guard_refuses_whatever_says_nothing")
 _SETTING_TEST = ("shapes", f"{_BALANCER}.test_a_setting_that_says_nothing_is_not_off")
 _CANONICAL_TEST = ("shapes", f"{_BALANCER}.test_a_canonical_record_that_says_nothing_is_not_one_without_the_balancer")
@@ -441,7 +442,9 @@ SWEPT: dict[str, tuple[str, str]] = {
     **{f"tools/reconcile-enclave-dns.py:{name}": test for name, test in (
         ("gcloud_json", ("text", f"{_DNS}.test_an_empty_answer_is_a_read_that_failed_and_is_tried_again")),
         ("_access_configs", _INSTANCES_TEST),
+        ("_running_instances", _INSTANCES_TEST),
         ("discover_instances", _INSTANCES_TEST),
+        ("instances_staying", _STAYING_TEST),
         ("current_dns_record", _RECORD_SET_TEST),
         ("current_dns_ips", _RECORD_SET_TEST),
         ("current_dns_txt", _RECORD_SET_TEST),
