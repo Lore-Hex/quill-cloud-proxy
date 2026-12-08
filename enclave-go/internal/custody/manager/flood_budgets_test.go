@@ -117,14 +117,15 @@ func TestFloodedPrefixStaysWithinBudgetsAndAnswersValidRequest(t *testing.T) {
 				break
 			}
 		}
-		if holderReqID != "" {
-			respPrefix := prefixResponses + holderReqID + "/"
-			for i := 0; i < 500; i++ {
-				store.plant(fmt.Sprintf("%s0-over-%04d.json", respPrefix, i), []byte("y"), now, maxResponseObjectBytes+1)
-			}
-			for i := 0; i < 500; i++ {
-				store.plant(fmt.Sprintf("%s1-junk-%04d.json", respPrefix, i), junkPayloads[i%len(junkPayloads)], now, 0)
-			}
+		if holderReqID == "" {
+			t.Fatal("holder did not publish an active request to flood responses for")
+		}
+		respPrefix := prefixResponses + holderReqID + "/"
+		for i := 0; i < 500; i++ {
+			store.plant(fmt.Sprintf("%s0-over-%04d.json", respPrefix, i), []byte("y"), now, maxResponseObjectBytes+1)
+		}
+		for i := 0; i < 500; i++ {
+			store.plant(fmt.Sprintf("%s1-junk-%04d.json", respPrefix, i), junkPayloads[i%len(junkPayloads)], now, 0)
 		}
 
 		// Wait 85 seconds: budget allows <= 16 polls * 5s = 80s to reach valid request.

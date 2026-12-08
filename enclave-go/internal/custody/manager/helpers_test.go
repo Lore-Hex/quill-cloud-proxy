@@ -262,14 +262,10 @@ func (s *memStore) Read(ctx context.Context, name string, generation int64, limi
 	if !ok || obj.generation != generation {
 		return nil, errors.New("object or generation not found")
 	}
-	if obj.size > limit || int64(len(obj.data)) > limit {
-		return nil, errors.New("object exceeds read limit")
-	}
 	sz := int64(len(obj.data))
-	if sz > s.maxReadBytes {
-		s.maxReadBytes = sz
+	if obj.size > sz {
+		sz = obj.size
 	}
-	s.totalReadBytes += sz
 	s.readCalls = append(s.readCalls, storeReadEvent{
 		name:       name,
 		generation: generation,
@@ -277,6 +273,13 @@ func (s *memStore) Read(ctx context.Context, name string, generation int64, limi
 		bytesRead:  sz,
 		at:         s.now(),
 	})
+	if obj.size > limit || int64(len(obj.data)) > limit {
+		return nil, errors.New("object exceeds read limit")
+	}
+	if sz > s.maxReadBytes {
+		s.maxReadBytes = sz
+	}
+	s.totalReadBytes += sz
 	return bytes.Clone(obj.data), nil
 }
 

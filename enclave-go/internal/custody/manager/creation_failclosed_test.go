@@ -124,19 +124,23 @@ func TestCreationCreateLockAgeAndSize(t *testing.T) {
 			digest := testDigest("v1")
 			lists.publish(digest)
 
+			// Start with a normal young lock so the 5m00s cold-start attempt defers
+			// to 5m45s (strictly between the 5m00s and 6m00s cleanup ticks).
+			store.plant(lockCreateObject, []byte(`{"v":1,"boot_id":"00000000000000000000000000000001","created_at":1}`), time.Now(), 0)
+
 			node := startNode(t, context.Background(), store, launcher, lists, "n1", digest, "us-central1-a", nil)
 			defer node.stop()
 
-			// Advance to 4m55s (just before cold start at 5m), then plant a brand-new
-			// oversized lock (age 5s at cold start, so cleanup hasn't deleted it yet).
-			time.Sleep(4*time.Minute + 55*time.Second)
+			// Advance to 5m10s (after the 5m00s cleanup tick), then plant a brand-new
+			// oversized lock (4097 bytes, age 0).
+			time.Sleep(5*time.Minute + 10*time.Second)
 			synctest.Wait()
 			bigGen := store.plant(lockCreateObject, []byte("x"), time.Now(), maxLockObjectBytes+1)
 
-			// Advance 10s (past 5m cold start, before next 1m cleanup tick at 5m00s? Wait:
-			// cleanup runs at 5m00s too; either cleanup or lock acquisition deletes it by
-			// generation, and either way the manager never reads it and creates an epoch).
-			time.Sleep(10 * time.Second)
+			// Advance 40s to 5m50s (past the 5m45s retry, still before the 6m00s cleanup tick):
+			// acquireCreateLock itself must treat the >4 KiB lock as old, delete it by generation,
+			// take the lock, and create the epoch.
+			time.Sleep(40 * time.Second)
 			synctest.Wait()
 			if got := len(node.mgr.Keyring().Public()); got != 1 {
 				t.Fatalf("expected 1 epoch when lock was over 4 KiB, got %d", got)
