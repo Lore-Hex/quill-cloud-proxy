@@ -3,9 +3,12 @@ package cstoken
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -520,15 +523,9 @@ func TestVerifyRefusesOtherAlgorithms(t *testing.T) {
 	}
 }
 
-func TestVerifyRefusesHeadersWithMoreThanAlgKidTyp(t *testing.T) {
+func TestVerifyRefusesAHeaderThatBreaksItsRules(t *testing.T) {
 	// Every token here is signed by the issuer's key over exactly the header
 	// shown, so the header rule is the only one it breaks.
-	embedded := &otherKey(t).PublicKey
-	jwk := map[string]any{
-		"kty": "RSA",
-		"n":   segment(embedded.N.Bytes()),
-		"e":   segment(big.NewInt(int64(embedded.E)).Bytes()),
-	}
 	with := func(name string, value any) []byte {
 		header := goodHeader()
 		header[name] = value
@@ -545,25 +542,25 @@ func TestVerifyRefusesHeadersWithMoreThanAlgKidTyp(t *testing.T) {
 		name   string
 		header []byte
 	}{
-		{"jwk", with("jwk", jwk)},
-		{"jku", with("jku", "https://www.googleapis.com/keys")},
-		{"x5u", with("x5u", "https://www.googleapis.com/certificate")},
-		{"x5c", with("x5c", []any{"MIIB"})},
-		{"x5t", with("x5t", "dGh1bWJwcmludA")},
-		{"crit", with("crit", []any{"exp"})},
-		{"b64", with("b64", true)},
-		{"a member nobody defined", with("note", "x")},
-		{"alg under a capital letter beside the real one", with("Alg", "none")},
 		{"no kid", without("kid")},
 		{"an empty kid", with("kid", "")},
 		{"kid as a number", with("kid", 1)},
 		{"kid as a list", with("kid", []any{testKeyID})},
+		{"kid as null", with("kid", nil)},
 		{"typ of another kind of token", with("typ", "at+jwt")},
 		{"typ in lower case", with("typ", "jwt")},
 		{"typ as a number", with("typ", 1)},
+		{"typ as null", with("typ", nil)},
+		{"crit naming a claim", with("crit", []any{"exp"})},
+		{"crit naming an extension", with("crit", []any{"b64"})},
+		{"an empty crit", with("crit", []any{})},
+		{"crit as a string", with("crit", "exp")},
+		{"crit as null", with("crit", nil)},
+		{"crit as false", with("crit", false)},
 		{"alg twice", []byte(`{"alg":"RS256","alg":"RS256","kid":"` + testKeyID + `"}`)},
 		{"alg twice, none first", []byte(`{"alg":"none","kid":"` + testKeyID + `","alg":"RS256"}`)},
 		{"kid twice", []byte(`{"alg":"RS256","kid":"unknown","kid":"` + testKeyID + `"}`)},
+		{"a member this code ignores, twice", []byte(`{"alg":"RS256","kid":"` + testKeyID + `","note":1,"note":2}`)},
 		{"data after the header object", []byte(`{"alg":"RS256","kid":"` + testKeyID + `"}{}`)},
 		{"header as a list", []byte(`[{"alg":"RS256","kid":"` + testKeyID + `"}]`)},
 		{"header as a string", []byte(`"RS256"`)},
@@ -584,11 +581,91 @@ func TestVerifyRefusesHeadersWithMoreThanAlgKidTyp(t *testing.T) {
 		})
 	}
 
-	t.Run("jwk, signed by the key it carries", func(t *testing.T) {
-		verifier, _ := testVerifier(t)
-		got, err := verifier.Verify(t.Context(), signedJSON(t, otherKey(t), with("jwk", jwk), payload), testAudience)
+	t.Run("a header as large as the token may be", func(t *testing.T) {
+		// The size limit covers the header with the rest of the token.
+		header := with("note", strings.Repeat("x", maxTokenBytes))
+		verifier, keys := testVerifier(t)
+		got, err := verifier.Verify(t.Context(), signedJSON(t, issuerKey(t), header, payload), testAudience)
 		wantRefusal(t, got, err, ReasonMalformed)
+		if lookups := keys.lookups.Load(); lookups != 0 {
+			t.Fatalf("a key was looked up %d times for a token over the size limit", lookups)
+		}
 	})
+}
+
+func TestVerifyTakesTheKeyFromTheKeySetWhateverTheHeaderCarries(t *testing.T) {
+	// A header may carry members this code does not read. They are ignored:
+	// the token is accepted exactly when the issuer's key for its kid verifies
+	// it. A key that travels in the header, or an address of one, is never
+	// used, so a token signed with that key is refused however the header
+	// presents it.
+	other := otherKey(t)
+	jwk := map[string]any{
+		"kty": "RSA",
+		"alg": "RS256",
+		"use": "sig",
+		"kid": testKeyID,
+		"n":   segment(other.N.Bytes()),
+		"e":   segment(big.NewInt(int64(other.E)).Bytes()),
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "confidentialcomputing.googleapis.com"},
+		NotBefore:    testNow.Add(-time.Hour),
+		NotAfter:     testNow.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &other.PublicKey, other)
+	if err != nil {
+		t.Fatalf("make a certificate for the other key: %v", err)
+	}
+	payload := marshal(t, goodClaims())
+
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+	}{
+		{"jwk", map[string]any{"jwk": jwk}},
+		{"x5c", map[string]any{"x5c": []any{base64.StdEncoding.EncodeToString(certificate)}}},
+		{"jku", map[string]any{"jku": "https://www.googleapis.com/another-key-set"}},
+		{"x5u", map[string]any{"x5u": "https://www.googleapis.com/another-certificate"}},
+		{"x5t", map[string]any{"x5t": "dGh1bWJwcmludA", "x5t#S256": "dGh1bWJwcmludA"}},
+		{"every one of them at once", map[string]any{
+			"jwk": jwk, "x5c": []any{base64.StdEncoding.EncodeToString(certificate)},
+			"jku": "https://www.googleapis.com/another-key-set", "x5u": "https://www.googleapis.com/another-certificate",
+		}},
+		{"b64 and cty", map[string]any{"b64": true, "cty": "JWT"}},
+		{"a member nobody defined", map[string]any{"note": map[string]any{"alg": "none", "kid": "unknown"}}},
+		{"alg and kid again under capital letters", map[string]any{"Alg": "none", "ALG": "HS256", "Kid": "unknown", "KID": ""}},
+	} {
+		header := goodHeader()
+		for name, value := range tc.extra {
+			header[name] = value
+		}
+		encoded := marshal(t, header)
+
+		t.Run(tc.name+", signed by the issuer's key: accepted", func(t *testing.T) {
+			verifier, keys := testVerifier(t)
+			got, err := verifier.Verify(t.Context(), signedJSON(t, issuerKey(t), encoded, payload), testAudience)
+			if err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			if got.ImageDigest != testDigest || got.Nonce != testNonce {
+				t.Fatalf("claims = %+v", got)
+			}
+			if lookups := keys.lookups.Load(); lookups != 1 {
+				t.Fatalf("key lookups = %d, want the one for the header's kid", lookups)
+			}
+		})
+		t.Run(tc.name+", signed by the other key: refused", func(t *testing.T) {
+			verifier, keys := testVerifier(t)
+			// The key source knows the other key too, under another key id:
+			// it is still not the key for this token's kid.
+			keys.keys["unknown"] = &other.PublicKey
+			got, err := verifier.Verify(t.Context(), signedJSON(t, other, encoded, payload), testAudience)
+			wantRefusal(t, got, err, ReasonSignature)
+		})
+	}
 }
 
 // respell returns another base64url spelling of the same bytes: the last

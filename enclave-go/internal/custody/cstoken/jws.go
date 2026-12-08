@@ -62,12 +62,20 @@ func decodeSegment(segment []byte) ([]byte, error) {
 // readHeader decodes the JOSE header and returns its key id, or the reason
 // the header is refused.
 //
-// The header may have alg, kid and typ and nothing else. That refuses every
-// member that names or carries a key (jwk, jku, x5u, x5c) and every critical
-// extension, without a list of them to keep up to date. alg must be exactly
-// the string RS256: "none", the HMAC algorithms, the other RSA ones and a
-// header without alg are all refused here, before any key is looked up. kid
-// must be a non-empty string, and typ, if present, the string JWT.
+// Four members are read. alg must be exactly the string RS256: "none", the
+// HMAC algorithms, the other RSA ones and a header without alg are all
+// refused here, before any key is looked up. kid must be a non-empty string.
+// typ, if present, must be the string JWT. crit, present in any form, is
+// refused: it names extensions a verifier must understand, and this one
+// implements none.
+//
+// Every other member is ignored and never used. In particular the key that
+// checks the signature always comes from the issuer's key set, by kid: a
+// header that carries a key or points at one (jwk, jku, x5u, x5c) gains
+// nothing by it. Ignoring what is not understood, and not refusing it, is
+// deliberate. If the issuer ever added a header member, a verifier that
+// refused it would refuse every token, those of the release that fixes it
+// included.
 func readHeader(segment []byte) (kid string, reason string) {
 	raw, err := decodeSegment(segment)
 	if err != nil {
@@ -77,11 +85,6 @@ func readHeader(segment []byte) (kid string, reason string) {
 	if err != nil {
 		return "", ReasonMalformed
 	}
-	for name := range header {
-		if name != "alg" && name != "kid" && name != "typ" {
-			return "", ReasonMalformed
-		}
-	}
 	if text(header, "alg") != "RS256" {
 		return "", ReasonAlgorithm
 	}
@@ -90,6 +93,9 @@ func readHeader(segment []byte) (kid string, reason string) {
 		return "", ReasonMalformed
 	}
 	if _, present := header["typ"]; present && text(header, "typ") != "JWT" {
+		return "", ReasonMalformed
+	}
+	if _, present := header["crit"]; present {
 		return "", ReasonMalformed
 	}
 	return kid, ""

@@ -106,10 +106,10 @@ type Verifier struct {
 const (
 	// ReasonMalformed: not a compact JWS of three canonical unpadded
 	// base64url parts within the size limit; a header or payload that is not
-	// one strict JSON object; a header with a member other than alg, kid and
-	// typ, without a key id, or with a typ other than JWT; a time claim that
-	// is not a whole number of seconds; a missing instance id; or a zone
-	// that is not a string.
+	// one strict JSON object; a header without a key id, with a typ other
+	// than JWT, or with a crit member; a time claim that is not a whole
+	// number of seconds; a missing instance id; or a zone that is not a
+	// string.
 	ReasonMalformed = "malformed"
 	// ReasonAlgorithm: the header's alg is not exactly the string RS256.
 	ReasonAlgorithm = "algorithm"
