@@ -276,6 +276,7 @@ func New(options Options) (*Service, error) {
 func (s *Service) Start(ctx context.Context) {
 	go s.workerLoop(ctx)
 	if s.auction != nil {
+		s.auctionWorker.setContext(ctx)
 		go s.auctionWorkerLoop(ctx)
 	}
 }

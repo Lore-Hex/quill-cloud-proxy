@@ -47,14 +47,16 @@ func TestAuctionPoolBlockValidForms(t *testing.T) {
 	}
 
 	durationCases := []struct {
-		raw      string
-		wantSecs int
+		raw         string
+		wantSecs    int
+		wantInstant bool
 	}{
-		{"60s", 60},
-		{"1m", 60},
-		{"4h", 14400},
-		{"28d", 2_419_200},
-		{"2419200s", 2_419_200},
+		{"60s", 60, false},
+		{"1m", 60, false},
+		{"4h", 14400, false},
+		{"28d", 2_419_200, false},
+		{"2419200s", 2_419_200, false},
+		{"instant", 60, true},
 	}
 	for _, tc := range durationCases {
 		t.Run("duration_"+tc.raw, func(t *testing.T) {
@@ -67,11 +69,24 @@ func TestAuctionPoolBlockValidForms(t *testing.T) {
 			if apiErr != nil {
 				t.Fatalf("parseCreate(%q): %#v", tc.raw, apiErr)
 			}
-			if req.pool == nil || req.pool.LifetimeSeconds != tc.wantSecs || req.pool.FinishWithin != tc.raw || req.pool.OnDeadline != "cancel" {
-				t.Fatalf("pool = %#v, want LifetimeSeconds=%d FinishWithin=%q OnDeadline=cancel", req.pool, tc.wantSecs, tc.raw)
+			if req.pool == nil || req.pool.LifetimeSeconds != tc.wantSecs || req.pool.Instant != tc.wantInstant || req.pool.FinishWithin != tc.raw || req.pool.OnDeadline != "cancel" {
+				t.Fatalf("pool = %#v, want LifetimeSeconds=%d Instant=%t FinishWithin=%q OnDeadline=cancel", req.pool, tc.wantSecs, tc.wantInstant, tc.raw)
 			}
 		})
 	}
+
+	t.Run("instant_defaults_and_open_privacy", func(t *testing.T) {
+		t.Parallel()
+		body := `{"endpoint":"/v1/chat/completions","model":"professional","pool":{"max_price":"85%","finish_within":"instant","min_privacy":"open"},"requests":[{"custom_id":"r1","body":{"messages":[{"role":"user","content":"hi"}]}}]}`
+		req, apiErr := parseCreate([]byte(body), true)
+		if apiErr != nil {
+			t.Fatalf("parseCreate(instant open): %#v", apiErr)
+		}
+		if req.pool == nil || !req.pool.Instant || req.pool.LifetimeSeconds != 60 ||
+			req.pool.FinishWithin != "instant" || req.pool.OnDeadline != "spot" || req.pool.MinPrivacy != "open" {
+			t.Fatalf("pool = %#v", req.pool)
+		}
+	})
 
 	// pool may appear in any position before requests; all 3 endpoints and 3 grades pass.
 	positions := []struct {
@@ -133,14 +148,20 @@ func TestAuctionPoolBlockInvalidForms(t *testing.T) {
 		{"price number type", wrapPool(`{"max_price":85,"finish_within":"1h"}`), "pool.max_price", ""},
 		{"price null type", wrapPool(`{"max_price":null,"finish_within":"1h"}`), "pool.max_price", ""},
 		{"price missing", wrapPool(`{"finish_within":"1h"}`), "pool.max_price", ""},
-		{"duration 59s", wrapPool(`{"max_price":"85%","finish_within":"59s"}`), "pool.finish_within", ""},
+		{"duration 59s", wrapPool(`{"max_price":"85%","finish_within":"59s"}`), "pool.finish_within", "instant"},
 		{"duration 29d", wrapPool(`{"max_price":"85%","finish_within":"29d"}`), "pool.finish_within", "28 days"},
 		{"duration 2419201s", wrapPool(`{"max_price":"85%","finish_within":"2419201s"}`), "pool.finish_within", "28 days"},
 		{"duration huge overflow", wrapPool(`{"max_price":"85%","finish_within":"9999999999999999999999d"}`), "pool.finish_within", "28 days"},
-		{"duration 0h", wrapPool(`{"max_price":"85%","finish_within":"0h"}`), "pool.finish_within", ""},
-		{"duration 1w", wrapPool(`{"max_price":"85%","finish_within":"1w"}`), "pool.finish_within", ""},
-		{"duration float", wrapPool(`{"max_price":"85%","finish_within":"1.5h"}`), "pool.finish_within", ""},
-		{"duration leading space", wrapPool(`{"max_price":"85%","finish_within":" 1h"}`), "pool.finish_within", ""},
+		{"duration 0s", wrapPool(`{"max_price":"85%","finish_within":"0s"}`), "pool.finish_within", "instant"},
+		{"duration 0h", wrapPool(`{"max_price":"85%","finish_within":"0h"}`), "pool.finish_within", "instant"},
+		{"duration 1w", wrapPool(`{"max_price":"85%","finish_within":"1w"}`), "pool.finish_within", "instant"},
+		{"duration float", wrapPool(`{"max_price":"85%","finish_within":"1.5h"}`), "pool.finish_within", "instant"},
+		{"duration leading space", wrapPool(`{"max_price":"85%","finish_within":" 1h"}`), "pool.finish_within", "instant"},
+		{"duration empty", wrapPool(`{"max_price":"85%","finish_within":""}`), "pool.finish_within", "instant"},
+		{"duration Instant capitalized", wrapPool(`{"max_price":"85%","finish_within":"Instant"}`), "pool.finish_within", "instant"},
+		{"duration instant trailing space", wrapPool(`{"max_price":"85%","finish_within":"instant "}`), "pool.finish_within", "instant"},
+		{"duration instant leading space", wrapPool(`{"max_price":"85%","finish_within":" instant"}`), "pool.finish_within", "instant"},
+		{"duration instants", wrapPool(`{"max_price":"85%","finish_within":"instants"}`), "pool.finish_within", "instant"},
 		{"duration number type", wrapPool(`{"max_price":"85%","finish_within":60}`), "pool.finish_within", ""},
 		{"duration null type", wrapPool(`{"max_price":"85%","finish_within":null}`), "pool.finish_within", ""},
 		{"duration missing", wrapPool(`{"max_price":"85%"}`), "pool.finish_within", ""},

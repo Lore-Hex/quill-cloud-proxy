@@ -224,8 +224,8 @@ must come before `requests` (as `endpoint` and `model` must):
 - `pool`:
   - `max_price` (required): percentage string with up to two decimal places in
     `[0.01%, 10000%]`, converted to integer basis points.
-  - `finish_within` (required): positive integer followed by `s`, `m`, `h`, or
-    `d`, in `[60s, 28d]`.
+  - `finish_within` (required): `"instant"`, or a positive integer followed by
+    `s`, `m`, `h`, or `d`, in `[60s, 28d]`.
   - `on_deadline` (optional, default `"spot"`): `"spot"` or `"cancel"`.
   - `min_privacy` (optional, default `"confidential"`): `"confidential"` or
     `"open"`.
@@ -358,6 +358,63 @@ This release in turn does nothing with a job in the state `registered` (the
 scan logs `batch.auction_old_format`) and serves a finished one as that
 release did. A batch of the older format that is still open when its release
 is gone stays open; its buyer's hold returns when its order ends.
+
+### Pool Instant
+
+A buyer may set `pool.finish_within` to the exact word `"instant"`. All other
+fields of the `pool` block keep their usual rules (`max_price`, `on_deadline`
+defaulting to `"spot"`, and `min_privacy` defaulting to `"confidential"`). An
+instant batch with `min_privacy` `"open"` registers under `"<grade>-open"` like
+any other open batch.
+
+#### Control-plane contract
+
+For an instant batch, `orders/register` carries `"instant": true` and
+`lifetime_seconds` `60`. For every non-instant batch the `instant` key is
+omitted, so the request body is byte-for-byte unchanged.
+
+The control plane matches an instant order during `orders/register` against
+offers with free capacity and ends any unmatched part at once. The response
+keeps the same fields as today, and its `status` may be `"filled"` or
+`"expired"` as well as the existing statuses. For an instant batch, `"filled"`
+and `"expired"` (whether returned directly or through `pending_new` status
+polling) mean the order is registered and the gateway proceeds. For a
+non-instant batch, status handling is unchanged: `"new"`, `"partially_filled"`,
+and `"filled"` are accepted, `"rejected"` is refused with `402`, and `"expired"`
+remains an unknown outcome.
+
+#### Stored form and rollout behaviour
+
+An instant job is stored with `lifetime_seconds` `60`, the canonical `"60s"` in
+`finish_within`, `completion_window`, and `pool.finish_within`, and an optional
+boolean field `"instant": true`. For non-instant jobs the `instant` field is
+omitted. Both `POST` and `GET` return `"finish_within": "instant"` and
+`"completion_window": "instant"` whenever the stored job has `instant` set.
+
+During a rolling deploy or after a rollback, an earlier gateway image may read
+an instant job. Job decoding ignores unknown JSON fields. An earlier image that
+recognizes the job's state (`registered_2` on the baseline image, or both
+`registered_2` and `registered_open` on the immediately preceding release)
+ignores `"instant"` and runs the job as a 60-second batch, finishing it when its
+60-second deadline passes. If that earlier image writes the job, it omits
+`"instant"` and leaves a valid 60-second job. An image from before
+`registered_open` rejects `registered_open` during decoding and leaves the job
+alone without writing anything.
+
+#### Immediate execution
+
+Right after an instant batch is registered and stored, the gateway starts the
+deadline pass (`processAuctionDeadline`) in the background on the same bounded
+worker pool and job lease that the scan uses. The `POST` response returns
+without waiting for the pass, and the pass runs on the worker loop's context so
+closing the HTTP request does not cancel it.
+
+If the worker pool is full or the instance stops before the pass runs, nothing
+is lost. Both the active-job scan and `orders/ready` handling treat a registered
+instant job as due for its deadline pass right away, regardless of `ExpiresAt`.
+If the control plane still reports the order open on the first pass, the pass
+waits and retries after the retry delay as usual, and the order ends within 60
+seconds. The give-up rule (one day after the deadline) keeps using `ExpiresAt`.
 
 ### Worker execution
 

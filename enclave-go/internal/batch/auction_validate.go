@@ -12,10 +12,13 @@ import (
 )
 
 const (
-	minAuctionLimitBPS        = 1
-	maxAuctionLimitBPS        = 1_000_000
-	minAuctionLifetimeSeconds = 60
-	maxAuctionLifetimeSeconds = 28 * 24 * 60 * 60 // 2,419,200 seconds (28 days)
+	minAuctionLimitBPS            = 1
+	maxAuctionLimitBPS            = 1_000_000
+	minAuctionLifetimeSeconds     = 60
+	maxAuctionLifetimeSeconds     = 28 * 24 * 60 * 60 // 2,419,200 seconds (28 days)
+	auctionFinishWithinInstant    = "instant"
+	auctionInstantFinishWithin    = "60s"
+	auctionInstantLifetimeSeconds = minAuctionLifetimeSeconds
 
 	auctionGradePrefix = "trustedrouter/"
 
@@ -34,6 +37,7 @@ type auctionPoolConfig struct {
 	LimitBPS        int
 	FinishWithin    string
 	LifetimeSeconds int
+	Instant         bool
 	OnDeadline      string
 	MinPrivacy      string
 }
@@ -256,11 +260,12 @@ func parseAuctionPoolBlock(raw json.RawMessage) (*auctionPoolConfig, *APIError) 
 	}
 	cfg.LimitBPS = limitBPS
 
-	lifetimeSeconds, apiErr := parseAuctionFinishWithin(cfg.FinishWithin)
+	lifetimeSeconds, instant, apiErr := parseAuctionPoolFinishWithin(cfg.FinishWithin)
 	if apiErr != nil {
 		return nil, apiErr
 	}
 	cfg.LifetimeSeconds = lifetimeSeconds
+	cfg.Instant = instant
 
 	if !seen["on_deadline"] {
 		cfg.OnDeadline = auctionOnDeadlineSpot
@@ -345,11 +350,21 @@ func parseAuctionMaxPrice(raw string) (int, *APIError) {
 	return bps, nil
 }
 
+// parseAuctionPoolFinishWithin parses the exact word "instant" (lifetime 60s)
+// or a duration via parseAuctionFinishWithin.
+func parseAuctionPoolFinishWithin(raw string) (int, bool, *APIError) {
+	if raw == auctionFinishWithinInstant {
+		return auctionInstantLifetimeSeconds, true, nil
+	}
+	seconds, apiErr := parseAuctionFinishWithin(raw)
+	return seconds, false, apiErr
+}
+
 // parseAuctionFinishWithin parses a positive whole number followed by s, m, h,
 // or d into seconds in [60, 2419200].
 func parseAuctionFinishWithin(raw string) (int, *APIError) {
 	if len(raw) < 2 {
-		return 0, badRequest("pool.finish_within must be a positive integer followed by s, m, h, or d", "pool.finish_within", "bad_request")
+		return 0, badRequest("pool.finish_within must be \"instant\" or a positive integer followed by s, m, h, or d", "pool.finish_within", "bad_request")
 	}
 	var unitSeconds int
 	switch raw[len(raw)-1] {
@@ -362,7 +377,7 @@ func parseAuctionFinishWithin(raw string) (int, *APIError) {
 	case 'd':
 		unitSeconds = 86400
 	default:
-		return 0, badRequest("pool.finish_within must end in s, m, h, or d", "pool.finish_within", "bad_request")
+		return 0, badRequest("pool.finish_within must be \"instant\" or end in s, m, h, or d", "pool.finish_within", "bad_request")
 	}
 
 	digits := raw[:len(raw)-1]
@@ -372,7 +387,7 @@ func parseAuctionFinishWithin(raw string) (int, *APIError) {
 	for i := 0; i < len(digits); i++ {
 		ch := digits[i]
 		if ch < '0' || ch > '9' {
-			return 0, badRequest("pool.finish_within must be a positive integer followed by s, m, h, or d", "pool.finish_within", "bad_request")
+			return 0, badRequest("pool.finish_within must be \"instant\" or a positive integer followed by s, m, h, or d", "pool.finish_within", "bad_request")
 		}
 		if n > maxUnits {
 			exceedsMax = true
@@ -385,17 +400,17 @@ func parseAuctionFinishWithin(raw string) (int, *APIError) {
 	}
 
 	if exceedsMax {
-		return 0, badRequest("pool.finish_within cannot exceed 28 days", "pool.finish_within", "bad_request")
+		return 0, badRequest("pool.finish_within must be \"instant\" or at most 28 days", "pool.finish_within", "bad_request")
 	}
 	if n == 0 {
-		return 0, badRequest("pool.finish_within must be a positive duration of at least 60 seconds", "pool.finish_within", "bad_request")
+		return 0, badRequest("pool.finish_within must be \"instant\" or a positive duration of at least 60 seconds", "pool.finish_within", "bad_request")
 	}
 	seconds := n * unitSeconds
 	if seconds < minAuctionLifetimeSeconds {
-		return 0, badRequest("pool.finish_within must be at least 60 seconds", "pool.finish_within", "bad_request")
+		return 0, badRequest("pool.finish_within must be \"instant\" or at least 60 seconds", "pool.finish_within", "bad_request")
 	}
 	if seconds > maxAuctionLifetimeSeconds {
-		return 0, badRequest("pool.finish_within cannot exceed 28 days", "pool.finish_within", "bad_request")
+		return 0, badRequest("pool.finish_within must be \"instant\" or at most 28 days", "pool.finish_within", "bad_request")
 	}
 	return seconds, nil
 }

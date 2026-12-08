@@ -41,6 +41,7 @@ type AuctionOrderRegisterRequest struct {
 	LimitBPS         int                   `json:"limit_bps"`
 	LifetimeSeconds  int                   `json:"lifetime_seconds"`
 	OnDeadline       string                `json:"on_deadline"`
+	Instant          bool                  `json:"instant,omitempty"`
 	Requests         []AuctionRequestBound `json:"requests"`
 }
 

@@ -114,6 +114,44 @@ func TestAuctionOrdersRoutesContracts(t *testing.T) {
 			},
 		},
 		{
+			name:     "orders/register instant",
+			wantPath: "/internal/gateway/auction/orders/register",
+			wantReqJSON: `{
+				"order_id":"pool_0123456789abcdef0123456789abcdef",
+				"batch_id":"batch_pool_0123456789abcdef0123456789abcdef",
+				"api_key_lookup_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				"grade":"professional",
+				"limit_bps":8500,
+				"lifetime_seconds":60,
+				"on_deadline":"spot",
+				"instant":true,
+				"requests":[[120,4096]]
+			}`,
+			responseJSON: `{"data":{"order_id":"pool_0123456789abcdef0123456789abcdef","status":"filled","ceiling_price":4200,"hold_microdollars":10000,"expires_at":"2026-12-08T00:01:00Z","created":true,"workspace_id":"ws_123"}}`,
+			call: func(c *Client) (any, error) {
+				return c.AuctionOrderRegister(context.Background(), AuctionOrderRegisterRequest{
+					OrderID:          "pool_0123456789abcdef0123456789abcdef",
+					BatchID:          "batch_pool_0123456789abcdef0123456789abcdef",
+					APIKeyLookupHash: strings.Repeat("a", 64),
+					Grade:            "professional",
+					LimitBPS:         8500,
+					LifetimeSeconds:  60,
+					OnDeadline:       "spot",
+					Instant:          true,
+					Requests:         []AuctionRequestBound{{120, 4096}},
+				})
+			},
+			wantResp: &AuctionOrderRegisterResult{
+				OrderID:          "pool_0123456789abcdef0123456789abcdef",
+				Status:           "filled",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 10000,
+				ExpiresAt:        "2026-12-08T00:01:00Z",
+				Created:          true,
+				WorkspaceID:      "ws_123",
+			},
+		},
+		{
 			name:         "orders/cancel",
 			wantPath:     "/internal/gateway/auction/orders/cancel",
 			wantReqJSON:  `{"order_id":"pool_abc","api_key_lookup_hash":"bbbb"}`,
@@ -673,5 +711,41 @@ func TestAuctionOrdersRejectsInvalidInputsAndMissingData(t *testing.T) {
 		Detail:     strings.Repeat("x", 200),
 	}); err != nil {
 		t.Fatalf("200-char detail rejected: %v", err)
+	}
+}
+
+func TestAuctionOrderRegisterInstantWireBytes(t *testing.T) {
+	base := AuctionOrderRegisterRequest{
+		OrderID:          "pool_0123456789abcdef0123456789abcdef",
+		BatchID:          "batch_pool_0123456789abcdef0123456789abcdef",
+		APIKeyLookupHash: strings.Repeat("a", 64),
+		Grade:            "professional",
+		LimitBPS:         8500,
+		LifetimeSeconds:  14400,
+		OnDeadline:       "spot",
+		Requests:         []AuctionRequestBound{{120, 4096}},
+	}
+	nonInstantRaw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal non-instant: %v", err)
+	}
+	const wantNonInstant = `{"order_id":"pool_0123456789abcdef0123456789abcdef","batch_id":"batch_pool_0123456789abcdef0123456789abcdef","api_key_lookup_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","grade":"professional","limit_bps":8500,"lifetime_seconds":14400,"on_deadline":"spot","requests":[[120,4096]]}`
+	if string(nonInstantRaw) != wantNonInstant {
+		t.Fatalf("non-instant wire JSON changed:\n got: %s\nwant: %s", nonInstantRaw, wantNonInstant)
+	}
+	if strings.Contains(string(nonInstantRaw), `"instant"`) {
+		t.Fatalf("non-instant wire JSON unexpectedly carries instant key: %s", nonInstantRaw)
+	}
+
+	instantReq := base
+	instantReq.LifetimeSeconds = 60
+	instantReq.Instant = true
+	instantRaw, err := json.Marshal(instantReq)
+	if err != nil {
+		t.Fatalf("marshal instant: %v", err)
+	}
+	const wantInstant = `{"order_id":"pool_0123456789abcdef0123456789abcdef","batch_id":"batch_pool_0123456789abcdef0123456789abcdef","api_key_lookup_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","grade":"professional","limit_bps":8500,"lifetime_seconds":60,"on_deadline":"spot","instant":true,"requests":[[120,4096]]}`
+	if string(instantRaw) != wantInstant {
+		t.Fatalf("instant wire JSON mismatch:\n got: %s\nwant: %s", instantRaw, wantInstant)
 	}
 }

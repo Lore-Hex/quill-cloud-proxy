@@ -48,6 +48,8 @@ type auctionWorkerState struct {
 	maxWorkers int
 	inFlightMu sync.Mutex
 	inFlight   map[string]struct{}
+	workerCtx  context.Context
+	closed     bool
 	wg         sync.WaitGroup
 
 	unknownMu sync.Mutex
@@ -90,12 +92,29 @@ const (
 	auctionStartContextDone
 )
 
+func (w *auctionWorkerState) setContext(ctx context.Context) {
+	w.inFlightMu.Lock()
+	w.workerCtx = ctx
+	w.closed = false
+	w.inFlightMu.Unlock()
+}
+
+func (w *auctionWorkerState) close() {
+	w.inFlightMu.Lock()
+	w.closed = true
+	w.inFlightMu.Unlock()
+}
+
 func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn func(context.Context)) auctionStartStatus {
-	if ctx.Err() != nil {
+	if ctx == nil || ctx.Err() != nil {
 		return auctionStartContextDone
 	}
 	w := s.auctionWorker
 	w.inFlightMu.Lock()
+	if w.closed || ctx.Err() != nil {
+		w.inFlightMu.Unlock()
+		return auctionStartContextDone
+	}
 	if _, running := w.inFlight[batchID]; running {
 		w.inFlightMu.Unlock()
 		return auctionStartAlreadyRunning
@@ -118,6 +137,26 @@ func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn f
 		fn(ctx)
 	}()
 	return auctionStartStarted
+}
+
+// startInstantAuctionDeadline starts the deadline pass for a newly registered
+// instant batch on the shared worker pool using the worker loop's context.
+// When the worker has not started, is stopping, or the pool is full, nothing
+// blocks here and the scan picks the job up when a worker is free.
+func (s *Service) startInstantAuctionDeadline(stored StoredObject, aj auctionJob) auctionStartStatus {
+	if s.auctionWorker == nil || aj.terminal() {
+		return auctionStartContextDone
+	}
+	s.auctionWorker.inFlightMu.Lock()
+	ctx := s.auctionWorker.workerCtx
+	closed := s.auctionWorker.closed
+	s.auctionWorker.inFlightMu.Unlock()
+	if ctx == nil || closed {
+		return auctionStartContextDone
+	}
+	return s.tryStartAuctionBatch(ctx, aj.ID, func(runCtx context.Context) {
+		s.processAuctionDeadline(runCtx, stored, aj)
+	})
 }
 
 func (s *Service) waitAuctionWorkerIdle() {
@@ -526,7 +565,11 @@ func (s *Service) auctionWorkerLoop(ctx context.Context) {
 	if s.auction == nil || s.auctionWorker == nil {
 		return
 	}
-	defer s.auctionWorker.wg.Wait()
+	s.auctionWorker.setContext(ctx)
+	defer func() {
+		s.auctionWorker.close()
+		s.auctionWorker.wg.Wait()
+	}()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -763,7 +806,7 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 	if err != nil || !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
-	if s.now().Unix() >= aj.ExpiresAt {
+	if auctionJobDeadlineDue(aj, s.now()) {
 		s.processAuctionDeadline(ctx, stored, aj)
 		return
 	}
@@ -1052,7 +1095,7 @@ func (s *Service) claimAndRunAuctionGrants(
 		if len(*pending) == 0 {
 			return false, nil
 		}
-		if stopAtDeadline && s.now().Unix() >= aj.ExpiresAt {
+		if stopAtDeadline && auctionJobDeadlineDue(aj, s.now()) {
 			return false, nil
 		}
 		// No grant is claimed for a job whose lease is at its end as this
@@ -2635,7 +2678,7 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 		action = func(runCtx context.Context) {
 			s.sweepRegisteringAuctionJob(runCtx, storedCopy, ajCopy)
 		}
-	case auctionStateIsRegistered(aj.State) && now.Unix() >= aj.ExpiresAt:
+	case auctionStateIsRegistered(aj.State) && auctionJobDeadlineDue(aj, now):
 		storedCopy, ajCopy := stored, aj
 		action = func(runCtx context.Context) {
 			s.processAuctionDeadline(runCtx, storedCopy, ajCopy)
@@ -2651,6 +2694,13 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	}
 	status := s.tryStartAuctionBatch(ctx, aj.ID, action)
 	return status != auctionStartPoolFull && status != auctionStartContextDone
+}
+
+// auctionJobDeadlineDue reports whether a registered job should start its
+// deadline pass at now. Instant batches are due right away regardless of
+// ExpiresAt; other batches wait until ExpiresAt.
+func auctionJobDeadlineDue(aj auctionJob, now time.Time) bool {
+	return aj.Instant || now.Unix() >= aj.ExpiresAt
 }
 
 // auctionJobNeedsResume reports whether a registered job has work of its own
@@ -3426,7 +3476,7 @@ func (s *Service) finishAuctionBatch(
 		meta.RequestCounts = counts
 		meta.KeptResults = kept
 		meta.Usage = usage
-		meta.Pool = meta.publicBatch().Pool
+		meta.Pool = meta.storedPoolInfo()
 	})
 	if err != nil {
 		return err
