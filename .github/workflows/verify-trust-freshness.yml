@@ -193,3 +193,80 @@ jobs:
               --label trust-drift \
               --body-file /tmp/issue-body.md
           fi
+
+  # The custody list (gcp/custody-accepted.json) names the gateway images that
+  # may be handed a sealing key; docs/design/sealed-batches.md. It is valid for
+  # 14 days, and reissue-custody-list.yml issues it again every day. A job of
+  # its own, so that nothing here can change what the job above reports: it
+  # fails when the newest signed list on the trust hosts is older than three
+  # days (the re-issue is not publishing), or names more than 16 digests (failed
+  # releases left candidates behind: prune-custody-list.yml), and it passes with
+  # a notice while no host serves a list at all, which is the state before the
+  # first release that writes one.
+  custody-list:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The installer downloads cosign from GitHub Releases once, with no
+      # retry; on 2026-11-09 that download failed in three runs within 16
+      # minutes and stranded a deploy. A failed first install is retried once
+      # after a pause. The retry has no continue-on-error, so a second failure
+      # still fails the job (tools/test_check_trust_signatures.py checks this).
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Check the newest signed custody list
+        run: |
+          set -o pipefail
+          bash tools/custody-list-step.sh freshness 2>&1 | tee /tmp/custody-list-freshness.txt
+      - name: Open an issue when the custody list is stale or too long
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/custody-list-freshness.txt ] && grep -q '^::error::' /tmp/custody-list-freshness.txt; then
+            grep '^::error::' /tmp/custody-list-freshness.txt | sed 's/^::error:://' > /tmp/custody-detail.txt
+          else
+            echo "the custody list check failed; see the run log" > /tmp/custody-detail.txt
+          fi
+          {
+            echo "The scheduled check of the custody list failed."
+            echo
+            echo '```'
+            cat /tmp/custody-detail.txt
+            echo '```'
+            echo
+            echo "The custody list (trust-page/gcp/custody-accepted.json) names the gateway images that"
+            echo "may be handed a sealing key. A list is valid for 14 days, and gateways hand out nothing"
+            echo "under an expired one."
+            echo
+            echo "- Older than three days: reissue-custody-list.yml issues it again every day. Look at"
+            echo "  its recent runs, and at publish-trust-gcp.yml and publish-trust-page.yml after them."
+            echo "  A manual run of reissue-custody-list.yml is safe at any time."
+            echo "- More than 16 digests: failed releases left their candidates listed, and a list holds"
+            echo "  64 at most. Run prune-custody-list.yml with the digests to keep; its header says what"
+            echo "  pruning means for an image that is still running."
+            echo
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > /tmp/custody-issue-body.md
+          # One open issue at a time, as the job above does it.
+          gh label create custody-list --color D93F0B \
+            --description "The custody list is stale, too long or not verifiable" 2>/dev/null || true
+          existing="$(gh issue list --label custody-list --state open --json number --jq '.[0].number' 2>/dev/null || true)"
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --body-file /tmp/custody-issue-body.md
+          else
+            gh issue create \
+              --title "The custody list is stale, too long or not verifiable" \
+              --label custody-list \
+              --body-file /tmp/custody-issue-body.md
+          fi

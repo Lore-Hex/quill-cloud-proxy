@@ -1,0 +1,102 @@
+# Operator-triggered. Drops abandoned candidates from the custody list.
+#
+# The custody list (trust-page/gcp/custody-accepted.json) names the gateway
+# images that may be handed a sealing key; docs/design/sealed-batches.md, "The
+# custody list". A release adds its image before it rolls and, once every
+# region has rolled, publishes a list that names that image alone. A release
+# that fails leaves its candidate listed beside the images before it, on
+# purpose: both may be serving. Candidates of failed releases therefore pile
+# up, and a list holds 64 digests at most; a release that would need a 65th
+# cannot publish one. verify-trust-freshness.yml fails above 16 and points
+# here.
+#
+# WHAT IT CAN DO. Only remove. The input is the digests to KEEP, and
+# `tools/write-custody-list.py prune` refuses any that the current list does
+# not name, and refuses to keep none. Nothing in the cloud project is looked
+# at: which images are abandoned is the operator's statement, made through
+# this repository's own permission to run a workflow. So list every digest
+# that is meant to serve: the one in production and, during or after a failed
+# release, the candidate too if it may still be running.
+#
+# WHAT IT MEANS FOR AN IMAGE THAT IS STILL RUNNING. An instance of a pruned
+# image keeps the keys it already holds and can still pass them on to listed
+# images. It cannot be GIVEN keys any more: a new or restarted instance of
+# that image, and one that never received them, stays without. Holders that
+# have not yet seen the pruned list go on handing keys to that image until
+# they see it or their own list expires. Pruning the image production runs
+# therefore does not stop traffic, but those instances no longer back each
+# other up, and replacing all of them without a listed successor loses the
+# keys. Keep what serves.
+#
+# NEVER BESIDE A RELEASE: it holds the deploy workflow's concurrency group,
+# like the daily re-issue (reissue-custody-list.yml), and it reads, commits
+# and pushes the same way: the previous list from a fresh fetch of
+# origin/main with its bundle verified, a commit on exactly that head, a push
+# without force that reads the head again if main moved, through the deploy
+# workflow's token or deploy key. publish-trust-gcp.yml signs the new list
+# once it is on main; nothing here signs. No schedule: only a person starts it.
+name: Prune custody list
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: >-
+          Digests to KEEP (sha256:..., separated by spaces or commas). Every
+          other digest leaves the list. Each must be in the current list.
+        required: true
+        type: string
+
+concurrency:
+  group: deploy-enclave-gcp
+  cancel-in-progress: false
+  # Queue behind a release instead of replacing or being replaced.
+  queue: max
+
+permissions:
+  contents: read # the push to main uses the checkout's token or the deploy key
+
+jobs:
+  prune:
+    # main only: this job pushes its HEAD to main.
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' }}
+    runs-on: ubuntu-latest
+    # The lock is held this long at most: ten minutes for a signature that is
+    # behind, ten for the new list to go public, and the steps around them.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          # Trust-artifact commits push directly to protected main, as the
+          # deploy workflow's do: the default GITHUB_TOKEN is refused by the
+          # required status checks, and this owner-provisioned token is not.
+          token: ${{ secrets.TRUST_PUSH_TOKEN }}
+      # The installer downloads cosign from GitHub Releases once, with no
+      # retry; on 2026-11-09 that download failed in three runs within 16
+      # minutes and stranded a deploy. A failed first install is retried once
+      # after a pause. The retry has no continue-on-error, so a second failure
+      # still fails the job (tools/test_check_trust_signatures.py checks this).
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - id: publish
+        name: Prune the custody list on main
+        env:
+          CUSTODY_PRUNE_KEEP: ${{ inputs.keep }}
+          TR_TRUST_PUSH_DEPLOY_KEY: ${{ secrets.TR_TRUST_PUSH_DEPLOY_KEY }}
+        run: bash tools/custody-list-step.sh publish prune
+      - name: Wait for the signed public list
+        env:
+          LIST_SHA256: ${{ steps.publish.outputs.list_sha256 }}
+          CUSTODY_PUBLISHED_WAIT_ATTEMPTS: "40"
+          CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS: "15"
+        run: bash tools/custody-list-step.sh wait-published "${LIST_SHA256}"

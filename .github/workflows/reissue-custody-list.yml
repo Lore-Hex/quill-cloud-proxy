@@ -1,0 +1,95 @@
+# Once a day: issue the custody list again, with the same digests, so that it
+# does not expire.
+#
+# The custody list (trust-page/gcp/custody-accepted.json) names the gateway
+# images that may be handed a sealing key; docs/design/sealed-batches.md, "The
+# custody list". A list is valid for 14 days and a gateway hands out nothing
+# under one that has expired. A release publishes a new list, but releases can
+# be far apart, so this workflow re-issues the current one every day.
+# verify-trust-freshness.yml fails when the newest list is older than three
+# days, which is how a run of misses here is noticed.
+#
+# WHAT IT CAN CHANGE. Nothing but the two times: `tools/write-custody-list.py
+# reissue` copies the digests of the previous list. The previous list is read
+# from a fresh fetch of origin/main, with the bundle beside it verified
+# (tools/custody-list-step.sh): never from the trust host, and nothing in the
+# cloud project is looked at, so this job needs no cloud identity and has none.
+#
+# NEVER BESIDE A RELEASE. It holds the deploy workflow's concurrency group for
+# the whole run, as relieve-mig-stockout.yml does. A re-issue that ran beside a
+# release could read the transitional list, wait, and write its digests back
+# after the release's final list had removed them. Queued, it reads whatever
+# list the release left. The new list is committed on exactly the head it was
+# read from and pushed without force; if main moved, the head is read and the
+# list computed again.
+#
+# HOW IT REACHES MAIN. The deploy workflow's own way of committing trust-page
+# files: the checkout's TRUST_PUSH_TOKEN, or the repository's deploy key when
+# it has one, as github-actions[bot]. The push starts publish-trust-gcp.yml,
+# which signs the list (nothing here signs), and that starts the publishers.
+# The run then waits until the signed list is public and checks that its issue
+# time is not ahead of the signature's transparency log time.
+#
+# A manual run does the same and is safe at any time.
+name: Re-issue custody list
+
+on:
+  schedule:
+    # Daily, away from the hour. A missed day costs nothing: a list lasts 14.
+    - cron: "17 5 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-enclave-gcp
+  cancel-in-progress: false
+  # Queue behind a release instead of replacing or being replaced.
+  queue: max
+
+permissions:
+  contents: read # the push to main uses the checkout's token or the deploy key
+
+jobs:
+  reissue:
+    # main only: this job pushes its HEAD to main.
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' }}
+    runs-on: ubuntu-latest
+    # The lock is held this long at most: ten minutes for a signature that is
+    # behind, ten for the new list to go public, and the steps around them.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          # Trust-artifact commits push directly to protected main, as the
+          # deploy workflow's do: the default GITHUB_TOKEN is refused by the
+          # required status checks, and this owner-provisioned token is not.
+          token: ${{ secrets.TRUST_PUSH_TOKEN }}
+      # The installer downloads cosign from GitHub Releases once, with no
+      # retry; on 2026-11-09 that download failed in three runs within 16
+      # minutes and stranded a deploy. A failed first install is retried once
+      # after a pause. The retry has no continue-on-error, so a second failure
+      # still fails the job (tools/test_check_trust_signatures.py checks this).
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - id: publish
+        name: Re-issue the custody list on main
+        env:
+          TR_TRUST_PUSH_DEPLOY_KEY: ${{ secrets.TR_TRUST_PUSH_DEPLOY_KEY }}
+        run: bash tools/custody-list-step.sh publish reissue
+      # Skipped when main holds no custody list yet: nothing was re-issued.
+      - name: Wait for the signed public list
+        if: ${{ steps.publish.outputs.list_sha256 != '' }}
+        env:
+          LIST_SHA256: ${{ steps.publish.outputs.list_sha256 }}
+          CUSTODY_PUBLISHED_WAIT_ATTEMPTS: "40"
+          CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS: "15"
+        run: bash tools/custody-list-step.sh wait-published "${LIST_SHA256}"

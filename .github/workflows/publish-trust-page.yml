@@ -252,10 +252,17 @@ jobs:
           # both exist, bundles. The live check still requires all four URLs.
           # Compare all four live files to those bytes so neither URL can silently
           # disappear or serve a different policy or detached signature.
+          # The custody list is held to the same once the repository has one
+          # (the first release that writes it): all four of its URLs, or none.
+          custody_files=""
+          if [ -f trust-page/gcp/custody-accepted.json ]; then
+            custody_files="gcp/custody-accepted.json trust/gcp/custody-accepted.json gcp/custody-accepted.json.bundle trust/gcp/custody-accepted.json.bundle"
+          fi
           for f in trust/gcp-release.json trust/aws-release.json trust/azure-release.json \
                    trust/pcr0-aws.txt trust/hostdata-azure.txt pcr0.txt \
                    gcp/stage-d-accepted.json trust/gcp/stage-d-accepted.json \
-                   gcp/stage-d-accepted.json.bundle trust/gcp/stage-d-accepted.json.bundle; do
+                   gcp/stage-d-accepted.json.bundle trust/gcp/stage-d-accepted.json.bundle \
+                   ${custody_files}; do
             for attempt in $(seq 1 20); do
               code="$(curl -s -o /tmp/body -w '%{http_code}' "${base}/${f}?nocache=${GITHUB_RUN_ID}-${attempt}")"
               [ "$code" = "200" ] && break
