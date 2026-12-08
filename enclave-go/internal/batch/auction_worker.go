@@ -760,7 +760,7 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 		return
 	}
 	aj, err := decodeAuctionJob(stored.Data)
-	if err != nil || aj.State != auctionStateRegistered || aj.terminal() {
+	if err != nil || !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
 	if s.now().Unix() >= aj.ExpiresAt {
@@ -1187,6 +1187,15 @@ func (s *Service) runAuctionGrant(
 	}
 	run := lease.nextRunName()
 	upstream, ok := s.auction.Route(grant.Provider, grant.Model)
+	open := false
+	if !ok && aj.State == auctionStateRegisteredOpen && aj.MinPrivacy == auctionMinPrivacyOpen &&
+		strings.TrimSpace(grant.Provider) != "" &&
+		strings.TrimSpace(grant.Model) != "" &&
+		strings.TrimSpace(grant.UpstreamModel) != "" {
+		upstream = strings.TrimSpace(grant.UpstreamModel)
+		open = true
+		ok = true
+	}
 	if !ok {
 		s.logf("batch.auction_grant_unroutable id=%q order_id=%q grant_id=%q model=%q",
 			aj.ID, aj.OrderID, grant.GrantID, grant.Model)
@@ -1210,6 +1219,7 @@ func (s *Service) runAuctionGrant(
 		UpstreamModel:  upstream,
 		EndpointID:     grant.Model + "@" + grant.Provider + "/prepaid",
 		RevealProvider: grant.RevealProvider,
+		Open:           open,
 	}
 
 	stopDispatch := make(chan struct{})
@@ -2604,7 +2614,7 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 		s.logf("batch.auction_old_format id=%q", aj.ID)
 		return true
 	}
-	if aj.State == auctionStateRegistered && aj.terminal() {
+	if auctionStateIsRegistered(aj.State) && aj.terminal() {
 		storedCopy, ajCopy := stored, aj
 		action := func(runCtx context.Context) {
 			_ = s.moveFinishedAuctionJob(runCtx, ajCopy.ID, storedCopy.Data, storedCopy.Generation)
@@ -2623,12 +2633,12 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 		action = func(runCtx context.Context) {
 			s.sweepRegisteringAuctionJob(runCtx, storedCopy, ajCopy)
 		}
-	case aj.State == auctionStateRegistered && now.Unix() >= aj.ExpiresAt:
+	case auctionStateIsRegistered(aj.State) && now.Unix() >= aj.ExpiresAt:
 		storedCopy, ajCopy := stored, aj
 		action = func(runCtx context.Context) {
 			s.processAuctionDeadline(runCtx, storedCopy, ajCopy)
 		}
-	case aj.State == auctionStateRegistered && auctionJobNeedsResume(aj, now):
+	case auctionStateIsRegistered(aj.State) && auctionJobNeedsResume(aj, now):
 		entry := trustedrouter.AuctionReadyOrder{OrderID: aj.OrderID, BatchID: aj.ID}
 		action = func(runCtx context.Context) {
 			s.processAuctionReadyOrder(runCtx, entry)
@@ -2801,7 +2811,7 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 }
 
 func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObject, aj auctionJob) {
-	if aj.State != auctionStateRegistered || aj.terminal() {
+	if !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
 	lease, ok, err := s.claimAuctionJob(ctx, stored, aj)

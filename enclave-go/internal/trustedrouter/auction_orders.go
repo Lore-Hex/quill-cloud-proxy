@@ -112,6 +112,7 @@ type AuctionClaimedGrant struct {
 	Quantity       int    `json:"quantity"`
 	Price          int64  `json:"price"`
 	Model          string `json:"model"`
+	UpstreamModel  string `json:"upstream_model,omitempty"`
 	Provider       string `json:"provider"`
 	RevealProvider bool   `json:"reveal_provider"`
 	LeaseExpiresAt string `json:"lease_expires_at"`

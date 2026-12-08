@@ -19,9 +19,10 @@ const (
 	auctionTerminalPrefix = "trustedrouter-batches/v1/auction/jobs/"
 	auctionArtifactPrefix = "trustedrouter-batches/v1/auction/artifacts/"
 
-	auctionStateRegistering   = "registering"
-	auctionStateRegisteredOld = "registered"
-	auctionStateRegistered    = "registered_2"
+	auctionStateRegistering    = "registering"
+	auctionStateRegisteredOld  = "registered"
+	auctionStateRegistered     = "registered_2"
+	auctionStateRegisteredOpen = "registered_open"
 
 	auctionGrantStateOpen       = "open"
 	auctionGrantStateClosing    = "closing"
@@ -65,8 +66,8 @@ type AuctionGrantClient interface {
 	AuctionGrantOverload(context.Context, trustedrouter.AuctionGrantOverloadRequest) (*trustedrouter.AuctionGrantOverloadResult, error)
 }
 
-// AuctionGrantExecutor runs one Pool batch item under a pre-matched
-// confidential grant with zero per-item control-plane calls.
+// AuctionGrantExecutor runs one Pool batch item under a pre-matched grant with
+// zero per-item control-plane calls.
 type AuctionGrantExecutor interface {
 	ExecuteGranted(
 		ctx context.Context,
@@ -273,10 +274,13 @@ func decodeAuctionJob(data []byte) (auctionJob, error) {
 	if aj.CeilingPrice < 0 || aj.HoldMicrodollars < 0 || aj.GrantCostMicrodollars < 0 {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
-	switch aj.State {
-	case auctionStateRegistering:
-	case auctionStateRegistered, auctionStateRegisteredOld:
+	switch {
+	case aj.State == auctionStateRegistering:
+	case auctionStateIsRegistered(aj.State) || aj.State == auctionStateRegisteredOld:
 		if aj.WorkspaceID == "" {
+			return aj, fmt.Errorf("invalid auction batch metadata")
+		}
+		if aj.State == auctionStateRegisteredOpen && aj.MinPrivacy != auctionMinPrivacyOpen {
 			return aj, fmt.Errorf("invalid auction batch metadata")
 		}
 	default:
@@ -479,6 +483,19 @@ func auctionGrantRecordName(id, grantID string) string {
 func auctionGrantKind(grantID string) string { return "grant:" + grantID }
 func auctionGatewayID(batchID string) string { return "pool:" + batchID }
 
+// auctionStateIsRegistered reports whether state is a registered job format
+// that this version runs.
+func auctionStateIsRegistered(state string) bool {
+	return state == auctionStateRegistered || state == auctionStateRegisteredOpen
+}
+
+func auctionRegisterGrade(grade, minPrivacy string) string {
+	if minPrivacy == auctionMinPrivacyOpen {
+		return grade + "-open"
+	}
+	return grade
+}
+
 func auctionSleepDefault(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -590,7 +607,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		OrderID:          orderID,
 		BatchID:          id,
 		APIKeyLookupHash: ownerLookupHash,
-		Grade:            aj.Grade,
+		Grade:            auctionRegisterGrade(aj.Grade, aj.MinPrivacy),
 		LimitBPS:         req.pool.LimitBPS,
 		LifetimeSeconds:  req.pool.LifetimeSeconds,
 		OnDeadline:       req.pool.OnDeadline,
@@ -633,6 +650,9 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			return unknownOutcome("register_unusable_fields")
 		}
 		aj.State = auctionStateRegistered
+		if aj.MinPrivacy == auctionMinPrivacyOpen {
+			aj.State = auctionStateRegisteredOpen
+		}
 		aj.Status = StatusInProgress
 		aj.ExpiresAt = expiresAt.Unix()
 		aj.CeilingPrice = outcome.CeilingPrice
@@ -717,7 +737,7 @@ func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, data 
 			continue
 		}
 		aj, err := decodeAuctionJob(stored.Data)
-		return err == nil && aj.State == auctionStateRegistered
+		return err == nil && auctionStateIsRegistered(aj.State)
 	}
 	return false
 }

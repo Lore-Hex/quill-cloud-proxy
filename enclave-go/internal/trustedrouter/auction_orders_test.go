@@ -219,6 +219,35 @@ func TestAuctionOrdersRoutesContracts(t *testing.T) {
 			},
 		},
 		{
+			name:         "grants/claim with upstream_model",
+			wantPath:     "/internal/gateway/auction/grants/claim",
+			wantReqJSON:  `{"order_id":"pool_2","gateway_id":"gw-us-1","limit":10,"lease_seconds":120}`,
+			responseJSON: `{"data":{"grants":[{"grant_id":"grant_2","order_id":"pool_2","quantity":3,"price":900,"model":"openai/gpt-4o","upstream_model":"gpt-4o-2026","provider":"openai","reveal_provider":false,"lease_expires_at":"2026-12-08T00:02:00Z"}]}}`,
+			call: func(c *Client) (any, error) {
+				return c.AuctionGrantsClaim(context.Background(), AuctionGrantsClaimRequest{
+					OrderID:      "pool_2",
+					GatewayID:    "gw-us-1",
+					Limit:        10,
+					LeaseSeconds: 120,
+				})
+			},
+			wantResp: &AuctionGrantsClaimResult{
+				Grants: []AuctionClaimedGrant{
+					{
+						GrantID:        "grant_2",
+						OrderID:        "pool_2",
+						Quantity:       3,
+						Price:          900,
+						Model:          "openai/gpt-4o",
+						UpstreamModel:  "gpt-4o-2026",
+						Provider:       "openai",
+						RevealProvider: false,
+						LeaseExpiresAt: "2026-12-08T00:02:00Z",
+					},
+				},
+			},
+		},
+		{
 			name:         "grants/renew",
 			wantPath:     "/internal/gateway/auction/grants/renew",
 			wantReqJSON:  `{"grant_id":"grant_1","gateway_id":"gw-us-1","lease_seconds":90}`,

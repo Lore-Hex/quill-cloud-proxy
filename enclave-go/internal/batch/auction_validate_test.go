@@ -474,6 +474,12 @@ func TestAuctionGradeSpellingsValidation(t *testing.T) {
 		" professional",
 		"trustedrouter/professional ",
 		"Professional",
+		"professional-open",
+		"trustedrouter/professional-open",
+		"advanced-open",
+		"trustedrouter/advanced-open",
+		"efficient-open",
+		"trustedrouter/efficient-open",
 	} {
 		t.Run("invalid_"+bad, func(t *testing.T) {
 			t.Parallel()

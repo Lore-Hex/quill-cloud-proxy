@@ -189,6 +189,40 @@ func TestAuctionCreateFindsOutWhetherTheBatchIsRegistered(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("open batch write landed with answer lost confirms registered_open", func(t *testing.T) {
+		t.Parallel()
+		recording := newRecordingObjectStore(nil)
+		tries := 0
+		store := &hookPutObjectStore{ObjectStore: recording, onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+			if cond.Generation == 0 {
+				return recording.Put(ctx, name, data, cond)
+			}
+			tries++
+			if tries == 1 {
+				if _, err := recording.Put(context.Background(), name, data, cond); err != nil {
+					t.Errorf("seeding registered_open job: %v", err)
+				}
+				return StoredObject{}, lost
+			}
+			return recording.Put(ctx, name, data, cond)
+		}}
+		orders := &fakeAuctionOrders{}
+		svc := newTestAuctionService(t, store, orders, time.Now, nil)
+		openBody := []byte(`{"endpoint":"/v1/chat/completions","model":"professional","pool":{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"open"},"requests":[{"custom_id":"r0","body":{"messages":[{"role":"user","content":"hi"}]}}]}`)
+
+		batch, apiErr := svc.Create(t.Context(), "sk-tr-owner", openBody)
+		if apiErr != nil || batch == nil || batch.Status != StatusInProgress {
+			t.Fatalf("Create open = (%#v, %#v), want confirmed in_progress batch", batch, apiErr)
+		}
+		if len(orders.cancelReqs) != 0 || tries != 2 {
+			t.Fatalf("cancel calls = %d, tries = %d, want 0 and 2", len(orders.cancelReqs), tries)
+		}
+		aj, err := decodeAuctionJob(recording.snapshotObjects()[auctionActiveJobName(batch.ID)])
+		if err != nil || aj.State != auctionStateRegisteredOpen {
+			t.Fatalf("stored open job = (%#v, %v), want state %q", aj, err, auctionStateRegisteredOpen)
+		}
+	})
 }
 
 // A caller that goes away while creation finds out whether its batch is

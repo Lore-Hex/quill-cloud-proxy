@@ -386,3 +386,121 @@ func TestAuctionJobLeaseThatIsLostIsNotHeld(t *testing.T) {
 		t.Fatal("a lost lease is held")
 	}
 }
+
+// A resumed or taken-over open job recovers upstream_model from the sealed
+// grant record written during claim and runs the open grant without claiming
+// it again.
+func TestAuctionResumePreservesOpenGrantUpstreamModel(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+		opts.Concurrency = 1
+		opts.WorkerID = "first-worker"
+	})
+	raw := []byte(`{
+		"endpoint": "/v1/chat/completions",
+		"model": "professional",
+		"pool": {"max_price": "85%", "finish_within": "4h", "on_deadline": "spot", "min_privacy": "open"},
+		"requests": [
+			{"custom_id": "item-0", "body": {"messages": [{"role": "user", "content": "one"}]}},
+			{"custom_id": "item-1", "body": {"messages": [{"role": "user", "content": "two"}]}}
+		]
+	}`)
+	created := h.createPoolBatch(t, raw)
+	orderID := created.Pool.OrderID
+	openGrant := trustedrouter.AuctionClaimedGrant{
+		GrantID:        "grant_open_resumed",
+		OrderID:        orderID,
+		Quantity:       2,
+		Model:          "openai/gpt-4o",
+		UpstreamModel:  "gpt-4o-2026",
+		Provider:       "openai",
+		RevealProvider: true,
+	}
+
+	// Worker 1 claims the grant through the real worker path (writing the
+	// sealed grant record and listing it on the job), then stops before any
+	// item finishes.
+	worker1Ctx, cancelWorker1 := context.WithCancel(t.Context())
+	defer cancelWorker1()
+	h.grants.readyFn = readyOrderFn(orderID, created.ID, nil)
+	h.grants.claimFn = claimOnceFn(openGrant, nil)
+	h.grantExec.fn = func(context.Context, string, string, []byte, string, trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+		cancelWorker1()
+		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, context.Canceled
+	}
+
+	runAuctionTickAndWait(worker1Ctx, h.service)
+
+	if len(h.grants.claimReqs) != 1 || len(h.grants.settleReqs) != 0 {
+		t.Fatalf("after interrupt: claims=%d settles=%d, want 1 and 0", len(h.grants.claimReqs), len(h.grants.settleReqs))
+	}
+	if _, err := h.store.inner.Get(t.Context(), auctionGrantRecordName(created.ID, openGrant.GrantID)); err != nil {
+		t.Fatalf("sealed grant record missing after claim: %v", err)
+	}
+	interrupted := readActiveAuctionJob(t, h, created.ID)
+	if interrupted.State != auctionStateRegisteredOpen || interrupted.LeaseOwner != "first-worker" ||
+		len(interrupted.Grants) != 1 || interrupted.Grants[0].ID != openGrant.GrantID ||
+		interrupted.Grants[0].State != auctionGrantStateOpen || interrupted.RequestCounts.Completed != 0 {
+		t.Fatalf("unexpected job state after interrupt: %#v", interrupted)
+	}
+
+	// Let Worker 1's lease expire, then take over from a fresh service on the
+	// same storage.
+	h.clock.Advance(3 * time.Minute)
+
+	grantExec := &fakeAuctionGrantExecutor{}
+	grants := &fakeAuctionGrants{
+		renewFn: func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+			return &trustedrouter.AuctionGrantRenewResult{}, nil
+		},
+	}
+	restarted, err := New(Options{
+		Store:         h.store,
+		Protector:     h.protector,
+		Keys:          allowKeys{"sk-tr-owner": true},
+		Executor:      &fakeOrdinaryExecutor{},
+		WorkerID:      "takeover-worker",
+		Concurrency:   1,
+		JobWorkers:    1,
+		PollInterval:  time.Hour,
+		LeaseDuration: 2 * time.Minute,
+		Now:           h.clock.Now,
+		Auction: &AuctionOptions{
+			Orders:   &fakeAuctionOrders{},
+			Grants:   grants,
+			Executor: grantExec,
+			Route:    trustedrouter.ConfidentialAuctionRoute,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New restarted: %v", err)
+	}
+	restarted.auctionLeaseWait = func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() }
+	restarted.auctionRenewWait = func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() }
+
+	runAuctionTickAndWait(t.Context(), restarted)
+
+	if len(grants.claimReqs) != 0 {
+		t.Fatalf("claims = %d, want 0 (resumed from sealed grant record)", len(grants.claimReqs))
+	}
+	if len(grants.renewReqs) != 1 || grants.renewReqs[0].GrantID != openGrant.GrantID {
+		t.Fatalf("renew reqs = %#v, want 1 for %q", grants.renewReqs, openGrant.GrantID)
+	}
+	if len(grantExec.calls) != 2 {
+		t.Fatalf("ExecuteGranted calls = %d, want 2", len(grantExec.calls))
+	}
+	for i, call := range grantExec.calls {
+		if !call.grant.Open || call.grant.Provider != "openai" || call.grant.Model != "openai/gpt-4o" ||
+			call.grant.UpstreamModel != "gpt-4o-2026" || call.grant.EndpointID != "openai/gpt-4o@openai/prepaid" ||
+			!call.grant.RevealProvider {
+			t.Fatalf("call[%d].grant = %#v, want open grant with upstream gpt-4o-2026", i, call.grant)
+		}
+	}
+	if len(grants.settleReqs) != 1 || grants.settleReqs[0].GrantID != openGrant.GrantID || grants.settleReqs[0].DeliveredQuantity != 2 {
+		t.Fatalf("settle reqs = %#v, want 1 for %q with delivered=2", grants.settleReqs, openGrant.GrantID)
+	}
+	got, getErr := getBatchForTest(t.Context(), restarted, "sk-tr-owner", created.ID)
+	if getErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 {
+		t.Fatalf("GET after takeover = (%#v, %#v), want completed with 2 results", got, getErr)
+	}
+}

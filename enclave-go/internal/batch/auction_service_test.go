@@ -1468,6 +1468,25 @@ func TestAuctionDecodeJobStrictInvariants(t *testing.T) {
 	if _, err := decodeAuctionJob(rawValid); err != nil {
 		t.Fatalf("decodeAuctionJob rejected valid job: %v", err)
 	}
+	for _, state := range []string{auctionStateRegistered, auctionStateRegisteredOpen} {
+		openJob := valid
+		openJob.MinPrivacy = auctionMinPrivacyOpen
+		openJob.Pool = &PoolInfo{
+			MaxPrice:     openJob.MaxPrice,
+			FinishWithin: openJob.FinishWithin,
+			OnDeadline:   openJob.OnDeadline,
+			MinPrivacy:   auctionMinPrivacyOpen,
+			OrderID:      openJob.OrderID,
+		}
+		openJob.State = state
+		encoded, err := json.Marshal(openJob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decodeAuctionJob(encoded); err != nil {
+			t.Fatalf("decodeAuctionJob rejected valid open job in state %q: %v", state, err)
+		}
+	}
 
 	mutations := map[string]func(*auctionJob){
 		"ordinary batch id":          func(j *auctionJob) { j.ID = "batch_0123456789abcdef0123456789abcdef" },
@@ -1485,8 +1504,17 @@ func TestAuctionDecodeJobStrictInvariants(t *testing.T) {
 		"invalid on_deadline":        func(j *auctionJob) { j.OnDeadline = "wait" },
 		"unknown state":              func(j *auctionJob) { j.State = "running" },
 		"registered empty workspace": func(j *auctionJob) { j.WorkspaceID = "" },
-		"negative ceiling":           func(j *auctionJob) { j.CeilingPrice = -1 },
-		"negative hold":              func(j *auctionJob) { j.HoldMicrodollars = -1 },
+		"registered_open on confidential": func(j *auctionJob) {
+			j.State = auctionStateRegisteredOpen
+		},
+		"registered_open empty workspace": func(j *auctionJob) {
+			j.MinPrivacy = auctionMinPrivacyOpen
+			j.Pool = nil
+			j.State = auctionStateRegisteredOpen
+			j.WorkspaceID = ""
+		},
+		"negative ceiling": func(j *auctionJob) { j.CeilingPrice = -1 },
+		"negative hold":    func(j *auctionJob) { j.HoldMicrodollars = -1 },
 		"pool sub-object differs": func(j *auctionJob) {
 			j.Pool = &PoolInfo{MaxPrice: "99%", FinishWithin: j.FinishWithin, OnDeadline: j.OnDeadline, OrderID: j.OrderID}
 		},
@@ -1608,13 +1636,15 @@ func TestAuctionCreateMinPrivacyStorageWireAndGet(t *testing.T) {
 	fixedNow := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
 
 	for _, tc := range []struct {
-		name     string
-		poolJSON string
-		want     string
+		name              string
+		poolJSON          string
+		want              string
+		wantRegisterGrade string
+		wantState         string
 	}{
-		{"absent defaults to confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot"}`, "confidential"},
-		{"explicit confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"confidential"}`, "confidential"},
-		{"explicit open", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"open"}`, "open"},
+		{"absent defaults to confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot"}`, "confidential", "professional", auctionStateRegistered},
+		{"explicit confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"confidential"}`, "confidential", "professional", auctionStateRegistered},
+		{"explicit open", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"open"}`, "open", "professional-open", auctionStateRegisteredOpen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1681,9 +1711,15 @@ func TestAuctionCreateMinPrivacyStorageWireAndGet(t *testing.T) {
 			if rawJob["min_privacy"] != tc.want {
 				t.Fatalf("stored job min_privacy = %#v, want %q", rawJob["min_privacy"], tc.want)
 			}
+			if rawJob["state"] != tc.wantState {
+				t.Fatalf("stored job state = %#v, want %q", rawJob["state"], tc.wantState)
+			}
 			aj, err := decodeAuctionJob(jobBytes)
-			if err != nil || aj.MinPrivacy != tc.want {
-				t.Fatalf("decodeAuctionJob = %#v err=%v", aj, err)
+			if err != nil || aj.MinPrivacy != tc.want || aj.State != tc.wantState {
+				t.Fatalf("decodeAuctionJob = %#v err=%v, want min_privacy=%q state=%q", aj, err, tc.want, tc.wantState)
+			}
+			if aj.Grade != "professional" || aj.Model != "professional" {
+				t.Fatalf("stored job grade=%q model=%q, want professional", aj.Grade, aj.Model)
 			}
 
 			// GET shows the stored min_privacy value.
@@ -1709,8 +1745,37 @@ func TestAuctionCreateMinPrivacyStorageWireAndGet(t *testing.T) {
 			if !slices.Equal(keys, wantKeys) {
 				t.Fatalf("orders/register wire keys = %v, want %v", keys, wantKeys)
 			}
+			if regMap["grade"] != tc.wantRegisterGrade {
+				t.Fatalf("orders/register grade = %#v, want %q", regMap["grade"], tc.wantRegisterGrade)
+			}
 		})
 	}
+
+	t.Run("buyer model with -open suffix is refused", func(t *testing.T) {
+		t.Parallel()
+		for _, model := range []string{"professional-open", "trustedrouter/professional-open"} {
+			t.Run(model, func(t *testing.T) {
+				t.Parallel()
+				store := newRecordingObjectStore(nil)
+				orders := &fakeAuctionOrders{}
+				svc := newTestAuctionService(t, store, orders, func() time.Time { return fixedNow }, nil)
+				raw := fmt.Sprintf(
+					`{"endpoint":"/v1/chat/completions","model":%q,"pool":{"max_price":"85%%","finish_within":"4h","min_privacy":"open"},"requests":[{"custom_id":"r0","body":{"messages":[{"role":"user","content":"hi"}]}}]}`,
+					model,
+				)
+				_, apiErr := svc.Create(t.Context(), "sk-tr-owner", []byte(raw))
+				if apiErr == nil || apiErr.Status != http.StatusBadRequest || apiErr.Param != "model" {
+					t.Fatalf("Create(%q) = %#v, want 400 param=model", model, apiErr)
+				}
+				if len(store.snapshotOps()) != 0 {
+					t.Fatalf("store touched on refused model %q: %#v", model, store.snapshotOps())
+				}
+				if orders.totalCalls() != 0 {
+					t.Fatalf("orders called %d times on refused model %q", orders.totalCalls(), model)
+				}
+			})
+		}
+	})
 
 	t.Run("decodeAuctionJob rejects missing or invalid min_privacy", func(t *testing.T) {
 		t.Parallel()

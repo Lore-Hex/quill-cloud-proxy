@@ -60,9 +60,9 @@ var auctionForbiddenTopLevelKeys = []string{
 // auctionOpenForbiddenTopLevelKeys are refused as well in a batch whose
 // min_privacy is "open". They ask a model to think, and on a Claude model a
 // thinking budget raises the output limit the provider is sent above the one
-// the request registered. A spot run is charged as an ordinary request, so
-// what comes out above the registered limit would be charged too. Only an
-// "open" batch can reach a Claude model: the compiled confidential routes
+// the request registered. On a spot run that extra output is charged too. Only
+// an "open" batch can reach a Claude model, through an open grant or a spot
+// run: confidential batches stay on the compiled confidential routes, which
 // name none.
 var auctionOpenForbiddenTopLevelKeys = []string{
 	"reasoning",

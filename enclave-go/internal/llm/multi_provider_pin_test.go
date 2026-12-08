@@ -37,3 +37,42 @@ func TestProviderPinStopsMultiDispatchBeforeAnyClient(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAuctionGrantStopsMultiDispatchToOtherProvider(t *testing.T) {
+	m := &multiClient{}
+	grant := trustedrouter.AuctionGrant{
+		GrantID:       "grant_open_dispatch",
+		OrderID:       "order_open_dispatch",
+		WorkspaceID:   "ws_buyer_1",
+		Provider:      "deepinfra",
+		Model:         "meta-llama/llama-3.3-70b-instruct",
+		UpstreamModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+		EndpointID:    "meta-llama/llama-3.3-70b-instruct@deepinfra/prepaid",
+		Open:          true,
+	}
+	ctx, _, err := trustedrouter.WithAuctionGrant(t.Context(), grant)
+	if err != nil {
+		t.Fatalf("WithAuctionGrant: %v", err)
+	}
+	ctx = trustedrouter.WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+		Only: []string{grant.Provider},
+	})
+	if trustedrouter.ConfidentialOnly(ctx) {
+		t.Fatal("open grant context must not carry confidential floor")
+	}
+	if !trustedrouter.PrivateDispatchAllowed(ctx, grant.Provider, grant.Model, grant.UpstreamModel, "Credits", false) {
+		t.Fatal("PrivateDispatchAllowed refused pinned open grant provider")
+	}
+	chat := &qtypes.OpenAIChatRequest{Model: grant.Model}
+	for _, other := range []InvokeOptions{
+		{Provider: "openai", Model: grant.Model, UpstreamModel: grant.UpstreamModel, UsageType: "Credits"},
+		{Provider: "chutes", Model: "deepseek/deepseek-v3.2", UpstreamModel: "deepseek-ai/DeepSeek-V3.2-TEE", UsageType: "Credits"},
+	} {
+		if trustedrouter.PrivateDispatchAllowed(ctx, other.Provider, other.Model, other.UpstreamModel, other.UsageType, false) {
+			t.Fatalf("PrivateDispatchAllowed allowed unpinned provider %q", other.Provider)
+		}
+		if err := m.InvokeStreaming(ctx, chat, nil, io.Discard, other); err == nil || !strings.Contains(err.Error(), "dispatch not approved") {
+			t.Fatalf("InvokeStreaming(%q) = %v, want dispatch not approved", other.Provider, err)
+		}
+	}
+}

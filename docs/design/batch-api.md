@@ -200,8 +200,8 @@ worker or plaintext persistence.
 ## Pool batches
 
 Pool batches let a buyer submit a batch against a model grade with a price limit
-and a deadline so confidential capacity offered through the control-plane auction
-can execute requests in aggregate grants. The feature is compiled in by the
+and a deadline so capacity offered through the control-plane auction can execute
+requests in aggregate grants. The feature is compiled in by the
 constant `auctionGrantsEnabled` in `cmd/enclave/auction_config.go`, which is
 `true` and part of the measured image: no environment variable, instance
 metadata or request can change it. With it on, the image accepts a `pool`
@@ -261,7 +261,9 @@ Every item in `requests` is validated at submission:
 ### Registration
 
 Creation writes the sealed input and the job (state `registering`) and then
-makes one `orders/register` call for the order. The order id is derived from
+makes one `orders/register` call for the order. For an `"open"` batch,
+`orders/register` sends `"<grade>-open"`; the stored job, buyer-facing model,
+and spot fallback keep the plain grade. The order id is derived from
 the batch id, which is random and never used twice. The gateway never sends
 `orders/register` a second time for an order, so the only answer it ever
 takes as a refusal is a first answer:
@@ -329,13 +331,21 @@ Everything else is content, under names that no other run of a request uses:
 a run is named `<generation of the write that took the job>-<number>`. So an
 instance that lost the job can still store a result, and nothing looks at it.
 
-Jobs of this format have the state `registered_2`. An image of the release
-before it, whose jobs have the state `registered`, does nothing with a job in
-a state it does not know, so two formats are never mixed in one batch while a
-release rolls out. This release in turn does nothing with a job in the state
-`registered` (the scan logs `batch.auction_old_format`) and serves a finished
-one as that release did. A batch of the older format that is still open when
-its release is gone stays open; its buyer's hold returns when its order ends.
+Jobs of this format have the state `registered_2` when registered in the plain
+book (`min_privacy` `"confidential"`), and `registered_open` when registered in
+the open book (`min_privacy` `"open"`). An image of an earlier release does
+nothing with a job in a state it does not know: an image that knows only
+`registered_2` leaves `registered_open` jobs alone (a buyer's GET of one
+answers 503 there until a newer instance serves it), and an image from before
+`registered_2` (whose jobs have the state `registered`) leaves both alone. So
+two formats or grant-routing rules are never mixed in one batch while a release
+rolls out or after a rollback. An `"open"` order placed before this release
+carries `registered_2` and stays in the plain book, so it runs on compiled
+confidential routes only as before. This release in turn does nothing with a
+job in the state `registered` (the scan logs `batch.auction_old_format`) and
+serves a finished one as that release did. A batch of the older format that is
+still open when its release is gone stays open; its buyer's hold returns when
+its order ends.
 
 ### Worker execution
 
@@ -410,10 +420,16 @@ Under the lease:
    any request runs under one. Lease renewal starts at once for each of them
    and stops when that grant closes. A claimed grant that the job does not
    list although its sealed object was there before is not run
-   (`batch.auction_grant_known`). A grant's
-   `(provider, model)` pair must resolve in the compiled confidential route
-   list (`ConfidentialAuctionRoute`), regardless of `min_privacy`. Unroutable
-   grants run nothing and settle with zero delivered.
+   (`batch.auction_grant_known`). If a grant's `(provider, model)` pair
+   resolves in the compiled confidential route list
+   (`ConfidentialAuctionRoute`), it runs on that route with the confidential
+   privacy floor, whatever `min_privacy` is. Otherwise, only when the stored
+   job is in state `registered_open` with `min_privacy` `"open"` and the
+   claimed grant carries a non-empty `upstream_model`, it runs as an open grant
+   on that upstream model with the exact provider pin and no confidential
+   floor. Confidential batches, and `"open"` batches still in `registered_2`,
+   never run outside the compiled list. Unroutable grants run nothing and
+   settle with zero delivered.
 3. Pending items run up to `Concurrency` at a time through `ExecuteGranted` with
    zero per-item control-plane authorize, settle, or refund calls. Each item
    gets a 9-minute per-item time limit.
