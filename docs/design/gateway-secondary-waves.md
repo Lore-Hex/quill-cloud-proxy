@@ -111,8 +111,8 @@ the second copy at the end of this list):
   the copy refuses a source that holds nothing its pass published. On
   2026-12-08 that failed Europe at its drain, and both healthy regions were
   rolled back. A copy that fails now gets one more pass and copy before its step
-  fails; not past the forward deadline, nor before promotion once a peer
-  failed. This is the one change a region rolled alone has too.
+  fails; not if, with the lock held, the forward deadline has passed, or a peer
+  failed before promotion. This is the one change a region rolled alone has too.
 
 Stage D flags stay per region: the wave step carries
 `<REGION_KEY>_QUILL_USAGE_HEARTBEAT` and `<REGION_KEY>_QUILL_TERMINATE_AT_CAP`,
@@ -134,7 +134,7 @@ one more VM replaces them one at a time, as before.
 
 ## Not verified
 
-No production run has used a wave. The tests run the real wave runner and
+No production run has rolled with the wider surge yet. The tests run the real wave runner and
 workers with real advisory locking, real deadlines and real signals, with
 every cloud call stubbed (recovery is a slow stub that must run to the end).
 A runner SIGKILL during a cancel still cannot be survived; the finalizer only

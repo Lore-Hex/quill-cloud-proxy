@@ -90,12 +90,7 @@ case "$*" in
     left="$(cat "${MARKS}/copy-failures" 2>/dev/null || echo 0)"
     if [ "${left}" -gt 0 ] && { [ -z "${COPY_FAILS_AFTER:-}" ] || [ -e "${MARKS}/${COPY_FAILS_AFTER}" ]; }; then
       echo "$((left - 1))" > "${MARKS}/copy-failures"
-      if [ -n "${COPY_FAILS_PAST_DEADLINE:-}" ]; then
-        while [ "$(date +%s)" -lt "${TR_SECONDARY_DEADLINE}" ]; do sleep 0.2; done
-      fi
-      if [ -n "${PEER_FAILS_DURING_COPY:-}" ]; then
-        printf 'europe-west4\n' > "${TR_SECONDARY_WAVE_DIR}/abort"
-      fi
+      touch "${MARKS}/copy-failed"
       exit "${COPY_FAILS_WITH:-1}"
     fi ;;
   # tools/gate_hold.py with a still control plane: a pass stands, a failure
@@ -135,6 +130,15 @@ if os.environ.get("BLOCK_EU_AFTER_PROMOTION") and short == "eu" \\
             break
         time.sleep(0.05)
 fcntl.flock(fd, fcntl.LOCK_EX)
+# At the lock a worker's second try at a failed copy takes: the deadline passes
+# (DATE_STUB), or a peer's failure is recorded.
+event = os.environ.get("AT_THE_SECOND_TRY", "")
+if event and os.path.exists(os.path.join(marks, "copy-failed")):
+    if event == "deadline":
+        open(os.path.join(marks, "past-deadline"), "w").close()
+    else:
+        with open(os.path.join(wave, "abort"), "w") as handle:
+            handle.write("europe-west4\\n")
 '''
 
 
@@ -165,6 +169,21 @@ case "$*" in
 esac
 exit 0
 '''
+# The clock, which is past the deadline once the mark past-deadline is there.
+DATE_STUB = '''#!/bin/bash
+if [ "$*" = "+%s" ] && [ -e "${MARKS}/past-deadline" ]; then echo "$((TR_SECONDARY_DEADLINE + 1))"; exit 0; fi
+exec /bin/date "$@"
+'''
+# The wait of SETTLE seconds is over once every region is out of the balancer.
+SETTLE_STUB = '''#!/bin/bash
+''' + WAIT_FOR + '''
+if [ "$*" = "${SETTLE}" ]; then
+  wait_for "${MARKS}/out-europe-west4" && wait_for "${MARKS}/out-us-east4" || exit 9
+  echo "waited ${REGION_SHORT}" >> "${COMMAND_LOG}"
+  exit 0
+fi
+exec /bin/sleep "$@"
+'''
 
 
 class Harness:
@@ -180,6 +199,7 @@ class Harness:
             "python3": PYTHON_STUB,
             "uv": UV_STUB,
             "gcloud": GCLOUD_STUB,
+            "date": DATE_STUB,
             "curl": ("#!/bin/bash\necho '{\"checks\": [{\"target_region\": \"europe-west4\"}, "
                      "{\"target_region\": \"us-east4\"}]}'\n"),
             "flock": flock_stub(),
@@ -613,24 +633,24 @@ class WorkerTests(unittest.TestCase):
     # The balancer's settle wait ------------------------------------------
 
     def test_the_regions_of_a_wave_wait_for_the_balancer_at_the_same_time(self):
-        # Each is taken out of the balancer, and then waits with the lock
-        # free: the second is out before the first one's wait is over.
-        result = self.h.wave(EU, USE, SETTLE="5")
+        # Each is taken out of the balancer and then waits with the lock free:
+        # here a wait ends once the other region is out too, which one that
+        # waited with the lock could never see.
+        stub = self.h.bin / "sleep"
+        stub.write_text(SETTLE_STUB)
+        stub.chmod(0o755)
+        result = self.h.wave(EU, USE, SETTLE="90")
         lines = self.h.commands().splitlines()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        out = [i for i, line in enumerate(lines) if "--start-drain-region" in line]
-        drained = [i for i, line in enumerate(lines) if "--set-drain-region" in line]
-        self.assertEqual((len(out), len(drained)), (2, 2), lines)
-        self.assertLess(max(out), min(drained), lines)
-        for region in ("europe-west4", "us-east4"):
+        for region, short in (("europe-west4", "eu"), ("us-east4", "useast4")):
             # No drain is recorded before its region's wait is over.
-            waited = ((self.h.marks / f"drained-{region}").stat().st_mtime
-                      - (self.h.marks / f"out-{region}").stat().st_mtime)
-            self.assertGreaterEqual(waited, 4.9, region)
+            order = [line for line in lines if f"-drain-region {region}" in line or line == f"waited {short}"]
+            self.assertEqual([line.split(" ")[-2 if line.startswith("waited") else 4] for line in order],
+                             ["--start-drain-region", "waited", "--set-drain-region", "--clear-drain-region"], lines)
 
     def test_a_region_that_is_not_out_of_the_balancer_is_not_drained_or_rolled(self):
         for extra, status in (({"FAIL_START": "3"}, 3), ({"SETTLE": ""}, 1), ({"SETTLE": "soon"}, 1),
-                              ({"SETTLE": "-1"}, 1), ({"SETTLE": "90 0"}, 1), ({"SETTLE": "0\n0"}, 1)):
+                              ({"SETTLE": "-1"}, 1), ({"SETTLE": "0s"}, 1), ({"SETTLE": "0\n0"}, 1)):
             with self.subTest(extra=extra):
                 self.fresh()
                 wave = self.wave_dir()
@@ -638,6 +658,7 @@ class WorkerTests(unittest.TestCase):
                 log = self.h.commands()
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 self.assertIn("--start-drain-region us-east4", log)
+                self.assertEqual("did not print the seconds to wait" in result.stderr, status == 1)
                 self.assertNotIn("--set-drain-region", log)
                 self.assertNotIn("deploy-gcp-mig.sh", log)
                 self.assertIn("recover-gcp-region.sh us-east4", log)
@@ -690,21 +711,19 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.dns(), [self.RECONCILE, self.COPY] * 2)
         self.assertNotIn("deploy-gcp-mig.sh", self.h.commands())
 
-    def test_a_copy_that_fails_is_not_tried_again_once_a_peer_failed(self):
-        (self.h.marks / "copy-failures").write_text("1")
-        result = self.run_worker(self.wave_dir(), PEER_FAILS_DURING_COPY="1")
-        self.assertEqual(result.returncode, 75, result.stderr)
-        self.assertEqual(self.dns(), [self.RECONCILE, self.COPY])
-
-    def test_a_copy_that_fails_is_not_tried_again_past_the_deadline(self):
-        # Before promotion the deadline ends the roll; after it, the failed
-        # copy does, as it always did.
-        for mark, status, copies, seconds in (("drained-us-east4", 76, 1, 6), ("promoted-us-east4", 1, 4, 25)):
-            with self.subTest(mark=mark):
+    def test_a_second_try_is_made_only_if_it_may_start_when_it_has_the_lock(self):
+        # What happens while it waits for the lock. Not past the deadline: before
+        # promotion that ends the roll, and after it the failed copy does, as it
+        # always did. Not once a peer failed, unless the region is promoted.
+        for mark, event, status, copies in (("drained-us-east4", "deadline", 76, 1),
+                                            ("drained-us-east4", "peer", 75, 1),
+                                            ("promoted-us-east4", "deadline", 1, 4),
+                                            ("promoted-us-east4", "peer", 0, 5)):
+            with self.subTest(mark=mark, event=event):
                 self.fresh()
-                (self.h.marks / "copy-failures").write_text("2")
-                result = self.run_worker(None, COPY_FAILS_AFTER=mark, COPY_FAILS_PAST_DEADLINE="1",
-                                         TR_SECONDARY_DEADLINE=str(int(time.time()) + seconds))
+                (self.h.marks / "copy-failures").write_text("1")
+                result = self.run_worker(self.wave_dir(), COPY_FAILS_AFTER=mark, AT_THE_SECOND_TRY=event,
+                                         TR_SECONDARY_DEADLINE=str(int(time.time()) + 3600))
                 self.assertEqual(result.returncode, status, result.stderr + self.h.commands())
                 self.assertEqual(self.dns(), [self.RECONCILE, self.COPY] * copies)
 

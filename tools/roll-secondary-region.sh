@@ -197,12 +197,21 @@ trap "trap '' TERM INT PIPE; exit 143" TERM
 # after it can (enclave-rollout-drain-lib.sh,
 # reconcile_and_copy_backup_dns_going_on). `draining`, right after the drain:
 # there a copy that left any backup name as it was fails the roll too, before
-# the region is touched.
+# the region is touched. A second argument makes this reconcile_dns's second
+# try: the status the first one failed with, returned as it is if there may
+# be none.
 reconcile_dns_once() {
   local lock="${lock_dir}/dns-reconcile.lock"
   local mode="${1-}"
+  local failed="${2-}"
   (
     flock 9
+    if [ -n "${failed}" ]; then
+      if forward_deadline_passed || { [ "${promoted}" -eq 0 ] && peer_failed; }; then
+        exit "${failed}"
+      fi
+      echo "::warning::${region}: the copy to the backup domains failed (${failed}); reconciling and copying once more" >&2
+    fi
     QUILL_RECONCILE_APPLY=1 \
     QUILL_API_HOST=api.trustedrouter.com \
     QUILL_DNS_ZONE=trustedrouter-com \
@@ -219,16 +228,19 @@ reconcile_dns_once() {
 # pass and its copy (as it does when it withdraws the balancer), the copy
 # finds nothing of what its pass published and refuses. On 2026-12-08 that
 # rolled two healthy regions back. A second pass publishes to the record as
-# it is now. Not past the deadline, nor before promotion once a peer failed:
-# the time a roll can take after its deadline stays what it was.
+# it is now. Not past the deadline, nor before promotion once a peer failed,
+# both read with the lock held: the wait for it can be long, and the time a
+# roll can take after its deadline stays what it was.
 reconcile_dns() {
-  local status=0
+  local status=0 failed
   reconcile_dns_once "$@" || status=$?
-  if [ "${status}" -eq 0 ]; then return 0; fi
-  check_not_aborted
-  if forward_deadline_passed; then return "${status}"; fi
-  echo "::warning::${region}: the copy to the backup domains failed (${status}); reconciling and copying once more" >&2
-  reconcile_dns_once "$@"
+  if [ "${status}" -ne 0 ]; then
+    failed="${status}"
+    status=0
+    reconcile_dns_once "${1-}" "${failed}" || status=$?
+    if [ "${status}" -ne 0 ]; then check_not_aborted; fi
+  fi
+  return "${status}"
 }
 
 # In a wave, ahead of `update_drain set`: takes the region out of the balancer
