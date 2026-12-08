@@ -36,6 +36,10 @@ func TestGoogleDecisionWireAndMeter(t *testing.T) {
 		if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Model != "gemini-decision-1" || payload.Input != "charged twice" || payload.Questions["refund"].Type != "noul" {
 			t.Fatal("wrong Decisions wire body")
 		}
+		var rubric map[string]string
+		if json.Unmarshal(payload.Questions["refund"].Criteria, &rubric) != nil || len(rubric) != 1 || rubric["true_description"] != "asks for money back" {
+			t.Fatal("wrong boolean rubric on Google's native endpoint")
+		}
 		return &http.Response{StatusCode: status, Header: http.Header{"Location": []string{"https://other.invalid"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	m := &multiClient{googleAIStudio: studio}
