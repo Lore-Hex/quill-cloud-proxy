@@ -305,9 +305,13 @@ if [ -z "$CERT_ARN" ] || [ "$CERT_ARN" = "None" ]; then
     say "  requesting ACM cert..."
     SAN_ARGS=()
     for d in "${DOMAINS[@]:1}"; do SAN_ARGS+=("$d"); done
+    # P-384 ECDSA, matching the enclave leaves and Let's Encrypt's ECDSA chain.
+    # Only a new request takes it: an existing cert found above is reused
+    # as-is, so moving one means request, validate, swap the listener, delete.
     CERT_ARN=$(aws_q acm request-certificate \
       --domain-name "${DOMAINS[0]}" \
       --subject-alternative-names "${SAN_ARGS[@]}" \
+      --key-algorithm EC_secp384r1 \
       --validation-method DNS \
       --query CertificateArn --output text | head -1)
     say "  cert ARN: $CERT_ARN"
