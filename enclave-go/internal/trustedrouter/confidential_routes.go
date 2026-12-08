@@ -38,3 +38,28 @@ var confidentialRoutes = map[[3]string]bool{
 	{"tinfoil", "thinkingmachines/inkling-2-small", "inkling-2-small"}:                                false,
 	{"tinfoil", "z-ai/glm-5.3", "glm-5-3"}:                                                            true,
 }
+
+// ConfidentialAuctionRoute returns the unique compiled confidential upstream
+// model for the exact (provider, model) pair, or ok=false when no row or more
+// than one row matches.
+func ConfidentialAuctionRoute(provider, model string) (upstreamModel string, ok bool) {
+	return confidentialAuctionRouteIn(confidentialRoutes, provider, model)
+}
+
+func confidentialAuctionRouteIn(routes map[[3]string]bool, provider, model string) (string, bool) {
+	if provider == "" || model == "" {
+		return "", false
+	}
+	var upstream string
+	found := false
+	for route := range routes {
+		if route[0] == provider && route[1] == model {
+			if found {
+				return "", false
+			}
+			upstream = route[2]
+			found = true
+		}
+	}
+	return upstream, found
+}

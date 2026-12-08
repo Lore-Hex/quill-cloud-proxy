@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	_ "golang.org/x/image/webp"
 )
@@ -243,6 +244,11 @@ func loadImageBytes(ctx context.Context, raw string) (string, []byte, error) {
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return "", nil, markImageInputError(fmt.Errorf("llm/image: unsupported image URL scheme"))
+	}
+	if trustedrouter.HasAuctionGrant(ctx) {
+		// A granted item makes one outbound request, to its provider. The
+		// gateway fetches nothing else on its behalf, on any cloud.
+		return "", nil, markImageInputError(fmt.Errorf("llm/image: a granted request cannot name a remote image"))
 	}
 	mediaType, data, err := fetchHTTPImage(ctx, u.String())
 	return mediaType, data, markImageInputError(err)

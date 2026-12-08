@@ -258,6 +258,18 @@ func invokeProviderStream(
 			redactedCtx, redactError := upstreamerror.WithCredentialRedaction(attemptCtx, option.ProviderAPIKey)
 			authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
 			err = redactError(br.InvokeStreaming(redactedCtx, req, anthropicReq, candidateWriter, option))
+			if authorization.AuctionGranted() {
+				// ctx and not attemptCtx: the wait for the first output ends
+				// attemptCtx alone, and a provider that sent nothing in that
+				// time has failed. Only the end of the invocation as a whole
+				// is a cancellation. Whether the gateway's own end refused a
+				// write is read from the writer, since an adapter may reword
+				// the error it got.
+				cancelled, refused := ctx.Err() != nil, candidateWriter.WriteRefused()
+				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused); counted {
+					authorization.RecordAuctionProviderAttempt(attempt)
+				}
+			}
 			phases.InvokeComplete(candidateWriter.invocation)
 			if candidateWriter.shadow != nil {
 				candidateWriter.shadow.ProviderEnd(err == nil)
@@ -894,6 +906,7 @@ type routeSelectingWriter struct {
 	tracker     *selectedRouteTracker
 	option      llm.InvokeOptions
 	bytes       int
+	refused     bool
 	committed   bool
 	opened      bool
 	onFirstByte func()
@@ -964,6 +977,9 @@ func (w *routeSelectingWriter) Write(p []byte) (int, error) {
 	}
 	n, err := w.w.Write(p)
 	w.bytes += n
+	if err != nil {
+		w.refused = true
+	}
 	return n, err
 }
 
@@ -976,6 +992,12 @@ func (w *routeSelectingWriter) BytesWritten() int {
 		return 0
 	}
 	return w.bytes
+}
+
+// WriteRefused reports whether the gateway's own end of the stream refused
+// a write of the provider's output: the reader had been closed.
+func (w *routeSelectingWriter) WriteRefused() bool {
+	return w != nil && w.refused
 }
 
 // retryableInvokeError reports whether a failed provider attempt should fall
@@ -1013,6 +1035,23 @@ func writeStreamingProviderError(w io.Writer, routeType, requestID, model string
 // A known settlement/refund outcome belongs before the failure sentinel too.
 // The caller supplies it only for a negotiated authorization.
 func writeStreamingProviderErrorWithSettlement(w io.Writer, routeType, requestID, model string, err error, hideDetails bool, settlement *trustedrouter.SettleResult) error {
+	return writeStreamingProviderErrorAs(w, routeType, requestID, model, err, &trustedrouter.Authorization{HidePublicMetadata: hideDetails}, settlement)
+}
+
+// streamErrorVisibility is the authorization a stream's terminal error is
+// written under. An ordinary request keeps the bare visibility flag it has
+// always had here. A granted item's error is written under its own
+// authorization, so a provider the grant hides stays hidden in a stream too.
+func streamErrorVisibility(authorization *trustedrouter.Authorization) *trustedrouter.Authorization {
+	if authorization.AuctionGranted() {
+		return authorization
+	}
+	return &trustedrouter.Authorization{HidePublicMetadata: hidesUpstreamIdentity(authorization)}
+}
+
+// writeStreamingProviderErrorAs writes a stream's terminal error with the
+// visibility of the given authorization.
+func writeStreamingProviderErrorAs(w io.Writer, routeType, requestID, model string, err error, visibility *trustedrouter.Authorization, settlement *trustedrouter.SettleResult) error {
 	if settlement != nil && (routeType == "responses" || routeType == "chat.completions") {
 		metadata := map[string]any{}
 		if settlement.HasCost() {
@@ -1040,7 +1079,7 @@ func writeStreamingProviderErrorWithSettlement(w io.Writer, routeType, requestID
 			}
 		}
 	}
-	_, errBody := providerErrorBody(err, &trustedrouter.Authorization{HidePublicMetadata: hideDetails})
+	_, errBody := providerErrorBody(err, visibility)
 	if routeType == "messages" {
 		if errBody["type"] == "provider_error" {
 			errBody["type"] = "api_error"

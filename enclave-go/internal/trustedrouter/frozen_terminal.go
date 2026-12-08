@@ -38,6 +38,9 @@ func (c *Client) FreezeSettle(ctx context.Context, auth *Authorization, usage Us
 	if auth == nil {
 		return nil, fmt.Errorf("trustedrouter: nil authorization")
 	}
+	if auth.auctionRun != nil {
+		return nil, errAuctionGrantNoControlPlane
+	}
 	if c == nil {
 		return nil, errNilClient
 	}
@@ -68,6 +71,9 @@ func (c *Client) FreezeRefund(
 ) (*FrozenTerminal, error) {
 	if auth == nil {
 		return nil, nil
+	}
+	if auth.auctionRun != nil {
+		return nil, errAuctionGrantNoControlPlane
 	}
 	if c == nil {
 		return nil, errNilClient
