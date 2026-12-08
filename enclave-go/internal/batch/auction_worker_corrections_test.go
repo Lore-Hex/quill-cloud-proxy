@@ -1389,6 +1389,9 @@ func TestAuctionWorkerC4NonBlockingTickAndPool(t *testing.T) {
 		})
 		b1 := h.createPoolBatch(t, singleReqBody())
 		b2 := h.createPoolBatch(t, singleReqBody())
+		if b1.Pool.OrderID > b2.Pool.OrderID {
+			b1, b2 = b2, b1
+		}
 
 		b1Started := make(chan struct{})
 		releaseB1 := make(chan struct{})
@@ -1398,11 +1401,11 @@ func TestAuctionWorkerC4NonBlockingTickAndPool(t *testing.T) {
 			{OrderID: b1.Pool.OrderID, BatchID: b1.ID},
 			{OrderID: b2.Pool.OrderID, BatchID: b2.ID},
 		}
-		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		h.grants.readyFn = func(ctx context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 			readyMu.Lock()
 			out := append([]trustedrouter.AuctionReadyOrder(nil), readyOrders...)
 			readyMu.Unlock()
-			return &trustedrouter.AuctionOrdersReadyResult{Orders: out}, nil
+			return readyListForTest(out)(ctx, req)
 		}
 		var claimedMu sync.Mutex
 		claimed := map[string]bool{}

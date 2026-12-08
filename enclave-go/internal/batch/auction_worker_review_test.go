@@ -1455,12 +1455,13 @@ func TestAuctionWorkerReadyOrdersGoOnWhereThePassStopped(t *testing.T) {
 		a.ScanInterval = 24 * time.Hour
 	})
 	one, two := h.createPoolBatch(t, validPoolCreateBody()), h.createPoolBatch(t, validPoolCreateBody())
-	h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-		return &trustedrouter.AuctionOrdersReadyResult{Orders: []trustedrouter.AuctionReadyOrder{
-			{OrderID: one.Pool.OrderID, BatchID: one.ID},
-			{OrderID: two.Pool.OrderID, BatchID: two.ID},
-		}}, nil
+	if one.Pool.OrderID > two.Pool.OrderID {
+		one, two = two, one
 	}
+	h.grants.readyFn = readyListForTest([]trustedrouter.AuctionReadyOrder{
+		{OrderID: one.Pool.OrderID, BatchID: one.ID},
+		{OrderID: two.Pool.OrderID, BatchID: two.ID},
+	})
 	claim, started, letGo := blockingClaims()
 	h.grants.claimFn = claim
 

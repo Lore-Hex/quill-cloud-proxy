@@ -2528,7 +2528,9 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 
 	t.Run("orders_ready_follows_pagination_until_short_page", func(t *testing.T) {
 		t.Parallel()
-		h := newWorkerHarness(t)
+		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.JobWorkers = auctionReadyLimit + 1
+		})
 		h.grants.readyFn = func(_ context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 			if req.Limit != 500 {
 				t.Errorf("limit = %d, want 500", req.Limit)

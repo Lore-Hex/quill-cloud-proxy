@@ -18,7 +18,7 @@ import (
 
 const (
 	auctionReadyLimit      = 500
-	auctionReadyMaxPages   = 20
+	auctionReadyTimeLimit  = 10 * time.Second
 	auctionClaimLimit      = 100
 	auctionClaimMaxRounds  = 500
 	auctionUnknownBatchTTL = 5 * time.Minute
@@ -38,12 +38,13 @@ type auctionWorkerState struct {
 	quietReason   string
 	lastScan      time.Time
 	scanPageToken string
-	// Where the last scan stopped inside its page, and where the last pass
-	// over the ready orders stopped. The next one goes on from there, so
-	// that entries which are due again every time cannot keep the entries
-	// after them from ever being reached.
+	// Where the last scan stopped inside its page, and the order id where
+	// the last pass over the ready orders stopped (empty = the head of the
+	// list). The next one goes on from there, so that entries which are due
+	// again every time cannot keep the entries after them from ever being
+	// reached.
 	scanAfterName   string
-	readyAfterBatch string
+	readyAfterOrder string
 
 	// Bounded per-batch goroutine pool shared across ticks and scans.
 	maxWorkers int
@@ -440,64 +441,82 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 	if s.auction == nil || s.auctionWorker == nil {
 		return defaultAuctionQuietPollInterval
 	}
-	orders, err := s.listAuctionReadyOrders(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.enterAuctionQuiet(err)
+	tickStart := s.now()
+	startPlace := s.auctionWorker.readyAfterOrder
+	after := startPlace
+	wrapped := false
+
+	for page := 0; ; page++ {
+		if page > 0 && (ctx.Err() != nil || s.auctionWorker.isPoolFull() || s.now().Sub(tickStart) >= auctionReadyTimeLimit) {
+			return s.auction.LivePollInterval
 		}
-		return s.auction.QuietPollInterval
-	}
-	s.enterAuctionLive()
-	// A scan that is due goes before the ready pass of its tick, and its
-	// interval counts as used only when the scan could look at storage.
-	// Otherwise ready orders, which are handed out on every tick, could take
-	// every free worker each time a scan is due, and the work only the scan
-	// finds (registrations left unfinished, deadlines, jobs to take up
-	// again) would never start. In the other ticks the ready pass has the
-	// free workers to itself.
-	now := s.now()
-	if s.auctionWorker.lastScan.IsZero() || now.Sub(s.auctionWorker.lastScan) >= s.auction.ScanInterval {
-		if s.runAuctionScan(ctx) {
-			s.auctionWorker.lastScan = now
+		orders, err := s.listAuctionReadyOrders(ctx, after)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.enterAuctionQuiet(err)
+			}
+			return s.auction.QuietPollInterval
 		}
+		if page == 0 {
+			s.enterAuctionLive()
+			// A scan that is due goes before the ready pass of its tick, and its
+			// interval counts as used only when the scan could look at storage.
+			// Otherwise ready orders, which are handed out on every tick, could take
+			// every free worker each time a scan is due, and the work only the scan
+			// finds (registrations left unfinished, deadlines, jobs to take up
+			// again) would never start. In the other ticks the ready pass has the
+			// free workers to itself.
+			now := s.now()
+			if s.auctionWorker.lastScan.IsZero() || now.Sub(s.auctionWorker.lastScan) >= s.auction.ScanInterval {
+				if s.runAuctionScan(ctx) {
+					s.auctionWorker.lastScan = now
+				}
+			}
+			if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
+				return s.auction.LivePollInterval
+			}
+		}
+		if len(orders) > 0 {
+			last := orders[len(orders)-1].OrderID
+			if last == "" || last <= after {
+				s.auctionWorker.readyAfterOrder = ""
+				return s.auction.LivePollInterval
+			}
+		}
+		stopBefore := ""
+		if wrapped {
+			stopBefore = startPlace
+		}
+		if !s.runAuctionReadyOrders(ctx, orders, stopBefore) {
+			return s.auction.LivePollInterval
+		}
+		if len(orders) < auctionReadyLimit {
+			s.auctionWorker.readyAfterOrder = ""
+			if startPlace == "" || wrapped {
+				return s.auction.LivePollInterval
+			}
+			wrapped = true
+			after = ""
+			continue
+		}
+		last := orders[len(orders)-1].OrderID
+		s.auctionWorker.readyAfterOrder = last
+		after = last
 	}
-	if ctx.Err() == nil {
-		s.runAuctionReadyOrders(ctx, orders)
-	}
-	return s.auction.LivePollInterval
 }
 
-func (s *Service) listAuctionReadyOrders(ctx context.Context) ([]trustedrouter.AuctionReadyOrder, error) {
-	var all []trustedrouter.AuctionReadyOrder
-	// Every poll reads from the head of the list, at most
-	// auctionReadyMaxPages pages of it: the first 10,000 ready orders. An
-	// order beyond them is not started until those before it leave the list.
-	// A poll does not go on where the last one's pages ran out: the pass over
-	// the orders keeps its own place, and two lists that take turns would
-	// each put it back to the start.
-	afterOrderID := ""
-	for range auctionReadyMaxPages {
-		res, err := s.auction.Grants.AuctionOrdersReady(ctx, trustedrouter.AuctionOrdersReadyRequest{
-			Limit:        auctionReadyLimit,
-			AfterOrderID: afterOrderID,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if res == nil || len(res.Orders) == 0 {
-			return all, nil
-		}
-		all = append(all, res.Orders...)
-		if len(res.Orders) < auctionReadyLimit {
-			return all, nil
-		}
-		nextAfter := res.Orders[len(res.Orders)-1].OrderID
-		if nextAfter == "" || nextAfter == afterOrderID {
-			return all, nil
-		}
-		afterOrderID = nextAfter
+func (s *Service) listAuctionReadyOrders(ctx context.Context, afterOrderID string) ([]trustedrouter.AuctionReadyOrder, error) {
+	res, err := s.auction.Grants.AuctionOrdersReady(ctx, trustedrouter.AuctionOrdersReadyRequest{
+		Limit:        auctionReadyLimit,
+		AfterOrderID: afterOrderID,
+	})
+	if err != nil {
+		return nil, err
 	}
-	return all, nil
+	if res == nil {
+		return nil, nil
+	}
+	return res.Orders, nil
 }
 
 func classifyAuctionReadyError(err error) (string, int) {
@@ -538,30 +557,24 @@ func (s *Service) enterAuctionLive() {
 	s.logf("batch.auction_live")
 }
 
-func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrouter.AuctionReadyOrder) {
+// runAuctionReadyOrders starts the ready orders of one page in order and
+// reports whether the pass should go on past this page. When stopBefore is
+// non-empty (the pass wrapped around from the head), reaching an order id
+// that is not below stopBefore ends the pass and puts the kept place back
+// to the head.
+func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrouter.AuctionReadyOrder, stopBefore string) bool {
 	if len(orders) == 0 {
-		return
+		return true
 	}
 	seen := make(map[string]struct{}, len(orders))
 	now := s.now()
-	// The pass starts after the entry the last pass dealt with last and
-	// wraps around. While every worker is busy that is where the last pass
-	// stopped, so an order that is listed first and fails every time cannot
-	// take the free worker on every tick; a pass that reached every entry
-	// ended at the last one, and the next pass starts at the head again.
-	start := 0
-	if after := s.auctionWorker.readyAfterBatch; after != "" {
-		for i, entry := range orders {
-			if entry.BatchID == after {
-				start = i + 1
-				break
-			}
+	for _, entry := range orders {
+		if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
+			return false
 		}
-	}
-	for n := range orders {
-		entry := orders[(start+n)%len(orders)]
-		if ctx.Err() != nil {
-			return
+		if stopBefore != "" && entry.OrderID >= stopBefore {
+			s.auctionWorker.readyAfterOrder = ""
+			return false
 		}
 		if !validAuctionBatchID(entry.BatchID) || entry.OrderID != auctionOrderIDForBatch(entry.BatchID) {
 			continue
@@ -571,6 +584,7 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 		}
 		seen[entry.BatchID] = struct{}{}
 		if s.auctionWorker.isUnknownBatch(entry.BatchID, now) {
+			s.auctionWorker.readyAfterOrder = entry.OrderID
 			continue
 		}
 		order := entry
@@ -578,10 +592,11 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 			s.processAuctionReadyOrder(runCtx, order)
 		})
 		if status == auctionStartPoolFull || status == auctionStartContextDone {
-			return
+			return false
 		}
-		s.auctionWorker.readyAfterBatch = order.BatchID
+		s.auctionWorker.readyAfterOrder = order.OrderID
 	}
+	return true
 }
 
 func (s *Service) claimAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) (*auctionJobLease, bool, error) {

@@ -333,64 +333,99 @@ func TestAuctionWorkerAScanThatCouldNotStartIsDueAgainAtTheNextTick(t *testing.T
 	}
 }
 
-// Every poll reads the ready list from its head and at most
-// auctionReadyMaxPages pages of it, whatever the poll before it read.
-func TestAuctionWorkerReadsTheReadyListFromItsHeadOnEveryPoll(t *testing.T) {
+// A tick reads the ready list page by page to its end (past 10,000 orders),
+// returns to the head once the end is reached, and on an error enters quiet
+// while keeping its place.
+func TestAuctionWorkerReadsTheReadyListToItsEnd(t *testing.T) {
 	t.Parallel()
-	h := newWorkerHarness(t)
-	perPoll := auctionReadyLimit * auctionReadyMaxPages
-	if perPoll != 10_000 {
-		t.Fatalf("a poll reads at most %d orders; the design text says 10,000", perPoll)
+	h := newWorkerHarness(t, func(o *Options, a *AuctionOptions) {
+		o.JobWorkers = auctionReadyLimit + 1
+		a.ScanInterval = 24 * time.Hour
+	})
+	h.service.auctionWorker.lastScan = h.clock.Now()
+	var seenMu sync.Mutex
+	seen := map[string]struct{}{}
+	h.service.store = &recordingActiveReadStore{
+		ObjectStore: h.service.store,
+		onGet: func(name string) {
+			seenMu.Lock()
+			seen[name] = struct{}{}
+			seenMu.Unlock()
+		},
 	}
-	orders := readyOrdersForTest(perPoll + 1)
+	const totalOrders = 10_001
+	orders := readyOrdersForTest(totalOrders)
 	var after []string
 	fail := false
 	list := readyListForTest(orders)
 	h.grants.readyFn = func(ctx context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		if req.AfterOrderID != "" {
+			h.service.waitAuctionWorkerIdle()
+		}
 		after = append(after, req.AfterOrderID)
 		if fail {
 			return nil, errors.New("connection reset")
 		}
 		return list(ctx, req)
 	}
+	pages := (totalOrders + auctionReadyLimit - 1) / auctionReadyLimit
 	var wantAfter []string
-	for page := range auctionReadyMaxPages {
+	for page := range pages {
 		last := ""
 		if page > 0 {
 			last = orders[page*auctionReadyLimit-1].OrderID
 		}
 		wantAfter = append(wantAfter, last)
 	}
-	for poll := range 3 {
+	for tick := range 2 {
 		after = nil
-		got, err := h.service.listAuctionReadyOrders(t.Context())
-		if err != nil || !slices.Equal(got, orders[:perPoll]) {
-			t.Fatalf("poll %d: %d orders, err %v, want the first %d", poll, len(got), err, perPoll)
+		clear(seen)
+		if wait := runAuctionTickAndWait(t.Context(), h.service); wait != h.service.auction.LivePollInterval {
+			t.Fatalf("tick %d: wait = %v, want live interval", tick, wait)
+		}
+		if len(seen) != totalOrders {
+			t.Fatalf("tick %d: reached %d orders, want %d", tick, len(seen), totalOrders)
 		}
 		if !slices.Equal(after, wantAfter) {
-			t.Fatalf("poll %d asked after %q, want %q", poll, after, wantAfter)
+			t.Fatalf("tick %d asked after %q, want %q", tick, after, wantAfter)
 		}
 	}
 	fail = true
-	if _, err := h.service.listAuctionReadyOrders(t.Context()); err == nil {
-		t.Fatal("control: the failing poll returned no error")
+	if wait := runAuctionTickAndWait(t.Context(), h.service); wait != h.service.auction.QuietPollInterval {
+		t.Fatalf("control: the failing tick returned wait %v, want quiet interval", wait)
 	}
 	fail, after = false, nil
-	if _, err := h.service.listAuctionReadyOrders(t.Context()); err != nil || !slices.Equal(after, wantAfter) {
-		t.Fatalf("the poll after a failed one: err %v, asked after %q, want %q", err, after, wantAfter)
+	if wait := runAuctionTickAndWait(t.Context(), h.service); wait != h.service.auction.LivePollInterval || !slices.Equal(after, wantAfter) {
+		t.Fatalf("the tick after a failed one: wait %v, asked after %q, want %q", wait, after, wantAfter)
 	}
 }
 
-// With one worker and more ready orders than a poll reads, the orders of the
-// list's head still take turns: the second one is not kept from starting by
-// the place the last pass stopped at.
+// recordingActiveReadStore records each active job read and fails it so
+// the worker goroutine exits promptly without caching the batch as unknown.
+type recordingActiveReadStore struct {
+	ObjectStore
+	onGet func(name string)
+}
+
+func (s *recordingActiveReadStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if strings.HasPrefix(name, auctionActivePrefix) {
+		if s.onGet != nil {
+			s.onGet(name)
+		}
+		return StoredObject{}, errors.New("temporary read failure")
+	}
+	return s.ObjectStore.Get(ctx, name)
+}
+
+// With one worker and a long ready list, the orders take turns across ticks
+// without starting from the head each time.
 func TestAuctionReadyOrdersTakeTurnsWhenTheListIsLongerThanAPoll(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, func(o *Options, a *AuctionOptions) { o.JobWorkers = 1; a.ScanInterval = 24 * time.Hour })
 	st := &blockingActiveReadStore{ObjectStore: h.service.store, started: make(chan string, 1), release: make(chan struct{})}
 	h.service.store = st
 	h.service.auctionWorker.lastScan = h.clock.Now()
-	orders := readyOrdersForTest(auctionReadyLimit*auctionReadyMaxPages + 1)
+	orders := readyOrdersForTest(10_001)
 	h.grants.readyFn = readyListForTest(orders)
 	var started, want []string
 	for i := range 8 {
@@ -408,6 +443,9 @@ func TestAuctionReadyOrdersTakeTurnsWhenTheListIsLongerThanAPoll(t *testing.T) {
 	}
 	if !slices.Equal(started, want) {
 		t.Fatalf("jobs started = %q, want %q", started, want)
+	}
+	if got := len(h.grants.readyReqs); got != 8 {
+		t.Fatalf("orders/ready calls = %d, want 8 (one per tick)", got)
 	}
 }
 
