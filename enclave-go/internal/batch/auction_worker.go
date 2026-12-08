@@ -2697,10 +2697,11 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 }
 
 // auctionJobDeadlineDue reports whether a registered job should start its
-// deadline pass at now. Instant batches are due right away regardless of
-// ExpiresAt; other batches wait until ExpiresAt.
+// deadline pass at now. Instant batches are due right away unless they fell
+// back to ordinary handling because the order was still open before ExpiresAt;
+// other batches and fallen-back instant batches wait until ExpiresAt.
 func auctionJobDeadlineDue(aj auctionJob, now time.Time) bool {
-	return aj.Instant || now.Unix() >= aj.ExpiresAt
+	return (aj.Instant && !aj.InstantFallback) || now.Unix() >= aj.ExpiresAt
 }
 
 // auctionJobNeedsResume reports whether a registered job has work of its own
@@ -3014,6 +3015,12 @@ func (s *Service) endAuctionGrants(
 	}
 	switch statusRes.Status {
 	case "pending_new", "new", "partially_filled":
+		if aj.Instant && !aj.InstantFallback && s.now().Unix() < aj.ExpiresAt {
+			if retry, fallbackErr := s.recordInstantAuctionFallback(leaseCtx, cancelLease, lease, aj, statusRes); fallbackErr != nil {
+				return "", retry, fallbackErr
+			}
+			return "", false, errAuctionDeadlineWait
+		}
 		s.logAuctionDeadlineWait(aj, statusRes, "order_open")
 		return "", true, errAuctionDeadlineWait
 	case "expired", "canceled", "filled", "rejected":
@@ -3053,11 +3060,40 @@ func (s *Service) endAuctionGrants(
 			return "", true, err
 		}
 		if reason := auctionDeadlineWaitReason(statusRes); reason != "" {
+			if reason == "order_open" && aj.Instant && !aj.InstantFallback && s.now().Unix() < aj.ExpiresAt {
+				if retry, fallbackErr := s.recordInstantAuctionFallback(leaseCtx, cancelLease, lease, aj, statusRes); fallbackErr != nil {
+					return "", retry, fallbackErr
+				}
+				return "", false, errAuctionDeadlineWait
+			}
 			s.logAuctionDeadlineWait(aj, statusRes, reason)
 			return "", true, errAuctionDeadlineWait
 		}
 	}
 	return statusRes.Status, false, nil
+}
+
+// recordInstantAuctionFallback records on the stored job that an instant
+// batch's order was still open before ExpiresAt so ready ticks and scans treat
+// it as an ordinary 60-second batch from then on.
+func (s *Service) recordInstantAuctionFallback(
+	leaseCtx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
+	aj auctionJob,
+	statusRes *trustedrouter.AuctionOrderStatusResult,
+) (bool, error) {
+	if err := lease.update(leaseCtx, func(meta *auctionJob) {
+		meta.InstantFallback = true
+	}); err != nil {
+		if errors.Is(err, errLeaseLost) {
+			cancelLease()
+			return false, err
+		}
+		return true, err
+	}
+	s.logAuctionDeadlineWait(aj, statusRes, "order_open")
+	return false, nil
 }
 
 // giveUpAuctionBatch ends a batch that has stayed open for at least

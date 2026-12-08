@@ -3534,9 +3534,11 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		})
 	}
 
-	// (e) Still open at the first pass: pass waits, retries after RetryDelay
-	// (still before ExpiresAt), and finishes once the order has ended.
-	t.Run("still_open_waits_and_retries_after_retry_delay", func(t *testing.T) {
+	// (e) Still open at the first pass before ExpiresAt: records fallback to
+	// ordinary 60s handling and lets the job go cleanly (NextAttemptAt == 0);
+	// scans before ExpiresAt leave it alone; at ExpiresAt, if the order is
+	// still open, it waits with RetryDelay and finishes once the order ends.
+	t.Run("still_open_falls_back_before_expires_at_and_retries_past_expires_at", func(t *testing.T) {
 		t.Parallel()
 		h := newWorkerHarness(t)
 		startParkedAuctionWorker(t, h)
@@ -3575,10 +3577,11 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 2))
 		h.service.waitAuctionWorkerIdle()
 
-		// First pass saw "new", logged order_open, released with RetryDelay, ran nothing.
-		if len(h.orders.statusReqs) != 1 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
-			t.Fatalf("after first pass: status=%d grant=%d spot=%d, want 1/0/0",
-				len(h.orders.statusReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+		// First pass saw "new" before ExpiresAt: recorded fallback, logged order_open,
+		// released cleanly (NextAttemptAt == 0), claimed and ran nothing.
+		if len(h.orders.statusReqs) != 1 || len(h.grants.claimReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+			t.Fatalf("after first pass: status=%d claims=%d grant=%d spot=%d, want 1/0/0/0",
+				len(h.orders.statusReqs), len(h.grants.claimReqs), len(h.grantExec.calls), len(h.ordExec.calls))
 		}
 		if got := countLogLines(h, "batch.auction_deadline_waiting "); got != 1 {
 			t.Fatalf("deadline waiting logs = %d, want 1: %v", got, h.logLines())
@@ -3592,26 +3595,34 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		if !foundOpenReason {
 			t.Fatalf("missing order_open waiting log: %v", h.logLines())
 		}
-		waitingJob := readActiveAuctionJob(t, h, created.ID)
-		if waitingJob.NextAttemptAt != h.clock.Now().Add(defaultAuctionRetryDelay).Unix() {
-			t.Fatalf("NextAttemptAt = %d, want %d", waitingJob.NextAttemptAt, h.clock.Now().Add(defaultAuctionRetryDelay).Unix())
+		fallenBackJob := readActiveAuctionJob(t, h, created.ID)
+		if !fallenBackJob.Instant || !fallenBackJob.InstantFallback || fallenBackJob.NextAttemptAt != 0 || fallenBackJob.LeaseOwner != "" {
+			t.Fatalf("fallen-back job = %#v, want Instant=true InstantFallback=true NextAttemptAt=0 LeaseOwner=''", fallenBackJob)
 		}
 
-		// Before RetryDelay elapses, scan must not call orders/status again.
-		h.clock.Advance(10 * time.Second)
+		// Before ExpiresAt, scans leave the fallen-back job alone (ordinary 60s handling).
+		h.clock.Advance(30 * time.Second)
 		h.service.runAuctionScan(t.Context())
 		h.service.waitAuctionWorkerIdle()
 		if len(h.orders.statusReqs) != 1 {
-			t.Fatalf("status calls before retry delay = %d, want 1", len(h.orders.statusReqs))
+			t.Fatalf("status calls before ExpiresAt = %d, want 1", len(h.orders.statusReqs))
 		}
 
-		// Once RetryDelay elapses (still 30s before ExpiresAt) and the order ended,
-		// the next scan finishes the batch.
-		orderEnded.Store(true)
-		h.clock.Advance(20 * time.Second)
-		if h.clock.Now().Unix() >= waitingJob.ExpiresAt {
-			t.Fatalf("test setup error: clock %d reached ExpiresAt %d", h.clock.Now().Unix(), waitingJob.ExpiresAt)
+		// At ExpiresAt, if the order is still open, the deadline pass waits with RetryDelay.
+		h.clock.Advance(30 * time.Second)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if len(h.orders.statusReqs) != 2 {
+			t.Fatalf("status calls at ExpiresAt = %d, want 2", len(h.orders.statusReqs))
 		}
+		waitingJob := readActiveAuctionJob(t, h, created.ID)
+		if waitingJob.NextAttemptAt != h.clock.Now().Add(defaultAuctionRetryDelay).Unix() {
+			t.Fatalf("NextAttemptAt past ExpiresAt = %d, want %d", waitingJob.NextAttemptAt, h.clock.Now().Add(defaultAuctionRetryDelay).Unix())
+		}
+
+		// Once RetryDelay elapses and the order ended, the next scan finishes the batch.
+		orderEnded.Store(true)
+		h.clock.Advance(defaultAuctionRetryDelay)
 		h.service.runAuctionScan(t.Context())
 		h.service.waitAuctionWorkerIdle()
 
@@ -3619,7 +3630,7 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 			t.Fatalf("spot calls after retry = %d, want 2", len(h.ordExec.calls))
 		}
 		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
-		if getErr != nil || got.Status != StatusCompleted || got.RequestCounts.Completed != 2 {
+		if getErr != nil || got.Status != StatusCompleted || got.RequestCounts.Completed != 2 || got.CompletionWindow != "instant" {
 			t.Fatalf("GET after retry = (%#v, %#v)", got, getErr)
 		}
 	})
@@ -3976,12 +3987,12 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		}
 	})
 
-	// (h) Baseline behavior pinned as far as this version's code shares that path:
-	// an instant job stored by this version decodes cleanly when the unknown
-	// "instant" field is ignored (as baseline 88a138f's json.Unmarshal does),
-	// and runs to completion as a 60-second batch; a terminal instant job stored
-	// by this version also decodes and serves cleanly without "instant".
-	t.Run("baseline_ignores_instant_and_runs_as_60s_batch", func(t *testing.T) {
+	// (h) Stored-shape compatibility on this version's shared code: stripping
+	// "instant" from an active or terminal instant job stored by this version
+	// yields a valid 60-second job that decodes cleanly, waits for ExpiresAt,
+	// and serves GET cleanly. (Earlier image behaviour itself is documented in
+	// docs/design/batch-api.md from the earlier image's source.)
+	t.Run("stripped_instant_job_decodes_and_runs_as_60s_batch", func(t *testing.T) {
 		t.Parallel()
 		h := newWorkerHarness(t)
 		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {

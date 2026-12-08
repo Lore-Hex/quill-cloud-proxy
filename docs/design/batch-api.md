@@ -300,7 +300,18 @@ If it lands now, or is refused and the stored job reads `registered_2` or
 created. Only when neither comes back is the outcome unknown, and the `503`
 then names the batch's id, so that the buyer can look it up. For a caller
 that has gone nothing is confirmed, because no one would get the id: the
-order is canceled.
+order is canceled. For an instant batch (and for a non-instant batch whose
+register answer was `filled`), canceling does not stop an order that has
+already ended. After `orders/cancel`, creation makes one bounded attempt,
+apart from the request's context, to read the active job and end it with
+status `expired`, zero completed, `usage: null`, and error code
+`create_unanswered`, conditional on its generation. Nothing is claimed or
+run, and any grants on offer are left to lapse. If the job is absent, still
+`registering`, already terminal, or held by a worker's lease (or a worker
+takes it before the conditional write), creation leaves it alone. If storage
+cannot be reached for that read or write, creation logs
+`batch.auction_instant_abandon_failed` and returns `503`; the stored job may
+then still run.
 
 ### Statuses and reads
 
@@ -373,48 +384,106 @@ For an instant batch, `orders/register` carries `"instant": true` and
 `lifetime_seconds` `60`. For every non-instant batch the `instant` key is
 omitted, so the request body is byte-for-byte unchanged.
 
-The control plane matches an instant order during `orders/register` against
-offers with free capacity and ends any unmatched part at once. The response
-keeps the same fields as today, and its `status` may be `"filled"` or
-`"expired"` as well as the existing statuses. For an instant batch, `"filled"`
-and `"expired"` (whether returned directly or through `pending_new` status
-polling) mean the order is registered and the gateway proceeds. For a
-non-instant batch, status handling is unchanged: `"new"`, `"partially_filled"`,
-and `"filled"` are accepted, `"rejected"` is refused with `402`, and `"expired"`
-remains an unknown outcome.
+Every `orders/register` answer carries `workspace_id` and `expires_at`,
+whatever the status. For an instant order whose solo round ran,
+`orders/register` answers status `"expired"` every time: when nothing matched,
+when part matched, and when the whole order matched. The matched part is in
+grants on offer, so `"expired"` with grants on offer is the normal case. Work
+under a grant that comes back undelivered is closed by the control plane and
+never reopens the order, so `orders/status` keeps saying `"expired"`. The
+gateway still accepts `"filled"` as well. When the operator has paused
+matching, an instant order ends at once unmatched: `"expired"`, with no
+grants. Only when the solo round could not run (the book is not verified, a
+lock wait timed out, or the hold is still pending) does the order stay open
+(`"new"`, `"partially_filled"`, or `"pending_new"`). It then lives as an
+ordinary 60-second order: the minute's rounds may match it, and it ends at its
+deadline.
 
-#### Stored form and rollout behaviour
+For an instant batch, `"expired"` and `"filled"` (whether returned directly or
+through `pending_new` status polling) mean the order is registered and the
+gateway proceeds. For a non-instant batch, status handling is unchanged:
+`"new"`, `"partially_filled"`, and `"filled"` are accepted, `"rejected"` is
+refused with `402`, and `"expired"` remains an unknown outcome.
 
-An instant job is stored with `lifetime_seconds` `60`, the canonical `"60s"` in
-`finish_within`, `completion_window`, and `pool.finish_within`, and an optional
-boolean field `"instant": true`. For non-instant jobs the `instant` field is
-omitted. Both `POST` and `GET` return `"finish_within": "instant"` and
-`"completion_window": "instant"` whenever the stored job has `instant` set.
+Deploy order: the control plane that knows `instant` ships first. Against an
+older control plane that does not know the `instant` field, what a buyer gets
+depends on how that control plane answers `orders/register`:
 
-During a rolling deploy or after a rollback, an earlier gateway image may read
-an instant job. Job decoding ignores unknown JSON fields. An earlier image that
-recognizes the job's state (`registered_2` on the baseline image, or both
-`registered_2` and `registered_open` on the immediately preceding release)
-ignores `"instant"` and runs the job as a 60-second batch, finishing it when its
-60-second deadline passes. If that earlier image writes the job, it omits
-`"instant"` and leaves a valid 60-second job. An image from before
-`registered_open` rejects `registered_open` during decoding and leaves the job
-alone without writing anything.
+- If the control plane refuses the unknown field with a typed `400` or `422`
+  (`error.type` non-empty), `classifyAuctionRegisterError` maps it to HTTP
+  `400` (`type: "invalid_request_error"`, `code: <error.type>`).
+- If the control plane answers an untyped `422` (such as FastAPI's default
+  `{"detail":[...]}` with no `error.type`) or an untyped `400`,
+  `classifyAuctionRegisterError` treats it as an unknown outcome. The gateway
+  cancels the order, leaves the job in `registering` for the sweep, and
+  answers HTTP `503` (`type: "server_error"`, `code: "pool_unavailable"`), not
+  `400`.
+- If the control plane ignores unknown JSON fields, `orders/register` places
+  an ordinary 60-second order (`"new"`). The gateway answers `202` and the job
+  falls back to 60-second handling below.
 
-#### Immediate execution
+#### Stored form and mixed versions
+
+An instant job is stored with `lifetime_seconds` `60`, the canonical `"60s"`
+in `finish_within`, `completion_window`, and `pool.finish_within`, and an
+optional boolean field `"instant": true`. When the job falls back to ordinary
+60-second handling (below), it also stores `"instant_fallback": true`. Both
+fields are omitted when false, so non-instant jobs and non-fallback instant
+jobs carry no extra keys. Both `POST` and `GET` return
+`"finish_within": "instant"` and `"completion_window": "instant"` whenever the
+stored job has `instant` set.
+
+During a rolling deploy or after a rollback, instances of an earlier image
+serve alongside this image (behaviour checked in the immediately preceding
+release `9d996d7` and baseline `88a138f`):
+
+- `POST`: an earlier image refuses `"finish_within": "instant"` with HTTP
+  `400` (`bad_request`, param `pool.finish_within`), because
+  `parseAuctionFinishWithin` requires a trailing `s`, `m`, `h`, or `d`
+  (`enclave-go/internal/batch/auction_validate.go:350-366` in `9d996d7`).
+  During a rollout, the same `POST` is accepted or refused depending on which
+  instance handles it.
+- `GET`: an earlier image decodes the job with `json.Unmarshal`, which ignores
+  `"instant"` and `"instant_fallback"`, and validates `"60s"` and `60`
+  (`enclave-go/internal/batch/auction_service.go:241-273, 315-323` in
+  `9d996d7`). Its `publicBatch` returns `j.FinishWithin` and
+  `j.CompletionWindow` verbatim (`auction_service.go:187-200`), so it answers
+  `GET` of an instant batch with `"60s"`.
+- Worker writes: `auctionJob` on an earlier image has no `instant` or
+  `instant_fallback` field (`auction_service.go:152-185` in `9d996d7`). Its
+  worker checks `now.Unix() >= aj.ExpiresAt` directly
+  (`enclave-go/internal/batch/auction_worker.go:766, 1055, 2636` in
+  `9d996d7`). Any write of the job by an earlier image drops `instant` (and
+  `instant_fallback`) for good, leaving a valid 60-second job; after that
+  write, every image shows `"60s"` on `GET` and waits for `ExpiresAt`.
+- State compatibility: an image from before `registered_open` rejects
+  `registered_open` during decoding (`auction_service.go:240-284` in
+  `88a138f`) and leaves open instant jobs alone without writing anything.
+
+#### Immediate execution and open-order fallback
 
 Right after an instant batch is registered and stored, the gateway starts the
 deadline pass (`processAuctionDeadline`) in the background on the same bounded
 worker pool and job lease that the scan uses. The `POST` response returns
-without waiting for the pass, and the pass runs on the worker loop's context so
-closing the HTTP request does not cancel it.
+without waiting for the pass, and the pass runs on the worker loop's context
+so closing the HTTP request does not cancel it.
 
 If the worker pool is full or the instance stops before the pass runs, nothing
-is lost. Both the active-job scan and `orders/ready` handling treat a registered
-instant job as due for its deadline pass right away, regardless of `ExpiresAt`.
-If the control plane still reports the order open on the first pass, the pass
-waits and retries after the retry delay as usual, and the order ends within 60
-seconds. The give-up rule (one day after the deadline) keeps using `ExpiresAt`.
+is lost. Both the active-job scan and `orders/ready` handling check one helper
+(`auctionJobDeadlineDue`), which treats a registered instant job that has not
+fallen back as due for its deadline pass right away, regardless of
+`ExpiresAt`.
+
+When the solo round could not run and the deadline pass finds the order still
+open (`"pending_new"`, `"new"`, or `"partially_filled"`) before `ExpiresAt`,
+it records `"instant_fallback": true` in the stored job and lets the job go
+cleanly without claiming grants or setting a retry delay. From then on the job
+is handled as an ordinary 60-second batch: `auctionJobDeadlineDue` waits for
+`ExpiresAt`, ready ticks claim and run grants on offer before `ExpiresAt`
+(stopping the claim loop once `ExpiresAt` is reached), scans before
+`ExpiresAt` leave a cleanly released job alone, and the deadline pass runs at
+`ExpiresAt`. The buyer still sees `"instant"` in `GET`. The give-up rule (one
+day after the deadline) keeps using `ExpiresAt`.
 
 ### Worker execution
 
@@ -620,7 +689,8 @@ the first page next time and forgets its place inside the page:
   - The scan does not run in the quiet state, so while the control plane
     answers that Pool is off, a `registering` record and its order rest
     until Pool answers again or the record's end is reached.
-- Registered jobs before `ExpiresAt` that have work of their own left are
+- Registered jobs before `ExpiresAt` (except instant jobs that have not fallen
+  back; see "Pool Instant") that have work of their own left are
   taken up again whatever `orders/ready` lists: a job whose retry is due (a
   settle or a claim failed 30 seconds or more ago) and a job whose job lease
   ran out (its worker stopped). Its grants are resumed as in step 1. A job
@@ -628,7 +698,8 @@ the first page next time and forgets its place inside the page:
   the terminal jobs.
 - An `orders/status` answer that names another order is ignored: nothing is
   deleted, finished or run at the spot price on it.
-- Registered jobs at or past `ExpiresAt` settle/resume existing grants, check
+- Registered jobs at or past `ExpiresAt` (and instant jobs that have not
+  fallen back; see "Pool Instant") settle/resume existing grants, check
   `orders/status` (deferring with retry delay if the order is still
   `pending_new`, `new`, or `partially_filled`), claim what is on offer and
   run it (claim rounds until one returns nothing), and then, if requests are
