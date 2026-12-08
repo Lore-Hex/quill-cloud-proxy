@@ -177,7 +177,7 @@ func TestCreateRefusesAtCapacityAndNeverDrops(t *testing.T) {
 	// Import is refused at capacity too, one epoch at a time, and again
 	// nothing held is dropped.
 	incoming := handleFor(t, recordAt(testStart, 0xee), seedBytes(1))
-	outcome := a.keyring.merge([]epochHandle{incoming}, "")
+	outcome := a.keyring.merge([]epochHandle{incoming}, "", a.keyring.now().Unix())
 	if len(outcome.added) != 0 || len(outcome.refused) != 1 || outcome.refused[0].Reason != ReasonCapacity || outcome.total != maxEpochs {
 		t.Fatalf("import at capacity: %+v", outcome)
 	}
@@ -525,7 +525,7 @@ func TestEveryOperationRefusesAtTheDeadlineWithoutASweep(t *testing.T) {
 			t.Errorf("%s one second before open_not_after: %v", name, err)
 		}
 	}
-	if !a.keyring.Has(id) || len(a.keyring.Public()) != 1 || len(a.keyring.exportable()) != 1 || len(a.keyring.heldIDs()) != 1 {
+	if !a.keyring.Has(id) || len(a.keyring.Public()) != 1 || len(a.keyring.exportable(fleet.clock.Unix())) != 1 || len(a.keyring.heldIDs(fleet.clock.Unix())) != 1 {
 		t.Fatalf("the epoch must be held one second before open_not_after")
 	}
 	if _, _, proofs, err := a.keyring.possessionProofs([32]byte{}, BootID{}); err != nil || len(proofs) != 1 {
@@ -550,10 +550,10 @@ func TestEveryOperationRefusesAtTheDeadlineWithoutASweep(t *testing.T) {
 	if got := a.keyring.Public(); len(got) != 0 {
 		t.Errorf("Public at open_not_after lists %d epochs", len(got))
 	}
-	if got := a.keyring.exportable(); len(got) != 0 {
+	if got := a.keyring.exportable(fleet.clock.Unix()); len(got) != 0 {
 		t.Errorf("export at open_not_after offers %d epochs", len(got))
 	}
-	if got := a.keyring.heldIDs(); len(got) != 0 {
+	if got := a.keyring.heldIDs(fleet.clock.Unix()); len(got) != 0 {
 		t.Errorf("a request at open_not_after would list %d epochs", len(got))
 	}
 	if _, _, proofs, _ := a.keyring.possessionProofs([32]byte{}, BootID{}); len(proofs) != 0 {
@@ -647,7 +647,7 @@ func TestMergeIsAUnion(t *testing.T) {
 	one := handleFor(t, recordAt(testStart-10, 0x01), seedBytes(1))
 	two := handleFor(t, recordAt(testStart-20, 0x02), seedBytes(2))
 
-	outcome := a.keyring.merge([]epochHandle{one, two}, "")
+	outcome := a.keyring.merge([]epochHandle{one, two}, "", a.keyring.now().Unix())
 	if !slices.Equal(outcome.added, []EpochID{two.record.EpochID, one.record.EpochID}) {
 		t.Fatalf("added %v, want the older epoch first", outcome.added)
 	}
@@ -672,7 +672,7 @@ func TestMergeIsAUnion(t *testing.T) {
 	again := a.keyring.merge([]epochHandle{
 		handleFor(t, one.record, seedBytes(1)),
 		handleFor(t, two.record, seedBytes(2)),
-	}, "")
+	}, "", a.keyring.now().Unix())
 	if len(again.added) != 0 || len(again.refused) != 0 || again.total != 3 {
 		t.Fatalf("merging held epochs again: %+v", again)
 	}
@@ -681,7 +681,7 @@ func TestMergeIsAUnion(t *testing.T) {
 func TestMergeRefusesAConflictingEpochAndKeepsTheHeldOne(t *testing.T) {
 	_, a := soloInstance(t)
 	held := handleFor(t, recordAt(testStart-10, 0x01), seedBytes(1))
-	if outcome := a.keyring.merge([]epochHandle{held}, ""); len(outcome.added) != 1 {
+	if outcome := a.keyring.merge([]epochHandle{held}, "", a.keyring.now().Unix()); len(outcome.added) != 1 {
 		t.Fatalf("setup: %+v", outcome)
 	}
 	before := fingerprints(t, a.keyring.epochs[held.record.EpochID].keys)
@@ -704,7 +704,7 @@ func TestMergeRefusesAConflictingEpochAndKeepsTheHeldOne(t *testing.T) {
 		changes[name] = handleFor(t, record, seedBytes(1))
 	}
 	for name, incoming := range changes {
-		outcome := a.keyring.merge([]epochHandle{incoming}, "us-east1")
+		outcome := a.keyring.merge([]epochHandle{incoming}, "us-east1", a.keyring.now().Unix())
 		if len(outcome.added) != 0 || len(outcome.refused) != 1 || outcome.refused[0].Reason != ReasonEpochConflict || outcome.refused[0].EpochID != held.record.EpochID {
 			t.Fatalf("%s: outcome %+v, want one epoch_conflict", name, outcome)
 		}
@@ -737,7 +737,7 @@ func TestMergeSkipsAnUnknownRuleAndRefusesExpiredAndFutureEpochs(t *testing.T) {
 		handleFor(t, future, seedBytes(4)),
 		handleFor(t, almostFuture, seedBytes(5)),
 		handleFor(t, good, seedBytes(6)),
-	}, "")
+	}, "", now)
 	if !slices.Equal(outcome.skipped, []EpochID{unknownRule.EpochID}) {
 		t.Fatalf("skipped %v, want the epoch under an unknown rule", outcome.skipped)
 	}
@@ -773,7 +773,7 @@ func TestMergeImportsWhatFitsInOrderAndRefusesTheRest(t *testing.T) {
 	incoming[1].record.SealNotAfter = incoming[3].record.SealNotAfter
 	incoming[1].record.OpenNotAfter = incoming[3].record.OpenNotAfter
 
-	outcome := a.keyring.merge(incoming, "")
+	outcome := a.keyring.merge(incoming, "", a.keyring.now().Unix())
 	if !slices.Equal(outcome.added, []EpochID{{0: 1, 15: 1}, {0: 2, 15: 2}}) {
 		t.Fatalf("added %v, want the two oldest in created_at and then id order", outcome.added)
 	}
@@ -786,7 +786,7 @@ func TestMergeImportsWhatFitsInOrderAndRefusesTheRest(t *testing.T) {
 	}
 	// An epoch already held is still merged at capacity: it takes no room.
 	held := handleFor(t, recordAt(testStart-99, 1), seedBytes(1))
-	if again := a.keyring.merge([]epochHandle{held}, ""); len(again.refused) != 0 {
+	if again := a.keyring.merge([]epochHandle{held}, "", a.keyring.now().Unix()); len(again.refused) != 0 {
 		t.Fatalf("a held epoch was refused at capacity: %+v", again)
 	}
 }
@@ -795,7 +795,7 @@ func TestMergeRefusesAnEpochWhoseKeysCannotBeDerived(t *testing.T) {
 	_, a := soloInstance(t)
 	gone := handleFor(t, recordAt(testStart-10, 0x01), seedBytes(1))
 	gone.seed.destroy()
-	outcome := a.keyring.merge([]epochHandle{gone}, "")
+	outcome := a.keyring.merge([]epochHandle{gone}, "", a.keyring.now().Unix())
 	if len(outcome.added) != 0 || len(outcome.refused) != 1 || outcome.refused[0].Reason != ReasonEpochUnusable {
 		t.Fatalf("outcome %+v, want one epoch_unusable", outcome)
 	}
@@ -809,7 +809,7 @@ func TestMergeSweepsFirst(t *testing.T) {
 	old := a.mustCreate()
 	fleet.clock.Set(old.OpenNotAfter)
 	fresh := handleFor(t, recordAt(fleet.clock.Unix()-10, 0x01), seedBytes(1))
-	outcome := a.keyring.merge([]epochHandle{fresh}, "")
+	outcome := a.keyring.merge([]epochHandle{fresh}, "", fleet.clock.Unix())
 	if outcome.total != 1 || !a.keyring.Has(fresh.record.EpochID) {
 		t.Fatalf("outcome %+v", outcome)
 	}

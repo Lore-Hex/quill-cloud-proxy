@@ -98,19 +98,25 @@ func encodeBundle(epochs []epochHandle, listDocument, listBundle []byte) ([]byte
 	return out, nil
 }
 
-// decodeBundle parses a bundle strictly and checks the form of everything in
-// it: version 1, at most maxEpochs epochs, every record well-formed, every
-// seed 32 bytes, no epoch id twice, and a list with its bundle. If anything
-// fails, nothing of the bundle is used. The hand-off's accept path is its one
-// caller, after the response's five checks have passed.
-func decodeBundle(plaintext []byte) (*incomingBundle, error) {
-	var wire bundleWire
+// decodeBundle parses a bundle strictly into wire and checks the form of
+// everything in it: version 1, at most maxEpochs epochs, every record
+// well-formed, every seed 32 bytes, no epoch id twice, and a list with its
+// bundle. It clears every decoded seed buffer in wire before it returns, on
+// success and on every failure. If anything fails, nothing of the bundle is
+// used. The hand-off's accept path is its one caller, after the response's
+// five checks have passed.
+func decodeBundle(plaintext []byte, wire *bundleWire) (*incomingBundle, error) {
+	if wire == nil {
+		wire = &bundleWire{}
+	}
 	defer func() {
-		for i := range wire.Epochs {
-			clear(wire.Epochs[i].Seed)
+		epochs := wire.Epochs[:cap(wire.Epochs)]
+		for i := range epochs {
+			seed := epochs[i].Seed
+			clear(seed[:cap(seed)])
 		}
 	}()
-	if err := decodeStrict(plaintext, maxResponseBytes, &wire); err != nil {
+	if err := decodeStrict(plaintext, maxResponseBytes, wire); err != nil {
 		return nil, err
 	}
 	if wire.V != 1 {

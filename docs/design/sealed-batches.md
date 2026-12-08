@@ -579,6 +579,10 @@ order:
 7. For each epoch: the holder implements the epoch's rule and the rule
    allows this recipient. For `release-list-v1` that is condition 6.
 
+The holder judges the requester against its accepted list and takes the
+epochs it hands over in one step: no list is accepted and no epoch is made
+or merged in between.
+
 A request that passes 1 to 6 is evidence that its sender, in the region
 its token names, holds the epochs in `have` (see "The keyring"). The holder then answers only if it holds an
 epoch that is not in `have`. A refusal writes nothing and is counted by
@@ -616,12 +620,14 @@ changes nothing:
    response is refused. If it is older, the requester keeps its own.
 7. Only now are the epochs merged.
 
-So after taking seeds from a donor, an instance's list is never older than
-the list the donor exported under, and it hands those seeds on only to
-images which that list or a newer one names. The check is mutual on
-purpose: a requester that took seeds from an unverified sender could be
-given a key that someone outside an enclave knows, and would then publish
-it as its own.
+The check of the responder against the requester's accepted list, the
+adoption of the donor's list and the merge happen in one step at one
+reading of the clock. So after taking seeds from a donor, an instance's
+list is never older than the list the donor exported under, and it hands
+those seeds on only to images which that list or a newer one names. The
+check is mutual on purpose: a requester that took seeds from an unverified
+sender could be given a key that someone outside an enclave knows, and
+would then publish it as its own.
 
 **Replays.** A replayed request only produces ciphertext for the original
 requester's hand-off key. A response is bound to one request hash.

@@ -156,13 +156,19 @@ func NewHandoff(options HandoffOptions) (*Handoff, error) {
 // publishes nothing: the error is then a *Refusal with no_accepted_list or
 // list_expired.
 func (h *Handoff) BuildRequest(ownToken []byte) (message []byte, id RequestID, err error) {
-	// The request's time is read before the list is judged, so the list is
-	// unexpired at the time the request carries.
+	// Take the clock reading, accepted list and held epoch ids in one step
+	// under the custody lock. Lock order: custody lock first, then the
+	// keyring's lock (inside heldIDs).
+	h.lists.lockCustody()
 	now := h.now()
-	list, listBundle, err := h.lists.Accepted()
+	list, listBundle, err := h.lists.acceptedWithBundleLocked(now.Unix())
 	if err != nil {
+		h.lists.unlockCustody()
 		return nil, RequestID{}, err
 	}
+	have := h.keyring.heldIDs(now.Unix())
+	h.lists.unlockCustody()
+
 	h.mu.Lock()
 	_, err = io.ReadFull(h.rand, id[:])
 	h.mu.Unlock()
@@ -171,7 +177,6 @@ func (h *Handoff) BuildRequest(ownToken []byte) (message []byte, id RequestID, e
 	}
 
 	card := h.identity.Card(ownToken)
-	have := h.keyring.heldIDs()
 	hash, err := requestHash(id, now.Unix(), card, have, list.document, listBundle)
 	if err != nil {
 		return nil, RequestID{}, err
@@ -359,82 +364,98 @@ func (h *Handoff) Answer(ctx context.Context, request, ownToken []byte) (respons
 	// holder's own accepted list.
 	_, _ = h.lists.Offer(ctx, req.listDocument, req.listBundle)
 
-	// 6.
-	list, listBundle, err := h.lists.Accepted()
-	if err != nil {
-		return nil, evidence, err
-	}
-	if !list.Contains(evidence.ImageDigest) && h.refresh != nil {
-		h.refresh(ctx)
-		if list, listBundle, err = h.lists.Accepted(); err != nil {
+	// 6 and 7: one step under the custody lock at one reading of the clock.
+	// If the requester's digest is not named and the one refresh has not
+	// been used yet, leave the lock, call RefreshList, and repeat the whole
+	// step once.
+	var (
+		plaintext  []byte
+		info       []byte
+		exportTime time.Time
+	)
+	for refreshed := false; ; refreshed = true {
+		// Lock order: custody lock first, then the keyring's lock (inside
+		// heardRequest and exportable).
+		h.lists.lockCustody()
+		exportTime = h.now()
+		exportNow := exportTime.Unix()
+		list, listBundle, err := h.lists.acceptedWithBundleLocked(exportNow)
+		if err != nil {
+			h.lists.unlockCustody()
 			return nil, evidence, err
 		}
-	}
-	if !list.Contains(evidence.ImageDigest) {
-		return nil, evidence, refuse(ReasonDigestNotListed)
-	}
+		if !list.Contains(evidence.ImageDigest) {
+			h.lists.unlockCustody()
+			if !refreshed && h.refresh != nil {
+				h.refresh(ctx)
+				continue
+			}
+			return nil, evidence, refuse(ReasonDigestNotListed)
+		}
 
-	// The request has passed 1 to 6: its sender's region was heard from,
-	// and holds what the request lists.
-	h.keyring.heardRequest(regionOf(evidence.Zone), req.have)
+		// The request has passed 1 to 6: its sender's region was heard from,
+		// and holds what the request lists.
+		h.keyring.heardRequest(regionOf(evidence.Zone), req.have, exportNow)
 
-	// 7.
-	var outgoing []epochHandle
-	unknown, denied, news := 0, 0, 0
-	for _, epoch := range h.keyring.exportable() {
-		rule, implemented := h.rules(epoch.record.Rule)
-		if !implemented {
-			unknown++
-			continue
+		// 7.
+		var outgoing []epochHandle
+		unknown, denied, news := 0, 0, 0
+		for _, epoch := range h.keyring.exportable(exportNow) {
+			rule, implemented := h.rules(epoch.record.Rule)
+			if !implemented {
+				unknown++
+				continue
+			}
+			if rule.Allow(evidence, list) != nil {
+				denied++
+				continue
+			}
+			outgoing = append(outgoing, epoch)
+			if _, has := slices.BinarySearchFunc(req.have, epoch.record.EpochID, compareIDs); !has {
+				news++
+			}
 		}
-		if rule.Allow(evidence, list) != nil {
-			denied++
-			continue
+		if len(outgoing) == 0 && denied > 0 {
+			h.lists.unlockCustody()
+			return nil, evidence, refuse(ReasonRuleDenied)
 		}
-		outgoing = append(outgoing, epoch)
-		if _, has := slices.BinarySearchFunc(req.have, epoch.record.EpochID, compareIDs); !has {
-			news++
+		if len(outgoing) == 0 && unknown > 0 {
+			h.lists.unlockCustody()
+			return nil, evidence, refuse(ReasonRuleUnknown)
 		}
-	}
-	if len(outgoing) == 0 && denied > 0 {
-		return nil, evidence, refuse(ReasonRuleDenied)
-	}
-	if len(outgoing) == 0 && unknown > 0 {
-		return nil, evidence, refuse(ReasonRuleUnknown)
-	}
-	if news == 0 {
-		return nil, evidence, ErrNothingNew
+		if news == 0 {
+			h.lists.unlockCustody()
+			return nil, evidence, ErrNothingNew
+		}
+		info, err = responseInfo(req.hash, h.identity.binding)
+		if err != nil {
+			h.lists.unlockCustody()
+			return nil, evidence, refuseOwn(ReasonSealFailed, err)
+		}
+		plaintext, err = encodeBundle(outgoing, list.document, listBundle)
+		h.lists.unlockCustody()
+		if err != nil {
+			return nil, evidence, refuseOwn(ReasonSealFailed, err)
+		}
+		break
 	}
 
 	// Every check has passed. Seal the bundle to the requester's hand-off
-	// key, bound to this request and this responder through info, with
-	// empty additional data.
-	info, err := responseInfo(req.hash, h.identity.binding)
-	if err != nil {
-		return nil, evidence, refuseOwn(ReasonSealFailed, err)
-	}
-	plaintext, err := encodeBundle(outgoing, list.document, listBundle)
-	if err != nil {
-		return nil, evidence, refuseOwn(ReasonSealFailed, err)
-	}
-	enc, sender, err := hpke.NewSender(req.kemPublic, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
-	if err != nil {
-		clear(plaintext)
-		return nil, evidence, refuse(ReasonSealFailed)
-	}
-	ciphertext, err := sender.Seal(nil, plaintext)
-	clear(plaintext)
+	// key outside the custody lock, bound to this request and this responder
+	// through info, with empty additional data. sealBundle clears plaintext
+	// before it returns.
+	enc, ciphertext, err := sealBundle(req.kemPublic, info, plaintext)
 	if err != nil {
 		return nil, evidence, refuse(ReasonSealFailed)
 	}
-	signed, err := responseSignatureInput(req.hash, now.Unix(), enc, ciphertext)
+	signed, err := responseSignatureInput(req.hash, exportTime.Unix(), enc, ciphertext)
 	if err != nil {
 		return nil, evidence, refuseOwn(ReasonSealFailed, err)
 	}
 	response, err = json.Marshal(responseWire{
 		V:          1,
 		RequestID:  req.id,
-		CreatedAt:  now.Unix(),
+		CreatedAt:  exportTime.Unix(),
 		Card:       wireCard(h.identity.Card(ownToken)),
 		Enc:        enc,
 		Ciphertext: ciphertext,
@@ -449,9 +470,47 @@ func (h *Handoff) Answer(ctx context.Context, request, ownToken []byte) (respons
 
 	answered = true
 	h.mu.Lock()
-	h.answered[req.id] = answeredRequest{done: true, answeredAt: now, freshUntil: req.createdAt + requestFreshnessSeconds}
+	h.answered[req.id] = answeredRequest{done: true, answeredAt: exportTime, freshUntil: req.createdAt + requestFreshnessSeconds}
 	h.mu.Unlock()
 	return response, evidence, nil
+}
+
+// sealBundle seals plaintext to recipientKey with info and empty additional
+// data, and clears plaintext before it returns, on success and on every
+// failure.
+func sealBundle(recipientKey hpke.PublicKey, info, plaintext []byte) (enc, ciphertext []byte, err error) {
+	defer clear(plaintext)
+	if recipientKey == nil {
+		return nil, nil, errors.New("custody: missing recipient hand-off key")
+	}
+	enc, sender, err := hpke.NewSender(recipientKey, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
+	if err != nil {
+		return nil, nil, err
+	}
+	ciphertext, err = sender.Seal(nil, plaintext)
+	if err != nil {
+		return nil, nil, err
+	}
+	return enc, ciphertext, nil
+}
+
+// openBundle opens ciphertext under recipientKey with enc, info and empty
+// additional data, hands the plaintext to use, and clears the plaintext
+// before it returns, whatever use returned.
+func openBundle(recipientKey hpke.PrivateKey, enc, info, ciphertext []byte, use func(plaintext []byte) error) error {
+	if recipientKey == nil {
+		return refuse(ReasonOpenFailed)
+	}
+	recipient, err := hpke.NewRecipient(enc, recipientKey, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
+	if err != nil {
+		return refuse(ReasonOpenFailed)
+	}
+	plaintext, err := recipient.Open(nil, ciphertext)
+	if err != nil {
+		return refuse(ReasonOpenFailed)
+	}
+	defer clear(plaintext)
+	return use(plaintext)
 }
 
 // compareIDs orders epoch ids by their bytes, which is the order of their
@@ -607,60 +666,77 @@ func (h *Handoff) Accept(ctx context.Context, response []byte) (MergeResult, err
 		return none, refuse(ReasonSignatureInvalid)
 	}
 
-	// 5.
+	// 5. Open the ciphertext and decode the bundle strictly; openBundle
+	// clears the plaintext before it returns.
 	info, err := responseInfo(published.hash, binding)
 	if err != nil {
 		return none, refuseOwn(ReasonMalformed, err)
 	}
-	recipient, err := hpke.NewRecipient(resp.enc, h.identity.secret().kemKey, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
-	if err != nil {
-		return none, refuse(ReasonOpenFailed)
+	var incoming *incomingBundle
+	if err := openBundle(h.identity.secret().kemKey, resp.enc, info, resp.ciphertext, func(plaintext []byte) error {
+		var wire bundleWire
+		var decodeErr error
+		incoming, decodeErr = decodeBundle(plaintext, &wire)
+		if decodeErr != nil {
+			return refuseOwn(ReasonBundleMalformed, decodeErr)
+		}
+		return nil
+	}); err != nil {
+		return none, err
 	}
-	plaintext, err := recipient.Open(nil, resp.ciphertext)
-	if err != nil {
-		return none, refuse(ReasonOpenFailed)
-	}
-	defer clear(plaintext)
+	var imported map[EpochID]struct{}
+	defer func() {
+		for _, epoch := range incoming.epochs {
+			if _, kept := imported[epoch.record.EpochID]; !kept {
+				epoch.seed.destroy()
+			}
+		}
+	}()
 
-	// 6. Everything in the bundle is checked before anything changes.
-	incoming, err := decodeBundle(plaintext)
-	if err != nil {
-		return none, refuseOwn(ReasonBundleMalformed, err)
+	// 6. Verify and parse the bundled list outside the custody lock.
+	verified, listErr := h.lists.verifyList(ctx, incoming.listDocument, incoming.listBundle)
+	if listErr != nil {
+		return none, refuseForeign(ReasonListUnverified, listErr)
 	}
-	verdict, listErr := h.lists.consider(ctx, incoming.listDocument, incoming.listBundle)
+
+	// Commit in one step under the custody lock at one reading of the clock:
+	// re-check the sender against the accepted list, judge and adopt the
+	// bundled list if newer, and merge the epochs. If the list check or
+	// adoption refuses, nothing changes.
+	// Lock order: custody lock first, then the keyring's lock (inside merge).
+	h.lists.lockCustody()
+	commitNow := h.now().Unix()
+	current, err := h.lists.acceptedLocked(commitNow)
+	if err != nil {
+		h.lists.unlockCustody()
+		return none, err
+	}
+	if !current.Contains(evidence.ImageDigest) {
+		h.lists.unlockCustody()
+		return none, refuse(ReasonDigestNotListed)
+	}
+	verdict, listErr := h.lists.commitListLocked(verified, commitNow)
 	switch verdict.relation {
 	case listOlder, listSame:
 		// This instance keeps its own list.
 	case listConflicting:
-		incoming.discard()
+		h.lists.unlockCustody()
 		return none, refuse(ReasonListConflict)
 	case listFirst, listNewer:
 		if !verdict.adopted {
-			incoming.discard()
+			h.lists.unlockCustody()
 			return none, refuseForeign(ReasonListNotAdopted, listErr)
 		}
-	default:
-		incoming.discard()
-		return none, refuseForeign(ReasonListUnverified, listErr)
-	}
-	// The list this merge rests on must be unexpired at the moment the
-	// bundle's list was judged; checking the bundle's list takes time.
-	if !verdict.usable {
-		incoming.discard()
-		return none, refuse(ReasonListExpired)
 	}
 
 	// 7. The sender holds every epoch of its bundle: its region is recorded
 	// for each one this instance holds afterwards.
-	outcome := h.keyring.merge(incoming.epochs, regionOf(evidence.Zone))
-	imported := make(map[EpochID]struct{}, len(outcome.added))
+	outcome := h.keyring.merge(incoming.epochs, regionOf(evidence.Zone), commitNow)
+	h.lists.unlockCustody()
+
+	imported = make(map[EpochID]struct{}, len(outcome.added))
 	for _, id := range outcome.added {
 		imported[id] = struct{}{}
-	}
-	for _, epoch := range incoming.epochs {
-		if _, kept := imported[epoch.record.EpochID]; !kept {
-			epoch.seed.destroy()
-		}
 	}
 	return MergeResult{
 		From:        evidence,

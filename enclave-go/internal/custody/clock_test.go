@@ -239,50 +239,47 @@ func ticking(t *testing.T) (clock *tickingClock, keyring *Keyring, handoff *Hand
 }
 
 // An epoch is never dated at or past the expiry of the list it was made
-// under, and a request never at or past the expiry of the list it carries,
-// also when the clock moves on between the reading that dates the thing and
-// the reading the list is judged at.
+// under, and a request never at or past the expiry of the list it carries.
+// Each reads the clock once under the custody lock and judges the list at
+// that same reading.
 func TestNothingIsDatedAtOrPastItsListsExpiry(t *testing.T) {
 	t.Run("an epoch", func(t *testing.T) {
 		clock, keyring, _, _, expires := ticking(t)
-		clock.set(expires - 2)
-		record, err := keyring.Create()
-		if err != nil || record.CreatedAt >= expires {
-			t.Fatalf("Create two seconds before the expiry: created_at = %d, expiry %d, err = %v", record.CreatedAt, expires, err)
-		}
 		clock.set(expires - 1)
+		record, err := keyring.Create()
+		if err != nil || record.CreatedAt != expires-1 {
+			t.Fatalf("Create one second before the expiry: created_at = %d, expiry %d, err = %v", record.CreatedAt, expires, err)
+		}
+		// The next call reads expires: the list has expired.
 		record, err = keyring.Create()
 		if RefusalReason(err) != ReasonListExpired {
-			t.Fatalf("Create while the list expires: err = %v with created_at = %d, expiry %d; want list_expired", err, record.CreatedAt, expires)
+			t.Fatalf("Create at the list's expiry: err = %v with created_at = %d, expiry %d; want list_expired", err, record.CreatedAt, expires)
 		}
 		if got := len(keyring.Public()); got != 1 {
 			t.Fatalf("the keyring holds %d epochs, want the one made in time", got)
 		}
 	})
 	t.Run("a request", func(t *testing.T) {
-		// Building a request reads the clock three times: for its date, for
-		// the list, and for what it holds.
+		// Building a request reads the clock once under the custody lock
+		// for its date, for the list, and for what it holds.
 		clock, _, handoff, token, expires := ticking(t)
-		clock.set(expires - 3)
+		clock.set(expires - 1)
 		message, _, err := handoff.BuildRequest(token)
 		if err != nil {
-			t.Fatalf("BuildRequest three seconds before the expiry: %v", err)
+			t.Fatalf("BuildRequest one second before the expiry: %v", err)
 		}
 		request, err := decodeRequest(message)
-		if err != nil || request.createdAt >= expires {
+		if err != nil || request.createdAt != expires-1 {
 			t.Fatalf("the request is dated %d, expiry %d (%v)", request.createdAt, expires, err)
 		}
-		// Another instance, whose first reading is the last second of its
-		// list: the list expires before it is judged.
-		clock, _, handoff, token, expires = ticking(t)
-		clock.set(expires - 1)
+		// The next call reads expires: the list has expired.
 		message, _, err = handoff.BuildRequest(token)
 		if RefusalReason(err) != ReasonListExpired {
 			dated := int64(-1)
 			if request, decodeErr := decodeRequest(message); decodeErr == nil {
 				dated = request.createdAt
 			}
-			t.Fatalf("BuildRequest while the list expires: err = %v with a request dated %d, expiry %d; want list_expired", err, dated, expires)
+			t.Fatalf("BuildRequest at the list's expiry: err = %v with a request dated %d, expiry %d; want list_expired", err, dated, expires)
 		}
 	})
 }

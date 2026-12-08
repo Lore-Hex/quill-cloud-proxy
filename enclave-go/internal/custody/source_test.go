@@ -171,19 +171,99 @@ func wantOneCaller(t *testing.T, name, file, function string) {
 }
 
 // One function serializes a seed, and only the hand-off's answer path calls
-// it. The paths by which a seed enters or leaves the keyring have one caller
-// each as well.
+// it. The plaintext it returns is used in exactly one place, as the argument
+// of the sealing function. The paths by which a seed enters or leaves the
+// keyring have one caller each as well.
 func TestSourceOneExportingFunctionAndItsOneCaller(t *testing.T) {
-	// Out: the bundle encoder, and the keyring's hand-out of seed handles.
+	// Out: the bundle encoder, the sealing function, and the keyring's
+	// hand-out of seed handles.
 	wantOneCaller(t, "encodeBundle", "handoff.go", "Handoff.Answer")
+	wantOneCaller(t, "sealBundle", "handoff.go", "Handoff.Answer")
 	wantOneCaller(t, "exportable", "handoff.go", "Handoff.Answer")
-	// In: the bundle decoder, the seed import, and the merge.
+	// In: the opening function, the bundle decoder, the seed import, and
+	// the merge.
+	wantOneCaller(t, "openBundle", "handoff.go", "Handoff.Accept")
 	wantOneCaller(t, "decodeBundle", "handoff.go", "Handoff.Accept")
 	wantOneCaller(t, "importSeed", "bundle.go", "decodeBundle")
 	wantOneCaller(t, "merge", "handoff.go", "Handoff.Accept")
 	// Made here: a fresh seed.
 	wantOneCaller(t, "newSeed", "keyring.go", "Keyring.freshEpoch")
 	wantOneCaller(t, "freshEpoch", "keyring.go", "Keyring.Create")
+
+	// The plaintext returned by encodeBundle is used in exactly one place:
+	// as the argument of sealBundle.
+	file := packageSource(t)["handoff.go"]
+	var answerDecl *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && functionName(fn) == "Handoff.Answer" {
+			answerDecl = fn
+			break
+		}
+	}
+	if answerDecl == nil {
+		t.Fatal("Handoff.Answer not found in handoff.go")
+	}
+	var assignedIdent *ast.Ident
+	ast.Inspect(answerDecl.Body, func(node ast.Node) bool {
+		assign, ok := node.(*ast.AssignStmt)
+		if !ok || len(assign.Rhs) != 1 || len(assign.Lhs) < 1 {
+			return true
+		}
+		call, ok := assign.Rhs[0].(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		fn, ok := call.Fun.(*ast.Ident)
+		if !ok || fn.Name != "encodeBundle" {
+			return true
+		}
+		lhs, ok := assign.Lhs[0].(*ast.Ident)
+		if !ok {
+			t.Fatalf("encodeBundle result is not assigned to an identifier")
+		}
+		if assignedIdent != nil {
+			t.Fatalf("encodeBundle is assigned more than once")
+		}
+		assignedIdent = lhs
+		return true
+	})
+	if assignedIdent == nil {
+		t.Fatal("encodeBundle assignment not found in Handoff.Answer")
+	}
+	var declaredIdents = map[*ast.Ident]bool{assignedIdent: true}
+	var sealArgs = map[*ast.Ident]bool{}
+	ast.Inspect(answerDecl.Body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.ValueSpec:
+			for _, name := range n.Names {
+				if name.Name == assignedIdent.Name {
+					declaredIdents[name] = true
+				}
+			}
+		case *ast.CallExpr:
+			if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "sealBundle" {
+				for _, arg := range n.Args {
+					if id, ok := arg.(*ast.Ident); ok && id.Name == assignedIdent.Name {
+						sealArgs[id] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	var uses []*ast.Ident
+	ast.Inspect(answerDecl.Body, func(node ast.Node) bool {
+		id, ok := node.(*ast.Ident)
+		if !ok || id.Name != assignedIdent.Name || declaredIdents[id] {
+			return true
+		}
+		uses = append(uses, id)
+		return true
+	})
+	if len(uses) != 1 || !sealArgs[uses[0]] {
+		t.Fatalf("plaintext from encodeBundle (%s) must be used once, as an argument of sealBundle; found %d uses (in sealBundle: %d)",
+			assignedIdent.Name, len(uses), len(sealArgs))
+	}
 }
 
 // The recipient rules are the compiled set. Nothing assigns another lookup.

@@ -132,12 +132,13 @@ func NewKeyring(options KeyringOptions) (*Keyring, error) {
 // (self_not_listed), while the instance is draining (draining), and when
 // the keyring is at capacity (capacity).
 func (k *Keyring) Create() (EpochRecord, error) {
-	// The record's time is read before the list is judged. The clock is one
-	// with the list state's and does not go back, so the list is judged at
-	// that time or later: an epoch is never dated at or past the expiry of
-	// the list it was made under.
+	// Read the clock, judge the accepted list and create the epoch in one
+	// step under the custody lock. Lock order: custody lock first, then
+	// k.mu.
+	k.lists.lockCustody()
+	defer k.lists.unlockCustody()
 	now := k.now().Unix()
-	list, _, err := k.lists.Accepted()
+	list, err := k.lists.acceptedLocked(now)
 	if err != nil {
 		return EpochRecord{}, err
 	}
@@ -394,10 +395,9 @@ func (k *Keyring) publicAt(now int64) []EpochPublic {
 	return out
 }
 
-// heldIDs returns the id of every held, unexpired epoch in ascending order:
-// the have list of a request.
-func (k *Keyring) heldIDs() []EpochID {
-	now := k.now().Unix()
+// heldIDs returns the id of every held epoch unexpired at now, in ascending
+// order: the have list of a request.
+func (k *Keyring) heldIDs(now int64) []EpochID {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
 	ids := make([]EpochID, 0, len(k.epochs))
@@ -590,11 +590,10 @@ func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID)
 	return at, draining, proofs, nil
 }
 
-// exportable returns every held, unexpired epoch as a record and a seed
-// handle, sorted by created_at and then id. Only the hand-off's answer path
-// calls it; a source test pins that.
-func (k *Keyring) exportable() []epochHandle {
-	now := k.now().Unix()
+// exportable returns every held epoch unexpired at now as a record and a
+// seed handle, sorted by created_at and then id. Only the hand-off's answer
+// path calls it; a source test pins that.
+func (k *Keyring) exportable(now int64) []epochHandle {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
 	live := k.liveSortedLocked(now)
@@ -639,10 +638,10 @@ type importOutcome struct {
 //
 // Every epoch of the bundle that is held afterwards, new or not, is also
 // held by the bundle's sender: its region, if it has one, is recorded.
-func (k *Keyring) merge(incoming []epochHandle, senderRegion string) importOutcome {
+// Deadlines are judged at now, supplied by the caller under the custody lock.
+func (k *Keyring) merge(incoming []epochHandle, senderRegion string, now int64) importOutcome {
 	ordered := slices.Clone(incoming)
 	slices.SortStableFunc(ordered, func(a, b epochHandle) int { return compareRecords(a.record, b.record) })
-	now := k.now().Unix()
 
 	k.mu.Lock()
 	defer k.mu.Unlock()

@@ -229,7 +229,8 @@ func (b b64) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON reads a base64 string. It refuses an escape, a line break,
-// missing padding and padding bits that are not zero.
+// missing padding and padding bits that are not zero. If decoding fails
+// part way, it clears the whole buffer before returning the error.
 func (b *b64) UnmarshalJSON(data []byte) error {
 	if len(data) < 2 || data[0] != '"' || data[len(data)-1] != '"' {
 		return errBase64
@@ -238,9 +239,17 @@ func (b *b64) UnmarshalJSON(data []byte) error {
 	if bytes.ContainsAny(text, "\r\n") {
 		return errBase64
 	}
-	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(text)))
+	needed := base64.StdEncoding.DecodedLen(len(text))
+	var decoded []byte
+	if cap(*b) >= needed {
+		decoded = (*b)[:needed]
+	} else {
+		decoded = make([]byte, needed)
+	}
 	n, err := base64.StdEncoding.Strict().Decode(decoded, text)
 	if err != nil {
+		clear(decoded)
+		*b = nil
 		return errBase64
 	}
 	*b = decoded[:n]

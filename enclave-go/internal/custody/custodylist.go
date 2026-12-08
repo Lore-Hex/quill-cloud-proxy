@@ -114,6 +114,14 @@ type ListVerifier interface {
 // ListState is the one custody list an instance has accepted. It never goes
 // back to an older list. It is made by NewListState and is safe for
 // concurrent use.
+//
+// ListState owns the custody lock (mu), which serializes list acceptance,
+// epoch creation, export, import, request building and document building so
+// that each runs as one step at one reading of the clock. Lock order across
+// the package is always: custody lock first, then the keyring's own lock
+// (Keyring.mu). Nothing takes the custody lock while holding Keyring.mu.
+// Slow or outside calls (token verification, list verification, RefreshList,
+// HPKE sealing or opening, and signing) never run under the custody lock.
 type ListState struct {
 	self     string
 	verifier ListVerifier
@@ -122,10 +130,17 @@ type ListState struct {
 	clock *steadyClock
 	now   func() time.Time
 
-	mu     sync.Mutex
+	mu     sync.Mutex // the custody lock
 	list   *CustodyList
 	bundle []byte
 }
+
+// lockCustody takes the custody lock. Callers that also take Keyring.mu must
+// take the custody lock first.
+func (s *ListState) lockCustody() { s.mu.Lock() }
+
+// unlockCustody releases the custody lock.
+func (s *ListState) unlockCustody() { s.mu.Unlock() }
 
 // NewListState returns a state with no accepted list. selfDigest is this
 // instance's own image digest, which the first list it accepts must name.
@@ -146,10 +161,8 @@ func NewListState(selfDigest string, verifier ListVerifier, now func() time.Time
 type listRelation int
 
 const (
-	// listUnjudged: the list did not verify or did not parse.
-	listUnjudged listRelation = iota
 	// listFirst: no list has been accepted yet.
-	listFirst
+	listFirst listRelation = iota
 	// listOlder: its issued_at is below the accepted list's.
 	listOlder
 	// listSame: same issued_at, same bytes.
@@ -182,60 +195,71 @@ const (
 //   - list_conflict: issued_at equals the accepted list's and the bytes
 //     differ, which the caller logs.
 func (s *ListState) Offer(ctx context.Context, document, bundle []byte) (adopted bool, err error) {
-	verdict, err := s.consider(ctx, document, bundle)
+	verified, err := s.verifyList(ctx, document, bundle)
+	if err != nil {
+		return false, err
+	}
+	s.lockCustody()
+	defer s.unlockCustody()
+	verdict, err := s.commitListLocked(verified, s.now().Unix())
 	return verdict.adopted, err
 }
 
-// listVerdict is what considering a list came to.
+// verifiedList is a custody list whose signature has verified and whose
+// bytes have parsed strictly, ready to be judged under the custody lock.
+type verifiedList struct {
+	list       *CustodyList
+	bundle     []byte
+	integrated time.Time
+}
+
+// listVerdict is what committing a verified list came to.
 type listVerdict struct {
 	// relation is how the list related to the accepted one when it was
 	// judged.
 	relation listRelation
 	// adopted reports that the list became the accepted one.
 	adopted bool
-	// usable reports that, at the moment of judging and after it, the
-	// accepted list is unexpired.
-	usable bool
 }
 
-// consider verifies, parses and judges one list, at one moment and under one
-// lock. Besides Offer's results it reports how the list related to the
-// accepted one and whether the accepted list is usable afterwards, which the
-// hand-off's accept path needs.
-func (s *ListState) consider(ctx context.Context, document, bundle []byte) (listVerdict, error) {
-	verdict := listVerdict{relation: listUnjudged}
+// verifyList checks size limits, verifies the list's signature and parses it
+// strictly. It runs outside the custody lock.
+func (s *ListState) verifyList(ctx context.Context, document, bundle []byte) (verifiedList, error) {
 	if len(document) > maxListDocumentBytes {
-		return verdict, refuse(ReasonTooLarge)
+		return verifiedList{}, refuse(ReasonTooLarge)
 	}
 	if len(bundle) > maxListBundleBytes {
-		return verdict, refuse(ReasonTooLarge)
+		return verifiedList{}, refuse(ReasonTooLarge)
 	}
 	if len(bundle) == 0 {
-		return verdict, refuseOwn(ReasonMalformed, errors.New("custody: custody list: no bundle"))
+		return verifiedList{}, refuseOwn(ReasonMalformed, errors.New("custody: custody list: no bundle"))
 	}
 	integrated, err := s.verifier.VerifyCustodyList(ctx, document, bundle)
 	if err != nil {
-		return verdict, refuseForeign(ReasonSignatureInvalid, err)
+		return verifiedList{}, refuseForeign(ReasonSignatureInvalid, err)
 	}
 	list, err := ParseCustodyList(document)
 	if err != nil {
-		return verdict, refuseOwn(ReasonMalformed, err)
+		return verifiedList{}, refuseOwn(ReasonMalformed, err)
 	}
+	return verifiedList{list: list, bundle: bytes.Clone(bundle), integrated: integrated}, nil
+}
 
-	// The clock is read under the lock, so that lists are judged in the
-	// order of the times they are judged at.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now().Unix()
-	verdict.relation = s.relationLocked(list)
+// commitListLocked judges a verified list against the currently accepted one
+// at now and adopts it if the acceptance rules allow. The caller holds the
+// custody lock.
+func (s *ListState) commitListLocked(verified verifiedList, now int64) (listVerdict, error) {
+	var verdict listVerdict
+	var err error
+	verdict.relation = s.relationLocked(verified.list)
 	switch {
-	case list.issuedAt > integrated.Unix()+clockSkewSeconds:
+	case verified.list.issuedAt > verified.integrated.Unix()+clockSkewSeconds:
 		err = refuse(ReasonIssuedAheadOfLog)
-	case list.issuedAt > now+clockSkewSeconds:
+	case verified.list.issuedAt > now+clockSkewSeconds:
 		err = refuse(ReasonListNotYetValid)
-	case now >= list.expiresAt:
+	case now >= verified.list.expiresAt:
 		err = refuse(ReasonListExpired)
-	case verdict.relation == listFirst && !list.Contains(s.self):
+	case verdict.relation == listFirst && !verified.list.Contains(s.self):
 		err = refuse(ReasonSelfNotListed)
 	case verdict.relation == listOlder:
 		err = refuse(ReasonListStale)
@@ -245,11 +269,10 @@ func (s *ListState) consider(ctx context.Context, document, bundle []byte) (list
 		// The accepted list, offered again: nothing changes.
 	default:
 		// A first list that names this instance, or a newer list.
-		s.list = list
-		s.bundle = bytes.Clone(bundle)
+		s.list = verified.list
+		s.bundle = bytes.Clone(verified.bundle)
 		verdict.adopted = true
 	}
-	verdict.usable = s.list != nil && now < s.list.expiresAt
 	return verdict, err
 }
 
@@ -276,23 +299,45 @@ func (s *ListState) relationLocked(list *CustodyList) listRelation {
 // when no list has been accepted, list_expired when the accepted list has
 // passed expires_at. An expired list is not returned: it authorizes nothing.
 func (s *ListState) Accepted() (list *CustodyList, bundle []byte, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now().Unix()
+	s.lockCustody()
+	defer s.unlockCustody()
+	return s.acceptedWithBundleLocked(s.now().Unix())
+}
+
+// acceptedLocked returns the accepted list if it exists and is unexpired at
+// now. The caller holds the custody lock.
+func (s *ListState) acceptedLocked(now int64) (*CustodyList, error) {
 	if s.list == nil {
-		return nil, nil, refuse(ReasonNoAcceptedList)
+		return nil, refuse(ReasonNoAcceptedList)
 	}
 	if now >= s.list.expiresAt {
-		return nil, nil, refuse(ReasonListExpired)
+		return nil, refuse(ReasonListExpired)
 	}
-	return s.list, bytes.Clone(s.bundle), nil
+	return s.list, nil
+}
+
+// acceptedWithBundleLocked returns the accepted list and a copy of its
+// bundle if it exists and is unexpired at now. The caller holds the custody
+// lock.
+func (s *ListState) acceptedWithBundleLocked(now int64) (*CustodyList, []byte, error) {
+	list, err := s.acceptedLocked(now)
+	if err != nil {
+		return nil, nil, err
+	}
+	return list, bytes.Clone(s.bundle), nil
+}
+
+// latestLocked returns the accepted list whether or not it has expired, or
+// nil. The caller holds the custody lock.
+func (s *ListState) latestLocked() *CustodyList {
+	return s.list
 }
 
 // latest returns the accepted list whether or not it has expired, or nil.
 // It is for saying which list an instance has accepted, never for deciding
 // what that list allows: Accepted does that.
 func (s *ListState) latest() *CustodyList {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.list
+	s.lockCustody()
+	defer s.unlockCustody()
+	return s.latestLocked()
 }
