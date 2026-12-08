@@ -125,7 +125,7 @@ func TestMultiClientDispatchesPrepaidOpenAICompatibleProviders(t *testing.T) {
 				httpc:    server.Client(),
 			}
 			direct := map[string]*openAICompatibleClient{}
-			if bootstrapDirectProviderAllowed(tt.provider) {
+			if _, ok := compiledDirectChatSpecs[tt.provider]; ok {
 				direct[tt.provider] = client
 			}
 			multi := &multiClient{

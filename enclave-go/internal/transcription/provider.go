@@ -63,8 +63,17 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	}
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
-	_ = w.WriteField("model", spec.Upstream)
-	if spec.Provider != "mistral" {
+	fileField := "file"
+	if spec.Provider == "deepinfra" {
+		// The model is pinned in the native URL, not supplied as form data.
+		fileField = "audio"
+		if req.Format != "json" || req.Prompt != "" || req.Language != "" || req.Temperature != nil || req.Diarize || len(req.Keyterms) != 0 || len(req.Timestamps) != 0 {
+			return nil, errors.New("unsupported native transcription options")
+		}
+	} else {
+		_ = w.WriteField("model", spec.Upstream)
+	}
+	if spec.Provider != "mistral" && spec.Provider != "deepinfra" {
 		_ = w.WriteField("response_format", req.Format)
 	}
 	if req.Language != "" {
@@ -89,7 +98,7 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	for _, term := range req.Keyterms {
 		_ = w.WriteField("context_bias", term)
 	}
-	file, err := w.CreateFormFile("file", "audio."+req.AudioFormat)
+	file, err := w.CreateFormFile(fileField, "audio."+req.AudioFormat)
 	if err != nil {
 		return nil, errors.New("transcription upload encoding failed")
 	}
