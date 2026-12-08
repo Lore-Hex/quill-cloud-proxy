@@ -48,19 +48,23 @@ var elevenLabsVoices = []string{
 }
 
 var Models = map[string]Spec{
-	"qwen/qwen3-tts":                    {"tinfoil", "qwen3-tts", strings.Fields("aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian"), []string{"wav"}, 4096, 1, 1},
-	"mistralai/voxtral-4b-tts-2603":     {"tinfoil", "voxtral-tts", strings.Fields("neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male"), []string{"wav"}, 4096, 1, 1},
-	"x-ai/grok-voice-tts-1.0":           {"grok", "grok-voice-tts-1.0", []string{"eve", "ara", "rex", "sal", "leo"}, []string{"mp3", "pcm"}, 60000, 0.7, 1.5},
-	"mistralai/voxtral-mini-tts-2603":   {"mistral", "voxtral-mini-tts-2603", []string{"en_paul_neutral"}, []string{"mp3"}, 10000, 1, 1},
-	"mistralai/voxtral-mini-tts-3":      {"mistral", "voxtral-mini-tts-3", []string{"en_paul_neutral"}, []string{"mp3"}, 4096, 1, 1},
-	"google/gemini-3.8-flash-tts":       {"google-ai-studio", "gemini-3.8-flash-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
-	"google/gemini-3.8-flash-lite-tts":  {"google-ai-studio", "gemini-3.8-flash-lite-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
-	"elevenlabs/eleven-v3":              {"elevenlabs", "eleven_v3", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
-	"elevenlabs/eleven-multilingual-v2": {"elevenlabs", "eleven_multilingual_v2", elevenLabsVoices, []string{"pcm", "mp3"}, 10000, 1, 1},
-	"elevenlabs/eleven-flash-v2.5":      {"elevenlabs", "eleven_flash_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
-	"elevenlabs/eleven-turbo-v2.5":      {"elevenlabs", "eleven_turbo_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
-	"microsoft/mai-voice-2.1":           {"azure", "MAI-Voice-2.1", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
-	"microsoft/mai-voice-2.1-flash":     {"azure", "MAI-Voice-2.1-Flash", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"elevenlabs/eleven-v4":                {"elevenlabs", "eleven_v4", elevenLabsVoices, []string{"pcm", "mp3"}, 10000, 1, 1},
+	"elevenlabs/eleven-v4-turbo":          {"elevenlabs", "eleven_v4_turbo", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"elevenlabs/eleven-v3-conversational": {"elevenlabs", "eleven_v3_conversational", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"elevenlabs/eleven-flash-v2":          {"elevenlabs", "eleven_flash_v2", elevenLabsVoices, []string{"pcm", "mp3"}, 30000, 1, 1},
+	"qwen/qwen3-tts":                      {"tinfoil", "qwen3-tts", strings.Fields("aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian"), []string{"wav"}, 4096, 1, 1},
+	"mistralai/voxtral-4b-tts-2603":       {"tinfoil", "voxtral-tts", strings.Fields("neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male"), []string{"wav"}, 4096, 1, 1},
+	"x-ai/grok-voice-tts-1.0":             {"grok", "grok-voice-tts-1.0", []string{"eve", "ara", "rex", "sal", "leo"}, []string{"mp3", "pcm"}, 60000, 0.7, 1.5},
+	"mistralai/voxtral-mini-tts-2603":     {"mistral", "voxtral-mini-tts-2603", []string{"en_paul_neutral"}, []string{"mp3"}, 10000, 1, 1},
+	"mistralai/voxtral-mini-tts-3":        {"mistral", "voxtral-mini-tts-3", []string{"en_paul_neutral"}, []string{"mp3"}, 4096, 1, 1},
+	"google/gemini-3.8-flash-tts":         {"google-ai-studio", "gemini-3.8-flash-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
+	"google/gemini-3.8-flash-lite-tts":    {"google-ai-studio", "gemini-3.8-flash-lite-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
+	"elevenlabs/eleven-v3":                {"elevenlabs", "eleven_v3", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"elevenlabs/eleven-multilingual-v2":   {"elevenlabs", "eleven_multilingual_v2", elevenLabsVoices, []string{"pcm", "mp3"}, 10000, 1, 1},
+	"elevenlabs/eleven-flash-v2.5":        {"elevenlabs", "eleven_flash_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
+	"elevenlabs/eleven-turbo-v2.5":        {"elevenlabs", "eleven_turbo_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
+	"microsoft/mai-voice-2.1":             {"azure", "MAI-Voice-2.1", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"microsoft/mai-voice-2.1-flash":       {"azure", "MAI-Voice-2.1-Flash", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
 }
 
 type Request struct {
