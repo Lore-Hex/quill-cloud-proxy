@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -266,19 +267,30 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	if l.leaseLost.Load() {
 		return errLeaseLost
 	}
+	// The change is made on a copy and kept only once storage has taken it.
+	// After a write that failed the lease still holds what storage holds, so
+	// a later write (letting the job go, say) cannot carry the failed change
+	// along.
+	next := l.job
 	if mutate != nil {
-		mutate(&l.job)
+		mutate(&next)
 	}
-	l.job.LeaseOwner = l.service.workerID
-	l.job.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
-	l.job.Results = nil
-	encoded, err := json.Marshal(l.job)
+	next.LeaseOwner = l.service.workerID
+	next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
+	next.Results = nil
+	return l.put(ctx, next)
+}
+
+// put writes next as the active job under the lease's generation and keeps
+// it as the lease's copy only when storage took it. The caller holds l.mu.
+func (l *auctionJobLease) put(ctx context.Context, next auctionJob) error {
+	encoded, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
 	updated, err := l.service.store.Put(
 		ctx,
-		auctionActiveJobName(l.job.ID),
+		auctionActiveJobName(next.ID),
 		encoded,
 		PutCondition{Generation: l.generation},
 	)
@@ -289,6 +301,7 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	if err != nil {
 		return err
 	}
+	l.job = next
 	l.generation = updated.Generation
 	return nil
 }
@@ -303,29 +316,12 @@ func (l *auctionJobLease) releaseAt(ctx context.Context, nextAttemptAt int64) er
 	if l.leaseLost.Load() {
 		return errLeaseLost
 	}
-	l.job.LeaseOwner = ""
-	l.job.LeaseUntil = 0
-	l.job.NextAttemptAt = max(nextAttemptAt, 0)
-	l.job.Results = nil
-	encoded, err := json.Marshal(l.job)
-	if err != nil {
-		return err
-	}
-	updated, err := l.service.store.Put(
-		ctx,
-		auctionActiveJobName(l.job.ID),
-		encoded,
-		PutCondition{Generation: l.generation},
-	)
-	if errors.Is(err, ErrPrecondition) {
-		l.leaseLost.Store(true)
-		return errLeaseLost
-	}
-	if err != nil {
-		return err
-	}
-	l.generation = updated.Generation
-	return nil
+	next := l.job
+	next.LeaseOwner = ""
+	next.LeaseUntil = 0
+	next.NextAttemptAt = max(nextAttemptAt, 0)
+	next.Results = nil
+	return l.put(ctx, next)
 }
 
 func (l *auctionJobLease) maintain(ctx context.Context, cancel context.CancelFunc) func() {
@@ -775,6 +771,13 @@ func (s *Service) claimAndRunAuctionGrants(
 		if leaseCtx.Err() != nil {
 			return false, leaseCtx.Err()
 		}
+		// Grants are claimed only while a request is still open. A batch
+		// whose requests are all done, taken up again after it was
+		// interrupted while finishing, is finished from what is stored
+		// without a call to the control plane.
+		if len(*pending) == 0 {
+			return false, nil
+		}
 		if stopAtDeadline && s.now().Unix() >= aj.ExpiresAt {
 			return false, nil
 		}
@@ -799,10 +802,6 @@ func (s *Service) claimAndRunAuctionGrants(
 			leaseCtx, cancelLease, lease, aj, payload, states, pending, res.Grants, claimSentAt,
 		); err != nil {
 			return retry, err
-		}
-
-		if len(*pending) == 0 && len(res.Grants) < auctionClaimLimit {
-			return false, nil
 		}
 	}
 	return false, nil
@@ -904,11 +903,12 @@ func (s *Service) runAuctionGrant(
 		return nil
 	}
 	alreadyDelivered := countDeliveredForGrant(states, grant.GrantID)
-	remaining := grant.Quantity - alreadyDelivered
-	if remaining <= 0 || len(*pending) == 0 {
+	// Compared before the subtraction: no quantity the control plane could
+	// send makes the difference wrap into a positive number.
+	if grant.Quantity <= 0 || alreadyDelivered >= grant.Quantity || len(*pending) == 0 {
 		return nil
 	}
-	take := min(remaining, len(*pending))
+	take := min(grant.Quantity-alreadyDelivered, len(*pending))
 	selected := append([]int(nil), (*pending)[:take]...)
 
 	seamGrant := trustedrouter.AuctionGrant{
@@ -959,6 +959,13 @@ func (s *Service) runAuctionGrant(
 					return
 				default:
 				}
+				// Nothing starts once the grant's lease is at its end as
+				// this gateway knows it, whether or not the renewer has
+				// said so yet.
+				if !renewer.heldAt(s.now()) {
+					triggerStop()
+					return
+				}
 				outcome := s.executeAuctionGrantedItem(
 					leaseCtx,
 					aj,
@@ -979,6 +986,7 @@ func (s *Service) runAuctionGrant(
 						GrantID:    seamGrant.GrantID,
 						GatewayID:  auctionGatewayID(aj.ID),
 						StatusCode: outcome.overloadCode,
+						Detail:     outcome.overloadDetail,
 					}); overloadErr != nil && leaseCtx.Err() == nil && !trustedrouter.AuctionUnavailable(overloadErr) {
 						s.logf(
 							"batch.auction_overload_report_failed level=warn id=%q grant_id=%q status=%d",
@@ -990,6 +998,15 @@ func (s *Service) runAuctionGrant(
 					continue
 				}
 				if !outcome.checkpoint {
+					continue
+				}
+				// A result that is ready after the grant was given up is not
+				// kept: the request stays open for a later grant or for the
+				// spot price, and nothing is counted or charged for it.
+				if !renewer.heldAt(s.now()) {
+					s.logf("batch.auction_result_discarded id=%q order_id=%q grant_id=%q index=%d",
+						aj.ID, aj.OrderID, seamGrant.GrantID, index)
+					triggerStop()
 					continue
 				}
 				state, ambiguous, storeErr := s.storeAuctionItemCheckpoint(
@@ -1090,9 +1107,29 @@ type auctionGrantRenewer struct {
 	stopOnce   sync.Once
 	onLostHook func(string)
 
-	mu     sync.Mutex
-	isLost bool
-	onLost func()
+	mu       sync.Mutex
+	isLost   bool
+	onLost   func()
+	giveUpAt time.Time
+}
+
+// heldAt reports whether a request may start under the grant at now: the
+// grant is not lost and now is before the moment it is given up, the lease's
+// end as this gateway knows it less the margin. A run without a renewer has
+// no lease to watch.
+func (r *auctionGrantRenewer) heldAt(now time.Time) bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.isLost && now.Before(r.giveUpAt)
+}
+
+func (r *auctionGrantRenewer) setGiveUpAt(at time.Time) {
+	r.mu.Lock()
+	r.giveUpAt = at
+	r.mu.Unlock()
 }
 
 func (r *auctionGrantRenewer) markLost() {
@@ -1152,13 +1189,23 @@ func (s *Service) startAuctionGrantRenewer(
 	leaseObtainedAt time.Time,
 ) *auctionGrantRenewer {
 	leaseDuration := time.Duration(s.auction.GrantLeaseSeconds) * time.Second
-	giveUpAt := leaseObtainedAt.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
+	base := leaseObtainedAt
+	giveUpAt := base.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
 	waitCtx, stopWait := context.WithCancel(ctx)
 	r := &auctionGrantRenewer{
 		grantID:    grantID,
 		stopWait:   stopWait,
 		done:       make(chan struct{}),
 		onLostHook: s.auctionOnGrantLost,
+		giveUpAt:   giveUpAt,
+	}
+	// A lease already at its end when the renewer starts (the claim's answer
+	// or the writing of its records took that long) is lost before anything
+	// can start under the grant: the caller sees it lost at once.
+	if !s.now().Before(giveUpAt) {
+		r.markLost()
+		close(r.done)
+		return r
 	}
 	go func() {
 		defer close(r.done)
@@ -1168,35 +1215,45 @@ func (s *Service) startAuctionGrantRenewer(
 		}
 		retrying := false
 		for {
-			var waitDur time.Duration
-			if retrying {
-				now := s.now()
-				if !now.Before(giveUpAt) {
-					r.markLost()
-					return
-				}
-				waitDur = s.auction.RetryDelay
-				if rem := giveUpAt.Sub(now); rem < waitDur {
-					waitDur = rem
-				}
-			} else {
-				waitDur = s.auction.GrantRenewInterval
-			}
-			if err := wait(waitCtx, waitDur); err != nil {
-				return
-			}
-			if retrying && !s.now().Before(giveUpAt) {
+			now := s.now()
+			if !now.Before(giveUpAt) {
 				r.markLost()
 				return
 			}
+			// A renewal is due one interval after the lease was last
+			// obtained, and no later than one retry delay before the grant
+			// is given up; a retry is due one retry delay after the failed
+			// try. No wait runs past the moment the grant is given up.
+			var due time.Time
+			if retrying {
+				due = now.Add(s.auction.RetryDelay)
+			} else {
+				due = base.Add(s.auction.GrantRenewInterval)
+				if latest := giveUpAt.Add(-s.auction.RetryDelay); due.After(latest) {
+					due = latest
+				}
+			}
+			waitDur := min(max(due.Sub(now), 0), giveUpAt.Sub(now))
+			if err := wait(waitCtx, waitDur); err != nil {
+				return
+			}
 			renewSentAt := s.now()
-			_, err := s.auction.Grants.AuctionGrantRenew(waitCtx, trustedrouter.AuctionGrantRenewRequest{
+			if !renewSentAt.Before(giveUpAt) {
+				r.markLost()
+				return
+			}
+			// The call itself may not outlast the moment the grant is given up.
+			callCtx, cancelCall := context.WithTimeout(waitCtx, giveUpAt.Sub(renewSentAt))
+			_, err := s.auction.Grants.AuctionGrantRenew(callCtx, trustedrouter.AuctionGrantRenewRequest{
 				GrantID:      grantID,
 				GatewayID:    auctionGatewayID(batchID),
 				LeaseSeconds: s.auction.GrantLeaseSeconds,
 			})
+			cancelCall()
 			if err == nil {
-				giveUpAt = renewSentAt.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
+				base = renewSentAt
+				giveUpAt = base.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
+				r.setGiveUpAt(giveUpAt)
 				retrying = false
 				continue
 			}
@@ -1208,24 +1265,21 @@ func (s *Service) startAuctionGrantRenewer(
 				return
 			}
 			retrying = true
-			if !s.now().Before(giveUpAt) {
-				r.markLost()
-				return
-			}
 		}
 	}()
 	return r
 }
 
 type auctionItemRunOutcome struct {
-	ctxEnded     bool
-	checkpoint   bool
-	result       Result
-	grantID      string
-	capped       auctionCappedTokens
-	overload     bool
-	overloadCode int
-	stopGrant    bool
+	ctxEnded       bool
+	checkpoint     bool
+	result         Result
+	grantID        string
+	capped         auctionCappedTokens
+	overload       bool
+	overloadCode   int
+	overloadDetail string
+	stopGrant      bool
 }
 
 // invokeAuctionGrantedItem is the sole non-test call site that runs a Pool item
@@ -1301,11 +1355,13 @@ func (s *Service) executeAuctionGrantedItem(
 	// the statuses a provider's refusal is final for, and 501, which here can
 	// only be the gateway saying it does not support a parameter on this
 	// route. A 501 that a provider answers is a counted invocation and is
-	// read below as the provider's failure. A refusal the local authorize
-	// made about the grant itself is not the request's: the request stays
-	// open and nothing further starts under the grant.
+	// read below as the provider's failure. A refusal that is not about what
+	// the request asks (one the local authorize made about the grant, or a
+	// failure of the gateway's own after the grant was taken) is not the
+	// request's: the request stays open and nothing further starts under the
+	// grant.
 	if outcome.ProviderAttempts == 0 {
-		if execErr == nil && isAuctionGatewayRefusalStatus(status) && !isAuctionGrantFault(outcome) {
+		if execErr == nil && isAuctionGatewayRefusalStatus(status) && auctionRefusalIsTheRequests(outcome) {
 			result.Error = auctionErrorFromResponse(status, respBody)
 			s.logItemEnd(aj.ID, index, status, 0, "http_error", s.now().Sub(started), Usage{})
 			return auctionItemRunOutcome{
@@ -1351,7 +1407,11 @@ func (s *Service) executeAuctionGrantedItem(
 	}
 
 	// Step 4: provider failed with a status indicating an invalid request.
-	if outcome.ProviderFailed && isAuctionClientErrorStatus(outcome.ProviderRawStatus) {
+	// An answer the ordinary lane's classifier read as the provider account's
+	// own problem is not that, whatever its status: it is the provider's
+	// failure and falls to step 5.
+	accountFailure := isAuctionProviderAccountFailure(outcome)
+	if outcome.ProviderFailed && isAuctionClientErrorStatus(outcome.ProviderRawStatus) && !accountFailure {
 		errStatus := status
 		if errStatus == 0 {
 			errStatus = outcome.ProviderRawStatus
@@ -1371,11 +1431,16 @@ func (s *Service) executeAuctionGrantedItem(
 		if overloadCode == 0 {
 			overloadCode = http.StatusGatewayTimeout
 		}
+		detail := ""
+		if accountFailure {
+			detail = auctionOverloadDetailOutOfCredit
+		}
 		s.logItemEnd(aj.ID, index, overloadCode, outcome.ProviderAttempts, "provider_failed", s.now().Sub(started), Usage{})
 		return auctionItemRunOutcome{
-			overload:     true,
-			overloadCode: overloadCode,
-			stopGrant:    true,
+			overload:       true,
+			overloadCode:   overloadCode,
+			overloadDetail: detail,
+			stopGrant:      true,
 		}
 	}
 
@@ -1445,16 +1510,52 @@ func isAuctionGatewayRefusalStatus(status int) bool {
 	return isAuctionClientErrorStatus(status) || status == http.StatusNotImplemented
 }
 
-// isAuctionGrantFault reports whether the gateway's refusal was about the
-// grant and not about what the request asks. The local authorize records
-// such a refusal on the run with an error type of its own (a grant whose
-// model the handler does not read back unchanged, a grant without its route
-// identity, and the like). No request is to be given a final error for it.
-func isAuctionGrantFault(outcome trustedrouter.AuctionGrantOutcome) bool {
+// The two error types the request handlers record on a run when they close
+// it for the request's own content without having called a provider: the
+// request could not be put into the route's form, or an adapter refused its
+// input before sending anything.
+const (
+	auctionErrorTypeAdapter     = "adapter_error"
+	auctionErrorTypeClientInput = "client_error"
+)
+
+// auctionRefusalIsTheRequests reports whether a refusal the gateway answered
+// without a counted call to a provider is about what the request asks, so
+// that no later run of the same stored request could succeed. It is when the
+// handler refused the request before the grant was touched, and when the run
+// was closed with one of the two error types above. Every other recorded
+// failure is not: a refusal the local authorize made about the grant (it
+// records an error type of its own, such as a grant whose model the handler
+// does not read back unchanged), a failure of the gateway's own that happens
+// to carry such a status, and a run left neither settled nor failed. The
+// request then stays open.
+func auctionRefusalIsTheRequests(outcome trustedrouter.AuctionGrantOutcome) bool {
 	if !outcome.Failed {
-		return false
+		return !outcome.Authorized
 	}
-	return strings.HasPrefix(outcome.ErrorType, "pool_grant_") || outcome.ErrorType == "invalid_pool_grant"
+	return outcome.ErrorType == auctionErrorTypeAdapter || outcome.ErrorType == auctionErrorTypeClientInput
+}
+
+// auctionErrorTypeProviderFunding is the error type the request handlers
+// record on a run when the ordinary lane's classifier reads a provider's
+// answer as its account being out of funds (the classifier is
+// upstreamerror.FundingExhausted, applied by the handlers' failureReason).
+// The worker does not classify provider answers itself.
+const auctionErrorTypeProviderFunding = "provider_funding"
+
+// auctionOverloadDetailPrefix begins the detail of every report about a
+// provider account's own problem. The control plane counts a report whose
+// detail begins so toward the offer's pause whatever its status.
+const (
+	auctionOverloadDetailPrefix      = "provider_account:"
+	auctionOverloadDetailOutOfCredit = auctionOverloadDetailPrefix + "out_of_credit"
+)
+
+// isAuctionProviderAccountFailure reports whether the run was closed for the
+// provider account's own problem. Such a failure is the provider's whatever
+// status it came with: the request stays open and the failure is reported.
+func isAuctionProviderAccountFailure(outcome trustedrouter.AuctionGrantOutcome) bool {
+	return outcome.Failed && outcome.ErrorType == auctionErrorTypeProviderFunding
 }
 
 // isAuctionClientErrorStatus reports whether a status says the request
@@ -1469,12 +1570,28 @@ func isAuctionClientErrorStatus(status int) bool {
 	}
 }
 
+// auctionMaxCountedTokens is the most tokens of one kind the worker counts
+// for one request, whatever its registered pair says. It is far above any
+// real request and small enough that the sums over a grant or a batch (at
+// most 50,000 requests) cannot overflow.
+const auctionMaxCountedTokens int64 = 1 << 40
+
+// auctionSaturatingAdd adds two counts that are not negative and stops at
+// the largest int64 instead of wrapping.
+func auctionSaturatingAdd(a, b int64) int64 {
+	a, b = max(a, 0), max(b, 0)
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
 // capAuctionTokens caps reported usage against the item's registered (I, M)
 // bound. OutputTokens already includes ReasoningTokens across the gateway's
 // adapter and settlement pipeline, so ReasoningTokens is not added a second time.
 func capAuctionTokens(usage trustedrouter.Usage, bound trustedrouter.AuctionRequestBound) auctionCappedTokens {
-	maxPrompt := max(bound[0], 0)
-	maxOutput := max(bound[1], 0)
+	maxPrompt := min(max(bound[0], 0), auctionMaxCountedTokens)
+	maxOutput := min(max(bound[1], 0), auctionMaxCountedTokens)
 
 	rawInput := max(int64(usage.InputTokens), 0)
 	rawCacheRead := max(int64(usage.CacheReadInputTokens), 0)
@@ -1483,7 +1600,7 @@ func capAuctionTokens(usage trustedrouter.Usage, bound trustedrouter.AuctionRequ
 
 	promptTotal := rawInput
 	if usage.InputExcludesCache {
-		promptTotal += rawCacheRead + rawCacheCreate
+		promptTotal = auctionSaturatingAdd(promptTotal, auctionSaturatingAdd(rawCacheRead, rawCacheCreate))
 	}
 
 	output := min(rawOutput, maxOutput)
@@ -1756,9 +1873,9 @@ func settleNumbersForGrant(states []auctionItemState, grantID string) auctionGra
 			continue
 		}
 		out.DeliveredQuantity++
-		out.InputTokens += st.capped.Input
-		out.CachedTokens += st.capped.Cached
-		out.OutputTokens += st.capped.Output
+		out.InputTokens = auctionSaturatingAdd(out.InputTokens, st.capped.Input)
+		out.CachedTokens = auctionSaturatingAdd(out.CachedTokens, st.capped.Cached)
+		out.OutputTokens = auctionSaturatingAdd(out.OutputTokens, st.capped.Output)
 	}
 	return out
 }
@@ -2126,6 +2243,11 @@ func (s *Service) scanAuctionObjects(ctx context.Context, objects []ObjectMeta) 
 			action = func(runCtx context.Context) {
 				s.processAuctionDeadline(runCtx, storedCopy, ajCopy)
 			}
+		case aj.State == auctionStateRegistered && auctionJobNeedsResume(aj, now):
+			entry := trustedrouter.AuctionReadyOrder{OrderID: aj.OrderID, BatchID: aj.ID}
+			action = func(runCtx context.Context) {
+				s.processAuctionReadyOrder(runCtx, entry)
+			}
 		default:
 			// Every other job gets no control-plane call and no write.
 			continue
@@ -2137,6 +2259,39 @@ func (s *Service) scanAuctionObjects(ctx context.Context, objects []ObjectMeta) 
 	}
 	return true
 }
+
+// auctionJobNeedsResume reports whether a registered job has work of its own
+// to take up again, whatever the control plane lists as ready: a retry that
+// was scheduled when the job was last let go (a settle or a claim that
+// failed), or a lease that ran out because the instance holding it stopped.
+// Without this a grant left open or closing would wait for the next offer on
+// its order, or for the batch's deadline, before it was settled. A job let go
+// cleanly has neither mark and is left alone.
+func auctionJobNeedsResume(aj auctionJob, now time.Time) bool {
+	if aj.NextAttemptAt != 0 && aj.NextAttemptAt <= now.Unix() {
+		return true
+	}
+	return aj.LeaseOwner != "" && aj.LeaseUntil <= now.Unix()
+}
+
+// auctionOrderStatus asks the control plane for the batch's own order and
+// refuses an answer that names another order: nothing is deleted, finished or
+// run at spot on the word of an answer about a different order.
+func (s *Service) auctionOrderStatus(ctx context.Context, aj auctionJob) (*trustedrouter.AuctionOrderStatusResult, error) {
+	res, err := s.auction.Orders.AuctionOrderStatus(ctx, trustedrouter.AuctionOrderStatusRequest{
+		OrderID:          aj.OrderID,
+		APIKeyLookupHash: aj.OwnerLookupHash,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || (res.OrderID != "" && res.OrderID != aj.OrderID) {
+		return nil, errAuctionOrderIdentity
+	}
+	return res, nil
+}
+
+var errAuctionOrderIdentity = errors.New("auction order status names another order")
 
 func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) {
 	if aj.State != auctionStateRegistering {
@@ -2176,10 +2331,7 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 		return
 	}
 
-	statusRes, statusErr := s.auction.Orders.AuctionOrderStatus(leaseCtx, trustedrouter.AuctionOrderStatusRequest{
-		OrderID:          aj.OrderID,
-		APIKeyLookupHash: aj.OwnerLookupHash,
-	})
+	statusRes, statusErr := s.auctionOrderStatus(leaseCtx, aj)
 	canDelete := false
 	if statusErr == nil && statusRes != nil {
 		switch statusRes.Status {
@@ -2290,10 +2442,7 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 	}
 
 	// Step 2: check control-plane order status.
-	statusRes, err := s.auction.Orders.AuctionOrderStatus(leaseCtx, trustedrouter.AuctionOrderStatusRequest{
-		OrderID:          aj.OrderID,
-		APIKeyLookupHash: aj.OwnerLookupHash,
-	})
+	statusRes, err := s.auctionOrderStatus(leaseCtx, aj)
 	if err != nil || statusRes == nil {
 		releaseLease(true)
 		return
@@ -2574,12 +2723,12 @@ func (s *Service) finishAuctionBatch(
 	for i, st := range states {
 		itemUsage := st.usage
 		if st.grantID != "" {
-			promptTokens := int(st.capped.Input + st.capped.Cached)
-			completionTokens := int(st.capped.Output)
+			promptTokens := auctionSaturatingAdd(st.capped.Input, st.capped.Cached)
+			completionTokens := max(st.capped.Output, 0)
 			itemUsage = Usage{
-				PromptTokens:     promptTokens,
-				CompletionTokens: completionTokens,
-				TotalTokens:      promptTokens + completionTokens,
+				PromptTokens:     int(promptTokens),
+				CompletionTokens: int(completionTokens),
+				TotalTokens:      int(auctionSaturatingAdd(promptTokens, completionTokens)),
 			}
 		}
 		ordinaryStates[i] = itemState{

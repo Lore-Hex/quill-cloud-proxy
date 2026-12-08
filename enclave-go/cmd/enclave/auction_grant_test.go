@@ -412,6 +412,10 @@ func TestAuctionGrantT6ProviderErrorsOverloadEvidenceAndRedaction(t *testing.T) 
 		{"http_429", 429, `{"error":{"message":"chutes rate limited quoting sensitive prompt text","type":"rate_limit_error"}}`, 429, 429, "provider_error", 3},
 		{"http_500", 500, `{"error":{"message":"chutes internal failure quoting sensitive prompt text","type":"server_error"}}`, 500, 500, "provider_error", 3},
 		{"funding_402", 402, `{"error":{"code":"insufficient_quota","message":"chutes account out of funds top up now"}}`, 503, 503, "provider_funding", 1},
+		// The ordinary lane's classifier reads this 400 as the provider
+		// account being out of funds; the run records that verdict beside
+		// the provider's own status.
+		{"funding_400", 400, `{"error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the API; out of funds"}}`, 503, 503, "provider_funding", 1},
 	}
 
 	for _, tc := range httpCases {

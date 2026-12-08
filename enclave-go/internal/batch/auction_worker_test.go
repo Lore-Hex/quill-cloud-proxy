@@ -1353,11 +1353,8 @@ func TestAuctionWorkerT9GatewayRefusal(t *testing.T) {
 		}
 		h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, key string, _ trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 			if strings.HasSuffix(key, ":0") {
-				return http.StatusBadRequest, "", []byte(`{"error":{"message":"invalid messages","type":"invalid_request_error"}}`), trustedrouter.AuctionGrantOutcome{
-					Failed:           true,
-					ProviderAttempts: 0,
-					ErrorStatus:      http.StatusBadRequest,
-				}, nil
+				// The handler refused the request before the grant was touched.
+				return http.StatusBadRequest, "", []byte(`{"error":{"message":"invalid messages","type":"invalid_request_error"}}`), trustedrouter.AuctionGrantOutcome{}, nil
 			}
 			return http.StatusOK, "req-1", []byte(`{"id":"c1","model":"moonshotai/kimi-k3","usage":{"prompt_tokens":9,"completion_tokens":4}}`), trustedrouter.AuctionGrantOutcome{
 				Authorized: true, Settled: true, ProviderAttempts: 1, ProviderAnswered: true,
@@ -1535,7 +1532,6 @@ func TestAuctionWorkerT10CrashAndResume(t *testing.T) {
 			"grants.renew:grant_open_1",
 			"exec.granted:tr-batch:" + created.ID + ":1",
 			"grants.settle:grant_open_1",
-			"grants.claim:" + orderID,
 		}
 		if !slices.Equal(timeline, wantOrder) {
 			t.Fatalf("timeline = %v, want %v", timeline, wantOrder)
@@ -2388,7 +2384,7 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("mid_run_renew_failure_finishes_inflight_and_stops_new_items", func(t *testing.T) {
+	t.Run("mid_run_renew_failure_discards_inflight_result_and_stops_new_items", func(t *testing.T) {
 		t.Parallel()
 		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
 			opts.Concurrency = 1
@@ -2458,12 +2454,27 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 		if len(h.grantExec.calls) != 1 {
 			t.Fatalf("ExecuteGranted calls = %d, want 1 (item 1 must not start after renew failed)", len(h.grantExec.calls))
 		}
-		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 1 {
-			t.Fatalf("settle reqs = %#v, want delivered=1", h.grants.settleReqs)
+		// The request that was running when the renewal was refused finished
+		// after the grant was lost: its result is not kept, nothing is
+		// counted for it and it stays open.
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want delivered=0", h.grants.settleReqs)
+		}
+		if _, stored := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; stored {
+			t.Fatal("the result that was ready after the grant was lost was kept")
+		}
+		discarded := 0
+		for _, line := range h.logLines() {
+			if strings.HasPrefix(line, "batch.auction_result_discarded ") {
+				discarded++
+			}
+		}
+		if discarded != 1 {
+			t.Fatalf("batch.auction_result_discarded lines = %d, want 1: %v", discarded, h.logLines())
 		}
 	})
 
-	t.Run("zero_pending_still_hands_back_claimed_grant", func(t *testing.T) {
+	t.Run("zero_pending_claims_nothing_and_finishes", func(t *testing.T) {
 		t.Parallel()
 		h := newWorkerHarness(t)
 		created := h.createPoolBatch(t, validPoolCreateBody())
@@ -2497,11 +2508,21 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 
 		runAuctionTickAndWait(t.Context(), h.service)
 
+		// A batch whose requests are all done claims no grant, although its
+		// order is listed with grants on offer: it is finished from what is
+		// stored.
 		if len(h.grantExec.calls) != 0 {
 			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
 		}
-		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].GrantID != "grant_extra" || h.grants.settleReqs[0].DeliveredQuantity != 0 {
-			t.Fatalf("settle reqs = %#v, want grant_extra settled with 0", h.grants.settleReqs)
+		if got := h.grants.nonReadyCalls(); got != 0 {
+			t.Fatalf("grant calls = %d (claims %d), want none", got, len(h.grants.claimReqs))
+		}
+		objects := h.store.snapshotObjects()
+		if _, active := objects[auctionActiveJobName(created.ID)]; active {
+			t.Fatal("the batch is still active")
+		}
+		if _, finished := objects[auctionTerminalJobName(created.ID)]; !finished {
+			t.Fatal("the batch was not finished")
 		}
 	})
 

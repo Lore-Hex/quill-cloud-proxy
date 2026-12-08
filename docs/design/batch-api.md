@@ -207,8 +207,8 @@ compiled constant `auctionGrantsEnabled` in `cmd/enclave/auction_config.go`
 
 ### Request shape
 
-A Pool batch uses `POST /api/beta/batches` with an optional `pool` object after
-`model` and before `requests`:
+A Pool batch uses `POST /api/beta/batches` with an optional `pool` object that
+must come before `requests` (as `endpoint` and `model` must):
 
 - `endpoint`: `/v1/chat/completions`, `/v1/responses`, or `/v1/messages`
   (`/v1/embeddings` is not supported).
@@ -230,11 +230,11 @@ Every item in `requests` is validated at submission:
 - top-level keys must match `[a-z0-9_]+`;
 - forbidden top-level keys are rejected (`provider`, `models`, `plugins`,
   `web_search_options`, `audio`, `deidentify`, `previous_response_id`,
-  `conversation`, `prompt`);
-- `stream` is rejected, `n` must be `1` if set, and `modalities` must be
-  `["text"]` if set;
-- `tools` entries must be objects with `type: "function"` (or `"custom"` on
-  `/v1/messages`);
+  `conversation`, `prompt`, `safety_identifier`, `route`, `allow_fallbacks`);
+- `stream` is rejected, `n` must be `1` if set, `modalities` must be
+  `["text"]` if set, and `store` and `background` must be absent or `false`;
+- `tools` entries must be objects with `type: "function"`; on `/v1/messages`
+  the `type` may also be `"custom"` or be left out;
 - inputs must be text-only (media content types and media keys are rejected);
 - output token cap fields are checked per endpoint (`max_tokens`,
   `max_completion_tokens`, `max_output_tokens` on `/v1/chat/completions`;
@@ -268,9 +268,12 @@ batch workers never inspect them:
 ### Worker execution
 
 When enabled, a dedicated worker goroutine polls the control plane's
-`orders/ready` endpoint (up to 500 orders per page, 20 pages per tick). Any
-error enters a quiet state that polls once every 60 seconds with no store calls
-or per-poll log lines. On success, the tick dispatches work without waiting for
+`orders/ready` endpoint (up to 500 orders per page, 20 pages per tick). Every
+Pool route is called on the first configured control-plane endpoint only (the
+billing authority, where orders and grants live), one try per call: a Pool
+call never fails over to a later endpoint and writes no transport log line.
+Any error enters a quiet state that polls once every 60 seconds with no store
+calls or per-poll log lines. On success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
@@ -282,8 +285,10 @@ heartbeats:
    recorded numbers, then renew `open` records (continuing on success or closing
    and settling on a final refusal: `400`, `404`, `409`, `410`, or `422` with
    an error type).
-2. Loop `grants/claim` (`gateway_id = "pool:" + batch_id`, limit 100, lease
-   600 s). Each claimed grant is written create-only to sealed storage before
+2. While a request of the batch is still open, loop `grants/claim`
+   (`gateway_id = "pool:" + batch_id`, limit 100, lease 600 s). A batch whose
+   requests are all done claims nothing, even while its order is listed with
+   grants on offer. Each claimed grant is written create-only to sealed storage before
    any request runs under it, and lease renewal starts immediately for every
    recorded grant in the claim (stopping when that grant closes). Its
    `(provider, model)` pair must resolve in the compiled confidential route
@@ -293,10 +298,20 @@ heartbeats:
    zero per-item control-plane authorize, settle, or refund calls. Each item
    gets a 9-minute per-item time limit.
    - Settled outcomes checkpoint the result and cap reported prompt, cache-read,
-     and output tokens against the item's registered bound.
-   - Gateway `400`/`413`/`415`/`422` refusals (`ProviderAttempts == 0`,
-     regardless of `outcome.Failed`), provider `400`/`413`/`415`/`422` refusals
-     (`ProviderFailed`), and interrupted items (`ProviderInterrupted`) that
+     and output tokens against the item's registered bound: negative reported
+     counts count as zero, prompt plus cache tokens never exceed the prompt
+     bound, output never exceeds the output bound, one request counts at most
+     2^40 tokens of a kind, and the sums over a grant or a batch stop at the
+     largest 64-bit value instead of wrapping.
+   - Gateway `400`/`413`/`415`/`422`/`501` refusals made before any provider
+     call (`ProviderAttempts == 0`; a `501` here is the gateway not supporting
+     a parameter on that route) that are about what the request asks: the
+     handler refused before the grant was touched, or closed the run with the
+     error type `client_error` or `adapter_error`. Provider
+     `400`/`413`/`415`/`422` refusals (`ProviderFailed`; a provider's `501` is
+     a provider failure, below), unless the ordinary lane's classifier read
+     the answer as the provider account's own problem (below). And
+     interrupted items (`ProviderInterrupted`) that
      began answering before the 9-minute item deadline become final error
      checkpoints counted as delivered with zero tokens (the timeout error uses
      `type: "timeout_error"`, `code: "pool_request_timeout"`, and discards
@@ -304,21 +319,39 @@ heartbeats:
    - Unanswered item-deadline interruptions (`ProviderInterrupted`) and other
      provider failures (`ProviderFailed`) leave the item pending, report
      `grants/overload` once without retry (with `ProviderRawStatus` or `504`
-     when `0`, and no detail; non-`AuctionUnavailable` report errors log one
-     warning line with batch id, grant id, and reported status), and stop
-     starting further items under that grant while in-flight items finish.
+     when `0`; non-`AuctionUnavailable` report errors log one warning line
+     with batch id, grant id, and reported status), and stop starting further
+     items under that grant while in-flight items finish. The report carries
+     no detail, with one exception: a provider answer that the ordinary lane's
+     classifier read as the provider account being out of funds (the run's
+     error type `provider_funding`) is a provider failure whatever its status,
+     `400` and `422` included, and its report carries the provider's status
+     and the detail `provider_account:out_of_credit`. The worker has no
+     classifier of its own.
    - Other outcomes (gateway stops, non-client `ProviderAttempts == 0` answers,
-     or interruptions without an item deadline) leave the item pending, report
-     nothing, and stop the grant.
+     a gateway refusal that is not about what the request asks, such as
+     `pool_grant_model_mismatch` or a failure of the gateway's own that
+     carries one of those statuses, or interruptions without an item
+     deadline) leave the item pending, report nothing, and stop the grant.
 4. Closing a grant sums durable item checkpoints carrying that grant ID, writes
    the exact settle numbers into the sealed grant record in state `closing`
    before calling `grants/settle`, and transitions the record to `settled` (or
    `refused` only on a final refusal: `400`, `404`, `409`, `410`, or `422` with
    an error type; all other answers, including typed `401`/`403`/`408`/`429`,
-   keep the `closing` record for retry). While held, grants renew every 200
-   seconds; a final refusal ends that grant at once (waiting grants lost before
-   their turn are not run), while transient renew failures retry every 30
-   seconds and give up 30 seconds before the end of the lease last obtained.
+   keep the `closing` record for retry). A grant's lease runs from the moment
+   its claim, or its last successful renewal, was sent, not from the answer.
+   While held, a grant is renewed 200 seconds after its lease was last
+   obtained; a final refusal ends that grant at once (waiting grants lost
+   before their turn are not run), while transient renew failures retry every
+   30 seconds, and the grant is given up 30 seconds before the end of the
+   lease last obtained. That moment is the lease's end as the gateway keeps
+   it, for both of these rules: no request of the grant starts at or after it
+   (checked against the clock at each start, not only by the renewal loop),
+   and a result that becomes ready at or after it is discarded, so that the
+   request stays open for a later grant or the spot price, is not counted in
+   `delivered_quantity` and is not charged (one log line,
+   `batch.auction_result_discarded`). A request that is running across a
+   successful renewal continues under the renewed lease and is kept.
 5. Once no items are pending and no grant record is `open` or `closing`, the
    worker writes the terminal job (`completed`) with batch token totals equal
    to the capped settled token counts for granted items (while each item's own
@@ -335,6 +368,14 @@ active prefix:
   canceled, checked with `orders/status`, and deleted (active job and sealed
   input) once confirmed `canceled`, `expired`, `rejected`, or `404` with an
   error type. Grants are never claimed for `"registering"` jobs.
+- Registered jobs before `ExpiresAt` that have work of their own left are
+  taken up again whatever `orders/ready` lists: a job whose retry is due (a
+  settle or a claim failed 30 seconds or more ago) and a job whose job lease
+  ran out (its worker stopped). Open and `closing` grant records are resumed
+  as in step 1, and a batch that was interrupted while finishing is finished
+  from what is stored. A job let go cleanly gets no call and no write.
+- An `orders/status` answer that names another order is ignored: nothing is
+  deleted, finished or run at the spot price on it.
 - Registered jobs at or past `ExpiresAt` settle/resume existing grants, check
   `orders/status` (deferring with retry delay if the order is still
   `pending_new`, `new`, or `partially_filled`), drain remaining offered grants

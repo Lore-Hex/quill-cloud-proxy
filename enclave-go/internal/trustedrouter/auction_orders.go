@@ -180,6 +180,10 @@ func AuctionUnavailable(err error) bool {
 	return true
 }
 
+// auctionBillingAuthorityEndpoint is the index, in the client's ordered
+// endpoints, of the one every Pool route is called on.
+const auctionBillingAuthorityEndpoint = 0
+
 func (c *Client) postAuctionJSON(
 	ctx context.Context,
 	route string,
@@ -199,7 +203,13 @@ func (c *Client) postAuctionJSON(
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return c.postJSON(callCtx, path, payload, out)
+	// Orders, grants and holds live with the billing authority, the first
+	// configured endpoint. A Pool call goes there and nowhere else: it is
+	// made once, it never moves to a fallback endpoint (whose answer about
+	// an order would be another database's), and so the transport writes no
+	// failover line for it, however often the worker asks.
+	_, err := c.postJSONAtEndpoint(callCtx, path, payload, out, auctionBillingAuthorityEndpoint)
+	return err
 }
 
 func (c *Client) AuctionOrderRegister(

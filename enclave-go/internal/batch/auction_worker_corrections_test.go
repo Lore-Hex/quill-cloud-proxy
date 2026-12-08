@@ -355,17 +355,18 @@ func TestAuctionWorkerC1OutcomeClassification(t *testing.T) {
 			wantItem1Ran:      false,
 		},
 		{
-			// The same status and the same recorded failure without a grant's
-			// error type is the request's own: final, as any 400 of the
-			// gateway's before a provider call.
-			name: "step2d_attempts_zero_request_fault_400_recorded_is_final",
+			// The same status on a run the handler closed for the request's
+			// own input, after the grant was taken and without a counted
+			// provider call, is the request's own: final.
+			name: "step2d_attempts_zero_client_input_400_recorded_is_final",
 			item0Fn: func(_ *manualDeadlineContext) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 				return http.StatusBadRequest, "",
 					[]byte(`{"error":{"message":"bad request","type":"invalid_request_error"}}`),
 					trustedrouter.AuctionGrantOutcome{
+						Authorized:  true,
 						Failed:      true,
 						ErrorStatus: http.StatusBadRequest,
-						ErrorType:   "invalid_request_error",
+						ErrorType:   "client_error",
 					}, nil
 			},
 			wantItem0Stored:   true,
@@ -374,6 +375,62 @@ func TestAuctionWorkerC1OutcomeClassification(t *testing.T) {
 			wantOutputTokens:  5,
 			wantOverloadCount: 0,
 			wantItem1Ran:      true,
+		},
+		{
+			// So is a run closed because the request could not be put into
+			// the route's form, here with the gateway's 501.
+			name: "step2e_attempts_zero_adapter_501_recorded_is_final",
+			item0Fn: func(_ *manualDeadlineContext) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusNotImplemented, "",
+					[]byte(`{"error":{"message":"not_supported_in_alpha","type":"invalid_request_error"}}`),
+					trustedrouter.AuctionGrantOutcome{
+						Authorized:  true,
+						Failed:      true,
+						ErrorStatus: http.StatusNotImplemented,
+						ErrorType:   "adapter_error",
+					}, nil
+			},
+			wantItem0Stored:   true,
+			wantDelivered:     2,
+			wantInputTokens:   10,
+			wantOutputTokens:  5,
+			wantOverloadCount: 0,
+			wantItem1Ran:      true,
+		},
+		{
+			// A failure of the gateway's own after the grant was taken (an
+			// adapter's local failure that happens to carry a 422) says
+			// nothing about the request: it stays open, nothing is reported
+			// and nothing further starts under the grant.
+			name: "step2f_attempts_zero_gateway_failure_422_stays_open",
+			item0Fn: func(_ *manualDeadlineContext) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusUnprocessableEntity, "",
+					[]byte(`{"error":{"message":"upstream provider error","type":"provider_error"}}`),
+					trustedrouter.AuctionGrantOutcome{
+						Authorized:  true,
+						Failed:      true,
+						ErrorStatus: http.StatusUnprocessableEntity,
+						ErrorType:   "provider_error",
+					}, nil
+			},
+			wantItem0Stored:   false,
+			wantDelivered:     0,
+			wantOverloadCount: 0,
+			wantItem1Ran:      false,
+		},
+		{
+			// A run that took the grant and was left neither settled nor
+			// failed is not a refusal of the request either.
+			name: "step2g_attempts_zero_authorized_and_left_open_400_stays_open",
+			item0Fn: func(_ *manualDeadlineContext) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusBadRequest, "",
+					[]byte(`{"error":{"message":"bad request","type":"invalid_request_error"}}`),
+					trustedrouter.AuctionGrantOutcome{Authorized: true}, nil
+			},
+			wantItem0Stored:   false,
+			wantDelivered:     0,
+			wantOverloadCount: 0,
+			wantItem1Ran:      false,
 		},
 		{
 			// The same status from a provider is the provider's failure: the
@@ -1135,7 +1192,25 @@ func TestAuctionWorkerC4NonBlockingTickAndPool(t *testing.T) {
 			opts.Concurrency = 1
 		})
 		b1 := h.createPoolBatch(t, singleReqBody())
-		b2 := h.createPoolBatch(t, singleReqBody())
+		// b2's deadline comes after five minutes, within the lease of the
+		// grant b1's held request runs under: that request's result is still
+		// kept when it is released. The control plane's answer carries the
+		// deadline the order asked for.
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "new",
+				CeilingPrice:     3500,
+				HoldMicrodollars: 120000,
+				ExpiresAt:        h.clock.Now().Add(time.Duration(req.LifetimeSeconds) * time.Second).UTC().Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		b2 := h.createPoolBatch(t, bytes.Replace(singleReqBody(), []byte(`"finish_within": "4h"`), []byte(`"finish_within": "5m"`), 1))
+		if b2.Pool == nil || b2.Pool.FinishWithin != "5m" {
+			t.Fatalf("b2 pool = %#v, want finish_within 5m", b2.Pool)
+		}
 
 		b1Started := make(chan struct{})
 		releaseB1 := make(chan struct{})
@@ -1187,7 +1262,7 @@ func TestAuctionWorkerC4NonBlockingTickAndPool(t *testing.T) {
 		<-b1Started
 
 		// Advance to 30s before b2's deadline: scan runs on interval, nothing expired yet.
-		h.clock.Advance(4*time.Hour - 30*time.Second)
+		h.clock.Advance(5*time.Minute - 30*time.Second)
 		h.service.runAuctionTick(t.Context())
 
 		// Advance 40s (10s past b2's deadline, but < 60s ScanInterval): scan must not run yet.
@@ -1899,8 +1974,13 @@ func TestAuctionWorkerC5GrantRenewal(t *testing.T) {
 		if len(h.grantExec.calls) != 1 {
 			t.Fatalf("ExecuteGranted calls = %d, want 1 (item 1 must not start after lease expired)", len(h.grantExec.calls))
 		}
-		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 1 {
-			t.Fatalf("settle reqs = %#v, want delivered=1", h.grants.settleReqs)
+		// The request that was still running when the grant was given up is
+		// not kept: its result came after the lease could be trusted.
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want delivered=0", h.grants.settleReqs)
+		}
+		if _, stored := h.store.snapshotObjects()[auctionItemResultName(created.ID, 0)]; stored {
+			t.Fatal("the result that was ready after the grant was given up was kept")
 		}
 	})
 }
