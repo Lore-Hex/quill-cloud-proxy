@@ -181,7 +181,11 @@ func TestFetchFallsBackToTheSecondHostForTheWholePair(t *testing.T) {
 		name  string
 		serve http.HandlerFunc
 		limit time.Duration
-		want  string
+		// soundFileFirst: the first host serves its document soundly before
+		// its bundle fails to answer, so the document has to arrive inside
+		// the limit when that host is asked alone, too.
+		soundFileFirst bool
+		want           string
 	}{
 		{name: "document not found", serve: at(documentPath, status(http.StatusNotFound, document), document, bundle), want: "document: HTTP status 404"},
 		{name: "bundle not found", serve: at(bundlePath, status(http.StatusNotFound, bundle), document, bundle), want: "bundle: HTTP status 404"},
@@ -194,8 +198,13 @@ func TestFetchFallsBackToTheSecondHostForTheWholePair(t *testing.T) {
 		{name: "bundle cut short", serve: at(bundlePath, cutShort, document, bundle), want: "bundle: unexpected EOF"},
 		{name: "empty document", serve: files("", bundle), want: "document: empty"},
 		{name: "empty bundle", serve: files(document, ""), want: "bundle: empty"},
-		{name: "document never answered", serve: at(documentPath, hang, document, bundle), limit: time.Second, want: "document: "},
-		{name: "bundle never answered", serve: at(bundlePath, hang, document, bundle), limit: time.Second, want: "bundle: "},
+		// A host that never answers is only found out by the time limit, so
+		// these two cases run in real time. The limit is three seconds, not
+		// the shortest that works on an idle machine: everything that has to
+		// answer inside it (the second host, and the first host's sound file)
+		// then still does so on a busy CI runner under the race detector.
+		{name: "document never answered", serve: at(documentPath, hang, document, bundle), limit: 3 * time.Second, want: "document: "},
+		{name: "bundle never answered", serve: at(bundlePath, hang, document, bundle), limit: 3 * time.Second, soundFileFirst: true, want: "bundle: "},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			first, firstServer := startTrustHost(t, test.serve)
@@ -219,9 +228,10 @@ func TestFetchFallsBackToTheSecondHostForTheWholePair(t *testing.T) {
 			}
 
 			// The same first host alone: the failure is reported, with the
-			// host and the step. Nothing has to answer in time here, so a
-			// host that never answers gets a short limit.
-			if test.limit != 0 {
+			// host and the step. Where nothing has to answer in time, a host
+			// that never answers gets a short limit. Where its document must
+			// arrive before its bundle hangs, it keeps the case's own limit.
+			if test.limit != 0 && !test.soundFileFirst {
 				limit = 100 * time.Millisecond
 			}
 			alone := testFetcher(t, limit, []*httptest.Server{firstServer}, first.name)
