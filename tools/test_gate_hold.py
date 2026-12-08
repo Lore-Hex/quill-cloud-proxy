@@ -1087,7 +1087,7 @@ class Wiring(unittest.TestCase):
         # The library's functions declare locals named deadline, which a stop
         # hook they call would read instead of a global of that name.
         self.assertNotRegex(SECONDARY, r"(?m)^\s*deadline=")
-        self.assertEqual(SECONDARY.count("forward_deadline_passed"), 4)  # definition and three uses
+        self.assertEqual(SECONDARY.count("forward_deadline_passed"), 5)  # definition and four uses
 
     def test_us_west_has_a_forward_deadline(self) -> None:
         body = step("Roll US West GCP MIG")
@@ -1126,7 +1126,7 @@ class Wiring(unittest.TestCase):
         # A region that passes just before its forward deadline still re-adds
         # itself and reconciles DNS (with re-attestation and the Route 53 sync)
         # after the last deadline check.
-        tail = 3
+        tail = 4
 
         def path(until: str, failing: str | None) -> float:
             """Every step up to `until`; `failing` costs its whole limit, the
@@ -1151,6 +1151,27 @@ class Wiring(unittest.TestCase):
         worst = max(primary_fails, wave_fails, west_fails, all_pass)
         # Keep a margin for what the model cannot see (runner start-up, the gaps).
         self.assertLessEqual(worst + 5, limit, (primary_fails, wave_fails, west_fails, all_pass))
+
+    def test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet(self) -> None:
+        """A pass over 32 VMs can take three minutes (#1023). Some steps also
+        wait for the balancer's capacity (up to two), its drain and a DNS TTL."""
+        floors = {
+            "Reconcile enclave DNS": 4,
+            "Drain us-central1 from canonical API DNS": 8,
+            "Wait for us-central1 MIG to be stable": 36,
+            "Reconcile DNS before us-central1 canary": 4,
+            "Restore us-central1 canonical drain state": 6,
+            "Clear healthy rollout-created canonical drains": 5,
+        }
+        # A step added later that runs a pass needs a floor too. The rolls and
+        # recoveries run theirs inside their own deadlines.
+        limits = {s.get("name"): s["timeout-minutes"]
+                  for s in yaml.safe_load(WORKFLOW)["jobs"]["rollout"]["steps"] if re.search(
+                      r"reconcile_dns_pass|reconcile_and_copy_backup_dns|--apply\b"
+                      r"|cleanup-enclave-rollout-drains\.sh", s.get("run", ""))}
+        self.assertEqual(set(limits), set(floors))
+        for name, minutes in floors.items():
+            self.assertGreaterEqual(limits[name], minutes, name)
 
     def test_request_path_failures_carry_the_control_plane_status(self) -> None:
         start = VERIFY.index("verify_streaming_authorization() {")

@@ -193,15 +193,25 @@ trap "trap '' TERM INT PIPE; exit 130" INT
 trap "trap '' TERM INT PIPE; exit 143" TERM
 
 # A pass that fails does not fail the roll, as it never has (every caller
-# runs this through rollout_step or `|| true`); only the copy after it can
-# (enclave-rollout-drain-lib.sh, reconcile_and_copy_backup_dns_going_on).
-# `draining`, right after the drain: there a copy that left any backup name
-# as it was fails the roll too, before the region is touched.
-reconcile_dns() {
+# runs this through rollout_step, reconcile_dns or `|| true`); only the copy
+# after it can (enclave-rollout-drain-lib.sh,
+# reconcile_and_copy_backup_dns_going_on). `draining`, right after the drain:
+# there a copy that left any backup name as it was fails the roll too, before
+# the region is touched. A second argument makes this reconcile_dns's second
+# try: the status the first one failed with, returned as it is if there may
+# be none.
+reconcile_dns_once() {
   local lock="${lock_dir}/dns-reconcile.lock"
   local mode="${1-}"
+  local failed="${2-}"
   (
     flock 9
+    if [ -n "${failed}" ]; then
+      if forward_deadline_passed || { [ "${promoted}" -eq 0 ] && peer_failed; }; then
+        exit "${failed}"
+      fi
+      echo "::warning::${region}: the copy to the backup domains failed (${failed}); reconciling and copying once more" >&2
+    fi
     QUILL_RECONCILE_APPLY=1 \
     QUILL_API_HOST=api.trustedrouter.com \
     QUILL_DNS_ZONE=trustedrouter-com \
@@ -211,6 +221,49 @@ reconcile_dns() {
     QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS="${QUILL_ALLOW_DRAINED_REGIONAL_PROMOTION_REGIONS:-}" \
       reconcile_and_copy_backup_dns_going_on "${mode}"
   ) 9>"${lock}"
+}
+
+# reconcile_dns_once, and once more if its copy failed. The scheduled
+# reconciler is not under this lock: when it changes a record between this
+# pass and its copy (as it does when it withdraws the balancer), the copy
+# finds nothing of what its pass published and refuses. On 2026-12-08 that
+# rolled two healthy regions back. A second pass publishes to the record as
+# it is now. Not past the deadline, nor before promotion once a peer failed,
+# both read with the lock held: the wait for it can be long, and the time a
+# roll can take after its deadline stays what it was.
+reconcile_dns() {
+  local status=0 failed
+  reconcile_dns_once "$@" || status=$?
+  if [ "${status}" -ne 0 ]; then
+    failed="${status}"
+    status=0
+    reconcile_dns_once "${1-}" "${failed}" || status=$?
+    if [ "${status}" -ne 0 ]; then check_not_aborted; fi
+  fi
+  return "${status}"
+}
+
+# In a wave, ahead of `update_drain set`: takes the region out of the balancer
+# under the lock, then waits out the balancer's settle time with the lock free,
+# so that the regions of a wave wait at the same time and not one after the
+# other. update_drain then finds the region out and records its drain at once.
+# No drain is recorded before the wait is over, as in `--set-drain-region`.
+take_out_of_balancer() {
+  local lock="${lock_dir}/dns-reconcile.lock"
+  local settle
+  settle="$(
+    (
+      flock 9
+      QUILL_API_HOST=api.trustedrouter.com \
+      QUILL_DNS_ZONE=trustedrouter-com \
+        uv run --script tools/reconcile-enclave-dns.py --start-drain-region "${region}"
+    ) 9>"${lock}"
+  )" || return
+  if ! [[ "${settle}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "${region}: --start-drain-region did not print the seconds to wait" >&2
+    return 1
+  fi
+  interruptible sleep "${settle}"
 }
 
 update_drain() {
@@ -256,11 +309,11 @@ wait_region_stable_with_dns_refresh() {
     if gcloud compute instance-groups managed wait-until "${target_mig}" \
       --region="${target_region}" --project=quill-cloud-proxy \
       --stable --timeout=10; then
-      reconcile_dns
+      reconcile_dns_once
       return 0
     fi
     echo "${target_region} still rolling; refreshing attested DNS membership (${i}/${wait_rounds})"
-    reconcile_dns || true
+    reconcile_dns_once || true
     sleep 5
   done
   echo "${target_region} MIG did not stabilize before timeout" >&2
@@ -305,6 +358,9 @@ fi
 echo "draining ${region} from canonical API DNS"
 record_state started
 drain_started=1
+if [ -n "${wave_dir}" ]; then
+  rollout_step take_out_of_balancer
+fi
 rollout_step update_drain set "${region}" rollout
 rollout_step reconcile_dns draining
 rollout_step interruptible bash tools/wait-canonical-drained.sh "${region}"

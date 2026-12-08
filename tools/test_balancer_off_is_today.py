@@ -636,9 +636,22 @@ class OffIsToday(unittest.TestCase):
             # A one-line step before, so with no newline at its end.
             CANARY_STEP: ("source tools/enclave-rollout-drain-lib.sh\nreconcile_dns_pass\n", alone.rstrip("\n")),
         }
+        # Time limits changed since: the steps that reconcile DNS got longer ones
+        # for a fleet the autoscalers have grown, out of the wait for the group.
+        # Minutes now, and before.
+        limits = {
+            "Reconcile enclave DNS": (4, 3),
+            STABLE_STEP: (36, 40),
+            CANARY_STEP: (4, 3),
+            RESTORE_STEP: (6, 5),
+        }
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
         for step in after["steps"]:
+            limit = limits.pop(step.get("name"), None)
+            if limit is not None:
+                self.assertEqual(step["timeout-minutes"], limit[0], step["name"])
+                step["timeout-minutes"] = limit[1]
             line = added.get(step.get("name"))
             if line is not None:
                 self.assertEqual(step["run"].count(line), 1, step["name"])
@@ -648,6 +661,7 @@ class OffIsToday(unittest.TestCase):
                 self.assertEqual(step["run"].count(swap[0]), 1, step["name"])
                 step["run"] = step["run"].replace(swap[0], swap[1])
         self.assertEqual(replaced, {})
+        self.assertEqual(limits, {})
         # Every step: name, condition, limit, environment and text. Every gate
         # is a step, so every gate is what it was.
         self.assertEqual(after, before)
@@ -721,7 +735,10 @@ class FailedPassTests(unittest.TestCase):
         result = roll_secondary(harness, RECONCILE_STATUS="1", COPY_STATUS="1")
         self.assertNotEqual(result.returncode, 0)
         commands = harness.commands()
-        self.assertEqual(commands[commands.index(RECONCILE) + 1], COPY)
+        # After one more pass and copy (tools/test_secondary_wave.py).
+        first = commands.index(RECONCILE)
+        self.assertEqual(commands[first:first + 4], [RECONCILE, COPY] * 2)
+        self.assertEqual(commands.count(COPY), 2)
         self.assertNotIn(WITHDRAW, commands)
         self.assertNotIn(f"bash tools/deploy-gcp-mig.sh {REGION}", commands)
         self.assertTrue(any(line.startswith("bash tools/recover-gcp-region.sh") for line in commands))
@@ -970,8 +987,10 @@ class AutoscaledGroups(unittest.TestCase):
         self.assertEqual(harness.state()["size"], 6)
         self.assertIn("is autoscaled: it keeps its size of 6", result.stderr)
 
-    def test_a_grown_group_rolls_with_a_surge_of_half_of_it_per_zone(self) -> None:
-        for size, zones, surge in ((2, 2, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6)):
+    def test_an_autoscaled_group_rolls_with_a_surge_of_two_or_half_of_it_per_zone(self) -> None:
+        # A pair gets two per zone, so that two VMs in one zone roll together;
+        # never less than MAX_SURGE (one zone of a pair).
+        for size, zones, surge in ((2, 3, 6), (2, 2, 4), (2, 1, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6)):
             harness = Harness(self, autoscaler="OFF", size=size,
                               zones=[f"{REGION}-{letter}" for letter in "abc"[:zones]])
             result = deploy_mig_block(harness)

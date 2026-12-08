@@ -1659,8 +1659,8 @@ esac
         self.assertIn("(${i}/${wait_rounds})", secondary)
 
     def test_primary_stability_wait_and_rollback_cover_two_readiness_holds(self) -> None:
-        # One surge VM per zone: two VMs in ONE zone are replaced one after the
-        # other, each held ready for MIN_READY (600 s). 2026-09-21: the primary
+        # Two VMs in ONE zone are replaced one after the other when it has room for
+        # only one more, each held ready for MIN_READY (600 s). 2026-09-21: the primary
         # step's 15-minute cap failed a healthy rollout at the second hold.
         workflow = (
             ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"

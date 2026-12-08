@@ -715,10 +715,10 @@ jobs:
     # Every step below has an enforced limit, and a failed step ends the job,
     # so at most one region recovers. Summed from those limits only, the worst
     # case is US West failing after the wave: about 355 minutes, leaving about
-    # 5 under GitHub's 360. That is every step's timeout on the path, four
+    # 5 under GitHub's 360. That is every step's timeout on the path, three
     # capped gate attempts with bounded reads, the wave's 55-minute forward
     # deadline plus its post-promotion tail (re-adding the region and
-    # reconciling DNS, about 3 minutes, which runs after the deadline check),
+    # reconciling DNS, about 4 minutes, which runs after the deadline check),
     # US West's whole step limit (its forward deadline, its hold and recovery),
     # and the job-wide control-plane hold budget (TR_CP_HOLD_BUDGET_SECONDS,
     # 20 minutes) for the holds before it. A region's forward deadline grows
@@ -784,7 +784,9 @@ jobs:
           aws-region: us-east-1
 
       - name: Reconcile enclave DNS
-        timeout-minutes: 3
+        # A pass over 32 VMs, the most the autoscalers allow, can take three
+        # minutes on its own (#1023's bench), and the backup domains follow it.
+        timeout-minutes: 4
         env:
           QUILL_RECONCILE_APPLY: "1"
           QUILL_API_HOST: api.trustedrouter.com
@@ -919,16 +921,17 @@ jobs:
         # so attested DNS can publish them before deleting the old generation.
         #
         # The budget covers TWO readiness holds in a row, like the secondary
-        # regions' (tools/roll-secondary-region.sh). A regional MIG surges one
-        # VM per ZONE, so when both VMs sit in the same zone the replacements
-        # are made one after the other: about 23 minutes. That became the
-        # normal case here on 2026-09-21: us-central1-c had no capacity, and
-        # us-central1-f cannot host Intel TDX at all, which leaves zone b for
-        # both VMs. The old 15-minute cap only fit two replacements in parallel.
-        # 40 minutes: the slowest of the last 12 runs took 26.2 (2026-11-13),
-        # so this keeps over 50% headroom and gives the job's worst case its
-        # margin under GitHub's 360-minute limit (see timeout-minutes above).
-        timeout-minutes: 40
+        # regions' (tools/roll-secondary-region.sh). us-central1's two VMs are
+        # both in zone b (since 2026-09-21: zone c had no capacity, and zone f
+        # cannot host Intel TDX at all). tools/deploy-gcp-mig.sh asks for two
+        # new VMs in a zone at once, but a zone with room for only one more
+        # replaces them one after the other: about 23 minutes. The old
+        # 15-minute cap only fit two replacements in parallel.
+        # 36 minutes: 72 rollouts to 2026-12-08 took 25.7 to 27.4. At 32 VMs a
+        # longer DNS pass can run each side of "stable", 6 minutes in all. The
+        # rest of the headroom gives the job's worst case its margin under
+        # GitHub's 360-minute limit (see timeout-minutes above).
+        timeout-minutes: 36
         env:
           QUILL_RECONCILE_APPLY: "1"
           QUILL_API_HOST: api.trustedrouter.com
@@ -982,7 +985,7 @@ jobs:
             "${{ needs.build-and-release.outputs.image_digest }}"
 
       - name: Reconcile DNS before us-central1 canary
-        timeout-minutes: 3
+        timeout-minutes: 4
         env:
           QUILL_RECONCILE_APPLY: "1"
           QUILL_API_HOST: api.trustedrouter.com
@@ -1045,7 +1048,9 @@ jobs:
           aws-region: us-east-1
 
       - name: Restore us-central1 canonical drain state
-        timeout-minutes: 5
+        # The balancer's capacity, then a pass: nearly 4 minutes at 8 VMs when
+        # slow, and less than 2 more at 32.
+        timeout-minutes: 6
         if: ${{ steps.canary_us.outcome == 'success' }}
         env:
           PREV_DRAIN_STATE: ${{ steps.prev.outputs.us_central1_drain_state }}
