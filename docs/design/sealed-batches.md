@@ -134,7 +134,9 @@ answers as an unknown route does.
    from instance metadata or from anything observed in the cloud project.
    Audiences, the issuer, the project number, the service account, the
    signer identity, the trust hosts and the bucket are compiled constants.
-   There is no emergency override.
+   There is no emergency override. The one thing custody reads from the
+   platform is the drain attribute (see "Operations"), which can only make
+   an instance do less: it stops the instance from making new epochs.
 2. **One function serializes a seed**, and only the hand-off calls it. A
    source test pins that.
 3. **Bounded, and apart from serving.** The manager runs in its own
@@ -190,8 +192,15 @@ fetch failed. A new list is pushed only on top of the head it was computed
 from; if `main` moved, the job reads the head again. All publishing jobs
 (release, daily re-issue, prune) run one at a time. So two different lists
 never get one issue time, and a re-issue cannot bring back a digest that a
-release has removed. Every issued list and its signature stay in the
-repository's history, and every signature in the public log.
+release has removed.
+
+**Signed only once it is on `main`.** A job first pushes the new list to
+`main`; the signing workflow then signs the bytes of the commit that started
+it. A job that stops before its push leaves nothing signed, so there is no
+signed list that the next job cannot see, and every signed list and its
+signature are in the repository's history and the public log. Before it
+writes a list, the publisher compares its clock with an outside time
+source and writes nothing if they differ by more than a minute.
 
 Each new list has an `issued_at` later than the one before, is signed by
 the same publish workflow that signs the other GCP trust files, and is
@@ -404,10 +413,12 @@ Once it advertises an epoch it keeps doing so. Until then the epoch is
 offered to clients by this instance. An instance that hears from nobody
 else advertises after the 30 minutes.
 
-Why regions: a rollout replaces at most two regions at a time. An epoch
-that is advertised by an instance that hears from three or more regions is
-therefore held in a region that the current step of a rollout does not
-touch. A fleet in fewer than three regions does not get that property.
+This is evidence from the past. It shows that the epoch was held in those
+regions when their instances signed, not that those instances still run,
+and an instance that is kept from hearing the others advertises alone. Its
+purpose is that an epoch has normally spread before a client uses it. It is
+not what protects an epoch across a rollout; the gate and the drain state
+under "Operations" do that.
 
 The **preferred** epoch is the one clients should seal to: among advertised
 epochs with `now < seal_not_after` the newest, ties broken by the lowest
@@ -495,10 +506,12 @@ up to 15 seconds, and the anonymous `/attestation` route shares that queue.
 - Custody mints use a lane of their own. They do not take one of the four
   waiting places, and a waiting custody mint gets the slot next, after the
   mint in progress: public callers already waiting wait one mint longer. So
-  a custody mint waits for at most one mint and then runs its own, and its
-  limit of 90 seconds covers that.
+  a custody mint waits for at most one mint and then runs its own, and the
+  limit of 90 seconds for one attempt covers that. An attempt can still
+  fail; it is then tried again.
 - At most one custody mint is waiting or running at a time per instance.
-  When both tokens are due, the peer token goes first.
+  When both tokens are due, the peer token goes first, and a public caller
+  that is waiting goes before the second of them.
 - Budget: the peer token and the document token every 30 minutes each, and
   the document token again when the document changes, at most once in five
   minutes. Failed mints back off from 5 seconds to a minute, each token on
@@ -773,9 +786,19 @@ Options, which combine:
   (Appendix A). The deploy generates the nonce, so a saved answer is of no
   use, and the peer token names the virtual machine. The proof shows that
   this boot of this virtual machine held these epochs when it answered.
-  The gate runs before each step of a rollout that deletes instances. The
-  instances a step deletes are its **cohort**: the first region; then the
-  two regions that roll together, as one cohort; then the last region.
+  The gate runs before each action of a rollout that starts the replacement
+  of instances, a recovery included. The instances such an action deletes
+  are its **cohort**: the first region; then the two regions that roll
+  together, as one cohort; then the last region.
+  - First the deploy puts every instance of the cohort into the **drain
+    state**, by an attribute of the virtual machine that only the project's
+    administrators can set and that the instance reads from the platform.
+    A draining instance makes no epoch and does not start to advertise one.
+    It stays so until it is deleted or the attribute is removed. Draining
+    is never an input to who may receive a key; whoever can set it can
+    delete the instance anyway. An instance's answer says, under its
+    identity key, whether it is draining, and the gate requires it of
+    every instance of the cohort.
   - Every instance of the cohort must give a complete, valid answer. A
     missing, late, ill-formed or unverifiable answer from any of them
     fails the gate; an instance that holds nothing says so in a signed
@@ -784,10 +807,11 @@ Options, which combine:
     outside the cohort, and outside anything else being replaced at that
     time, must prove they hold it. (An epoch made minutes ago can make the
     gate wait until it has spread.)
-  An epoch that an instance of the cohort makes after the gate is not
-  offered to any client until it is held in every region its holders hear
-  from, which includes a region outside the cohort. The gate does not
-  cover a second fault: a keeper that stops by itself after the gate
+  Why this covers what a cohort instance holds when it is deleted: an
+  epoch it made, it made before it began to drain, so the epoch is in its
+  answer; an epoch it took in later came from an instance outside the
+  cohort, or from one of the cohort whose answer has it. The gate does
+  not cover a second fault: a keeper that stops by itself after the gate
   passed.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
