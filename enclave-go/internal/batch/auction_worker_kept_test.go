@@ -224,6 +224,10 @@ func TestAuctionLostInstanceResultIsNotKeptOrServed(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				// The write that marks the batch as begun at the spot price.
+				if err := lease.update(t.Context(), func(job *auctionJob) { job.SpotStarted = true }); err != nil {
+					t.Fatal(err)
+				}
 				// Make the active job write fail with precondition so keeping
 				// the result fails.
 				base := h.service.store

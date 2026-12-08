@@ -177,6 +177,10 @@ type auctionJob struct {
 	Grants                []auctionJobGrant    `json:"grants,omitempty"`
 	GrantCostMicrodollars int64                `json:"grant_cost_microdollars,omitempty"`
 	GrantsSettled         bool                 `json:"grants_settled,omitempty"`
+	// SpotStarted is written before the batch's first request at the spot
+	// price. By then the batch's grants are settled, its order is ended and
+	// no more of its work is under a grant.
+	SpotStarted bool `json:"spot_started,omitempty"`
 }
 
 func (j auctionJob) publicBatch() Batch {

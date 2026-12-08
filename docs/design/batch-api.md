@@ -357,9 +357,12 @@ because ten seconds have passed since the tick began, goes on at the next
 tick after the order it dealt with last; a pass that reached the list's end
 goes on from the head up to where it began. So every order of a list of any
 length is reached, orders at the head cannot keep the later ones from being
-started, and a list of less than one page costs one call per tick. A scan
+started, and a list of less than one page costs one call per tick, or two
+when the pass does not begin at its head. A scan
 that is due (below) goes before the tick's ready orders, so that they cannot
-keep the scan's jobs from the free workers.
+keep the scan's jobs from the free workers; it has five seconds. These limits
+are looked at between calls. A call that is under way ends at its client's
+own time limit.
 
 Each batch runs under a generation-guarded job lease of two minutes, renewed
 by a heartbeat every 40 seconds. Every write of the job is made under the
@@ -385,15 +388,19 @@ Storage calls: each request costs two writes of its own (its result and the
 summary of it) and a job write that it shares with every other request that
 is done by the time of the write. Job writes that name results are at least a
 second apart, because storage takes about one write of an object a second. At
-the spot price there is one listing more (below). A pass over a batch lists nothing: it reads the job, the input, and
-one summary for each result that counts.
+the spot price there is one listing more for each request, and one job write
+more for the batch (below). A pass over a batch lists nothing: it reads the
+job, the input, and one summary for each result that counts.
 
 Under the lease:
 
 1. Go on with the grants the job lists: settle the `closing` ones first, with
    the numbers listed, then renew the `open` ones (continuing on success, or
    closing and settling on a final refusal: `400`, `404`, `409`, `410`, or
-   `422` with an error type).
+   `422` with an error type), and run and settle those. A grant whose
+   settlement or renewal is not decided waits for a later pass and ends this
+   one, once the job's other grants are dealt with: their leases run
+   meanwhile, and a grant whose lease runs out is not paid.
 2. While a request of the batch is still open, loop `grants/claim`
    (`gateway_id = "pool:" + batch_id`, limit 100, lease 600 s). A batch whose
    requests are all done claims nothing, even while its order is listed with
@@ -494,10 +501,11 @@ Under the lease:
 ### Scan, deadline, spot fallback, and cancel choice
 
 In the live state, at most once every 60 seconds, the worker scans the auction
-active prefix. A scan that stopped inside a page (the pool was full) goes on,
-at the next scan, after the object it dealt with last. A scan that could not
-list at all because every worker was busy has not used its interval and is
-due again at the next tick. A scan whose page could not be listed starts at
+active prefix. A scan that stopped inside a page (the pool was full, or its
+five seconds were over) goes on, at the next scan, after the object it dealt
+with last. A scan that could not list at all because every worker was busy,
+or whose time was over, has not used its interval and is due again at the
+next tick. A scan whose page could not be listed starts at
 the first page next time and forgets its place inside the page:
 
 - A job left in `"registering"` for longer than the 5-minute sweep grace
@@ -570,7 +578,8 @@ the first page next time and forgets its place inside the page:
   - If the order status is `canceled` or `rejected`, or `on_deadline` is
     `"cancel"`, nothing more runs and the batch ends with status `expired`
     (serving only already-finished items).
-  - Otherwise (`on_deadline` is `"spot"`), every pending item runs once through
+  - Otherwise (`on_deadline` is `"spot"`), the job is marked as begun at the
+    spot price (`spot_started`), and every pending item runs once through
     the ordinary batch executor with idempotency key
     `tr-batch:<batch_id>:<index>`, `model` rewritten to `trustedrouter/<grade>`,
     and `provider: {"min_privacy": "confidential"}` added when `min_privacy` is
@@ -582,9 +591,18 @@ the first page next time and forgets its place inside the page:
     not, nothing more is run. When a result cannot be stored or storage does
     not answer, no further request starts, those that are running go on to
     their end, and the batch is tried again later. The batch ends with status
-    `completed`.
+    `completed`. A pass that takes up a batch begun at the spot price goes on
+    there at once: its grants are settled and its order is ended, so there is
+    nothing more to ask or to claim.
 - A batch that is still open one day after its deadline is given up, whatever
-  it was waiting for (a settlement, an order's status, its own input). Its
+  it was waiting for (a settlement, an order's status, its own input). The
+  day is looked at when a pass starts; a pass that is under way goes on to
+  its end. Not given up is a batch begun at the spot price: one of its
+  requests may have been charged without its result being kept, and running
+  it again under its key gets the buyer the result without a second charge.
+  Such a batch waits for nothing but storage and goes on until every request
+  has a result; only when storage says that its input is gone is it given up
+  after the day like any other. Of a batch that is given up, the
   open grants are closed with the results that count, every grant that is not
   done gets one last attempt at its settlement, and no request is run. A
   grant whose settlement is not decided then either stays in the finished job

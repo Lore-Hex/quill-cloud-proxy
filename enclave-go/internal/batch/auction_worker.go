@@ -19,6 +19,7 @@ import (
 const (
 	auctionReadyLimit      = 500
 	auctionReadyTimeLimit  = 10 * time.Second
+	auctionScanTimeLimit   = 5 * time.Second
 	auctionClaimLimit      = 100
 	auctionClaimMaxRounds  = 500
 	auctionUnknownBatchTTL = 5 * time.Minute
@@ -300,11 +301,13 @@ func (l *auctionJobLease) stillHeld(now time.Time, cancel context.CancelFunc) bo
 	if l.heldAt(now) {
 		return true
 	}
+	// First of all: a write of the job that hangs holds the lock that
+	// snapshot waits for, and it is this that ends the write.
+	cancel()
 	l.expiredOnce.Do(func() {
 		job, _ := l.snapshot()
 		l.service.logf("batch.auction_job_lease_expired id=%q order_id=%q", job.ID, job.OrderID)
 	})
-	cancel()
 	return false
 }
 
@@ -497,9 +500,9 @@ func (l *auctionJobLease) maintain(ctx context.Context, cancel context.CancelFun
 				if errors.Is(err, errLeaseLost) {
 					reason = "lease_lost"
 				}
+				cancel()
 				job, _ := l.snapshot()
 				l.service.logf("batch.auction_lease_renewal_failed id=%q order_id=%q reason=%q", job.ID, job.OrderID, reason)
-				cancel()
 				return
 			}
 		}
@@ -558,12 +561,13 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 		if page == 0 {
 			s.enterAuctionLive()
 			// A scan that is due goes before the ready pass of its tick, and its
-			// interval counts as used only when the scan could look at storage.
-			// Otherwise ready orders, which are handed out on every tick, could take
-			// every free worker each time a scan is due, and the work only the scan
-			// finds (registrations left unfinished, deadlines, jobs to take up
-			// again) would never start. In the other ticks the ready pass has the
-			// free workers to itself.
+			// interval counts as used only when the scan could look at storage and
+			// was not stopped by its time limit: such a scan goes on at the next
+			// tick. Otherwise ready orders, which are handed out on every tick,
+			// could take every free worker each time a scan is due, and the work
+			// only the scan finds (registrations left unfinished, deadlines, jobs
+			// to take up again) would never start. In the other ticks the ready
+			// pass has the free workers to itself.
 			now := s.now()
 			if s.auctionWorker.lastScan.IsZero() || now.Sub(s.auctionWorker.lastScan) >= s.auction.ScanInterval {
 				if s.runAuctionScan(ctx) {
@@ -815,32 +819,10 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 		return
 	}
 
-	resumedOpen, retry, err := s.resumeAuctionGrantRecords(leaseCtx, cancelLease, lease, aj, states)
-	if err != nil {
+	if retry, err := s.resumeAuctionGrants(leaseCtx, cancelLease, lease, aj, payload, states, &pending); err != nil {
 		releaseLease(retry)
 		return
 	}
-	defer stopAuctionGrantRenewers(resumedOpen)
-	for _, item := range resumedOpen {
-		if leaseCtx.Err() != nil {
-			return
-		}
-		if len(pending) > 0 && !item.renewer.lost() {
-			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, item.grant, item.renewer); err != nil {
-				releaseLease(true)
-				return
-			}
-		}
-		if leaseCtx.Err() != nil {
-			return
-		}
-		item.renewer.stop()
-		if retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID); err != nil {
-			releaseLease(retry)
-			return
-		}
-	}
-
 	if retry, err := s.claimAndRunAuctionGrants(leaseCtx, cancelLease, lease, aj, payload, states, &pending, true); err != nil {
 		releaseLease(retry)
 		return
@@ -948,64 +930,103 @@ func removeAuctionJobGrant(grants []auctionJobGrant, grantID string) []auctionJo
 	return out
 }
 
-func (s *Service) resumeAuctionGrantRecords(
-	ctx context.Context,
+// errAuctionGrantWaiting says that a grant's settlement was not decided: the
+// call was not answered, or the answer was not a final one.
+var errAuctionGrantWaiting = errors.New("auction grant settlement not decided")
+
+// resumeAuctionGrants goes on with the grants the job lists: it settles the
+// closing ones, renews the open ones, runs the batch's open requests under
+// them and settles them. A grant whose settlement or renewal is not decided
+// waits for a later pass. It ends this one, but only when the other grants
+// are dealt with: their leases run meanwhile, and a grant whose lease runs
+// out is not paid. With an error the pass ends, and the bool says whether the
+// job is taken up again after the retry delay.
+func (s *Service) resumeAuctionGrants(
+	leaseCtx context.Context,
 	cancelLease context.CancelFunc,
 	lease *auctionJobLease,
 	aj auctionJob,
+	payload auctionEncryptedPayload,
 	states []auctionItemState,
-) ([]activeAuctionGrant, bool, error) {
+	pending *[]int,
+) (bool, error) {
 	job, _ := lease.snapshot()
 	entries := append([]auctionJobGrant(nil), job.Grants...)
+	var waiting error
 
 	// Settle every grant already in "closing" before renewing any "open" grant.
 	for _, entry := range entries {
 		if entry.State != auctionGrantStateClosing {
 			continue
 		}
-		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
+		if err := leaseCtx.Err(); err != nil {
+			return false, err
 		}
-		if retry, err := s.settleListedAuctionGrant(ctx, cancelLease, lease, aj, entry); err != nil {
-			return nil, retry, err
+		retry, err := s.settleListedAuctionGrant(leaseCtx, cancelLease, lease, aj, entry)
+		if errors.Is(err, errAuctionGrantWaiting) {
+			waiting = err
+		} else if err != nil {
+			return retry, err
 		}
 	}
-	var resumedOpen []activeAuctionGrant
+
+	var open []activeAuctionGrant
+	defer func() { stopAuctionGrantRenewers(open) }()
 	for _, entry := range entries {
 		if entry.State != auctionGrantStateOpen {
 			continue
 		}
-		if ctx.Err() != nil {
-			stopAuctionGrantRenewers(resumedOpen)
-			return nil, false, ctx.Err()
+		if err := leaseCtx.Err(); err != nil {
+			return false, err
 		}
-		grant, err := s.getAuctionGrantRecord(ctx, aj.ID, entry.ID)
+		grant, err := s.getAuctionGrantRecord(leaseCtx, aj.ID, entry.ID)
 		if err != nil {
-			stopAuctionGrantRenewers(resumedOpen)
-			return nil, true, err
+			return true, err
 		}
 		renewSentAt := s.now()
-		_, err = s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
+		_, err = s.auction.Grants.AuctionGrantRenew(leaseCtx, trustedrouter.AuctionGrantRenewRequest{
 			GrantID:      entry.ID,
 			GatewayID:    auctionGatewayID(aj.ID),
 			LeaseSeconds: s.auction.GrantLeaseSeconds,
 		})
 		if err == nil {
-			renewer := s.startAuctionGrantRenewer(ctx, aj.ID, entry.ID, renewSentAt)
-			resumedOpen = append(resumedOpen, activeAuctionGrant{grant: grant, renewer: renewer})
+			renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, entry.ID, renewSentAt)
+			open = append(open, activeAuctionGrant{grant: grant, renewer: renewer})
 			continue
 		}
-		if _, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
-			if retry, settleErr := s.closeAndSettleAuctionGrant(ctx, cancelLease, lease, aj, states, entry.ID); settleErr != nil {
-				stopAuctionGrantRenewers(resumedOpen)
-				return nil, retry, settleErr
-			}
+		if _, definite := isAuctionControlPlaneDefiniteRefusal(err); !definite {
+			waiting = err
 			continue
 		}
-		stopAuctionGrantRenewers(resumedOpen)
-		return nil, true, err
+		retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, entry.ID)
+		if errors.Is(err, errAuctionGrantWaiting) {
+			waiting = err
+		} else if err != nil {
+			return retry, err
+		}
 	}
-	return resumedOpen, false, nil
+
+	for _, item := range open {
+		if err := leaseCtx.Err(); err != nil {
+			return false, err
+		}
+		if len(*pending) > 0 && !item.renewer.lost() {
+			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, pending, item.grant, item.renewer); err != nil {
+				return true, err
+			}
+		}
+		if err := leaseCtx.Err(); err != nil {
+			return false, err
+		}
+		item.renewer.stop()
+		retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID)
+		if errors.Is(err, errAuctionGrantWaiting) {
+			waiting = err
+		} else if err != nil {
+			return retry, err
+		}
+	}
+	return waiting != nil, waiting
 }
 
 func (s *Service) claimAndRunAuctionGrants(
@@ -2041,6 +2062,9 @@ func (s *Service) settleListedAuctionGrant(
 		s.logf("batch.auction_settle_waiting level=warn id=%q order_id=%q grant_id=%q delivered=%d renewed=%t",
 			aj.ID, aj.OrderID, entry.ID, entry.Settle.DeliveredQuantity, renewErr == nil)
 	}
+	if undecided {
+		err = fmt.Errorf("%w: %w", errAuctionGrantWaiting, err)
+	}
 	return !errors.Is(err, errLeaseLost), err
 }
 
@@ -2403,7 +2427,9 @@ func (s *Service) loadKeptAuctionItemStates(
 						state = auctionStateForCheckpoint(cp, run)
 					}
 					if err == nil {
-						err = s.storeAuctionItemStateCheckpoint(workCtx, batchID, index, run, state)
+						// The summary only saves reading the result at a later
+						// pass: when it cannot be stored, this pass goes on.
+						_ = s.storeAuctionItemStateCheckpoint(workCtx, batchID, index, run, state)
 					}
 				}
 				select {
@@ -2486,10 +2512,13 @@ func auctionBatchIDFromActiveObject(name string) (string, bool) {
 	return id, true
 }
 
-// runAuctionScan reports whether the scan could look at storage at all: it
-// could not when every worker was busy, or the tick's context had ended,
-// before the first listing.
+// runAuctionScan reports whether the scan's interval counts as used. It does
+// not when the scan could not look at storage at all (every worker was busy,
+// or the tick's context had ended, before the first listing), nor when its
+// time was over before the last object: the ready orders of the tick wait for
+// the scan, so a scan of many jobs is spread over several ticks.
 func (s *Service) runAuctionScan(ctx context.Context) bool {
+	stopAt := s.now().Add(auctionScanTimeLimit)
 	listed := false
 	for {
 		if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
@@ -2506,7 +2535,11 @@ func (s *Service) runAuctionScan(ctx context.Context) bool {
 			s.auctionWorker.scanAfterName = ""
 			return listed
 		}
-		if !s.scanAuctionObjects(ctx, objects) {
+		pageDone, timeOver := s.scanAuctionObjects(ctx, objects, stopAt)
+		if timeOver {
+			return false
+		}
+		if !pageDone {
 			return listed
 		}
 		// The page was gone through to its end.
@@ -2516,31 +2549,39 @@ func (s *Service) runAuctionScan(ctx context.Context) bool {
 			return listed
 		}
 		s.auctionWorker.scanPageToken = nextPageToken
+		if !s.now().Before(stopAt) {
+			return false
+		}
 	}
 }
 
-// scanAuctionObjects goes through one listed page and reports whether it
-// reached the page's end. A scan that stops inside a page, because every
-// worker is busy, remembers the last object it dealt with, and the next scan
-// of that page goes on after it (objects are listed in the order of their
-// names). Without that, jobs at the head of a page that are due again at
-// every scan would take the free workers every time, and the jobs after them
-// would never be reached.
-func (s *Service) scanAuctionObjects(ctx context.Context, objects []ObjectMeta) bool {
+// scanAuctionObjects goes through one listed page. It reports whether it
+// reached the page's end and, if not, whether that is because stopAt was
+// reached. A scan that stops inside a page, because every worker is busy or
+// its time is over, remembers the last object it dealt with, and the next
+// scan of that page goes on after it (objects are listed in the order of
+// their names). Without that, jobs at the head of a page that are due again
+// at every scan would take the free workers every time, and the jobs after
+// them would never be reached. Every call deals with one object at least, so
+// a scan whose listing takes all its time still gets on.
+func (s *Service) scanAuctionObjects(ctx context.Context, objects []ObjectMeta, stopAt time.Time) (pageDone, timeOver bool) {
 	after := s.auctionWorker.scanAfterName
-	for _, object := range objects {
+	for i, object := range objects {
 		if after != "" && object.Name <= after {
 			continue
 		}
 		if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
-			return false
+			return false, false
 		}
 		if !s.scanAuctionObject(ctx, object) {
-			return false
+			return false, false
 		}
 		s.auctionWorker.scanAfterName = object.Name
+		if i < len(objects)-1 && !s.now().Before(stopAt) {
+			return false, true
+		}
 	}
-	return true
+	return true, false
 }
 
 // scanAuctionObject deals with one listed job and reports false when it
@@ -2802,16 +2843,26 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 		return
 	}
 
-	if !s.now().Before(time.Unix(aj.ExpiresAt, 0).Add(auctionGiveUpAfter)) {
-		if s.giveUpAuctionBatch(ctx, leaseCtx, cancelLease, lease, stopHeartbeat, aj, states, pending) {
-			released = true
-			_, _ = s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
-				OrderID:          aj.OrderID,
-				APIKeyLookupHash: aj.OwnerLookupHash,
-			})
-		} else {
+	giveUp := func() {
+		if !s.giveUpAuctionBatch(ctx, leaseCtx, cancelLease, lease, stopHeartbeat, aj, states, pending) {
 			releaseLease(true)
+			return
 		}
+		released = true
+		_, _ = s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
+			OrderID:          aj.OrderID,
+			APIKeyLookupHash: aj.OwnerLookupHash,
+		})
+	}
+	// The day after the deadline is looked at when a pass starts; a pass that
+	// is under way goes on to its end. A batch that has begun at the spot
+	// price is not given up: a request may have been charged whose result was
+	// not kept, and running it again, under the same key, gets the buyer the
+	// result without a second charge. Only one whose input is gone is given
+	// up, since nothing of it can be run again.
+	late := !s.now().Before(time.Unix(aj.ExpiresAt, 0).Add(auctionGiveUpAfter))
+	if late && !claimedJob.SpotStarted {
+		giveUp()
 		return
 	}
 
@@ -2820,98 +2871,30 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 		if errors.Is(err, errAuctionInputMismatch) {
 			s.logf("batch.auction_input_mismatch id=%q order_id=%q", aj.ID, aj.OrderID)
 		}
+		if late && (errors.Is(err, errAuctionInputMismatch) || errors.Is(err, ErrNotFound)) {
+			giveUp()
+			return
+		}
 		releaseLease(true)
 		return
 	}
 	defer clearRequests(payload.Requests)
 
-	// Step 1: settle or resume existing grant records.
-	resumedOpen, retry, err := s.resumeAuctionGrantRecords(leaseCtx, cancelLease, lease, aj, states)
-	if err != nil {
-		releaseLease(retry)
-		return
-	}
-	defer stopAuctionGrantRenewers(resumedOpen)
-	for _, item := range resumedOpen {
-		if leaseCtx.Err() != nil {
-			return
-		}
-		if len(pending) > 0 && !item.renewer.lost() {
-			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, item.grant, item.renewer); err != nil {
-				releaseLease(true)
-				return
-			}
-		}
-		if leaseCtx.Err() != nil {
-			return
-		}
-		item.renewer.stop()
-		if retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID); err != nil {
+	// A batch that has begun at the spot price goes on there: its grants are
+	// settled, its order is ended, and an order that is ended gets no grant.
+	orderStatus := "expired"
+	if !claimedJob.SpotStarted {
+		var retry bool
+		orderStatus, retry, err = s.endAuctionGrants(leaseCtx, cancelLease, lease, aj, payload, states, &pending)
+		if err != nil {
 			releaseLease(retry)
-			return
-		}
-	}
-
-	// Step 2: check control-plane order status.
-	statusRes, err := s.auctionOrderStatus(leaseCtx, aj)
-	if err != nil || statusRes == nil {
-		releaseLease(true)
-		return
-	}
-	switch statusRes.Status {
-	case "pending_new", "new", "partially_filled":
-		s.logAuctionDeadlineWait(aj, statusRes, "order_open")
-		releaseLease(true)
-		return
-	case "expired", "canceled", "filled", "rejected":
-	default:
-		s.logAuctionDeadlineWait(aj, statusRes, "status_unknown")
-		releaseLease(true)
-		return
-	}
-
-	// Drain any grants offered before the order closed.
-	if retry, err := s.claimAndRunAuctionGrants(leaseCtx, cancelLease, lease, aj, payload, states, &pending, false); err != nil {
-		releaseLease(retry)
-		return
-	}
-	if leaseCtx.Err() != nil {
-		return
-	}
-
-	// The status word alone does not say that the order is finished. An
-	// order that expired or was canceled can still have a grant on offer
-	// (until the control plane lets it lapse) or claimed (until its lease
-	// ends), and such a grant is settled with a charge like any other. The
-	// control plane's count is: quantity - filled_quantity - open_quantity
-	// is the work that is out under a grant, and no grant is made for an
-	// order once it is expired, canceled or rejected. So before a request
-	// runs at the spot price, and before the batch ends with requests still
-	// open, the status is asked again, after the claims above, and the
-	// batch goes on only when the order is ended and none of its work is
-	// under a grant. Until then the job is let go and taken up again: what
-	// is on offer is claimed by a later pass or lapses. Every pass that
-	// waits logs one line with the reason. A batch never stays open past
-	// auctionGiveUpAfter after its deadline: once that time is reached,
-	// giveUpAuctionBatch ends it above. An answer whose numbers cannot be
-	// read keeps the batch waiting on purpose: the spot price is not used
-	// on an answer that does not say that no grant is out.
-	if len(pending) > 0 {
-		statusRes, err = s.auctionOrderStatus(leaseCtx, aj)
-		if err != nil || statusRes == nil {
-			releaseLease(true)
-			return
-		}
-		if reason := auctionDeadlineWaitReason(statusRes); reason != "" {
-			s.logAuctionDeadlineWait(aj, statusRes, reason)
-			releaseLease(true)
 			return
 		}
 	}
 
 	terminalStatus := StatusCompleted
 	if len(pending) > 0 {
-		if statusRes.Status == "canceled" || statusRes.Status == "rejected" || aj.OnDeadline == auctionOnDeadlineCancel {
+		if orderStatus == "canceled" || orderStatus == "rejected" || aj.OnDeadline == auctionOnDeadlineCancel {
 			terminalStatus = StatusExpired
 		} else {
 			if err := s.runAuctionSpotFallback(leaseCtx, cancelLease, lease, aj, payload, states); err != nil {
@@ -2930,11 +2913,87 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 	}
 	released = true
 
-	// Step 3: best-effort cancel to release any leftover hold.
+	// Best-effort cancel to release any leftover hold.
 	_, _ = s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
 		OrderID:          aj.OrderID,
 		APIKeyLookupHash: aj.OwnerLookupHash,
 	})
+}
+
+// errAuctionDeadlineWait says that a batch past its deadline waits: work of
+// its order is, or can still come, under a grant.
+var errAuctionDeadlineWait = errors.New("auction order has work under a grant")
+
+// endAuctionGrants deals with a batch's grants once its deadline has passed:
+// those it has are run and settled, those on offer claimed, run and settled,
+// and the control plane is asked whether that was all. It returns the order's
+// status. With an error the pass ends, and retry says whether the job is
+// taken up again after the retry delay.
+func (s *Service) endAuctionGrants(
+	leaseCtx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
+	aj auctionJob,
+	payload auctionEncryptedPayload,
+	states []auctionItemState,
+	pending *[]int,
+) (orderStatus string, retry bool, err error) {
+	// Step 1: settle or resume the grants the job lists.
+	if retry, err := s.resumeAuctionGrants(leaseCtx, cancelLease, lease, aj, payload, states, pending); err != nil {
+		return "", retry, err
+	}
+
+	// Step 2: check control-plane order status.
+	statusRes, err := s.auctionOrderStatus(leaseCtx, aj)
+	if err != nil {
+		return "", true, err
+	}
+	switch statusRes.Status {
+	case "pending_new", "new", "partially_filled":
+		s.logAuctionDeadlineWait(aj, statusRes, "order_open")
+		return "", true, errAuctionDeadlineWait
+	case "expired", "canceled", "filled", "rejected":
+	default:
+		s.logAuctionDeadlineWait(aj, statusRes, "status_unknown")
+		return "", true, errAuctionDeadlineWait
+	}
+
+	// Drain any grants offered before the order closed.
+	if retry, err := s.claimAndRunAuctionGrants(leaseCtx, cancelLease, lease, aj, payload, states, pending, false); err != nil {
+		return "", retry, err
+	}
+	if err := leaseCtx.Err(); err != nil {
+		return "", false, err
+	}
+
+	// The status word alone does not say that the order is finished. An
+	// order that expired or was canceled can still have a grant on offer
+	// (until the control plane lets it lapse) or claimed (until its lease
+	// ends), and such a grant is settled with a charge like any other. The
+	// control plane's count is: quantity - filled_quantity - open_quantity
+	// is the work that is out under a grant, and no grant is made for an
+	// order once it is expired, canceled or rejected. So before a request
+	// runs at the spot price, and before the batch ends with requests still
+	// open, the status is asked again, after the claims above, and the
+	// batch goes on only when the order is ended and none of its work is
+	// under a grant. Until then the job is let go and taken up again: what
+	// is on offer is claimed by a later pass or lapses. Every pass that
+	// waits logs one line with the reason. A batch does not wait for
+	// ever: the first pass after auctionGiveUpAfter gives it up. An answer
+	// whose numbers cannot be read keeps the batch waiting on purpose: the
+	// spot price is not used on an answer that does not say that no grant is
+	// out.
+	if len(*pending) > 0 {
+		statusRes, err = s.auctionOrderStatus(leaseCtx, aj)
+		if err != nil {
+			return "", true, err
+		}
+		if reason := auctionDeadlineWaitReason(statusRes); reason != "" {
+			s.logAuctionDeadlineWait(aj, statusRes, reason)
+			return "", true, errAuctionDeadlineWait
+		}
+	}
+	return statusRes.Status, false, nil
 }
 
 // giveUpAuctionBatch ends a batch that has stayed open for at least
@@ -3038,6 +3097,14 @@ func (s *Service) runAuctionSpotFallback(
 	if len(toRun) == 0 {
 		return nil
 	}
+	if job, _ := lease.snapshot(); !job.SpotStarted {
+		if !lease.stillHeld(s.now(), cancelLease) {
+			return errLeaseLost
+		}
+		if err := lease.update(leaseCtx, func(meta *auctionJob) { meta.SpotStarted = true }); err != nil {
+			return err
+		}
+	}
 	type completedItem struct {
 		index    int
 		hasState bool
@@ -3070,6 +3137,7 @@ func (s *Service) runAuctionSpotFallback(
 				// written by this lease before charging a request at spot.
 				owned, err := lease.stillOwned(leaseCtx, cancelLease)
 				if err != nil {
+					stopDispatch()
 					completed <- completedItem{index: index, err: err}
 					return
 				}
@@ -3084,6 +3152,9 @@ func (s *Service) runAuctionSpotFallback(
 					run,
 					payload.Requests[index],
 				)
+				if err != nil {
+					stopDispatch()
+				}
 				completed <- completedItem{index: index, hasState: state.finished, state: state, err: err}
 				if err != nil {
 					return
@@ -3133,7 +3204,6 @@ func (s *Service) runAuctionSpotFallback(
 			}
 			if it.err != nil && processErr == nil {
 				processErr = it.err
-				stopDispatch()
 			}
 		}
 		if len(added) > 0 {
