@@ -1301,9 +1301,11 @@ func (s *Service) executeAuctionGrantedItem(
 	// the statuses a provider's refusal is final for, and 501, which here can
 	// only be the gateway saying it does not support a parameter on this
 	// route. A 501 that a provider answers is a counted invocation and is
-	// read below as the provider's failure.
+	// read below as the provider's failure. A refusal the local authorize
+	// made about the grant itself is not the request's: the request stays
+	// open and nothing further starts under the grant.
 	if outcome.ProviderAttempts == 0 {
-		if execErr == nil && isAuctionGatewayRefusalStatus(status) {
+		if execErr == nil && isAuctionGatewayRefusalStatus(status) && !isAuctionGrantFault(outcome) {
 			result.Error = auctionErrorFromResponse(status, respBody)
 			s.logItemEnd(aj.ID, index, status, 0, "http_error", s.now().Sub(started), Usage{})
 			return auctionItemRunOutcome{
@@ -1441,6 +1443,18 @@ func auctionErrorFromResponse(status int, body []byte) any {
 // asks: no later run of the same stored request could succeed.
 func isAuctionGatewayRefusalStatus(status int) bool {
 	return isAuctionClientErrorStatus(status) || status == http.StatusNotImplemented
+}
+
+// isAuctionGrantFault reports whether the gateway's refusal was about the
+// grant and not about what the request asks. The local authorize records
+// such a refusal on the run with an error type of its own (a grant whose
+// model the handler does not read back unchanged, a grant without its route
+// identity, and the like). No request is to be given a final error for it.
+func isAuctionGrantFault(outcome trustedrouter.AuctionGrantOutcome) bool {
+	if !outcome.Failed {
+		return false
+	}
+	return strings.HasPrefix(outcome.ErrorType, "pool_grant_") || outcome.ErrorType == "invalid_pool_grant"
 }
 
 // isAuctionClientErrorStatus reports whether a status says the request

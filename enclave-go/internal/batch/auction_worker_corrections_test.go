@@ -335,6 +335,47 @@ func TestAuctionWorkerC1OutcomeClassification(t *testing.T) {
 			wantItem1Ran:      true,
 		},
 		{
+			// The local authorize refused the grant itself with a 400 (its
+			// model did not come back from the handler unchanged). That says
+			// nothing about the request: it stays open, nothing is reported
+			// and nothing further starts under the grant.
+			name: "step2c_attempts_zero_grant_fault_400_stays_open",
+			item0Fn: func(_ *manualDeadlineContext) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusBadRequest, "",
+					[]byte(`{"error":{"message":"request model does not match pool grant","type":"pool_grant_model_mismatch"}}`),
+					trustedrouter.AuctionGrantOutcome{
+						Failed:      true,
+						ErrorStatus: http.StatusBadRequest,
+						ErrorType:   "pool_grant_model_mismatch",
+					}, nil
+			},
+			wantItem0Stored:   false,
+			wantDelivered:     0,
+			wantOverloadCount: 0,
+			wantItem1Ran:      false,
+		},
+		{
+			// The same status and the same recorded failure without a grant's
+			// error type is the request's own: final, as any 400 of the
+			// gateway's before a provider call.
+			name: "step2d_attempts_zero_request_fault_400_recorded_is_final",
+			item0Fn: func(_ *manualDeadlineContext) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusBadRequest, "",
+					[]byte(`{"error":{"message":"bad request","type":"invalid_request_error"}}`),
+					trustedrouter.AuctionGrantOutcome{
+						Failed:      true,
+						ErrorStatus: http.StatusBadRequest,
+						ErrorType:   "invalid_request_error",
+					}, nil
+			},
+			wantItem0Stored:   true,
+			wantDelivered:     2,
+			wantInputTokens:   10,
+			wantOutputTokens:  5,
+			wantOverloadCount: 0,
+			wantItem1Ran:      true,
+		},
+		{
 			// The same status from a provider is the provider's failure: the
 			// request stays open and the provider is reported with it.
 			name: "step5_provider_failed_status_501_is_not_final",
