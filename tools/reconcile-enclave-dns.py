@@ -420,16 +420,19 @@ class ProbeLimiter:
 # The limiter attest() asks. main() gives each run its own and closes it on
 # the way out, so that no probe a run left queued starts after it.
 _PROBES = ProbeLimiter()
-# What a run started in the background (the certificate delegations and the
-# probes started ahead); main() cancels what has not begun and waits for the
-# rest on the way out (_end_run), which takes them off this list first.
-_RUN_EXECUTORS: list[concurrent.futures.ThreadPoolExecutor] = []
+# What a run started in the background (the certificate delegations, the
+# probes started ahead and the balancer's check), each with whether its work
+# is finished if it has not begun; main() cancels the rest of what has not
+# begun and waits for what has on the way out (_end_run), which takes them
+# off this list first.
+_RUN_EXECUTORS: list[tuple[concurrent.futures.ThreadPoolExecutor, bool]] = []
 
 
-def _background(name: str, workers: int = 1) -> concurrent.futures.ThreadPoolExecutor:
-    """Workers for what a run starts in the background, until main() ends the run."""
+def _background(name: str, workers: int = 1, *, finish: bool = False) -> concurrent.futures.ThreadPoolExecutor:
+    """Workers for what a run starts in the background, until main() ends the
+    run. `finish`: what they were given is finished then, begun or not."""
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
-    _RUN_EXECUTORS.append(executor)
+    _RUN_EXECUTORS.append((executor, finish))
     return executor
 
 
@@ -704,7 +707,10 @@ def read_balancer_address() -> None:
 
 
 def log(msg: str) -> None:
-    print(_redacted(msg), file=sys.stderr, flush=True)
+    # In one write: print() makes a second one for the newline, and another
+    # thread's line could come between the two.
+    sys.stderr.write(_redacted(msg) + "\n")
+    sys.stderr.flush()
 
 
 def _storage_access_token() -> str:
@@ -4255,10 +4261,15 @@ def reconcile_regional(
     `staying`, if given, is called once, after the probes have answered and
     beside the reads of the regions' current records, just before the writes:
     it returns the addresses still running and staying (staying_addresses),
-    and a region is published with those alone. What it raises,
-    StayingUnknown or the phase's DeadlineExceeded, is raised here, with no
-    region written; so, before anything else, is a DeadlineExceeded that a
-    record's read raised."""
+    and a region is published with those alone. If it raises (StayingUnknown,
+    or the phase's DeadlineExceeded), no region is written.
+
+    Otherwise a region whose record could not be read is left as it is, each
+    other is written, in order, and a write that fails stops those after it.
+    A read or a write that failed is raised at the end: one that reached the
+    phase's deadline (DeadlineExceeded) before any other, StayingUnknown
+    included, and else the first. Drains that changed under the pass
+    (DrainsChangedError) stop it at once."""
     drained = drained_regions or set()
     # A pending region is published here like a serving one: same cold-CNAME
     # hold, same promotion override, same floor. Only canonical DNS differs.
@@ -4298,15 +4309,22 @@ def reconcile_regional(
                 live = staying()
             except StayingUnknown as exc:
                 unknown = exc
-    # The phase's deadline, if one of these reads reached it, comes before
-    # anything that another of them raised.
-    for answer in current.values():
-        if isinstance(answer.exception(), DeadlineExceeded):
-            answer.result()
+    unread = {region: exc for region, answer in current.items() if (exc := answer.exception()) is not None}
+
+    def first_of(failed: list[BaseException]) -> BaseException:
+        """What is raised: the phase's deadline, if one reached it, else the first."""
+        return next((exc for exc in failed if isinstance(exc, DeadlineExceeded)), failed[0])
+
     if unknown is not None:
-        raise unknown
+        raise first_of([unknown, *unread.values()])
+    # That decides what is raised and nothing else: one region's read, however
+    # it ended, keeps no other region from being written.
+    failed = list(unread.values())
     for region in regions:
         record = regional_host(region) + "."
+        if region in unread:
+            log(f"  regional {record}: left as it is, unread: {_text(unread[region])}")
+            continue
         cur = current[region].result()
         if cur is None:
             log(
@@ -4332,8 +4350,17 @@ def reconcile_regional(
             continue
         log(f"  regional {record} {cur} -> {ips}")
         if apply:
-            set_dns_ips(REGIONAL_ZONE, record, ips)
+            try:
+                set_dns_ips(REGIONAL_ZONE, record, ips)
+            except DrainsChangedError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - raised below
+                log(f"  regional {record}: its write failed, and stops those after it: {_text(exc)}")
+                failed.append(exc)
+                break
             log(f"  regional {record} APPLIED")
+    if failed:
+        raise first_of(failed)
 
 
 def log_balancer_verdict(publisher: BalancerPublisher) -> None:
@@ -4844,7 +4871,7 @@ def _main_unlocked() -> int:
         if ends is not None:
             check = functools.partial(_answer_by, ends, check, "the balancer's check reached its deadline",
                                       worker="balancer-check")
-        checked = _background("balancer-check").submit(check)
+        checked = _background("balancer-check", finish=True).submit(check)
     regions = sorted(by_region)
     log(f"reconcile: {len(healthy_ips)} healthy across {len(regions)} regions {regions}")
     if GCP_ENCLAVE_PENDING_REGIONS:
@@ -5344,7 +5371,10 @@ def _end_run(run_probes: ProbeLimiter) -> None:
     at once instead of running after the run ended; one already running
     finishes within its own timeout and is waited for, as is background
     work that has begun (the balancer check and the delegations finish
-    their remaining calls); the rest is cancelled, newest executor first.
+    their remaining calls); the rest is cancelled, newest executor first,
+    but for the balancer check, which is run and waited for even if its
+    worker had not begun it: it is what raises the B7 alarm, however early
+    the pass was stopped (evaluate_balancer). A Ctrl-C cancels that too.
     On a run's ordinary end, the lease is released after this. In the
     scheduled job all of it ends by canonical_deadline, so the release
     still has the time it was left (cleanup_deadline): every probe, read
@@ -5365,16 +5395,17 @@ def _end_run(run_probes: ProbeLimiter) -> None:
     """
     global _PROBES
     ending = not run_probes.closed
+    interrupted = isinstance(sys.exc_info()[1], KeyboardInterrupt)
     # Taken in one statement that calls nothing, so that a Ctrl-C leaves
     # them either all listed (for a later end) or all in hand here.
     executors, _RUN_EXECUTORS[:] = _RUN_EXECUTORS[::-1], []
     try:
         run_probes.close()
-        for executor in executors:
-            executor.shutdown(wait=True, cancel_futures=True)
+        for executor, finish in executors:
+            executor.shutdown(wait=True, cancel_futures=interrupted or not finish)
     except BaseException:
         run_probes.close()
-        for executor in executors:
+        for executor, _finish in executors:
             executor.shutdown(wait=False, cancel_futures=True)
         raise
     if ending:

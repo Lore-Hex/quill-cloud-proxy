@@ -188,6 +188,36 @@ def joins_begun() -> Iterator[list[float]]:
         yield begun
 
 
+@contextlib.contextmanager
+def held_until_shut_down(name: str) -> Iterator[None]:
+    """The one worker of reconciler._background(`name`) begins nothing it is
+    given until that pool's shutdown has cancelled whatever it cancels: what
+    the run's end finds not begun, however the threads are scheduled."""
+    held = threading.Event()
+    pools: list[concurrent.futures.ThreadPoolExecutor] = []
+    real_background, real_shutdown = reconciler._background, concurrent.futures.ThreadPoolExecutor.shutdown
+
+    def background(given: str, *args, **kwargs) -> concurrent.futures.ThreadPoolExecutor:
+        pool = real_background(given, *args, **kwargs)
+        if given == name:
+            pools.append(pool)
+            pool.submit(held.wait, 30)
+        return pool
+
+    def shutdown(pool, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        if pool in pools:
+            real_shutdown(pool, False, cancel_futures=cancel_futures)
+            held.set()
+        real_shutdown(pool, wait, cancel_futures=cancel_futures and pool not in pools)
+
+    with mock.patch.object(reconciler, "_background", background), \
+            mock.patch.object(concurrent.futures.ThreadPoolExecutor, "shutdown", shutdown):
+        try:
+            yield
+        finally:
+            held.set()
+
+
 def balancer_address_unread() -> contextlib.ExitStack:
     """What read_balancer_address sets, as a run finds it (not read yet, so
     unknown), and put back after: what an earlier test left never stands in
@@ -8456,7 +8486,9 @@ class RegionalDeadlineTests(unittest.TestCase):
     def test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised(self) -> None:
         # The records and who is staying are read beside each other, and any
         # of them can end first: one that failed does not hide that another
-        # reached the phase's deadline, and nothing is written then.
+        # reached the phase's deadline. What is raised decides nothing else:
+        # each region whose record was read is written, unless who is staying
+        # was not.
         self.regional()
         cut = reconciler.DeadlineExceeded("the canonical phase reached its deadline")
         broken = RuntimeError("a record could not be read")
@@ -8484,11 +8516,11 @@ class RegionalDeadlineTests(unittest.TestCase):
 
             errors = [staying, central, east]
             expected = cut if cut in errors else next((error for error in errors if error is not None), None)
-            written: list[str] = []
+            written: list[tuple[str, list[str]]] = []
             with self.subTest(central=central, east=east, staying=staying, first=first), \
                     mock.patch.object(reconciler, "current_dns_ips", side_effect=held), \
                     mock.patch.object(reconciler, "set_dns_ips",
-                                      side_effect=lambda _zone, record, _ips: written.append(record)), \
+                                      side_effect=lambda _zone, record, ips: written.append((record, ips))), \
                     contextlib.redirect_stderr(io.StringIO()):
                 raised = None
                 try:
@@ -8496,10 +8528,120 @@ class RegionalDeadlineTests(unittest.TestCase):
                 except (reconciler.DeadlineExceeded, reconciler.StayingUnknown, RuntimeError) as exc:
                     raised = exc
                 self.assertIs(raised, expected)
-                # A record that failed alone stops the round where its turn comes.
-                self.assertEqual(written, [CENTRAL_REGIONAL, EAST_REGIONAL] if expected is None
-                                 else [CENTRAL_REGIONAL] if (central, staying) == (None, None) and east is broken
-                                 else [])
+                self.assertEqual(written, [] if staying is not None else [
+                    (record, [ip]) for record, ip, error in (
+                        (CENTRAL_REGIONAL, CENTRAL, central), (EAST_REGIONAL, EAST, east)) if error is None])
+
+    def test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read(self) -> None:
+        # One region's record cannot be read, first or last in the order: its
+        # read fails, or (before the phase's deadline, with half a second
+        # left) its retry's wait would pass it. Each of the other regions
+        # still loses its VM that stopped, or began leaving its group, since
+        # its probe; nothing is written from the record that was not read.
+        self.regional()
+        europe = "api-europe-west4.quillrouter.com."
+        stays = {europe: "203.0.113.41", CENTRAL_REGIONAL: CENTRAL, EAST_REGIONAL: EAST}
+        gone = {europe: "203.0.113.44", CENTRAL_REGIONAL: "203.0.113.45", EAST_REGIONAL: "203.0.113.46"}
+        passed = {region: [stays[record], gone[record]] for region, record in (
+            ("europe-west4", europe), ("us-central1", CENTRAL_REGIONAL), ("us-east4", EAST_REGIONAL))}
+        for unread, cut in itertools.product(stays, (True, False)):
+            changed: list[tuple[str, str]] = []
+
+            def run(argv, timeout=None, **kwargs):
+                if argv[3] != "list":
+                    changed.append((argv[4], argv[argv.index("--rrdatas") + 1]))
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                record, kind = argv[argv.index("--name") + 1], argv[argv.index("--type") + 1]
+                if record == unread:
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                return subprocess.CompletedProcess(argv, 0, json.dumps([] if kind != "A" else [
+                    {"name": record, "type": "A", "ttl": 60, "rrdatas": [stays[record], gone[record]]}]), "")
+
+            with self.subTest(unread=unread, cut=cut), \
+                    mock.patch.object(reconciler.balancer, "_monotonic", return_value=1149.5), \
+                    mock.patch.object(reconciler.subprocess, "run", side_effect=run), \
+                    mock.patch.object(reconciler, "_check_pinned_drains"), \
+                    mock.patch.object(reconciler.time, "sleep"), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, \
+                    reconciler._calls_until(1150.0 if cut else None, "the canonical phase"):
+                with self.assertRaisesRegex(
+                        RuntimeError, "^the canonical phase reached its deadline$" if cut
+                        else "^gcloud dns record-sets list failed after 3 attempts: ") as raised:
+                    reconciler.reconcile_regional(passed, True, staying=lambda: frozenset(stays.values()))
+                self.assertIs(isinstance(raised.exception, reconciler.DeadlineExceeded), cut)
+                self.assertEqual(changed, [(record, ip) for record, ip in stays.items() if record != unread])
+                self.assertEqual(re.findall(r"(?m)^  regional (\S+) APPLIED$", err.getvalue()),
+                                 [record for record in stays if record != unread])
+                self.assertIn(f"  regional {unread}: left as it is, unread: {raised.exception}\n", err.getvalue())
+
+    def test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised(self) -> None:
+        self.regional()
+        europe, west = "api-europe-west4.quillrouter.com.", WEST_RECORD
+        regions = {europe: "europe-west4", CENTRAL_REGIONAL: "us-central1", EAST_REGIONAL: "us-east4",
+                   west: "us-west1"}
+        cut = reconciler.DeadlineExceeded("the canonical phase reached its deadline")
+        read, write = RuntimeError("a record could not be read"), RuntimeError("a record could not be written")
+        moved = reconciler.DrainsChangedError("the drains changed")
+        # What each record's read and write raise, whose writes are tried, and what is raised.
+        for case, (reads, writes, tried, raised) in {
+            "nothing fails": ({}, {}, [europe, CENTRAL_REGIONAL, EAST_REGIONAL, west], None),
+            "a write fails": ({}, {CENTRAL_REGIONAL: write}, [europe, CENTRAL_REGIONAL], write),
+            "a write is cut short": ({}, {CENTRAL_REGIONAL: cut}, [europe, CENTRAL_REGIONAL], cut),
+            "a read, then a write": ({europe: read}, {EAST_REGIONAL: write}, [CENTRAL_REGIONAL, EAST_REGIONAL], read),
+            "a read, then a write cut short": ({europe: read}, {CENTRAL_REGIONAL: cut}, [CENTRAL_REGIONAL], cut),
+            "a read cut short, then a write": ({europe: cut}, {CENTRAL_REGIONAL: write}, [CENTRAL_REGIONAL], cut),
+            "a write, and the read of one after it": ({EAST_REGIONAL: read}, {europe: write}, [europe], read),
+            "a write, and one after it cut short": ({EAST_REGIONAL: cut}, {europe: write}, [europe], cut),
+            "two reads": ({europe: read, west: cut}, {}, [CENTRAL_REGIONAL, EAST_REGIONAL], cut),
+            # Not a write that failed: the pass stops there, as it says.
+            "the drains changed": ({EAST_REGIONAL: cut}, {europe: moved}, [europe], moved),
+        }.items():
+            asked: list[str] = []
+
+            def held(_zone: str, record: str) -> list[str]:
+                if record in reads:
+                    raise reads[record]
+                return []
+
+            def change(_zone: str, record: str, _ips: list[str]) -> None:
+                asked.append(record)
+                if record in writes:
+                    raise writes[record]
+
+            with self.subTest(case=case), \
+                    mock.patch.object(reconciler, "current_dns_ips", side_effect=held), \
+                    mock.patch.object(reconciler, "set_dns_ips", side_effect=change), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                ended: BaseException | None = None
+                try:
+                    reconciler.reconcile_regional({region: [EAST] for region in regions.values()}, True)
+                except (RuntimeError, reconciler.DrainsChangedError) as exc:
+                    ended = exc
+                self.assertIs(ended, raised)
+                self.assertEqual(asked, tried)
+                failed = [(record, writes[record]) for record in tried if record in writes and raised is not moved]
+                self.assertEqual(re.findall(r"(?m)^  regional (\S+): its write failed, and stops those after it: (.*)$",
+                                            err.getvalue()),
+                                 [(record, str(error)) for record, error in failed])
+                self.assertEqual(re.findall(r"(?m)^  regional (\S+) APPLIED$", err.getvalue()),
+                                 [record for record in tried if record not in writes])
+
+    def test_in_the_job_a_stale_address_leaves_its_region_while_anothers_read_reaches_the_deadline(self) -> None:
+        real, stale = reconciler.current_dns_ips, "203.0.113.45"
+        holds = {record: {"name": record, "type": "A", "ttl": 60, "rrdatas": [ip, stale]}
+                 for record, ip in ((CENTRAL_REGIONAL, CENTRAL), (EAST_REGIONAL, EAST))}
+        for unread, other, ip in ((CENTRAL_REGIONAL, EAST_REGIONAL, EAST), (EAST_REGIONAL, CENTRAL_REGIONAL, CENTRAL)):
+            def held(zone: str, record: str) -> list[str]:
+                if record == unread:
+                    raise reconciler._deadline_reached()
+                return real(zone, record)
+
+            with self.subTest(unread=unread), mock.patch.object(reconciler, "current_dns_ips", side_effect=held):
+                result = run_reconcile(pending=frozenset(), job=True, initial_dns=dict(holds))
+                self.assertEqual(result.code, 1, result.log)
+                self.assertEqual(self.ALERT.findall(result.log), [self.CUT])
+                self.assertEqual({record: result.writes.get(record) for record in holds}, {other: [ip], unread: None})
+                self.assertEqual(result.writes["api.trustedrouter.com."], [CENTRAL, EAST])
 
     def test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline(self) -> None:
         real = reconciler.current_dns_ips
@@ -8875,6 +9017,34 @@ class BenchVerdictTests(unittest.TestCase):
 
 
 class RunEndTests(unittest.TestCase):
+    def test_a_check_not_begun_is_made_before_the_lease_is_released_unless_a_ctrl_c_ended_the_run(self) -> None:
+        # What a run's end finds not begun (held_until_shut_down) is cancelled,
+        # but for the balancer's check (finish=True), however the pass ended.
+        # A Ctrl-C cancels both.
+        for ended, finish in itertools.product(
+                (0, SystemExit("[FAIL] the pass stopped early"), reconciler.DrainsChangedError("the drains changed"),
+                 RuntimeError("the pass failed"), KeyboardInterrupt()), (True, False)):
+            events: list[object] = []
+
+            def unlocked() -> int:
+                reconciler._background("check", **({"finish": True} if finish else {})).submit(events.append, "checked")
+                if isinstance(ended, BaseException):
+                    raise ended
+                return ended
+
+            with self.subTest(ended=ended, finish=finish), held_until_shut_down("check"), \
+                    mock.patch.object(sys, "argv", [str(SCRIPT), "--apply"]), \
+                    mock.patch.object(reconciler, "acquire_reconcile_lease",
+                                      return_value=reconciler.ReconcileLease("execution-one", 7, 100.0)), \
+                    mock.patch.object(reconciler, "finish_reconcile_lease",
+                                      side_effect=lambda _lease, *, succeeded: events.append(("released", succeeded))), \
+                    mock.patch.object(reconciler, "_main_unlocked", side_effect=unlocked):
+                with contextlib.suppress(SystemExit, RuntimeError, KeyboardInterrupt):
+                    reconciler.main()
+                self.assertEqual(events, [
+                    *(["checked"] if finish and not isinstance(ended, KeyboardInterrupt) else []),
+                    ("released", ended == 0)])
+
     def test_a_run_ends_its_background_work_before_it_releases_the_lease(self) -> None:
         for fails in (False, True):
             with self.subTest(fails=fails):
@@ -8998,8 +9168,8 @@ class RunEndTests(unittest.TestCase):
         # failed, main()'s own end waits for nothing again, and what is still
         # running starts no probe.
         ctrl_c_raises(self)
-        for in_pass in (False, True):
-            with self.subTest(in_pass=in_pass), joins_begun() as joins, \
+        for in_pass, finish in itertools.product((False, True), (False, True)):
+            with self.subTest(in_pass=in_pass, finish=finish), joins_begun() as joins, \
                     mock.patch.object(reconciler, "_PROBES", reconciler._PROBES):
                 events: list[object] = []
                 running = threading.Barrier(3)
@@ -9014,7 +9184,7 @@ class RunEndTests(unittest.TestCase):
                 def unlocked() -> int:
                     # Joined newest first: the older one's queued work is
                     # reached by no join the Ctrl-C does not cut.
-                    older, newer = reconciler._background("older"), reconciler._background("newer")
+                    older, newer = reconciler._background("older", finish=finish), reconciler._background("newer")
                     older.submit(background)
                     older.submit(events.append, "queued work ran")
                     newer.submit(background)

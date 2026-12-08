@@ -285,7 +285,18 @@ MUTATIONS = [
        gate) for gate in (
         f"{T_RECONCILE}:WithdrawnTests.test_p5_a_completed_spoof_handshake_is_the_emergency",
         f"{T_RECONCILE}:CheckDeadlineTests.test_the_b7_alarm_is_raised_whatever_becomes_of_the_rest_of_the_check",
+        f"{T_RECONCILE}:CommandLineTests.test_status_raises_the_b7_alarm_once_and_exits_1",
     )],
+    ("P5 the emergency line is logged again outside a pass", R,
+     '    publisher.require_canonical(API_HOST.rstrip("."))\n    return publisher\n',
+     "    if publisher.verdict.emergency:\n"
+     '        log("reconcile: EMERGENCY gateway path check failed (B7); see docs/runbooks/gateway-balancer.md")\n'
+     '    publisher.require_canonical(API_HOST.rstrip("."))\n    return publisher\n',
+     f"{T_RECONCILE}:CommandLineTests.test_status_raises_the_b7_alarm_once_and_exits_1"),
+    ("--balancer-status exits with the emergency's status", R,
+     '        print("  - " + _redacted(reason))\n    return 1\n',
+     '        print("  - " + _redacted(reason))\n    return BALANCER_EMERGENCY_STATUS\n',
+     f"{T_RECONCILE}:CommandLineTests.test_status_raises_the_b7_alarm_once_and_exits_1"),
     ("P5 the emergency line is logged again where the verdict is read", R,
      "    verdict = publisher.verdict\n    if publisher.eligible:\n",
      "    verdict = publisher.verdict\n    if verdict.emergency:\n"
@@ -390,9 +401,17 @@ MUTATIONS = [
      f"{T_RECONCILE}:WithdrawnTests.test_only_keeps_the_floor_when_the_balancer_is_withdrawn"),
     # The address is never printed ------------------------------------------
     ("log lines are not redacted", R,
-     "    print(_redacted(msg), file=sys.stderr, flush=True)",
-     "    print(msg, file=sys.stderr, flush=True)",
+     '    sys.stderr.write(_redacted(msg) + "\\n")\n',
+     '    sys.stderr.write(msg + "\\n")\n',
      f"{T_RECONCILE}:PublishedTests.test_the_address_is_never_printed"),
+    ("a log line's newline is a write of its own", R,
+     '    sys.stderr.write(_redacted(msg) + "\\n")\n',
+     "    print(_redacted(msg), file=sys.stderr)\n",
+     f"{T_RECONCILE}:CommandLineTests.test_a_line_is_logged_in_one_write"),
+    ("a log line waits for the next", R,
+     '    sys.stderr.write(_redacted(msg) + "\\n")\n    sys.stderr.flush()\n',
+     '    sys.stderr.write(_redacted(msg) + "\\n")\n',
+     f"{T_RECONCILE}:CommandLineTests.test_a_line_is_logged_in_one_write"),
     ("the pass forgets which address to redact", R,
      '            "no address is printed while it is unknown")\n        return\n'
      '    _BALANCER_ADDRESS, _BALANCER_ADDRESS_UNREAD = address, False\n',
@@ -3292,39 +3311,105 @@ f"{T_SYNC}:WithdrawalTests.test_a_name_that_is_the_balancer_alone_gets_the_attes
     ("of two reads that failed one is said", R,
      "            f\"({'; '.join(map(str, errors))})\"\n", '            f"({errors[0]})"\n',
      f"{T_DNS}:StayingTests.test_a_deadline_that_either_read_reached_comes_before_whatever_the_other_did"),
+    # What a regional round raises, and what it writes whatever that is.
     *[("a failed read of who is staying hides a regional record's deadline", R,
-       "            except StayingUnknown as exc:\n                unknown = exc\n",
-       "            except StayingUnknown:\n                raise\n",
+       "        raise first_of([unknown, *unread.values()])\n", "        raise unknown\n",
        gate) for gate in (
         f"{T_DNS}:RegionalDeadlineTests."
         "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised",
         f"{T_DNS}:RegionalDeadlineTests."
         "test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline",
     )],
-    *[("a regional record's deadline waits for its turn", R,
-       "    for answer in current.values():\n        if isinstance(answer.exception(), DeadlineExceeded):\n"
-       "            answer.result()\n",
-       "",
-       gate) for gate in (
-        f"{T_DNS}:RegionalDeadlineTests."
-        "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised",
-        f"{T_DNS}:RegionalDeadlineTests."
-        "test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline",
-    )],
-    ("only the first regional record's deadline is looked for", R,
-     "    for answer in current.values():\n        if isinstance(answer.exception(), DeadlineExceeded):\n",
-     "    for answer in list(current.values())[:1]:\n        if isinstance(answer.exception(), DeadlineExceeded):\n",
-     f"{T_DNS}:RegionalDeadlineTests."
-     "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
-    ("a regional record that fails comes before another's deadline", R,
-     "    for answer in current.values():\n        if isinstance(answer.exception(), DeadlineExceeded):\n",
-     "    for answer in current.values():\n        if answer.exception() is not None:\n",
+    ("a regional record that fails hides that who is staying could not be read", R,
+     "        raise first_of([unknown, *unread.values()])\n", "        raise first_of([*unread.values(), unknown])\n",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
     ("regional names are written when who is staying could not be read", R,
-     "    if unknown is not None:\n        raise unknown\n", "",
+     "    if unknown is not None:\n        raise first_of([unknown, *unread.values()])\n", "",
      f"{T_DNS}:RegionalDeadlineTests."
      "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised"),
+    *[("a regional record's deadline waits for its turn", R,
+       "        return next((exc for exc in failed if isinstance(exc, DeadlineExceeded)), failed[0])\n",
+       "        return failed[0]\n",
+       gate) for gate in (
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_a_deadline_that_any_read_before_the_writes_reached_comes_before_whatever_another_raised",
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_in_the_job_a_regional_record_cut_short_beside_a_failed_read_is_the_phases_deadline",
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised",
+    )],
+    ("only the first regional record's deadline is looked for", R,
+     "    unread = {region: exc for region, answer in current.items() if (exc := answer.exception()) is not None}\n",
+     "    unread = {region: exc for region, answer in current.items() if (exc := answer.exception()) is not None\n"
+     "              and (region == regions[0] or not isinstance(exc, DeadlineExceeded))}\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
+    *[("a deadline that one regional record's read reached stops every regional write", R,
+       "    failed = list(unread.values())\n",
+       "    failed = list(unread.values())\n"
+       "    if any(isinstance(exc, DeadlineExceeded) for exc in failed):\n        raise first_of(failed)\n",
+       gate) for gate in (
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read",
+        f"{T_DNS}:RegionalDeadlineTests."
+        "test_in_the_job_a_stale_address_leaves_its_region_while_anothers_read_reaches_the_deadline",
+    )],
+    ("a regional record that was not read stops every regional write", R,
+     "    failed = list(unread.values())\n",
+     "    failed = list(unread.values())\n    if failed:\n        raise first_of(failed)\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
+    ("a regional record that was not read stops the writes after it", R,
+     "unread: {_text(unread[region])}\")\n            continue\n",
+     "unread: {_text(unread[region])}\")\n            break\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
+    ("a regional record that was not read is written as if it held nothing", R,
+     "unread: {_text(unread[region])}\")\n            continue\n        cur = current[region].result()\n",
+     "unread: {_text(unread[region])}\")\n"
+     "        cur = [] if region in unread else current[region].result()\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
+    ("a regional record that was not read fails no pass", R,
+     "    failed = list(unread.values())\n", "    failed: list[BaseException] = []\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
+    ("a regional record that was not read is not said", R,
+     "            log(f\"  regional {record}: left as it is, unread: {_text(unread[region])}\")\n", "",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_gone_vm_leaves_every_region_whose_record_was_read_whatever_became_of_the_others_read"),
+    ("a regional write that fails stops none after it", R,
+     "                failed.append(exc)\n                break\n", "                failed.append(exc)\n                continue\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
+    ("a regional write that fails fails no pass", R,
+     "                failed.append(exc)\n                break\n", "                break\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
+    ("a regional write that fails comes before a record that was not read", R,
+     "                failed.append(exc)\n                break\n",
+     "                failed.insert(0, exc)\n                break\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
+    ("a regional write that fails beside a deadline is not said", R,
+     "                log(f\"  regional {record}: its write failed, and stops those after it: {_text(exc)}\")\n", "",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
+    ("drains that changed before a regional write are a write that failed", R,
+     "            except DrainsChangedError:\n                raise\n            except Exception as exc:  # noqa: BLE001 - raised below\n",
+     "            except Exception as exc:  # noqa: BLE001 - raised below\n",
+     f"{T_DNS}:RegionalDeadlineTests."
+     "test_a_regional_write_that_fails_stops_those_after_it_and_a_deadline_is_what_is_raised"),
+    ("a pass stopped before its balancer check began makes none", R,
+     '        checked = _background("balancer-check", finish=True).submit(check)\n',
+     '        checked = _background("balancer-check").submit(check)\n',
+     f"{T_RECONCILE}:CheckDeadlineTests.test_the_b7_alarm_is_raised_whatever_becomes_of_the_rest_of_the_check"),
+    ("a balancer check begun as the run ends is waited for past its deadline", R,
+     "        if ends is not None:\n            check = functools.partial(_answer_by, ends, check,",
+     "        if False:\n            check = functools.partial(_answer_by, ends, check,",
+     f"{T_RECONCILE}:CheckDeadlineTests."
+     "test_a_check_not_begun_as_the_pass_ends_holds_up_the_release_until_its_deadline_at_most"),
     ("outside the job the read of who is staying has thirty seconds", R,
      "STAYING_READ_SECONDS = 10.0\n", "STAYING_READ_SECONDS = 30.0\n",
      f"{T_DNS}:StayingTests.test_outside_the_job_the_read_has_ten_seconds_in_all"),

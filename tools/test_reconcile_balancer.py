@@ -3085,6 +3085,9 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(result.writes[record], sorted([CENTRAL, EAST, WEST]), record)
 
 
+B7_ALARM = "reconcile: EMERGENCY gateway path check failed (B7); see docs/runbooks/gateway-balancer.md"
+
+
 class CheckDeadlineTests(unittest.TestCase):
     """The balancer's check runs beside the writes. In the scheduled job the
     names that wait for it wait until their phase's deadline and no longer. A
@@ -3261,9 +3264,9 @@ class CheckDeadlineTests(unittest.TestCase):
         # Its own answer is said as soon as it is in: by a pass that a changed
         # setting stops at its first write, before anything reads the check's
         # verdict, and by one whose deadline cuts the rest of the check short.
-        # Once, as in the pass that reads the verdict.
-        alarm = "reconcile: EMERGENCY gateway path check failed (B7); see docs/runbooks/gateway-balancer.md"
-
+        # Once, as in the pass that reads the verdict. The pass that is stopped
+        # is over before its check's worker has begun it: it is made all the
+        # same (_end_run).
         def again(fleet, digest):
             raise reconciler._deadline_reached()
 
@@ -3281,12 +3284,34 @@ class CheckDeadlineTests(unittest.TestCase):
                         side_effect=lambda fleet, trusted: (
                             [(inst, True) for inst in fleet], ["sha256:old", "sha256:new"])))
                     stack.enter_context(mock.patch.object(reconciler, "_attest_instances", side_effect=again))
+                if ends == "stopped":
+                    stack.enter_context(base.held_until_shut_down("balancer-check"))
                 result = run_pass("mixed", fake, later_mode=later, serving=FOUR_REGIONS, job=True, lease=True)
                 self.assertEqual(result.code, code, result.log)
                 self.assertEqual(self.ALERT.findall(result.log), failures)
                 self.assertEqual("REFUSED: the balancer setting changed" in result.log, ends == "stopped")
                 self.assertEqual("BALANCER WITHDRAWN" in result.log, ends == "ordinary")
-                self.assertEqual(result.log.splitlines().count(alarm), 1, result.log)
+                self.assertEqual(result.log.splitlines().count(B7_ALARM), 1, result.log)
+
+    def test_a_check_not_begun_as_the_pass_ends_holds_up_the_release_until_its_deadline_at_most(self) -> None:
+        # The check hangs. Begun as the run ends, it is left behind at the
+        # canonical deadline; with that deadline already past, it never begins.
+        for canonical, begins in ((1.5, 1), (0.0, 0)):
+            hung, began = threading.Event(), []
+            started = reconciler.time.monotonic()
+            with self.subTest(begins=begins), base.held_until_shut_down("balancer-check"):
+                try:
+                    result = self.cut_pass(derived=0.0, canonical=canonical, hung=hung, began=began, later_mode="off")
+                    took = reconciler.time.monotonic() - started
+                finally:
+                    hung.set()
+                    for thread in began:
+                        thread.join(10)
+                self.assertEqual(len(began), begins)
+                self.assertGreaterEqual(took, canonical)
+                self.assertLess(took, 20)
+                self.assertIn("REFUSED: the balancer setting changed", result.log)
+                self.assertEqual((result.code, result.finished), (1, [("execution-one", False)]))
 
     def test_only_the_jobs_check_has_a_deadline_and_runs_where_it_can_be_left_behind(self) -> None:
         seen: list[tuple] = []
@@ -4355,6 +4380,44 @@ class CommandLineTests(unittest.TestCase):
             self.assertNotIn(ADDRESS, out + err)
             # With the setting off it asks what mixed would need.
             mocks["assess_balancer"].assert_called_once_with("mixed")
+
+    def test_status_raises_the_b7_alarm_once_and_exits_1(self) -> None:
+        for spoof in (True, False):
+            fake = four_regions()
+            fake.spoof = spoof
+            with self.subTest(spoof=spoof), fake.installed(), \
+                    mock.patch.object(reconciler, "GCP_ENCLAVE_REGIONS", FOUR_REGIONS), \
+                    mock.patch.object(reconciler, "GCP_ENCLAVE_PENDING_REGIONS", frozenset()):
+                code, out, err, _ = self.run_main(
+                    "--balancer-status", persistent_drains={"return_value": {}},
+                    observed_balancer_mode={"return_value": "only"}, trust_digests={"return_value": [DIGEST]},
+                    discover_instances={"return_value": [
+                        {"name": "central", "zone": "us-central1-a", "region": "us-central1", "ip": CENTRAL},
+                        {"name": "east", "zone": "us-east4-b", "region": "us-east4", "ip": EAST},
+                        {"name": "west", "zone": "us-west1-a", "region": "us-west1", "ip": WEST}]},
+                    attest={"return_value": True})
+                self.assertEqual(code, 1 if spoof else 0, out + err)
+                self.assertEqual((out + err).splitlines().count(B7_ALARM), 1 if spoof else 0, out + err)
+                self.assertEqual(out, "balancer setting: only\n" + (
+                    "the balancer could not be published now:\n  - the gateway path check failed (B7)\n" if spoof else
+                    "the balancer could be published under the canonical name now: 3 attested instance(s) behind it\n"))
+
+    def test_a_line_is_logged_in_one_write(self) -> None:
+        # The balancer's check logs from its own thread: a newline written
+        # after the rest of its line would let another line in between.
+        written: list[str] = []
+
+        class Stream(io.StringIO):
+            def write(self, text: str) -> int:
+                written.append(text)
+                return super().write(text)
+
+            def flush(self) -> None:
+                written.append("flushed")
+
+        with contextlib.redirect_stderr(Stream()):
+            reconciler.log("one line")
+        self.assertEqual(written, ["one line\n", "flushed"])
 
     def test_an_uncaught_error_does_not_print_the_address(self) -> None:
         def fails():
