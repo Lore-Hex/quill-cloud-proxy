@@ -637,25 +637,27 @@ class OffIsToday(unittest.TestCase):
             CANARY_STEP: ("source tools/enclave-rollout-drain-lib.sh\nreconcile_dns_pass\n", alone.rstrip("\n")),
         }
         # Time limits changed since: the steps that reconcile DNS got longer ones
-        # for a fleet the autoscalers have grown, out of four that take seconds.
-        # Minutes now, and before.
+        # for a fleet the autoscalers have grown, out of the wait for the group
+        # and US West's deadline. Minutes now, and before.
         limits = {
-            "Authenticate to GCP via WIF": (1, 2),
-            "setup-gcloud": (2, 3),
-            "setup-uv": (1, 2),
-            "Verify shared cloud reservation before mutations": (2, 3),
             "Reconcile enclave DNS": (4, 3),
+            DRAIN_STEP: (9, 8),
+            STABLE_STEP: (36, 40),
             CANARY_STEP: (4, 3),
-            RESTORE_STEP: (6, 5),
+            RESTORE_STEP: (7, 5),
+            "Roll US West GCP MIG": (117, 120),
+            "Clear healthy rollout-created canonical drains": (6, 5),
         }
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
         for step in after["steps"]:
-            name = step.get("name") or step["uses"].split("@")[0].rsplit("/", 1)[1]
-            limit = limits.pop(name, None)
+            limit = limits.pop(step.get("name"), None)
             if limit is not None:
-                self.assertEqual(step["timeout-minutes"], limit[0], name)
+                self.assertEqual(step["timeout-minutes"], limit[0], step["name"])
                 step["timeout-minutes"] = limit[1]
+            if step.get("name") == "Roll US West GCP MIG":
+                self.assertEqual(step["env"]["TR_US_WEST_FORWARD_SECONDS"], "3120")
+                step["env"]["TR_US_WEST_FORWARD_SECONDS"] = "3300"
             line = added.get(step.get("name"))
             if line is not None:
                 self.assertEqual(step["run"].count(line), 1, step["name"])

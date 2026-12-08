@@ -1153,16 +1153,25 @@ class Wiring(unittest.TestCase):
         self.assertLessEqual(worst + 5, limit, (primary_fails, wave_fails, west_fails, all_pass))
 
     def test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet(self) -> None:
-        """A pass over 32 VMs can take three minutes (#1023). The restore first
-        waits for the balancer's capacity, up to two minutes more."""
-        steps = yaml.safe_load(WORKFLOW)["jobs"]["rollout"]["steps"]
-        limits = {s["name"]: s["timeout-minutes"] for s in steps
-                  if re.search(r"^\s*reconcile_(dns_pass|and_copy_backup_dns)\b", s.get("run", ""), re.M)}
-        self.assertLessEqual({"Reconcile enclave DNS", "Drain us-central1 from canonical API DNS",
-                              "Reconcile DNS before us-central1 canary",
-                              "Restore us-central1 canonical drain state"}, set(limits))
-        for name, minutes in limits.items():
-            self.assertGreaterEqual(minutes, 6 if name.startswith("Restore") else 4, name)
+        """A pass over 32 VMs can take three minutes (#1023). Some steps also
+        wait for the balancer's capacity (up to two), its drain and a DNS TTL."""
+        floors = {
+            "Reconcile enclave DNS": 4,
+            "Drain us-central1 from canonical API DNS": 9,
+            "Wait for us-central1 MIG to be stable": 36,
+            "Reconcile DNS before us-central1 canary": 4,
+            "Restore us-central1 canonical drain state": 7,
+            "Clear healthy rollout-created canonical drains": 6,
+        }
+        steps = {s.get("name"): s for s in yaml.safe_load(WORKFLOW)["jobs"]["rollout"]["steps"]}
+        # A step added later that runs a pass needs a floor too. The rolls and
+        # recoveries run theirs inside their own deadlines.
+        reconciling = {name for name, s in steps.items() if re.search(
+            r"reconcile_dns_pass|reconcile_and_copy_backup_dns|reconcile-enclave-dns\.py --apply"
+            r"|cleanup-enclave-rollout-drains\.sh", s.get("run", ""))}
+        self.assertEqual(reconciling, set(floors))
+        for name, minutes in floors.items():
+            self.assertGreaterEqual(steps[name]["timeout-minutes"], minutes, name)
 
     def test_request_path_failures_carry_the_control_plane_status(self) -> None:
         start = VERIFY.index("verify_streaming_authorization() {")
