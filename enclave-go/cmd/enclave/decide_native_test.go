@@ -620,6 +620,86 @@ func TestHostedDecidePrefersTheVendorAndBillsInputOnly(t *testing.T) {
 	}
 }
 
+func TestBasetenPinnedDecision(t *testing.T) {
+	const model = "decision-models/baseten-bison-latest"
+	prefs := `"provider":{"only":["baseten"],"allow_fallbacks":false,"usage":"credits"}`
+	body := strings.Replace(decideBody, `"model":"typesafe-ai/jev"`, `"model":"`+model+`",`+prefs, 1)
+	for _, tc := range []struct {
+		name                                string
+		status, calls, settlements, refunds int
+	}{
+		{"valid", 200, 1, 1, 0}, {"provider error", 502, 1, 0, 1},
+		{"multiple candidates", 503, 0, 0, 1}, {"wrong provider", 503, 0, 0, 1},
+		{"wrong upstream", 503, 0, 0, 1}, {"wrong endpoint", 503, 0, 0, 1},
+		{"byok", 503, 0, 0, 1}, {"empty route", 503, 0, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := map[string]any{"model": model, "upstream_model": model, "provider": "baseten", "endpoint_id": model + "@baseten/prepaid", "usage_type": "Credits"}
+			auth := map[string]any{"authorization_id": "auth_h", "workspace_id": "ws_1", "api_key_hash": "key_1"}
+			for k, v := range candidate {
+				auth[k] = v
+			}
+			switch tc.name {
+			case "wrong provider":
+				candidate["provider"] = "relay"
+			case "wrong upstream":
+				candidate["upstream_model"] = "another-model"
+			case "wrong endpoint":
+				candidate["endpoint_id"] = model + "@relay/prepaid"
+			case "byok":
+				candidate["usage_type"] = "BYOK"
+			case "empty route":
+				delete(auth, "endpoint_id")
+			}
+			auth["route_candidates"] = []any{candidate}
+			if tc.name == "multiple candidates" {
+				auth["route_candidates"] = []any{candidate, candidate}
+			}
+			var settlements, refunds int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/internal/gateway/authorize":
+					var req struct{ Provider *types.ProviderRouting }
+					if json.NewDecoder(r.Body).Decode(&req) != nil || req.Provider == nil || len(req.Provider.Only) != 1 || req.Provider.Only[0] != "baseten" ||
+						req.Provider.AllowFallbacks == nil || *req.Provider.AllowFallbacks || req.Provider.Usage != "credits" {
+						t.Error("lost caller pin")
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": auth})
+				case "/internal/gateway/refund":
+					refunds++
+					_, _ = io.WriteString(w, `{"data":{"refunded":true}}`)
+				case "/internal/gateway/settle":
+					settlements++
+					_, _ = fmt.Fprintf(w, `{"data":{"settled":true,"generation_id":"gen_h","model":%q,"provider":"baseten","cost_microdollars":20}}`, model)
+				default:
+					t.Errorf("unexpected path: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			backend := &hostScriptedDecider{answers: hostedAnswers()}
+			if tc.name == "provider error" {
+				backend.failing = map[string]error{"baseten": errors.New("provider unavailable")}
+			}
+			var out bytes.Buffer
+			serveDecide(context.Background(), &out, backend, []byte(body), trustedrouter.New(server.URL, "internal-token", server.Client()), true, "sk-tr-test-bearer", nil, "", requestAttributionHeaders{}, "log")
+			if !strings.HasPrefix(out.String(), fmt.Sprintf("HTTP/1.1 %d ", tc.status)) || len(backend.called) != tc.calls ||
+				settlements != tc.settlements || refunds != tc.refunds {
+				t.Fatalf("calls=%v settles=%d refunds=%d: %s", backend.called, settlements, refunds, out.String())
+			}
+		})
+	}
+	for _, bad := range []string{strings.Replace(prefs, "false", "true", 1), strings.Replace(prefs, "baseten", "relay", 1),
+		strings.Replace(prefs, "credits", "byok", 1), strings.Replace(prefs, `"usage":`, `"unknown_constraint":true,"usage":`, 1)} {
+		if status, _ := runDecide(t, &fakeDecider{}, strings.Replace(body, prefs, bad, 1)); status != 400 {
+			t.Errorf("unsupported pin returned %d", status)
+		}
+	}
+	if status, _ := runDecide(t, &fakeDecider{}, body); status != 503 {
+		t.Errorf("unavailable control plane returned %d", status)
+	}
+}
+
 func TestHostedDecideFailsOverToTheRelayAndSettlesAgainstIt(t *testing.T) {
 	backend := &hostScriptedDecider{
 		answers: hostedAnswers(),

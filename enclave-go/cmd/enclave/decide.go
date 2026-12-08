@@ -375,7 +375,7 @@ func serveDecide(
 			set  bool
 		}{
 			{"reasoning", asksToReason && req.Reasoning != nil}, {"reasoning_effort", asksToReason && req.ReasoningEffort != ""},
-			{"max_tokens", req.MaxTokens != nil}, {"provider", req.Provider != nil},
+			{"max_tokens", req.MaxTokens != nil}, {"provider", req.Provider != nil && !pinnedBasetenDecision(&req, rawBody)},
 		} {
 			if param.set {
 				writeOpenAIError(conn, 400, param.name+" is not supported by hosted decision model "+req.Model, "invalid_request_error", "bad_request", param.name)
@@ -404,6 +404,44 @@ func exactGoogleDecisionRoute(options []llm.InvokeOptions) bool {
 		o.UsageType == "Credits" && o.ProviderAPIKey == ""
 }
 
+// Hosted Baseten calls can opt into exactly one managed route. Inspect the
+// wire keys as well: typed decoding alone discards unknown constraints.
+func pinnedBasetenDecision(req *decideRequest, body []byte) bool {
+	p := req.Provider
+	if !decide.IsHostedModel(req.Model) || !strings.HasPrefix(req.Model, "decision-models/baseten-") ||
+		p == nil || len(p.Only) != 1 || p.Only[0] != "baseten" || p.AllowFallbacks == nil || *p.AllowFallbacks ||
+		(p.Usage != "" && p.Usage != "credits") {
+		return false
+	}
+	var wire struct {
+		Provider map[string]json.RawMessage `json:"provider"`
+	}
+	if json.Unmarshal(body, &wire) != nil {
+		return false
+	}
+	for k := range wire.Provider {
+		if k != "only" && k != "allow_fallbacks" && k != "usage" {
+			return false
+		}
+	}
+	return true
+}
+
+func exactBasetenDecisionAuthorization(model string, a *trustedrouter.Authorization) bool {
+	if a == nil || a.Model != model || a.UpstreamModel != model || a.Provider != "baseten" ||
+		a.EndpointID != model+"@baseten/prepaid" || a.UsageType != "Credits" ||
+		a.BYOKSecretRef != "" || a.BYOKEncryptedSecret != nil || (a.RequestedModel != "" && a.RequestedModel != model) ||
+		len(a.RouteCandidates) > 1 {
+		return false
+	}
+	if len(a.RouteCandidates) == 0 {
+		return true // The top-level route is the sole candidate.
+	}
+	c := a.RouteCandidates[0]
+	return c.Model == model && c.UpstreamModel == model && c.EndpointID == a.EndpointID &&
+		c.Provider == a.Provider && c.UsageType == a.UsageType && c.BYOKSecretRef == "" && c.BYOKEncryptedSecret == nil
+}
+
 func serveHostedDecide(
 	ctx context.Context,
 	conn io.Writer,
@@ -429,16 +467,20 @@ func serveHostedDecide(
 
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
+	if req.Provider != nil && !trEnabled {
+		writeError(conn, 503, "pinned decisions require route authorization")
+		return
+	}
 	if trEnabled {
 		authReq := &types.EmbeddingRequest{
-			Model: req.Model, User: attribution.User, SessionID: attribution.SessionID,
+			Model: req.Model, Provider: req.Provider, User: attribution.User, SessionID: attribution.SessionID,
 			Metadata: attribution.Metadata, Trace: attribution.Trace, Tags: types.CloneRequestTags(attribution.Tags),
 			IdempotencyKey: idempotencyKey, App: attribution.App, HTTPReferer: attribution.HTTPReferer,
 			AppCategories: attribution.AppCategories,
 		}
 		var err error
 		authorize := trGateway.AuthorizeEmbeddingsWithRoute
-		if len(req.Images) > 0 {
+		if len(req.Images) > 0 || req.Provider != nil {
 			authorize = trGateway.AuthorizeEmbeddingsWithRouteSync
 		}
 		authorization, err = authorize(ctx, bearer, authReq, inputTokens, decideRouteType)
@@ -457,6 +499,11 @@ func serveHostedDecide(
 		}
 	}
 	if trEnabled {
+		if req.Provider != nil && !exactBasetenDecisionAuthorization(publicModel, authorization) {
+			refund(503, "decision_route_unavailable")
+			writeError(conn, 503, "no eligible pinned Baseten route")
+			return
+		}
 		var err error
 		invokeOptions, err = invokeOptionsForAuthorization(ctx, secretCache, authorization)
 		if err != nil {

@@ -110,6 +110,30 @@ const providerMetadataTokenURL = "http://metadata.google.internal/computeMetadat
 const scaleDownToolcallHost = "api.scaledown.ai"
 const scaleDownToolcallURL = "https://" + scaleDownToolcallHost + "/v1/chat/completions"
 
+// Returned by BFL on paid job submission. This shard may receive only a
+// credentialed job-status lookup, not an inference request or artifact fetch.
+const bflUS7PollHost = "api.us7.bfl.ai"
+
+func approvedBFLUS7Poll(req *http.Request) bool {
+	u := req.URL
+	if u.Scheme != "https" || u.Host != bflUS7PollHost || u.User != nil || u.Opaque != "" ||
+		u.Fragment != "" || u.EscapedPath() != "/v1/get_result" || req.Method != http.MethodGet ||
+		(req.Body != nil && req.Body != http.NoBody) || req.ContentLength != 0 ||
+		len(req.Header.Values("x-key")) != 1 || req.Header.Get("x-key") == "" {
+		return false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(query) != 1 || len(query["id"]) != 1 || query.Get("id") == "" {
+		return false
+	}
+	for k := range req.Header {
+		if !strings.EqualFold(k, "x-key") && !strings.EqualFold(k, "accept") {
+			return false
+		}
+	}
+	return true
+}
+
 func approvedScaleDownToolcallRequest(req *http.Request) bool {
 	if req.Method != http.MethodPost || req.URL.Opaque != "" || req.URL.String() != scaleDownToolcallURL ||
 		len(req.Header.Values("X-Api-Key")) != 1 || req.Header.Get("X-Api-Key") == "" ||
@@ -142,7 +166,7 @@ func (t *providerEgressTransport) RoundTrip(req *http.Request) (*http.Response, 
 	// replaces CheckRedirect. Never log a URL, query, body, or credential here.
 	if req == nil || req.URL == nil || req.Response != nil ||
 		(req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host)) ||
-		(!approvedProviderURL(req.URL) && !approvedMetadataRequest(req) && !approvedScaleDownToolcallRequest(req)) {
+		(!approvedProviderURL(req.URL) && !approvedMetadataRequest(req) && !approvedScaleDownToolcallRequest(req) && !approvedBFLUS7Poll(req)) {
 		if req != nil && req.Body != nil {
 			_ = req.Body.Close()
 		}
@@ -210,7 +234,7 @@ func providerDialWith(ctx context.Context, network, address string, resolver IPR
 	if host == "metadata.google.internal" && port == "80" {
 		return dial(ctx, network, address)
 	}
-	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost) {
+	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost && host != bflUS7PollHost) {
 		return nil, errProviderEgress
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

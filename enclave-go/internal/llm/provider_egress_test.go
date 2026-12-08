@@ -76,6 +76,35 @@ func TestDefaultProviderClientAlwaysEnforcesPolicy(t *testing.T) {
 	}
 }
 
+func TestBFLUS7IsOnlyAJobPoll(t *testing.T) {
+	const endpoint = "https://api.us7.bfl.ai/v1/get_result?id=job"
+	request := func() *http.Request {
+		req, err := http.NewRequest("GET", endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("x-key", "test-key")
+		req.Header.Set("Accept", "application/json")
+		return req
+	}
+	if approvedProviderURL(request().URL) || !approvedBFLUS7Poll(request()) {
+		t.Fatal("expected poll-only host")
+	}
+	for _, mutate := range []func(*http.Request){
+		func(r *http.Request) { r.Method = "POST" }, func(r *http.Request) { r.URL.Host = "api.us8.bfl.ai" },
+		func(r *http.Request) { r.URL.Scheme = "http" }, func(r *http.Request) { r.URL.Path = "/v1/credits" },
+		func(r *http.Request) { r.URL.RawQuery = "id=job&id=other" }, func(r *http.Request) { r.URL.RawQuery = "id=job&next=another" },
+		func(r *http.Request) { r.Header.Set("Authorization", "Bearer test") }, func(r *http.Request) { r.Header.Del("x-key") },
+		func(r *http.Request) { r.Body = io.NopCloser(strings.NewReader("data")) },
+	} {
+		req := request()
+		mutate(req)
+		if approvedBFLUS7Poll(req) {
+			t.Fatal("permitted a non-poll request")
+		}
+	}
+}
+
 func TestProviderEgressIncludesNativeMediaAndSearchEndpoints(t *testing.T) {
 	// BFL's returned polling URL is regional; the EU2 fixture is covered too.
 	// Global/EU/US are documented at https://docs.bfl.ai/quick_start/generating_images.
