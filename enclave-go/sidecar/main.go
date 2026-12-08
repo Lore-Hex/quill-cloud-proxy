@@ -320,12 +320,14 @@ func main() {
 		log.Fatalf("initialize NEAR AI verifier: %v", err)
 	}
 	nearAIVerifySlots := make(chan struct{}, 4)
+	custodyListAttestor := newCustodyListVerifier()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	s := &state{}
 	go reverifyLoop(ctx, s, *flagEnclaveHost, *flagCodeRepo, *flagReverifyEvery)
+	go custodyListAttestor.refreshLoop(ctx)
 
 	// If using a path-based socket, remove any stale entry from a
 	// crashed previous run. Abstract sockets (@-prefix) don't need
@@ -433,6 +435,7 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(verified)
 	})
+	mux.HandleFunc("/verify-custody-list", custodyListAttestor.handle)
 
 	srv := &http.Server{
 		Handler:           mux,
