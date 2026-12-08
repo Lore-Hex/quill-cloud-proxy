@@ -60,6 +60,24 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 	}
 	reqBody := buildOpenAICompatibleRequest(provider, upstreamID, req, body, msgs)
+	if provider == "doubleword" {
+		// Only the organization realtime tariff is advertised. Never forward
+		// client-selected cache lifetimes or request a queued service tier.
+		if req != nil {
+			switch req.ServiceTier {
+			case "", "default", "auto", "priority":
+			default:
+				return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Doubleword requires realtime inference"}
+			}
+			if req.PromptCacheKey != "" || len(req.PromptCacheOptions) != 0 {
+				return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Doubleword does not support explicit cache controls on this route"}
+			}
+			if len(req.Tools) != 0 {
+				return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Doubleword tool calls are not enabled on this route"}
+			}
+		}
+		reqBody.ServiceTier = "priority"
+	}
 	if normalizeDirectProvider(provider) == "openai" {
 		reqBody.SafetyIdentifier = options.OpenAISafetyIdentifier
 	}
