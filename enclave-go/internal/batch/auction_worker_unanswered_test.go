@@ -3,6 +3,7 @@ package batch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -231,10 +232,11 @@ func TestAuctionClosingGrantIsRenewedUntilItsSettlementIsAnswered(t *testing.T) 
 	for _, tc := range []struct {
 		name string
 		// renew, when set, answers the renewal of that number (from 1).
-		renew     func(n int) error
-		wantState string
+		renew       func(n int) error
+		wantCost    int64
+		wantRefused int
 	}{
-		{name: "renewals work", wantState: auctionGrantStateSettled},
+		{name: "renewals work", wantCost: 4500},
 		{
 			name: "some renewals fail",
 			renew: func(n int) error {
@@ -243,12 +245,13 @@ func TestAuctionClosingGrantIsRenewedUntilItsSettlementIsAnswered(t *testing.T) 
 				}
 				return nil
 			},
-			wantState: auctionGrantStateSettled,
+			wantCost: 4500,
 		},
 		{
-			name:      "no renewal works",
-			renew:     func(int) error { return errors.New("connection refused") },
-			wantState: auctionGrantStateRefused,
+			name:        "no renewal works",
+			renew:       func(int) error { return errors.New("connection refused") },
+			wantCost:    0,
+			wantRefused: 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,22 +298,25 @@ func TestAuctionClosingGrantIsRenewedUntilItsSettlementIsAnswered(t *testing.T) 
 				h.clock.Advance(defaultAuctionRetryDelay)
 				h.service.processAuctionReadyOrder(t.Context(), order)
 			}
-			if tc.wantState == auctionGrantStateSettled {
+			if tc.wantRefused == 0 {
 				if renewals != passes+1 || len(h.grants.settleReqs) != passes+1 {
 					t.Fatalf("renewals = %d after %d settle requests, want one for each of %d", renewals, len(h.grants.settleReqs), passes+1)
 				}
-				rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, grant.GrantID)
-				if err != nil || rec.record.State != auctionGrantStateClosing {
-					t.Fatalf("record while waiting = %#v err = %v, want it closing", rec, err)
+				if state := auctionGrantState(t, h, created.ID, grant.GrantID); state != auctionGrantStateClosing {
+					t.Fatalf("grant state while waiting = %q, want closing", state)
 				}
 			}
 			answered = true
 			h.clock.Advance(defaultAuctionRetryDelay)
 			h.service.processAuctionReadyOrder(t.Context(), order)
 
-			rec, err := h.service.getAuctionGrantRecord(t.Context(), created.ID, grant.GrantID)
-			if err != nil || rec.record.State != tc.wantState {
-				t.Fatalf("record = %#v err = %v, want it %s", rec, err, tc.wantState)
+			if state := auctionGrantState(t, h, created.ID, grant.GrantID); state != auctionGrantStateDone {
+				t.Fatalf("grant state = %q, want %q", state, auctionGrantStateDone)
+			}
+			aj := readAuctionJob(t, h, created.ID)
+			if aj.GrantCostMicrodollars != tc.wantCost || countLogLines(h, "batch.auction_settle_refused ") != tc.wantRefused {
+				t.Fatalf("grant cost = %d refused logs = %d, want %d and %d",
+					aj.GrantCostMicrodollars, countLogLines(h, "batch.auction_settle_refused "), tc.wantCost, tc.wantRefused)
 			}
 			for _, req := range h.grants.settleReqs {
 				if req != h.grants.settleReqs[0] || req.DeliveredQuantity != 2 {
@@ -379,8 +385,9 @@ func TestAuctionResultWriteThatIsNotAnsweredIsMadeAgain(t *testing.T) {
 			base := h.service.store
 			tries := 0
 			late := func() {}
+			item0Prefix := fmt.Sprintf("%s%s/items/%08d.", auctionArtifactPrefix, created.ID, 0)
 			h.service.store = &hookPutObjectStore{ObjectStore: base, onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
-				if name != auctionItemResultName(created.ID, 0) {
+				if !strings.HasPrefix(name, item0Prefix) {
 					return base.Put(ctx, name, data, cond)
 				}
 				tries++
@@ -451,9 +458,9 @@ func TestAuctionResultWriteIsMadeAgainASetNumberOfTimes(t *testing.T) {
 				return StoredObject{}, errors.New("no answer")
 			}}
 
-			_, ambiguous, err := h.service.storeAuctionItemCheckpoint(ctx, created.ID, 0, Result{}, "grant_write", auctionCappedTokens{})
-			if err == nil || !ambiguous || tries != tc.want {
-				t.Fatalf("after %d tries: ambiguous = %t err = %v, want %d tries and nothing known", tries, ambiguous, err, tc.want)
+			state, err := h.service.storeAuctionItemCheckpoint(ctx, created.ID, 0, "1-1", Result{}, "grant_write", auctionCappedTokens{})
+			if err == nil || !errors.Is(err, errAuctionResultWrite) || state.finished || tries != tc.want {
+				t.Fatalf("after %d tries: finished = %t err = %v, want %d tries and unanswered result write error", tries, state.finished, err, tc.want)
 			}
 		})
 	}

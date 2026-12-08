@@ -24,12 +24,9 @@ const (
 	auctionUnknownBatchTTL = 5 * time.Minute
 	auctionUnknownBatchMax = 4096
 
-	auctionGrantStateOpen    = "open"
-	auctionGrantStateClosing = "closing"
-	auctionGrantStateSettled = "settled"
-	auctionGrantStateRefused = "refused"
-
 	auctionGrantLeaseGiveUpMargin = 30 * time.Second
+	auctionGiveUpAfter            = 24 * time.Hour
+	auctionJobWriteGap            = time.Second
 )
 
 type auctionWorkerState struct {
@@ -181,6 +178,7 @@ type auctionItemState struct {
 	usage    Usage
 	grantID  string
 	capped   auctionCappedTokens
+	run      string
 }
 
 // auctionItemCheckpoint is a JSON superset of itemCheckpoint so PreparedBatch.Next
@@ -221,23 +219,8 @@ type auctionGrantSettleNumbers struct {
 	OutputTokens      int64 `json:"output_tokens"`
 }
 
-type auctionGrantSettleOutcome struct {
-	ChargedMicrodollars  int64 `json:"charged_microdollars"`
-	ProviderMicrodollars int64 `json:"provider_microdollars"`
-	FeeMicrodollars      int64 `json:"fee_microdollars"`
-}
-
 type auctionGrantRecord struct {
-	Grant         trustedrouter.AuctionClaimedGrant `json:"grant"`
-	UpstreamModel string                            `json:"upstream_model,omitempty"`
-	State         string                            `json:"state"`
-	Settle        *auctionGrantSettleNumbers        `json:"settle,omitempty"`
-	Outcome       *auctionGrantSettleOutcome        `json:"outcome,omitempty"`
-}
-
-type storedAuctionGrantRecord struct {
-	record     auctionGrantRecord
-	generation int64
+	Grant trustedrouter.AuctionClaimedGrant `json:"grant"`
 }
 
 func (j auctionJob) terminal() bool {
@@ -249,19 +232,38 @@ func (j auctionJob) terminal() bool {
 	}
 }
 
+// auctionJobLease is this instance's hold on one job. The job's object is
+// what counts (which results, which grants, what end), and it is written only
+// here, under the generation the lease wrote last: once another instance has
+// taken the job, storage refuses every write of this one.
 type auctionJobLease struct {
 	service *Service
 
-	mu         sync.Mutex
-	job        auctionJob
-	generation int64
-	leaseLost  atomic.Bool
+	mu              sync.Mutex
+	job             auctionJob
+	generation      int64
+	claimGeneration int64
+	nextRun         int
+	written         map[int64]struct{} // every generation this lease wrote
+	wroteAt         time.Time
+	leaseUntil      atomic.Int64 // the job's LeaseUntil as written last, read without mu
+	leaseLost       atomic.Bool
 
 	expiredOnce sync.Once
 }
 
 func (l *auctionJobLease) lost() bool {
 	return l.leaseLost.Load()
+}
+
+// nextRunName names one run of requests (under a grant, or at the spot price)
+// in the names of the results it stores. No other run has the same name: the
+// generation is that of the write that took the job.
+func (l *auctionJobLease) nextRunName() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.nextRun++
+	return fmt.Sprintf("%d-%d", l.claimGeneration, l.nextRun)
 }
 
 // auctionJobLeaseMargin is how long before the job lease's end, as this
@@ -283,19 +285,17 @@ func (l *auctionJobLease) heldAt(now time.Time) bool {
 	if l.leaseLost.Load() {
 		return false
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	end := time.Unix(l.job.LeaseUntil, 0).Add(-auctionJobLeaseMargin(l.service.lease))
+	end := time.Unix(l.leaseUntil.Load(), 0).Add(-auctionJobLeaseMargin(l.service.lease))
 	return now.Before(end)
 }
 
 // stillHeld is heldAt for the places that are about to start something for
 // the job: a claim of grants, a request under a grant, a request at the spot
-// price, the close of a grant. When the lease is at its end it stops this
-// instance's work on the job by ending the lease's context. Nothing more is
-// written to the job after that, not even to let it go: it keeps this
-// instance's owner mark, and the scan takes it up again once the lease has
-// run out, this instance included, with a write that storage has to accept.
+// price. When the lease is at its end it stops this instance's work on the
+// job by ending the lease's context. Nothing more is written to the job
+// after that, not even to let it go: it keeps this instance's owner mark,
+// and the scan takes it up again once the lease has run out, this instance
+// included, with a write that storage has to accept.
 func (l *auctionJobLease) stillHeld(now time.Time, cancel context.CancelFunc) bool {
 	if l.heldAt(now) {
 		return true
@@ -306,6 +306,50 @@ func (l *auctionJobLease) stillHeld(now time.Time, cancel context.CancelFunc) bo
 	})
 	cancel()
 	return false
+}
+
+// stillOwned asks storage whether the active job object is still at a
+// generation that this lease wrote. Taking l.mu to check the written set
+// waits for any write of this lease that was already under way.
+func (l *auctionJobLease) stillOwned(ctx context.Context, cancel context.CancelFunc) (bool, error) {
+	if l.leaseLost.Load() {
+		cancel()
+		return false, nil
+	}
+	l.mu.Lock()
+	name := auctionActiveJobName(l.job.ID)
+	l.mu.Unlock()
+	objects, _, err := l.service.store.List(ctx, name, 1, "")
+	if err != nil {
+		return false, err
+	}
+	if len(objects) == 0 || objects[0].Name != name {
+		l.leaseLost.Store(true)
+		cancel()
+		return false, nil
+	}
+	gen := objects[0].Generation
+	l.mu.Lock()
+	_, own := l.written[gen]
+	l.mu.Unlock()
+	if !own {
+		l.leaseLost.Store(true)
+		cancel()
+		return false, nil
+	}
+	return true, nil
+}
+
+// pace waits until auctionJobWriteGap has passed since the lease's last write
+// of the job. Storage takes about one write of an object a second; the
+// results that get ready meanwhile share the next one.
+func (l *auctionJobLease) pace(ctx context.Context) {
+	l.mu.Lock()
+	gap := auctionJobWriteGap - l.service.now().Sub(l.wroteAt)
+	l.mu.Unlock()
+	if gap > 0 {
+		_ = l.service.auctionWait(ctx, min(gap, auctionJobWriteGap))
+	}
 }
 
 func (l *auctionJobLease) snapshot() (auctionJob, int64) {
@@ -323,7 +367,8 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	// The change is made on a copy and kept only once storage has taken it.
 	// After a write that failed the lease still holds what storage holds, so
 	// a later write (letting the job go, say) cannot carry the failed change
-	// along.
+	// along. Because the copy is shallow, mutate must replace any slice it
+	// changes rather than modifying it in place.
 	next := l.job
 	if mutate != nil {
 		mutate(&next)
@@ -334,6 +379,33 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	return l.put(ctx, next)
 }
 
+// finish writes the terminal job into the active object under this lease's
+// generation, clearing the lease owner, and returns the stored job, its new
+// generation, and the exact encoded bytes written.
+func (l *auctionJobLease) finish(ctx context.Context, mutate func(*auctionJob)) (auctionJob, int64, []byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.leaseLost.Load() {
+		return auctionJob{}, 0, nil, errLeaseLost
+	}
+	next := l.job
+	if mutate != nil {
+		mutate(&next)
+	}
+	next.LeaseOwner = ""
+	next.LeaseUntil = 0
+	next.NextAttemptAt = 0
+	next.Results = nil
+	encoded, err := json.Marshal(next)
+	if err != nil {
+		return auctionJob{}, 0, nil, err
+	}
+	if err := l.putEncoded(ctx, next, encoded); err != nil {
+		return auctionJob{}, 0, nil, err
+	}
+	return l.job, l.generation, encoded, nil
+}
+
 // put writes next as the active job under the lease's generation and keeps
 // it as the lease's copy only when storage took it. The caller holds l.mu.
 func (l *auctionJobLease) put(ctx context.Context, next auctionJob) error {
@@ -341,12 +413,39 @@ func (l *auctionJobLease) put(ctx context.Context, next auctionJob) error {
 	if err != nil {
 		return err
 	}
-	updated, err := l.service.store.Put(
-		ctx,
-		auctionActiveJobName(next.ID),
-		encoded,
-		PutCondition{Generation: l.generation},
-	)
+	return l.putEncoded(ctx, next, encoded)
+}
+
+// putEncoded is put for a job that is encoded already. A write that storage
+// did not answer is made again. When storage refuses a repeat, the job is
+// read: the bytes of this write say that an earlier try landed, anything else
+// that another instance has the job.
+func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encoded []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	name := auctionActiveJobName(next.ID)
+	cond := PutCondition{Generation: l.generation}
+	updated, err := l.service.store.Put(ctx, name, encoded, cond)
+	if err != nil && !errors.Is(err, ErrPrecondition) {
+		updated, err = l.service.repeatAuctionWrite(ctx, name, encoded, cond)
+		if errors.Is(err, ErrPrecondition) {
+			readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
+			stored, getErr := l.service.store.Get(readCtx, name)
+			cancel()
+			if getErr != nil {
+				if errors.Is(getErr, ErrNotFound) {
+					l.leaseLost.Store(true)
+					return errLeaseLost
+				}
+				return getErr
+			}
+			if bytes.Equal(stored.Data, encoded) {
+				updated = stored
+				err = nil
+			}
+		}
+	}
 	if errors.Is(err, ErrPrecondition) {
 		l.leaseLost.Store(true)
 		return errLeaseLost
@@ -355,12 +454,11 @@ func (l *auctionJobLease) put(ctx context.Context, next auctionJob) error {
 		return err
 	}
 	l.job = next
+	l.leaseUntil.Store(next.LeaseUntil)
 	l.generation = updated.Generation
+	l.written[updated.Generation] = struct{}{}
+	l.wroteAt = l.service.now()
 	return nil
-}
-
-func (l *auctionJobLease) release(ctx context.Context) error {
-	return l.releaseAt(ctx, 0)
 }
 
 func (l *auctionJobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
@@ -630,7 +728,16 @@ func (s *Service) claimAuctionJob(ctx context.Context, stored StoredObject, aj a
 	if err != nil {
 		return nil, false, err
 	}
-	return &auctionJobLease{service: s, job: aj, generation: updated.Generation}, true, nil
+	lease := &auctionJobLease{
+		service:         s,
+		job:             aj,
+		generation:      updated.Generation,
+		claimGeneration: updated.Generation,
+		written:         map[int64]struct{}{updated.Generation: {}},
+		wroteAt:         s.now(),
+	}
+	lease.leaseUntil.Store(aj.LeaseUntil)
+	return lease, true, nil
 }
 
 func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrouter.AuctionReadyOrder) {
@@ -701,12 +808,9 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 	}
 	defer clearRequests(payload.Requests)
 
-	states, pending, err := s.loadAuctionItemStatesAndPending(leaseCtx, aj)
+	claimedJob, _ := lease.snapshot()
+	states, pending, err := s.loadAuctionItemStatesAndPending(leaseCtx, claimedJob)
 	if err != nil {
-		releaseLease(true)
-		return
-	}
-	if err := s.syncAuctionJobCounts(leaseCtx, lease, states); err != nil {
 		releaseLease(true)
 		return
 	}
@@ -722,7 +826,7 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 			return
 		}
 		if len(pending) > 0 && !item.renewer.lost() {
-			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, item.rec, item.renewer); err != nil {
+			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, item.grant, item.renewer); err != nil {
 				releaseLease(true)
 				return
 			}
@@ -731,7 +835,7 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 			return
 		}
 		item.renewer.stop()
-		if retry, err := s.closeRunAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.rec); err != nil {
+		if retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID); err != nil {
 			releaseLease(retry)
 			return
 		}
@@ -746,7 +850,7 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 	}
 
 	if len(pending) == 0 {
-		if err := s.finishAuctionBatch(ctx, leaseCtx, lease, stopHeartbeat, aj, states, StatusCompleted); err != nil {
+		if err := s.finishAuctionBatch(ctx, leaseCtx, lease, stopHeartbeat, states, StatusCompleted); err != nil {
 			releaseLease(true)
 			return
 		}
@@ -782,15 +886,8 @@ func (s *Service) openAuctionInput(ctx context.Context, aj auctionJob) (auctionE
 	return payload, nil
 }
 
-func (s *Service) syncAuctionJobCounts(ctx context.Context, lease *auctionJobLease, states []auctionItemState) error {
-	counts := countsForAuctionStates(states)
-	return lease.update(ctx, func(meta *auctionJob) {
-		meta.RequestCounts = counts
-	})
-}
-
 type activeAuctionGrant struct {
-	rec     *storedAuctionGrantRecord
+	grant   trustedrouter.AuctionClaimedGrant
 	renewer *auctionGrantRenewer
 }
 
@@ -802,6 +899,55 @@ func stopAuctionGrantRenewers(grants []activeAuctionGrant) {
 	}
 }
 
+func findAuctionJobGrant(grants []auctionJobGrant, grantID string) (auctionJobGrant, bool) {
+	for _, g := range grants {
+		if g.ID == grantID {
+			return g, true
+		}
+	}
+	return auctionJobGrant{}, false
+}
+
+func addAuctionJobGrants(grants []auctionJobGrant, add []trustedrouter.AuctionClaimedGrant) []auctionJobGrant {
+	out := make([]auctionJobGrant, len(grants), len(grants)+len(add))
+	copy(out, grants)
+	for _, g := range add {
+		out = append(out, auctionJobGrant{ID: g.GrantID, State: auctionGrantStateOpen})
+	}
+	return out
+}
+
+func setAuctionJobGrantState(grants []auctionJobGrant, grantID, state string, settle *auctionGrantSettleNumbers) []auctionJobGrant {
+	out := make([]auctionJobGrant, len(grants))
+	for i, g := range grants {
+		if g.ID == grantID {
+			g.State = state
+			if settle != nil {
+				copied := *settle
+				g.Settle = &copied
+			} else {
+				g.Settle = nil
+			}
+		}
+		out[i] = g
+	}
+	return out
+}
+
+func removeAuctionJobGrant(grants []auctionJobGrant, grantID string) []auctionJobGrant {
+	out := make([]auctionJobGrant, 0, len(grants))
+	for _, g := range grants {
+		if g.ID == grantID {
+			continue
+		}
+		out = append(out, g)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (s *Service) resumeAuctionGrantRecords(
 	ctx context.Context,
 	cancelLease context.CancelFunc,
@@ -809,64 +955,48 @@ func (s *Service) resumeAuctionGrantRecords(
 	aj auctionJob,
 	states []auctionItemState,
 ) ([]activeAuctionGrant, bool, error) {
-	records, err := s.listAuctionGrantRecords(ctx, aj.ID)
-	if err != nil {
-		return nil, true, err
-	}
-	// Settle every record already in "closing" before renewing any "open" record.
-	for _, rec := range records {
-		if rec.record.State != auctionGrantStateClosing {
+	job, _ := lease.snapshot()
+	entries := append([]auctionJobGrant(nil), job.Grants...)
+
+	// Settle every grant already in "closing" before renewing any "open" grant.
+	for _, entry := range entries {
+		if entry.State != auctionGrantStateClosing {
 			continue
 		}
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		if retry, err := s.settleRecordedAuctionGrant(ctx, aj, rec); err != nil {
+		if retry, err := s.settleListedAuctionGrant(ctx, cancelLease, lease, aj, entry); err != nil {
 			return nil, retry, err
 		}
 	}
 	var resumedOpen []activeAuctionGrant
-	for _, rec := range records {
-		if rec.record.State != auctionGrantStateOpen {
+	for _, entry := range entries {
+		if entry.State != auctionGrantStateOpen {
 			continue
 		}
 		if ctx.Err() != nil {
 			stopAuctionGrantRenewers(resumedOpen)
 			return nil, false, ctx.Err()
 		}
+		grant, err := s.getAuctionGrantRecord(ctx, aj.ID, entry.ID)
+		if err != nil {
+			stopAuctionGrantRenewers(resumedOpen)
+			return nil, true, err
+		}
 		renewSentAt := s.now()
-		renewRes, err := s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
-			GrantID:      rec.record.Grant.GrantID,
+		_, err = s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
+			GrantID:      entry.ID,
 			GatewayID:    auctionGatewayID(aj.ID),
 			LeaseSeconds: s.auction.GrantLeaseSeconds,
 		})
 		if err == nil {
-			if renewRes != nil && renewRes.LeaseExpiresAt != "" {
-				rec.record.Grant.LeaseExpiresAt = renewRes.LeaseExpiresAt
-			}
-			// Taking an open grant up is a write of its record. A grant is
-			// closed with a write under the record's generation, so after
-			// this one an instance that held the grant before, and may
-			// still be running a request under it, can no longer close it
-			// with what it counted. For the same reason the record is not
-			// written by an instance whose job lease is at its end: it would
-			// keep the one that holds the job from closing the grant.
-			if !lease.stillHeld(s.now(), cancelLease) {
-				stopAuctionGrantRenewers(resumedOpen)
-				return nil, false, errLeaseLost
-			}
-			if err := s.updateAuctionGrantRecord(ctx, aj.ID, rec); err != nil {
-				stopAuctionGrantRenewers(resumedOpen)
-				return nil, true, err
-			}
-			renewer := s.startAuctionGrantRenewer(ctx, aj.ID, rec.record.Grant.GrantID, renewSentAt)
-			resumedOpen = append(resumedOpen, activeAuctionGrant{rec: rec, renewer: renewer})
+			renewer := s.startAuctionGrantRenewer(ctx, aj.ID, entry.ID, renewSentAt)
+			resumedOpen = append(resumedOpen, activeAuctionGrant{grant: grant, renewer: renewer})
 			continue
 		}
 		if _, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
-			// The renewals before this answer may have taken the job's lease
-			// to its end.
-			if retry, settleErr := s.closeRunAuctionGrant(ctx, cancelLease, lease, aj, states, rec); settleErr != nil {
+			if retry, settleErr := s.closeAndSettleAuctionGrant(ctx, cancelLease, lease, aj, states, entry.ID); settleErr != nil {
 				stopAuctionGrantRenewers(resumedOpen)
 				return nil, retry, settleErr
 			}
@@ -944,10 +1074,7 @@ func (s *Service) recordAndRunClaimedAuctionGrants(
 	claimed []trustedrouter.AuctionClaimedGrant,
 	claimSentAt time.Time,
 ) (bool, error) {
-	// Record every valid grant durably (create-only) and start its renewal
-	// immediately so waiting grants keep their leases while earlier ones run.
-	var toRun []activeAuctionGrant
-	defer func() { stopAuctionGrantRenewers(toRun) }()
+	var newGrants []trustedrouter.AuctionClaimedGrant
 	seenGrants := make(map[string]struct{}, len(claimed))
 
 	for _, g := range claimed {
@@ -967,42 +1094,46 @@ func (s *Service) recordAndRunClaimedAuctionGrants(
 			continue
 		}
 		g.OrderID = aj.OrderID
-		upstream, _ := s.auction.Route(g.Provider, g.Model)
-		rec, existing, err := s.createAuctionGrantRecord(leaseCtx, aj.ID, g, upstream)
+
+		// Every grant that the job listed is done by now, and the control
+		// plane hands no grant out twice: a grant that is stored already was
+		// dealt with, or its listing in the job did not land.
+		existing, err := s.createAuctionGrantRecord(leaseCtx, aj.ID, g)
 		if err != nil {
 			return true, err
 		}
 		if existing {
-			switch rec.record.State {
-			case auctionGrantStateSettled, auctionGrantStateRefused:
-				continue
-			case auctionGrantStateClosing:
-				if retry, settleErr := s.settleRecordedAuctionGrant(leaseCtx, aj, rec); settleErr != nil {
-					return retry, settleErr
-				}
-				continue
-			default:
-				// An open record that was already there was written by
-				// another run of this job, which may still be going on: it
-				// is taken up with a write, as on resume.
-				if !lease.stillHeld(s.now(), cancelLease) {
-					return false, errLeaseLost
-				}
-				if err := s.updateAuctionGrantRecord(leaseCtx, aj.ID, rec); err != nil {
-					return true, err
-				}
-			}
+			s.logf("batch.auction_grant_known id=%q order_id=%q grant_id=%q", aj.ID, aj.OrderID, g.GrantID)
+			continue
 		}
-		renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, rec.record.Grant.GrantID, claimSentAt)
-		toRun = append(toRun, activeAuctionGrant{rec: rec, renewer: renewer})
+		newGrants = append(newGrants, g)
 	}
 
-	for _, item := range toRun {
+	if len(newGrants) > 0 {
+		if err := lease.update(leaseCtx, func(meta *auctionJob) {
+			meta.Grants = addAuctionJobGrants(meta.Grants, newGrants)
+		}); err != nil {
+			if errors.Is(err, errLeaseLost) {
+				cancelLease()
+				return false, err
+			}
+			return true, err
+		}
+	}
+
+	active := make([]activeAuctionGrant, 0, len(newGrants))
+	defer func() { stopAuctionGrantRenewers(active) }()
+	for _, g := range newGrants {
+		renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, g.GrantID, claimSentAt)
+		active = append(active, activeAuctionGrant{grant: g, renewer: renewer})
+	}
+
+	for _, item := range active {
 		if leaseCtx.Err() != nil {
 			return false, leaseCtx.Err()
 		}
 		if len(*pending) > 0 && !item.renewer.lost() {
-			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, pending, item.rec, item.renewer); err != nil {
+			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, pending, item.grant, item.renewer); err != nil {
 				return true, err
 			}
 		}
@@ -1010,7 +1141,7 @@ func (s *Service) recordAndRunClaimedAuctionGrants(
 			return false, leaseCtx.Err()
 		}
 		item.renewer.stop()
-		if retry, err := s.closeRunAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.rec); err != nil {
+		if retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID); err != nil {
 			return retry, err
 		}
 	}
@@ -1025,13 +1156,13 @@ func (s *Service) runAuctionGrant(
 	payload auctionEncryptedPayload,
 	states []auctionItemState,
 	pending *[]int,
-	rec *storedAuctionGrantRecord,
+	grant trustedrouter.AuctionClaimedGrant,
 	renewer *auctionGrantRenewer,
 ) error {
 	if leaseCtx.Err() != nil {
 		return leaseCtx.Err()
 	}
-	grant := rec.record.Grant
+	run := lease.nextRunName()
 	upstream, ok := s.auction.Route(grant.Provider, grant.Model)
 	if !ok {
 		s.logf("batch.auction_grant_unroutable id=%q order_id=%q grant_id=%q model=%q",
@@ -1072,11 +1203,10 @@ func (s *Service) runAuctionGrant(
 	}
 
 	type itemCompletion struct {
-		index     int
-		hasState  bool
-		state     auctionItemState
-		ambiguous bool
-		storeErr  error
+		index    int
+		hasState bool
+		state    auctionItemState
+		storeErr error
 	}
 
 	workerCount := min(max(1, s.concurrency), len(selected))
@@ -1118,7 +1248,6 @@ func (s *Service) runAuctionGrant(
 					payload.Bounds[index],
 					seamGrant,
 					renewer,
-					lease,
 				)
 				if outcome.stopGrant {
 					triggerStop()
@@ -1156,10 +1285,11 @@ func (s *Service) runAuctionGrant(
 					triggerStop()
 					continue
 				}
-				state, ambiguous, storeErr := s.storeAuctionItemCheckpoint(
+				state, storeErr := s.storeAuctionItemCheckpoint(
 					leaseCtx,
 					aj.ID,
 					index,
+					run,
 					outcome.result,
 					outcome.grantID,
 					outcome.capped,
@@ -1169,11 +1299,10 @@ func (s *Service) runAuctionGrant(
 				}
 				select {
 				case completed <- itemCompletion{
-					index:     index,
-					hasState:  storeErr == nil || state.finished,
-					state:     state,
-					ambiguous: ambiguous,
-					storeErr:  storeErr,
+					index:    index,
+					hasState: storeErr == nil || state.finished,
+					state:    state,
+					storeErr: storeErr,
 				}:
 				case <-leaseCtx.Done():
 					return
@@ -1200,44 +1329,52 @@ func (s *Service) runAuctionGrant(
 		close(completed)
 	}()
 
-	var ambiguousIndexes []int
+	// A result counts once the job says so. Results that are ready at the
+	// same time are kept by one write of the job.
 	var fatalStoreErr error
 	for item := range completed {
-		if item.hasState {
-			states[item.index] = item.state
-			counts := countsForAuctionStates(states)
-			if err := lease.update(leaseCtx, func(meta *auctionJob) {
-				meta.RequestCounts = counts
-			}); err != nil {
-				cancelLease()
+		lease.pace(leaseCtx)
+		batch := []itemCompletion{item}
+	drain:
+		for {
+			select {
+			case next, ok := <-completed:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, next)
+			default:
+				break drain
 			}
 		}
-		if item.ambiguous {
-			ambiguousIndexes = append(ambiguousIndexes, item.index)
-		} else if item.storeErr != nil && !item.hasState && fatalStoreErr == nil {
-			fatalStoreErr = item.storeErr
+
+		var added []int
+		for _, it := range batch {
+			if it.hasState && leaseCtx.Err() == nil {
+				states[it.index] = it.state
+				added = append(added, it.index)
+			}
+			if it.storeErr != nil && !it.hasState && !errors.Is(it.storeErr, errAuctionResultWrite) && fatalStoreErr == nil {
+				fatalStoreErr = it.storeErr
+			}
+		}
+		if len(added) > 0 {
+			counts := countsForAuctionStates(states)
+			kept := encodeAuctionKeptResults(states)
+			if err := lease.update(leaseCtx, func(meta *auctionJob) {
+				meta.RequestCounts = counts
+				meta.KeptResults = kept
+			}); err != nil {
+				for _, idx := range added {
+					states[idx] = auctionItemState{}
+				}
+				cancelLease()
+			}
 		}
 	}
 
 	if leaseCtx.Err() != nil {
 		return leaseCtx.Err()
-	}
-
-	for _, idx := range ambiguousIndexes {
-		stored, err := s.store.Get(leaseCtx, auctionItemResultName(aj.ID, idx))
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		cp, err := s.openAuctionItemResult(leaseCtx, aj.ID, idx, stored.Data)
-		if err != nil {
-			return err
-		}
-		state := auctionStateForCheckpoint(cp)
-		_ = s.storeAuctionItemStateCheckpoint(leaseCtx, aj.ID, idx, state)
-		states[idx] = state
 	}
 
 	*pending = pendingAuctionIndexes(states)
@@ -1420,9 +1557,8 @@ func (s *Service) startAuctionGrantRenewer(
 type auctionItemRunOutcome struct {
 	ctxEnded   bool
 	checkpoint bool
-	// late says that the result was ready only after the grant was given
-	// up, or only when the job's lease was at its end; it is set on every
-	// outcome that carries a result to keep.
+	// late says that the result was ready only after the grant was given up;
+	// it is set on every outcome that carries a result to keep.
 	late           bool
 	result         Result
 	grantID        string
@@ -1455,7 +1591,6 @@ func (s *Service) executeAuctionGrantedItem(
 	bound trustedrouter.AuctionRequestBound,
 	grant trustedrouter.AuctionGrant,
 	renewer *auctionGrantRenewer,
-	lease *auctionJobLease,
 ) auctionItemRunOutcome {
 	started := s.now()
 	makeItemCtx := s.auctionItemContext
@@ -1478,17 +1613,13 @@ func (s *Service) executeAuctionGrantedItem(
 		grant,
 	)
 	defer clear(respBody)
-	// The result is ready now. Whether it is kept is decided at this moment,
-	// before a log line or anything else can take time, by two clocks. The
-	// grant's lease: a grant that is lost a moment later does not unmake a
-	// result that was ready while it was held. And the job's lease: once it
-	// is at its end as this instance knows it, another instance may have
-	// taken the job, resumed this grant and settled it, and a result stored
-	// now would stand under a grant whose settlement does not count it. The
-	// result's object is written create-only, not under the job's
-	// generation, so storage does not refuse it: only this check does.
+	// The result is ready now. Whether it is kept under the grant's lease is
+	// decided at this moment, before a log line or anything else can take
+	// time: a grant lost a moment later does not unmake a result that was
+	// ready while it was held. Whether the job still belongs to this instance
+	// is decided by storage when the job object is written.
 	readyAt := s.now()
-	late := !lease.heldAt(readyAt) || !renewer.heldAt(readyAt)
+	late := !renewer.heldAt(readyAt)
 
 	// Step 0: lease context ended (shutdown or lease lost): stay open, write and report nothing.
 	if leaseCtx.Err() != nil {
@@ -1801,238 +1932,173 @@ func validAuctionGrantID(id string) bool {
 	return true
 }
 
+// createAuctionGrantRecord stores a grant as it was claimed, once. It reports
+// true when the grant's object was there before.
 func (s *Service) createAuctionGrantRecord(
 	ctx context.Context,
 	batchID string,
 	grant trustedrouter.AuctionClaimedGrant,
-	upstreamModel string,
-) (*storedAuctionGrantRecord, bool, error) {
-	record := auctionGrantRecord{
-		Grant:         grant,
-		UpstreamModel: upstreamModel,
-		State:         auctionGrantStateOpen,
-	}
+) (bool, error) {
+	record := auctionGrantRecord{Grant: grant}
 	encoded, err := json.Marshal(record)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	sealed, err := s.protector.Seal(ctx, batchID, auctionGrantKind(grant.GrantID), encoded)
 	clear(encoded)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
-	stored, err := s.store.Put(
-		ctx,
-		auctionGrantRecordName(batchID, grant.GrantID),
-		sealed,
-		PutCondition{Generation: 0},
-	)
+	name, create := auctionGrantRecordName(batchID, grant.GrantID), PutCondition{Generation: 0}
+	_, err = s.store.Put(ctx, name, sealed, create)
 	if errors.Is(err, ErrPrecondition) {
-		existing, getErr := s.getAuctionGrantRecord(ctx, batchID, grant.GrantID)
-		if getErr != nil {
-			return nil, false, getErr
-		}
-		return existing, true, nil
+		return true, nil
 	}
 	if err != nil {
-		return nil, false, err
+		// The write was not answered. A repeat that is refused says that the
+		// first try landed.
+		_, err = s.repeatAuctionWrite(ctx, name, sealed, create)
+		if errors.Is(err, ErrPrecondition) {
+			err = nil
+		}
 	}
-	return &storedAuctionGrantRecord{record: record, generation: stored.Generation}, false, nil
+	return false, err
 }
 
 func (s *Service) getAuctionGrantRecord(
 	ctx context.Context,
 	batchID string,
 	grantID string,
-) (*storedAuctionGrantRecord, error) {
+) (trustedrouter.AuctionClaimedGrant, error) {
 	stored, err := s.store.Get(ctx, auctionGrantRecordName(batchID, grantID))
 	if err != nil {
-		return nil, err
+		return trustedrouter.AuctionClaimedGrant{}, err
 	}
 	plaintext, err := s.protector.Open(ctx, batchID, auctionGrantKind(grantID), stored.Data)
 	if err != nil {
-		return nil, err
+		return trustedrouter.AuctionClaimedGrant{}, err
 	}
 	var record auctionGrantRecord
 	err = json.Unmarshal(plaintext, &record)
 	clear(plaintext)
 	if err != nil {
-		return nil, err
+		return trustedrouter.AuctionClaimedGrant{}, err
 	}
-	return &storedAuctionGrantRecord{record: record, generation: stored.Generation}, nil
-}
-
-func (s *Service) updateAuctionGrantRecord(
-	ctx context.Context,
-	batchID string,
-	rec *storedAuctionGrantRecord,
-) error {
-	encoded, err := json.Marshal(rec.record)
-	if err != nil {
-		return err
-	}
-	sealed, err := s.protector.Seal(ctx, batchID, auctionGrantKind(rec.record.Grant.GrantID), encoded)
-	clear(encoded)
-	if err != nil {
-		return err
-	}
-	updated, err := s.store.Put(
-		ctx,
-		auctionGrantRecordName(batchID, rec.record.Grant.GrantID),
-		sealed,
-		PutCondition{Generation: rec.generation},
-	)
-	if err != nil {
-		return err
-	}
-	rec.generation = updated.Generation
-	return nil
-}
-
-func (s *Service) listAuctionGrantRecords(
-	ctx context.Context,
-	batchID string,
-) ([]*storedAuctionGrantRecord, error) {
-	prefix := auctionGrantPrefix(batchID)
-	pageToken := ""
-	var records []*storedAuctionGrantRecord
-	for {
-		objects, nextPageToken, err := s.store.List(ctx, prefix, maxItemResultScan, pageToken)
-		if err != nil {
-			return nil, err
-		}
-		for _, obj := range objects {
-			base := strings.TrimPrefix(obj.Name, prefix)
-			if base == obj.Name || !strings.HasSuffix(base, ".enc") {
-				return nil, fmt.Errorf("auction grant record object name is invalid")
-			}
-			grantID := strings.TrimSuffix(base, ".enc")
-			if !validAuctionGrantID(grantID) || obj.Name != auctionGrantRecordName(batchID, grantID) {
-				return nil, fmt.Errorf("auction grant record grant_id is invalid")
-			}
-			rec, err := s.getAuctionGrantRecord(ctx, batchID, grantID)
-			if err != nil {
-				return nil, err
-			}
-			records = append(records, rec)
-		}
-		if nextPageToken == "" {
-			return records, nil
-		}
-		if nextPageToken == pageToken {
-			return nil, fmt.Errorf("auction grant record listing did not advance")
-		}
-		pageToken = nextPageToken
-	}
-}
-
-// closeRunAuctionGrant closes and settles a grant this instance ran requests
-// under, or was refused when it took the grant up, unless the job's lease is at its end as this instance last wrote
-// it. Another instance may hold the job by then and run requests under the
-// same grant, and what this instance counted would settle the grant short.
-// The record stays open for whoever holds the job.
-func (s *Service) closeRunAuctionGrant(
-	leaseCtx context.Context,
-	cancelLease context.CancelFunc,
-	lease *auctionJobLease,
-	aj auctionJob,
-	states []auctionItemState,
-	rec *storedAuctionGrantRecord,
-) (bool, error) {
-	if !lease.stillHeld(s.now(), cancelLease) {
-		return false, errLeaseLost
-	}
-	return s.closeAndSettleAuctionGrant(leaseCtx, aj, states, rec)
+	return record.Grant, nil
 }
 
 func (s *Service) closeAndSettleAuctionGrant(
 	ctx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
 	aj auctionJob,
 	states []auctionItemState,
-	rec *storedAuctionGrantRecord,
+	grantID string,
 ) (bool, error) {
-	if rec.record.State == auctionGrantStateSettled || rec.record.State == auctionGrantStateRefused {
+	job, _ := lease.snapshot()
+	entry, ok := findAuctionJobGrant(job.Grants, grantID)
+	if !ok || entry.State == auctionGrantStateUnresolved {
 		return false, nil
 	}
-	if rec.record.State != auctionGrantStateClosing {
-		numbers := settleNumbersForGrant(states, rec.record.Grant.GrantID)
-		rec.record.State = auctionGrantStateClosing
-		rec.record.Settle = &numbers
-		if err := s.updateAuctionGrantRecord(ctx, aj.ID, rec); err != nil {
+	if entry.State != auctionGrantStateClosing {
+		numbers := settleNumbersForGrant(states, grantID)
+		if err := lease.update(ctx, func(meta *auctionJob) {
+			meta.Grants = setAuctionJobGrantState(meta.Grants, grantID, auctionGrantStateClosing, &numbers)
+		}); err != nil {
+			if errors.Is(err, errLeaseLost) {
+				cancelLease()
+				return false, err
+			}
 			return true, err
 		}
+		entry = auctionJobGrant{ID: grantID, State: auctionGrantStateClosing, Settle: &numbers}
 	}
-	return s.settleRecordedAuctionGrant(ctx, aj, rec)
+	return s.settleListedAuctionGrant(ctx, cancelLease, lease, aj, entry)
 }
 
-func (s *Service) settleRecordedAuctionGrant(
+// settleListedAuctionGrant settles a grant that the job lists as closing. It
+// reports whether the job is to be tried again later when it returns an error.
+func (s *Service) settleListedAuctionGrant(
 	ctx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
 	aj auctionJob,
-	rec *storedAuctionGrantRecord,
+	entry auctionJobGrant,
 ) (bool, error) {
-	if rec.record.Settle == nil {
-		return true, fmt.Errorf("auction grant closing record missing settle numbers")
-	}
-	numbers := *rec.record.Settle
-	res, err := s.auction.Grants.AuctionGrantSettle(ctx, trustedrouter.AuctionGrantSettleRequest{
-		GrantID:           rec.record.Grant.GrantID,
-		GatewayID:         auctionGatewayID(aj.ID),
-		DeliveredQuantity: numbers.DeliveredQuantity,
-		InputTokens:       numbers.InputTokens,
-		OutputTokens:      numbers.OutputTokens,
-		CachedTokens:      numbers.CachedTokens,
-	})
-	if err == nil {
-		rec.record.State = auctionGrantStateSettled
-		outcome := auctionGrantSettleOutcome{}
-		if res != nil {
-			outcome = auctionGrantSettleOutcome{
-				ChargedMicrodollars:  res.ChargedMicrodollars,
-				ProviderMicrodollars: res.ProviderMicrodollars,
-				FeeMicrodollars:      res.FeeMicrodollars,
-			}
-		}
-		rec.record.Outcome = &outcome
-		if updateErr := s.updateAuctionGrantRecord(ctx, aj.ID, rec); updateErr != nil {
-			return true, updateErr
-		}
-		return false, nil
-	}
-	if cpErr, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
-		rec.record.State = auctionGrantStateRefused
-		if updateErr := s.updateAuctionGrantRecord(ctx, aj.ID, rec); updateErr != nil {
-			return true, updateErr
-		}
-		s.logf(
-			"batch.auction_settle_refused id=%q order_id=%q grant_id=%q delivered=%d input_tokens=%d cached_tokens=%d output_tokens=%d status=%d type=%q",
-			aj.ID,
-			aj.OrderID,
-			rec.record.Grant.GrantID,
-			numbers.DeliveredQuantity,
-			numbers.InputTokens,
-			numbers.CachedTokens,
-			numbers.OutputTokens,
-			cpErr.StatusCode,
-			strings.TrimSpace(cpErr.Type),
-		)
-		return false, nil
-	}
+	undecided, err := s.trySettleAuctionGrant(ctx, cancelLease, lease, aj, entry)
 	// Nothing was decided: a later pass asks again with the same numbers.
 	// The grant's own renewals have ended by now, and a grant whose lease
 	// runs out is not paid, so it is renewed here, once for every attempt
 	// that was not answered. The renewal's answer decides nothing: one that
 	// is refused may be about a grant that this settlement, its answer lost,
 	// has settled, and the next attempt's answer says so.
-	if ctx.Err() == nil {
+	if undecided && ctx.Err() == nil {
 		_, renewErr := s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
-			GrantID:      rec.record.Grant.GrantID,
+			GrantID:      entry.ID,
 			GatewayID:    auctionGatewayID(aj.ID),
 			LeaseSeconds: s.auction.GrantLeaseSeconds,
 		})
 		s.logf("batch.auction_settle_waiting level=warn id=%q order_id=%q grant_id=%q delivered=%d renewed=%t",
-			aj.ID, aj.OrderID, rec.record.Grant.GrantID, numbers.DeliveredQuantity, renewErr == nil)
+			aj.ID, aj.OrderID, entry.ID, entry.Settle.DeliveredQuantity, renewErr == nil)
 	}
-	return true, err
+	return !errors.Is(err, errLeaseLost), err
+}
+
+// trySettleAuctionGrant makes one attempt at settling a grant that the job
+// lists as closing, and takes the grant off the job's list when the control
+// plane's answer decided it. It reports true, with the error, when nothing
+// was decided.
+func (s *Service) trySettleAuctionGrant(
+	ctx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
+	aj auctionJob,
+	entry auctionJobGrant,
+) (bool, error) {
+	numbers := *entry.Settle
+	res, err := s.auction.Grants.AuctionGrantSettle(ctx, trustedrouter.AuctionGrantSettleRequest{
+		GrantID:           entry.ID,
+		GatewayID:         auctionGatewayID(aj.ID),
+		DeliveredQuantity: numbers.DeliveredQuantity,
+		InputTokens:       numbers.InputTokens,
+		OutputTokens:      numbers.OutputTokens,
+		CachedTokens:      numbers.CachedTokens,
+	})
+	refusal, definite := isAuctionControlPlaneDefiniteRefusal(err)
+	if err != nil && !definite {
+		return true, err
+	}
+	var charged int64
+	if err == nil && res != nil {
+		charged = max(res.ChargedMicrodollars, 0)
+	}
+	if updateErr := lease.update(ctx, func(meta *auctionJob) {
+		meta.Grants = removeAuctionJobGrant(meta.Grants, entry.ID)
+		meta.GrantCostMicrodollars = auctionSaturatingAdd(meta.GrantCostMicrodollars, charged)
+		if err == nil && (charged > 0 || numbers.DeliveredQuantity > 0) {
+			meta.GrantsSettled = true
+		}
+	}); updateErr != nil {
+		if errors.Is(updateErr, errLeaseLost) {
+			cancelLease()
+		}
+		return false, updateErr
+	}
+	if definite {
+		s.logf(
+			"batch.auction_settle_refused id=%q order_id=%q grant_id=%q delivered=%d input_tokens=%d cached_tokens=%d output_tokens=%d status=%d type=%q",
+			aj.ID,
+			aj.OrderID,
+			entry.ID,
+			numbers.DeliveredQuantity,
+			numbers.InputTokens,
+			numbers.CachedTokens,
+			numbers.OutputTokens,
+			refusal.StatusCode,
+			strings.TrimSpace(refusal.Type),
+		)
+	}
+	return false, nil
 }
 
 // isAuctionControlPlaneDefiniteRefusal reports whether a control-plane error
@@ -2118,14 +2184,17 @@ func countDeliveredForGrant(states []auctionItemState, grantID string) int {
 	return n
 }
 
+var errAuctionResultWrite = errors.New("auction result write unanswered")
+
 func (s *Service) storeAuctionItemCheckpoint(
 	ctx context.Context,
 	batchID string,
 	index int,
+	run string,
 	result Result,
 	grantID string,
 	capped auctionCappedTokens,
-) (auctionItemState, bool, error) {
+) (auctionItemState, error) {
 	cp := auctionItemCheckpoint{
 		Result:            result,
 		Usage:             result.Usage,
@@ -2140,46 +2209,38 @@ func (s *Service) storeAuctionItemCheckpoint(
 	}
 	encoded, err := json.Marshal(cp)
 	if err != nil {
-		return auctionItemState{}, false, err
+		return auctionItemState{}, err
 	}
 	sealed, err := s.protector.Seal(ctx, batchID, itemResultKind(index), encoded)
 	clear(encoded)
 	if err != nil {
-		return auctionItemState{}, false, err
+		return auctionItemState{}, err
 	}
-	_, err = s.store.Put(ctx, auctionItemResultName(batchID, index), sealed, PutCondition{Generation: 0})
+	name := auctionItemResultName(batchID, index, run)
+	_, err = s.store.Put(ctx, name, sealed, PutCondition{Generation: 0})
 	if err != nil && !errors.Is(err, ErrPrecondition) {
-		// The write was not answered: it may have landed, or land later. The
-		// same write is made again until an answer says which result the
-		// request has, so that its grant is not settled without a result
-		// that turns up afterwards.
-		err = s.repeatAuctionWrite(ctx, auctionItemResultName(batchID, index), sealed, PutCondition{Generation: 0})
+		// The write was not answered: repeat it so a transient transport
+		// failure does not discard a delivered result.
+		_, err = s.repeatAuctionWrite(ctx, name, sealed, PutCondition{Generation: 0})
 	}
 	if errors.Is(err, ErrPrecondition) {
-		stored, getErr := s.store.Get(ctx, auctionItemResultName(batchID, index))
-		if getErr != nil {
-			return auctionItemState{}, false, getErr
-		}
-		existing, openErr := s.openAuctionItemResult(ctx, batchID, index, stored.Data)
-		if openErr != nil {
-			return auctionItemState{}, false, openErr
-		}
-		existingState := auctionStateForCheckpoint(existing)
-		stateErr := s.storeAuctionItemStateCheckpoint(ctx, batchID, index, existingState)
-		return existingState, false, stateErr
+		// No other run uses this name, so a refused create-only write means
+		// an earlier try of this same write already landed.
+		err = nil
 	}
 	if err != nil {
-		return auctionItemState{}, true, err
+		return auctionItemState{}, fmt.Errorf("%w: %w", errAuctionResultWrite, err)
 	}
-	state := auctionStateForCheckpoint(cp)
-	stateErr := s.storeAuctionItemStateCheckpoint(ctx, batchID, index, state)
-	return state, false, stateErr
+	state := auctionStateForCheckpoint(cp, run)
+	stateErr := s.storeAuctionItemStateCheckpoint(ctx, batchID, index, run, state)
+	return state, stateErr
 }
 
 func (s *Service) storeAuctionItemStateCheckpoint(
 	ctx context.Context,
 	batchID string,
 	index int,
+	run string,
 	state auctionItemState,
 ) error {
 	encoded, err := json.Marshal(auctionItemStateCheckpoint{
@@ -2203,7 +2264,7 @@ func (s *Service) storeAuctionItemStateCheckpoint(
 	if err != nil {
 		return err
 	}
-	_, err = s.store.Put(ctx, auctionItemStateName(batchID, index), sealed, PutCondition{Generation: 0})
+	_, err = s.store.Put(ctx, auctionItemStateName(batchID, index, run), sealed, PutCondition{Generation: 0})
 	if errors.Is(err, ErrPrecondition) {
 		return nil
 	}
@@ -2237,6 +2298,7 @@ func (s *Service) openAuctionItemState(
 	ctx context.Context,
 	batchID string,
 	index int,
+	run string,
 	encoded []byte,
 ) (auctionItemState, error) {
 	plaintext, err := s.protector.Open(ctx, batchID, itemStateKind(index), encoded)
@@ -2262,10 +2324,11 @@ func (s *Service) openAuctionItemState(
 			Cached: cp.GrantCachedTokens,
 			Output: cp.GrantOutputTokens,
 		},
+		run: run,
 	}, nil
 }
 
-func auctionStateForCheckpoint(cp auctionItemCheckpoint) auctionItemState {
+func auctionStateForCheckpoint(cp auctionItemCheckpoint, run string) auctionItemState {
 	base := stateForResult(cp.Result)
 	return auctionItemState{
 		finished: base.finished,
@@ -2277,6 +2340,7 @@ func auctionStateForCheckpoint(cp auctionItemCheckpoint) auctionItemState {
 			Cached: cp.GrantCachedTokens,
 			Output: cp.GrantOutputTokens,
 		},
+		run: run,
 	}
 }
 
@@ -2284,27 +2348,21 @@ func (s *Service) loadAuctionItemStatesAndPending(
 	ctx context.Context,
 	aj auctionJob,
 ) ([]auctionItemState, []int, error) {
-	present, err := s.listItemResultPresenceAt(
-		ctx,
-		aj.ID,
-		aj.RequestCounts.Total,
-		auctionItemResultPrefix(aj.ID),
-		auctionItemResultName,
-	)
+	runs, err := decodeAuctionKeptResults(aj.KeptResults, aj.RequestCounts.Total)
 	if err != nil {
 		return nil, nil, err
 	}
-	states, err := s.loadListedAuctionItemStates(ctx, aj.ID, present)
+	states, err := s.loadKeptAuctionItemStates(ctx, aj.ID, runs)
 	if err != nil {
 		return nil, nil, err
 	}
 	return states, pendingAuctionIndexes(states), nil
 }
 
-func (s *Service) loadListedAuctionItemStates(
+func (s *Service) loadKeptAuctionItemStates(
 	ctx context.Context,
 	batchID string,
-	present []bool,
+	runs []string,
 ) ([]auctionItemState, error) {
 	type loadedItem struct {
 		index int
@@ -2312,12 +2370,12 @@ func (s *Service) loadListedAuctionItemStates(
 		err   error
 	}
 	count := 0
-	for _, exists := range present {
-		if exists {
+	for _, run := range runs {
+		if run != "" {
 			count++
 		}
 	}
-	loaded := make([]auctionItemState, len(present))
+	loaded := make([]auctionItemState, len(runs))
 	if count == 0 {
 		return loaded, nil
 	}
@@ -2332,19 +2390,20 @@ func (s *Service) loadListedAuctionItemStates(
 		go func() {
 			defer wg.Done()
 			for index := range indexes {
-				stored, err := s.store.Get(workCtx, auctionItemStateName(batchID, index))
+				run := runs[index]
+				stored, err := s.store.Get(workCtx, auctionItemStateName(batchID, index, run))
 				var state auctionItemState
 				if err == nil {
-					state, err = s.openAuctionItemState(workCtx, batchID, index, stored.Data)
+					state, err = s.openAuctionItemState(workCtx, batchID, index, run, stored.Data)
 				} else if errors.Is(err, ErrNotFound) {
-					stored, err = s.store.Get(workCtx, auctionItemResultName(batchID, index))
+					stored, err = s.store.Get(workCtx, auctionItemResultName(batchID, index, run))
 					if err == nil {
 						var cp auctionItemCheckpoint
 						cp, err = s.openAuctionItemResult(workCtx, batchID, index, stored.Data)
-						state = auctionStateForCheckpoint(cp)
+						state = auctionStateForCheckpoint(cp, run)
 					}
 					if err == nil {
-						err = s.storeAuctionItemStateCheckpoint(workCtx, batchID, index, state)
+						err = s.storeAuctionItemStateCheckpoint(workCtx, batchID, index, run, state)
 					}
 				}
 				select {
@@ -2357,8 +2416,8 @@ func (s *Service) loadListedAuctionItemStates(
 	}
 	go func() {
 		defer close(indexes)
-		for index, exists := range present {
-			if !exists {
+		for index, run := range runs {
+			if run == "" {
 				continue
 			}
 			select {
@@ -2495,7 +2554,22 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 		return true
 	}
 	aj, err := decodeAuctionJob(stored.Data)
-	if err != nil || aj.terminal() {
+	if err != nil {
+		return true
+	}
+	if aj.State == auctionStateRegisteredOld {
+		s.logf("batch.auction_old_format id=%q", aj.ID)
+		return true
+	}
+	if aj.State == auctionStateRegistered && aj.terminal() {
+		storedCopy, ajCopy := stored, aj
+		action := func(runCtx context.Context) {
+			_ = s.moveFinishedAuctionJob(runCtx, ajCopy.ID, storedCopy.Data, storedCopy.Generation)
+		}
+		status := s.tryStartAuctionBatch(ctx, aj.ID, action)
+		return status != auctionStartPoolFull && status != auctionStartContextDone
+	}
+	if aj.terminal() {
 		return true
 	}
 	now := s.now()
@@ -2721,6 +2795,26 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 		}
 	}()
 
+	claimedJob, _ := lease.snapshot()
+	states, pending, err := s.loadAuctionItemStatesAndPending(leaseCtx, claimedJob)
+	if err != nil {
+		releaseLease(true)
+		return
+	}
+
+	if !s.now().Before(time.Unix(aj.ExpiresAt, 0).Add(auctionGiveUpAfter)) {
+		if s.giveUpAuctionBatch(ctx, leaseCtx, cancelLease, lease, stopHeartbeat, aj, states, pending) {
+			released = true
+			_, _ = s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
+				OrderID:          aj.OrderID,
+				APIKeyLookupHash: aj.OwnerLookupHash,
+			})
+		} else {
+			releaseLease(true)
+		}
+		return
+	}
+
 	payload, err := s.openAuctionInput(leaseCtx, aj)
 	if err != nil {
 		if errors.Is(err, errAuctionInputMismatch) {
@@ -2730,16 +2824,6 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 		return
 	}
 	defer clearRequests(payload.Requests)
-
-	states, pending, err := s.loadAuctionItemStatesAndPending(leaseCtx, aj)
-	if err != nil {
-		releaseLease(true)
-		return
-	}
-	if err := s.syncAuctionJobCounts(leaseCtx, lease, states); err != nil {
-		releaseLease(true)
-		return
-	}
 
 	// Step 1: settle or resume existing grant records.
 	resumedOpen, retry, err := s.resumeAuctionGrantRecords(leaseCtx, cancelLease, lease, aj, states)
@@ -2753,7 +2837,7 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 			return
 		}
 		if len(pending) > 0 && !item.renewer.lost() {
-			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, item.rec, item.renewer); err != nil {
+			if err := s.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, item.grant, item.renewer); err != nil {
 				releaseLease(true)
 				return
 			}
@@ -2762,7 +2846,7 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 			return
 		}
 		item.renewer.stop()
-		if retry, err := s.closeRunAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.rec); err != nil {
+		if retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID); err != nil {
 			releaseLease(retry)
 			return
 		}
@@ -2806,14 +2890,12 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 	// open, the status is asked again, after the claims above, and the
 	// batch goes on only when the order is ended and none of its work is
 	// under a grant. Until then the job is let go and taken up again: what
-	// is on offer is claimed by a later pass or lapses. The wait has no
-	// time limit of its own. What ends it is the control plane: a grant on
-	// offer ages out and a claimed one ends with its lease, and then the
-	// difference is zero. Every pass that waits logs one line with the
-	// reason, so a batch that never ends is seen by that line repeating. An
-	// answer whose numbers cannot be read keeps the batch waiting on
-	// purpose: the spot price is not used on an answer that does not say
-	// that no grant is out.
+	// is on offer is claimed by a later pass or lapses. Every pass that
+	// waits logs one line with the reason. A batch never stays open past
+	// auctionGiveUpAfter after its deadline: once that time is reached,
+	// giveUpAuctionBatch ends it above. An answer whose numbers cannot be
+	// read keeps the batch waiting on purpose: the spot price is not used
+	// on an answer that does not say that no grant is out.
 	if len(pending) > 0 {
 		statusRes, err = s.auctionOrderStatus(leaseCtx, aj)
 		if err != nil || statusRes == nil {
@@ -2842,7 +2924,7 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 		}
 	}
 
-	if err := s.finishAuctionBatch(ctx, leaseCtx, lease, stopHeartbeat, aj, states, terminalStatus); err != nil {
+	if err := s.finishAuctionBatch(ctx, leaseCtx, lease, stopHeartbeat, states, terminalStatus); err != nil {
 		releaseLease(true)
 		return
 	}
@@ -2855,6 +2937,88 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 	})
 }
 
+// giveUpAuctionBatch ends a batch that has stayed open for at least
+// auctionGiveUpAfter past its deadline. Every open grant is moved to closing
+// in one job write, each closing grant gets one settlement attempt (leaving
+// indecisive answers unresolved without renewal), no request is run, and the
+// batch ends with the kept results it already has. It reports whether the
+// batch reached a terminal state.
+func (s *Service) giveUpAuctionBatch(
+	ctx context.Context,
+	leaseCtx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
+	stopHeartbeat func(),
+	aj auctionJob,
+	states []auctionItemState,
+	pending []int,
+) bool {
+	job, _ := lease.snapshot()
+	hasOpen := false
+	for _, g := range job.Grants {
+		if g.State == auctionGrantStateOpen {
+			hasOpen = true
+			break
+		}
+	}
+	if hasOpen {
+		if err := lease.update(leaseCtx, func(meta *auctionJob) {
+			updated := make([]auctionJobGrant, len(meta.Grants))
+			for i, g := range meta.Grants {
+				if g.State == auctionGrantStateOpen {
+					numbers := settleNumbersForGrant(states, g.ID)
+					g.State = auctionGrantStateClosing
+					g.Settle = &numbers
+				}
+				updated[i] = g
+			}
+			meta.Grants = updated
+		}); err != nil {
+			return false
+		}
+		job, _ = lease.snapshot()
+	}
+
+	for _, entry := range job.Grants {
+		if entry.State != auctionGrantStateClosing {
+			continue
+		}
+		undecided, err := s.trySettleAuctionGrant(leaseCtx, cancelLease, lease, aj, entry)
+		if undecided && leaseCtx.Err() == nil {
+			err = lease.update(leaseCtx, func(meta *auctionJob) {
+				meta.Grants = setAuctionJobGrantState(meta.Grants, entry.ID, auctionGrantStateUnresolved, entry.Settle)
+			})
+		}
+		if err != nil {
+			return false
+		}
+	}
+
+	terminalStatus := StatusCompleted
+	if len(pending) > 0 {
+		terminalStatus = StatusExpired
+	}
+	if err := s.finishAuctionBatch(ctx, leaseCtx, lease, stopHeartbeat, states, terminalStatus); err != nil {
+		return false
+	}
+
+	finalJob, _ := lease.snapshot()
+	var unresolvedIDs []string
+	for _, g := range finalJob.Grants {
+		if g.State == auctionGrantStateUnresolved {
+			unresolvedIDs = append(unresolvedIDs, g.ID)
+		}
+	}
+	s.logf(
+		"batch.auction_given_up level=error id=%q order_id=%q open_requests=%d unresolved_grants=%q",
+		aj.ID,
+		aj.OrderID,
+		len(pending),
+		strings.Join(unresolvedIDs, ","),
+	)
+	return true
+}
+
 func (s *Service) runAuctionSpotFallback(
 	leaseCtx context.Context,
 	cancelLease context.CancelFunc,
@@ -2863,6 +3027,7 @@ func (s *Service) runAuctionSpotFallback(
 	payload auctionEncryptedPayload,
 	states []auctionItemState,
 ) error {
+	run := lease.nextRunName()
 	toRun := make([]int, 0, len(states))
 	for index := range states {
 		if states[index].finished {
@@ -2874,12 +3039,15 @@ func (s *Service) runAuctionSpotFallback(
 		return nil
 	}
 	type completedItem struct {
-		index int
-		state auctionItemState
-		err   error
+		index    int
+		hasState bool
+		state    auctionItemState
+		err      error
 	}
-	workerCtx, stopWorkers := context.WithCancel(leaseCtx)
-	defer stopWorkers()
+	// An error ends the dispatch. The requests that are running then go on to
+	// their end and their results are kept: the buyer pays for them.
+	dispatchCtx, stopDispatch := context.WithCancel(leaseCtx)
+	defer stopDispatch()
 	workerCount := min(max(1, s.concurrency), len(toRun))
 	completed := make(chan completedItem, workerCount)
 	work := make(chan int)
@@ -2889,38 +3057,34 @@ func (s *Service) runAuctionSpotFallback(
 		go func() {
 			defer wg.Done()
 			for index := range work {
+				if dispatchCtx.Err() != nil {
+					return
+				}
 				// As under a grant, nothing starts once the job's lease is
 				// at its end as this instance knows it: another instance
 				// may have taken the job and may run the same request.
 				if !lease.stillHeld(s.now(), cancelLease) {
 					return
 				}
-				// Storage is asked as well, because it is the truth about
-				// what was delivered and a clock is not. A result that is
-				// there now was stored by another instance that took the
-				// job, under a grant or at the spot price. A granted run
-				// makes no control-plane call under the request's key, so
-				// a spot run of the same request would be charged on top
-				// of the grant. The request is not run: the stored result
-				// is the request's result.
-				state, stored, err := s.storedAuctionItemState(workerCtx, aj.ID, index)
-				if err == nil && stored {
-					s.logf("batch.auction_spot_skipped id=%q order_id=%q index=%d", aj.ID, aj.OrderID, index)
-				}
-				if err == nil && !stored {
-					state, err = s.executeAndCheckpointAuctionSpot(
-						workerCtx,
-						aj,
-						payload.APIKeyLookupHash,
-						index,
-						payload.Requests[index],
-					)
-				}
-				select {
-				case completed <- completedItem{index: index, state: state, err: err}:
-				case <-workerCtx.Done():
+				// Ask storage whether the active job is still at a generation
+				// written by this lease before charging a request at spot.
+				owned, err := lease.stillOwned(leaseCtx, cancelLease)
+				if err != nil {
+					completed <- completedItem{index: index, err: err}
 					return
 				}
+				if !owned {
+					return
+				}
+				state, err := s.executeAndCheckpointAuctionSpot(
+					leaseCtx,
+					aj,
+					payload.APIKeyLookupHash,
+					index,
+					run,
+					payload.Requests[index],
+				)
+				completed <- completedItem{index: index, hasState: state.finished, state: state, err: err}
 				if err != nil {
 					return
 				}
@@ -2932,7 +3096,7 @@ func (s *Service) runAuctionSpotFallback(
 		for _, index := range toRun {
 			select {
 			case work <- index:
-			case <-workerCtx.Done():
+			case <-dispatchCtx.Done():
 				return
 			}
 		}
@@ -2942,56 +3106,54 @@ func (s *Service) runAuctionSpotFallback(
 		close(completed)
 	}()
 
+	// The loop takes every completed item until the workers are done, so a
+	// worker's send never waits for good.
 	var processErr error
 	for item := range completed {
-		if item.err != nil {
-			if processErr == nil {
-				processErr = item.err
-				stopWorkers()
+		lease.pace(leaseCtx)
+		batch := []completedItem{item}
+	drain:
+		for {
+			select {
+			case next, ok := <-completed:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, next)
+			default:
+				break drain
 			}
-			continue
 		}
-		if processErr != nil {
-			continue
+
+		var added []int
+		for _, it := range batch {
+			if it.hasState && leaseCtx.Err() == nil {
+				states[it.index] = it.state
+				added = append(added, it.index)
+			}
+			if it.err != nil && processErr == nil {
+				processErr = it.err
+				stopDispatch()
+			}
 		}
-		states[item.index] = item.state
-		counts := countsForAuctionStates(states)
-		if err := lease.update(leaseCtx, func(meta *auctionJob) {
-			meta.RequestCounts = counts
-		}); err != nil {
-			processErr = err
-			stopWorkers()
-			cancelLease()
+		if len(added) > 0 {
+			counts := countsForAuctionStates(states)
+			kept := encodeAuctionKeptResults(states)
+			if err := lease.update(leaseCtx, func(meta *auctionJob) {
+				meta.RequestCounts = counts
+				meta.KeptResults = kept
+			}); err != nil {
+				for _, idx := range added {
+					states[idx] = auctionItemState{}
+				}
+				if processErr == nil {
+					processErr = err
+				}
+				cancelLease()
+			}
 		}
 	}
 	return processErr
-}
-
-// storedAuctionItemState reads a request's result from storage if one is
-// there: one listing of the result's own name, and the result itself only
-// when it exists.
-func (s *Service) storedAuctionItemState(
-	ctx context.Context,
-	batchID string,
-	index int,
-) (auctionItemState, bool, error) {
-	name := auctionItemResultName(batchID, index)
-	objects, _, err := s.store.List(ctx, name, 1, "")
-	if err != nil {
-		return auctionItemState{}, false, err
-	}
-	if len(objects) == 0 || objects[0].Name != name {
-		return auctionItemState{}, false, nil
-	}
-	stored, err := s.store.Get(ctx, name)
-	if err != nil {
-		return auctionItemState{}, false, err
-	}
-	existing, err := s.openAuctionItemResult(ctx, batchID, index, stored.Data)
-	if err != nil {
-		return auctionItemState{}, false, err
-	}
-	return auctionStateForCheckpoint(existing), true, nil
 }
 
 func (s *Service) executeAndCheckpointAuctionSpot(
@@ -2999,6 +3161,7 @@ func (s *Service) executeAndCheckpointAuctionSpot(
 	aj auctionJob,
 	apiKeyLookupHash string,
 	index int,
+	run string,
 	item Request,
 ) (auctionItemState, error) {
 	rewritten, err := rewriteAuctionSpotBody(item.Body, aj.Grade, aj.MinPrivacy)
@@ -3011,11 +3174,7 @@ func (s *Service) executeAndCheckpointAuctionSpot(
 	if ctx.Err() != nil {
 		return auctionItemState{}, ctx.Err()
 	}
-	state, _, err := s.storeAuctionItemCheckpoint(ctx, aj.ID, index, result, "", auctionCappedTokens{})
-	if err != nil {
-		return auctionItemState{}, err
-	}
-	return state, nil
+	return s.storeAuctionItemCheckpoint(ctx, aj.ID, index, run, result, "", auctionCappedTokens{})
 }
 
 func (s *Service) executeAuctionSpotItem(
@@ -3146,72 +3305,49 @@ func aggregateAuctionUsage(states []auctionItemState, grantCostMicrodollars int6
 	return usage
 }
 
+// finishAuctionBatch ends a batch: the write of the finished job into the
+// active object is the end. Moving that object to the finished jobs comes
+// after it, and the scan does it when this instance could not.
 func (s *Service) finishAuctionBatch(
 	ctx context.Context,
 	leaseCtx context.Context,
 	lease *auctionJobLease,
 	stopHeartbeat func(),
-	aj auctionJob,
 	states []auctionItemState,
 	terminalStatus string,
 ) error {
-	records, err := s.listAuctionGrantRecords(leaseCtx, aj.ID)
-	if err != nil {
-		return err
-	}
-	var grantCostMicrodollars int64
-	hasSettledGrant := false
-	for _, rec := range records {
-		if rec.record.State == auctionGrantStateOpen || rec.record.State == auctionGrantStateClosing {
-			return fmt.Errorf("auction batch cannot finish while grant %q is %s", rec.record.Grant.GrantID, rec.record.State)
-		}
-		if rec.record.State == auctionGrantStateSettled && rec.record.Outcome != nil {
-			grantCostMicrodollars = auctionSaturatingAdd(grantCostMicrodollars, rec.record.Outcome.ChargedMicrodollars)
-			if rec.record.Outcome.ChargedMicrodollars > 0 || (rec.record.Settle != nil && rec.record.Settle.DeliveredQuantity > 0) {
-				hasSettledGrant = true
-			}
+	job, _ := lease.snapshot()
+	for _, g := range job.Grants {
+		if g.State == auctionGrantStateOpen || g.State == auctionGrantStateClosing {
+			return fmt.Errorf("auction batch cannot finish while grant %q is %s", g.ID, g.State)
 		}
 	}
 
 	counts := countsForAuctionStates(states)
-	usage := aggregateAuctionUsage(states, grantCostMicrodollars, hasSettledGrant)
-	if terminalStatus == StatusExpired && counts.Completed+counts.Failed == 0 && grantCostMicrodollars == 0 {
+	kept := encodeAuctionKeptResults(states)
+	usage := aggregateAuctionUsage(states, job.GrantCostMicrodollars, job.GrantsSettled)
+	if terminalStatus == StatusExpired && counts.Completed+counts.Failed == 0 && job.GrantCostMicrodollars == 0 {
 		usage = nil
 	}
 
-	if err := lease.update(leaseCtx, func(meta *auctionJob) {
-		meta.Status = StatusFinalizing
-		meta.RequestCounts = counts
-	}); err != nil {
-		return err
-	}
 	stopHeartbeat()
 	if lease.lost() || leaseCtx.Err() != nil {
 		return errLeaseLost
 	}
 
-	finalJob, activeGeneration := lease.snapshot()
 	finalized := s.now().Unix()
-	finalJob.LeaseOwner = ""
-	finalJob.LeaseUntil = 0
-	finalJob.NextAttemptAt = 0
-	finalJob.Results = nil
-	finalJob.Status = terminalStatus
-	finalJob.FinalizedAt = &finalized
-	finalJob.RequestCounts = counts
-	finalJob.Usage = usage
-	finalJob.Pool = finalJob.publicBatch().Pool
-
-	encoded, err := json.Marshal(finalJob)
+	finalJob, activeGeneration, encoded, err := lease.finish(ctx, func(meta *auctionJob) {
+		meta.Status = terminalStatus
+		meta.FinalizedAt = &finalized
+		meta.RequestCounts = counts
+		meta.KeptResults = kept
+		meta.Usage = usage
+		meta.Pool = meta.publicBatch().Pool
+	})
 	if err != nil {
 		return err
 	}
-	if _, err := s.store.Put(ctx, auctionTerminalJobName(finalJob.ID), encoded, PutCondition{Generation: 0}); err != nil && !errors.Is(err, ErrPrecondition) {
-		return err
-	}
-	if err := s.store.Delete(ctx, auctionActiveJobName(finalJob.ID), activeGeneration); err != nil && !errors.Is(err, ErrPrecondition) {
-		return err
-	}
+	_ = s.moveFinishedAuctionJob(ctx, finalJob.ID, encoded, activeGeneration)
 
 	costMicro := 0
 	if finalJob.Usage != nil {
@@ -3227,5 +3363,18 @@ func (s *Service) finishAuctionBatch(
 		finalJob.RequestCounts.Failed,
 		costMicro,
 	)
+	return nil
+}
+
+// moveFinishedAuctionJob copies a finished job from the active objects to the
+// finished ones and deletes the active object. It needs no lease: the copy is
+// made once, and the delete is of the generation that was copied.
+func (s *Service) moveFinishedAuctionJob(ctx context.Context, id string, encoded []byte, activeGeneration int64) error {
+	if _, err := s.store.Put(ctx, auctionTerminalJobName(id), encoded, PutCondition{Generation: 0}); err != nil && !errors.Is(err, ErrPrecondition) {
+		return err
+	}
+	if err := s.store.Delete(ctx, auctionActiveJobName(id), activeGeneration); err != nil && !errors.Is(err, ErrPrecondition) {
+		return err
+	}
 	return nil
 }
