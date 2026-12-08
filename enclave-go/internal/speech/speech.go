@@ -52,19 +52,23 @@ var Models = map[string]Spec{
 	"elevenlabs/eleven-v4-turbo":          {"elevenlabs", "eleven_v4_turbo", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
 	"elevenlabs/eleven-v3-conversational": {"elevenlabs", "eleven_v3_conversational", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
 	"elevenlabs/eleven-flash-v2":          {"elevenlabs", "eleven_flash_v2", elevenLabsVoices, []string{"pcm", "mp3"}, 30000, 1, 1},
-	"qwen/qwen3-tts":                      {"tinfoil", "qwen3-tts", strings.Fields("aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian"), []string{"wav"}, 4096, 1, 1},
-	"mistralai/voxtral-4b-tts-2603":       {"tinfoil", "voxtral-tts", strings.Fields("neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male"), []string{"wav"}, 4096, 1, 1},
-	"x-ai/grok-voice-tts-1.0":             {"grok", "grok-voice-tts-1.0", []string{"eve", "ara", "rex", "sal", "leo"}, []string{"mp3", "pcm"}, 60000, 0.7, 1.5},
-	"mistralai/voxtral-mini-tts-2603":     {"mistral", "voxtral-mini-tts-2603", []string{"en_paul_neutral"}, []string{"mp3"}, 10000, 1, 1},
-	"mistralai/voxtral-mini-tts-3":        {"mistral", "voxtral-mini-tts-3", []string{"en_paul_neutral"}, []string{"mp3"}, 4096, 1, 1},
-	"google/gemini-3.8-flash-tts":         {"google-ai-studio", "gemini-3.8-flash-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
-	"google/gemini-3.8-flash-lite-tts":    {"google-ai-studio", "gemini-3.8-flash-lite-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
-	"elevenlabs/eleven-v3":                {"elevenlabs", "eleven_v3", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
-	"elevenlabs/eleven-multilingual-v2":   {"elevenlabs", "eleven_multilingual_v2", elevenLabsVoices, []string{"pcm", "mp3"}, 10000, 1, 1},
-	"elevenlabs/eleven-flash-v2.5":        {"elevenlabs", "eleven_flash_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
-	"elevenlabs/eleven-turbo-v2.5":        {"elevenlabs", "eleven_turbo_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
-	"microsoft/mai-voice-2.1":             {"azure", "MAI-Voice-2.1", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
-	"microsoft/mai-voice-2.1-flash":       {"azure", "MAI-Voice-2.1-Flash", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
+
+	"hexgrad/kokoro-82m":                {"deepinfra", "hexgrad/Kokoro-82M", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"sesame/csm-1b":                     {"deepinfra", "sesame/csm-1b", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"canopylabs/orpheus-3b-0.1-ft":      {"deepinfra", "canopylabs/orpheus-3b-0.1-ft", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"qwen/qwen3-tts":                    {"tinfoil", "qwen3-tts", strings.Fields("aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian"), []string{"wav"}, 4096, 1, 1},
+	"mistralai/voxtral-4b-tts-2603":     {"tinfoil", "voxtral-tts", strings.Fields("neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male"), []string{"wav"}, 4096, 1, 1},
+	"x-ai/grok-voice-tts-1.0":           {"grok", "grok-voice-tts-1.0", []string{"eve", "ara", "rex", "sal", "leo"}, []string{"mp3", "pcm"}, 60000, 0.7, 1.5},
+	"mistralai/voxtral-mini-tts-2603":   {"mistral", "voxtral-mini-tts-2603", []string{"en_paul_neutral"}, []string{"mp3"}, 10000, 1, 1},
+	"mistralai/voxtral-mini-tts-3":      {"mistral", "voxtral-mini-tts-3", []string{"en_paul_neutral"}, []string{"mp3"}, 4096, 1, 1},
+	"google/gemini-3.8-flash-tts":       {"google-ai-studio", "gemini-3.8-flash-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
+	"google/gemini-3.8-flash-lite-tts":  {"google-ai-studio", "gemini-3.8-flash-lite-tts", geminiVoices, []string{"pcm", "wav"}, 8192, 1, 1},
+	"elevenlabs/eleven-v3":              {"elevenlabs", "eleven_v3", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"elevenlabs/eleven-multilingual-v2": {"elevenlabs", "eleven_multilingual_v2", elevenLabsVoices, []string{"pcm", "mp3"}, 10000, 1, 1},
+	"elevenlabs/eleven-flash-v2.5":      {"elevenlabs", "eleven_flash_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
+	"elevenlabs/eleven-turbo-v2.5":      {"elevenlabs", "eleven_turbo_v2_5", elevenLabsVoices, []string{"pcm", "mp3"}, 40000, 1, 1},
+	"microsoft/mai-voice-2.1":           {"azure", "MAI-Voice-2.1", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"microsoft/mai-voice-2.1-flash":     {"azure", "MAI-Voice-2.1-Flash", []string{"en-US-Harper", "en-US-Grant"}, []string{"pcm", "mp3"}, 5000, 1, 1},
 }
 
 type Request struct {
@@ -109,7 +113,7 @@ func Parse(raw []byte) (*Request, error) {
 	}
 	if req.Format == "" {
 		req.Format = "pcm"
-		if spec.Provider == "tinfoil" {
+		if spec.Provider == "tinfoil" || spec.Provider == "deepinfra" {
 			req.Format = "wav"
 		}
 	}
@@ -176,6 +180,17 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	if spec.Provider == "mistral" {
 		url = "https://api.mistral.ai/v1/audio/speech"
 		body = map[string]any{"model": spec.Upstream, "input": req.Input, "voice_id": req.Voice, "response_format": req.Format}
+	}
+	if spec.Provider == "deepinfra" {
+		if req.Format != "wav" || req.Voice != "default" || *req.Speed != 1 {
+			return nil, errors.New("unsupported DeepInfra speech settings")
+		}
+		url = "https://api.deepinfra.com/v1/inference/" + spec.Upstream
+		field := "text"
+		if spec.Upstream == "canopylabs/orpheus-3b-0.1-ft" {
+			field = "input"
+		}
+		body = map[string]any{field: req.Input, "output_format": "wav"}
 	}
 	if spec.Provider == "tinfoil" {
 		url = "https://inference.tinfoil.sh/v1/audio/speech"
@@ -261,7 +276,7 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	// Mistral wraps audio in base64 JSON; xAI returns binary. Buffer before
 	// charging so truncated/error payloads cannot become successful generations.
 	limit := int64(MaxAudioBytes)
-	if spec.Provider == "mistral" || spec.TokenBilled() {
+	if spec.Provider == "mistral" || spec.Provider == "deepinfra" || spec.TokenBilled() {
 		limit = MaxAudioBytes*4/3 + 65536
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -277,6 +292,25 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 			return nil, errors.New("invalid speech response type")
 		}
 		return decodeGeminiAudio(data, spec, req.Format)
+	}
+	if spec.Provider == "deepinfra" {
+		var envelope struct {
+			Audio           string `json:"audio"`
+			InputCharacters int    `json:"input_character_length"`
+		}
+		if mediaType != "application/json" || json.Unmarshal(data, &envelope) != nil ||
+			envelope.InputCharacters != utf8.RuneCountInString(req.Input) {
+			return nil, errors.New("DeepInfra speech usage mismatch")
+		}
+		encoded := strings.TrimPrefix(envelope.Audio, "data:audio/wav;base64,")
+		if len(encoded) > base64.StdEncoding.EncodedLen(MaxAudioBytes) {
+			return nil, errors.New("oversized DeepInfra speech audio")
+		}
+		audio, err := base64.StdEncoding.Strict().DecodeString(encoded)
+		if err != nil || len(audio) > MaxAudioBytes || !validWAV(audio) {
+			return nil, errors.New("invalid DeepInfra speech WAV")
+		}
+		return &Result{Audio: audio, ContentType: "audio/wav"}, nil
 	}
 	if spec.Provider == "tinfoil" {
 		if (mediaType != "audio/wav" && mediaType != "audio/x-wav") || !validWAV(data) {
