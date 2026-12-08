@@ -242,9 +242,10 @@ Every item in `requests` is validated at submission:
   rejected as well (`reasoning`, `reasoning_effort`, `thinking`,
   `enable_thinking`, `chat_template_kwargs`, `output_config`, whatever their
   value). On a Claude model a thinking budget raises the output limit the
-  provider is sent above the one the request registered, and a run at the
-  spot price is charged for what comes out. The compiled confidential routes
-  reach no Claude model, so a confidential batch may carry them;
+  provider is sent above the one the request registered. On a spot run that
+  extra output is charged too. Only an `"open"` batch can reach a Claude
+  model, through an open grant or a spot run: confidential batches stay on
+  the compiled confidential routes, which name none;
 - `stream` is rejected, `n` must be `1` if set, `modalities` must be
   `["text"]` if set, and `store` and `background` must be absent or `false`;
 - `tools` entries must be objects with `type: "function"`; on `/v1/messages`
@@ -263,7 +264,9 @@ Every item in `requests` is validated at submission:
 Creation writes the sealed input and the job (state `registering`) and then
 makes one `orders/register` call for the order. For an `"open"` batch,
 `orders/register` sends `"<grade>-open"`; the stored job, buyer-facing model,
-and spot fallback keep the plain grade. The order id is derived from
+and spot fallback keep the plain grade. Deploy order: the control plane must
+know the `"<grade>-open"` grades before this image ships, or an open batch is
+refused at registration. The order id is derived from
 the batch id, which is random and never used twice. The gateway never sends
 `orders/register` a second time for an order, so the only answer it ever
 takes as a refusal is a first answer:
@@ -288,15 +291,16 @@ takes as a refusal is a first answer:
   scan resolves it by `orders/cancel` and `orders/status`, not by a replay
   (see "Scan, deadline, spot fallback, and cancel choice").
 
-The write that turns the job to `registered` can land with its answer lost,
-and a registered job is worked on and charged. So when that write fails,
-creation makes the same conditional write again, up to three times with a
-5-second limit each and apart from the request's context. If it lands now, or
-is refused and the stored job reads `registered` (or is already finished), the
-batch is answered as created. Only when neither comes back is the outcome
-unknown, and the `503` then names the batch's id, so that the buyer can look
-it up. For a caller that has gone nothing is confirmed, because no one would
-get the id: the order is canceled.
+The write that turns the job to `registered_2` or `registered_open` can land
+with its answer lost, and a registered job is worked on and charged. So when
+that write fails, creation makes the same conditional write again, up to
+three times with a 5-second limit each and apart from the request's context.
+If it lands now, or is refused and the stored job reads `registered_2` or
+`registered_open` (or is already finished), the batch is answered as
+created. Only when neither comes back is the outcome unknown, and the `503`
+then names the batch's id, so that the buyer can look it up. For a caller
+that has gone nothing is confirmed, because no one would get the id: the
+order is canceled.
 
 ### Statuses and reads
 
@@ -334,18 +338,26 @@ instance that lost the job can still store a result, and nothing looks at it.
 Jobs of this format have the state `registered_2` when registered in the plain
 book (`min_privacy` `"confidential"`), and `registered_open` when registered in
 the open book (`min_privacy` `"open"`). An image of an earlier release does
-nothing with a job in a state it does not know: an image that knows only
-`registered_2` leaves `registered_open` jobs alone (a buyer's GET of one
-answers 503 there until a newer instance serves it), and an image from before
-`registered_2` (whose jobs have the state `registered`) leaves both alone. So
-two formats or grant-routing rules are never mixed in one batch while a release
-rolls out or after a rollback. An `"open"` order placed before this release
-carries `registered_2` and stays in the plain book, so it runs on compiled
-confidential routes only as before. This release in turn does nothing with a
-job in the state `registered` (the scan logs `batch.auction_old_format`) and
-serves a finished one as that release did. A batch of the older format that is
-still open when its release is gone stays open; its buyer's hold returns when
-its order ends.
+nothing with a job in a state it does not know. An image that knows only
+`registered_2` leaves `registered_open` jobs alone, and an image from before
+`registered_2` (whose jobs have the state `registered`) leaves both alone.
+Two formats or grant-routing rules are therefore never mixed in one batch
+while a release rolls out or after a rollback. An `"open"` order placed by
+an image from before this release carries `registered_2` and stays in the
+plain book, so it runs on compiled confidential routes only as before.
+
+After a rollback to an earlier image, an open batch cannot be read there at
+all, active or finished: `GET` answers `503` until an image that knows
+`registered_open` serves again, and the stored objects are deleted by the
+bucket's 30-day rule like any other. An open batch that waits through a
+rollback is taken up again after the roll forward. If that is more than 24
+hours after its deadline, it is ended without the run at the ordinary price
+(the give-up rule), and nothing is charged for what did not run.
+
+This release in turn does nothing with a job in the state `registered` (the
+scan logs `batch.auction_old_format`) and serves a finished one as that
+release did. A batch of the older format that is still open when its release
+is gone stays open; its buyer's hold returns when its order ends.
 
 ### Worker execution
 
@@ -424,8 +436,9 @@ Under the lease:
    resolves in the compiled confidential route list
    (`ConfidentialAuctionRoute`), it runs on that route with the confidential
    privacy floor, whatever `min_privacy` is. Otherwise, only when the stored
-   job is in state `registered_open` with `min_privacy` `"open"` and the
-   claimed grant carries a non-empty `upstream_model`, it runs as an open grant
+   job is in state `registered_open` with `min_privacy` `"open"`, the
+   claimed grant carries a non-empty `upstream_model`, and this image can
+   dispatch a prepaid request to the grant's provider, it runs as an open grant
    on that upstream model with the exact provider pin and no confidential
    floor. Confidential batches, and `"open"` batches still in `registered_2`,
    never run outside the compiled list. Unroutable grants run nothing and

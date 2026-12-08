@@ -296,6 +296,14 @@ func newWorkerHarness(t *testing.T, opts ...func(*Options, *AuctionOptions)) *wo
 		Grants:   h.grants,
 		Executor: h.grantExec,
 		Route:    trustedrouter.ConfidentialAuctionRoute,
+		CanDispatchPrepaid: func(provider string) bool {
+			switch provider {
+			case "openai", "deepinfra", "chutes":
+				return true
+			default:
+				return false
+			}
+		},
 	}
 	svcOpts := Options{
 		Store:         h.store,
@@ -1231,6 +1239,103 @@ func TestAuctionWorkerOpenGrantRouting(t *testing.T) {
 		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
 			t.Fatalf("settle reqs = %#v, want 1 with delivered=2", h.grants.settleReqs)
 		}
+		if len(h.grants.overloadReqs) != 0 {
+			t.Fatalf("overload reqs = %#v, want 0", h.grants.overloadReqs)
+		}
+	})
+
+	t.Run("open_order_unknown_provider_is_unroutable_with_no_overload", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_unknown_provider",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "vendor/new-model",
+						UpstreamModel: "new-model-v1",
+						Provider:      "future-provider",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=0", h.grants.settleReqs)
+		}
+		if len(h.grants.overloadReqs) != 0 {
+			t.Fatalf("overload reqs = %#v, want 0", h.grants.overloadReqs)
+		}
+		if got := countLogLines(h, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+	})
+
+	t.Run("open_order_nil_can_dispatch_is_unroutable", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t, func(_ *Options, a *AuctionOptions) {
+			a.CanDispatchPrepaid = nil
+		})
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_nil_check",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "openai/gpt-4o",
+						UpstreamModel: "gpt-4o-2026",
+						Provider:      "openai",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=0", h.grants.settleReqs)
+		}
+		if len(h.grants.overloadReqs) != 0 {
+			t.Fatalf("overload reqs = %#v, want 0", h.grants.overloadReqs)
+		}
+		if got := countLogLines(h, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
 	})
 
 	t.Run("open_order_compiled_pair_uses_compiled_upstream_with_open_false", func(t *testing.T) {
@@ -1283,6 +1388,123 @@ func TestAuctionWorkerOpenGrantRouting(t *testing.T) {
 			if call.grant != wantGrant {
 				t.Fatalf("call[%d].grant = %#v, want %#v", i, call.grant, wantGrant)
 			}
+		}
+	})
+
+	t.Run("open_order_compiled_pair_with_surrounding_spaces_runs_compiled_confidential", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_compiled_spaces",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         " moonshotai/kimi-k3 ",
+						UpstreamModel: "different-upstream-from-control-plane",
+						Provider:      "  chutes\t",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 2 {
+			t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
+		}
+		wantGrant := trustedrouter.AuctionGrant{
+			GrantID:        "grant_open_compiled_spaces",
+			OrderID:        orderID,
+			WorkspaceID:    "ws_buyer_1",
+			Provider:       "chutes",
+			Model:          "moonshotai/kimi-k3",
+			UpstreamModel:  "moonshotai/Kimi-K3-TEE",
+			EndpointID:     "moonshotai/kimi-k3@chutes/prepaid",
+			RevealProvider: false,
+			Open:           false,
+		}
+		for i, call := range h.grantExec.calls {
+			if call.grant != wantGrant {
+				t.Fatalf("call[%d].grant = %#v, want %#v", i, call.grant, wantGrant)
+			}
+		}
+	})
+
+	t.Run("direct_runAuctionGrant_pins_min_privacy_open_clause", func(t *testing.T) {
+		t.Parallel()
+		runDirect := func(t *testing.T, minPrivacy string) (*workerHarness, error) {
+			t.Helper()
+			h := newWorkerHarness(t)
+			// Return a local refusal so a dispatched call never writes to storage.
+			h.grantExec.fn = func(context.Context, string, string, []byte, string, trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusBadGateway, "", nil, trustedrouter.AuctionGrantOutcome{}, nil
+			}
+			leaseCtx, cancelLease := context.WithCancel(t.Context())
+			defer cancelLease()
+			lease := &auctionJobLease{service: h.service, claimGeneration: 1}
+			lease.leaseUntil.Store(h.clock.Now().Add(time.Hour).Unix())
+			aj := auctionJob{
+				Batch: Batch{
+					ID:       "batch_pool_direct_min_privacy",
+					Endpoint: "/v1/chat/completions",
+				},
+				OrderID:     "order_direct_min_privacy",
+				WorkspaceID: "ws_buyer_1",
+				State:       auctionStateRegisteredOpen,
+				MinPrivacy:  minPrivacy,
+			}
+			payload := auctionEncryptedPayload{
+				APIKeyLookupHash: "hash",
+				Requests:         []Request{{CustomID: "r0", Body: json.RawMessage(`{"messages":[{"role":"user","content":"hi"}]}`)}},
+				Bounds:           []trustedrouter.AuctionRequestBound{{16, 16}},
+			}
+			states := make([]auctionItemState, 1)
+			pending := []int{0}
+			grant := trustedrouter.AuctionClaimedGrant{
+				GrantID:       "grant_direct_min_privacy",
+				OrderID:       aj.OrderID,
+				Quantity:      1,
+				Model:         "openai/gpt-4o",
+				UpstreamModel: "gpt-4o-2026",
+				Provider:      "openai",
+			}
+			err := h.service.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, grant, nil)
+			return h, err
+		}
+
+		// State registered_open with min_privacy confidential must still refuse an open grant.
+		hConf, err := runDirect(t, auctionMinPrivacyConfidential)
+		if err != nil {
+			t.Fatalf("runAuctionGrant(confidential): %v", err)
+		}
+		if len(hConf.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0 when MinPrivacy=confidential", len(hConf.grantExec.calls))
+		}
+		if got := countLogLines(hConf, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+
+		// Flipping only MinPrivacy to open dispatches the open grant, pinning the clause.
+		hOpen, err := runDirect(t, auctionMinPrivacyOpen)
+		if err != nil {
+			t.Fatalf("runAuctionGrant(open): %v", err)
+		}
+		if len(hOpen.grantExec.calls) != 1 || !hOpen.grantExec.calls[0].grant.Open {
+			t.Fatalf("ExecuteGranted calls = %#v, want 1 open grant call when MinPrivacy=open", hOpen.grantExec.calls)
 		}
 	})
 

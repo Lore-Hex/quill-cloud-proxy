@@ -466,10 +466,11 @@ func TestAuctionResumePreservesOpenGrantUpstreamModel(t *testing.T) {
 		LeaseDuration: 2 * time.Minute,
 		Now:           h.clock.Now,
 		Auction: &AuctionOptions{
-			Orders:   &fakeAuctionOrders{},
-			Grants:   grants,
-			Executor: grantExec,
-			Route:    trustedrouter.ConfidentialAuctionRoute,
+			Orders:             &fakeAuctionOrders{},
+			Grants:             grants,
+			Executor:           grantExec,
+			Route:              trustedrouter.ConfidentialAuctionRoute,
+			CanDispatchPrepaid: func(provider string) bool { return provider == "openai" },
 		},
 	})
 	if err != nil {

@@ -1186,19 +1186,21 @@ func (s *Service) runAuctionGrant(
 		return leaseCtx.Err()
 	}
 	run := lease.nextRunName()
-	upstream, ok := s.auction.Route(grant.Provider, grant.Model)
+	provider := strings.TrimSpace(grant.Provider)
+	model := strings.TrimSpace(grant.Model)
+	upstreamModel := strings.TrimSpace(grant.UpstreamModel)
+	upstream, ok := s.auction.Route(provider, model)
 	open := false
 	if !ok && aj.State == auctionStateRegisteredOpen && aj.MinPrivacy == auctionMinPrivacyOpen &&
-		strings.TrimSpace(grant.Provider) != "" &&
-		strings.TrimSpace(grant.Model) != "" &&
-		strings.TrimSpace(grant.UpstreamModel) != "" {
-		upstream = strings.TrimSpace(grant.UpstreamModel)
+		provider != "" && model != "" && upstreamModel != "" &&
+		s.auction.CanDispatchPrepaid != nil && s.auction.CanDispatchPrepaid(provider) {
+		upstream = upstreamModel
 		open = true
 		ok = true
 	}
 	if !ok {
 		s.logf("batch.auction_grant_unroutable id=%q order_id=%q grant_id=%q model=%q",
-			aj.ID, aj.OrderID, grant.GrantID, grant.Model)
+			aj.ID, aj.OrderID, grant.GrantID, model)
 		return nil
 	}
 	alreadyDelivered := countDeliveredForGrant(states, grant.GrantID)
@@ -1214,10 +1216,10 @@ func (s *Service) runAuctionGrant(
 		GrantID:        grant.GrantID,
 		OrderID:        aj.OrderID,
 		WorkspaceID:    aj.WorkspaceID,
-		Provider:       grant.Provider,
-		Model:          grant.Model,
+		Provider:       provider,
+		Model:          model,
 		UpstreamModel:  upstream,
-		EndpointID:     grant.Model + "@" + grant.Provider + "/prepaid",
+		EndpointID:     model + "@" + provider + "/prepaid",
 		RevealProvider: grant.RevealProvider,
 		Open:           open,
 	}

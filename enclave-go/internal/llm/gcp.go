@@ -29,6 +29,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -170,6 +171,18 @@ func (c *gcpClient) vertexHost() string {
 		return fmt.Sprintf("aiplatform.%s.rep.googleapis.com", c.region)
 	}
 	return fmt.Sprintf("%s-aiplatform.googleapis.com", c.region)
+}
+
+func (c *gcpClient) CanDispatchPrepaid(provider string) bool {
+	if c == nil || strings.TrimSpace(c.projectID) == "" {
+		return false
+	}
+	switch normalizeDirectProvider(provider) {
+	case "vertex", "google-vertex", "gemini":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *gcpClient) InvokeStreaming(

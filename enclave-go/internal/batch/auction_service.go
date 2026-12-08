@@ -82,10 +82,11 @@ type AuctionGrantExecutor interface {
 // AuctionOptions enables Pool batches on a batch Service. A nil pointer on
 // Options keeps Pool batches disabled.
 type AuctionOptions struct {
-	Orders   AuctionOrderClient
-	Grants   AuctionGrantClient
-	Executor AuctionGrantExecutor
-	Route    func(provider, model string) (upstreamModel string, ok bool)
+	Orders             AuctionOrderClient
+	Grants             AuctionGrantClient
+	Executor           AuctionGrantExecutor
+	Route              func(provider, model string) (upstreamModel string, ok bool)
+	CanDispatchPrepaid func(provider string) bool
 
 	// Timing overrides (zero selects the production default).
 	LivePollInterval   time.Duration

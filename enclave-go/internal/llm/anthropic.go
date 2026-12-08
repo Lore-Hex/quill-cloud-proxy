@@ -119,6 +119,10 @@ func newAnthropicAt(provider, url, apiKey string, useAuthorizedModelName bool) *
 	}
 }
 
+func (c *anthropicClient) CanDispatchPrepaid(provider string) bool {
+	return c != nil && c.apiKey != "" && normalizeDirectProvider(provider) == c.provider
+}
+
 func (c *anthropicClient) InvokeStreaming(
 	ctx context.Context,
 	req *qtypes.OpenAIChatRequest,

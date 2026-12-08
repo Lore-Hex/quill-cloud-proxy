@@ -19,6 +19,7 @@ package llm
 import (
 	"context"
 	"io"
+	"strings"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -55,3 +56,13 @@ type InvokeOptions struct {
 
 // New builds the right Client for the build target. Defined exactly once
 // per build tag — see aws.go and gcp.go.
+
+// CanDispatchPrepaid reports whether client has a compiled chat adapter and
+// prepaid configuration for provider.
+func CanDispatchPrepaid(client Client, provider string) bool {
+	if client == nil || strings.TrimSpace(provider) == "" {
+		return false
+	}
+	checker, ok := client.(interface{ CanDispatchPrepaid(string) bool })
+	return ok && checker.CanDispatchPrepaid(provider)
+}
