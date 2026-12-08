@@ -936,11 +936,12 @@ var errAuctionGrantWaiting = errors.New("auction grant settlement not decided")
 
 // resumeAuctionGrants goes on with the grants the job lists: it settles the
 // closing ones, renews the open ones, runs the batch's open requests under
-// them and settles them. A grant whose settlement or renewal is not decided
-// waits for a later pass. It ends this one, but only when the other grants
-// are dealt with: their leases run meanwhile, and a grant whose lease runs
-// out is not paid. With an error the pass ends, and the bool says whether the
-// job is taken up again after the retry delay.
+// them and settles them. When a grant's settlement or renewal is not decided,
+// it is asked for again by the next pass, and this one ends without running a
+// request: a run can take longer than that grant's lease, and a grant whose
+// lease runs out is not paid. For the same reason every other grant is settled
+// or renewed before the pass ends. With an error the pass ends, and the bool
+// says whether the job is taken up again after the retry delay.
 func (s *Service) resumeAuctionGrants(
 	leaseCtx context.Context,
 	cancelLease context.CancelFunc,
@@ -1006,6 +1007,10 @@ func (s *Service) resumeAuctionGrants(
 		}
 	}
 
+	if waiting != nil {
+		return true, waiting
+	}
+
 	for _, item := range open {
 		if err := leaseCtx.Err(); err != nil {
 			return false, err
@@ -1019,14 +1024,11 @@ func (s *Service) resumeAuctionGrants(
 			return false, err
 		}
 		item.renewer.stop()
-		retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID)
-		if errors.Is(err, errAuctionGrantWaiting) {
-			waiting = err
-		} else if err != nil {
+		if retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, item.grant.GrantID); err != nil {
 			return retry, err
 		}
 	}
-	return waiting != nil, waiting
+	return false, nil
 }
 
 func (s *Service) claimAndRunAuctionGrants(
@@ -3141,7 +3143,7 @@ func (s *Service) runAuctionSpotFallback(
 					completed <- completedItem{index: index, err: err}
 					return
 				}
-				if !owned {
+				if !owned || dispatchCtx.Err() != nil {
 					return
 				}
 				state, err := s.executeAndCheckpointAuctionSpot(

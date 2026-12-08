@@ -397,10 +397,11 @@ Under the lease:
 1. Go on with the grants the job lists: settle the `closing` ones first, with
    the numbers listed, then renew the `open` ones (continuing on success, or
    closing and settling on a final refusal: `400`, `404`, `409`, `410`, or
-   `422` with an error type), and run and settle those. A grant whose
-   settlement or renewal is not decided waits for a later pass and ends this
-   one, once the job's other grants are dealt with: their leases run
-   meanwhile, and a grant whose lease runs out is not paid.
+   `422` with an error type), and run and settle those. When a
+   settlement or a renewal is not decided, the pass settles or renews the
+   other grants, runs no request and ends, and the next pass asks again: no
+   grant's lease runs out (and its work goes unpaid) while another one waits
+   or is run.
 2. While a request of the batch is still open, loop `grants/claim`
    (`gateway_id = "pool:" + batch_id`, limit 100, lease 600 s). A batch whose
    requests are all done claims nothing, even while its order is listed with

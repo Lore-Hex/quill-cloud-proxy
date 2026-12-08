@@ -1274,7 +1274,7 @@ func TestAuctionWorkerC4NonBlockingTickAndPool(t *testing.T) {
 		h.service.runAuctionTick(t.Context())
 
 		// b2's deadline spot fallback must finish completely while b1 is still held.
-		<-b2Finished
+		awaitForTest(t, b2Finished)
 		gotB2, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", b2.ID)
 		if apiErr != nil || gotB2.Status != StatusCompleted || len(gotB2.Results) != 1 {
 			t.Fatalf("b2 while b1 held = %#v err=%#v, want completed", gotB2, apiErr)

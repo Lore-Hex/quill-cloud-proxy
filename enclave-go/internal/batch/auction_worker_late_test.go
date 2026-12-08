@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -311,57 +312,96 @@ func TestAuctionReadyOrdersAreStartedInATickWhoseScanRanOutOfTime(t *testing.T) 
 // the others wait to be kept.
 func TestAuctionSpotErrorStopsTheRunBeforeResultsAreKept(t *testing.T) {
 	t.Parallel()
-	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 2 })
-	created := h.createPoolBatch(t, makeNItemPoolBody(3))
-	order := trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID}
-	markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
-	h.orders.statusFn = expiredOrderStatus
-	// The second question whether the job is still this instance's is not
-	// answered.
-	var asked atomic.Int32
-	firstRuns := make(chan struct{})
-	h.service.store = &failedListStore{ObjectStore: h.service.store, fail: func(prefix string) bool {
-		if prefix != auctionActiveJobName(created.ID) || asked.Add(1) != 2 {
-			return false
-		}
-		<-firstRuns
-		return true
-	}}
-	var waits, runs atomic.Int32
-	waiting := make(chan struct{})
-	secondRuns := make(chan struct{})
-	h.service.auctionSleep = func(ctx context.Context, _ time.Duration) error {
-		if waits.Add(1) == 1 {
-			// The wait before the job write: the first request gets done.
-			close(waiting)
-			select {
-			case <-secondRuns:
-			case <-time.After(200 * time.Millisecond):
+	for _, tc := range []struct {
+		name string
+		// Which of the two requests started first gets an error, and where.
+		error    string
+		wantRuns int32
+	}{
+		{"asking for the job while another request runs", "ask", 1},
+		{"asking for the job while another worker does", "ask both", 0},
+		{"storing a summary while another request runs", "store", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 2 })
+			created := h.createPoolBatch(t, makeNItemPoolBody(4))
+			order := trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID}
+			markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+			h.orders.statusFn = expiredOrderStatus
+
+			var asked, runs, summaries, waits atomic.Int32
+			firstRuns := make(chan struct{}) // the first request runs
+			waiting := make(chan struct{})   // the error has come to the collector
+			tooMany := make(chan struct{})   // a request started that should not have
+			base := h.service.store
+			h.service.store = &failedListStore{
+				ObjectStore: &hookPutObjectStore{ObjectStore: base, onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+					if tc.error == "store" && strings.Contains(name, "/states/") && summaries.Add(1) == 1 {
+						return StoredObject{}, errors.New("storage did not answer")
+					}
+					return base.Put(ctx, name, data, cond)
+				}},
+				fail: func(prefix string) bool {
+					if prefix != auctionActiveJobName(created.ID) {
+						return false
+					}
+					switch n := asked.Add(1); {
+					case tc.error == "ask" && n == 2:
+						awaitForTest(t, firstRuns)
+						return true
+					case tc.error == "ask both" && n == 1:
+						awaitForTest(t, waiting)
+					case tc.error == "ask both" && n == 2:
+						return true
+					}
+					return false
+				},
 			}
-		}
-		return ctx.Err()
-	}
-	h.ordExec.fn = func(context.Context, string, string, []byte, string) (int, string, []byte, error) {
-		switch runs.Add(1) {
-		case 1:
-			close(firstRuns)
-			<-waiting
-		case 2:
-			close(secondRuns)
-		}
-		return http.StatusOK, "req-spot", []byte(`{"id":"chatcmpl"}`), nil
-	}
+			h.service.auctionSleep = func(ctx context.Context, _ time.Duration) error {
+				if waits.Add(1) == 1 {
+					// The wait before the job write that keeps results.
+					close(waiting)
+					select {
+					case <-tooMany:
+					case <-time.After(200 * time.Millisecond):
+					}
+				}
+				return ctx.Err()
+			}
+			h.ordExec.fn = func(context.Context, string, string, []byte, string) (int, string, []byte, error) {
+				switch n := runs.Add(1); {
+				case n == tc.wantRuns+1:
+					close(tooMany)
+				case n == 1:
+					close(firstRuns)
+					awaitForTest(t, waiting)
+				}
+				return http.StatusOK, "req-spot", []byte(`{"id":"chatcmpl"}`), nil
+			}
 
-	h.service.processAuctionReadyOrder(t.Context(), order)
+			h.service.processAuctionReadyOrder(t.Context(), order)
 
-	if asked.Load() != 2 || waits.Load() == 0 {
-		t.Fatalf("control: questions = %d waits = %d, want 2 and one at least", asked.Load(), waits.Load())
+			if waits.Load() == 0 {
+				t.Fatal("control: the error did not come to the collector")
+			}
+			if runs.Load() != tc.wantRuns {
+				t.Fatalf("spot requests run = %d, want %d", runs.Load(), tc.wantRuns)
+			}
+			if aj := readActiveAuctionJob(t, h, created.ID); aj.RequestCounts.Completed != int(tc.wantRuns) {
+				t.Fatalf("kept results = %d, want %d", aj.RequestCounts.Completed, tc.wantRuns)
+			}
+		})
 	}
-	if runs.Load() != 1 {
-		t.Fatalf("spot requests run = %d, want only the one under way when storage failed", runs.Load())
-	}
-	if aj := readActiveAuctionJob(t, h, created.ID); aj.RequestCounts.Completed != 1 {
-		t.Fatalf("kept results = %d, want the one under way", aj.RequestCounts.Completed)
+}
+
+// awaitForTest waits for ch to be closed, and not for ever.
+func awaitForTest(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Error("what the test waits for did not happen")
 	}
 }
 
@@ -577,5 +617,56 @@ func TestAuctionGiveUpIsTakenUpAgainWhereItStopped(t *testing.T) {
 	}
 	if settled["grant_a"] != 1 || settled["grant_b"] != 2 || len(h.orders.cancelReqs) != 1 || countLogLines(h, "batch.auction_given_up ") != 1 {
 		t.Fatalf("settle calls = %v, cancels = %d, logs = %v", settled, len(h.orders.cancelReqs), h.logLines())
+	}
+}
+
+// Before each request at the spot price the job's lease is checked against the
+// clock, and storage is asked whether the job is still this instance's. In a
+// batch that has begun there nothing else says so: the pass has made no write
+// since it took the job.
+func TestAuctionSpotRequestDoesNotStartForAJobThatIsNotHeld(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		change   func(*testing.T, *workerHarness, string)
+		wantRuns int
+	}{
+		{"control: it is held", func(*testing.T, *workerHarness, string) {}, 2},
+		{"control: its lease is not yet at its end", func(_ *testing.T, h *workerHarness, _ string) { h.clock.Advance(99 * time.Second) }, 2},
+		{"its lease is at its end", func(_ *testing.T, h *workerHarness, _ string) { h.clock.Advance(100 * time.Second) }, 0},
+		{"another instance took it", func(t *testing.T, h *workerHarness, id string) {
+			markAuctionJob(t, h, id, func(job *auctionJob) {
+				job.LeaseOwner = "other-worker"
+				job.LeaseUntil = h.clock.Now().Add(5 * time.Minute).Unix()
+			})
+		}, 0},
+		{"another instance ended it", func(t *testing.T, h *workerHarness, id string) {
+			if err := h.store.inner.Delete(t.Context(), auctionActiveJobName(id), 0); err != nil {
+				t.Error(err)
+			}
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+			created := h.createPoolBatch(t, makeNItemPoolBody(2))
+			markAuctionJob(t, h, created.ID, func(job *auctionJob) {
+				job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix()
+				job.SpotStarted = true
+			})
+			base := h.service.store
+			h.service.store = &getHookObjectStore{ObjectStore: base, onGet: func(ctx context.Context, name string) (StoredObject, error) {
+				if name == auctionInputObjectName(created.ID) {
+					tc.change(t, h, created.ID)
+				}
+				return base.Get(ctx, name)
+			}}
+
+			h.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID})
+
+			if got := len(h.ordExec.calls); got != tc.wantRuns {
+				t.Fatalf("requests at the spot price = %d, want %d", got, tc.wantRuns)
+			}
+		})
 	}
 }

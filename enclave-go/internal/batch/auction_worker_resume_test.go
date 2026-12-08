@@ -50,11 +50,12 @@ func TestAuctionResumeDealsWithEveryRecordedGrant(t *testing.T) {
 	}
 }
 
-// A grant of the job whose settlement or renewal is not answered waits for a
-// later pass. The job's other grants do not wait with it: their leases run,
-// and a grant whose lease runs out is not paid. No grant is claimed, and the
+// While a settlement or a renewal of one of the job's grants is not answered,
+// no request runs: a run can take longer than that grant's lease, and a grant
+// whose lease runs out is not paid. The job's other grants are settled or
+// renewed in the same pass, for the same reason. No grant is claimed, and the
 // job is let go and taken up again later.
-func TestAuctionResumeGoesOnPastAGrantThatWaits(t *testing.T) {
+func TestAuctionResumeKeepsTheOtherGrantsWhileOneWaits(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name         string
@@ -64,29 +65,23 @@ func TestAuctionResumeGoesOnPastAGrantThatWaits(t *testing.T) {
 		wantRenewals []string
 		wantSettles  []string
 		wantState    string
-		wantRun      int
 	}{
 		{"it was being closed", auctionGrantStateClosing, &auctionGrantSettleNumbers{}, nil,
-			[]string{"grant_a", "grant_b"}, []string{"grant_a", "grant_b"}, auctionGrantStateClosing, 1},
+			[]string{"grant_a", "grant_b"}, []string{"grant_a", "grant_c"}, auctionGrantStateClosing},
 		{"its renewal is refused", auctionGrantStateOpen, nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusConflict, Type: "grant_expired"},
-			[]string{"grant_a", "grant_a", "grant_b"}, []string{"grant_a", "grant_b"}, auctionGrantStateClosing, 1},
+			[]string{"grant_a", "grant_a", "grant_b"}, []string{"grant_c", "grant_a"}, auctionGrantStateClosing},
 		{"its renewal is not answered", auctionGrantStateOpen, nil, errors.New("connection reset"),
-			[]string{"grant_a", "grant_b"}, []string{"grant_b"}, auctionGrantStateOpen, 1},
-		{"it was run", auctionGrantStateOpen, nil, nil,
-			[]string{"grant_a", "grant_b", "grant_a"}, []string{"grant_a", "grant_b"}, auctionGrantStateClosing, 2},
+			[]string{"grant_a", "grant_b"}, []string{"grant_c"}, auctionGrantStateOpen},
 	} {
 		for _, late := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, past the deadline %t", tc.name, late), func(t *testing.T) {
 				t.Parallel()
 				h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
-				created := h.createPoolBatch(t, makeNItemPoolBody(3))
+				created := h.createPoolBatch(t, makeNItemPoolBody(2))
 				order := trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID}
-				// The second grant has a delivered result already.
-				seedAuctionKeptItem(t, h, created.ID, 0, "1-1",
-					Result{ID: resultID(created.ID, "item-0"), CustomID: "item-0", Response: &ResultResponse{StatusCode: 200, RequestID: "r0", Body: map[string]any{"ok": true}}},
-					"grant_b", auctionCappedTokens{Input: 10, Output: 5})
 				seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant("grant_a", order.OrderID, 1), tc.firstState, tc.firstSettle)
-				seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant("grant_b", order.OrderID, 2), auctionGrantStateOpen, nil)
+				seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant("grant_b", order.OrderID, 1), auctionGrantStateOpen, nil)
+				seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant("grant_c", order.OrderID, 1), auctionGrantStateClosing, &auctionGrantSettleNumbers{})
 				if late {
 					markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
 				}
@@ -102,10 +97,7 @@ func TestAuctionResumeGoesOnPastAGrantThatWaits(t *testing.T) {
 					if req.GrantID == "grant_a" {
 						return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusServiceUnavailable}
 					}
-					return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 900}, nil
-				}
-				h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, g trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-					return deliveredOutcome(g.Model)
+					return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled"}, nil
 				}
 
 				h.service.processAuctionReadyOrder(t.Context(), order)
@@ -117,23 +109,132 @@ func TestAuctionResumeGoesOnPastAGrantThatWaits(t *testing.T) {
 				if !slices.Equal(renewals, tc.wantRenewals) || !slices.Equal(settles, tc.wantSettles) {
 					t.Fatalf("renewals = %q, settlements = %q, want %q and %q", renewals, settles, tc.wantRenewals, tc.wantSettles)
 				}
-				// One delivered before, and one more under each grant that is run.
-				if got := h.grants.settleReqs[len(settles)-1]; got.DeliveredQuantity != 2 {
-					t.Fatalf("grant_b settled with %d delivered, want 2", got.DeliveredQuantity)
-				}
-				if len(h.grantExec.calls) != tc.wantRun || len(h.grants.claimReqs) != 0 || len(h.orders.statusReqs) != 0 || len(h.ordExec.calls) != 0 {
-					t.Fatalf("requests run = %d, claims = %d, status calls = %d, spot requests = %d, want %d and nothing more",
-						len(h.grantExec.calls), len(h.grants.claimReqs), len(h.orders.statusReqs), len(h.ordExec.calls), tc.wantRun)
+				if len(h.grantExec.calls) != 0 || len(h.grants.claimReqs) != 0 || len(h.orders.statusReqs) != 0 || len(h.ordExec.calls) != 0 {
+					t.Fatalf("requests run = %d, claims = %d, status calls = %d, spot requests = %d, want none",
+						len(h.grantExec.calls), len(h.grants.claimReqs), len(h.orders.statusReqs), len(h.ordExec.calls))
 				}
 				aj := readActiveAuctionJob(t, h, created.ID)
-				if len(aj.Grants) != 1 || aj.Grants[0].ID != "grant_a" || aj.Grants[0].State != tc.wantState || aj.GrantCostMicrodollars != 900 {
-					t.Fatalf("grants = %#v, cost = %d, want grant_a %s and the cost of grant_b", aj.Grants, aj.GrantCostMicrodollars, tc.wantState)
+				if len(aj.Grants) != 2 || aj.Grants[0].ID != "grant_a" || aj.Grants[0].State != tc.wantState ||
+					aj.Grants[1].ID != "grant_b" || aj.Grants[1].State != auctionGrantStateOpen {
+					t.Fatalf("grants = %#v, want grant_a %s and grant_b open", aj.Grants, tc.wantState)
 				}
 				if aj.LeaseOwner != "" || aj.NextAttemptAt != h.clock.Now().Add(defaultAuctionRetryDelay).Unix() {
 					t.Fatalf("job owner=%q next attempt=%d, want the job let go with a retry", aj.LeaseOwner, aj.NextAttemptAt)
 				}
 			})
 		}
+	}
+}
+
+// No grant's work goes unpaid because another grant waits for its settlement
+// or is run: a grant that was delivered to stays alive until it is settled.
+func TestAuctionDeliveredGrantsArePaidThoughAnotherWaits(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		state string
+		waits string
+	}{
+		{"the delivered one is open, the other one waits", auctionGrantStateOpen, "grant_other"},
+		{"the delivered one waits, the other one is run", auctionGrantStateClosing, "grant_delivered"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+			created := h.createPoolBatch(t, makeNItemPoolBody(2))
+			seedAuctionKeptItem(t, h, created.ID, 0, "1-1",
+				Result{ID: resultID(created.ID, "item-0"), CustomID: "item-0", Response: &ResultResponse{StatusCode: 200, RequestID: "r0", Body: map[string]any{"ok": true}}},
+				"grant_delivered", auctionCappedTokens{Input: 10, Output: 5})
+			delivered := &auctionGrantSettleNumbers{DeliveredQuantity: 1, InputTokens: 10, OutputTokens: 5}
+			other, otherState := &auctionGrantSettleNumbers{}, auctionGrantStateClosing
+			if tc.state == auctionGrantStateOpen {
+				delivered = nil
+			} else {
+				other, otherState = nil, auctionGrantStateOpen
+			}
+			seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant("grant_delivered", created.Pool.OrderID, 1), tc.state, delivered)
+			seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant("grant_other", created.Pool.OrderID, 1), otherState, other)
+			markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.NextAttemptAt = h.clock.Now().Unix() })
+
+			leaseTime := time.Duration(h.service.auction.GrantLeaseSeconds) * time.Second
+			ends := map[string]time.Time{}
+			for _, id := range []string{"grant_delivered", "grant_other"} {
+				ends[id] = h.clock.Now().Add(leaseTime)
+			}
+			lapsed := &trustedrouter.ControlPlaneError{StatusCode: http.StatusConflict, Type: "grant_expired"}
+			h.grants.renewFn = func(_ context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+				if !h.clock.Now().Before(ends[req.GrantID]) {
+					return nil, lapsed
+				}
+				ends[req.GrantID] = h.clock.Now().Add(leaseTime)
+				return &trustedrouter.AuctionGrantRenewResult{}, nil
+			}
+			waiting := true
+			paid := map[string]int{}
+			h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				if !h.clock.Now().Before(ends[req.GrantID]) {
+					return nil, lapsed
+				}
+				if waiting && req.GrantID == tc.waits {
+					return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusServiceUnavailable}
+				}
+				paid[req.GrantID] += req.DeliveredQuantity
+				return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 100}, nil
+			}
+			h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, g trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				// A long run: the other grant's lease would be over after it.
+				// The run's own grant is renewed meanwhile.
+				h.clock.Advance(leaseTime)
+				ends["grant_other"] = h.clock.Now().Add(leaseTime)
+				return deliveredOutcome(g.Model)
+			}
+
+			// Longer than a grant's lease, and then the answer.
+			for range 12 {
+				runAuctionTickAndWait(t.Context(), h.service)
+				h.clock.Advance(defaultAuctionScanInterval)
+			}
+			waiting = false
+			runAuctionTickAndWait(t.Context(), h.service)
+
+			if paid["grant_delivered"] != 1 {
+				t.Fatalf("paid = %v, want the delivered grant's one request", paid)
+			}
+		})
+	}
+}
+
+// The same when the settlement that is not answered comes after the grant's
+// run: nothing is run under the next grant, and nothing is claimed.
+func TestAuctionResumeEndsAfterARunWhoseSettlementIsNotAnswered(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.Concurrency = 1 })
+	created := h.createPoolBatch(t, makeNItemPoolBody(2))
+	order := trustedrouter.AuctionReadyOrder{OrderID: created.Pool.OrderID, BatchID: created.ID}
+	for _, id := range []string{"grant_a", "grant_b"} {
+		seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant(id, order.OrderID, 1), auctionGrantStateOpen, nil)
+	}
+	h.grants.renewFn = func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		return &trustedrouter.AuctionGrantRenewResult{}, nil
+	}
+	h.grants.settleFn = func(context.Context, trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+		return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusServiceUnavailable}
+	}
+	h.grantExec.fn = func(_ context.Context, _, _ string, _ []byte, _ string, g trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+		return deliveredOutcome(g.Model)
+	}
+
+	h.service.processAuctionReadyOrder(t.Context(), order)
+
+	if len(h.grantExec.calls) != 1 || len(h.grants.settleReqs) != 1 || len(h.grants.claimReqs) != 0 {
+		t.Fatalf("requests run = %d, settlements = %d, claims = %d, want 1, 1 and 0",
+			len(h.grantExec.calls), len(h.grants.settleReqs), len(h.grants.claimReqs))
+	}
+	if a, b := auctionGrantState(t, h, created.ID, "grant_a"), auctionGrantState(t, h, created.ID, "grant_b"); a != auctionGrantStateClosing || b != auctionGrantStateOpen {
+		t.Fatalf("grants = %s and %s, want closing and open", a, b)
+	}
+	if aj := readActiveAuctionJob(t, h, created.ID); aj.LeaseOwner != "" || aj.NextAttemptAt == 0 {
+		t.Fatalf("job owner=%q next attempt=%d, want the job let go with a retry", aj.LeaseOwner, aj.NextAttemptAt)
 	}
 }
 
