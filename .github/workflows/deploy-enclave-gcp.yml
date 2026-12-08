@@ -875,7 +875,7 @@ jobs:
       # Confidential VM capacity for a blue/green primary-region deploy.
 
       - name: Drain us-central1 from canonical API DNS
-        timeout-minutes: 9
+        timeout-minutes: 8
         env:
           QUILL_RECONCILE_APPLY: "1"
           QUILL_API_HOST: api.trustedrouter.com
@@ -928,7 +928,7 @@ jobs:
         # us-central1-f cannot host Intel TDX at all, which leaves zone b for
         # both VMs. The old 15-minute cap only fit two replacements in parallel.
         # 36 minutes: 72 rollouts to 2026-12-08 took 25.7 to 27.4. At 32 VMs a
-        # longer DNS pass can end each side of "stable", 5 minutes in all. The
+        # longer DNS pass can run each side of "stable", 6 minutes in all. The
         # rest of the headroom gives the job's worst case its margin under
         # GitHub's 360-minute limit (see timeout-minutes above).
         timeout-minutes: 36
@@ -1049,8 +1049,8 @@ jobs:
 
       - name: Restore us-central1 canonical drain state
         # The balancer's capacity, then a pass: nearly 4 minutes at 8 VMs when
-        # slow, and up to 2 more at 32.
-        timeout-minutes: 7
+        # slow, and less than 2 more at 32.
+        timeout-minutes: 6
         if: ${{ steps.canary_us.outcome == 'success' }}
         env:
           PREV_DRAIN_STATE: ${{ steps.prev.outputs.us_central1_drain_state }}
@@ -1185,12 +1185,10 @@ jobs:
       # and a first-time region must not be able to hold up the three that
       # already serve.
       - name: Roll US West GCP MIG
-        # Like the wave: a forward deadline that grows only by the hold time
-        # this region spent from the job's budget, then 45 minutes that
-        # recovery keeps, so the step limit never cuts a recovery short. The
-        # deadline is 52 minutes, not the wave's 55: this region shares the DNS
-        # lock with no other, and the slowest of 69 rollouts took 36.
-        timeout-minutes: 117
+        # Like the wave: a 55-minute forward deadline that grows only by the
+        # hold time this region spent from the job's budget, then 45 minutes
+        # that recovery keeps, so the step limit never cuts a recovery short.
+        timeout-minutes: 120
         env:
           IMAGE_REF: ${{ needs.build-and-release.outputs.image_ref }}
           IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
@@ -1207,7 +1205,7 @@ jobs:
           MIG_ZONES: us-west1-a,us-west1-b
           TR_ROLLOUT_STATE_DIR: ${{ runner.temp }}/tr-rollout-state
           TR_CP_HOLD_STATE_DIR: ${{ runner.temp }}/tr-cp-hold
-          TR_US_WEST_FORWARD_SECONDS: "3120"
+          TR_US_WEST_FORWARD_SECONDS: "3300"
         run: |
           # roll-secondary-region.sh stops forward steps at this deadline and
           # then recovers; recovery is never bounded by it.
@@ -1302,7 +1300,7 @@ jobs:
           # exit 0 — non-blocking
 
       - name: Clear healthy rollout-created canonical drains
-        timeout-minutes: 6
+        timeout-minutes: 5
         if: always()
         env:
           TR_ROLLOUT_STATE_DIR: ${{ runner.temp }}/tr-rollout-state

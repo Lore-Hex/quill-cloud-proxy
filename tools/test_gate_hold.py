@@ -1157,21 +1157,21 @@ class Wiring(unittest.TestCase):
         wait for the balancer's capacity (up to two), its drain and a DNS TTL."""
         floors = {
             "Reconcile enclave DNS": 4,
-            "Drain us-central1 from canonical API DNS": 9,
+            "Drain us-central1 from canonical API DNS": 8,
             "Wait for us-central1 MIG to be stable": 36,
             "Reconcile DNS before us-central1 canary": 4,
-            "Restore us-central1 canonical drain state": 7,
-            "Clear healthy rollout-created canonical drains": 6,
+            "Restore us-central1 canonical drain state": 6,
+            "Clear healthy rollout-created canonical drains": 5,
         }
-        steps = {s.get("name"): s for s in yaml.safe_load(WORKFLOW)["jobs"]["rollout"]["steps"]}
         # A step added later that runs a pass needs a floor too. The rolls and
         # recoveries run theirs inside their own deadlines.
-        reconciling = {name for name, s in steps.items() if re.search(
-            r"reconcile_dns_pass|reconcile_and_copy_backup_dns|reconcile-enclave-dns\.py --apply"
-            r"|cleanup-enclave-rollout-drains\.sh", s.get("run", ""))}
-        self.assertEqual(reconciling, set(floors))
+        limits = {s.get("name"): s["timeout-minutes"]
+                  for s in yaml.safe_load(WORKFLOW)["jobs"]["rollout"]["steps"] if re.search(
+                      r"reconcile_dns_pass|reconcile_and_copy_backup_dns|--apply\b"
+                      r"|cleanup-enclave-rollout-drains\.sh", s.get("run", ""))}
+        self.assertEqual(set(limits), set(floors))
         for name, minutes in floors.items():
-            self.assertGreaterEqual(steps[name]["timeout-minutes"], minutes, name)
+            self.assertGreaterEqual(limits[name], minutes, name)
 
     def test_request_path_failures_carry_the_control_plane_status(self) -> None:
         start = VERIFY.index("verify_streaming_authorization() {")

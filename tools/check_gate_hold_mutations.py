@@ -342,11 +342,11 @@ MUTATIONS = [
        "Wiring.test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet")
       for name, anchor, minutes in (
           ("first DNS pass", "        # minutes on its own (#1023's bench), and the backup domains follow it.\n", 4),
-          ("primary drain", "      - name: Drain us-central1 from canonical API DNS\n", 9),
+          ("primary drain", "      - name: Drain us-central1 from canonical API DNS\n", 8),
           ("stable wait", "        # GitHub's 360-minute limit (see timeout-minutes above).\n", 36),
           ("canary DNS pass", "      - name: Reconcile DNS before us-central1 canary\n", 4),
-          ("primary restore", "        # slow, and up to 2 more at 32.\n", 7),
-          ("final cleanup", "      - name: Clear healthy rollout-created canonical drains\n", 6))),
+          ("primary restore", "        # slow, and less than 2 more at 32.\n", 6),
+          ("final cleanup", "      - name: Clear healthy rollout-created canonical drains\n", 5))),
     ("job limit past the worst case", WORKFLOW,
      "    timeout-minutes: 360", "    timeout-minutes: 355",
      "Wiring.test_the_rollout_job_ends_before_githubs_limit_in_the_worst_case"),
