@@ -97,6 +97,22 @@ jobs:
             --commit "$RELEASE_SHA" --limit 1 --json status,conclusion,headSha > "$RUNNER_TEMP/ci.json"
           python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if len(r)==1 and r[0]=={"status":"completed","conclusion":"success","headSha":sys.argv[2]} else "main CI has not passed for this release")' \
             "$RUNNER_TEMP/ci.json" "$RELEASE_SHA"
+      # Each region's measurement reaches the public record only through a pull
+      # request this token opens. On 2026-11-23 it could push the branch but
+      # not open the request: Dubai was already replaced and drained, its
+      # measurement was unpublished for 19 hours, and the reservation held.
+      # Asked here, before the registry is written or a region drained, for a
+      # rollout and a rehearsal alike. Nothing is opened. The first step asks
+      # with this job's own token, which may not open one, and requires the
+      # refusal: without it the second step's answer would prove nothing.
+      - name: "A token without pull request write is refused the request"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/gateway_trust_pr.py probe-token --expect-refusal
+      - name: "The trust token may open a pull request (none is opened)"
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+        run: python3 tools/gateway_trust_pr.py probe-token
       - name: Require a signed independent rebuild and its exact ACR manifest
         id: qualified
         env:

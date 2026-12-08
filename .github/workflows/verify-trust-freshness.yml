@@ -38,6 +38,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -59,9 +60,7 @@ jobs:
             https://trust.quill.lorehex.co
         run: |
           set -euo pipefail
-          python3 tools/capture-plane-measurements.py > /tmp/live.txt 2>&1 || true
-          cat /tmp/live.txt
-          python3 - <<'PY'
+          cat > /tmp/compare.py <<'PY'
           import json, os, re, sys, urllib.error, urllib.request
 
           live = open("/tmp/live.txt").read()
@@ -142,6 +141,22 @@ jobs:
               sys.exit(1)
           print("every published measurement, on every surface, matches a live attestation")
           PY
+          # Compared for half an hour before it is called a failure: Azure
+          # restarts a container group on its own, and a capture inside those
+          # minutes reads no measurement at all. A red run here notifies the
+          # operator (infra/trust_check_alerts.tf in Lore-Hex/quill-router), so
+          # it has to mean a mismatch that lasted.
+          for attempt in 1 2 3 4; do
+            rm -f /tmp/problems.txt
+            python3 tools/capture-plane-measurements.py > /tmp/live.txt 2>&1 || true
+            cat /tmp/live.txt
+            if python3 /tmp/compare.py; then
+              [ "$attempt" = 1 ] || echo "::warning::matched only on check $attempt; the earlier checks in this log did not"
+              exit 0
+            fi
+            [ "$attempt" = 4 ] || sleep 600
+          done
+          exit 1
       - name: Open an issue on drift
         if: failure()
         env:
