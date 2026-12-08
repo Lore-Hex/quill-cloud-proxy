@@ -1187,7 +1187,7 @@ func TestAuctionWorkerC4NonBlockingTickAndPool(t *testing.T) {
 
 	t.Run("scan_processes_deadline_batch_while_ready_order_held", func(t *testing.T) {
 		t.Parallel()
-		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+		h := newWorkerHarness(t, longJobLease, func(opts *Options, _ *AuctionOptions) {
 			opts.JobWorkers = 2
 			opts.Concurrency = 1
 		})
@@ -1878,7 +1878,7 @@ func TestAuctionWorkerC5GrantRenewal(t *testing.T) {
 
 	t.Run("transient_renew_failures_until_lease_end_stop_grant", func(t *testing.T) {
 		t.Parallel()
-		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+		h := newWorkerHarness(t, longJobLease, func(opts *Options, _ *AuctionOptions) {
 			opts.Concurrency = 1
 		})
 		startTime := h.clock.Now()

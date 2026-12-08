@@ -1161,9 +1161,9 @@ func readActiveAuctionJob(t *testing.T, h *workerHarness, id string) auctionJob 
 // job whose lease has run out, renew its grant, run its requests and settle,
 // and the heartbeat that would tell this instance may not have run yet. So
 // nothing starts for a job once its lease is within the margin of its end as
-// this instance last wrote it: the instance stops, lets the job go with a
-// retry, and the job is taken up again with a write that storage has to
-// accept.
+// this instance last wrote it: the instance stops and writes nothing more to
+// the job, which keeps its owner mark and is taken up again by the scan once
+// the lease has run out, with a write that storage has to accept.
 func TestAuctionWorkerNothingStartsOnceTheJobLeaseIsAtItsEnd(t *testing.T) {
 	t.Parallel()
 	// The harness's job lease is two minutes and its heartbeat sleeps, so the
@@ -1447,7 +1447,13 @@ func TestAuctionWorkerScanGoesOnWhereItStopped(t *testing.T) {
 // and wraps around.
 func TestAuctionWorkerReadyOrdersGoOnWhereThePassStopped(t *testing.T) {
 	t.Parallel()
-	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) { opts.JobWorkers = 1 })
+	// No scan becomes due after the first tick: a due scan goes before the
+	// ready pass and would take up, in storage order, the job whose retry is
+	// due. This test is about the ready pass alone.
+	h := newWorkerHarness(t, func(opts *Options, a *AuctionOptions) {
+		opts.JobWorkers = 1
+		a.ScanInterval = 24 * time.Hour
+	})
 	one, two := h.createPoolBatch(t, validPoolCreateBody()), h.createPoolBatch(t, validPoolCreateBody())
 	h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
 		return &trustedrouter.AuctionOrdersReadyResult{Orders: []trustedrouter.AuctionReadyOrder{

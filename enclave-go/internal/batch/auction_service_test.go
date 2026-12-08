@@ -101,6 +101,8 @@ type fakeAuctionOrders struct {
 	registerReqs []trustedrouter.AuctionOrderRegisterRequest
 	statusReqs   []trustedrouter.AuctionOrderStatusRequest
 	cancelReqs   []trustedrouter.AuctionOrderCancelRequest
+	// statusNumbersAsGiven: see AuctionOrderStatus.
+	statusNumbersAsGiven bool
 
 	registerFn func(context.Context, trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error)
 	statusFn   func(context.Context, trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error)
@@ -142,9 +144,20 @@ func (f *fakeAuctionOrders) AuctionOrderStatus(
 		*f.timeline = append(*f.timeline, "orders.status:"+req.OrderID)
 	}
 	fn := f.statusFn
+	asGiven := f.statusNumbersAsGiven
 	f.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, req)
+		res, err := fn(ctx, req)
+		// A test's answer that gives no numbers at all stands for an order
+		// with none of its work under a grant, unless the test says that
+		// its numbers are to be taken as given.
+		if err == nil && res != nil && !asGiven && res.Quantity == 0 && res.FilledQuantity == 0 && res.OpenQuantity == 0 {
+			withNumbers := *res
+			withNumbers.Quantity = 1
+			withNumbers.OpenQuantity = 1
+			res = &withNumbers
+		}
+		return res, err
 	}
 	return &trustedrouter.AuctionOrderStatusResult{
 		OrderID:          req.OrderID,

@@ -308,31 +308,52 @@ re-polled on later ticks), and loop shutdown waits for running work to stop
 through its context. A ready pass that could not start every listed order
 goes on, at the next tick, after the order it dealt with last and wraps
 around, so that orders at the head of the list cannot keep the later ones
-from being started.
+from being started. One poll reads at most 20 pages of the ready list; a
+poll that used them up before the list ended is continued by the next poll
+after the last order it read, and a poll that reached the list's end, or
+failed, lets the next one start at the head. A scan that is due (below) goes
+before the tick's ready pass, so that ready orders cannot keep the scan's
+jobs from the free workers.
 
 Each batch runs under a generation-guarded job lease of two minutes, renewed
 by a heartbeat every 40 seconds. The lease is also kept by the clock: once
 the end of the lease as this instance last wrote it is 20 seconds away (a
-sixth of the lease), the instance claims no grant and starts no request for
-the batch, cancels the batch's work and logs one line
-(`batch.auction_job_lease_expired`). The check is made before each claim
-round and before each request start. A stall longer than that margin between
-the check and the provider call can still start one request late; its result
-cannot be stored, because storage refuses a write under a stale generation.
-Once the lease's context has ended (the lease was lost or ran out, a
-heartbeat could not be written, the instance is stopping) the instance writes
-nothing more to the job, not even to let it go: the job keeps its owner mark,
-and the scan takes it up again when the lease has run out. Under the lease:
+sixth of the lease), the instance claims no grant, starts no request for the
+batch (under a grant or at the spot price), closes no grant, cancels the
+batch's work and logs one line (`batch.auction_job_lease_expired`). The check
+is made before each claim round, before each request start, before each
+close of a grant, and at the moment a granted request's run returns: its
+result is kept only if the job's lease, like the grant's lease (step 4), was
+still held then, and is discarded otherwise (`batch.auction_result_discarded`;
+the request stays open and nothing is counted or charged for it). Once the
+lease's context has ended (the lease was lost or ran out, a heartbeat could
+not be written, the instance is stopping) the instance writes nothing more to
+the job, not even to let it go: the job keeps its owner mark, and the scan
+takes it up again when the lease has run out.
+
+What storage itself refuses, whatever the clocks say: every write of the job
+(counts, the finish) and every write of a grant's record are made under the
+generation the instance last read or wrote. An instance that takes a job
+writes the job; an instance that takes an open grant up (step 1, and step 2
+for a record it finds already there) writes the grant's record. So an
+instance that held the job or the grant before can neither finish the batch
+nor close the grant with what it counted. A request's result is different:
+its object is written create-only, not under the job's generation, so only
+the clock check above stands between a stale instance and a stored result.
+What that leaves open is stated under "Takeover: what remains" below.
+Under the lease:
 
 1. Resume durable grant records: settle `closing` records first using their
    recorded numbers, then renew `open` records (continuing on success or closing
    and settling on a final refusal: `400`, `404`, `409`, `410`, or `422` with
-   an error type).
+   an error type). A renewed `open` record is written again before anything
+   runs under it: that write is what takes the grant from an earlier holder.
 2. While a request of the batch is still open, loop `grants/claim`
    (`gateway_id = "pool:" + batch_id`, limit 100, lease 600 s). A batch whose
    requests are all done claims nothing, even while its order is listed with
    grants on offer. Each claimed grant is written create-only to sealed storage before
-   any request runs under it, and lease renewal starts immediately for every
+   any request runs under it (a record that is already there and `open` is
+   written again instead, as in step 1), and lease renewal starts immediately for every
    recorded grant in the claim (stopping when that grant closes). Its
    `(provider, model)` pair must resolve in the compiled confidential route
    list (`ConfidentialAuctionRoute`), regardless of `min_privacy`. Unroutable
@@ -378,6 +399,8 @@ and the scan takes it up again when the lease has run out. Under the lease:
      deadline) leave the item pending, report nothing, and stop the grant.
 4. Closing a grant sums durable item checkpoints carrying that grant ID, writes
    the exact settle numbers into the sealed grant record in state `closing`
+   (under the record's generation, and not at all once the job's lease is at
+   its end: the record then stays `open` for whoever holds the job)
    before calling `grants/settle`, and transitions the record to `settled` (or
    `refused` only on a final refusal: `400`, `404`, `409`, `410`, or `422` with
    an error type; all other answers, including typed `401`/`403`/`408`/`429`,
@@ -411,7 +434,10 @@ and the scan takes it up again when the lease has run out. Under the lease:
 
 In the live state, at most once every 60 seconds, the worker scans the auction
 active prefix. A scan that stopped inside a page (the pool was full) goes on,
-at the next scan, after the object it dealt with last:
+at the next scan, after the object it dealt with last. A scan that could not
+list at all because every worker was busy has not used its interval and is
+due again at the next tick. A scan whose page could not be listed starts at
+the first page next time and forgets its place inside the page:
 
 - A job left in `"registering"` for longer than the 5-minute sweep grace
   stands for an `orders/register` call whose outcome is unknown; its buyer
@@ -448,8 +474,39 @@ at the next scan, after the object it dealt with last:
   deleted, finished or run at the spot price on it.
 - Registered jobs at or past `ExpiresAt` settle/resume existing grants, check
   `orders/status` (deferring with retry delay if the order is still
-  `pending_new`, `new`, or `partially_filled`), drain remaining offered grants
-  once, and then handle any remaining pending items:
+  `pending_new`, `new`, or `partially_filled`), claim what is on offer and
+  run it (claim rounds until one returns nothing), and then, if requests are
+  still open, ask `orders/status` again. The status word alone does not end
+  an order: an order that expired or was canceled can still have a grant on
+  offer (until the control plane lets it lapse) or claimed (until its lease
+  ends), and such a grant is settled with a charge like any other. The
+  control plane's count is that `quantity - filled_quantity - open_quantity`
+  is the work that is out under a grant, on offer or claimed, whatever the
+  status word (expiry and cancel do not set `open_quantity` to zero), and
+  that no grant is made for an order once it is expired, canceled or
+  rejected. `filled` is not such an end: when a grant lapses or is settled
+  short its work returns to the order, which a later round before the
+  order's end can grant again. A settle of a grant that has lapsed, or that
+  was never claimed, is refused by the control plane before any charge. The
+  batch goes on only
+  when the second answer says `expired` or `canceled` with that difference
+  at zero, or `rejected` (an order that never rested). An answer without
+  usable numbers does not end the order, and neither does `filled` while
+  requests are open here. Until then the job is let go with the retry delay
+  and the pass is repeated: what is on offer is claimed by a later pass or
+  lapses. The wait has no time limit of its own. What ends it in the worst
+  case is the control plane: a grant on offer ages out after its lapse age
+  (180 seconds by default) and a claimed grant ends with its lease, after
+  which the difference is zero. Every pass that waits, here or on the first
+  answer, logs one line, `batch.auction_deadline_waiting`, with the status,
+  the three numbers and the reason (`order_open`, `order_filled`,
+  `work_under_grant`, `status_numbers`, `status_unknown`); a batch whose
+  wait never ends is seen by that line repeating every 30 seconds or more.
+  An answer whose numbers cannot be read (no quantity, a negative number,
+  more filled and open than there is) keeps the batch waiting on purpose,
+  with the reason `status_numbers`: the spot price is not used on an answer
+  that does not say that no grant is out. Then the remaining pending items
+  are handled:
   - If the order status is `canceled` or `rejected`, or `on_deadline` is
     `"cancel"`, nothing more runs and the batch ends with status `expired`
     (serving only already-finished items).
@@ -458,6 +515,78 @@ at the next scan, after the object it dealt with last:
     `tr-batch:<batch_id>:<index>`, `model` rewritten to `trustedrouter/<grade>`,
     and `provider: {"min_privacy": "confidential"}` added when `min_privacy` is
     `"confidential"` (omitted when `min_privacy` is `"open"`). Already-finished
-    items are never re-run. The batch ends with status `completed`.
+    items are never re-run. Before each of these requests the job's lease is
+    checked against the clock and storage is asked for the request's result
+    (one listing of the result's name): a request whose result is stored by
+    then is not run, the stored result is taken as the request's, and one
+    line is logged (`batch.auction_spot_skipped`). The batch ends with status
+    `completed`.
 - After a deadline batch finishes, the worker sends one best-effort
   `orders/cancel` to release any remaining hold.
+
+### Takeover: what remains
+
+Two instances work on one batch only when the first one's job lease ran out
+while it was still working (its heartbeat stalled or it could not reach
+storage) and a second one took the job. The clock checks above are made
+against the instance's own clock and the lease as it last wrote it, a moment
+before the action they guard. They do not hold when an instance stalls for
+longer than the 20-second margin between a check and the guarded action, or
+when the two instances' clocks differ by more than the margin. What can then
+happen, each case needing both faults:
+
+- A result is stored late. A storage write of a result that is accepted more
+  than 20 seconds after the check stands, and the other instance may have
+  settled the grant it names without it: the buyer has a result that the
+  provider is not paid for. If the other instance stored its own result for
+  the request first, the late write is refused (create-only) and nothing is
+  lost.
+- A request is run twice, once by each instance. Under grants the buyer is
+  charged once: a result is stored once (create-only), and a grant's
+  settlement counts only the stored results that name it; a granted run
+  whose result storage refuses, because another run's result is already
+  there, is left out of its grant's settlement. At the spot price the buyer
+  is charged once: both runs carry the request's key, under which a request
+  is not charged twice, as on the ordinary lane. One run of each kind is the
+  case to rule out, because a granted run makes no control-plane call under
+  the request's key, and grants of an ended order can still be claimed for
+  up to the control plane's lapse age and settled with a charge, so the
+  order's end does not rule it out by itself. The worker's fences are three.
+  No request runs at the spot price while the status answer shows work of
+  the order under a grant (the arithmetic at the deadline, above). Before
+  each request at the spot price storage is asked for the request's result,
+  and a request whose result is stored is not run. And a result is written
+  create-only, which decides which run is charged under a grant: only the
+  run whose result is stored is counted, and a granted run whose write is
+  refused is left out of its grant's settlement. Together they rule the
+  double charge out as long as the control plane's count is right: a grant
+  that is settled with a charge after the status answer was on offer or
+  claimed when the answer was made, so the answer showed work under a grant
+  and nothing was run at the spot price; a grant settled before the answer
+  had its results stored before it was settled, so the storage check finds
+  them. What remains therefore rests on the control plane and not on a
+  clock: the status answer must be one consistent reading of the order, no
+  grant may be made for an order once it expired or was canceled, and a
+  settle of a lapsed grant must be refused. Two runs of one request can
+  still be in flight at the same time while a stale instance is running;
+  then a provider works twice and the buyer is charged once.
+- A provider runs a request twice and is paid for it once.
+
+No case charges a buyer above a request's registered bound, and none reaches
+a batch without a `pool` block.
+
+### Before Pool opens beyond the allow-listed test workspaces
+
+Required, together with the control plane's own conditions for opening:
+
+1. Result writes are fenced by the job's lease generation instead of a clock
+   margin, so that a stale instance cannot publish a result at all.
+2. The worker is reviewed again in full after that change.
+
+To be decided by then: whether the grant-and-spot double charge, which is
+ruled out above only together with the control plane's count, gets a fence
+of its own. A storage fence does not reach it, because the charge is made by
+the control plane; it would need the control plane to refuse a stale
+instance's call (for example the job's lease generation sent with every
+claim and every spot authorization of the order, and refused when it is
+older than the newest one seen).
