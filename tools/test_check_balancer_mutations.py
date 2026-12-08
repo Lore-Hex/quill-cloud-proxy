@@ -1296,6 +1296,14 @@ class MutantsThatCannotRun(unittest.TestCase):
             "tools/test_fresh.py:2: a WATCH that is not WATCH_DEFINITION",
             "tools/test_fresh.py:10: an interpreter that ignores the environment"])
 
+    def test_every_mutation_names_code_that_is_there_once(self) -> None:
+        # main() stops at one that does not, part of the way through its run.
+        sources: dict[str, str] = {}
+        wrong = [(name, count) for name, relative, old, _new, _test in checker.MUTATIONS
+                 if (count := sources.setdefault(
+                     relative, (checker.ROOT / relative).read_text()).count(old)) != 1]
+        self.assertEqual(wrong, [])
+
     def test_every_gate_runs_under_the_watch_in_a_mutation_run(self) -> None:
         # main() judges every mutant through run_gate and judged.
         source = Path(checker.__file__).read_text()

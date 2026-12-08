@@ -411,10 +411,12 @@ the next 11 s of the connections the balancer would have sent it.
 
 That is why every tooled path drains first. Under `mixed` a drain sets the
 region's backend to capacity 0 and waits the settle time before the drain is
-recorded, and all of these set one before they replace, delete or stop
-anything: the deploy's roll (the primary region and
-`tools/roll-secondary-region.sh`), the stockout relief's `relieve` and
-`remove-vm` modes, and `tools/recover-gcp-region.sh`. Scale-in stays off in
+recorded (two regions that roll together wait at the same time:
+`--start-drain-region`, docs/design/gateway-secondary-waves.md), and all of
+these set one before they replace, delete or stop anything: the deploy's roll
+(the primary region and `tools/roll-secondary-region.sh`), the stockout
+relief's `relieve` and `remove-vm` modes, and `tools/recover-gcp-region.sh`.
+Scale-in stays off in
 every setting, `only` included (`tools/gcp-mig-autoscaler.sh resume` sets
 `ONLY_SCALE_OUT`, and sets an autoscaler it finds `ON` back to it), and no
 group has autohealing.
@@ -632,14 +634,18 @@ Two more records to know about:
     before, and returns the copy's status. The copy is what follows the
     withdrawal there: it copies a canonical record that lost the balancer's
     address, or refuses a source that is too small and takes the address
-    out of the backup names. No withdrawal follows a copy that fails there, and
-    not every failed copy fails the roll: the wait for the group to become
-    stable ignores it, as it always has. What covers the names such a copy
-    did not reach is the next copy: the wait's next round, the roll's next
-    reconcile step (which fails the roll if its copy fails, and a recovery
-    that then fails runs the withdrawal on its way out), or the five-minute
-    workflow, which runs the withdrawal after a failed copy. One copy that
-    fails does not fail the roll there either: one that exits 5 (above:
+    out of the backup names. No withdrawal follows a copy that fails there. A
+    reconcile step whose copy fails runs one more pass and copy before it
+    fails the roll (`::warning::<region>: the copy to the backup domains failed
+    ...`): the scheduled reconciler may have changed a record between the two,
+    a withdrawal of the balancer say. And not every failed copy fails the roll:
+    the wait for the group to become stable ignores it, as it always has. What
+    covers the names such a copy did not reach is the next copy: the wait's
+    next round, the roll's next reconcile step (which fails the roll if its
+    copies fail, and a recovery that then fails runs the withdrawal on its way
+    out), or the five-minute workflow, which runs the withdrawal after a failed
+    copy. One copy that fails does not fail the roll there either: one that
+    exits 5 (above:
     only sources the pass published nothing current in, or no membership
     for, were not copied; the copy's own status, never the reconciler's 4
     for the membership record), and the roll warns and goes on. Their backup

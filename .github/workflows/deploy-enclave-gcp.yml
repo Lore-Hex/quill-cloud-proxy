@@ -921,12 +921,12 @@ jobs:
         # so attested DNS can publish them before deleting the old generation.
         #
         # The budget covers TWO readiness holds in a row, like the secondary
-        # regions' (tools/roll-secondary-region.sh). A regional MIG surges one
-        # VM per ZONE, so when both VMs sit in the same zone the replacements
-        # are made one after the other: about 23 minutes. That became the
-        # normal case here on 2026-09-21: us-central1-c had no capacity, and
-        # us-central1-f cannot host Intel TDX at all, which leaves zone b for
-        # both VMs. The old 15-minute cap only fit two replacements in parallel.
+        # regions' (tools/roll-secondary-region.sh). us-central1's two VMs are
+        # both in zone b (since 2026-09-21: zone c had no capacity, and zone f
+        # cannot host Intel TDX at all). tools/deploy-gcp-mig.sh asks for two
+        # new VMs in a zone at once, but a zone with room for only one more
+        # replaces them one after the other: about 23 minutes. The old
+        # 15-minute cap only fit two replacements in parallel.
         # 36 minutes: 72 rollouts to 2026-12-08 took 25.7 to 27.4. At 32 VMs a
         # longer DNS pass can run each side of "stable", 6 minutes in all. The
         # rest of the headroom gives the job's worst case its margin under

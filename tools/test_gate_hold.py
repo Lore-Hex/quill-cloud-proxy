@@ -1087,7 +1087,7 @@ class Wiring(unittest.TestCase):
         # The library's functions declare locals named deadline, which a stop
         # hook they call would read instead of a global of that name.
         self.assertNotRegex(SECONDARY, r"(?m)^\s*deadline=")
-        self.assertEqual(SECONDARY.count("forward_deadline_passed"), 4)  # definition and three uses
+        self.assertEqual(SECONDARY.count("forward_deadline_passed"), 5)  # definition and four uses
 
     def test_us_west_has_a_forward_deadline(self) -> None:
         body = step("Roll US West GCP MIG")
