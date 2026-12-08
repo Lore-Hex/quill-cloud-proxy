@@ -374,6 +374,10 @@ func TestVerifyReadsEachClaimOnlyAtItsOwnPath(t *testing.T) {
 	if err != nil || digest != testDigest {
 		t.Fatalf("SelfImageDigest = %q, %v; want the digest at submods.container", digest, err)
 	}
+	digest, zone, instance, err := SelfClaims(mint(t, issuerKey(t), goodHeader(), claims))
+	if err != nil || digest != testDigest || zone != testZone || instance != testInstance {
+		t.Fatalf("SelfClaims = %q, %q, %q, %v; want the claims at their own paths", digest, zone, instance, err)
+	}
 }
 
 func TestVerifyRefusesAPublicRouteToken(t *testing.T) {
@@ -812,6 +816,15 @@ func TestVerifyEnforcesTheSizeLimitBeforeParsing(t *testing.T) {
 	if digest != "" {
 		t.Fatalf("SelfImageDigest returned %q beside its refusal", digest)
 	}
+
+	if digest, zone, instance, err := SelfClaims(atLimit); err != nil || digest != testDigest || zone != testZone || instance != testInstance {
+		t.Fatalf("SelfClaims at the limit = %q, %q, %q, %v", digest, zone, instance, err)
+	}
+	digest, zone, instance, err := SelfClaims(tokenOfLength(t, maxTokenBytes+1))
+	wantRefusal(t, Claims{}, err, ReasonMalformed)
+	if digest != "" || zone != "" || instance != "" {
+		t.Fatalf("SelfClaims returned %q, %q, %q beside its refusal", digest, zone, instance)
+	}
 }
 
 // rawClaims returns the good payload as JSON text with extra members written
@@ -1094,6 +1107,93 @@ func TestSelfImageDigest(t *testing.T) {
 			wantRefusal(t, Claims{}, err, tc.want)
 			if digest != "" {
 				t.Fatalf("SelfImageDigest returned %q beside its refusal", digest)
+			}
+		})
+	}
+}
+
+func TestSelfClaims(t *testing.T) {
+	// Three claims and no signature check: a token signed by a key nobody
+	// published, or not signed at all, still answers.
+	for _, token := range [][]byte{
+		goodToken(t),
+		mint(t, otherKey(t), goodHeader(), goodClaims()),
+		mint(t, otherKey(t), map[string]any{"alg": "none"}, goodClaims()),
+		[]byte(segment([]byte("{}")) + "." + segment(marshal(t, goodClaims())) + "."),
+	} {
+		digest, zone, instance, err := SelfClaims(token)
+		if err != nil || digest != testDigest || zone != testZone || instance != testInstance {
+			t.Fatalf("SelfClaims = %q, %q, %q, %v; want %q, %q, %q", digest, zone, instance, err, testDigest, testZone, testInstance)
+		}
+	}
+
+	header := segment(marshal(t, goodHeader()))
+	change := func(change func(claims map[string]any)) string {
+		claims := goodClaims()
+		change(claims)
+		return header + "." + segment(marshal(t, claims)) + ".sig"
+	}
+
+	// A token without a zone is still the instance's own token.
+	for name, token := range map[string]string{
+		"no zone":                change(func(c map[string]any) { delete(submod(c, "gce"), "zone") }),
+		"a zone only at the top": change(func(c map[string]any) { delete(submod(c, "gce"), "zone"); c["zone"] = testZone }),
+	} {
+		digest, zone, instance, err := SelfClaims([]byte(token))
+		if err != nil || digest != testDigest || zone != "" || instance != testInstance {
+			t.Fatalf("%s: SelfClaims = %q, %q, %q, %v; want an empty zone and the rest", name, digest, zone, instance, err)
+		}
+	}
+
+	goodJSON := string(marshal(t, goodClaims()))
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  string
+	}{
+		// the same three rules Verify has
+		{"digest one digit short", change(func(c map[string]any) { submod(c, "container")["image_digest"] = testDigest[:70] }), ReasonDigest},
+		{"digest in upper case", change(func(c map[string]any) { submod(c, "container")["image_digest"] = "sha256:" + strings.Repeat("5A", 32) }), ReasonDigest},
+		{"digest of another algorithm", change(func(c map[string]any) { submod(c, "container")["image_digest"] = "sha512:" + strings.Repeat("5a", 32) }), ReasonDigest},
+		{"digest as a list", change(func(c map[string]any) { submod(c, "container")["image_digest"] = []any{testDigest} }), ReasonDigest},
+		{"no digest", change(func(c map[string]any) { delete(submod(c, "container"), "image_digest") }), ReasonDigest},
+		{"digest only at the top", change(func(c map[string]any) {
+			delete(submod(c, "container"), "image_digest")
+			c["image_digest"] = testDigest
+		}), ReasonDigest},
+		{"no submods", change(func(c map[string]any) { delete(c, "submods") }), ReasonDigest},
+		{"no instance id", change(func(c map[string]any) { delete(submod(c, "gce"), "instance_id") }), ReasonMalformed},
+		{"an empty instance id", change(func(c map[string]any) { submod(c, "gce")["instance_id"] = "" }), ReasonMalformed},
+		{"instance id as a JSON number", change(func(c map[string]any) { submod(c, "gce")["instance_id"] = 4242 }), ReasonMalformed},
+		{"instance id only at the top", change(func(c map[string]any) {
+			delete(submod(c, "gce"), "instance_id")
+			c["instance_id"] = testInstance
+		}), ReasonMalformed},
+		{"instance id only under another submod", change(func(c map[string]any) {
+			delete(submod(c, "gce"), "instance_id")
+			submod(c, "container")["instance_id"] = testInstance
+		}), ReasonMalformed},
+		{"no gce submod", change(func(c map[string]any) { delete(c["submods"].(map[string]any), "gce") }), ReasonMalformed},
+		{"zone as a number", change(func(c map[string]any) { submod(c, "gce")["zone"] = 3 }), ReasonMalformed},
+		{"an empty zone", change(func(c map[string]any) { submod(c, "gce")["zone"] = "" }), ReasonMalformed},
+		{"zone as null", change(func(c map[string]any) { submod(c, "gce")["zone"] = nil }), ReasonMalformed},
+		// the same strict parsing
+		{"a claim given twice", header + "." + segment(rawClaims(t, goodClaims(), `"submods":{},`, "")) + ".sig", ReasonMalformed},
+		{"data after the payload", header + "." + segment([]byte(goodJSON+"{}")) + ".sig", ReasonMalformed},
+		{"a payload that is not JSON", header + "." + segment([]byte("not json")) + ".sig", ReasonMalformed},
+		{"a payload that is a list", header + "." + segment([]byte("["+goodJSON+"]")) + ".sig", ReasonMalformed},
+		{"a payload that is not base64url", header + ".{}.sig", ReasonMalformed},
+		{"a newline inside the payload", header + "." + segment([]byte(goodJSON))[:20] + "\n" + segment([]byte(goodJSON))[20:] + ".sig", ReasonMalformed},
+		{"spare bits set in the payload", header + "." + respell(t, segment(paddedJSON([]byte(goodJSON)))) + ".sig", ReasonMalformed},
+		{"two parts", header + "." + segment([]byte(goodJSON)), ReasonMalformed},
+		{"four parts", header + "." + segment([]byte(goodJSON)) + ".sig.more", ReasonMalformed},
+		{"an empty token", "", ReasonMalformed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			digest, zone, instance, err := SelfClaims([]byte(tc.token))
+			wantRefusal(t, Claims{}, err, tc.want)
+			if digest != "" || zone != "" || instance != "" {
+				t.Fatalf("SelfClaims returned %q, %q, %q beside its refusal", digest, zone, instance)
 			}
 		})
 	}

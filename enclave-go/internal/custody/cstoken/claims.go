@@ -145,15 +145,8 @@ func readClaims(claims map[string]any, policy Policy, audience string, now time.
 		return Claims{}, ReasonDigest
 	}
 
-	// The provider's attribute mapping builds its subject from the instance
-	// id, so a token without one is refused there too. The zone is passed on
-	// when the token has one.
-	instance := text(gce, "instance_id")
-	if instance == "" {
-		return Claims{}, ReasonMalformed
-	}
-	zone := text(gce, "zone")
-	if _, present := gce["zone"]; present && zone == "" {
+	instance, zone, ok := instanceAndZone(claims)
+	if !ok {
 		return Claims{}, ReasonMalformed
 	}
 
@@ -183,6 +176,25 @@ func imageDigest(claims map[string]any) string {
 		return ""
 	}
 	return digest
+}
+
+// instanceAndZone returns submods.gce.instance_id and submods.gce.zone. The
+// instance id must be a non-empty string: the provider's attribute mapping
+// builds its subject from it, so a token without one is refused there too.
+// The zone is passed on when the token has one, and must then be a non-empty
+// string as well; a token without a zone gives "".
+func instanceAndZone(claims map[string]any) (instance, zone string, ok bool) {
+	submods, _ := claims["submods"].(map[string]any)
+	gce, _ := submods["gce"].(map[string]any)
+	instance = text(gce, "instance_id")
+	if instance == "" {
+		return "", "", false
+	}
+	zone = text(gce, "zone")
+	if _, present := gce["zone"]; present && zone == "" {
+		return "", "", false
+	}
+	return instance, zone, true
 }
 
 // text returns the member of object with this exact name when it is a JSON

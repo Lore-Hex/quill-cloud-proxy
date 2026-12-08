@@ -154,8 +154,8 @@ const (
 	ReasonPolicy = "policy"
 )
 
-// Refusal is the error Verify and SelfImageDigest return for a token they do
-// not accept. Reason is one of the Reason constants. Neither it nor the error
+// Refusal is the error Verify, SelfImageDigest and SelfClaims return for a
+// token they do not accept. Reason is one of the Reason constants. Neither it nor the error
 // text contains anything read from the token.
 type Refusal struct {
 	Reason string
@@ -238,23 +238,61 @@ func (v *Verifier) Verify(ctx context.Context, token []byte, audience string) (C
 // learns its own image digest. Never call it on a token that came from
 // anywhere else: use Verify.
 func SelfImageDigest(token []byte) (string, error) {
-	parts, ok := splitToken(token)
-	if !ok {
-		return "", refuse(ReasonMalformed)
-	}
-	payload, err := decodeSegment(parts.payload)
+	claims, err := selfPayload(token)
 	if err != nil {
-		return "", refuse(ReasonMalformed)
-	}
-	claims, err := decodeObject(payload)
-	if err != nil {
-		return "", refuse(ReasonMalformed)
+		return "", err
 	}
 	digest := imageDigest(claims)
 	if digest == "" {
 		return "", refuse(ReasonDigest)
 	}
 	return digest, nil
+}
+
+// SelfClaims reads three claims from a token WITHOUT checking its signature
+// or any other claim: submods.container.image_digest, submods.gce.zone and
+// submods.gce.instance_id. Like SelfImageDigest it is only for the token an
+// instance has just received from its own launcher, which is how the instance
+// learns which image it runs and which virtual machine it is. Never call it
+// on a token that came from anywhere else: use Verify.
+//
+// The token is parsed as strictly as Verify parses one, and the three claims
+// are read at the same paths under the same rules: a well-formed digest, an
+// instance id that is a non-empty string, and a zone that is a non-empty
+// string when the token has one. A token without a zone gives "".
+func SelfClaims(token []byte) (digest, zone, instanceID string, err error) {
+	claims, err := selfPayload(token)
+	if err != nil {
+		return "", "", "", err
+	}
+	digest = imageDigest(claims)
+	if digest == "" {
+		return "", "", "", refuse(ReasonDigest)
+	}
+	instanceID, zone, ok := instanceAndZone(claims)
+	if !ok {
+		return "", "", "", refuse(ReasonMalformed)
+	}
+	return digest, zone, instanceID, nil
+}
+
+// selfPayload returns the claims of a token whose signature nobody checks,
+// parsed under the rules Verify has for a payload: the size limit, exactly
+// two dots, canonical base64url and one strict JSON object.
+func selfPayload(token []byte) (map[string]any, error) {
+	parts, ok := splitToken(token)
+	if !ok {
+		return nil, refuse(ReasonMalformed)
+	}
+	payload, err := decodeSegment(parts.payload)
+	if err != nil {
+		return nil, refuse(ReasonMalformed)
+	}
+	claims, err := decodeObject(payload)
+	if err != nil {
+		return nil, refuse(ReasonMalformed)
+	}
+	return claims, nil
 }
 
 // acceptableModulus reports whether an RSA modulus is within the size bounds.
