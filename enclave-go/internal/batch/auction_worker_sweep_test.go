@@ -1251,9 +1251,9 @@ func TestAuctionGrantCheckpointFailureHandling(t *testing.T) {
 				ObjectStore: baseStore,
 				onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
 					if targetResultName != "" && name == targetResultName {
-						if _, err := baseStore.Put(ctx, name, data, cond); err != nil {
-							return StoredObject{}, err
-						}
+						// The first write lands; neither it nor any that
+						// repeats it is answered.
+						_, _ = baseStore.Put(ctx, name, data, cond)
 						return StoredObject{}, errors.New("connection reset after storage accepted write")
 					}
 					return baseStore.Put(ctx, name, data, cond)

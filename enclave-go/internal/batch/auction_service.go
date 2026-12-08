@@ -24,6 +24,12 @@ const (
 	auctionPendingMaxPolls     = 5
 	auctionPendingPollInterval = time.Second
 
+	// A write that storage did not answer is made again this many times,
+	// after this pause and with this time limit each.
+	auctionWriteRepeats     = 3
+	auctionWriteRepeatPause = 500 * time.Millisecond
+	auctionWriteRepeatLimit = 5 * time.Second
+
 	defaultAuctionLivePollInterval   = 15 * time.Second
 	defaultAuctionQuietPollInterval  = 60 * time.Second
 	defaultAuctionScanInterval       = 60 * time.Second
@@ -387,7 +393,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 	cleanup := func() {
 		s.removeAuctionObjects(ctx, activeObject, inputObject)
 	}
-	unknownOutcome := func(reason string) (*Batch, *APIError) {
+	unknownOutcomeMessage := func(reason, message string) (*Batch, *APIError) {
 		_, _ = s.auction.Orders.AuctionOrderCancel(context.WithoutCancel(ctx), trustedrouter.AuctionOrderCancelRequest{
 			OrderID:          orderID,
 			APIKeyLookupHash: ownerLookupHash,
@@ -395,10 +401,13 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), reason)
 		return nil, &APIError{
 			Status:  http.StatusServiceUnavailable,
-			Message: "pool batch registration could not be confirmed",
+			Message: message,
 			Type:    "server_error",
 			Code:    "pool_unavailable",
 		}
+	}
+	unknownOutcome := func(reason string) (*Batch, *APIError) {
+		return unknownOutcomeMessage(reason, "pool batch registration could not be confirmed")
 	}
 
 	regRes, regErr := s.auction.Orders.AuctionOrderRegister(ctx, trustedrouter.AuctionOrderRegisterRequest{
@@ -459,7 +468,14 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			return unknownOutcome("encode_registered")
 		}
 		if _, err := s.store.Put(ctx, activeObject.Name, updatedData, PutCondition{Generation: activeObject.Generation}); err != nil {
-			return unknownOutcome("update_registered_failed")
+			// The write may have landed with its answer lost, and a job
+			// stored as registered is worked on. For a caller that has gone
+			// nothing is confirmed: no one would get the batch's id, so its
+			// order is canceled.
+			if ctx.Err() != nil || !s.confirmAuctionRegistered(ctx, id, updatedData, activeObject.Generation) {
+				return unknownOutcomeMessage("update_registered_failed",
+					"pool batch registration could not be confirmed; if it was registered, the batch is "+id)
+			}
 		}
 		s.logf("batch.auction_created id=%q order_id=%q endpoint=%q grade=%q request_count=%d", id, orderID, req.Endpoint, aj.Grade, len(req.Requests))
 		publicBatch := aj.publicBatch()
@@ -467,6 +483,63 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 	default:
 		return unknownOutcome("register_unknown_status")
 	}
+}
+
+// repeatAuctionWrite makes a conditional write again that storage did not
+// answer, until it does: nil says that the write landed now, ErrPrecondition
+// that the object is not (or no longer) as the condition wants it, which the
+// first try may have brought about itself. Any other error says that no try
+// was answered, so the write may have landed and may land later.
+func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []byte, condition PutCondition) error {
+	var err error
+	for range auctionWriteRepeats {
+		if waitErr := s.auctionWait(ctx, auctionWriteRepeatPause); waitErr != nil {
+			return waitErr
+		}
+		tryCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
+		_, err = s.store.Put(tryCtx, name, data, condition)
+		cancel()
+		if err == nil || errors.Is(err, ErrPrecondition) {
+			return err
+		}
+	}
+	return err
+}
+
+// confirmAuctionRegistered reports whether a batch is stored as registered
+// after the write that says so failed. The write is made again, apart from
+// the request's context; where it is refused, the stored job says whether an
+// earlier try landed.
+func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, data []byte, generation int64) bool {
+	ctx = context.WithoutCancel(ctx)
+	err := s.repeatAuctionWrite(ctx, auctionActiveJobName(id), data, PutCondition{Generation: generation})
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, ErrPrecondition) {
+		return false
+	}
+	for n := range auctionWriteRepeats {
+		if n > 0 && s.auctionWait(ctx, auctionWriteRepeatPause) != nil {
+			return false
+		}
+		readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
+		stored, err := s.store.Get(readCtx, auctionActiveJobName(id))
+		if errors.Is(err, ErrNotFound) {
+			// A batch that is done by now has moved on.
+			stored, err = s.store.Get(readCtx, auctionTerminalJobName(id))
+		}
+		cancel()
+		if errors.Is(err, ErrNotFound) {
+			return false
+		}
+		if err != nil {
+			continue
+		}
+		aj, err := decodeAuctionJob(stored.Data)
+		return err == nil && aj.State == auctionStateRegistered
+	}
+	return false
 }
 
 func (s *Service) pollAuctionPendingOrder(

@@ -2002,6 +2002,21 @@ func (s *Service) settleRecordedAuctionGrant(
 		)
 		return false, nil
 	}
+	// Nothing was decided: a later pass asks again with the same numbers.
+	// The grant's own renewals have ended by now, and a grant whose lease
+	// runs out is not paid, so it is renewed here, once for every attempt
+	// that was not answered. The renewal's answer decides nothing: one that
+	// is refused may be about a grant that this settlement, its answer lost,
+	// has settled, and the next attempt's answer says so.
+	if ctx.Err() == nil {
+		_, renewErr := s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
+			GrantID:      rec.record.Grant.GrantID,
+			GatewayID:    auctionGatewayID(aj.ID),
+			LeaseSeconds: s.auction.GrantLeaseSeconds,
+		})
+		s.logf("batch.auction_settle_waiting level=warn id=%q order_id=%q grant_id=%q delivered=%d renewed=%t",
+			aj.ID, aj.OrderID, rec.record.Grant.GrantID, numbers.DeliveredQuantity, renewErr == nil)
+	}
 	return true, err
 }
 
@@ -2118,6 +2133,13 @@ func (s *Service) storeAuctionItemCheckpoint(
 		return auctionItemState{}, false, err
 	}
 	_, err = s.store.Put(ctx, auctionItemResultName(batchID, index), sealed, PutCondition{Generation: 0})
+	if err != nil && !errors.Is(err, ErrPrecondition) {
+		// The write was not answered: it may have landed, or land later. The
+		// same write is made again until an answer says which result the
+		// request has, so that its grant is not settled without a result
+		// that turns up afterwards.
+		err = s.repeatAuctionWrite(ctx, auctionItemResultName(batchID, index), sealed, PutCondition{Generation: 0})
+	}
 	if errors.Is(err, ErrPrecondition) {
 		stored, getErr := s.store.Get(ctx, auctionItemResultName(batchID, index))
 		if getErr != nil {

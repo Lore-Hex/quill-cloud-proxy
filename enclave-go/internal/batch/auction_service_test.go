@@ -1238,16 +1238,26 @@ func TestAuctionCreateUnknownOutcomesCancelOnceAndLeaveRegistering(t *testing.T)
 		})
 	}
 
-	// If updating the job from "registering" to "registered" fails after "new",
-	// call orders/cancel once, leave the stored job as it is, and answer 503
-	// pool_unavailable.
+	// If no try of updating the job from "registering" to "registered" is
+	// answered after "new", call orders/cancel once, leave the stored job as it
+	// is, and answer 503 pool_unavailable with the batch's id.
 	t.Run("update to registered fails cancels once and leaves state untouched", func(t *testing.T) {
 		t.Parallel()
 		store := newRecordingObjectStore(nil)
-		store.failPutAt = 3 // Put 1 = input, Put 2 = registering job, Put 3 = conditional registered update
-		store.putErr = errors.New("gcs write failed")
+		tries, withoutLimit := 0, 0
+		failing := &hookPutObjectStore{ObjectStore: store, onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+			// Put 1 = input, Put 2 = registering job, then the conditional registered update
+			if cond.Generation == 0 {
+				return store.Put(ctx, name, data, cond)
+			}
+			tries++
+			if _, limited := ctx.Deadline(); !limited {
+				withoutLimit++
+			}
+			return StoredObject{}, errors.New("gcs write failed")
+		}}
 		orders := &fakeAuctionOrders{}
-		svc := newTestAuctionService(t, store, orders, time.Now, nil)
+		svc := newTestAuctionService(t, failing, orders, time.Now, nil)
 
 		_, apiErr := svc.Create(t.Context(), "sk-tr-owner", validPoolCreateBody())
 		if apiErr == nil || apiErr.Status != 503 || apiErr.Code != "pool_unavailable" {
@@ -1256,15 +1266,17 @@ func TestAuctionCreateUnknownOutcomesCancelOnceAndLeaveRegistering(t *testing.T)
 		if len(orders.cancelReqs) != 1 {
 			t.Fatalf("cancel calls = %d, want 1", len(orders.cancelReqs))
 		}
-		ops := store.snapshotOps()
-		if len(ops) < 3 || ops[2].op != "put" || ops[2].generation <= 0 {
-			t.Fatalf("expected 3rd op to be conditional job Put, got ops=%#v", ops)
+		if tries != 1+auctionWriteRepeats || withoutLimit != 1 {
+			t.Fatalf("conditional job Puts = %d, %d of them without a time limit, want the first and %d more with a limit", tries, withoutLimit, auctionWriteRepeats)
 		}
 		objs := store.snapshotObjects()
 		if len(objs) != 2 {
 			t.Fatalf("store has %d objects, want 2 left untouched", len(objs))
 		}
 		jobID := orders.registerReqs[0].BatchID
+		if !strings.Contains(apiErr.Message, jobID) {
+			t.Fatalf("message = %q, want it to name the batch %s", apiErr.Message, jobID)
+		}
 		aj, err := decodeAuctionJob(objs[auctionActiveJobName(jobID)])
 		if err != nil || aj.State != auctionStateRegistering {
 			t.Fatalf("stored job = %#v err=%v, want state registering", aj, err)

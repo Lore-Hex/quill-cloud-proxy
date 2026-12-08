@@ -277,13 +277,24 @@ takes as a refusal is a first answer:
   any kind (creation does not try to tell a connection that was never made
   from one that dropped), an error without a type, any other `5xx` (a `503`
   of another type included), an answer that cannot be used, a pending order
-  that does not resolve in time, or a failed write of the registered job. The
+  that does not resolve in time, or a write of the registered job that could
+  not be confirmed (below). The
   order may rest in the book and hold the buyer's money. Creation sends one
   best-effort `orders/cancel`, answers the buyer `503 pool_unavailable`
   ("pool batch registration could not be confirmed"; never a `4xx`, never
   the batch) and keeps the stored job in state `registering`. The worker's
   scan resolves it by `orders/cancel` and `orders/status`, not by a replay
   (see "Scan, deadline, spot fallback, and cancel choice").
+
+The write that turns the job to `registered` can land with its answer lost,
+and a registered job is worked on and charged. So when that write fails,
+creation makes the same conditional write again, up to three times with a
+5-second limit each and apart from the request's context. If it lands now, or
+is refused and the stored job reads `registered` (or is already finished), the
+batch is answered as created. Only when neither comes back is the outcome
+unknown, and the `503` then names the batch's id, so that the buyer can look
+it up. For a caller that has gone nothing is confirmed, because no one would
+get the id: the order is canceled.
 
 ### Statuses and reads
 
@@ -418,7 +429,15 @@ Under the lease:
    before calling `grants/settle`, and transitions the record to `settled` (or
    `refused` only on a final refusal: `400`, `404`, `409`, `410`, or `422` with
    an error type; all other answers, including typed `401`/`403`/`408`/`429`,
-   keep the `closing` record for retry). A grant's lease runs from the moment
+   keep the `closing` record for retry). A settle attempt that was not
+   decided is followed by one renewal of the grant, so that its lease does not
+   run out, with the provider unpaid, while the settlement waits. The renewal's
+   answer decides nothing (a refused one may be about a grant that the
+   settlement has settled, its answer lost; the next attempt brings that answer
+   back), and the recorded numbers stay as they are. Every such attempt logs
+   one line (`batch.auction_settle_waiting`); the wait has no time limit, so a
+   batch whose settlement is never decided is seen by that line repeating.
+   A grant's lease runs from the moment
    its claim, or its last successful renewal, was sent, not from the answer.
    While held, a grant is renewed 200 seconds after its lease was last
    obtained; a final refusal ends that grant at once (waiting grants lost
@@ -588,6 +607,11 @@ happen, each case needing both faults:
 - A batch that ends at its deadline without the spot price is finished with
   counts that leave out a result the stale instance stored after the job was
   taken over. The result itself is served, and charged by its grant.
+
+One case needs no second instance: a result's write that storage does not
+answer is made again up to three times, and only when none of these is
+answered either, the read after them finds no result, and the write lands all
+the same does the buyer have a result that the provider is not paid for.
 
 A granted run is never charged above the request's registered bound. A run
 at the spot price, in a batch of either `min_privacy`, is billed as an

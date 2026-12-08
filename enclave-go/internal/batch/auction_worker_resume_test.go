@@ -52,8 +52,8 @@ func TestAuctionResumeDealsWithEveryRecordedGrant(t *testing.T) {
 }
 
 // While a recorded grant's settlement is not answered, the pass does nothing
-// more: no other grant is renewed, claimed or run. The job is let go and
-// taken up again later.
+// more than renew that grant: no other grant is renewed, claimed or run. The
+// job is let go and taken up again later.
 func TestAuctionResumeStopsAtASettlementThatIsNotAnswered(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -61,8 +61,8 @@ func TestAuctionResumeStopsAtASettlementThatIsNotAnswered(t *testing.T) {
 		first        auctionGrantRecord
 		wantRenewals []string
 	}{
-		{"a grant that was being closed", auctionGrantRecord{State: auctionGrantStateClosing, Settle: &auctionGrantSettleNumbers{}}, nil},
-		{"a grant whose renewal is refused", auctionGrantRecord{State: auctionGrantStateOpen}, []string{"grant_a"}},
+		{"a grant that was being closed", auctionGrantRecord{State: auctionGrantStateClosing, Settle: &auctionGrantSettleNumbers{}}, []string{"grant_a"}},
+		{"a grant whose renewal is refused", auctionGrantRecord{State: auctionGrantStateOpen}, []string{"grant_a", "grant_a"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
