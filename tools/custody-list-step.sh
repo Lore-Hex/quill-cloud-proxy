@@ -13,15 +13,19 @@
 #                                the clock, sign, verify, check log time, and
 #                                push one commit to custody-list-gcp without
 #                                force.
-#   stage SITE_DIR BASE_URL      remove any pre-existing custody destination
-#                                paths in SITE_DIR/gcp/ first, run stage-work
-#                                in a private directory under timeout -k 5 75,
-#                                copy the worker's two files to temporary names
-#                                beside the destinations, hash those copies
-#                                against the marker, and only then rename them
-#                                into place (removing the copies on mismatch).
-#                                Always prints one line and exits 0 unless
-#                                stopped by a signal.
+#   stage SITE_DIR BASE_URL      remove what may be at the two custody
+#                                destinations and at the private staging
+#                                directory SITE_DIR/gcp/.custody-stage, run
+#                                stage-work in a directory outside the site
+#                                under timeout -k 5 75, create the private
+#                                staging directory with mkdir (which fails if
+#                                anything is there), copy the worker's two
+#                                files into it, hash those copies against the
+#                                marker, rename them into place and remove the
+#                                directory. It writes into nothing, and changes
+#                                the mode of nothing, that this run did not
+#                                create. Always prints one line and exits 0
+#                                unless stopped by a signal.
 #   stage-work OUT_DIR BASE_URL  worker that evaluates custody-list-gcp and
 #                                BASE_URL without touching any site tree, writes
 #                                the winning pair into OUT_DIR, and writes the
@@ -69,9 +73,11 @@ SCRIPT_DIR="$(cd "${_script_dir:-/}" && pwd)"
 unset _script_src _script_dir
 TOOL=(python3 "${SCRIPT_DIR}/write-custody-list.py")
 
+STAGE_PRIVATE_NAME=.custody-stage
+
 WORK_DIR=""
-STAGE_TMP_LIST=""
-STAGE_TMP_BUNDLE=""
+# The private staging directory, set only once this run has created it.
+STAGE_PRIVATE_DIR=""
 STAGE_DST_LIST=""
 STAGE_DST_BUNDLE=""
 
@@ -86,11 +92,8 @@ die() {
 
 leave() {
   trap '' TERM INT HUP
-  if [ -n "${STAGE_TMP_LIST}" ]; then
-    rm -f "${STAGE_TMP_LIST}" 2>/dev/null || true
-  fi
-  if [ -n "${STAGE_TMP_BUNDLE}" ]; then
-    rm -f "${STAGE_TMP_BUNDLE}" 2>/dev/null || true
+  if [ -n "${STAGE_PRIVATE_DIR}" ]; then
+    rm -rf "${STAGE_PRIVATE_DIR}" 2>/dev/null || true
   fi
   if [ -n "${STAGE_DST_LIST}" ] && [ -n "${STAGE_DST_BUNDLE}" ]; then
     if [ -e "${STAGE_DST_LIST}" ] && [ ! -e "${STAGE_DST_BUNDLE}" ]; then
@@ -529,12 +532,16 @@ stage_work() {
   "${TOOL[@]}" write-stage-marker --winner "${winner}" --issued-at "${win_issued}" "${out_dir}" >/dev/null
 }
 
-# Caller install step: copy the worker's two files to temporary names beside
-# the destinations under SITE_DIR/gcp/, hash those copies against the marker,
-# and only then rename them into place. On any mismatch, remove the copies.
+# Caller install step. The worker's two files are copied into a private
+# directory that this run creates inside SITE_DIR/gcp/ (so that the renames
+# below stay on one filesystem), those copies are hashed against the marker,
+# and only then are they renamed to the two destinations. The directory is
+# made with plain mkdir, which fails if anything is already at its name: this
+# step never writes into, and never changes the mode of, something it did not
+# create.
 install_staged_pair() {
   local out_dir="${1:-}" site_dir="${2:-}"
-  local marker_info winner win_issued win_sha reason=""
+  local marker_info winner win_issued win_sha reason="" private_dir private_list private_bundle
 
   if [ -f "${out_dir}/stage-reason.txt" ] && [ ! -L "${out_dir}/stage-reason.txt" ]; then
     reason="$(head -n 1 "${out_dir}/stage-reason.txt" 2>/dev/null || true)"
@@ -557,25 +564,31 @@ install_staged_pair() {
     note "stage: nothing staged (could not create destination directory)"
     return 0
   fi
-  STAGE_TMP_LIST="${site_dir}/gcp/.${LIST_NAME}.stage.$$"
-  STAGE_TMP_BUNDLE="${site_dir}/gcp/.${BUNDLE_NAME}.stage.$$"
-  if ! cp "${out_dir}/${LIST_NAME}" "${STAGE_TMP_LIST}" 2>/dev/null ||
-     ! cp "${out_dir}/${BUNDLE_NAME}" "${STAGE_TMP_BUNDLE}" 2>/dev/null ||
-     ! chmod 644 "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" 2>/dev/null; then
-    rm -f "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" 2>/dev/null || true
-    STAGE_TMP_LIST=""
-    STAGE_TMP_BUNDLE=""
-    note "stage: nothing staged (could not write temporary staging files)"
+  private_dir="${site_dir}/gcp/${STAGE_PRIVATE_NAME}"
+  if ! mkdir "${private_dir}" 2>/dev/null; then
+    note "stage: nothing staged (private staging directory could not be created)"
+    return 0
+  fi
+  # From here on the directory is this run's, and leave() removes it.
+  STAGE_PRIVATE_DIR="${private_dir}"
+  private_list="${private_dir}/${LIST_NAME}"
+  private_bundle="${private_dir}/${BUNDLE_NAME}"
+  if ! chmod 700 "${private_dir}" 2>/dev/null ||
+     ! cp "${out_dir}/${LIST_NAME}" "${private_list}" 2>/dev/null ||
+     ! cp "${out_dir}/${BUNDLE_NAME}" "${private_bundle}" 2>/dev/null ||
+     ! chmod 644 "${private_list}" "${private_bundle}" 2>/dev/null; then
+    rm -rf "${private_dir}" 2>/dev/null || true
+    STAGE_PRIVATE_DIR=""
+    note "stage: nothing staged (could not write private staging copies)"
     return 0
   fi
 
   if ! marker_info="$("${TOOL[@]}" check-stage-marker \
-       --list-file "${STAGE_TMP_LIST}" \
-       --bundle-file "${STAGE_TMP_BUNDLE}" \
+       --list-file "${private_list}" \
+       --bundle-file "${private_bundle}" \
        "${out_dir}" 2>/dev/null)"; then
-    rm -f "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" 2>/dev/null || true
-    STAGE_TMP_LIST=""
-    STAGE_TMP_BUNDLE=""
+    rm -rf "${private_dir}" 2>/dev/null || true
+    STAGE_PRIVATE_DIR=""
     if [ -z "${reason}" ]; then
       reason="staged copies did not match marker"
     fi
@@ -584,16 +597,16 @@ install_staged_pair() {
   fi
 
   read -r winner win_issued win_sha <<< "${marker_info}"
-  if ! mv -f "${STAGE_TMP_LIST}" "${STAGE_DST_LIST}" 2>/dev/null ||
-     ! mv -f "${STAGE_TMP_BUNDLE}" "${STAGE_DST_BUNDLE}" 2>/dev/null; then
-    rm -f "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
-    STAGE_TMP_LIST=""
-    STAGE_TMP_BUNDLE=""
+  if ! mv -f "${private_list}" "${STAGE_DST_LIST}" 2>/dev/null ||
+     ! mv -f "${private_bundle}" "${STAGE_DST_BUNDLE}" 2>/dev/null; then
+    rm -rf "${private_dir}" 2>/dev/null || true
+    STAGE_PRIVATE_DIR=""
+    rm -f "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
     note "stage: nothing staged (move into site directory failed)"
     return 0
   fi
-  STAGE_TMP_LIST=""
-  STAGE_TMP_BUNDLE=""
+  rm -rf "${private_dir}" 2>/dev/null || true
+  STAGE_PRIVATE_DIR=""
 
   note "stage: staged ${winner} custody list ${win_sha} (issued_at=${win_issued})"
   return 0
@@ -606,11 +619,13 @@ stage_with_limits() {
   local cmd_timeout="${5:-${STAGE_CMD_TIMEOUT_SECONDS}}"
   local out_dir
 
-  # First action, outside the worker (for callers outside publish-trust-page.yml,
-  # which enforces this property in its own mandatory steps): remove any
-  # pre-existing custody destination paths from the site tree.
+  # First action, outside the worker: remove what may be at the two custody
+  # destinations and at the private staging directory's name. This is best
+  # effort, for callers outside publish-trust-page.yml; that workflow enforces
+  # it in its own mandatory steps before and after this one.
   if [ -n "${site_dir}" ] && [ -d "${site_dir}" ]; then
-    rm -rf "${site_dir}/gcp/${LIST_NAME}" "${site_dir}/gcp/${BUNDLE_NAME}" 2>/dev/null || true
+    rm -rf "${site_dir}/gcp/${LIST_NAME}" "${site_dir}/gcp/${BUNDLE_NAME}" \
+      "${site_dir}/gcp/${STAGE_PRIVATE_NAME}" 2>/dev/null || true
   fi
 
   if ! [[ "${work_timeout}" =~ ^[1-9][0-9]*$ ]] || [ "${work_timeout}" -gt "${STAGE_WORK_TIMEOUT_SECONDS}" ]; then

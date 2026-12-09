@@ -338,11 +338,17 @@ the runner's clock. Inside the worker, the shallow `git fetch`, the two
 each run through a bounded runner in their own process group with a
 time limit and file-backed output rather than pipes; local file work
 (directory setup, `git` plumbing, hashing, copying, marker writing and
-cleanup) does not. On every return (normal exit with any status, timeout, or
-handled signal), the bounded runner stops whatever remains of the child's
-process group once (TERM, then forced stop with signal 9 after 2 seconds)
-and waits up to 2 seconds for the group to disappear (at most 4 seconds
-ending time per call). These limits end commands
+cleanup) does not. One function starts each such command and ends its
+process group, for the runner and for the calls to the GitHub API alike.
+Once the child exists, its group is ended exactly once on every way out
+(the command's own exit with any status, the time limit, a signal): TERM,
+then a forced stop with signal 9 after 2 seconds, then up to 2 seconds for
+the group to disappear, so at most 4 seconds of ending time per call. While
+such a call lasts, TERM, INT and HUP are only noted, never raised from the
+handler, so there is no moment, the starting of the child included, at
+which a signal takes control away before the group has been ended; the
+wait looks at the note every 50 milliseconds, and the call then reports the
+signal. These limits end commands
 that stay in their process group while the supervising process lives; a
 program that leaves its group, or a supervisor that is itself ended from
 outside, is not covered. The tools involved (`git`, `curl`, `openssl`,
@@ -361,28 +367,40 @@ within 80 seconds, and ignores its exit status.
   (those checks inspect what `main` holds before staging runs and never see
   the worker's output) and before `actions/configure-pages`:
   1. A mandatory plain-shell step (calling only `rm` and `test`) that removes
-     `trust-page/gcp/custody-accepted.json` and
-     `trust-page/gcp/custody-accepted.json.bundle` whatever they are (file,
-     directory, or link) and requires neither to exist, not even as a dangling
-     link; if either still exists, the step fails and with it the job, so
-     nothing is published.
+     `trust-page/gcp/custody-accepted.json`,
+     `trust-page/gcp/custody-accepted.json.bundle` and the private staging
+     directory `trust-page/gcp/.custody-stage`, whatever is there (a file, a
+     directory, a link), and requires none of the three to exist, not even as
+     a dangling link; if one still exists, the step fails and with it the
+     job, so nothing is published.
   2. The optional staging step (`bash tools/custody-list-step.sh stage
      trust-page https://trust.trustedrouter.com`) with
      `continue-on-error: true` and `timeout-minutes: 2`. For callers outside
-     this workflow, `stage` also removes both destination paths before running
-     the worker. After the worker exits, the caller copies the worker's two
-     files to temporary names beside their destinations under
-     `trust-page/gcp/`, hashes those copies against the marker, and only then
-     renames them into place; on any mismatch it removes the copies and leaves
-     both destination paths absent.
+     this workflow, `stage` also removes, as far as it can, what is at the
+     three paths before running the worker. After the worker exits, the
+     caller creates the private directory `trust-page/gcp/.custody-stage`
+     with `mkdir`, which fails if anything is at that name (then nothing is
+     staged), copies the worker's two files into it, hashes those copies
+     against the marker, renames them to the two destinations, and removes
+     the directory; on any mismatch it removes the directory and leaves both
+     destination paths absent. It writes into nothing, and changes the mode
+     of nothing, that it did not create in this run.
   3. A mandatory plain-shell step (calling only `rm` and `test`) that removes
-     any leftover temporary staging files beside the destinations and, unless
-     both destination paths are regular files (not links), removes both and
+     the private directory, requires it to be gone, and, unless both
+     destination paths are regular files (not links), removes both and
      requires neither to exist.
+  The three steps name three literal paths and nothing else: the two custody
+  files and the private directory. None uses a pattern. So names that a
+  commit can put on `main`, however many, are ordinary files of the tree:
+  they are neither touched nor in the way, and for anything a commit can put
+  at the three paths themselves (a file, a directory with any content, a
+  link) both mandatory steps succeed, since a checkout makes every directory
+  writable by its owner. They fail only on a runner whose own files it
+  cannot remove, and then nothing is published.
   These two mandatory steps enforce the trust-page property: after the third
   step, the uploaded tree holds at the two custody paths either neither path
   or both files of the verified pair that `stage` installed after hashing its
-  copies, and no temporary staging files, whatever happens inside the optional
+  copies, and no private directory, whatever happens inside the optional
   step (including a forced stop at any point; the single-file case after a
   forced stop between the two renames no longer exists). Pages deploys the
   whole tree at once, so no reader sees one file without the other. Custody

@@ -186,26 +186,33 @@ jobs:
       # run that stops here on such a commit is expected.
       - name: Verify each bundle signs its document
         run: python3 tools/check-trust-signatures.py trust-page
-      # The custody list is an optional surface; only the middle step carries
-      # continue-on-error. Before it, a mandatory plain-shell step removes any
-      # pre-existing custody paths (file, directory, or link) from trust-page/
-      # and stops the job if either still exists (even as a dangling link), so
-      # unchecked bytes from main are never published. The optional step runs
-      # the worker under timeout -k 5 75 (normally ending within 80 seconds
-      # plus local file work); timeout-minutes: 2 is the outer bound enforced
-      # by the runner. After it, a second mandatory plain-shell step removes
-      # any leftover temporary staging files and, unless both destinations are
-      # regular files (not links), removes both and requires neither exists, so
-      # the uploaded tree always holds either both files of the verified pair
-      # or neither, even if the optional step was forcibly stopped at any point.
+      # The custody list is an optional surface; only the middle of these three
+      # steps carries continue-on-error. All three name the same three literal
+      # paths and nothing else: the two custody files and the private directory
+      # that staging works in. No step uses a pattern, so nothing a commit puts
+      # on main under other names is touched or can stand in the way.
+      #
+      # Before staging, a mandatory step removes the three paths, whatever is
+      # there (a file, a directory, a link), and stops the job if any of them
+      # still exists: custody bytes that came from main are never published.
+      # The optional step runs the worker under timeout -k 5 75 (normally
+      # ending within 80 seconds plus local file work); timeout-minutes: 2 is
+      # the outer bound enforced by the runner. It creates the private
+      # directory itself and writes into nothing it did not create. After it, a
+      # second mandatory step removes the private directory and keeps the two
+      # custody files only if both are regular files: the uploaded tree holds
+      # both files of the verified pair or neither, also when the optional
+      # step was ended by force at any point.
       - name: Clear custody paths before staging
         run: |
           set -euo pipefail
-          rm -rf -- trust-page/gcp/custody-accepted.json trust-page/gcp/custody-accepted.json.bundle
+          rm -rf -- trust-page/gcp/custody-accepted.json trust-page/gcp/custody-accepted.json.bundle trust-page/gcp/.custody-stage
           test ! -e trust-page/gcp/custody-accepted.json
           test ! -L trust-page/gcp/custody-accepted.json
           test ! -e trust-page/gcp/custody-accepted.json.bundle
           test ! -L trust-page/gcp/custody-accepted.json.bundle
+          test ! -e trust-page/gcp/.custody-stage
+          test ! -L trust-page/gcp/.custody-stage
       - name: Stage the custody list
         continue-on-error: true
         timeout-minutes: 2
@@ -213,7 +220,9 @@ jobs:
       - name: Verify custody staging output
         run: |
           set -euo pipefail
-          rm -rf -- trust-page/gcp/.custody-accepted.json.stage.* trust-page/gcp/.custody-accepted.json.bundle.stage.*
+          rm -rf -- trust-page/gcp/.custody-stage
+          test ! -e trust-page/gcp/.custody-stage
+          test ! -L trust-page/gcp/.custody-stage
           if ! { test -f trust-page/gcp/custody-accepted.json && test ! -L trust-page/gcp/custody-accepted.json && test -f trust-page/gcp/custody-accepted.json.bundle && test ! -L trust-page/gcp/custody-accepted.json.bundle; }; then
             rm -rf -- trust-page/gcp/custody-accepted.json trust-page/gcp/custody-accepted.json.bundle
             test ! -e trust-page/gcp/custody-accepted.json

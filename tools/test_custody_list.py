@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1766,14 +1767,19 @@ class CliSmokeTests(unittest.TestCase):
             self.assertLess(elapsed, 8.0)
 
     def test_run_bounded_stops_observable_group_once_on_timeout_signal_and_normal_return(self) -> None:
-        # F2: when the process group remains observable after settling, _run_bounded
-        # ends the group exactly once (one TERM, one signal 9, at most STOP_OVERHEAD_SECONDS)
-        # across timeout, handled signal, and normal returns, with signals masked during stop.
-        for path_kind in ("timeout", "signal", "normal-zero", "normal-nonzero"):
+        # When the process group remains observable after settling, the group is
+        # ended exactly once (one TERM, one signal 9, at most STOP_OVERHEAD_SECONDS):
+        # on a limit, on a signal during the wait, on a signal while the group is
+        # being ended, and on a normal return. A signal is only noted by the
+        # handler (it returns); the status is then the one for that signal. The
+        # noting handler stays installed while the group is ended, and the
+        # handlers from before are back afterwards.
+        handled = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        for path_kind in ("timeout", "signal", "signal-while-ending", "normal-zero", "normal-nonzero"):
             with self.subTest(path=path_kind):
                 times = [0.0]
                 sig_calls: list[int] = []
-                sig_handlers_during_stop: list[object] = []
+                handlers_during_stop: list[object] = []
 
                 class StubProc:
                     pid = 123456789
@@ -1782,29 +1788,26 @@ class CliSmokeTests(unittest.TestCase):
                         return 0
 
                     def wait(self, timeout: float | None = None) -> int:
-                        if path_kind == "timeout":
-                            raise subprocess.TimeoutExpired("child", timeout or 0.0)
-                        if path_kind == "signal":
-                            handler = signal.getsignal(signal.SIGTERM)
-                            assert callable(handler)
-                            handler(int(signal.SIGTERM), None)
-                            raise AssertionError("signal handler should have raised")
-                        return 0 if path_kind == "normal-zero" else 22
+                        if path_kind in ("timeout", "signal"):
+                            assert timeout is not None
+                            if path_kind == "signal":
+                                handler = signal.getsignal(signal.SIGTERM)
+                                assert callable(handler)
+                                assert handler(int(signal.SIGTERM), None) is None
+                            times[0] += timeout
+                            raise subprocess.TimeoutExpired("child", timeout)
+                        return 22 if path_kind == "normal-nonzero" else 0
 
                 def fake_signal_group(pid: int, sig: int) -> None:
                     self.assertEqual(pid, 123456789)
                     sig_calls.append(int(sig))
-                    sig_handlers_during_stop.append(
-                        (
-                            signal.getsignal(signal.SIGTERM),
-                            signal.getsignal(signal.SIGINT),
-                            signal.getsignal(signal.SIGHUP),
-                        )
-                    )
+                    handler = signal.getsignal(signal.SIGTERM)
+                    handlers_during_stop.append(handler)
+                    if path_kind == "signal-while-ending" and len(sig_calls) == 1:
+                        assert callable(handler)
+                        assert handler(int(signal.SIGHUP), None) is None
 
-                old_term = signal.getsignal(signal.SIGTERM)
-                old_int = signal.getsignal(signal.SIGINT)
-                old_hup = signal.getsignal(signal.SIGHUP)
+                old = [signal.getsignal(sig) for sig in handled]
                 with (
                     mock.patch.object(cl.subprocess, "Popen", return_value=StubProc()),
                     mock.patch.object(cl, "_group_alive", return_value=True),
@@ -1817,19 +1820,132 @@ class CliSmokeTests(unittest.TestCase):
                 expected_rc = {
                     "timeout": 124,
                     "signal": 128 + int(signal.SIGTERM),
+                    "signal-while-ending": 128 + int(signal.SIGHUP),
                     "normal-zero": 0,
                     "normal-nonzero": 22,
                 }[path_kind]
+                waited = {"timeout": 1.0, "signal": cl._POLL_SECONDS}.get(path_kind, 0.0)
                 self.assertEqual(rc, expected_rc)
                 self.assertEqual(sig_calls, [int(signal.SIGTERM), 9])
-                self.assertAlmostEqual(times[0], cl.STOP_OVERHEAD_SECONDS, places=6)
+                self.assertAlmostEqual(times[0], waited + cl.STOP_OVERHEAD_SECONDS, places=6)
+                self.assertEqual(len(handlers_during_stop), 2)
+                for handler in handlers_during_stop:
+                    self.assertTrue(callable(handler))
+                    self.assertNotIn(handler, old)
+                self.assertEqual([signal.getsignal(sig) for sig in handled], old)
+
+    def test_signal_while_a_command_is_being_started_still_ends_its_group(self) -> None:
+        # A handled signal that arrives when the child already exists and the
+        # caller has not yet recorded it is only noted. The real child's group is
+        # then ended, once, and the status is the one for that signal. For each
+        # handled signal and for both callers of the one supervising function.
+        real_popen = subprocess.Popen
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            for caller in ("run_bounded", "gh_api_bytes"):
+                with self.subTest(signal=int(signum), caller=caller):
+                    started: list[subprocess.Popen[bytes]] = []
+                    ending_calls: list[int] = []
+                    real_stop = cl._stop_process_group
+
+                    def popen_then_signal(_command: list[str], **kwargs: object) -> object:
+                        proc = real_popen(["sleep", "60"], **kwargs)  # type: ignore[call-overload]
+                        started.append(proc)
+                        os.kill(os.getpid(), signum)
+                        for _ in range(2000):
+                            pass  # let the interpreter run the handler before this returns
+                        return proc
+
+                    def counting_stop(proc: object, pgid: int, **kwargs: object) -> None:
+                        ending_calls.append(pgid)
+                        real_stop(proc, pgid, **kwargs)  # type: ignore[arg-type]
+
+                    reached_test_handler: list[int] = []
+                    previous = signal.signal(signum, lambda *_args: reached_test_handler.append(1))
+                    try:
+                        with (
+                            mock.patch.object(cl.subprocess, "Popen", side_effect=popen_then_signal),
+                            mock.patch.object(cl, "_stop_process_group", side_effect=counting_stop),
+                        ):
+                            if caller == "run_bounded":
+                                rc = cl._run_bounded(30.0, ["stand-in"], suppress_output=True)
+                                self.assertEqual(rc, 128 + int(signum))
+                            else:
+                                with self.assertRaises(SystemExit) as raised:
+                                    cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=30.0)
+                                self.assertEqual(raised.exception.code, 128 + int(signum))
+                        installed_after = signal.getsignal(signum)
+                    finally:
+                        signal.signal(signum, previous)
+
+                    # The supervising call noted the signal; the handler that was
+                    # installed before it never saw it, and it is back in place.
+                    self.assertEqual(reached_test_handler, [])
+                    self.assertTrue(callable(installed_after))
+                    self.assertEqual(len(started), 1)
+                    child = started[0]
+                    self.assertEqual(ending_calls, [child.pid])
+                    self.assertIsNotNone(child.poll())
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(child.pid, 0)
+
+    def test_signal_during_a_start_that_fails_is_reported_and_not_lost(self) -> None:
+        # The command cannot be started and a signal arrives meanwhile: the signal
+        # wins over the failed start, for both callers.
+        def fail_after_signal(_command: list[str], **_kwargs: object) -> object:
+            os.kill(os.getpid(), signal.SIGTERM)
+            for _ in range(2000):
+                pass
+            raise FileNotFoundError("no such program")
+
+        reached_test_handler: list[int] = []
+        previous = signal.signal(signal.SIGTERM, lambda *_args: reached_test_handler.append(1))
+        try:
+            with mock.patch.object(cl.subprocess, "Popen", side_effect=fail_after_signal):
                 self.assertEqual(
-                    sig_handlers_during_stop,
-                    [(signal.SIG_IGN, signal.SIG_IGN, signal.SIG_IGN)] * 2,
+                    cl._run_bounded(5.0, ["missing"], suppress_output=True),
+                    128 + int(signal.SIGTERM),
                 )
-                self.assertEqual(signal.getsignal(signal.SIGTERM), old_term)
-                self.assertEqual(signal.getsignal(signal.SIGINT), old_int)
-                self.assertEqual(signal.getsignal(signal.SIGHUP), old_hup)
+                with self.assertRaises(SystemExit) as raised:
+                    cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=5.0)
+                self.assertEqual(raised.exception.code, 128 + int(signal.SIGTERM))
+            # Without a signal a failed start is still 127 and a retried API error.
+            with mock.patch.object(cl.subprocess, "Popen", side_effect=FileNotFoundError("no such program")):
+                self.assertEqual(cl._run_bounded(5.0, ["missing"], suppress_output=True), 127)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(reached_test_handler, [])
+
+    def test_real_signal_during_the_wait_ends_the_real_group_promptly(self) -> None:
+        # A real signal while a real command is being waited for: the command's
+        # group is gone, the status is the signal's, and it does not wait for the
+        # limit.
+        real_popen = subprocess.Popen
+        started: list[subprocess.Popen[bytes]] = []
+
+        def recording_popen(command: list[str], **kwargs: object) -> object:
+            proc = real_popen(command, **kwargs)  # type: ignore[call-overload]
+            started.append(proc)
+            return proc
+
+        reached_test_handler: list[int] = []
+        previous = signal.signal(signal.SIGTERM, lambda *_args: reached_test_handler.append(1))
+        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
+        try:
+            with mock.patch.object(cl.subprocess, "Popen", side_effect=recording_popen):
+                begun = time.monotonic()
+                timer.start()
+                rc = cl._run_bounded(30.0, ["sleep", "60"], suppress_output=True)
+                elapsed = time.monotonic() - begun
+        finally:
+            timer.cancel()
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(rc, 128 + int(signal.SIGTERM))
+        self.assertLess(elapsed, 10.0)
+        self.assertEqual(reached_test_handler, [])
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].poll())
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(started[0].pid, 0)
 
     def test_gh_api_bytes_stops_observable_group_once_on_timeout_oversized_and_normal_return(self) -> None:
         # F2: _gh_api_bytes also ends a still-observable process group exactly once

@@ -1357,6 +1357,7 @@ class StageTests(StepHarness):
         self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
         leftover_temps = list((site / "gcp").glob(".custody-accepted*"))
         self.assertEqual(leftover_temps, [])
+        self.assertFalse(os.path.lexists(site / "gcp/.custody-stage"))
         self.assertEqual(self._site_snapshot(site), before_snap)
         self.assertEqual(self.main_sha(), before_main, "refs/heads/main must never change")
 
@@ -1722,8 +1723,8 @@ class StageTests(StepHarness):
         self.assertFalse(dst_b.exists())
         self.assertEqual(self._site_snapshot(site), before_non_custody)
 
-        # 5. Copy-then-hash-then-rename: corrupting the temporary copy beside the
-        #    destination (while leaving out_dir intact) causes check-stage-marker to
+        # 5. Copy-then-hash-then-rename: corrupting the copy in the private staging
+        #    directory (while leaving out_dir intact) causes check-stage-marker to
         #    reject the copies, remove them, and install nothing.
         seed_site("lone list")
         self.write_custody_branch(good_l, good_b)
@@ -1738,7 +1739,7 @@ class StageTests(StepHarness):
                 import pathlib, subprocess, sys
                 subprocess.check_call([{real_cp!r}, *sys.argv[1:]])
                 dst = sys.argv[-1]
-                if ".custody-accepted.json.stage." in dst:
+                if "/.custody-stage/" in dst:
                     p = pathlib.Path(dst)
                     p.write_bytes(p.read_bytes() + b"\\n")
                 """
@@ -1754,7 +1755,233 @@ class StageTests(StepHarness):
         self.assertFalse(dst_l.exists())
         self.assertFalse(dst_b.exists())
         self.assertEqual(list((site / "gcp").glob(".custody-accepted*")), [])
+        self.assertFalse(os.path.lexists(site / "gcp/.custody-stage"))
         self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+    def _workflow_step_script(self, step_name: str) -> str:
+        # The `run: |` block of one step of publish-trust-page.yml, taken from the
+        # workflow file itself so that the test runs what the workflow runs.
+        lines = (TOOLS_DIR.parent / ".github/workflows/publish-trust-page.yml").read_text(encoding="utf-8").splitlines()
+        start = lines.index(f"      - name: {step_name}")
+        self.assertEqual(lines[start + 1], "        run: |")
+        block: list[str] = []
+        for line in lines[start + 2 :]:
+            if line.strip() and not line.startswith("          "):
+                break
+            block.append(line[10:])
+        script = "\n".join(block).strip() + "\n"
+        self.assertIn("custody-stage", script)
+        return script
+
+    def test_stage_works_in_one_private_directory_and_touches_nothing_it_did_not_create(self) -> None:
+        # The sixth review's first case, and its relatives. Names beside the
+        # destinations that a commit can put on main are ordinary files: stage
+        # neither writes into them nor changes their mode. Whatever is at the
+        # private directory's own name is removed first; if it cannot be removed,
+        # nothing is staged and it is left as it was.
+        now = int(time.time())
+        good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
+        site = self.checkout / "trust-page"
+        gcp = site / "gcp"
+        gcp.mkdir(parents=True, exist_ok=True)
+        dst_l = gcp / "custody-accepted.json"
+        dst_b = gcp / "custody-accepted.json.bundle"
+        private = gcp / ".custody-stage"
+
+        def fresh_candidate() -> None:
+            self.write_custody_branch(good_l, good_b)
+            self.serve_pair("trust.trustedrouter.com", None, None)
+
+        def clear() -> None:
+            for path in (dst_l, dst_b):
+                if os.path.lexists(path):
+                    path.unlink()
+            if private.is_symlink() or private.is_file():
+                private.unlink()
+            elif private.is_dir():
+                shutil.rmtree(private)
+
+        # A directory at each of the old temporary names for many process ids, and
+        # many files matching the old patterns: untouched, and the pair is staged.
+        planted_dirs = []
+        for pid in range(1, 400):
+            planted = gcp / f".custody-accepted.json.stage.{pid}"
+            planted.mkdir()
+            (planted / "innocent.txt").write_bytes(b"ordinary content\n")
+            planted_dirs.append(planted)
+        for index in range(300):
+            (gcp / f".custody-accepted.json.bundle.stage.x{index}").write_bytes(b"ordinary\n")
+        fresh_candidate()
+        res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("stage: staged branch custody list", res.stdout)
+        self.assertEqual(dst_l.read_bytes(), good_l)
+        self.assertEqual(dst_b.read_bytes(), good_b)
+        self.assertFalse(os.path.lexists(private))
+        for planted in planted_dirs:
+            self.assertEqual(planted.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(sorted(child.name for child in planted.iterdir()), ["innocent.txt"])
+        self.assertEqual(len(list(gcp.glob(".custody-accepted.json.bundle.stage.x*"))), 300)
+        for planted in planted_dirs:
+            shutil.rmtree(planted)
+        for leftover in gcp.glob(".custody-accepted.json.bundle.stage.x*"):
+            leftover.unlink()
+
+        # Something at the private directory's own name: removed first, then staged.
+        for kind in ("file", "directory with content", "link to a file", "dangling link"):
+            with self.subTest(at_private_directory=kind):
+                clear()
+                outside = self.root / "outside-target.txt"
+                outside.write_bytes(b"outside stays\n")
+                if kind == "file":
+                    private.write_bytes(b"main put a file here\n")
+                elif kind == "directory with content":
+                    (private / "deep").mkdir(parents=True)
+                    (private / "deep/custody-accepted.json").write_bytes(b"main bytes\n")
+                elif kind == "link to a file":
+                    private.symlink_to(outside)
+                else:
+                    private.symlink_to(self.root / "does-not-exist")
+                fresh_candidate()
+                res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("stage: staged branch custody list", res.stdout)
+                self.assertEqual(dst_l.read_bytes(), good_l)
+                self.assertEqual(dst_b.read_bytes(), good_b)
+                self.assertFalse(os.path.lexists(private))
+                self.assertEqual(outside.read_bytes(), b"outside stays\n")
+
+        # The private directory's name is taken and cannot be cleared (the removal is
+        # made to skip it): mkdir fails, nothing is staged, and what was there keeps
+        # its content and its mode.
+        clear()
+        (private / "kept").mkdir(parents=True)
+        (private / "kept/file.txt").write_bytes(b"not ours\n")
+        before_mode = private.stat().st_mode & 0o777
+        real_rm = shutil.which("rm")
+        assert real_rm is not None
+        rm_double = self.bin_dir / "rm"
+        rm_double.write_text(
+            "\n".join(
+                [
+                    f"#!{sys.executable} -S",
+                    "import subprocess, sys",
+                    'args = [arg for arg in sys.argv[1:] if not arg.endswith("/.custody-stage")]',
+                    'if any(not arg.startswith("-") for arg in args):',
+                    f"    sys.exit(subprocess.call([{real_rm!r}, *args]))",
+                    "sys.exit(0)",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rm_double.chmod(0o755)
+        fresh_candidate()
+        try:
+            res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+        finally:
+            rm_double.unlink(missing_ok=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("nothing staged (private staging directory could not be created)", res.stdout)
+        self.assertFalse(os.path.lexists(dst_l))
+        self.assertFalse(os.path.lexists(dst_b))
+        self.assertEqual(private.stat().st_mode & 0o777, before_mode)
+        self.assertEqual((private / "kept/file.txt").read_bytes(), b"not ours\n")
+        self.assertEqual(sorted(child.name for child in private.iterdir()), ["kept"])
+        clear()
+
+    def test_stage_ended_by_force_at_each_step_then_mandatory_step_leaves_pair_or_nothing(self) -> None:
+        # Stage is ended with signal 9 after each of its own steps. Whatever it
+        # leaves, the workflow's mandatory step after staging (run here from the
+        # workflow file) leaves both files of the verified pair or neither custody
+        # path, and no private directory.
+        now = int(time.time())
+        good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
+        site = self.checkout / "trust-page"
+        gcp = site / "gcp"
+        gcp.mkdir(parents=True, exist_ok=True)
+        dst_l = gcp / "custody-accepted.json"
+        dst_b = gcp / "custody-accepted.json.bundle"
+        private = gcp / ".custody-stage"
+        pre_script = self._workflow_step_script("Clear custody paths before staging")
+        post_script = self._workflow_step_script("Verify custody staging output")
+        before_main = self.main_sha()
+
+        # name: (the tool whose stand-in ends the caller, before or after doing its
+        # own work, the end of the last argument that marks the step)
+        stop_points = {
+            "after mkdir": ("chmod", "before", "/.custody-stage"),
+            "after the first copy": ("cp", "after", "/.custody-stage/custody-accepted.json"),
+            "after the second copy": ("cp", "after", "/.custody-stage/custody-accepted.json.bundle"),
+            "after the hash check": ("mv", "before", "/gcp/custody-accepted.json"),
+            "after the first rename": ("mv", "after", "/gcp/custody-accepted.json"),
+            "after the second rename": ("mv", "after", "/gcp/custody-accepted.json.bundle"),
+        }
+
+        for name, (tool, when, suffix) in stop_points.items():
+            with self.subTest(stop=name):
+                for path in (dst_l, dst_b):
+                    if os.path.lexists(path):
+                        path.unlink()
+                if os.path.lexists(private):
+                    shutil.rmtree(private)
+                self.write_custody_branch(good_l, good_b)
+                self.serve_pair("trust.trustedrouter.com", None, None)
+                real_tool = shutil.which(tool)
+                assert real_tool is not None
+                double = self.bin_dir / tool
+                double.write_text(
+                    "\n".join(
+                        [
+                            f"#!{sys.executable} -S",
+                            "import os, subprocess, sys",
+                            f"hit = sys.argv[-1].endswith({suffix!r})",
+                            f"if hit and {when!r} == 'before':",
+                            "    os.kill(os.getppid(), 9)",
+                            "    sys.exit(0)",
+                            f"rc = subprocess.call([{real_tool!r}, *sys.argv[1:]])",
+                            f"if hit and {when!r} == 'after':",
+                            "    os.kill(os.getppid(), 9)",
+                            "sys.exit(rc)",
+                            "",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                double.chmod(0o755)
+                try:
+                    r_pre = subprocess.run(
+                        ["bash", "-c", pre_script], cwd=self.checkout, capture_output=True, text=True, timeout=15, check=False
+                    )
+                    self.assertEqual(r_pre.returncode, 0, r_pre.stdout + r_pre.stderr)
+                    stage = subprocess.run(
+                        ["bash", "tools/custody-list-step.sh", "stage", "trust-page", "https://trust.trustedrouter.com"],
+                        cwd=self.checkout,
+                        env=self.make_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                finally:
+                    double.unlink(missing_ok=True)
+                self.assertEqual(stage.returncode, -9, stage.stdout + stage.stderr)
+                # Stage was ended where the test meant it to be: the private
+                # directory is still there, since only its last step removes it.
+                self.assertTrue(private.is_dir(), name)
+
+                r_post = subprocess.run(
+                    ["bash", "-c", post_script], cwd=self.checkout, capture_output=True, text=True, timeout=15, check=False
+                )
+                self.assertEqual(r_post.returncode, 0, r_post.stdout + r_post.stderr)
+                self.assertFalse(os.path.lexists(private))
+                if name == "after the second rename":
+                    self.assertEqual(dst_l.read_bytes(), good_l)
+                    self.assertEqual(dst_b.read_bytes(), good_b)
+                else:
+                    self.assertFalse(os.path.lexists(dst_l))
+                    self.assertFalse(os.path.lexists(dst_b))
+        self.assertEqual(self.main_sha(), before_main, "refs/heads/main must never change")
 
     def test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file(self) -> None:
         # Reproduce the full Pages boundary (mandatory checkers + stage): a lone

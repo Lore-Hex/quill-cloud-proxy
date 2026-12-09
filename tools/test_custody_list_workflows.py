@@ -356,6 +356,23 @@ class PublisherIntegrationTests(unittest.TestCase):
                         cmd_word = tokens[0].rstrip(";")
                         self.assertIn(cmd_word, allowed_cmds, f"{label} step uses disallowed command {cmd_word!r} in {line!r}")
 
+        # Neither mandatory step uses a pattern, and every path in them is one of
+        # three literals: the two custody files and the private staging directory.
+        # So nothing a commit puts on main under other names can stand in the way
+        # of these steps, however many such names there are.
+        literal_paths = {
+            "trust-page/gcp/custody-accepted.json",
+            "trust-page/gcp/custody-accepted.json.bundle",
+            "trust-page/gcp/.custody-stage",
+        }
+        for label, step in (("pre", pre_step), ("post", post_step)):
+            run_script = str(step.get("run", ""))
+            for pattern_char in ("*", "?", "["):
+                self.assertNotIn(pattern_char, run_script, f"{label} step uses a pattern character {pattern_char!r}")
+            paths = {token.rstrip(";") for token in run_script.split() if token.startswith("trust-page")}
+            self.assertEqual(paths, literal_paths, f"{label} step names other paths")
+            self.assertNotIn("$", run_script, f"{label} step expands a variable")
+
         # No other step (including live checks) mentions custody.
         for i, step in enumerate(steps):
             if i in (verify_idx + 1, verify_idx + 2, verify_idx + 3):
@@ -399,6 +416,7 @@ class PublisherIntegrationTests(unittest.TestCase):
                     check=False,
                 )
 
+            private_name = ".custody-stage"
             initial_shapes = (
                 "nothing",
                 "lone list",
@@ -409,26 +427,33 @@ class PublisherIntegrationTests(unittest.TestCase):
                 "dangling link at list",
                 "dangling link at bundle",
                 "link to outside file",
+                "file at private directory",
+                "directory with content at private directory",
+                "link at private directory",
+                "dangling link at private directory",
             )
             stage_outcomes = (
                 "ended at once (nothing)",
-                "one destination and one temp",
+                "ended after mkdir (empty private directory)",
+                "ended before the renames (both copies in the private directory)",
+                "ended between the renames (list in place, bundle in the private directory)",
+                "ended before the directory was removed (both in place, empty private directory)",
                 "both verified destinations",
-                "both verified destinations plus temp",
-                "only temp files",
                 "regular list and symlink bundle",
             )
 
             for shape in initial_shapes:
                 for outcome in stage_outcomes:
                     with self.subTest(initial=shape, stage_outcome=outcome):
-                        work = root / f"case-{shape.replace(' ', '_')}-{outcome.replace(' ', '_').replace('(', '').replace(')', '')}"
+                        case = f"{initial_shapes.index(shape)}-{stage_outcomes.index(outcome)}"
+                        work = root / f"case-{case}"
                         gcp = work / "trust-page/gcp"
                         gcp.mkdir(parents=True)
                         keep_file = gcp / "stage-d-accepted.json"
                         keep_file.write_bytes(b'{"keep":true}\n')
                         dst_l = gcp / "custody-accepted.json"
                         dst_b = gcp / "custody-accepted.json.bundle"
+                        private = gcp / private_name
 
                         if shape == "lone list":
                             dst_l.write_bytes(b"main lone list\n")
@@ -449,41 +474,61 @@ class PublisherIntegrationTests(unittest.TestCase):
                             dst_b.symlink_to(root / "does-not-exist")
                         elif shape == "link to outside file":
                             dst_l.symlink_to(outside_target)
+                        elif shape == "file at private directory":
+                            private.write_bytes(b"main put a file here\n")
+                        elif shape == "directory with content at private directory":
+                            (private / "deep/er").mkdir(parents=True)
+                            (private / "deep/er/custody-accepted.json").write_bytes(b"main bytes\n")
+                            (private / "custody-accepted.json.bundle").write_bytes(b"main bytes\n")
+                        elif shape == "link at private directory":
+                            private.symlink_to(outside_target)
+                        elif shape == "dangling link at private directory":
+                            private.symlink_to(root / "does-not-exist")
 
-                        # 1. Mandatory pre-step removes every pre-existing shape.
+                        # 1. The mandatory step before staging removes whatever is at the three paths.
                         r_pre = run_wf_shell(pre_run, work)
                         self.assertEqual(r_pre.returncode, 0, r_pre.stdout + r_pre.stderr)
                         self.assertFalse(os.path.lexists(dst_l))
                         self.assertFalse(os.path.lexists(dst_b))
+                        self.assertFalse(os.path.lexists(private))
                         self.assertEqual(outside_target.read_bytes(), b"outside target must stay intact\n")
 
-                        # 2. Simulate the optional staging step.
-                        if outcome == "ended at once (nothing)":
-                            pass
-                        elif outcome == "one destination and one temp":
+                        # 2. What the optional step can leave behind when it is ended at each point.
+                        def make_private() -> None:
+                            private.mkdir(mode=0o700)
+
+                        if outcome == "ended after mkdir (empty private directory)":
+                            make_private()
+                        elif outcome == "ended before the renames (both copies in the private directory)":
+                            make_private()
+                            (private / "custody-accepted.json").write_bytes(verified_list)
+                            (private / "custody-accepted.json.bundle").write_bytes(verified_bundle)
+                        elif outcome == "ended between the renames (list in place, bundle in the private directory)":
+                            make_private()
                             dst_l.write_bytes(verified_list)
-                            (gcp / ".custody-accepted.json.bundle.stage.4242").write_bytes(verified_bundle)
+                            (private / "custody-accepted.json.bundle").write_bytes(verified_bundle)
+                        elif outcome == "ended before the directory was removed (both in place, empty private directory)":
+                            make_private()
+                            dst_l.write_bytes(verified_list)
+                            dst_b.write_bytes(verified_bundle)
                         elif outcome == "both verified destinations":
                             dst_l.write_bytes(verified_list)
                             dst_b.write_bytes(verified_bundle)
-                        elif outcome == "both verified destinations plus temp":
-                            dst_l.write_bytes(verified_list)
-                            dst_b.write_bytes(verified_bundle)
-                            (gcp / ".custody-accepted.json.stage.4242").write_bytes(b"leftover")
-                        elif outcome == "only temp files":
-                            (gcp / ".custody-accepted.json.stage.4242").write_bytes(verified_list)
-                            (gcp / ".custody-accepted.json.bundle.stage.4242").write_bytes(verified_bundle)
                         elif outcome == "regular list and symlink bundle":
                             dst_l.write_bytes(verified_list)
                             dst_b.symlink_to(outside_target)
 
-                        # 3. Mandatory post-step leaves either both verified regular files or neither, and no temp files.
+                        # 3. The mandatory step after staging: no private directory, and both
+                        #    files of the verified pair or neither.
                         r_post = run_wf_shell(post_run, work)
                         self.assertEqual(r_post.returncode, 0, r_post.stdout + r_post.stderr)
-                        self.assertEqual(list(gcp.glob(".custody-accepted*")), [])
+                        self.assertFalse(os.path.lexists(private))
                         self.assertEqual(keep_file.read_bytes(), b'{"keep":true}\n')
                         self.assertEqual(outside_target.read_bytes(), b"outside target must stay intact\n")
-                        if outcome in ("both verified destinations", "both verified destinations plus temp"):
+                        if outcome in (
+                            "both verified destinations",
+                            "ended before the directory was removed (both in place, empty private directory)",
+                        ):
                             self.assertTrue(dst_l.is_file() and not dst_l.is_symlink())
                             self.assertTrue(dst_b.is_file() and not dst_b.is_symlink())
                             self.assertEqual(dst_l.read_bytes(), verified_list)
@@ -491,9 +536,43 @@ class PublisherIntegrationTests(unittest.TestCase):
                         else:
                             self.assertFalse(os.path.lexists(dst_l))
                             self.assertFalse(os.path.lexists(dst_b))
+                        self.assertEqual(
+                            sorted(path.name for path in gcp.iterdir()),
+                            sorted(
+                                ["stage-d-accepted.json"]
+                                + (
+                                    ["custody-accepted.json", "custody-accepted.json.bundle"]
+                                    if os.path.lexists(dst_l)
+                                    else []
+                                )
+                            ),
+                        )
 
-            # Reviewer edge case 1: non-writable parent directory (0555) with unchecked main file ->
-            # mandatory pre-step fails so the job stops and nothing is published.
+            # The sixth review's two cases. Names that main can multiply are ordinary
+            # files of the tree now: a directory at one of the old temporary names, and
+            # 12,000 files matching the old patterns. Both mandatory steps succeed and
+            # leave them alone.
+            planted_work = root / "planted-names"
+            planted_gcp = planted_work / "trust-page/gcp"
+            planted_gcp.mkdir(parents=True)
+            planted_dir = planted_gcp / ".custody-accepted.json.stage.4242"
+            planted_dir.mkdir()
+            (planted_dir / "innocent.txt").write_bytes(b"ordinary content\n")
+            for index in range(12_000):
+                name = f".custody-accepted.json.bundle.stage.{index:05d}-" + "x" * 200
+                (planted_gcp / name).write_bytes(b"")
+            (planted_gcp / "custody-accepted.json").write_bytes(b"unchecked main bytes\n")
+            r_planted_pre = run_wf_shell(pre_run, planted_work)
+            self.assertEqual(r_planted_pre.returncode, 0, r_planted_pre.stdout + r_planted_pre.stderr)
+            r_planted_post = run_wf_shell(post_run, planted_work)
+            self.assertEqual(r_planted_post.returncode, 0, r_planted_post.stdout + r_planted_post.stderr)
+            self.assertFalse(os.path.lexists(planted_gcp / "custody-accepted.json"))
+            self.assertEqual((planted_dir / "innocent.txt").read_bytes(), b"ordinary content\n")
+            self.assertEqual(len(list(planted_gcp.iterdir())), 12_001)
+
+            # A parent directory without write permission (0555) with an unchecked file
+            # from main: the mandatory step before staging fails, so the job stops and
+            # nothing is published.
             ro_work = root / "readonly-parent"
             ro_gcp = ro_work / "trust-page/gcp"
             ro_gcp.mkdir(parents=True)
@@ -506,9 +585,9 @@ class PublisherIntegrationTests(unittest.TestCase):
                 ro_gcp.chmod(0o755)
             self.assertNotEqual(r_ro.returncode, 0, "non-writable custody parent must fail mandatory pre-step")
 
-            # Reviewer edge case 2: staging caller ended with signal 9 before its own removal ->
-            # mandatory pre-step already removed main's bytes and mandatory post-step ensures
-            # neither path nor any temp file remains in the uploaded tree.
+            # The staging caller ended with signal 9 before its own removal: the
+            # mandatory step before it has already removed main's bytes, and the one
+            # after it leaves neither custody path nor the private directory.
             stop_work = root / "early-stop"
             stop_gcp = stop_work / "trust-page/gcp"
             stop_gcp.mkdir(parents=True)
@@ -544,7 +623,7 @@ class PublisherIntegrationTests(unittest.TestCase):
             self.assertEqual(r_post2.returncode, 0, r_post2.stdout + r_post2.stderr)
             self.assertFalse(os.path.lexists(stop_lone))
             self.assertFalse(os.path.lexists(stop_gcp / "custody-accepted.json.bundle"))
-            self.assertEqual(list(stop_gcp.glob(".custody-accepted*")), [])
+            self.assertFalse(os.path.lexists(stop_gcp / private_name))
 
     def test_publish_trust_s3_yml_does_not_mention_custody(self) -> None:
         self.assertNotIn("custody", (WORKFLOWS / "publish-trust-s3.yml").read_text(encoding="utf-8").lower())

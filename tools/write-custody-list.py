@@ -44,6 +44,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Iterable
 import zipfile
@@ -949,12 +950,8 @@ def check_stage_marker(
     return marker
 
 
-class _StopSignal(BaseException):
-    """Raised by a signal handler so cleanup runs outside signal-handler context."""
-
-    def __init__(self, signum: int) -> None:
-        super().__init__(signum)
-        self.signum = signum
+_HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+_POLL_SECONDS = 0.05
 
 
 def _group_alive(pgid: int) -> bool:
@@ -1037,6 +1034,92 @@ def _copy_file_snapshot(path: Path, dst: Any) -> None:
     dst.flush()
 
 
+def _supervise(
+    command: list[str],
+    *,
+    stdout: Any,
+    stderr: Any,
+    limit: float,
+    too_big: Callable[[], bool] | None = None,
+) -> tuple[str, int]:
+    """Start `command` in its own process group, wait for it, end the group once.
+
+    This is the one place that starts a child process for a bounded command and
+    the one place that ends its process group. It returns what happened:
+    `("exit", return code)`; `("limit", 0)` when `limit` seconds passed;
+    `("oversized", 0)` when `too_big()` said so; or `("signal", number)` when
+    TERM, INT or HUP arrived at any time during the call. A signal wins over
+    the other outcomes. `OSError` is raised when the command cannot be started
+    and no such signal arrived.
+
+    While the call lasts, TERM, INT and HUP are only noted. Nothing is raised
+    from a signal handler, so there is no moment (while the child is being
+    started, while it is waited for, or while its group is being ended) at
+    which a signal takes control away before the group has been ended. The
+    wait looks at the note every 50 milliseconds. On every way out of this
+    function after a child exists, its group is ended exactly once (TERM, then
+    signal 9 after `STOP_GRACE_SECONDS`, then up to `STOP_SETTLE_SECONDS` for
+    it to disappear), and the handlers that were installed before are put
+    back.
+
+    These limits end commands that stay in their process group while this
+    supervising process lives; a program that leaves its group, or a
+    supervisor ended from outside by a signal it cannot handle, is not
+    covered. The tools involved (`git`, `curl`, `openssl`, `cosign`, `gh`,
+    `aws`) are trusted programs and the limits exist to bound a hang, not to
+    contain untrusted code.
+    """
+    noted: list[int] = []
+
+    def _note(signum: int, _frame: object) -> None:
+        noted.append(signum)
+
+    # Signal handlers can only be set from the main thread, and only the main
+    # thread receives signals; elsewhere there is nothing to note.
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    previous: list[Any] = []
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        if in_main_thread:
+            for sig in _HANDLED_SIGNALS:
+                previous.append(signal.signal(sig, _note))
+        try:
+            proc = subprocess.Popen(command, stdout=stdout, stderr=stderr, start_new_session=True)
+        except OSError:
+            if noted:
+                return ("signal", noted[0])
+            raise
+        outcome: tuple[str, int] | None = None
+        try:
+            deadline = time.monotonic() + limit
+            while not noted:
+                if too_big is not None and too_big():
+                    outcome = ("oversized", 0)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    outcome = ("limit", 0)
+                    break
+                try:
+                    outcome = ("exit", proc.wait(timeout=min(_POLL_SECONDS, remaining)))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            _stop_process_group(proc, proc.pid)
+        if noted:
+            return ("signal", noted[0])
+        if outcome is None:
+            raise RuntimeError("supervised command ended without an outcome")
+        if outcome[0] == "exit" and too_big is not None and too_big():
+            # Look once more now that nothing of the group can write any longer.
+            return ("oversized", 0)
+        return outcome
+    finally:
+        for sig, old in zip(_HANDLED_SIGNALS, previous):
+            signal.signal(sig, old)
+
+
 def _gh_api_bytes(
     endpoint: str,
     *,
@@ -1044,7 +1127,12 @@ def _gh_api_bytes(
     retries: int = API_RETRIES,
     cmd_timeout: float = 30.0,
 ) -> bytes:
-    """Call `gh api <endpoint>` with file-backed output, process-group timeout and retries."""
+    """Call `gh api <endpoint>` with file-backed output, a time limit and retries.
+
+    Each try runs through `_supervise`: its process group is ended exactly
+    once, whatever happens. TERM, INT or HUP during a try ends this program
+    with status 128 plus the signal's number once the group has been ended.
+    """
     last_error = "unknown error"
     for attempt in range(1, retries + 1):
         try:
@@ -1053,42 +1141,20 @@ def _gh_api_bytes(
                 out_path = Path(tmp_dir) / "stdout.bin"
                 err_path = Path(tmp_dir) / "stderr.bin"
                 with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
-                    proc = subprocess.Popen(
+                    kind, value = _supervise(
                         ["gh", "api", endpoint],
                         stdout=out_f,
                         stderr=err_f,
-                        start_new_session=True,
+                        limit=cmd_timeout,
+                        too_big=lambda: os.fstat(out_f.fileno()).st_size > max_bytes,
                     )
-                    pgid = proc.pid
-                    try:
-                        deadline = time.monotonic() + cmd_timeout
-                        oversized = False
-                        timed_out = False
-                        while proc.poll() is None:
-                            if os.fstat(out_f.fileno()).st_size > max_bytes:
-                                oversized = True
-                                break
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                timed_out = True
-                                break
-                            try:
-                                proc.wait(timeout=min(0.05, remaining))
-                            except subprocess.TimeoutExpired:
-                                continue
-                        if oversized:
-                            raise ValueError(
-                                f"gh api {endpoint} returned more than {max_bytes} bytes"
-                            )
-                        if timed_out:
-                            raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
-                        returncode = proc.wait()
-                    finally:
-                        _stop_process_group(proc, pgid)
-                    if os.fstat(out_f.fileno()).st_size > max_bytes:
-                        raise ValueError(
-                            f"gh api {endpoint} returned more than {max_bytes} bytes"
-                        )
+                if kind == "signal":
+                    raise SystemExit(128 + value)
+                if kind == "oversized":
+                    raise ValueError(f"gh api {endpoint} returned more than {max_bytes} bytes")
+                if kind == "limit":
+                    raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
+                returncode = value
                 data = _read_limited(out_path, max_bytes, f"gh api {endpoint}")
                 with err_path.open("rb") as err_r:
                     stderr_bytes = err_r.read(4096)
@@ -1126,70 +1192,38 @@ def _run_bounded(
     *,
     suppress_output: bool = False,
 ) -> int:
-    """Run `command` in its own process group with file-backed output and group cleanup.
+    """Run `command` under a time limit with file-backed output.
 
-    Stops any remaining members of the child's process group once per call on
-    every return (normal exit with any status, timeout, or handled signal) and
-    waits for the group to disappear (at most `STOP_OVERHEAD_SECONDS` total).
-    These limits end commands that stay in their process group while this
-    supervising process lives; a program that leaves its group, or a supervisor
-    ended from outside, is not covered. The tools involved (`git`, `curl`,
-    `openssl`, `cosign`, `gh`, `aws`) are trusted programs and the limits exist
-    to bound a hang, not to contain untrusted code.
+    The command runs through `_supervise`, which says what a limit covers and
+    ends the command's process group exactly once on every way out. Returns
+    the command's own status, 124 when the limit was reached, 128 plus the
+    signal's number when TERM, INT or HUP arrived during the call (also while
+    the command was being started), and 127 when it could not be started.
     """
     if not command:
         raise ValueError("run-bounded requires a command")
-
-    def _handle_signal(signum: int, _frame: object) -> None:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, signal.SIG_IGN)
-        raise _StopSignal(signum)
-
-    old_term = signal.signal(signal.SIGTERM, _handle_signal)
-    old_int = signal.signal(signal.SIGINT, _handle_signal)
-    old_hup = signal.signal(signal.SIGHUP, _handle_signal)
-    try:
-        with tempfile.TemporaryDirectory(prefix="custody-run-") as tmp_dir:
-            os.chmod(tmp_dir, 0o700)
-            out_path = Path(tmp_dir) / "stdout.bin"
-            err_path = Path(tmp_dir) / "stderr.bin"
-            proc: subprocess.Popen[bytes] | None = None
-            pgid: int | None = None
+    with tempfile.TemporaryDirectory(prefix="custody-run-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        out_path = Path(tmp_dir) / "stdout.bin"
+        err_path = Path(tmp_dir) / "stderr.bin"
+        with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
             try:
-                with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
-                    try:
-                        proc = subprocess.Popen(
-                            command,
-                            stdout=out_f,
-                            stderr=err_f,
-                            start_new_session=True,
-                        )
-                    except OSError as exc:
-                        if not suppress_output:
-                            print(
-                                f"write-custody-list: could not start {command[0]}: {exc}",
-                                file=sys.stderr,
-                            )
-                        return 127
-                    pgid = proc.pid
-                    rc = proc.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                return 124
-            except _StopSignal as exc:
-                return 128 + exc.signum
-            finally:
-                if proc is not None and pgid is not None:
-                    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                        signal.signal(sig, signal.SIG_IGN)
-                    _stop_process_group(proc, pgid)
-            if not suppress_output:
-                _copy_file_snapshot(out_path, sys.stdout.buffer)
-                _copy_file_snapshot(err_path, sys.stderr.buffer)
-            return rc
-    finally:
-        signal.signal(signal.SIGTERM, old_term)
-        signal.signal(signal.SIGINT, old_int)
-        signal.signal(signal.SIGHUP, old_hup)
+                kind, value = _supervise(command, stdout=out_f, stderr=err_f, limit=timeout_seconds)
+            except OSError as exc:
+                if not suppress_output:
+                    print(
+                        f"write-custody-list: could not start {command[0]}: {exc}",
+                        file=sys.stderr,
+                    )
+                return 127
+        if kind == "signal":
+            return 128 + value
+        if kind == "limit":
+            return 124
+        if not suppress_output:
+            _copy_file_snapshot(out_path, sys.stdout.buffer)
+            _copy_file_snapshot(err_path, sys.stderr.buffer)
+        return value
 
 
 def confirm_publication(
