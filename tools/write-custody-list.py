@@ -102,7 +102,7 @@ STOP_SETTLE_SECONDS = 2.0
 STOP_OVERHEAD_SECONDS = STOP_GRACE_SECONDS + STOP_SETTLE_SECONDS
 CONFIRM_PHASE1_SECONDS = 180.0
 CONFIRM_PHASE1_SLEEP_SECONDS = 20.0
-CONFIRM_PHASE2_SECONDS = 480.0
+CONFIRM_PHASE2_SECONDS = 600.0
 CONFIRM_PHASE2_SLEEP_SECONDS = 30.0
 CONFIRM_CURL_CONNECT_SECONDS = 5
 CONFIRM_CURL_MAX_SECONDS = 15.0
@@ -1369,6 +1369,20 @@ def confirm_publication(
     once (30-second limit; failure fails immediately; never a second start).
     Phase two lasts `phase2_seconds` from the moment the dispatch command
     returns. Unix wall time (`wall_clock`) is used only to check list expiry.
+
+    The mirror publisher is not relied on to follow that publisher run by
+    itself: on the first real run (2026-12-09) the trust page was published
+    and no mirror run was seen to begin, so the second host never had the
+    list. So in phase two, at the first look that finds the expected list
+    verified on the first host and not on another, `publish-trust-s3.yml` is
+    started, once (the same 30-second limit, clipped to the phase's end like
+    every child; failure fails immediately; never a second start). It is not
+    started before the first host serves the list.
+
+    That start does not wait for a trust page publisher run to end, as the
+    mirror publisher's own trigger does; it waits only for the list on the
+    first host. The mirror publisher's own trigger may fire as well. The
+    design text says what follows from both.
     """
     if type(expected_sha256) is not str or SHA256_HEX_RE.fullmatch(expected_sha256) is None:
         raise ValueError("confirm needs the 64-hex SHA-256 of the expected custody list")
@@ -1391,9 +1405,12 @@ def confirm_publication(
         return budget
 
     def _run_with_dir(base_dir: Path) -> tuple[int, int]:
-        def _look(tag: str, phase_end: float) -> tuple[bool, list[str], bool]:
+        def _look(tag: str, phase_end: float) -> tuple[bool, list[str], bool, set[int]]:
             failures: list[str] = []
             phase_exhausted = False
+            # The hosts, by their place in `hosts` counted from 1, on which
+            # this look verified the expected list.
+            good: set[int] = set()
             for index, host in enumerate(hosts, start=1):
                 host_dir = base_dir / f"confirm-{tag}-{index}"
                 host_dir.mkdir(parents=True, exist_ok=True)
@@ -1515,12 +1532,13 @@ def confirm_publication(
                 if rc != 0:
                     failures.append(f"{host}: cosign verification failed (exit {rc})")
                     continue
+                good.add(index)
 
             if not failures:
                 if mono_clock() < phase_end:
-                    return True, [], False
-                return False, ["look completed after phase time limit"], True
-            return False, failures, phase_exhausted
+                    return True, [], False, good
+                return False, ["look completed after phase time limit"], True, good
+            return False, failures, phase_exhausted, good
 
         # Phase 1: lasts `phase1_seconds` from the start of confirm.
         phase1_end = mono_clock() + phase1_seconds
@@ -1534,7 +1552,7 @@ def confirm_publication(
                 sleep_fn(remaining)
                 break
             look += 1
-            ok, failures, exhausted = _look(f"p1-{look}", phase1_end)
+            ok, failures, exhausted, _ = _look(f"p1-{look}", phase1_end)
             if ok:
                 if note_fn is not None:
                     note_fn(f"confirmed {expected_sha256} on both trust hosts (phase 1 look {look})")
@@ -1564,17 +1582,33 @@ def confirm_publication(
         # Phase 2: lasts `phase2_seconds` from the moment the dispatch command returned.
         phase2_end = mono_clock() + phase2_seconds
         look = 0
+        mirror_started = False
         while True:
             remaining = phase2_end - mono_clock()
             if remaining <= 0 or remaining - stop_overhead < 1.0:
                 break
             look += 1
-            ok, failures, exhausted = _look(f"p2-{look}", phase2_end)
+            ok, failures, exhausted, good = _look(f"p2-{look}", phase2_end)
             if ok:
                 if note_fn is not None:
                     note_fn(f"confirmed {expected_sha256} on both trust hosts (phase 2 look {look})")
                 return (2, look)
             last_failures = failures
+            # Start the mirror publisher at most once: when the first host has
+            # the expected list and another host has not. Nothing here relies
+            # on the mirror's own trigger following the run started above.
+            if not mirror_started and 1 in good and len(good) < len(hosts):
+                limit = _child_limit(CONFIRM_DISPATCH_MAX_SECONDS, phase2_end)
+                if limit is not None:
+                    mirror_started = True
+                    if note_fn is not None:
+                        note_fn(
+                            f"expected list {expected_sha256} is served on the first host and not on "
+                            "every host; starting publish-trust-s3.yml"
+                        )
+                    mirror_rc = runner(limit, ["gh", "workflow", "run", "publish-trust-s3.yml", "--ref", "main"])
+                    if mirror_rc != 0:
+                        raise ValueError(f"could not start publish-trust-s3.yml (exit {mirror_rc})")
             remaining = phase2_end - mono_clock()
             if remaining <= 0 or exhausted:
                 break

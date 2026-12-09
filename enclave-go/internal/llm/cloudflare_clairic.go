@@ -143,7 +143,7 @@ func (c *openAICompatibleClient) invokeClairic(ctx context.Context, req *qtypes.
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", "TrustedRouter/1.0")
 	cloudflareGatewayHeaders(request.Header)
-	httpc, err := c.resolveHTTPClient()
+	httpc, err := c.resolveHTTPClient(ctx)
 	if err != nil || httpc == nil {
 		return fmt.Errorf("llm/cloudflare: HTTP client unavailable")
 	}

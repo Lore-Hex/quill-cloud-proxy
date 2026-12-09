@@ -1,6 +1,8 @@
 package main
 
 import (
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
+	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
@@ -12,10 +14,22 @@ import (
 // the invocation counts as an attempt on the provider, and what to note of
 // it.
 //
-// An error the gateway raised itself, marked local or a fault in the
-// request's own input, is not an attempt on the provider and carries no
-// provider status, whatever its text looks like. Every other invocation is
-// counted, since the provider was called.
+// An error the gateway raised itself is not an attempt on the provider and
+// carries no provider status, whatever its text looks like. That is an error
+// marked local, a fault in the request's own input, an adapter.AdapterError
+// (the gateway's own refusals: request translation and validation, and its
+// own features), and an error from an invocation that never asked the network
+// for a connection (connectionAsked false): the adapter refused before
+// anything was sent, for instance a model it does not map or a client it does
+// not have. connectionAsked comes from a upstreamtrace.Watch on the
+// invocation's context. One exception, kept for compatibility, goes by the
+// status alone: an error carrying 400, 413, 415 or 422
+// (batch.AuctionRequestRefusalStatus) is counted whether or not a connection
+// was asked, so the worker reads it as it reads a provider's refusal with
+// that status, as it did before connections were watched. Adapters raise
+// these before sending for a parameter their route does not support. Every other
+// invocation is counted, since the provider was called. An invocation that
+// returned no error is classified the same whatever connectionAsked says.
 //
 // A cancelled invocation was cut short, by the end of the request or by the
 // gateway cancelling it once it needed nothing more, so however it then
@@ -35,9 +49,15 @@ import (
 //
 // The HTTP status the error carried is noted in every counted case: being
 // cut short changes whose failure it was, not what the provider answered.
-func auctionProviderAttempt(err error, outputBytes int, cancelled, writeRefused bool) (bool, trustedrouter.AuctionProviderAttempt) {
-	if err != nil && (upstreamerror.IsLocal(err) || isClientInputError(err)) {
-		return false, trustedrouter.AuctionProviderAttempt{}
+func auctionProviderAttempt(err error, outputBytes int, cancelled, writeRefused, connectionAsked bool) (bool, trustedrouter.AuctionProviderAttempt) {
+	if err != nil {
+		var raised *adapter.AdapterError
+		if upstreamerror.IsLocal(err) || isClientInputError(err) || asAdapterErr(err, &raised) {
+			return false, trustedrouter.AuctionProviderAttempt{}
+		}
+		if !connectionAsked && !adapterRefusedTheRequest(err) {
+			return false, trustedrouter.AuctionProviderAttempt{}
+		}
 	}
 	attempt := trustedrouter.AuctionProviderAttempt{
 		Answered:  outputBytes > 0,
@@ -54,4 +74,16 @@ func auctionProviderAttempt(err error, outputBytes int, cancelled, writeRefused 
 		attempt.Failed = true
 	}
 	return true, attempt
+}
+
+// adapterRefusedTheRequest reports whether err carries a status that the Pool
+// worker reads as a refusal of the request's own content when a provider
+// answers with it. Adapters raise such statuses before sending, for a
+// parameter their route does not support (a reasoning setting, a service
+// tier), in the form of a provider's 400. It goes by the status alone: a
+// refusal with such a status that comes from the grant rather than the
+// request (ScaleDown's unknown task) is read the same, as it was before.
+func adapterRefusedTheRequest(err error) bool {
+	status, ok := upstreamerror.Status(err)
+	return ok && batchapi.AuctionRequestRefusalStatus(status)
 }

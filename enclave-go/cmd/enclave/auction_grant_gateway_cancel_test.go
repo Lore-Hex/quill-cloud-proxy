@@ -14,6 +14,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 )
 
 // auctionLingeringLLM answers in full and then, like an adapter that is
@@ -99,6 +100,8 @@ func (f *auctionSilentLLM) InvokeStreaming(
 	_ ...llm.InvokeOptions,
 ) error {
 	f.calls.Add(1)
+	// It stands for a provider that took the request and sent nothing.
+	upstreamtrace.MarkAsked(ctx)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
