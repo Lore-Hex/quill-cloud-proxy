@@ -194,7 +194,7 @@ func TestCustodyListTUFRefreshRefusesOlderMetadata(t *testing.T) {
 	v := newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithState)
 	initialState := sigstore.TUFStateFromRoot(repo.anchorBytes)
 	v.tufState = initialState
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 
 	// Install version 3 (trusted root without CT logs): bundle no longer verifies.
 	<-v.startRefresh(false)
@@ -329,7 +329,7 @@ func TestCustodyListTUFRefreshKeepsRotatedRoot(t *testing.T) {
 	if stateAfterRotation == nil || stateAfterRotation == initialState {
 		t.Fatal("root rotation refresh did not succeed")
 	}
-	if _, err := verifyCustodyList(clientAfterRotation, gcpBlob(t).document, gcpBlob(t).bundle); err != nil {
+	if _, err := verifyCustodyList(clientAfterRotation, realListBlob(t).document, realListBlob(t).bundle); err != nil {
 		t.Fatalf("client after root rotation did not verify bundle: %v", err)
 	}
 
@@ -353,7 +353,7 @@ func TestCustodyListTUFRefreshKeepsRotatedRoot(t *testing.T) {
 	if verifierTUFState(control) == nil || verifierTUFState(control) == initialState {
 		t.Fatal("control verifier did not accept valid pre-rotation repository")
 	}
-	if _, err := verifyCustodyList(control.current.Load(), gcpBlob(t).document, gcpBlob(t).bundle); err != nil {
+	if _, err := verifyCustodyList(control.current.Load(), realListBlob(t).document, realListBlob(t).bundle); err != nil {
 		t.Fatalf("control verifier failed to verify bundle: %v", err)
 	}
 }
@@ -364,7 +364,7 @@ func TestCustodyListTUFRefreshAllowsUnchangedMetadata(t *testing.T) {
 	v2 := repo.snapshot(t, 2, tinfoilclient.EmbeddedTrustedRoot())
 	installMemoryTUFTransport(t, v2)
 
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	client1, state1, err := sigstore.NewClientWithState(context.Background(), sigstore.TUFStateFromRoot(repo.anchorBytes))
 	if err != nil || client1 == nil || state1 == nil {
 		t.Fatalf("first fetch failed: client=%v state=%v err=%v", client1, state1, err)

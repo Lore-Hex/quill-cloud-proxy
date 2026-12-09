@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,20 +33,26 @@ import (
 	"github.com/tinfoilsh/tinfoil-go/verifier/sigstore"
 )
 
-// The fixtures under testdata/signed-blobs are real signed files copied from
-// this repository's trust-page directory. See testdata/README.md.
+// The fixtures under testdata/signed-blobs are real signed files: the custody
+// list from its branch, the others from this repository's trust-page
+// directory. See testdata/README.md.
 const (
-	// The blob signed by the GCP trust publisher workflow: its SHA-256 and the
-	// integrated time of its transparency log entry.
-	gcpBlobSHA256         = "41e96754ed6e0afa6f1a75116e9521f2a0cb4e9ab82d6a4ee7a3776e16a9b0fd"
-	gcpBlobIntegratedTime = 1796750530
+	// The first custody list, signed by the custody list's own workflow: its
+	// SHA-256 and the integrated time of its transparency log entry.
+	realListSHA256         = "7473120529e311c50d851c4b144e6ccd51bc0c8942c252d4ca667862f3fd495b"
+	realListIntegratedTime = 1796821559
 
 	// The workflow that signed the azure_rollout blob.
 	azureRolloutIdentity = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/rollout-azure-gateway.yml@refs/heads/main"
 
-	// The answer for the GCP blob, byte for byte. The gateway's client test
-	// decodes an answer of the same shape.
-	gcpBlobAnswer = `{"document_sha256":"41e96754ed6e0afa6f1a75116e9521f2a0cb4e9ab82d6a4ee7a3776e16a9b0fd","integrated_time":1796750530,"policy":"custody-list-gcp-v1"}` + "\n"
+	// The workflow that signed the former_signer blob: the GCP trust
+	// publisher, which the check accepted before the custody list had a
+	// signer of its own. It signs other files of main, whatever they hold.
+	formerSignerIdentity = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main"
+
+	// The answer for the custody list, byte for byte. The gateway's client
+	// test decodes an answer of the same shape.
+	realListAnswer = `{"document_sha256":"7473120529e311c50d851c4b144e6ccd51bc0c8942c252d4ca667862f3fd495b","integrated_time":1796821559,"policy":"custody-list-gcp-v1"}` + "\n"
 )
 
 type signedBlob struct {
@@ -66,15 +73,20 @@ func readSignedBlob(t *testing.T, name string) signedBlob {
 	return signedBlob{document: document, bundle: bundle}
 }
 
-// gcpBlob is signed by the workflow the custody list check accepts.
-func gcpBlob(t *testing.T) signedBlob { return readSignedBlob(t, "gcp_signed_blob") }
+// realListBlob is a real custody list, signed by the workflow the custody
+// list check accepts.
+func realListBlob(t *testing.T) signedBlob { return readSignedBlob(t, "custody_list") }
+
+// formerSignerBlob is signed by the workflow the check accepted before this
+// one, in the same bundle format: a sound signature of another signer now.
+func formerSignerBlob(t *testing.T) signedBlob { return readSignedBlob(t, "gcp_signed_blob") }
 
 // azureRolloutBlob is signed by another workflow of this repository, in the
 // same bundle format.
 func azureRolloutBlob(t *testing.T) signedBlob { return readSignedBlob(t, "azure_rollout_signed_blob") }
 
-// gcpLegacyBlob is signed by the accepted workflow, with a bundle in the older
-// format that is not protobuf JSON.
+// gcpLegacyBlob is signed by the former signer's workflow, with a bundle in
+// the older format that is not protobuf JSON.
 func gcpLegacyBlob(t *testing.T) signedBlob { return readSignedBlob(t, "gcp_legacy_bundle_blob") }
 
 // editJSON applies one change to a JSON object and encodes it again.
@@ -152,15 +164,15 @@ func compiledClient(t *testing.T) *sigstore.Client {
 }
 
 func TestVerifyBlobReturnsTheLogTimeOfTheSignedBlob(t *testing.T) {
-	blob := gcpBlob(t)
-	if digest := sha256.Sum256(blob.document); hex.EncodeToString(digest[:]) != gcpBlobSHA256 {
+	blob := realListBlob(t)
+	if digest := sha256.Sum256(blob.document); hex.EncodeToString(digest[:]) != realListSHA256 {
 		t.Fatalf("fixture document changed: sha256 %x", digest)
 	}
 	var bundle map[string]any
 	if err := json.Unmarshal(blob.bundle, &bundle); err != nil {
 		t.Fatal(err)
 	}
-	if stated := firstLogEntry(t, bundle)["integratedTime"]; stated != "1796750530" {
+	if stated := firstLogEntry(t, bundle)["integratedTime"]; stated != "1796821559" {
 		t.Fatalf("fixture bundle states integrated time %v", stated)
 	}
 
@@ -168,13 +180,13 @@ func TestVerifyBlobReturnsTheLogTimeOfTheSignedBlob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the signed blob must verify with the compiled trusted root and no network: %v", err)
 	}
-	if len(logTimes) != 1 || logTimes[0].Unix() != gcpBlobIntegratedTime {
-		t.Fatalf("log times = %v, want the one integrated time %d", logTimes, gcpBlobIntegratedTime)
+	if len(logTimes) != 1 || logTimes[0].Unix() != realListIntegratedTime {
+		t.Fatalf("log times = %v, want the one integrated time %d", logTimes, realListIntegratedTime)
 	}
 }
 
 func TestVerifyBlobNeedsATrustRoot(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	logTimes, err := new(sigstore.Client).VerifyBlob(blob.document, blob.bundle, custodyListSignerIdentity, custodyListSignerIssuer)
 	if err == nil || !strings.Contains(err.Error(), "trust root is not set") {
 		t.Fatalf("a client without a trust root answered %v, %v", logTimes, err)
@@ -182,7 +194,7 @@ func TestVerifyBlobNeedsATrustRoot(t *testing.T) {
 }
 
 func TestVerifyBlobComparesIdentityAndIssuerAsWholeStrings(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	client := compiledClient(t)
 	for _, test := range []struct {
 		name     string
@@ -211,24 +223,39 @@ func TestVerifyBlobComparesIdentityAndIssuerAsWholeStrings(t *testing.T) {
 }
 
 func TestVerifyBlobRefusesABlobSignedByAnotherWorkflow(t *testing.T) {
-	blob := azureRolloutBlob(t)
 	client := compiledClient(t)
-	// The pair is sound: it verifies under the identity that signed it. Only
-	// the signer is the wrong one.
-	if _, err := client.VerifyBlob(blob.document, blob.bundle, azureRolloutIdentity, custodyListSignerIssuer); err != nil {
-		t.Fatalf("fixture does not verify under its own signer: %v", err)
+	for name, signed := range map[string]struct {
+		blob     signedBlob
+		identity string
+	}{
+		"a rollout workflow": {azureRolloutBlob(t), azureRolloutIdentity},
+		// The trust publisher signs files of main whatever they hold. It was
+		// the accepted signer before the custody list had its own.
+		"the trust publisher, accepted before": {formerSignerBlob(t), formerSignerIdentity},
+	} {
+		// The pair is sound: it verifies under the identity that signed it.
+		// Only the signer is the wrong one.
+		if _, err := client.VerifyBlob(signed.blob.document, signed.blob.bundle, signed.identity, custodyListSignerIssuer); err != nil {
+			t.Fatalf("%s: fixture does not verify under its own signer: %v", name, err)
+		}
+		_, err := client.VerifyBlob(signed.blob.document, signed.blob.bundle, custodyListSignerIdentity, custodyListSignerIssuer)
+		if err == nil {
+			t.Fatalf("%s: a blob signed by another workflow verified under the custody list signer", name)
+		}
+		if !strings.Contains(err.Error(), "certificate identity") {
+			t.Fatalf("%s: refused for another reason than the signer: %v", name, err)
+		}
 	}
-	_, err := client.VerifyBlob(blob.document, blob.bundle, custodyListSignerIdentity, custodyListSignerIssuer)
-	if err == nil {
-		t.Fatal("a blob signed by another workflow verified under the custody list signer")
-	}
-	if !strings.Contains(err.Error(), "certificate identity") {
-		t.Fatalf("refused for another reason than the signer: %v", err)
+	// And the other way round: the custody list does not verify under the
+	// signer that was accepted before.
+	list := realListBlob(t)
+	if _, err := client.VerifyBlob(list.document, list.bundle, formerSignerIdentity, custodyListSignerIssuer); err == nil || !strings.Contains(err.Error(), "certificate identity") {
+		t.Fatalf("the custody list under the former signer: %v", err)
 	}
 }
 
 func TestVerifyBlobNeedsTheCertificateAndLogPartsOfTheTrustRoot(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	for _, test := range []struct {
 		list   string
 		reason string
@@ -256,7 +283,7 @@ func TestVerifyBlobNeedsTheCertificateAndLogPartsOfTheTrustRoot(t *testing.T) {
 }
 
 func TestVerifyBlobBindsTheExactBytes(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	client := compiledClient(t)
 	changed := func(index int) []byte {
 		document := bytes.Clone(blob.document)
@@ -284,7 +311,7 @@ func TestVerifyBlobBindsTheExactBytes(t *testing.T) {
 }
 
 func TestVerifyBlobRefusesAChangedOrMalformedBundle(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	other := azureRolloutBlob(t)
 	legacy := gcpLegacyBlob(t)
 	client := compiledClient(t)
@@ -311,8 +338,12 @@ func TestVerifyBlobRefusesAChangedOrMalformedBundle(t *testing.T) {
 		{
 			name: "integrated time moved by one second",
 			bundle: editJSON(t, blob.bundle, func(bundle map[string]any) {
-				firstLogEntry(t, bundle)["integratedTime"] = "1796750531"
+				// One second after the fixture's own log time: still inside the
+				// signing certificate's ten minutes, so that only the log's
+				// signature over the time can refuse it.
+				firstLogEntry(t, bundle)["integratedTime"] = strconv.FormatInt(realListIntegratedTime+1, 10)
 			}),
+			reason: "log inclusion",
 		},
 		{
 			name: "no signed entry timestamp",
@@ -341,7 +372,7 @@ func TestVerifyBlobRefusesAChangedOrMalformedBundle(t *testing.T) {
 		{
 			name: "attestation envelope in place of the message signature",
 			bundle: editJSON(t, blob.bundle, func(bundle map[string]any) {
-				statement := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"blob","digest":{"sha256":"` + gcpBlobSHA256 + `"}}],"predicateType":"https://example.com/predicate","predicate":{}}`
+				statement := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"blob","digest":{"sha256":"` + realListSHA256 + `"}}],"predicateType":"https://example.com/predicate","predicate":{}}`
 				signature := jsonObject(t, bundle["messageSignature"])["signature"]
 				delete(bundle, "messageSignature")
 				bundle["dsseEnvelope"] = map[string]any{
@@ -359,7 +390,7 @@ func TestVerifyBlobRefusesAChangedOrMalformedBundle(t *testing.T) {
 			}),
 			reason: "holds no message signature",
 		},
-		{name: "legacy cosign bundle from the accepted signer", document: legacy.document, bundle: legacy.bundle, reason: "legacy cosign bundle"},
+		{name: "legacy cosign bundle, of the former signer", document: legacy.document, bundle: legacy.bundle, reason: "legacy cosign bundle"},
 		{name: "first half of the bundle", bundle: blob.bundle[:len(blob.bundle)/2], reason: "parsing bundle"},
 		{name: "empty bundle", bundle: nil, reason: "parsing bundle"},
 		{
@@ -399,7 +430,7 @@ func TestVerifyBlobRefusesAChangedOrMalformedBundle(t *testing.T) {
 // which rules to read the bundle by. Each bundle here is the real signed one
 // under another media type that sigstore-go itself can read, or under none.
 func TestVerifyBlobAcceptsOnlyTheExactBundleMediaType(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	client := compiledClient(t)
 	var bundle map[string]any
 	if err := json.Unmarshal(blob.bundle, &bundle); err != nil {
@@ -450,7 +481,7 @@ func TestVerifyBlobAcceptsOnlyTheExactBundleMediaType(t *testing.T) {
 // its inclusion proof. Such a bundle has no integrated time that the log
 // signed, and it is refused.
 func TestVerifyBlobRefusesATimestampAuthorityTimeAsTheOnlyTime(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	var parsed map[string]any
 	if err := json.Unmarshal(blob.bundle, &parsed); err != nil {
 		t.Fatal(err)
@@ -460,7 +491,7 @@ func TestVerifyBlobRefusesATimestampAuthorityTimeAsTheOnlyTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Inside the ten minutes for which the signing certificate was valid.
-	signedAt := time.Unix(gcpBlobIntegratedTime, 0).Add(time.Minute)
+	signedAt := time.Unix(realListIntegratedTime, 0).Add(time.Minute)
 	response, authorityLeaf, authorityRoot := testTimestampResponse(t, signature, signedAt)
 
 	trustedRoot := editJSON(t, tinfoilclient.EmbeddedTrustedRoot(), func(root map[string]any) {
@@ -488,8 +519,8 @@ func TestVerifyBlobRefusesATimestampAuthorityTimeAsTheOnlyTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the added timestamp broke the bundle: %v", err)
 	}
-	if len(logTimes) != 1 || logTimes[0].Unix() != gcpBlobIntegratedTime {
-		t.Fatalf("log times = %v, want only the integrated time %d", logTimes, gcpBlobIntegratedTime)
+	if len(logTimes) != 1 || logTimes[0].Unix() != realListIntegratedTime {
+		t.Fatalf("log times = %v, want only the integrated time %d", logTimes, realListIntegratedTime)
 	}
 
 	onlyAuthority := editJSON(t, blob.bundle, func(bundle map[string]any) {
@@ -770,14 +801,14 @@ func requireRefused(t *testing.T, recorder *httptest.ResponseRecorder, status in
 
 func requireVerified(t *testing.T, recorder *httptest.ResponseRecorder) {
 	t.Helper()
-	if recorder.Code != http.StatusOK || recorder.Body.String() != gcpBlobAnswer {
+	if recorder.Code != http.StatusOK || recorder.Body.String() != realListAnswer {
 		t.Fatalf("status = %d body %q, want 200 and the answer for the signed blob", recorder.Code, recorder.Body.String())
 	}
 }
 
 func TestCustodyListHandlerAnswersForTheSignedBlob(t *testing.T) {
 	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot())
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	recorder := h.postBlob(blob)
 	requireVerified(t, recorder)
 	if contentType := recorder.Header().Get("Content-Type"); contentType != "application/json" {
@@ -788,7 +819,7 @@ func TestCustodyListHandlerAnswersForTheSignedBlob(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(blob.document)
-	if answer.DocumentSHA256 != hex.EncodeToString(digest[:]) || answer.IntegratedTime != gcpBlobIntegratedTime || answer.Policy != "custody-list-gcp-v1" {
+	if answer.DocumentSHA256 != hex.EncodeToString(digest[:]) || answer.IntegratedTime != realListIntegratedTime || answer.Policy != "custody-list-gcp-v1" {
 		t.Fatalf("answer = %+v", answer)
 	}
 	if h.fetchCount() != 0 {
@@ -797,7 +828,7 @@ func TestCustodyListHandlerAnswersForTheSignedBlob(t *testing.T) {
 }
 
 func TestCustodyListHandlerRefusesWhatTheSignerDidNotSign(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	other := azureRolloutBlob(t)
 	legacy := gcpLegacyBlob(t)
 	changedDocument := bytes.Clone(blob.document)
@@ -816,7 +847,7 @@ func TestCustodyListHandlerRefusesWhatTheSignerDidNotSign(t *testing.T) {
 		{name: "blob signed by another workflow", document: other.document, bundle: other.bundle},
 		{name: "bundle of the accepted signer with another document", document: other.document, bundle: blob.bundle},
 		{name: "bundle of another workflow with the accepted document", document: blob.document, bundle: other.bundle},
-		{name: "legacy cosign bundle from the accepted signer", document: legacy.document, bundle: legacy.bundle},
+		{name: "legacy cosign bundle, of the former signer", document: legacy.document, bundle: legacy.bundle},
 		{name: "first half of the bundle", document: blob.document, bundle: blob.bundle[:len(blob.bundle)/2]},
 		{name: "document in place of the bundle", document: blob.document, bundle: blob.document},
 	} {
@@ -837,37 +868,54 @@ func TestCustodyListHandlerRefusesWhatTheSignerDidNotSign(t *testing.T) {
 }
 
 func TestCustodyListHandlerRefusesMalformedRequests(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	document := base64.StdEncoding.EncodeToString(blob.document)
 	bundle := base64.StdEncoding.EncodeToString(blob.bundle)
 	valid := custodyListRequest(blob.document, blob.bundle)
 	padded := valid + strings.Repeat(" ", custodyListMaxRequestBytes-len(valid))
-	unpaddedBundle := strings.TrimRight(bundle, "=")
-	if unpaddedBundle == bundle {
-		t.Fatal("the fixture bundle has no base64 padding to remove")
-	}
-	// Flip one unused bit in the last character before '=' padding. Without
-	// Strict(), StdEncoding decodes this to the exact same signed bundle bytes,
-	// so the request would verify and answer 200. The fixture document has 405
-	// bytes (a multiple of 3), so its base64 encoding has no padding; only the
-	// bundle field has unused padding bits to alter.
+	// The base64 of a field whose length is not a multiple of three ends in
+	// padding. Two ways to spell it wrongly that a lenient decoder takes for
+	// the same bytes: without the padding, and with one of the unused bits
+	// before the padding set. Without Strict(), StdEncoding decodes the
+	// second to exactly the signed bytes, so the request would verify and be
+	// answered with 200. Which field has padding depends on the fixture's
+	// lengths: every field that has it gets both cases, and at least one has.
 	const stdBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	if strings.HasSuffix(document, "=") {
-		t.Fatal("the fixture document now has base64 padding; add a nonzero-padding-bits case for document too")
+	type paddingCase struct{ name, body string }
+	var paddingCases []paddingCase
+	for _, field := range []struct {
+		name    string
+		encoded string
+		raw     []byte
+		body    func(value string) string
+	}{
+		{"document", document, blob.document, func(value string) string { return `{"document":"` + value + `","bundle":"` + bundle + `"}` }},
+		{"bundle", bundle, blob.bundle, func(value string) string { return `{"document":"` + document + `","bundle":"` + value + `"}` }},
+	} {
+		unpadded := strings.TrimRight(field.encoded, "=")
+		if unpadded == field.encoded {
+			continue
+		}
+		last := len(unpadded) - 1
+		index := strings.IndexByte(stdBase64Alphabet, unpadded[last])
+		if index < 0 {
+			t.Fatalf("unexpected base64 character %q before the padding of the %s", unpadded[last], field.name)
+		}
+		altered := []byte(field.encoded)
+		altered[last] = stdBase64Alphabet[index^1]
+		if string(altered) == field.encoded {
+			t.Fatalf("the test did not alter the padding bits of the %s", field.name)
+		}
+		if decoded, err := base64.StdEncoding.DecodeString(string(altered)); err != nil || !bytes.Equal(decoded, field.raw) {
+			t.Fatalf("the altered %s does not decode to the valid one without Strict(): err=%v", field.name, err)
+		}
+		paddingCases = append(paddingCases,
+			paddingCase{"base64 without padding, " + field.name, field.body(unpadded)},
+			paddingCase{"base64 with nonzero padding bits, " + field.name, field.body(string(altered))},
+		)
 	}
-	lastBundleChar := len(unpaddedBundle) - 1
-	lastBundleIdx := strings.IndexByte(stdBase64Alphabet, unpaddedBundle[lastBundleChar])
-	if lastBundleIdx < 0 {
-		t.Fatalf("unexpected base64 character %q before padding", unpaddedBundle[lastBundleChar])
-	}
-	nonZeroPadBundleBytes := []byte(bundle)
-	nonZeroPadBundleBytes[lastBundleChar] = stdBase64Alphabet[lastBundleIdx^1]
-	nonZeroPadBundle := string(nonZeroPadBundleBytes)
-	if nonZeroPadBundle == bundle {
-		t.Fatal("the test did not alter the bundle padding bits")
-	}
-	if decoded, err := base64.StdEncoding.DecodeString(nonZeroPadBundle); err != nil || !bytes.Equal(decoded, blob.bundle) {
-		t.Fatalf("altered bundle does not decode to the valid bundle without Strict(): err=%v", err)
+	if len(paddingCases) == 0 {
+		t.Fatal("neither field of the fixture has base64 padding: the padding rules are not exercised")
 	}
 	// Two bytes whose base64 differs between the standard and the URL
 	// alphabet: "+/8=" and "-_8=".
@@ -875,13 +923,14 @@ func TestCustodyListHandlerRefusesMalformedRequests(t *testing.T) {
 
 	// Nearly every body below is the valid request with one thing wrong, so
 	// it would be answered with 200 if its rule were not enforced.
-	for _, test := range []struct {
+	type malformedRequest struct {
 		name   string
 		method string
 		body   string
 		status int
 		reason string
-	}{
+	}
+	tests := []malformedRequest{
 		{name: "GET", method: http.MethodGet, body: valid, status: http.StatusMethodNotAllowed, reason: "method not allowed"},
 		{name: "PUT", method: http.MethodPut, body: valid, status: http.StatusMethodNotAllowed, reason: "method not allowed"},
 		{name: "one byte over the size limit", body: padded + " ", status: http.StatusRequestEntityTooLarge, reason: "too large"},
@@ -899,8 +948,6 @@ func TestCustodyListHandlerRefusesMalformedRequests(t *testing.T) {
 		{name: "bundle is an object", body: `{"document":"` + document + `","bundle":{}}`, status: http.StatusBadRequest, reason: "not a string"},
 		{name: "bundle is a list", body: `{"document":"` + document + `","bundle":["` + bundle + `"]}`, status: http.StatusBadRequest, reason: "not a string"},
 		{name: "base64 with a line break", body: `{"document":"` + document[:8] + `\n` + document[8:] + `","bundle":"` + bundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
-		{name: "base64 without padding", body: `{"document":"` + document + `","bundle":"` + unpaddedBundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
-		{name: "base64 with nonzero padding bits", body: `{"document":"` + document + `","bundle":"` + nonZeroPadBundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
 		{name: "base64 in the URL alphabet", body: `{"document":"` + urlAlphabet + `","bundle":"` + bundle + `"}`, status: http.StatusBadRequest, reason: "standard base64"},
 		{name: "second object after the first", body: valid + `{}`, status: http.StatusBadRequest, reason: "data after the JSON object"},
 		{name: "text after the object", body: valid + `x`, status: http.StatusBadRequest, reason: "data after the JSON object"},
@@ -909,7 +956,11 @@ func TestCustodyListHandlerRefusesMalformedRequests(t *testing.T) {
 		{name: "no comma between the fields", body: `{"document":"` + document + `" "bundle":"` + bundle + `"}`, status: http.StatusBadRequest, reason: "malformed JSON"},
 		{name: "comma after the last field", body: `{"document":"` + document + `","bundle":"` + bundle + `",}`, status: http.StatusBadRequest, reason: "malformed JSON"},
 		{name: "object not closed", body: strings.TrimSuffix(valid, "}"), status: http.StatusBadRequest, reason: "malformed JSON"},
-	} {
+	}
+	for _, padding := range paddingCases {
+		tests = append(tests, malformedRequest{name: padding.name, body: padding.body, status: http.StatusBadRequest, reason: "standard base64"})
+	}
+	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot())
 			method := test.method
@@ -951,7 +1002,7 @@ func TestCustodyListHandlerRefusesABodyItCannotRead(t *testing.T) {
 }
 
 func TestCustodyListHandlerLimitsTheDecodedSizes(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	// Spaces after a bundle's JSON are not data, so the padded bundles are
 	// still the signed one and verify when the size rule lets them through.
 	paddedBundle := func(size int) []byte {
@@ -1019,7 +1070,7 @@ func TestDecodeCustodyListRequestReadsTheWireForm(t *testing.T) {
 }
 
 func TestCustodyListHandlerNeverAnswers200WithoutAVerifiedSignature(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	t.Run("no trusted root at all", func(t *testing.T) {
 		h := newCustodyListHarness(t, []byte("not a trusted root"), fetchFails)
 		if h.verifier.current.Load() != nil {
@@ -1045,7 +1096,7 @@ func TestCustodyListHandlerNeverAnswers200WithoutAVerifiedSignature(t *testing.T
 }
 
 func TestCustodyListIntegratedTimeIsTheEarliestVerifiedLogTime(t *testing.T) {
-	first := time.Unix(gcpBlobIntegratedTime, 0)
+	first := time.Unix(realListIntegratedTime, 0)
 	later := first.Add(time.Second)
 	for _, test := range []struct {
 		name     string
@@ -1087,7 +1138,7 @@ func TestCustodyListRefusalReasonsAreOneShortPrintableLine(t *testing.T) {
 	// The sender chooses the name of an unknown bundle field, and the bundle
 	// parser repeats it in its error. JSON lets a name hold these bytes as
 	// they are: a delete character, accented letters and a line separator.
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	name := "forged\x7f caf\u00e9 \u2028 line " + strings.Repeat("x", 4096)
 	bundle := []byte(`{"` + name + `":1}`)
 	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), fetchFails)
@@ -1118,7 +1169,7 @@ func TestCustodyListRefusalReasonsAreOneShortPrintableLine(t *testing.T) {
 
 func TestCustodyListHandlerVerifiesTwoRequestsAtOnceAndNoMore(t *testing.T) {
 	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot())
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	if cap(h.verifier.slots) != 2 {
 		t.Fatalf("%d verifications may run at once, want 2", cap(h.verifier.slots))
 	}
@@ -1140,7 +1191,7 @@ func TestCustodyListHandlerVerifiesTwoRequestsAtOnceAndNoMore(t *testing.T) {
 }
 
 func TestCustodyListRefreshOnDemandAfterAFailedVerification(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	// The compiled root of this verifier cannot verify the blob; the fetched
 	// one can.
 	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), fetchReturns(compiledClient(t)))
@@ -1164,7 +1215,7 @@ func TestCustodyListRefreshOnDemandAfterAFailedVerification(t *testing.T) {
 }
 
 func TestCustodyListRefreshOnDemandWaitsOutThePause(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), fetchFails, fetchReturns(compiledClient(t)))
 
 	requireRefused(t, h.postBlob(blob), http.StatusForbidden)
@@ -1190,7 +1241,7 @@ func TestCustodyListRefreshOnDemandWaitsOutThePause(t *testing.T) {
 }
 
 func TestCustodyListFetchOfTheLoopCountsForThePause(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	withoutLogs := compiledRootWithout(t, "ctlogs")
 	h := newCustodyListHarness(t, withoutLogs, fetchReturns(sigstoreClient(t, withoutLogs)), fetchReturns(compiledClient(t)))
 
@@ -1209,7 +1260,7 @@ func TestCustodyListFetchOfTheLoopCountsForThePause(t *testing.T) {
 }
 
 func TestCustodyListFailedRefreshKeepsTheClient(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	other := azureRolloutBlob(t)
 	for _, test := range []struct {
 		name  string
@@ -1265,7 +1316,7 @@ func TestCustodyListRefreshOnDemandRetriesOnceAndDoesNotLoop(t *testing.T) {
 }
 
 func TestCustodyListRefreshOnDemandGivesUpAfterItsLimit(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	good := compiledClient(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
@@ -1317,7 +1368,7 @@ func TestCustodyListRefreshOnDemandGivesUpAfterItsLimit(t *testing.T) {
 }
 
 func TestCustodyListRequestStopsWaitingWhenItsCallerLeaves(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	release := make(chan struct{})
 	started := make(chan struct{})
 	h := newCustodyListHarness(t, compiledRootWithout(t, "ctlogs"), func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
@@ -1346,7 +1397,7 @@ func TestCustodyListRequestStopsWaitingWhenItsCallerLeaves(t *testing.T) {
 }
 
 func TestCustodyListVerificationDoesNotWaitForARunningFetch(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	release := make(chan struct{})
 	h := newCustodyListHarness(t, tinfoilclient.EmbeddedTrustedRoot(), func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error) {
 		<-release
@@ -1360,6 +1411,7 @@ func TestCustodyListVerificationDoesNotWaitForARunningFetch(t *testing.T) {
 	// accepted ones and refused ones.
 	requireVerified(t, h.postBlob(blob))
 	requireRefused(t, h.postBlob(azureRolloutBlob(t)), http.StatusForbidden)
+	requireRefused(t, h.postBlob(formerSignerBlob(t)), http.StatusForbidden)
 	select {
 	case <-ended:
 		t.Fatal("the fetch ended before the test released it")
@@ -1382,7 +1434,7 @@ func awaitDone(t *testing.T, ctx context.Context, otherwise string) {
 // A fetch that never returns must not stop every later one. The first fetch
 // here pays no heed to its context and returns only when the test lets it.
 func TestCustodyListFetchThatNeverReturnsIsGivenUpAndALaterFetchWorks(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	withoutLogs := compiledRootWithout(t, "ctlogs")
 	good := compiledClient(t)
 	late := sigstoreClient(t, withoutLogs)
@@ -1580,7 +1632,7 @@ func TestNewClientWithStateSendsEveryRequestWithItsContext(t *testing.T) {
 }
 
 func TestCustodyListLoopFetchesOncePerTwelveHours(t *testing.T) {
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	withoutLogs := compiledRootWithout(t, "ctlogs")
 	good := compiledClient(t)
 	unusable := sigstoreClient(t, withoutLogs)
@@ -1684,9 +1736,9 @@ func TestCustodyListProductionVerifierUsesTheCompiledRootAndTUF(t *testing.T) {
 	}
 	// Keep this test off the network whatever happens below.
 	v.fetch = fetchFails
-	blob := gcpBlob(t)
+	blob := realListBlob(t)
 	answer, err := v.verify(context.Background(), blob.document, blob.bundle)
-	if err != nil || answer.DocumentSHA256 != gcpBlobSHA256 || answer.IntegratedTime != gcpBlobIntegratedTime || answer.Policy != custodyListPolicy {
+	if err != nil || answer.DocumentSHA256 != realListSHA256 || answer.IntegratedTime != realListIntegratedTime || answer.Policy != custodyListPolicy {
 		t.Fatalf("answer = %+v, %v", answer, err)
 	}
 
@@ -1704,7 +1756,7 @@ func TestCustodyListProductionVerifierUsesTheCompiledRootAndTUF(t *testing.T) {
 func TestCustodyListCompiledValues(t *testing.T) {
 	for name, pair := range map[string][2]any{
 		"policy":           {custodyListPolicy, "custody-list-gcp-v1"},
-		"signer identity":  {custodyListSignerIdentity, "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main"},
+		"signer identity":  {custodyListSignerIdentity, "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main"},
 		"signer issuer":    {custodyListSignerIssuer, "https://token.actions.githubusercontent.com"},
 		"document limit":   {custodyListMaxDocumentBytes, 16 * 1024},
 		"bundle limit":     {custodyListMaxBundleBytes, 64 * 1024},
