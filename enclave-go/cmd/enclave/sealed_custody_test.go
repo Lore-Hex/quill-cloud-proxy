@@ -707,63 +707,156 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 				t.Fatalf("read %s: %v", relPkg, err)
 			}
 			fset := token.NewFileSet()
-			checked := 0
+			var files []*ast.File
 			for _, entry := range entries {
 				name := entry.Name()
 				if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 					continue
 				}
-				checked++
 				fullPath := filepath.Join(dir, name)
 				parsed, err := parser.ParseFile(fset, fullPath, nil, parser.SkipObjectResolution)
 				if err != nil {
 					t.Fatalf("parse %s: %v", fullPath, err)
 				}
-				for _, decl := range parsed.Decls {
-					switch d := decl.(type) {
-					case *ast.FuncDecl:
-						if d.Recv == nil && d.Name.Name == "init" {
-							t.Errorf("forbidden func init at %s", fset.Position(d.Pos()))
-						}
-					case *ast.GenDecl:
-						if d.Tok != token.VAR {
-							continue
-						}
-						for _, spec := range d.Specs {
-							vs, ok := spec.(*ast.ValueSpec)
-							if !ok {
-								continue
-							}
-							for i, val := range vs.Values {
-								if !isAllowedCustodyPackageVarInit(vs, i, val) {
-									t.Errorf("disallowed package-level var initializer at %s", fset.Position(val.Pos()))
-								}
-							}
-						}
-					}
-				}
+				files = append(files, parsed)
 			}
-			if checked == 0 {
+			if len(files) == 0 {
 				t.Fatalf("custody package %s had 0 non-test Go files", relPkg)
+			}
+			for _, v := range checkCustodyPackageFiles(fset, files) {
+				t.Errorf("%s at %s", v.desc, v.pos)
 			}
 		}
 	})
 }
 
-func isAllowedCustodyPackageVarInit(vs *ast.ValueSpec, idx int, expr ast.Expr) bool {
-	if idx < len(vs.Names) && vs.Names[idx].Name == "_" && vs.Type != nil && isCompileTimeNilPtrCheck(expr) {
-		return true
-	}
-	return isAllowedCustodyStaticValue(expr)
+type custodyStaticScope struct {
+	consts          map[string]bool
+	nonConsts       map[string]bool
+	hasStdErrorsPkg bool
 }
 
-func isCompileTimeNilPtrCheck(expr ast.Expr) bool {
+type custodyInitViolation struct {
+	pos  token.Position
+	desc string
+}
+
+func checkCustodyPackageFiles(fset *token.FileSet, files []*ast.File) []custodyInitViolation {
+	consts := map[string]bool{}
+	nonConsts := map[string]bool{}
+	for _, parsed := range files {
+		for _, decl := range parsed.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name != "_" {
+					nonConsts[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.ValueSpec:
+						for _, id := range s.Names {
+							if id.Name == "_" {
+								continue
+							}
+							if d.Tok == token.CONST {
+								consts[id.Name] = true
+							} else if d.Tok == token.VAR {
+								nonConsts[id.Name] = true
+							}
+						}
+					case *ast.TypeSpec:
+						if s.Name.Name != "_" {
+							nonConsts[s.Name.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	for name := range nonConsts {
+		delete(consts, name)
+	}
+
+	var violations []custodyInitViolation
+	for _, parsed := range files {
+		hasStdErrorsPkg := false
+		otherErrorsBinding := false
+		for _, imp := range parsed.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			localName := ""
+			if imp.Name != nil {
+				localName = imp.Name.Name
+			} else {
+				parts := strings.Split(path, "/")
+				localName = parts[len(parts)-1]
+			}
+			if localName == "errors" {
+				if path == "errors" {
+					hasStdErrorsPkg = true
+				} else {
+					otherErrorsBinding = true
+				}
+			}
+		}
+		if otherErrorsBinding || nonConsts["errors"] || consts["errors"] {
+			hasStdErrorsPkg = false
+		}
+		scope := custodyStaticScope{
+			consts:          consts,
+			nonConsts:       nonConsts,
+			hasStdErrorsPkg: hasStdErrorsPkg,
+		}
+		for _, decl := range parsed.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name == "init" {
+					violations = append(violations, custodyInitViolation{
+						pos:  fset.Position(d.Pos()),
+						desc: "forbidden func init",
+					})
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, val := range vs.Values {
+						if !isAllowedCustodyPackageVarInit(vs, i, val, scope) {
+							violations = append(violations, custodyInitViolation{
+								pos:  fset.Position(val.Pos()),
+								desc: "disallowed package-level var initializer",
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	return violations
+}
+
+func isAllowedCustodyPackageVarInit(vs *ast.ValueSpec, idx int, expr ast.Expr, scope custodyStaticScope) bool {
+	if len(vs.Names) == 1 && idx == 0 && vs.Names[0].Name == "_" && vs.Type != nil && isCompileTimeNilPtrCheck(expr, scope) {
+		return true
+	}
+	return isAllowedCustodyStaticValue(expr, scope)
+}
+
+func isCompileTimeNilPtrCheck(expr ast.Expr, scope custodyStaticScope) bool {
 	call, ok := expr.(*ast.CallExpr)
-	if !ok || len(call.Args) != 1 {
+	if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() {
 		return false
 	}
 	nilID, ok := call.Args[0].(*ast.Ident)
-	if !ok || nilID.Name != "nil" {
+	if !ok || nilID.Name != "nil" || scope.nonConsts["nil"] || scope.consts["nil"] {
 		return false
 	}
 	paren, ok := call.Fun.(*ast.ParenExpr)
@@ -782,14 +875,26 @@ func isCompileTimeNilPtrCheck(expr ast.Expr) bool {
 	}
 }
 
-func isAllowedCustodyStaticValue(expr ast.Expr) bool {
+func isAllowedCustodyStaticValue(expr ast.Expr, scope custodyStaticScope) bool {
 	switch v := expr.(type) {
+	case *ast.ParenExpr:
+		return isAllowedCustodyStaticValue(v.X, scope)
 	case *ast.BasicLit:
 		return true
+	case *ast.Ident:
+		if v.Name == "nil" && !scope.nonConsts["nil"] {
+			return true
+		}
+		return isAllowedCustodyConstantIdent(v.Name, scope)
+	case *ast.UnaryExpr, *ast.BinaryExpr:
+		return isAllowedCustodyConstantExpr(v, scope)
 	case *ast.CallExpr:
-		// Only errors.New(<string literal>).
+		// Only standard errors.New(<string literal>) with one argument.
+		if !scope.hasStdErrorsPkg || len(v.Args) != 1 || v.Ellipsis.IsValid() {
+			return false
+		}
 		sel, ok := v.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "New" || len(v.Args) != 1 {
+		if !ok || sel.Sel.Name != "New" {
 			return false
 		}
 		pkg, ok := sel.X.(*ast.Ident)
@@ -799,34 +904,88 @@ func isAllowedCustodyStaticValue(expr ast.Expr) bool {
 		lit, ok := v.Args[0].(*ast.BasicLit)
 		return ok && lit.Kind == token.STRING
 	case *ast.CompositeLit:
-		// Only fixed-size array literals ([N]T / [...]T) or struct literals
-		// whose elements are all allowed static values.
+		// Only composite literals whose type is written out in place as a
+		// fixed-size array ([N]T or [...]T) or an anonymous struct, with every
+		// element itself allowed. Named types (ident or selector), maps,
+		// slices, pointers, functions, channels, interfaces, and elided-type
+		// literals are refused without resolving named types.
 		switch typ := v.Type.(type) {
 		case *ast.ArrayType:
 			if typ.Len == nil {
 				return false
 			}
-		case *ast.Ident, *ast.SelectorExpr, *ast.StructType:
+			if _, isEllipsis := typ.Len.(*ast.Ellipsis); !isEllipsis && !isAllowedCustodyConstantExpr(typ.Len, scope) {
+				return false
+			}
+			return areAllowedCustodyCompositeElts(v.Elts, false, scope)
+		case *ast.StructType:
+			return areAllowedCustodyCompositeElts(v.Elts, true, scope)
 		default:
 			return false
 		}
-		for _, elt := range v.Elts {
-			if kv, ok := elt.(*ast.KeyValueExpr); ok {
-				switch kv.Key.(type) {
-				case *ast.Ident, *ast.BasicLit:
-				default:
+	default:
+		return false
+	}
+}
+
+func areAllowedCustodyCompositeElts(elts []ast.Expr, isStruct bool, scope custodyStaticScope) bool {
+	for _, elt := range elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if isStruct {
+				if _, ok := kv.Key.(*ast.Ident); !ok {
 					return false
 				}
-				if !isAllowedCustodyStaticValue(kv.Value) {
-					return false
-				}
-				continue
-			}
-			if !isAllowedCustodyStaticValue(elt) {
+			} else if !isAllowedCustodyConstantExpr(kv.Key, scope) {
 				return false
 			}
+			if !isAllowedCustodyStaticValue(kv.Value, scope) {
+				return false
+			}
+			continue
 		}
+		if !isAllowedCustodyStaticValue(elt, scope) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllowedCustodyConstantIdent(name string, scope custodyStaticScope) bool {
+	if scope.nonConsts[name] {
+		return false
+	}
+	switch name {
+	case "true", "false", "iota":
 		return true
+	}
+	return scope.consts[name]
+}
+
+func isAllowedCustodyConstantExpr(expr ast.Expr, scope custodyStaticScope) bool {
+	switch v := expr.(type) {
+	case *ast.ParenExpr:
+		return isAllowedCustodyConstantExpr(v.X, scope)
+	case *ast.BasicLit:
+		return true
+	case *ast.Ident:
+		return isAllowedCustodyConstantIdent(v.Name, scope)
+	case *ast.UnaryExpr:
+		switch v.Op {
+		case token.ADD, token.SUB, token.NOT, token.XOR:
+			return isAllowedCustodyConstantExpr(v.X, scope)
+		default:
+			return false
+		}
+	case *ast.BinaryExpr:
+		switch v.Op {
+		case token.ADD, token.SUB, token.MUL, token.QUO, token.REM,
+			token.AND, token.OR, token.XOR, token.SHL, token.SHR, token.AND_NOT,
+			token.LAND, token.LOR,
+			token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+			return isAllowedCustodyConstantExpr(v.X, scope) && isAllowedCustodyConstantExpr(v.Y, scope)
+		default:
+			return false
+		}
 	default:
 		return false
 	}
