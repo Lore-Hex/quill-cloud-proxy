@@ -226,7 +226,9 @@ must come before `requests` (as `endpoint` and `model` must):
     `[0.01%, 10000%]`, converted to integer basis points.
   - `finish_within` (required): `"instant"`, or a positive integer followed by
     `s`, `m`, `h`, or `d`, in `[60s, 28d]`.
-  - `on_deadline` (optional, default `"spot"`): `"spot"` or `"cancel"`.
+  - `on_deadline` (optional, default `"spot"`): `"spot"` or `"cancel"`. An
+    Instant batch (`finish_within` `"instant"`) must use `"spot"`: `"cancel"`
+    is refused with 400, param `pool.on_deadline`.
   - `min_privacy` (optional, default `"confidential"`): `"confidential"` or
     `"open"`.
 
@@ -392,11 +394,16 @@ is gone stays open; its buyer's hold returns when its order ends.
 
 ### Pool Instant
 
-A buyer may set `pool.finish_within` to the exact word `"instant"`. All other
-fields of the `pool` block keep their usual rules (`max_price`, `on_deadline`
-defaulting to `"spot"`, and `min_privacy` defaulting to `"confidential"`). An
-instant batch with `min_privacy` `"open"` registers under `"<grade>-open"` like
-any other open batch.
+A buyer may set `pool.finish_within` to the exact word `"instant"`. The other
+fields of the `pool` block keep their usual rules (`max_price`, and
+`min_privacy` defaulting to `"confidential"`), except `on_deadline`: it must be
+`"spot"`, its default. What an Instant batch does not match falls back to
+spot, under the same order and grant checks as any Pool batch's deadline (see
+the deadline pass below). With `"cancel"`, a missed solo match would end
+without running and charge nothing, so a buyer could learn the book's prices for free; the
+gateway refuses the pair with 400 before storing anything, and the control
+plane refuses it at registration (422 `pool_rule_refused`). A job an earlier
+image stored with the pair still ends as it asked: nothing runs at spot.
 
 #### Control-plane contract
 
