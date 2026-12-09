@@ -216,9 +216,9 @@ jobs:
   # fails when the newest signed list on the trust hosts that a gateway would
   # accept is older than three days (the re-issue is not publishing), has
   # expired, or names more than 16 digests (failed releases left candidates
-  # behind: prune-custody-list.yml), and it passes with a notice while no host
-  # serves a list at all, which is the state before the first release that
-  # writes one. It looks four times over half an hour before it calls anything
+  # behind: prune-custody-list.yml), and it passes with a notice only when no
+  # host serves a list and a fresh read of main confirms there is none yet.
+  # It looks four times over half an hour before it calls anything
   # a failure (tools/custody-list-step.sh): a red run of this workflow notifies
   # the operator, so it has to mean something that lasted.
   custody-list:

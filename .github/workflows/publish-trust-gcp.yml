@@ -26,10 +26,25 @@ on:
       - "trust-page/trust/accepted-image-references-gcp.txt"
       - "trust-page/gcp/stage-d-accepted.json"
       - "trust-page/trust/gcp/stage-d-accepted.json"
-      - "trust-page/gcp/custody-accepted.json"
-      - "trust-page/trust/gcp/custody-accepted.json"
       - ".github/workflows/publish-trust-gcp.yml"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Optional scope ('custody' promotes a signed custody list proposal)
+        required: false
+        type: string
+      list_b64:
+        description: Standard base64 of the proposed custody list JSON (no line breaks)
+        required: false
+        type: string
+      statement_b64:
+        description: Standard base64 of the proposal statement JSON (no line breaks)
+        required: false
+        type: string
+      statement_bundle_b64:
+        description: Standard base64 of the proposal statement Sigstore bundle (no line breaks)
+        required: false
+        type: string
 
 permissions:
   contents: write   # commit the signed bundles
@@ -70,18 +85,10 @@ jobs:
         run: |
           set -euo pipefail
           stage_d_policy=trust-page/gcp/stage-d-accepted.json
-          # The custody list (docs/design/sealed-batches.md): the images that
-          # may be handed a sealing key. It exists once a release has written
-          # the first one, and it is signed here and nowhere else, only once
-          # it is on main: this run signs the bytes of the commit that started it.
-          custody_list=trust-page/gcp/custody-accepted.json
           # The workflow-file change may run once before the first deploy has
           # created this new artifact. Every policy-triggered run includes it.
-          for f in trust-page/trust/gcp-release.json trust-page/trust/image-digest-gcp.txt trust-page/trust/image-reference-gcp.txt trust-page/trust/accepted-image-digests-gcp.txt trust-page/trust/accepted-image-references-gcp.txt trust-page/gcp/custody-accepted.json trust-page/gcp/stage-d-accepted.json; do
+          for f in trust-page/trust/gcp-release.json trust-page/trust/image-digest-gcp.txt trust-page/trust/image-reference-gcp.txt trust-page/trust/accepted-image-digests-gcp.txt trust-page/trust/accepted-image-references-gcp.txt trust-page/gcp/stage-d-accepted.json; do
             if [ "$f" = "$stage_d_policy" ] && [ ! -f "$f" ]; then
-              continue
-            fi
-            if [ "$f" = "$custody_list" ] && [ ! -f "$f" ]; then
               continue
             fi
             test -f "$f" || { echo "missing $f" >&2; exit 1; }
@@ -96,16 +103,6 @@ jobs:
               mkdir -p trust-page/trust/gcp
               cp "$f" trust-page/trust/gcp/stage-d-accepted.json
               cp "$f.bundle" trust-page/trust/gcp/stage-d-accepted.json.bundle
-            elif [ "$f" = "$custody_list" ]; then
-              # Exactly as the Stage D policy above: the new bundle format (a
-              # protobuf bundle holding a message signature), which is the only
-              # one the gateway accepts for this list, signed once, with the
-              # same bytes and the same bundle at both paths. Never the legacy
-              # branch below.
-              cosign sign-blob --new-bundle-format --bundle "$f.bundle" "$f"
-              mkdir -p trust-page/trust/gcp
-              cp "$f" trust-page/trust/gcp/custody-accepted.json
-              cp "$f.bundle" trust-page/trust/gcp/custody-accepted.json.bundle
             else
               cosign sign-blob --bundle "$f.bundle" "$f"
               # trust-page/<name> serves the same document as trust/<name>
@@ -125,25 +122,13 @@ jobs:
           # property the whole design rests on, so it is asserted, not assumed.
           identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/publish-trust-gcp.yml@${GITHUB_REF}"
           stage_d_policy=trust-page/gcp/stage-d-accepted.json
-          custody_list=trust-page/gcp/custody-accepted.json
-          for f in trust-page/trust/gcp-release.json trust-page/trust/image-digest-gcp.txt trust-page/trust/image-reference-gcp.txt trust-page/trust/accepted-image-digests-gcp.txt trust-page/trust/accepted-image-references-gcp.txt trust-page/gcp/custody-accepted.json trust-page/gcp/stage-d-accepted.json; do
+          for f in trust-page/trust/gcp-release.json trust-page/trust/image-digest-gcp.txt trust-page/trust/image-reference-gcp.txt trust-page/trust/accepted-image-digests-gcp.txt trust-page/trust/accepted-image-references-gcp.txt trust-page/gcp/stage-d-accepted.json; do
             if [ "$f" = "$stage_d_policy" ] && [ ! -f "$f" ]; then
-              continue
-            fi
-            if [ "$f" = "$custody_list" ] && [ ! -f "$f" ]; then
               continue
             fi
             if [ "$f" = "$stage_d_policy" ]; then
               cmp "$f" trust-page/trust/gcp/stage-d-accepted.json
               cmp "$f.bundle" trust-page/trust/gcp/stage-d-accepted.json.bundle
-              cosign verify-blob --new-bundle-format \
-                --bundle "$f.bundle" \
-                --certificate-identity "$identity" \
-                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-                "$f"
-            elif [ "$f" = "$custody_list" ]; then
-              cmp "$f" trust-page/trust/gcp/custody-accepted.json
-              cmp "$f.bundle" trust-page/trust/gcp/custody-accepted.json.bundle
               cosign verify-blob --new-bundle-format \
                 --bundle "$f.bundle" \
                 --certificate-identity "$identity" \
@@ -180,9 +165,6 @@ jobs:
           if [ -f trust-page/gcp/stage-d-accepted.json ]; then
             git add -- trust-page/trust/gcp/stage-d-accepted.json
           fi
-          if [ -f trust-page/gcp/custody-accepted.json ]; then
-            git add -- trust-page/trust/gcp/custody-accepted.json
-          fi
           if git diff --cached --quiet; then
             echo "no bundle changes"
             exit 0
@@ -197,3 +179,50 @@ jobs:
           done
           echo "could not push signed bundles" >&2
           exit 1
+
+  # Promote a custody list proposal dispatched by a producer workflow
+  # (deploy-enclave-gcp.yml, reissue-custody-list.yml, or
+  # prune-custody-list.yml). The `sign` job above is left unchanged and runs
+  # on every dispatch, including custody dispatches: this workflow's runs share
+  # one concurrency group in which a newer pending run replaces an older
+  # pending one, which is safe only while every run signs the trust files of
+  # the main it sees. A custody run that skipped `sign` could replace a pending
+  # run that a release is waiting for. The price is one more ordinary signing
+  # commit per custody proposal.
+  #
+  # Because this job runs in the same workflow file, its signature carries the
+  # identity the gateway pins (publish-trust-gcp.yml@refs/heads/main). Because
+  # it runs after `sign` and signs, checks log time, and commits list and
+  # bundle together, no custody failure can affect `sign` or any release.
+  custody-promote:
+    needs: sign
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only == 'custody' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Match the signing job above: protected-main push credentials.
+          token: ${{ secrets.TRUST_PUSH_TOKEN }}
+      # The installer downloads cosign from GitHub Releases once, with no
+      # retry; on 2026-11-09 that download failed in three runs within 16
+      # minutes and stranded a deploy. A failed first install is retried once
+      # after a pause. The retry has no continue-on-error, so a second failure
+      # still fails the job (tools/test_check_trust_signatures.py checks this).
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Verify, sign and promote the proposed custody list
+        env:
+          CUSTODY_LIST_B64: ${{ inputs.list_b64 }}
+          CUSTODY_STATEMENT_B64: ${{ inputs.statement_b64 }}
+          CUSTODY_STATEMENT_BUNDLE_B64: ${{ inputs.statement_bundle_b64 }}
+        run: bash tools/custody-list-step.sh promote

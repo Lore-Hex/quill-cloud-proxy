@@ -1,9 +1,10 @@
-# Operator-triggered. Drops abandoned candidates from the custody list.
+# Operator-triggered. Proposes dropping abandoned candidates from the custody
+# list.
 #
 # The custody list (trust-page/gcp/custody-accepted.json) names the gateway
 # images that may be handed a sealing key; docs/design/sealed-batches.md, "The
 # custody list". A release adds its image before it rolls and, once every
-# region has rolled, publishes a list that names that image alone. A release
+# region has rolled, proposes a list that names that image alone. A release
 # that fails leaves its candidate listed beside the images before it, on
 # purpose: both may be serving. Candidates of failed releases therefore pile
 # up, and a list holds 64 digests at most; a release that would need a 65th
@@ -28,13 +29,15 @@
 # other up, and replacing all of them without a listed successor loses the
 # keys. Keep what serves.
 #
-# NEVER BESIDE A RELEASE: it holds the deploy workflow's concurrency group,
-# like the daily re-issue (reissue-custody-list.yml), and it reads, commits
-# and pushes the same way: the previous list from a fresh fetch of
-# origin/main with its bundle verified, a commit on exactly that head, a push
-# without force that reads the head again if main moved, through the deploy
-# workflow's token or deploy key. publish-trust-gcp.yml signs the new list
-# once it is on main; nothing here signs. No schedule: only a person starts it.
+# HOW IT REACHES MAIN. This workflow never pushes to main and has no push
+# credentials. It reads the accepted list from a fresh shallow clone of
+# origin/main with its bundle verified, builds the pruned list and a proposal
+# statement in a private temporary directory, signs the statement keyless with
+# cosign, and dispatches publish-trust-gcp.yml. That workflow checks the
+# statement, re-checks the prune subset rule against fresh main, signs the
+# list, checks its log time, and commits list and bundle together. Re-issue
+# and prune share their own queued concurrency group so they cannot delay a
+# release. No schedule: only a person starts it.
 name: Prune custody list
 
 on:
@@ -48,30 +51,25 @@ on:
         type: string
 
 concurrency:
-  group: deploy-enclave-gcp
+  group: custody-list-maintenance
   cancel-in-progress: false
-  # Queue behind a release instead of replacing or being replaced.
+  # Queue maintenance runs in order without cancelling or holding up deploys.
   queue: max
 
 permissions:
-  contents: read # the push to main uses the checkout's token or the deploy key
+  contents: read
+  id-token: write
+  actions: write
 
 jobs:
   prune:
-    # main only: this job pushes its HEAD to main.
     if: ${{ github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' }}
     runs-on: ubuntu-latest
-    # The lock is held this long at most: ten minutes for a signature that is
-    # behind, ten for the new list to go public, and the steps around them.
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
-          # Trust-artifact commits push directly to protected main, as the
-          # deploy workflow's do: the default GITHUB_TOKEN is refused by the
-          # required status checks, and this owner-provisioned token is not.
-          token: ${{ secrets.TRUST_PUSH_TOKEN }}
       # The installer downloads cosign from GitHub Releases once, with no
       # retry; on 2026-11-09 that download failed in three runs within 16
       # minutes and stranded a deploy. A failed first install is retried once
@@ -88,15 +86,15 @@ jobs:
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           cosign-release: v2.6.5
-      - id: publish
-        name: Prune the custody list on main
+      - id: propose
+        name: Propose a pruned custody list
         env:
+          GH_TOKEN: ${{ github.token }}
           CUSTODY_PRUNE_KEEP: ${{ inputs.keep }}
-          TR_TRUST_PUSH_DEPLOY_KEY: ${{ secrets.TR_TRUST_PUSH_DEPLOY_KEY }}
-        run: bash tools/custody-list-step.sh publish prune
+        run: bash tools/custody-list-step.sh propose prune
       - name: Wait for the signed public list
         env:
-          LIST_SHA256: ${{ steps.publish.outputs.list_sha256 }}
+          LIST_SHA256: ${{ steps.propose.outputs.list_sha256 }}
           CUSTODY_PUBLISHED_WAIT_ATTEMPTS: "40"
           CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS: "15"
         run: bash tools/custody-list-step.sh wait-published "${LIST_SHA256}"

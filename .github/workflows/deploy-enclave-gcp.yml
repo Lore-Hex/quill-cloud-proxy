@@ -115,15 +115,21 @@ env:
   IMAGE_NAME: enclave-multi
   # The custody list (trust-page/gcp/custody-accepted.json) is the signed list
   # of images that may be handed a sealing key; docs/design/sealed-batches.md.
-  # Nothing reads it yet. The steps named custody-* in four jobs below publish
-  # it beside the Stage D policy, in the same two release commits.
-  #   report    every custody step runs. Whatever goes wrong in one becomes a
-  #             ::warning::, the list on main stays as it was for this run,
-  #             and the release goes on exactly as it would without them.
-  #   required  the same steps; the same failures fail their job.
-  # Any other value skips every custody step. Changing this one value is all
-  # that enforcement takes (tools/test_custody_list_workflows.py holds the
-  # steps to that).
+  # Nothing reads it yet. The two jobs custody-propose-transition and
+  # custody-propose-final below only propose lists with signed statements to
+  # publish-trust-gcp.yml (which checks, signs and commits list and bundle
+  # together); no existing release job writes custody files or needs either
+  # custody job.
+  #   report    both jobs run with continue-on-error: true and no existing job
+  #             waits for them, so nothing they do can fail, delay or change a
+  #             release.
+  #   required  later, when enforcement turns on: remove continue-on-error
+  #             from both jobs and add custody-propose-transition to rollout's
+  #             needs so the rollout waits for the signed transitional list.
+  # Any other value skips the propose and wait steps in both jobs (GitHub
+  # Actions does not expose env in job-level if:, so the mode check sits on
+  # the propose and wait steps; with no proposal, custody-propose-final is
+  # skipped at the job level).
   CUSTODY_LIST_MODE: report
 
 jobs:
@@ -273,9 +279,6 @@ jobs:
       accepted_digests: ${{ steps.write-trust.outputs.accepted_digests }}
       accepted_references: ${{ steps.write-trust.outputs.accepted_references }}
       stage_d_policy_sha256: ${{ steps.stage-d-transition.outputs.policy_sha256 }}
-      # Set only when the release commit this job pushed carries the
-      # transitional custody list this run prepared: "this run wrote one".
-      custody_list_sha256: ${{ steps.custody-transition-confirm.outputs.list_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -528,33 +531,6 @@ jobs:
           echo "accepted_digests=${accepted}" >> "$GITHUB_OUTPUT"
           echo "accepted_references=${accepted_references}" >> "$GITHUB_OUTPUT"
 
-      # The custody list is built from two things only: the digest this job
-      # built (the one the Stage D step above takes as incoming, which the job
-      # has required to equal the qualified one) and the previous custody
-      # list, read from a fresh fetch of origin/main with the bundle beside it
-      # verified. Never from the running-image inventory above: that is read
-      # from the cloud project, which is why the Stage D policy cannot decide
-      # who is handed a key. This step only prepares the list, outside the
-      # checkout, and stages it; it rides in the release commit below, and
-      # publish-trust-gcp.yml signs it once that commit is on main. It takes
-      # a few seconds: one fetch, one signature check, one look at an outside
-      # clock. Only when main's list is ahead of its signature does it wait
-      # for the signing workflow, ten minutes at most, and it is ended after
-      # fifteen whatever it is doing.
-      - id: custody-transition
-        name: Prepare the transitional custody list
-        if: ${{ env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required' }}
-        run: |
-          status=0
-          timeout -k 15 900 bash tools/custody-list-step.sh transitional "${DIGEST}" || status=$?
-          if [ "${status}" -ne 0 ]; then
-            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-              echo "::error::custody list: no transitional list was prepared (exit ${status})"
-              exit 1
-            fi
-            echo "::warning::custody list (report mode): no transitional list was prepared (exit ${status}); this release goes on without one"
-          fi
-
       # 2026-08-27: ruleset bypass_actors cannot express the implicit GitHub
       # Actions app, so this org-owned deploy key is the main-ruleset bypass actor.
       - name: Commit trust artifacts back to main
@@ -572,11 +548,6 @@ jobs:
               --image-digest "${DIGEST}" \
               --accepted-image-digests "${accepted}" \
               --accepted-image-references "${accepted_references}"
-            # Custody list: this commit now sits on a newer main. Keep the
-            # prepared list only if that main still holds the list it was
-            # computed from; a list computed from another one is never pushed
-            # (tools/custody-list-step.sh, settle). Nothing here can fail the step.
-            if [ -n "${CUSTODY_LIST_STATE:-}" ]; then bash tools/custody-list-step.sh settle 'HEAD^' || echo "::warning::custody list: the prepared list could not be settled after the rebase"; fi
             git add trust-page/image-digest-gcp.txt trust-page/image-reference-gcp.txt trust-page/accepted-image-digests-gcp.txt trust-page/accepted-image-references-gcp.txt trust-page/gcp-release.json trust-page/index.html trust-page/trust trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
             if ! git diff --cached --quiet; then
               git commit --amend --no-edit
@@ -638,27 +609,9 @@ jobs:
           echo "trust artifacts could not be pushed after 3 attempts"
           exit 1
 
-      - id: custody-transition-confirm
-        name: Confirm the transitional custody list is in the release commit
-        if: ${{ (env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required') && steps.custody-transition.outputs.prepared == 'true' }}
-        run: |
-          status=0
-          bash tools/custody-list-step.sh confirm || status=$?
-          if [ "${status}" -ne 0 ]; then
-            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-              echo "::error::custody list: the release commit does not carry this run's transitional list (exit ${status})"
-              exit 1
-            fi
-            echo "::warning::custody list (report mode): the release commit does not carry this run's transitional list (exit ${status}); this run writes no final list either"
-          fi
-
   verify-transition-trust-page:
     needs: build-and-release
     runs-on: ubuntu-latest
-    outputs:
-      # Set only when this job saw the signed transitional custody list
-      # public, with an issue time the transparency log bears out.
-      custody_list_published: ${{ steps.custody-transition-wait.outputs.published_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -695,31 +648,6 @@ jobs:
           EXPECTED_DIGESTS: ${{ needs.build-and-release.outputs.accepted_digests }}
           EXPECTED_REFERENCES: ${{ needs.build-and-release.outputs.accepted_references }}
         run: tools/wait-trust-page-set.sh "${EXPECTED_DIGESTS}" "${EXPECTED_REFERENCES}"
-      # After the waits above, so that it can never hold them up: the custody
-      # list went public in the same Pages deployment as the Stage D policy.
-      # In report mode it gets two quick tries; `required` gives it the Stage D
-      # wait's own budget.
-      - id: custody-transition-wait
-        name: Wait for exact signed public transitional custody list
-        if: ${{ env.CUSTODY_LIST_MODE == 'required' || (env.CUSTODY_LIST_MODE == 'report' && needs.build-and-release.outputs.custody_list_sha256 != '') }}
-        env:
-          EXPECTED_LIST_SHA256: ${{ needs.build-and-release.outputs.custody_list_sha256 }}
-        run: |
-          limit=45
-          export CUSTODY_PUBLISHED_WAIT_ATTEMPTS=2 CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS=5
-          if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-            limit=1200
-            export CUSTODY_PUBLISHED_WAIT_ATTEMPTS=60 CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS=15
-          fi
-          status=0
-          timeout -k 15 "${limit}" bash tools/custody-list-step.sh wait-published "${EXPECTED_LIST_SHA256}" || status=$?
-          if [ "${status}" -ne 0 ]; then
-            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-              echo "::error::custody list: the signed transitional list this run wrote is not public (exit ${status})"
-              exit 1
-            fi
-            echo "::warning::custody list (report mode): the signed transitional list this run wrote is not public (exit ${status}); it is not reported as published"
-          fi
 
   grant-batch-image-access:
     needs: build-and-release
@@ -1415,40 +1343,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       stage_d_policy_sha256: ${{ steps.finalize.outputs.policy_sha256 }}
-      # Set only when the commit this job pushed carries the final custody
-      # list this run prepared.
-      custody_list_sha256: ${{ steps.custody-final-confirm.outputs.list_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           token: ${{ secrets.TRUST_PUSH_TOKEN }}
-      # After every regional gate: the custody list collapses to the digest
-      # that rolled out, alone. Only for a run whose transitional list is the
-      # one on main now (by SHA-256): in report mode a run that wrote no
-      # transitional list writes no final one. Prepared here, outside the
-      # checkout, so that the step below still pulls into a clean tree; that
-      # step stages it after its pull. This job has no cosign, and gets none:
-      # an install step could fail it. The bytes it builds on are this run's
-      # own; once the mode is `required`, the rollout cannot have begun unless
-      # verify-transition-trust-page verified their signed public copy.
-      - id: custody-final
-        name: Prepare the final custody list
-        if: ${{ env.CUSTODY_LIST_MODE == 'required' || (env.CUSTODY_LIST_MODE == 'report' && needs.build-and-release.outputs.custody_list_sha256 != '') }}
-        env:
-          IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
-          TRANSITION_LIST_SHA256: ${{ needs.build-and-release.outputs.custody_list_sha256 }}
-        run: |
-          status=0
-          timeout -k 15 120 bash tools/custody-list-step.sh final "${IMAGE_DIGEST}" "${TRANSITION_LIST_SHA256}" || status=$?
-          if [ "${status}" -ne 0 ]; then
-            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-              echo "::error::custody list: no final list was prepared (exit ${status})"
-              exit 1
-            fi
-            echo "::warning::custody list (report mode): no final list was prepared (exit ${status}); the transitional list stays in place"
-          fi
       # 2026-08-27: The PAT bypasses classic protection via its admin exemption;
       # the deploy key is the bypass actor if main moves to a ruleset. The
       # build-and-release job uses the same dual path.
@@ -1477,10 +1377,6 @@ jobs:
           cp trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
           cmp trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
           echo "policy_sha256=$(sha256sum trust-page/gcp/stage-d-accepted.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          # Custody list: stage the prepared final list if main, as pulled
-          # above, still holds the transitional list it was computed from
-          # (tools/custody-list-step.sh, settle). Nothing here can fail the step.
-          if [ -n "${CUSTODY_LIST_STATE:-}" ]; then bash tools/custody-list-step.sh settle HEAD || echo "::warning::custody list: the prepared final list could not be settled"; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add trust-page/image-digest-gcp.txt trust-page/image-reference-gcp.txt trust-page/accepted-image-digests-gcp.txt trust-page/accepted-image-references-gcp.txt trust-page/gcp-release.json trust-page/index.html trust-page/trust trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
@@ -1501,20 +1397,6 @@ jobs:
             fi
           fi
 
-      - id: custody-final-confirm
-        name: Confirm the final custody list is in the release commit
-        if: ${{ (env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required') && steps.custody-final.outputs.prepared == 'true' }}
-        run: |
-          status=0
-          bash tools/custody-list-step.sh confirm || status=$?
-          if [ "${status}" -ne 0 ]; then
-            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-              echo "::error::custody list: the release commit does not carry this run's final list (exit ${status})"
-              exit 1
-            fi
-            echo "::warning::custody list (report mode): the release commit does not carry this run's final list (exit ${status}); the transitional list stays in place"
-          fi
-
   # Trust-artifact commits trigger the standalone Pages publisher. Depend on
   # the public invariant instead of one particular publisher run: GitHub
   # concurrency replaces older pending jobs when a third publish arrives.
@@ -1522,8 +1404,6 @@ jobs:
   verify-final-trust-page:
     needs: [build-and-release, finalize-trust-artifacts]
     runs-on: ubuntu-latest
-    outputs:
-      custody_list_published: ${{ steps.custody-final-wait.outputs.published_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1560,31 +1440,6 @@ jobs:
           EXPECTED_DIGESTS: ${{ needs.build-and-release.outputs.image_digest }}
           EXPECTED_REFERENCES: ${{ needs.build-and-release.outputs.image_ref }}
         run: tools/wait-trust-page-set.sh "${EXPECTED_DIGESTS}" "${EXPECTED_REFERENCES}"
-      # After the waits above, so that it can never hold them up: the custody
-      # list went public in the same Pages deployment as the Stage D policy.
-      # In report mode it gets two quick tries; `required` gives it the Stage D
-      # wait's own budget.
-      - id: custody-final-wait
-        name: Wait for exact signed public final custody list
-        if: ${{ env.CUSTODY_LIST_MODE == 'required' || (env.CUSTODY_LIST_MODE == 'report' && needs.finalize-trust-artifacts.outputs.custody_list_sha256 != '') }}
-        env:
-          EXPECTED_LIST_SHA256: ${{ needs.finalize-trust-artifacts.outputs.custody_list_sha256 }}
-        run: |
-          limit=45
-          export CUSTODY_PUBLISHED_WAIT_ATTEMPTS=2 CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS=5
-          if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-            limit=1200
-            export CUSTODY_PUBLISHED_WAIT_ATTEMPTS=60 CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS=15
-          fi
-          status=0
-          timeout -k 15 "${limit}" bash tools/custody-list-step.sh wait-published "${EXPECTED_LIST_SHA256}" || status=$?
-          if [ "${status}" -ne 0 ]; then
-            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
-              echo "::error::custody list: the signed final list this run wrote is not public (exit ${status})"
-              exit 1
-            fi
-            echo "::warning::custody list (report mode): the signed final list this run wrote is not public (exit ${status}); it is not reported as published"
-          fi
 
   finalize-cloud:
     needs: [admit-cloud, rollout, finalize-trust-artifacts, verify-final-trust-page]
@@ -1645,3 +1500,148 @@ jobs:
           --event "${{ github.event_name }}"
           --train-proceed "${{ needs.train.outputs.proceed }}"
           --rollout-result "${{ needs.rollout.result }}"
+
+  # Propose the transitional custody list (incoming digest plus main's accepted
+  # list) to publish-trust-gcp.yml, then wait until the trust page serves the
+  # signed pair. While CUSTODY_LIST_MODE is `report`, no existing job lists
+  # this job in `needs` and continue-on-error is true, so nothing here can
+  # fail, delay or change a release. For `required`, later, rollout would need
+  # this job (so the rollout waits for the signed transitional list) and
+  # continue-on-error would be removed; do not wire that while in report mode.
+  custody-propose-transition:
+    needs: build-and-release
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      actions: write
+    outputs:
+      list_sha256: ${{ steps.propose.outputs.list_sha256 }}
+      published_sha256: ${{ steps.wait.outputs.published_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The installer downloads cosign from GitHub Releases once, with no
+      # retry; on 2026-11-09 that download failed in three runs within 16
+      # minutes and stranded a deploy. A failed first install is retried once
+      # after a pause. The retry has no continue-on-error, so a second failure
+      # still fails the job (tools/test_check_trust_signatures.py checks this).
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - id: propose
+        name: Propose the transitional custody list
+        if: ${{ env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
+        run: |
+          status=0
+          timeout -k 15 300 bash tools/custody-list-step.sh propose transitional "${IMAGE_DIGEST}" || status=$?
+          if [ "${status}" -ne 0 ]; then
+            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
+              echo "::error::custody list: no transitional proposal was dispatched (exit ${status})"
+            else
+              echo "::warning::custody list (report mode): no transitional proposal was dispatched (exit ${status})"
+            fi
+            exit 1
+          fi
+      - id: wait
+        name: Wait for exact signed public transitional custody list
+        if: ${{ (env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required') && steps.propose.outputs.list_sha256 != '' }}
+        env:
+          EXPECTED_LIST_SHA256: ${{ steps.propose.outputs.list_sha256 }}
+          CUSTODY_PUBLISHED_WAIT_ATTEMPTS: "40"
+          CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS: "15"
+        run: |
+          status=0
+          timeout -k 15 900 bash tools/custody-list-step.sh wait-published "${EXPECTED_LIST_SHA256}" || status=$?
+          if [ "${status}" -ne 0 ]; then
+            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
+              echo "::error::custody list: the signed transitional list is not public (exit ${status})"
+            else
+              echo "::warning::custody list (report mode): the signed transitional list is not public (exit ${status})"
+            fi
+            exit 1
+          fi
+
+  # Propose the final custody list (the rolled-out digest alone) after
+  # finalize-trust-artifacts succeeds, and only when custody-propose-transition
+  # proposed one. Same isolation as custody-propose-transition: no existing job
+  # needs it and continue-on-error is true while in report mode.
+  custody-propose-final:
+    needs: [build-and-release, finalize-trust-artifacts, custody-propose-transition]
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.custody-propose-transition.outputs.list_sha256 != '' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      actions: write
+    outputs:
+      list_sha256: ${{ steps.propose.outputs.list_sha256 }}
+      published_sha256: ${{ steps.wait.outputs.published_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The installer downloads cosign from GitHub Releases once, with no
+      # retry; on 2026-11-09 that download failed in three runs within 16
+      # minutes and stranded a deploy. A failed first install is retried once
+      # after a pause. The retry has no continue-on-error, so a second failure
+      # still fails the job (tools/test_check_trust_signatures.py checks this).
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - id: propose
+        name: Propose the final custody list
+        if: ${{ env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
+        run: |
+          status=0
+          timeout -k 15 300 bash tools/custody-list-step.sh propose final "${IMAGE_DIGEST}" || status=$?
+          if [ "${status}" -ne 0 ]; then
+            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
+              echo "::error::custody list: no final proposal was dispatched (exit ${status})"
+            else
+              echo "::warning::custody list (report mode): no final proposal was dispatched (exit ${status})"
+            fi
+            exit 1
+          fi
+      - id: wait
+        name: Wait for exact signed public final custody list
+        if: ${{ (env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required') && steps.propose.outputs.list_sha256 != '' }}
+        env:
+          EXPECTED_LIST_SHA256: ${{ steps.propose.outputs.list_sha256 }}
+          CUSTODY_PUBLISHED_WAIT_ATTEMPTS: "40"
+          CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS: "15"
+        run: |
+          status=0
+          timeout -k 15 900 bash tools/custody-list-step.sh wait-published "${EXPECTED_LIST_SHA256}" || status=$?
+          if [ "${status}" -ne 0 ]; then
+            if [ "${CUSTODY_LIST_MODE}" = "required" ]; then
+              echo "::error::custody list: the signed final list is not public (exit ${status})"
+            else
+              echo "::warning::custody list (report mode): the signed final list is not public (exit ${status})"
+            fi
+            exit 1
+          fi

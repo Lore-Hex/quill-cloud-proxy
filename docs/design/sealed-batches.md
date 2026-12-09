@@ -183,40 +183,56 @@ built from the commit it runs on:
 
 Nothing observed in the cloud project is an input.
 
-**One head.** The list before the new one is read from the repository's
-`main` branch, freshly fetched inside one serialized job, together with its
-signature. It is not read from the trust hosts, which could serve an older
-signed list, and not from the checkout a job happened to start with. "The
-first list ever" means that the file is absent from `main`, never that a
-fetch failed. A new list is pushed only on top of the head it was computed
-from; if `main` moved, the job reads the head again. All publishing jobs
-(release, daily re-issue, prune) run one at a time. So two different lists
-never get one issue time, and a re-issue cannot bring back a digest that a
-release has removed.
+**Producers propose; the trust signer checks and promotes.** A release, the
+daily re-issue and the manual prune never commit custody files to `main`.
+Each reads the accepted list from a fresh shallow clone of `main` together
+with its signature (never from the trust hosts, which could serve an older
+signed list, and never from the checkout a job started with), compares its
+clock with an outside time source, and builds a proposal in a private
+temporary directory: the proposed list and a proposal statement holding the
+kind (`transitional`, `final`, `reissue` or `prune`), the incoming digest
+when applicable, the SHA-256 of the accepted list it was computed from (or
+`none` when `main` holds no list yet), the SHA-256 of the proposed list,
+the commit the producing job runs on, the run identifier and the creation
+time. The producing job signs that statement keyless with its own pipeline
+identity and dispatches the trust signer with the proposed list, the
+statement and the statement's signature.
 
-**Signed only once it is on `main`.** A job first pushes the new list to
-`main`; the signing workflow then signs the bytes of the commit that started
-it. A job that stops before its push leaves nothing signed, so there is no
-signed list that the next job cannot see: a list is in the repository's
-history before it is signed, and its signature follows it there once the
-signing workflow has pushed it. A list on `main` whose signature has not
-arrived yet is still the head; the next job waits for it and never falls
-back to an older list. Before it
-writes a list, the publisher compares its clock with an outside time
-source and writes nothing if they differ by more than a minute.
+Only the trust signer promotes a proposal onto `main`. Before signing
+anything, it verifies the statement's signature under the pipeline identity
+and commit claims that belong to its kind, checks that the commit is on
+`main` and that the statement is recent against an outside clock, reads the
+accepted list and its signature from a fresh clone of `main`, checks that
+the proposal was computed from that exact accepted list, and checks the
+digest, issue-time and validity rules for its kind itself. If `main`'s
+accepted list has moved since the proposal was computed, the proposal is out
+of date and is dropped with a notice and no change. Otherwise the trust
+signer signs the list under its own identity, verifies that signature,
+checks that the list's issue time is at most 5 minutes ahead of the
+signature's transparency log time and that the bundle is within size and
+format limits, and commits the list and its signature together in one
+non-forced push on the cloned head (retrying from the fresh read of `main`
+if `main` moved).
 
-Each new list has an `issued_at` later than the one before, is signed by
-the same publish workflow that signs the other GCP trust files, and is
-public before the rollout that needs it starts.
+Because only that one job writes custody files and always commits list and
+signature together, `main` never holds a custody list without its
+signature, a plain commit to `main` cannot obtain a custody signature, an
+out-of-date proposal is dropped, and every new list has an `issued_at`
+strictly later than the one before and is public before a rollout that
+requires it starts. This rests on the signer's and producers' workflows
+being code on `main`, so any change to them is a public change to the
+repository.
 
 **Failed releases and pruning.** A failed rollout leaves its list in place,
 so the images of the release before it and the candidate both stay listed,
 and the daily re-issue keeps them listed, until a later release succeeds.
-A manually started job can prune: it writes a list that keeps only the
-digests it is given, each of which must already be listed. Pruning an image
-that still runs means it keeps the keys it holds and can pass them on, but
-can no longer be given any. A check warns when the list passes 16 digests,
-long before the limit of 64 could stop a release from adding its own.
+A manually started job can propose a prune: it keeps only the digests it is
+given, each of which must already be listed, and the trust signer checks
+that the proposed set is a non-empty subset of the accepted list before
+signing and committing it. Pruning an image that still runs means it keeps
+the keys it holds and can pass them on, but can no longer be given any. A
+check warns when the list passes 16 digests, long before the limit of 64
+could stop a release from adding its own.
 
 A digest that only ever ran through a manual change to an instance group is
 never listed, and instances of it cannot receive a key.

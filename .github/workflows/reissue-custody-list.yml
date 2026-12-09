@@ -1,35 +1,34 @@
-# Once a day: issue the custody list again, with the same digests, so that it
+# Once a day: propose the custody list again, with the same digests, so that it
 # does not expire.
 #
 # The custody list (trust-page/gcp/custody-accepted.json) names the gateway
 # images that may be handed a sealing key; docs/design/sealed-batches.md, "The
 # custody list". A list is valid for 14 days and a gateway hands out nothing
 # under one that has expired. A release publishes a new list, but releases can
-# be far apart, so this workflow re-issues the current one every day.
+# be far apart, so this workflow proposes a re-issue every day.
 # verify-trust-freshness.yml fails when the newest list is older than three
 # days, which is how a run of misses here is noticed.
 #
 # WHAT IT CAN CHANGE. Nothing but the two times: `tools/write-custody-list.py
 # reissue` copies the digests of the previous list. The previous list is read
-# from a fresh fetch of origin/main, with the bundle beside it verified
+# from a fresh shallow clone of origin/main, with the bundle beside it verified
 # (tools/custody-list-step.sh): never from the trust host, and nothing in the
 # cloud project is looked at, so this job needs no cloud identity and has none.
 #
-# NEVER BESIDE A RELEASE. It holds the deploy workflow's concurrency group for
-# the whole run, as relieve-mig-stockout.yml does. A re-issue that ran beside a
-# release could read the transitional list, wait, and write its digests back
-# after the release's final list had removed them. Queued, it reads whatever
-# list the release left. The new list is committed on exactly the head it was
-# read from and pushed without force; if main moved, the head is read and the
-# list computed again.
+# HOW IT REACHES MAIN. This workflow never pushes to main and has no push
+# credentials. It builds the proposed list and a proposal statement in a
+# private temporary directory, signs the statement keyless with cosign (so the
+# signing certificate names this workflow on main), and dispatches
+# publish-trust-gcp.yml with the proposal inputs. That workflow verifies the
+# statement, re-checks the re-issue rule against fresh main, signs the list,
+# checks its log time, and commits list and bundle together (or drops an
+# out-of-date proposal cleanly). This workflow then waits until the trust page
+# serves the signed list it proposed.
 #
-# HOW IT REACHES MAIN. The deploy workflow's own way of committing trust-page
-# files: the checkout's TRUST_PUSH_TOKEN, or the repository's deploy key when
-# it has one, as github-actions[bot]. The push starts publish-trust-gcp.yml,
-# which signs the list (nothing here signs), and that starts the publishers.
-# The run then waits until the signed list is public and checks that its issue
-# time is not ahead of the signature's transparency log time. No list is
-# written by a runner whose clock is more than 60 seconds from an outside one.
+# CONCURRENCY. Because maintenance runs never push to main and out-of-date
+# proposals are dropped cleanly by publish-trust-gcp.yml, they no longer take
+# the deploy workflow's concurrency group and cannot delay a release. Re-issue
+# and prune share their own queued concurrency group.
 #
 # A manual run does the same and is safe at any time.
 name: Re-issue custody list
@@ -41,30 +40,25 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: deploy-enclave-gcp
+  group: custody-list-maintenance
   cancel-in-progress: false
-  # Queue behind a release instead of replacing or being replaced.
+  # Queue maintenance runs in order without cancelling or holding up deploys.
   queue: max
 
 permissions:
-  contents: read # the push to main uses the checkout's token or the deploy key
+  contents: read
+  id-token: write
+  actions: write
 
 jobs:
   reissue:
-    # main only: this job pushes its HEAD to main.
     if: ${{ github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' }}
     runs-on: ubuntu-latest
-    # The lock is held this long at most: ten minutes for a signature that is
-    # behind, ten for the new list to go public, and the steps around them.
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
-          # Trust-artifact commits push directly to protected main, as the
-          # deploy workflow's do: the default GITHUB_TOKEN is refused by the
-          # required status checks, and this owner-provisioned token is not.
-          token: ${{ secrets.TRUST_PUSH_TOKEN }}
       # The installer downloads cosign from GitHub Releases once, with no
       # retry; on 2026-11-09 that download failed in three runs within 16
       # minutes and stranded a deploy. A failed first install is retried once
@@ -81,16 +75,16 @@ jobs:
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           cosign-release: v2.6.5
-      - id: publish
-        name: Re-issue the custody list on main
+      - id: propose
+        name: Propose a re-issued custody list
         env:
-          TR_TRUST_PUSH_DEPLOY_KEY: ${{ secrets.TR_TRUST_PUSH_DEPLOY_KEY }}
-        run: bash tools/custody-list-step.sh publish reissue
-      # Skipped when main holds no custody list yet: nothing was re-issued.
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/custody-list-step.sh propose reissue
+      # Skipped when main holds no custody list yet: nothing was proposed.
       - name: Wait for the signed public list
-        if: ${{ steps.publish.outputs.list_sha256 != '' }}
+        if: ${{ steps.propose.outputs.list_sha256 != '' }}
         env:
-          LIST_SHA256: ${{ steps.publish.outputs.list_sha256 }}
+          LIST_SHA256: ${{ steps.propose.outputs.list_sha256 }}
           CUSTODY_PUBLISHED_WAIT_ATTEMPTS: "40"
           CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS: "15"
         run: bash tools/custody-list-step.sh wait-published "${LIST_SHA256}"

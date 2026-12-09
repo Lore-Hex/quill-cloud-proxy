@@ -28,6 +28,31 @@ from the cloud project. tools/write-stage-d-policy.py writes that one.)
     validate FILE
         Strict parse and schema check of a file of at most 16 KiB; the exit
         status tells.
+    statement --kind K [--incoming D] (--prior FILE | --first) --list FILE
+              --source-commit SHA --run-id R --now N --out FILE
+        Write a proposal statement (tr.custody-proposal/1, sorted keys,
+        at most 4 KiB) binding a proposed list to its prior list, kind,
+        source commit, run id and creation time.
+    validate-statement FILE
+        Strict parse and schema check of a proposal statement of at most
+        4 KiB; the exit status tells.
+    check-proposal --statement FILE --list FILE (--prior FILE | --first)
+        Check that the proposed list satisfies the rule for the statement's
+        kind against the prior list, its hashes match the statement, its
+        issue time rises and its validity is 14 days.
+    check-proposal-time --statement FILE --list FILE --now N
+        Refuse a statement older than an hour or ahead of N, or a proposed
+        list that has expired at N or claims an issue time more than 300
+        seconds ahead of N.
+    decode-b64 --limit N --out FILE
+        Decode strict single-line standard base64 from stdin, refusing any
+        line break, non-base64 character, non-canonical padding or decoded
+        length outside 1..N bytes, and write the decoded bytes atomically.
+    check-bundle --bundle BUNDLE [--cert-out FILE]
+        Check that BUNDLE (at most 64 KiB) is a protobuf bundle with a
+        message signature, one transparency log entry and a signing
+        certificate (no bare public key), optionally writing the
+        certificate DER to FILE.
     check-log-time --bundle BUNDLE FILE
         Refuse a list whose issue time is more than 300 seconds later than
         the transparency log's integrated time of its signature, and a
@@ -63,7 +88,10 @@ Exit status: 0 done, 1 refused (the reason is on stderr), 2 wrong usage.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,10 +102,26 @@ from typing import Any, Iterable, Sequence
 
 
 SCHEMA = "tr.custody-accepted/1"
+STATEMENT_SCHEMA = "tr.custody-proposal/1"
 PLANE = "gcp"
 # In the order they are written.
 LIST_KEYS = ("schema", "plane", "issued_at", "expires_at", "image_digests")
+STATEMENT_BASE_KEYS = (
+    "schema",
+    "plane",
+    "kind",
+    "prior_sha256",
+    "list_sha256",
+    "source_commit",
+    "run_id",
+    "created_at",
+)
+PROPOSAL_KINDS = ("transitional", "final", "reissue", "prune")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+RUN_ID_RE = re.compile(r"[0-9]{1,32}")
+B64_RE = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
 MAX_DIGESTS = 64
 VALIDITY_SECONDS = 14 * 24 * 3600
 MAX_VALIDITY_SECONDS = 15 * 24 * 3600
@@ -87,10 +131,13 @@ MAX_TIME = 2**53
 # list or a bundle that a gateway would refuse for its size; the longest list
 # this tool can write, 64 digests, is about 5 KiB.
 MAX_LIST_BYTES = 16 * 1024
+MAX_STATEMENT_BYTES = 4 * 1024
 MAX_BUNDLE_BYTES = 64 * 1024
 BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 # A list may not claim an issue time further ahead of its signature's log time.
 MAX_ISSUE_LEAD_SECONDS = 300
+# A proposal statement is promoted only within an hour of its creation.
+MAX_STATEMENT_AGE_SECONDS = 3600
 # The freshness check: the daily re-issue keeps the newest list younger.
 MAX_AGE_SECONDS = 3 * 24 * 3600
 # The freshness check: failed releases leave their candidates listed, and a
@@ -191,6 +238,214 @@ def read_list(path: Path) -> dict[str, Any]:
     return validate_list(_strict_json(raw, f"custody list {path}"))
 
 
+def validate_statement(payload: object) -> dict[str, Any]:
+    if type(payload) is not dict:
+        raise ValueError("custody proposal statement must be a JSON object")
+    all_allowed = set(STATEMENT_BASE_KEYS) | {"incoming"}
+    unknown = set(payload) - all_allowed
+    if unknown:
+        raise ValueError(f"unknown custody proposal statement keys: {sorted(map(str, unknown))!r}")
+    kind = payload.get("kind")
+    if type(kind) is not str or kind not in PROPOSAL_KINDS:
+        raise ValueError("custody proposal statement kind is invalid")
+    expected = set(STATEMENT_BASE_KEYS) | ({"incoming"} if kind in ("transitional", "final") else set())
+    extra = set(payload) - expected
+    missing = expected - set(payload)
+    if extra:
+        raise ValueError(f"custody proposal statement of kind {kind} may not carry {sorted(extra)!r}")
+    if missing:
+        raise ValueError(f"missing custody proposal statement keys: {sorted(missing)!r}")
+    if payload["schema"] != STATEMENT_SCHEMA or payload["plane"] != PLANE:
+        raise ValueError("custody proposal statement schema or plane is invalid")
+    if kind in ("transitional", "final"):
+        validate_digest(payload["incoming"])
+    prior_sha = payload["prior_sha256"]
+    if type(prior_sha) is not str:
+        raise ValueError("custody proposal statement prior_sha256 must be a string")
+    if prior_sha == "none":
+        if kind != "transitional":
+            raise ValueError(f"custody proposal statement of kind {kind} may not use prior_sha256 'none'")
+    elif SHA256_HEX_RE.fullmatch(prior_sha) is None:
+        raise ValueError(f"invalid custody proposal statement prior_sha256: {prior_sha!r}")
+    list_sha = payload["list_sha256"]
+    if type(list_sha) is not str or SHA256_HEX_RE.fullmatch(list_sha) is None:
+        raise ValueError(f"invalid custody proposal statement list_sha256: {list_sha!r}")
+    source_commit = payload["source_commit"]
+    if type(source_commit) is not str or COMMIT_SHA_RE.fullmatch(source_commit) is None:
+        raise ValueError(f"invalid custody proposal statement source_commit: {source_commit!r}")
+    run_id = payload["run_id"]
+    if type(run_id) is not str or RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError(f"invalid custody proposal statement run_id: {run_id!r}")
+    created_at = payload["created_at"]
+    if not _is_time(created_at) or created_at < 1:
+        raise ValueError("custody proposal statement created_at must be positive integer Unix seconds")
+    return payload
+
+
+def read_statement(path: Path) -> dict[str, Any]:
+    raw = _read_limited(path, MAX_STATEMENT_BYTES, "custody proposal statement")
+    return validate_statement(_strict_json(raw, f"custody proposal statement {path}"))
+
+
+def encoded_statement(payload: dict[str, Any]) -> bytes:
+    validate_statement(payload)
+    data = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    if len(data) > MAX_STATEMENT_BYTES:
+        raise ValueError(f"custody proposal statement is larger than {MAX_STATEMENT_BYTES} bytes")
+    return data
+
+
+def check_proposal(
+    statement: dict[str, Any],
+    *,
+    list_raw: bytes,
+    prior_raw: bytes | None,
+) -> dict[str, Any]:
+    """Verify that `list_raw` satisfies the rule for `statement['kind']`
+    against `prior_raw` (None when main holds no accepted list)."""
+    statement = validate_statement(statement)
+    if len(list_raw) > MAX_LIST_BYTES:
+        raise ValueError(f"proposed custody list is larger than {MAX_LIST_BYTES} bytes")
+    actual_list_sha = hashlib.sha256(list_raw).hexdigest()
+    if actual_list_sha != statement["list_sha256"]:
+        raise ValueError(
+            f"proposed custody list sha256 {actual_list_sha} does not match statement {statement['list_sha256']}"
+        )
+    proposed = validate_list(_strict_json(list_raw, "proposed custody list"))
+    if proposed["issued_at"] < 1:
+        raise ValueError("proposed custody list issued_at must be positive Unix seconds")
+    if proposed["expires_at"] - proposed["issued_at"] != VALIDITY_SECONDS:
+        raise ValueError(
+            f"proposed custody list must be valid for {VALIDITY_SECONDS} seconds (14 days)"
+        )
+    kind = statement["kind"]
+    prior: dict[str, Any] | None
+    if prior_raw is None:
+        if statement["prior_sha256"] != "none":
+            raise ValueError("statement names a prior custody list, but none was given")
+        if kind != "transitional":
+            raise ValueError(f"{kind} proposal requires a prior custody list")
+        prior = None
+    else:
+        if len(prior_raw) > MAX_LIST_BYTES:
+            raise ValueError(f"prior custody list is larger than {MAX_LIST_BYTES} bytes")
+        actual_prior_sha = hashlib.sha256(prior_raw).hexdigest()
+        if actual_prior_sha != statement["prior_sha256"]:
+            raise ValueError(
+                f"prior custody list sha256 {actual_prior_sha} does not match statement {statement['prior_sha256']}"
+            )
+        prior = validate_list(_strict_json(prior_raw, "prior custody list"))
+        if proposed["issued_at"] <= prior["issued_at"]:
+            raise ValueError(
+                f"proposed custody list issued_at {proposed['issued_at']} is not later than "
+                f"the prior custody list's ({prior['issued_at']})"
+            )
+    if kind == "transitional":
+        expected = {statement["incoming"]}
+        if prior is not None:
+            expected.update(prior["image_digests"])
+        if proposed["image_digests"] != sorted(expected):
+            raise ValueError(
+                "transitional proposal image_digests must be exactly the prior list plus the incoming digest"
+            )
+    elif kind == "final":
+        assert prior is not None
+        if statement["incoming"] not in prior["image_digests"]:
+            raise ValueError(
+                f"the prior custody list does not name {statement['incoming']}: "
+                "the transitional list of this release is not accepted"
+            )
+        if proposed["image_digests"] != [statement["incoming"]]:
+            raise ValueError("final proposal image_digests must be exactly the incoming digest alone")
+    elif kind == "reissue":
+        assert prior is not None
+        if proposed["image_digests"] != prior["image_digests"]:
+            raise ValueError("reissue proposal image_digests must equal the prior list's unchanged")
+    else:
+        assert prior is not None
+        if not set(proposed["image_digests"]).issubset(set(prior["image_digests"])):
+            raise ValueError("prune proposal image_digests must be a subset of the prior list's")
+    return proposed
+
+
+def build_statement(
+    *,
+    kind: str,
+    list_raw: bytes,
+    source_commit: str,
+    run_id: str,
+    created_at: int,
+    incoming: str | None = None,
+    prior_raw: bytes | None = None,
+) -> dict[str, Any]:
+    if len(list_raw) > MAX_LIST_BYTES:
+        raise ValueError(f"proposed custody list is larger than {MAX_LIST_BYTES} bytes")
+    prior_sha = "none" if prior_raw is None else hashlib.sha256(prior_raw).hexdigest()
+    payload: dict[str, Any] = {
+        "schema": STATEMENT_SCHEMA,
+        "plane": PLANE,
+        "kind": kind,
+        "prior_sha256": prior_sha,
+        "list_sha256": hashlib.sha256(list_raw).hexdigest(),
+        "source_commit": source_commit,
+        "run_id": run_id,
+        "created_at": created_at,
+    }
+    if incoming is not None:
+        payload["incoming"] = incoming
+    validate_statement(payload)
+    check_proposal(payload, list_raw=list_raw, prior_raw=prior_raw)
+    return payload
+
+
+def check_proposal_time(statement: dict[str, Any], payload: dict[str, Any], now: int) -> None:
+    validate_statement(statement)
+    validate_list(payload)
+    if type(now) is not int or not 1 <= now <= MAX_TIME:
+        raise ValueError("--now must be whole Unix seconds")
+    age = now - statement["created_at"]
+    if age < 0:
+        raise ValueError(
+            f"custody proposal statement created_at {statement['created_at']} is ahead of the clock {now}"
+        )
+    if age > MAX_STATEMENT_AGE_SECONDS:
+        raise ValueError(
+            f"custody proposal statement created_at {statement['created_at']} is {age} seconds old, "
+            f"more than {MAX_STATEMENT_AGE_SECONDS}"
+        )
+    if now >= payload["expires_at"]:
+        raise ValueError(
+            f"proposed custody list expired {now - payload['expires_at']} seconds ago"
+        )
+    if payload["issued_at"] > now + MAX_ISSUE_LEAD_SECONDS:
+        raise ValueError(
+            f"proposed custody list issued_at {payload['issued_at']} is more than "
+            f"{MAX_ISSUE_LEAD_SECONDS} seconds ahead of the clock {now}"
+        )
+
+
+def decode_strict_base64(raw: bytes, limit: int, what: str) -> bytes:
+    """Decode single-line standard base64 with an exact decoded byte limit."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("base64 limit must be a positive integer")
+    max_encoded = ((limit + 2) // 3) * 4
+    if not raw:
+        raise ValueError(f"{what} is empty")
+    if len(raw) > max_encoded:
+        raise ValueError(f"{what} is larger than the {limit}-byte limit")
+    if len(raw) % 4 != 0 or B64_RE.fullmatch(raw) is None:
+        raise ValueError(f"{what} is not strict single-line standard base64")
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"{what} is not valid base64: {exc}") from exc
+    if not 1 <= len(decoded) <= limit:
+        raise ValueError(f"{what} decoded to {len(decoded)} bytes, outside 1..{limit}")
+    if base64.b64encode(decoded) != raw:
+        raise ValueError(f"{what} is not canonical standard base64")
+    return decoded
+
+
 def build_list(
     command: str,
     *,
@@ -265,10 +520,7 @@ def encoded_list(payload: dict[str, Any]) -> bytes:
     return (json.dumps(ordered, indent=2) + "\n").encode("utf-8")
 
 
-def write_list(path: Path, payload: dict[str, Any]) -> None:
-    """Write the whole list or nothing: a refusal or a failed write never
-    leaves part of a list at `path`."""
-    data = encoded_list(payload)
+def _write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -284,6 +536,44 @@ def write_list(path: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def write_list(path: Path, payload: dict[str, Any]) -> None:
+    """Write the whole list or nothing: a refusal or a failed write never
+    leaves part of a list at `path`."""
+    _write_atomic(path, encoded_list(payload))
+
+
+def write_statement(path: Path, payload: dict[str, Any]) -> None:
+    """Write the whole proposal statement or nothing."""
+    _write_atomic(path, encoded_statement(payload))
+
+
+def bundle_certificate_der(bundle_raw: bytes) -> bytes:
+    """The DER signing certificate of a new-format message-signature bundle
+    that carries one transparency log entry and no bare public key."""
+    integrated_time(bundle_raw)
+    bundle = _strict_json(bundle_raw, "bundle")
+    assert type(bundle) is dict
+    material = bundle.get("verificationMaterial")
+    if type(material) is not dict or "publicKey" in material:
+        raise ValueError("the bundle carries no signing certificate")
+    raw_cert: object = None
+    if type(material.get("certificate")) is dict:
+        raw_cert = material["certificate"].get("rawBytes")
+    elif type(material.get("x509CertificateChain")) is dict:
+        chain = material["x509CertificateChain"].get("certificates")
+        if type(chain) is list and chain and type(chain[0]) is dict:
+            raw_cert = chain[0].get("rawBytes")
+    if type(raw_cert) is not str:
+        raise ValueError("the bundle carries no signing certificate")
+    try:
+        der = base64.b64decode(raw_cert, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"the bundle certificate is not valid base64: {exc}") from exc
+    if not der:
+        raise ValueError("the bundle carries an empty signing certificate")
+    return der
 
 
 def integrated_time(bundle_raw: bytes) -> int:
@@ -407,6 +697,24 @@ def _seconds_argument(value: str) -> int:
     return int(value)
 
 
+def _commit_argument(value: str) -> str:
+    if COMMIT_SHA_RE.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(f"not a 40-hex commit sha: {value!r}")
+    return value
+
+
+def _run_id_argument(value: str) -> str:
+    if RUN_ID_RE.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(f"not a decimal run id: {value!r}")
+    return value
+
+
+def _positive_limit_argument(value: str) -> int:
+    if re.fullmatch(r"[1-9][0-9]{0,7}", value) is None:
+        raise argparse.ArgumentTypeError(f"not a positive byte limit: {value!r}")
+    return int(value)
+
+
 class _Once(argparse.Action):
     """An option that may be given once: a second value never replaces the first."""
 
@@ -448,6 +756,42 @@ def _parser() -> argparse.ArgumentParser:
     validate = commands.add_parser("validate", allow_abbrev=False)
     validate.add_argument("file", type=Path)
 
+    statement = commands.add_parser("statement", allow_abbrev=False)
+    statement.add_argument("--kind", choices=PROPOSAL_KINDS, required=True, action=_Once)
+    statement.add_argument("--incoming", type=_digest_argument, action=_Once)
+    stmt_prior = statement.add_mutually_exclusive_group(required=True)
+    stmt_prior.add_argument("--prior", type=Path, action=_Once)
+    stmt_prior.add_argument("--first", nargs=0, action=_Once)
+    statement.add_argument("--list", dest="list_file", type=Path, required=True, action=_Once)
+    statement.add_argument("--source-commit", type=_commit_argument, required=True, action=_Once)
+    statement.add_argument("--run-id", type=_run_id_argument, required=True, action=_Once)
+    statement.add_argument("--now", type=_seconds_argument, required=True, action=_Once)
+    statement.add_argument("--out", type=Path, required=True, action=_Once)
+
+    validate_stmt = commands.add_parser("validate-statement", allow_abbrev=False)
+    validate_stmt.add_argument("file", type=Path)
+
+    proposal = commands.add_parser("check-proposal", allow_abbrev=False)
+    proposal.add_argument("--statement", type=Path, required=True, action=_Once)
+    proposal.add_argument("--list", dest="list_file", type=Path, required=True, action=_Once)
+    prop_prior = proposal.add_mutually_exclusive_group(required=True)
+    prop_prior.add_argument("--prior", type=Path, action=_Once)
+    prop_prior.add_argument("--first", nargs=0, action=_Once)
+
+    proposal_time = commands.add_parser("check-proposal-time", allow_abbrev=False)
+    proposal_time.add_argument("--statement", type=Path, required=True, action=_Once)
+    proposal_time.add_argument("--list", dest="list_file", type=Path, required=True, action=_Once)
+    proposal_time.add_argument("--now", type=_seconds_argument, required=True, action=_Once)
+
+    decode = commands.add_parser("decode-b64", allow_abbrev=False)
+    decode.add_argument("--limit", type=_positive_limit_argument, required=True, action=_Once)
+    decode.add_argument("--name", action=_Once)
+    decode.add_argument("--out", type=Path, required=True, action=_Once)
+
+    check_bundle = commands.add_parser("check-bundle", allow_abbrev=False)
+    check_bundle.add_argument("--bundle", type=Path, required=True, action=_Once)
+    check_bundle.add_argument("--cert-out", type=Path, action=_Once)
+
     log_time = commands.add_parser("check-log-time", allow_abbrev=False)
     log_time.add_argument("--bundle", type=Path, required=True, action=_Once)
     log_time.add_argument("file", type=Path)
@@ -465,6 +809,63 @@ def _parser() -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> int:
     if args.command == "validate":
         read_list(args.file)
+        return 0
+    if args.command == "validate-statement":
+        read_statement(args.file)
+        return 0
+    if args.command == "statement":
+        prior_path = getattr(args, "prior", None)
+        if (prior_path is None) != bool(getattr(args, "first", None)):
+            raise ValueError("statement takes exactly one of --prior and --first")
+        list_raw = _read_limited(args.list_file, MAX_LIST_BYTES, "proposed custody list")
+        prior_raw = _read_limited(prior_path, MAX_LIST_BYTES, "prior custody list") if prior_path is not None else None
+        payload = build_statement(
+            kind=args.kind,
+            list_raw=list_raw,
+            source_commit=args.source_commit,
+            run_id=args.run_id,
+            created_at=args.now,
+            incoming=getattr(args, "incoming", None),
+            prior_raw=prior_raw,
+        )
+        write_statement(args.out, payload)
+        print(
+            f"custody proposal statement {payload['kind']}: list_sha256={payload['list_sha256']} "
+            f"prior_sha256={payload['prior_sha256']}"
+        )
+        return 0
+    if args.command == "check-proposal":
+        prior_path = getattr(args, "prior", None)
+        if (prior_path is None) != bool(getattr(args, "first", None)):
+            raise ValueError("check-proposal takes exactly one of --prior and --first")
+        stmt = read_statement(args.statement)
+        list_raw = _read_limited(args.list_file, MAX_LIST_BYTES, "proposed custody list")
+        prior_raw = _read_limited(prior_path, MAX_LIST_BYTES, "prior custody list") if prior_path is not None else None
+        proposed = check_proposal(stmt, list_raw=list_raw, prior_raw=prior_raw)
+        print(
+            f"custody proposal {stmt['kind']}: verified {len(proposed['image_digests'])} digests "
+            f"issued_at={proposed['issued_at']}"
+        )
+        return 0
+    if args.command == "check-proposal-time":
+        stmt = read_statement(args.statement)
+        proposed = read_list(args.list_file)
+        check_proposal_time(stmt, proposed, args.now)
+        print(
+            f"custody proposal times ok: created_at={stmt['created_at']} "
+            f"issued_at={proposed['issued_at']} now={args.now}"
+        )
+        return 0
+    if args.command == "decode-b64":
+        max_encoded = ((args.limit + 2) // 3) * 4
+        raw = sys.stdin.buffer.read(max_encoded + 1)
+        decoded = decode_strict_base64(raw, args.limit, args.name or "input")
+        _write_atomic(args.out, decoded)
+        return 0
+    if args.command == "check-bundle":
+        der = bundle_certificate_der(_read_limited(args.bundle, MAX_BUNDLE_BYTES, "bundle"))
+        if getattr(args, "cert_out", None) is not None:
+            _write_atomic(args.cert_out, der)
         return 0
     if args.command == "check-log-time":
         payload = read_list(args.file)
