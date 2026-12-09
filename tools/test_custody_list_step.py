@@ -1844,8 +1844,12 @@ class StageTests(StepHarness):
                     self.assertFalse(os.path.lexists(other))
                     self.assertFalse(os.path.lexists(private))
 
-        # Whatever kind of thing is left at a destination, by a removal that
-        # leaves that one name alone.
+        # Whatever kind of thing is left at a destination by a first removal
+        # that leaves that one name alone. Only stage's first removal (the one
+        # that names the private directory) is changed: every later `rm`, the
+        # exit handler's among them, is the real one. So what is still at the
+        # destination afterwards was left there by stage itself: it did not
+        # write into it, and its exit handler did not remove it either.
         real_rm = shutil.which("rm")
         assert real_rm is not None
         for which, occupied in destinations.items():
@@ -1871,10 +1875,10 @@ class StageTests(StepHarness):
                             [
                                 f"#!{sys.executable} -S",
                                 "import subprocess, sys",
-                                f"args = [arg for arg in sys.argv[1:] if not arg.endswith({'/gcp/' + occupied.name!r})]",
-                                'if any(not arg.startswith("-") for arg in args):',
-                                f"    sys.exit(subprocess.call([{real_rm!r}, *args]))",
-                                "sys.exit(0)",
+                                "args = sys.argv[1:]",
+                                'if any(arg.endswith("/gcp/.custody-stage") for arg in args):',
+                                f"    args = [arg for arg in args if not arg.endswith({'/gcp/' + occupied.name!r})]",
+                                f"sys.exit(subprocess.call([{real_rm!r}, *args]))",
                                 "",
                             ]
                         ),

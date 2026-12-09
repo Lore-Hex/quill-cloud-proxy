@@ -1208,10 +1208,18 @@ def _gh_api_bytes(
     """Call `gh api <endpoint>` with file-backed output, a time limit and retries.
 
     Each try runs through `_supervise`: its process group is ended exactly
-    once, whatever happens. TERM, INT or HUP during a try ends this program
-    once the group has been ended, and no further try is made: by the signal's
-    own effect when `_supervise` releases it, and otherwise (the program has
-    a handler for it that returns) with status 128 plus the signal's number.
+    once, whatever happens. When `_supervise` reports a signal (TERM, INT or
+    HUP came during the try and was seen at one of its looks), no further try
+    is made and this raises SystemExit with status 128 plus the signal's
+    number. That is reached only in a program whose handler for the signal
+    returns. This tool installs none: with it TERM and HUP end the program,
+    and INT raises KeyboardInterrupt, when `_supervise` releases the signal,
+    which is before any further try.
+
+    What `_supervise` does not report is not known here. A signal that came
+    after its last look takes its normal effect at the release and the try's
+    own outcome stands. What a handler of the program raises at the release
+    is treated like any other error of a try: an OSError is retried.
     """
     last_error = "unknown error"
     for attempt in range(1, retries + 1):
@@ -1276,11 +1284,16 @@ def _run_bounded(
 
     The command runs through `_supervise`, which says what a limit covers and
     ends the command's process group exactly once on every way out. Returns
-    the command's own status, 124 when the limit was reached, and 127 when it
-    could not be started. TERM, INT or HUP during the call (also while the
-    command was being started) takes its own effect once the group has been
-    ended; if the program has a handler for it that returns, this returns 128
-    plus the signal's number.
+    the command's own status, 124 when the limit was reached, 127 when it
+    could not be started, and 128 plus the signal's number when `_supervise`
+    reports a signal (TERM, INT or HUP came during the call, also while the
+    command was being started, and was seen at one of its looks).
+
+    That last status is reached only in a program whose handler for the
+    signal returns. This tool installs none: with it TERM and HUP end the
+    program, and INT raises KeyboardInterrupt, when `_supervise` releases the
+    signal. A signal that came after the last look is not reported: this
+    returns the command's own status and the signal takes its normal effect.
     """
     if not command:
         raise ValueError("run-bounded requires a command")
