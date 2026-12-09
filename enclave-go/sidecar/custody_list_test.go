@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,8 +33,9 @@ import (
 	"github.com/tinfoilsh/tinfoil-go/verifier/sigstore"
 )
 
-// The fixtures under testdata/signed-blobs are real signed files copied from
-// this repository's trust-page directory. See testdata/README.md.
+// The fixtures under testdata/signed-blobs are real signed files: the custody
+// list from its branch, the others from this repository's trust-page
+// directory. See testdata/README.md.
 const (
 	// The first custody list, signed by the custody list's own workflow: its
 	// SHA-256 and the integrated time of its transparency log entry.
@@ -336,8 +338,12 @@ func TestVerifyBlobRefusesAChangedOrMalformedBundle(t *testing.T) {
 		{
 			name: "integrated time moved by one second",
 			bundle: editJSON(t, blob.bundle, func(bundle map[string]any) {
-				firstLogEntry(t, bundle)["integratedTime"] = "1796750531"
+				// One second after the fixture's own log time: still inside the
+				// signing certificate's ten minutes, so that only the log's
+				// signature over the time can refuse it.
+				firstLogEntry(t, bundle)["integratedTime"] = strconv.FormatInt(realListIntegratedTime+1, 10)
 			}),
+			reason: "log inclusion",
 		},
 		{
 			name: "no signed entry timestamp",

@@ -4,12 +4,11 @@ parsing and TrustedRouter's local policy checks; tests replace the report data
 and measurements and stub network collateral verification. The upstream
 project is licensed under Apache-2.0.
 
-`signed-blobs/` holds real signed files copied from this repository's
-`trust-page/` directory, each with its signature bundle as `<file>.bundle`.
-The two protobuf bundles verify without the network against the trusted root
-embedded in the verifier fork, and they keep verifying: a signing certificate
-is checked at the transparency log's integrated time, not at the time of the
-test.
+`signed-blobs/` holds real signed files, each with its signature bundle as
+`<file>.bundle`; where each was copied from is said below. The protobuf
+bundles verify without the network against the trusted root embedded in the
+verifier fork, and they keep verifying: a signing certificate is checked at
+the transparency log's integrated time, not at the time of the test.
 
 - `custody_list.json`: the first custody list, `custody-accepted.json` of the
   branch `custody-list-gcp` as issued on 2026-12-09, signed by

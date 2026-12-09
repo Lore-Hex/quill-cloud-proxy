@@ -54,8 +54,9 @@ const (
 	// refuses an answer that carries any other name.
 	custodyListPolicy = "custody-list-gcp-v1"
 
-	// The custody list is signed by the GCP trust publisher workflow on the
-	// main branch. Both values are compared as whole strings, not as patterns.
+	// The custody list is signed by its own workflow on the main branch,
+	// which signs nothing else. Both values are compared as whole strings,
+	// not as patterns.
 	custodyListSignerIdentity = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main"
 	custodyListSignerIssuer   = "https://token.actions.githubusercontent.com"
 
