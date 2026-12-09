@@ -2465,6 +2465,14 @@ class TestSharedHostnameForFailover(DeployHarness):
         self.assertFalse(self.state_file("verify.log").exists())
 
 
+class TestNimblewayBinding(DeployHarness):
+    def test_requires_explicit_sealed_secret_selection(self) -> None:
+        default = self.run_script("print-env")
+        self.assertNotIn("QUILL_NIMBLEWAY_SECRET", json.loads(default.stdout))
+        selected = self.run_script("print-env", QUILL_NIMBLEWAY_SECRET="nimbleway-fixture")
+        self.assertEqual(json.loads(selected.stdout)["QUILL_NIMBLEWAY_SECRET"], "nimbleway-fixture")
+
+
 class TestContextDevBinding(DeployHarness):
     def test_default_context_dev_binding(self) -> None:
         result = self.run_script("print-env")
