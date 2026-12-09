@@ -45,6 +45,7 @@ const (
 
 type ProviderKeys struct {
 	Alibaba    string
+	BytePlus   string
 	FALStandby string
 	OpenAI     string
 	XAI        string
@@ -108,8 +109,9 @@ func NewRegistry(keys ProviderKeys, client *http.Client) *Registry {
 		falStandby: keys.FALStandby,
 		http:       &clone,
 		keys: map[string]string{
-			"alibaba": keys.Alibaba,
-			"openai":  keys.OpenAI, "grok": keys.XAI, "decart": keys.Decart,
+			"alibaba":  keys.Alibaba,
+			"byteplus": keys.BytePlus,
+			"openai":   keys.OpenAI, "grok": keys.XAI, "decart": keys.Decart,
 			"recraft": keys.Recraft, "bfl": keys.BFL, "nscale": keys.Nscale,
 			"krea":      keys.Krea,
 			"fal":       keys.FAL,
@@ -142,6 +144,9 @@ func (r *Registry) Generate(
 	key := strings.TrimSpace(providerAPIKey)
 	if resolved.Spec.Provider == "alibaba" && key != "" {
 		return nil, fmt.Errorf("Alibaba image generation requires managed credits")
+	}
+	if resolved.Spec.Provider == "byteplus" && key != "" {
+		return nil, fmt.Errorf("BytePlus image generation requires managed credits")
 	}
 	if key == "" {
 		key = strings.TrimSpace(r.keys[resolved.Spec.Provider])
@@ -215,15 +220,17 @@ func (r *Registry) Generate(
 		return nil, decodeProviderError(resp.StatusCode, responseBody)
 	}
 	var upstream struct {
-		Created int64 `json:"created"`
+		Model   string `json:"model"`
+		Created int64  `json:"created"`
 		Data    []struct {
 			B64JSON string `json:"b64_json"`
 		} `json:"data"`
 		Usage struct {
-			InputTokens  int                      `json:"input_tokens"`
-			OutputTokens int                      `json:"output_tokens"`
-			TotalTokens  int                      `json:"total_tokens"`
-			InputDetails *openAIImageInputDetails `json:"input_tokens_details"`
+			GeneratedImages int                      `json:"generated_images"`
+			InputTokens     int                      `json:"input_tokens"`
+			OutputTokens    int                      `json:"output_tokens"`
+			TotalTokens     int                      `json:"total_tokens"`
+			InputDetails    *openAIImageInputDetails `json:"input_tokens_details"`
 		} `json:"usage"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(responseBody))
@@ -241,6 +248,9 @@ func (r *Registry) Generate(
 	}
 	if len(upstream.Data) == 0 || len(upstream.Data) > resolved.N {
 		return nil, fmt.Errorf("image provider returned an invalid image count")
+	}
+	if resolved.Spec.Provider == "byteplus" && (upstream.Model != resolved.Spec.UpstreamID || upstream.Usage.GeneratedImages != 1) {
+		return nil, fmt.Errorf("BytePlus model or billed image count differs from the quote")
 	}
 	images := make([]GeneratedImage, 0, len(upstream.Data))
 	for _, item := range upstream.Data {
@@ -369,6 +379,10 @@ func nativeRequest(resolved *ResolvedRequest) (string, map[string]any, error) {
 		"n": resolved.N, "response_format": "b64_json",
 	}
 	switch resolved.Spec.Provider {
+	case "byteplus":
+		return "https://ark.ap-southeast.bytepluses.com/api/v3/images/generations", map[string]any{
+			"model": resolved.Spec.UpstreamID, "prompt": resolved.Request.Prompt, "size": "2048x2048", "response_format": "b64_json",
+		}, nil
 	case "openai":
 		// GPT Image models always return base64; response_format is DALL-E-only.
 		delete(base, "response_format")
@@ -1042,6 +1056,10 @@ func decodeExactJSON(raw []byte, target any) error {
 
 func validateOutputShape(resolved *ResolvedRequest, generated *GeneratedImage) error {
 	switch resolved.Spec.Provider {
+	case "byteplus":
+		if generated.Width != 2048 || generated.Height != 2048 {
+			return fmt.Errorf("BytePlus image dimensions do not match the quote")
+		}
 	case "alibaba":
 		if generated.Width != 1024 || generated.Height != 1024 {
 			return fmt.Errorf("Alibaba image dimensions do not match the quote")
