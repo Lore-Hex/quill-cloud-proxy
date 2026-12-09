@@ -70,6 +70,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 			return
 		}
 		now := m.now()
+		m.pruneOwnRequests(now.Add(-ownRequestMemory))
 
 		// 1. Poll active requests and retire those whose 2-minute watch has ended.
 		if len(s.active) > 0 {
@@ -80,10 +81,6 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 				}
 				now = m.now()
 				if !now.Before(req.expiresAt) {
-					m.pollResponses(ctx, req)
-					if ctx.Err() != nil {
-						return
-					}
 					m.retireOutRequest(ctx, req)
 					if ctx.Err() != nil {
 						return
@@ -98,7 +95,10 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 					continue
 				}
 				if !now.Before(req.nextPollAt) {
-					m.pollResponses(ctx, req)
+					watchLeft := req.expiresAt.Sub(now)
+					watchCtx, watchCancel := context.WithTimeout(ctx, watchLeft)
+					m.pollResponses(watchCtx, req)
+					watchCancel()
 					if ctx.Err() != nil {
 						return
 					}
@@ -345,15 +345,23 @@ func (m *Manager) publishRequest(ctx context.Context, s *requestsOutState, forRo
 	name := prefixRequests + id.String() + ".json"
 	writtenAt := m.now()
 	m.recordOwnRequest(name, writtenAt)
+	createdOK := false
+	defer func() {
+		if !createdOK {
+			m.removeOwnRequest(name)
+		}
+	}()
 
 	gen, createErr := m.store.Create(ctx, name, requestBytes)
+	if ctx.Err() != nil {
+		return false, custody.RequestID{}
+	}
 	if createErr != nil {
-		if ctx.Err() == nil {
-			m.counts.addOpError("create_request")
-		}
+		m.counts.addOpError("create_request")
 		s.lastPublishFailedAt = m.now()
 		return false, custody.RequestID{}
 	}
+	createdOK = true
 
 	writtenAt = m.now()
 	m.recordOwnRequest(name, writtenAt)
@@ -381,16 +389,21 @@ func (m *Manager) publishRequest(ctx context.Context, s *requestsOutState, forRo
 	return true, id
 }
 
-func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
-	if ctx.Err() != nil {
+func (m *Manager) pollResponses(watchCtx context.Context, req *outRequest) {
+	if watchCtx.Err() != nil || !m.now().Before(req.expiresAt) {
 		return
 	}
 	prefix := prefixResponses + req.id.String() + "/"
-	objects, err := m.store.List(ctx, prefix, req.cursor, responsePollListLimit)
+	objects, err := m.store.List(watchCtx, prefix, req.cursor, responsePollListLimit)
+	if watchCtx.Err() != nil || !m.now().Before(req.expiresAt) {
+		return
+	}
 	if err != nil {
-		if ctx.Err() == nil {
-			m.counts.addOpError("list_responses")
-		}
+		m.counts.addOpError("list_responses")
+		return
+	}
+	if len(objects) == 0 {
+		req.cursor = ""
 		return
 	}
 
@@ -402,8 +415,9 @@ func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
 	}
 
 	examined := 0
-	for _, obj := range objects {
-		if ctx.Err() != nil {
+	lastExaminedIndex := -1
+	for i, obj := range objects {
+		if watchCtx.Err() != nil || !m.now().Before(req.expiresAt) {
 			return
 		}
 		if examined >= responsePollExamineLimit {
@@ -418,18 +432,28 @@ func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
 			continue
 		}
 
-		responseBytes, readErr := m.store.Read(ctx, obj.Name, obj.Generation, maxResponseObjectBytes)
+		responseBytes, readErr := m.store.Read(watchCtx, obj.Name, obj.Generation, maxResponseObjectBytes)
+		if watchCtx.Err() != nil || !m.now().Before(req.expiresAt) {
+			return
+		}
 		examined++
+		lastExaminedIndex = i
 		if readErr != nil {
-			if ctx.Err() == nil {
-				m.counts.addOpError("read_response")
-			}
+			m.counts.addOpError("read_response")
 			continue
 		}
 		req.seenResponses[key] = struct{}{}
 
-		res, acceptErr := m.handoff.Accept(ctx, responseBytes)
-		if ctx.Err() != nil {
+		// Strictly decode inner request_id and require it to match the active
+		// request whose prefix is being polled before passing to Accept.
+		respReqID, decErr := decodeResponseRequestID(responseBytes)
+		if decErr != nil || respReqID != req.id {
+			m.counts.addHandoffRefusal(refusalWrongRequest)
+			continue
+		}
+
+		res, acceptErr := m.handoff.Accept(watchCtx, responseBytes)
+		if watchCtx.Err() != nil {
 			return
 		}
 		if acceptErr != nil {
@@ -451,8 +475,7 @@ func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
 		for _, ref := range res.Refused {
 			switch ref.Reason {
 			case custody.ReasonEpochConflict:
-				m.logf("custody.epoch_conflict epoch_id=%s digest=%s zone=%s",
-					ref.EpochID.String(), res.From.ImageDigest, res.From.Zone)
+				m.counts.addEpochConflict(ref.EpochID.String())
 			case custody.ReasonCapacity:
 				capRefusals++
 			default:
@@ -460,16 +483,24 @@ func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
 			}
 		}
 		if capRefusals > 0 {
-			m.logf("custody.capacity op=merge count=%d total=%d", capRefusals, res.Total)
+			m.counts.addMergeCapacity(capRefusals)
 		}
 	}
 
-	if ctx.Err() != nil {
+	if watchCtx.Err() != nil {
+		return
+	}
+	if examined >= responsePollExamineLimit && lastExaminedIndex >= 0 {
+		if lastExaminedIndex == len(objects)-1 && len(objects) < responsePollListLimit {
+			req.cursor = ""
+		} else {
+			req.cursor = objects[lastExaminedIndex].Name
+		}
 		return
 	}
 	if len(objects) < responsePollListLimit {
 		req.cursor = ""
-	} else if examined < responsePollExamineLimit {
+	} else {
 		req.cursor = objects[len(objects)-1].Name
 	}
 }
@@ -478,27 +509,27 @@ func (m *Manager) retireOutRequest(ctx context.Context, req *outRequest) {
 	if ctx.Err() != nil {
 		return
 	}
-	deletes := 0
-	if err := m.store.Delete(ctx, req.name, req.generation); err != nil {
-		if ctx.Err() == nil {
-			m.counts.addOpError("delete_request")
-		}
+	n := 1 + len(req.listedAnswers)
+	if n > retireMaxDeletes {
+		n = retireMaxDeletes
 	}
-	deletes++
+	items := make([]pendingDelete, 0, n)
+	items = append(items, pendingDelete{
+		name:       req.name,
+		generation: req.generation,
+		op:         "delete_request",
+	})
 	for ans := range req.listedAnswers {
-		if ctx.Err() != nil {
-			return
-		}
-		if deletes >= retireMaxDeletes {
+		if len(items) >= retireMaxDeletes {
 			break
 		}
-		if err := m.store.Delete(ctx, ans.name, ans.generation); err != nil {
-			if ctx.Err() == nil {
-				m.counts.addOpError("delete_response")
-			}
-		}
-		deletes++
+		items = append(items, pendingDelete{
+			name:       ans.name,
+			generation: ans.generation,
+			op:         "delete_response",
+		})
 	}
+	m.enqueueDeletes(items)
 	cutoff := m.now().Add(-handoffForgetAge)
 	m.handoff.Forget(cutoff)
 	m.pruneOwnRequests(cutoff)
@@ -544,6 +575,9 @@ func (m *Manager) tryCreateEpoch(ctx context.Context, s *requestsOutState) bool 
 	if !m.acquireCreateLock(ctx) {
 		return false
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 
 	rec, err := m.keyringRef.Create()
 	if err != nil {
@@ -574,25 +608,24 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 		return false
 	}
 	_, err = m.store.Create(ctx, lockCreateObject, lockBytes)
+	if ctx.Err() != nil {
+		return false
+	}
 	if err == nil {
 		return true
 	}
 	if !errors.Is(err, ErrExists) {
-		if ctx.Err() == nil {
-			m.counts.addOpError("create_lock")
-		}
-		return false
-	}
-	if ctx.Err() != nil {
+		m.counts.addOpError("create_lock")
 		return false
 	}
 
 	// Lock exists: inspect its store metadata via List (never Read its content).
 	objs, listErr := m.store.List(ctx, lockCreateObject, "", 1)
+	if ctx.Err() != nil {
+		return false
+	}
 	if listErr != nil {
-		if ctx.Err() == nil {
-			m.counts.addOpError("list_locks")
-		}
+		m.counts.addOpError("list_locks")
 		return false
 	}
 
@@ -609,13 +642,15 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 		if !isOld {
 			return false
 		}
+		if ctx.Err() != nil || !m.allowDelete() {
+			return false
+		}
+		delErr := m.store.Delete(ctx, found.Name, found.Generation)
 		if ctx.Err() != nil {
 			return false
 		}
-		if delErr := m.store.Delete(ctx, found.Name, found.Generation); delErr != nil {
-			if ctx.Err() == nil {
-				m.counts.addOpError("delete_lock")
-			}
+		if delErr != nil {
+			m.counts.addOpError("delete_lock")
 			return false
 		}
 	}
@@ -629,10 +664,13 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 		return false
 	}
 	_, err = m.store.Create(ctx, lockCreateObject, lockBytes)
+	if ctx.Err() != nil {
+		return false
+	}
 	if err == nil {
 		return true
 	}
-	if !errors.Is(err, ErrExists) && ctx.Err() == nil {
+	if !errors.Is(err, ErrExists) {
 		m.counts.addOpError("create_lock")
 	}
 	return false

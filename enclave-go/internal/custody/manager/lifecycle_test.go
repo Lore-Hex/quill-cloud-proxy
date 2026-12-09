@@ -56,9 +56,30 @@ func TestNewRejectsMissingOptions(t *testing.T) {
 	}
 }
 
-// Test 1: Hand-off works: one instance holds an epoch, a second one starts,
-// and holds it within a minute; the second one's SealingKey appears only after
-// a token was minted for its bytes.
+// gateListRequestsStore wraps a Store and blocks List calls on prefixRequests
+// until gate is closed (or ctx ends), letting hand-off tests control the order
+// in which listsLoop, requestsOutLoop and requestsInLoop run at startup.
+type gateListRequestsStore struct {
+	Store
+	gate <-chan struct{}
+}
+
+func (s gateListRequestsStore) List(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectInfo, error) {
+	if prefix == prefixRequests && s.gate != nil {
+		select {
+		case <-s.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.Store.List(ctx, prefix, startAfter, limit)
+}
+
+// Test 1a: Hand-off works in the fast order: joiner's listsLoop accepts the
+// custody list before requestsInLoop can adopt it from donor's request, so
+// joiner publishes its request immediately at t=0, donor answers on its next
+// 5s request poll, and joiner imports it on its next 2s response poll (<= 7s).
+// SealingKey appears only after a token was minted for its bytes.
 func TestHandoffWorksWithinOneMinute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newMemStore()
@@ -77,6 +98,11 @@ func TestHandoffWorksWithinOneMinute(t *testing.T) {
 			t.Fatalf("donor Create: %v", err)
 		}
 
+		// Gate joiner's incoming-request listing until joiner's listsLoop has
+		// fetched and accepted the custody list, fixing the fast order.
+		reqInGate := make(chan struct{})
+		listDone := make(chan struct{}, 1)
+
 		// Gate document token minting for the joiner so we can observe that
 		// SealingKey stays absent until the document token mint finishes.
 		joinerLauncher := newTestLauncher()
@@ -85,7 +111,7 @@ func TestHandoffWorksWithinOneMinute(t *testing.T) {
 
 		joinerLogs := &testLog{}
 		joinerMgr, err := New(Options{
-			Store: store,
+			Store: gateListRequestsStore{Store: store, gate: reqInGate},
 			Mint: func(ctx context.Context, audience string, binding [32]byte) ([]byte, error) {
 				if audience == "trustedrouter-sealing-key-v1" {
 					select {
@@ -99,10 +125,17 @@ func TestHandoffWorksWithinOneMinute(t *testing.T) {
 			SelfClaims: joinerLauncher.SelfClaims,
 			Tokens:     joinerLauncher,
 			Lists:      lists,
-			FetchLists: lists.FetchLists,
-			Now:        time.Now,
-			Rand:       newTestRand("joiner"),
-			Logf:       joinerLogs.Logf,
+			FetchLists: func(ctx context.Context) ([]ListPair, error) {
+				pairs, err := lists.FetchLists(ctx)
+				select {
+				case listDone <- struct{}{}:
+				default:
+				}
+				return pairs, err
+			},
+			Now:  time.Now,
+			Rand: newTestRand("joiner"),
+			Logf: joinerLogs.Logf,
 		})
 		if err != nil {
 			t.Fatalf("New(joiner): %v", err)
@@ -118,12 +151,18 @@ func TestHandoffWorksWithinOneMinute(t *testing.T) {
 			<-joinerDone
 		}()
 
-		// Advance 30 seconds (well under a minute): joiner should hold the epoch.
-		time.Sleep(30 * time.Second)
+		// Wait until joiner has fetched and accepted the list, then open requestsInLoop.
+		<-listDone
+		synctest.Wait()
+		close(reqInGate)
+		synctest.Wait()
+
+		// Design bound for this order: 5s (donor request poll) + 2s (joiner response poll) = 7s.
+		time.Sleep(7 * time.Second)
 		synctest.Wait()
 
 		if !joinerMgr.Keyring().Has(rec.EpochID) {
-			t.Fatalf("joiner did not receive epoch %s within 30s; logs: %v", rec.EpochID, joinerLogs.snapshot())
+			t.Fatalf("joiner did not receive epoch %s within 7s; logs: %v", rec.EpochID, joinerLogs.snapshot())
 		}
 		// Document token mint is still gated: SealingKey MUST still be absent.
 		if _, ok := joinerMgr.SealingKey(); ok {
@@ -138,10 +177,100 @@ func TestHandoffWorksWithinOneMinute(t *testing.T) {
 		if !ok {
 			t.Fatal("joiner SealingKey did not appear after document token minted")
 		}
-		env := verifySealingKeyEnvelope(t, joinerLauncher, body)
+		env := verifySealingKeyEnvelope(t, joinerLauncher, []byte(body))
 		_, pending, _ := documentEpochIDs(t, env.Document)
 		if !slices.Contains(pending, rec.EpochID.String()) {
 			t.Fatalf("expected epoch %s in joiner pending document, got %v", rec.EpochID, pending)
+		}
+	})
+}
+
+// Test 1b: Hand-off in the slower startup order: joiner's requestsOutLoop tries
+// BuildRequest before any list is accepted (entering the 45s retry wait), then
+// requestsInLoop adopts the custody list from donor's request inside Answer
+// (which does not emit a listAcceptedCh wake), and then listsLoop offers the
+// same list (adopted=false). Joiner publishes at 45s, donor answers by 50s,
+// and joiner imports the epoch by 52s (still within the 1-minute design bound).
+func TestHandoffSlowerOrderListAdoptedByIncomingRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newMemStore()
+		launcher := newTestLauncher()
+		lists := newTestListPublisher()
+		digest := testDigest("v1")
+		lists.publish(digest)
+
+		donor := startNode(t, context.Background(), store, launcher, lists, "donor-slow", digest, "us-central1-a", nil)
+		defer donor.stop()
+		synctest.Wait()
+
+		rec, err := donor.mgr.Keyring().Create()
+		if err != nil {
+			t.Fatalf("donor Create: %v", err)
+		}
+
+		fetchGate := make(chan struct{})
+		reqInGate := make(chan struct{})
+		joinerLauncher := newTestLauncher()
+		joinerLauncher.secret = launcher.secret
+		joinerLogs := &testLog{}
+
+		joinerMgr, err := New(Options{
+			Store:      gateListRequestsStore{Store: store, gate: reqInGate},
+			Mint:       joinerLauncher.mintFor(digest, "us-east1-b", "vm-joiner-slow"),
+			SelfClaims: joinerLauncher.SelfClaims,
+			Tokens:     joinerLauncher,
+			Lists:      lists,
+			FetchLists: func(ctx context.Context) ([]ListPair, error) {
+				select {
+				case <-fetchGate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return lists.FetchLists(ctx)
+			},
+			Now:  time.Now,
+			Rand: newTestRand("joiner-slow"),
+			Logf: joinerLogs.Logf,
+		})
+		if err != nil {
+			t.Fatalf("New(joiner-slow): %v", err)
+		}
+		joinerCtx, joinerCancel := context.WithCancel(context.Background())
+		joinerDone := make(chan struct{})
+		go func() {
+			defer close(joinerDone)
+			joinerMgr.Run(joinerCtx)
+		}()
+		defer func() {
+			joinerCancel()
+			<-joinerDone
+		}()
+
+		// Step 1: With both FetchLists and requestsInLoop gated, requestsOutLoop
+		// runs BuildRequest first, sees no_accepted_list, and enters its 45s wait.
+		synctest.Wait()
+
+		// Step 2: Unblock requestsInLoop first so it reads donor's request and
+		// adopts the custody list inside Handoff.Answer.
+		close(reqInGate)
+		synctest.Wait()
+
+		// Step 3: Now unblock FetchLists; listsLoop offers the same list (adopted=false).
+		close(fetchGate)
+		synctest.Wait()
+
+		// At 44s: joiner is still waiting out the 45s cold-request retry interval.
+		time.Sleep(44 * time.Second)
+		synctest.Wait()
+		if joinerMgr.Keyring().Has(rec.EpochID) {
+			t.Fatal("joiner received epoch before 45s in slower startup order")
+		}
+
+		// Advance 8s more (to 52s = 45s retry + 5s donor poll + 2s response poll <= 60s).
+		time.Sleep(8 * time.Second)
+		synctest.Wait()
+		if !joinerMgr.Keyring().Has(rec.EpochID) {
+			t.Fatalf("joiner did not receive epoch %s within 52s in slower order; logs: %v", rec.EpochID, joinerLogs.snapshot())
 		}
 	})
 }
@@ -231,14 +360,14 @@ func TestColdStartSingleEpochAndBrokenLockConvergence(t *testing.T) {
 			n2 := startNode(t, context.Background(), store, launcher, lists, "n2", digest, "us-east1-a", nil)
 			defer n2.stop()
 
-			// Before 5 minutes: neither has created an epoch.
-			time.Sleep(4*time.Minute + 50*time.Second)
+			// At 4m59s (1 second before 5m): neither has created an epoch.
+			time.Sleep(4*time.Minute + 59*time.Second)
 			synctest.Wait()
 			if got := len(n1.mgr.Keyring().Public()) + len(n2.mgr.Keyring().Public()); got != 0 {
-				t.Fatalf("expected 0 epochs before 5m, got %d", got)
+				t.Fatalf("expected 0 epochs at 4m59s, got %d", got)
 			}
 
-			// Past 5 minutes plus hand-off time: exactly one epoch exists and both hold it.
+			// At 5m00s + hand-off time: exactly one epoch exists and both hold it.
 			time.Sleep(1 * time.Minute)
 			synctest.Wait()
 
@@ -336,7 +465,7 @@ func TestEverythingStopsOldEpochGone(t *testing.T) {
 		if !ok {
 			t.Fatal("n3 did not publish SealingKey for new epoch")
 		}
-		env := verifySealingKeyEnvelope(t, launcher, body)
+		env := verifySealingKeyEnvelope(t, launcher, []byte(body))
 		adv, pend, openOnly := documentEpochIDs(t, env.Document)
 		all := append(append(adv, pend...), openOnly...)
 		if slices.Contains(all, oldID) {

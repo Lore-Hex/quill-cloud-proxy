@@ -509,7 +509,7 @@ func TestFailClosedStoreAlwaysFails(t *testing.T) {
 		if !ok {
 			t.Fatal("SealingKey not ready before store failure")
 		}
-		firstEnv := verifySealingKeyEnvelope(t, launcher, firstBody)
+		firstEnv := verifySealingKeyEnvelope(t, launcher, []byte(firstBody))
 
 		// Now fail every store call and run for 35 minutes (past 30m doc token refresh).
 		store.mu.Lock()
@@ -541,7 +541,7 @@ func TestFailClosedStoreAlwaysFails(t *testing.T) {
 		if !ok {
 			t.Fatal("SealingKey disappeared while store was failing")
 		}
-		laterEnv := verifySealingKeyEnvelope(t, launcher, laterBody)
+		laterEnv := verifySealingKeyEnvelope(t, launcher, []byte(laterBody))
 		if !laterEnv.Evidence.IssuedAt.After(firstEnv.Evidence.IssuedAt) {
 			t.Fatalf("SealingKey token did not refresh while store failed: first=%v later=%v",
 				firstEnv.Evidence.IssuedAt, laterEnv.Evidence.IssuedAt)
@@ -677,12 +677,19 @@ func TestStoreAndFetchTimeoutsDoNotStallLoops(t *testing.T) {
 
 			calls := bs.blockedCalls("list")
 			if len(calls) < 3 {
-				t.Fatalf("expected >= 3 timed-out List calls in 90s, got %d", len(calls))
+				t.Fatalf("expected >= 3 timed-out List calls in 125s, got %d", len(calls))
 			}
+			fullTimeouts := 0
 			for _, c := range calls {
-				if c.dur != storeCallTimeout {
-					t.Fatalf("List timeout duration = %v, want %v", c.dur, storeCallTimeout)
+				if c.dur <= 0 || c.dur > storeCallTimeout {
+					t.Fatalf("List timeout duration = %v, want in (0, %v]", c.dur, storeCallTimeout)
 				}
+				if c.dur == storeCallTimeout {
+					fullTimeouts++
+				}
+			}
+			if fullTimeouts < 3 {
+				t.Fatalf("expected >= 3 full %v List timeouts, got %d (%+v)", storeCallTimeout, fullTimeouts, calls)
 			}
 			if !node.logs.contains("custody.error op=list_requests count=") {
 				t.Fatalf("expected list_requests error count; logs=%v", node.logs.snapshot())
@@ -1035,10 +1042,11 @@ func TestEpochConflictLoggedAndOriginalKept(t *testing.T) {
 
 		store.plant(prefixResponses+reqID+"/"+peerID.BootID().String()+".json", respBytes, time.Now(), 0)
 
-		time.Sleep(5 * time.Second)
+		// Advance past 1-minute summary tick so aggregated custody.epoch_conflict flushes.
+		time.Sleep(65 * time.Second)
 		synctest.Wait()
 
-		wantLog := fmt.Sprintf("custody.epoch_conflict epoch_id=%s digest=%s zone=us-east1-a", e1.EpochID.String(), digest)
+		wantLog := fmt.Sprintf("custody.epoch_conflict count=1 samples=%s", e1.EpochID.String())
 		if !node.logs.contains(wantLog) {
 			t.Fatalf("expected log %q; logs=%v", wantLog, node.logs.snapshot())
 		}
@@ -1147,10 +1155,11 @@ func TestCapacityLoggedOnMergeAndCreate(t *testing.T) {
 			}
 			store.plant(prefixResponses+reqID+"/"+peerID.BootID().String()+".json", respBytes, time.Now(), 0)
 
-			time.Sleep(5 * time.Second)
+			// Advance past 1-minute summary tick so aggregated custody.capacity flushes.
+			time.Sleep(65 * time.Second)
 			synctest.Wait()
 
-			wantLog := fmt.Sprintf("custody.capacity op=merge count=2 total=%d", created)
+			wantLog := "custody.capacity op=merge count=2"
 			if !node.logs.contains(wantLog) {
 				t.Fatalf("expected log %q; logs=%v", wantLog, node.logs.snapshot())
 			}

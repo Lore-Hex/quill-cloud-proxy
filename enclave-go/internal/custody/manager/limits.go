@@ -28,6 +28,10 @@ const (
 	// storeCallTimeout bounds one call to Store (List, Read, Create or Delete)
 	// so a stalled store cannot block any loop indefinitely.
 	storeCallTimeout = 20 * time.Second
+	// verifyAttemptTimeout bounds one token verification or custody list check
+	// (30 seconds), covering both waiting for its serialization turn and the
+	// underlying verifier call.
+	verifyAttemptTimeout = 30 * time.Second
 	// fetchListsTimeout bounds one call to Options.FetchLists so a stalled
 	// list fetch cannot block listsLoop or an on-demand refresh indefinitely.
 	fetchListsTimeout = 45 * time.Second
@@ -81,17 +85,29 @@ const (
 	responsePollListLimit = 64
 	// responsePollExamineLimit bounds the number of new response objects examined per poll.
 	responsePollExamineLimit = 8
-	// retireMaxDeletes bounds the total number of Store.Delete calls performed
-	// when retiring one outgoing request (the request object itself first, then
-	// remembered listed answers; any remainder is left to cleanupLoop).
+	// retireMaxDeletes bounds the total number of deletions queued when retiring
+	// one outgoing request (the request object itself first, then up to 63
+	// remembered listed answers; any remainder is left to the hourly cleanup).
 	retireMaxDeletes = 64
 	// maxListedAnswersPerRequest bounds the response entries remembered for
 	// retirement deletion on a single active request to match retireMaxDeletes
-	// after deleting the request object itself first.
+	// after queueing the request object itself first.
 	maxListedAnswersPerRequest = retireMaxDeletes - 1
+	// maxPendingDeletes bounds the queue of retired request and answer deletions
+	// handed to cleanupLoop; excess entries are left to the hourly cleanup rule.
+	maxPendingDeletes = 256
+	// ownRequestMemory is how long an own published request object name is
+	// remembered so requestsInLoop skips it without reading from storage.
+	ownRequestMemory = 10 * time.Minute
+	// maxOwnRequestNames bounds the size of the own-request skip map; oldest
+	// entries are evicted first when full.
+	maxOwnRequestNames = 64
 	// handoffForgetAge is the cutoff passed to Handoff.Forget when cleaning up finished
 	// requests.
 	handoffForgetAge = 10 * time.Minute
+	// refusalWrongRequest is the refusal reason counted when a polled response's
+	// inner request_id does not match the active request whose prefix is polled.
+	refusalWrongRequest = "wrong_request"
 
 	// requestPollInterval is how often incoming peer requests are polled.
 	requestPollInterval = 5 * time.Second
@@ -128,13 +144,19 @@ const (
 	sweepInterval = time.Minute
 	// cleanupListLimit bounds the number of objects listed per prefix during cleanup.
 	cleanupListLimit = 200
-	// cleanupMaxDeletes bounds the total number of objects deleted per cleanup pass.
+	// deleteRateWindow and cleanupMaxDeletes bound all Store.Delete attempts of
+	// the manager combined (retired requests, cleanup pass, and stale locks) to
+	// at most 100 per minute.
+	deleteRateWindow  = time.Minute
 	cleanupMaxDeletes = 100
 	// cleanupMaxAge is the store creation age beyond which any drop object is deleted.
 	cleanupMaxAge = time.Hour
 
 	// summaryLogInterval is the cadence of aggregated refusal, publish and error logs.
 	summaryLogInterval = time.Minute
+	// maxConflictLogSamples bounds how many distinct epoch ids are reported as
+	// samples on one aggregated custody.epoch_conflict summary line per minute.
+	maxConflictLogSamples = 3
 	// panicRestartDelay is how long a loop waits after recovering from a panic before
 	// starting again.
 	panicRestartDelay = time.Minute

@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -100,7 +99,7 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			if !ok {
 				t.Fatal("SealingKey missing after doc token mint succeeded")
 			}
-			env1 := verifySealingKeyEnvelope(t, launcher, body1)
+			env1 := verifySealingKeyEnvelope(t, launcher, []byte(body1))
 			_, pend1, _ := documentEpochIDs(t, env1.Document)
 			if !slices.Equal(pend1, []string{e1.EpochID.String()}) {
 				t.Fatalf("first document pending = %v, want [%s]", pend1, e1.EpochID)
@@ -119,7 +118,7 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			time.Sleep(3*time.Minute + 50*time.Second)
 			synctest.Wait()
 			bodyBefore5m, ok := mgr.SealingKey()
-			if !ok || !bytes.Equal(bodyBefore5m, body1) {
+			if !ok || bodyBefore5m != body1 {
 				t.Fatal("SealingKey was replaced sooner than 5 minutes after the last mint")
 			}
 
@@ -127,10 +126,10 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			time.Sleep(15 * time.Second)
 			synctest.Wait()
 			body2, ok := mgr.SealingKey()
-			if !ok || bytes.Equal(body2, body1) {
+			if !ok || body2 == body1 {
 				t.Fatal("SealingKey was not replaced after 5 minutes when content changed")
 			}
-			env2 := verifySealingKeyEnvelope(t, launcher, body2)
+			env2 := verifySealingKeyEnvelope(t, launcher, []byte(body2))
 			_, pend2, _ := documentEpochIDs(t, env2.Document)
 			if !slices.Contains(pend2, e1.EpochID.String()) || !slices.Contains(pend2, e2.EpochID.String()) {
 				t.Fatalf("second document pending = %v, want both %s and %s", pend2, e1.EpochID, e2.EpochID)
@@ -144,20 +143,28 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			if !ok {
 				t.Fatal("steady SealingKey missing")
 			}
-			steadyEnv := verifySealingKeyEnvelope(t, launcher, steadyBody)
-			// Advance to right after the next refresh so we know the exact mint time.
-			waitUntilNext := time.Until(steadyEnv.Evidence.IssuedAt.Add(docTokenRefreshInterval))
-			if waitUntilNext > 0 {
-				time.Sleep(waitUntilNext + time.Second)
+			steadyEnv := verifySealingKeyEnvelope(t, launcher, []byte(steadyBody))
+			// Pin exact 30-minute refresh boundary: at +29m59s (past 29m45s) it
+			// must NOT have refreshed yet; at +30m00s it MUST refresh.
+			before30 := time.Until(steadyEnv.Evidence.IssuedAt.Add(29*time.Minute + 59*time.Second))
+			if before30 > 0 {
+				time.Sleep(before30)
 				synctest.Wait()
 			}
-			body3, ok := mgr.SealingKey()
-			if !ok || bytes.Equal(body3, steadyBody) {
-				t.Fatal("SealingKey was not refreshed after 30 minutes without a change")
+			bodyBefore30, ok := mgr.SealingKey()
+			if !ok || bodyBefore30 != steadyBody {
+				t.Fatal("SealingKey was refreshed before the 30-minute mark")
 			}
-			env3 := verifySealingKeyEnvelope(t, launcher, body3)
-			if !env3.Evidence.IssuedAt.After(steadyEnv.Evidence.IssuedAt) {
-				t.Fatalf("refreshed token iat %v not after previous %v", env3.Evidence.IssuedAt, steadyEnv.Evidence.IssuedAt)
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+			body3, ok := mgr.SealingKey()
+			if !ok || body3 == steadyBody {
+				t.Fatal("SealingKey was not refreshed at exactly 30 minutes without a change")
+			}
+			env3 := verifySealingKeyEnvelope(t, launcher, []byte(body3))
+			if got := env3.Evidence.IssuedAt.Sub(steadyEnv.Evidence.IssuedAt); got != 30*time.Minute {
+				t.Fatalf("refresh interval = %v, want 30m", got)
 			}
 
 			// Now fail all document mints: must remain served until 55m, then be withdrawn!
@@ -171,7 +178,7 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 				time.Sleep(remain54)
 				synctest.Wait()
 			}
-			if bodyStill, ok := mgr.SealingKey(); !ok || !bytes.Equal(bodyStill, body3) {
+			if bodyStill, ok := mgr.SealingKey(); !ok || bodyStill != body3 {
 				t.Fatal("SealingKey withdrawn before 55 minutes")
 			}
 
@@ -192,7 +199,7 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			if !ok {
 				t.Fatal("SealingKey did not recover after minting succeeded again")
 			}
-			verifySealingKeyEnvelope(t, launcher, bodyRecovered)
+			verifySealingKeyEnvelope(t, launcher, []byte(bodyRecovered))
 		})
 	})
 
@@ -236,7 +243,7 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			if !ok {
 				t.Fatal("SealingKey should still be served 90s before open_not_after")
 			}
-			envBefore := verifySealingKeyEnvelope(t, launcher, bodyBefore)
+			envBefore := verifySealingKeyEnvelope(t, launcher, []byte(bodyBefore))
 			_, _, openOnly := documentEpochIDs(t, envBefore.Document)
 			if !slices.Equal(openOnly, []string{e1.EpochID.String()}) {
 				t.Fatalf("expected E1 in open_only before expiry, got %v", openOnly)

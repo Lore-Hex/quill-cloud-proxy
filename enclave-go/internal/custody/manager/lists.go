@@ -52,10 +52,11 @@ func (m *Manager) fetchAndOfferLists(ctx context.Context) {
 	fetchCtx, cancel := context.WithTimeout(ctx, fetchListsTimeout)
 	pairs, err := m.opts.FetchLists(fetchCtx)
 	cancel()
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
-		if ctx.Err() == nil {
-			m.counts.addOpError("fetch_lists")
-		}
+		m.counts.addOpError("fetch_lists")
 		return
 	}
 	for _, pair := range pairs {
