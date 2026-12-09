@@ -5,6 +5,9 @@ Standard-library-only implementation of the Step 1 key-custody client checks
 described in docs/design/sealed-batches.md:
 - canonical document binding (SHA-256 over length-prefixed canonical bytes)
 - strict custody-list parsing and freshness/ordering checks
+- custody-list Sigstore bundle verification under the dedicated custody-list
+  signer identity
+  (https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main)
 - Confidential Space RS256 attestation token verification (pure Python RSA)
 - OpenID configuration / JWKS discovery with host, TLS, redirect and size limits
 - GET /sealing-key envelope verification (checks 1 through 5 in order)
@@ -20,7 +23,6 @@ from dataclasses import dataclass, field
 import hashlib
 import hmac
 import http.client
-import importlib.util
 import io
 import ipaddress
 import json
@@ -37,6 +39,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Protocol
+import unicodedata
 import urllib.parse
 
 
@@ -48,6 +51,16 @@ CUSTODY_LIST_SCHEMA = "tr.custody-accepted/1"
 CUSTODY_LIST_PLANE = "gcp"
 EXPECTED_ATT_KIND = "gcp-cs-jwt"
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+# This identity signs custody lists and nothing else. Any file signed by another
+# workflow of the repository, the trust file signer included, is refused.
+CUSTODY_LIST_SIGNER_IDENTITY = (
+    "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
+    "custody-list-gcp.yml@refs/heads/main"
+)
+CUSTODY_LIST_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
+_OPENSSL_TIMEOUT_SECONDS = 30
+_COSIGN_TIMEOUT_SECONDS = 120
+_MAX_COSIGN_ERROR_CHARS = 200
 ALLOWED_HWMODELS = (
     "GCP_AMD_SEV",
     "GCP_AMD_SEV_ES",
@@ -1969,17 +1982,187 @@ def _extract_bundle_integrated_time(bundle_bytes: bytes) -> int:
     return value
 
 
-def _load_trust_signature_checker() -> Any:
-    script = Path(__file__).with_name("check-trust-signatures.py")
-    spec = importlib.util.spec_from_file_location("check_trust_signatures", script)
-    if spec is None or spec.loader is None:
+def _extract_bundle_certificate_der(bundle: dict[str, Any]) -> bytes | None:
+    """Return the DER of the signing certificate in a new-format Sigstore bundle."""
+    material = bundle.get("verificationMaterial")
+    if not isinstance(material, dict):
+        return None
+    if "publicKey" in material:
+        return None
+    has_cert = "certificate" in material
+    has_chain = "x509CertificateChain" in material
+    if has_cert and has_chain:
+        return None
+    if has_cert:
+        cert_obj = material["certificate"]
+        if not isinstance(cert_obj, dict):
+            return None
+        raw = cert_obj.get("rawBytes")
+    elif has_chain:
+        chain = material["x509CertificateChain"]
+        if not isinstance(chain, dict):
+            return None
+        certs = chain.get("certificates")
+        if not isinstance(certs, list) or not certs:
+            return None
+        first = certs[0]
+        if not isinstance(first, dict):
+            return None
+        raw = first.get("rawBytes")
+    else:
+        return None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        der = base64.b64decode(raw.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return None
+    return der or None
+
+
+def _is_control_char(ch: str) -> bool:
+    code = ord(ch)
+    if code < 0x20 or 0x7F <= code <= 0x9F:
+        return True
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+
+
+def _sanitize_cosign_stderr_line(stderr: str | bytes | None) -> str:
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    if not stderr:
+        return "no output"
+    lines = [line.rstrip("\r") for line in stderr.split("\n") if line.strip()]
+    if not lines:
+        return "no output"
+    cleaned = "".join(
+        "?" if _is_control_char(ch) else ch for ch in lines[-1]
+    ).strip(" ")
+    if not cleaned:
+        return "no output"
+    return cleaned[:_MAX_COSIGN_ERROR_CHARS]
+
+
+def _verify_custody_list_signature(
+    bundle_path: Path,
+    list_path: Path,
+    *,
+    bundle_bytes: bytes | None = None,
+    cosign: str = "cosign",
+    openssl: str = "openssl",
+) -> None:
+    """Verify a custody list signature under the dedicated custody-list signer.
+
+    Accepts only new-format Sigstore bundles signed by
+    ``CUSTODY_LIST_SIGNER_IDENTITY`` with OIDC issuer
+    ``CUSTODY_LIST_SIGNER_ISSUER`` (both compared as whole strings).
+    """
+    if bundle_bytes is None:
+        try:
+            bundle_bytes = bundle_path.read_bytes()
+        except OSError as exc:
+            raise CheckError(
+                "custody_list_signature_invalid", "could not read custody bundle"
+            ) from exc
+
+    try:
+        bundle_text = bundle_bytes.decode("utf-8")
+        content = json.loads(
+            bundle_text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, CheckError, ValueError, RecursionError) as exc:
+        raise CheckError(
+            "custody_list_signature_invalid", "bundle is not valid JSON"
+        ) from exc
+
+    if not isinstance(content, dict):
+        raise CheckError(
+            "custody_list_signature_invalid", "bundle must be a JSON object"
+        )
+    media_type = content.get("mediaType")
+    if not isinstance(media_type, str) or not media_type:
         raise CheckError(
             "custody_list_signature_invalid",
-            "could not load tools/check-trust-signatures.py",
+            "bundle is not in the new bundle format",
         )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    material = content.get("verificationMaterial")
+    if isinstance(material, dict) and "publicKey" in material:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle must not carry a bare public key",
+        )
+    der = _extract_bundle_certificate_der(content)
+    if der is None:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle carries no signing certificate",
+        )
+
+    try:
+        openssl_result = subprocess.run(
+            [openssl, "x509", "-inform", "DER", "-noout"],
+            input=der,
+            capture_output=True,
+            timeout=_OPENSSL_TIMEOUT_SECONDS,
+        )
+    except FileNotFoundError as exc:
+        raise CheckError(
+            "custody_list_signature_invalid", "openssl is not installed"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "openssl certificate check timed out",
+        ) from exc
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "openssl certificate check failed",
+        ) from exc
+    if openssl_result.returncode != 0:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle signing certificate could not be parsed by openssl",
+        )
+
+    command = [
+        cosign,
+        "verify-blob",
+        "--new-bundle-format",
+        "--bundle",
+        str(bundle_path),
+        "--certificate-identity",
+        CUSTODY_LIST_SIGNER_IDENTITY,
+        "--certificate-oidc-issuer",
+        CUSTODY_LIST_SIGNER_ISSUER,
+        str(list_path),
+    ]
+    try:
+        cosign_result = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=_COSIGN_TIMEOUT_SECONDS,
+        )
+    except FileNotFoundError as exc:
+        raise CheckError(
+            "custody_list_signature_invalid", "cosign is not installed"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CheckError(
+            "custody_list_signature_invalid", "cosign verify-blob timed out"
+        ) from exc
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise CheckError(
+            "custody_list_signature_invalid", "cosign verify-blob failed to run"
+        ) from exc
+    if cosign_result.returncode != 0:
+        reason = _sanitize_cosign_stderr_line(cosign_result.stderr)
+        raise CheckError(
+            "custody_list_signature_invalid",
+            f"cosign verify-blob failed: {reason}",
+        )
 
 
 def _write_private_snapshot(path: Path, data: bytes) -> None:
@@ -1995,12 +2178,16 @@ def verify_custody_list_files(
     cosign: str = "cosign",
     openssl: str = "openssl",
 ) -> tuple[bytes, int]:
-    """Verify custody list + Sigstore bundle via tools/check-trust-signatures.py.
+    """Verify a custody list and its Sigstore bundle under the custody-list signer.
 
-    Reads the list and bundle once, copies those exact bytes into a private
-    temporary directory (mode 0700), passes only those copies to the signature
-    checker, extracts the log time from the same bundle bytes, and returns the
-    same list bytes.
+    Accepts only signatures from certificate identity
+    ``https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main``
+    with OIDC issuer ``https://token.actions.githubusercontent.com`` (both
+    compared as whole strings). Reads the list and bundle once, extracts the log
+    time from the same bundle bytes, copies those exact bytes into a private
+    temporary directory (mode 0700), checks the bundle form and certificate with
+    ``openssl``, verifies the signature on those copies with ``cosign``, removes
+    the temporary directory, and returns the exact list bytes and log time.
     """
     list_bytes = _read_bounded_file(
         list_path,
@@ -2022,15 +2209,13 @@ def verify_custody_list_files(
         _write_private_snapshot(snapshot_list, list_bytes)
         _write_private_snapshot(snapshot_bundle, bundle_bytes)
 
-        checker = _load_trust_signature_checker()
-        try:
-            problem = checker._verify(
-                snapshot_bundle, snapshot_list, "gcp", True, cosign, openssl
-            )
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise CheckError("custody_list_signature_invalid", str(exc)) from exc
-        if problem is not None:
-            raise CheckError("custody_list_signature_invalid", problem)
+        _verify_custody_list_signature(
+            snapshot_bundle,
+            snapshot_list,
+            bundle_bytes=bundle_bytes,
+            cosign=cosign,
+            openssl=openssl,
+        )
     finally:
         shutil.rmtree(snapshot_dir, ignore_errors=True)
 
@@ -2415,7 +2600,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--custody-bundle",
         type=Path,
         required=True,
-        help="Path to the Sigstore bundle for the custody list.",
+        help=(
+            "Path to the Sigstore bundle for the custody list "
+            f"(must verify under {CUSTODY_LIST_SIGNER_IDENTITY} "
+            f"with issuer {CUSTODY_LIST_SIGNER_ISSUER})."
+        ),
     )
     mon.add_argument(
         "--json",

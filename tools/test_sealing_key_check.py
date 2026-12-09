@@ -22,6 +22,7 @@ import signal
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2680,6 +2681,8 @@ class EnvelopeCheckTests(unittest.TestCase):
 class CustodyBundleFilesTests(unittest.TestCase):
     def _write_fake_tool(self, directory: Path, name: str, script: str) -> str:
         path = directory / name
+        if script.startswith("#!/usr/bin/env python3\n"):
+            script = f"#!{sys.executable}\n" + script[len("#!/usr/bin/env python3\n"):]
         path.write_text(script, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return str(path)
@@ -2691,18 +2694,24 @@ class CustodyBundleFilesTests(unittest.TestCase):
         integrated_time: Any = str(NOW - 590),
         tlog_entries: list[dict[str, Any]] | None = None,
         include_dsse: bool = False,
+        cert_der: bytes = b"fake-der-cert",
+        use_cert_chain: bool = False,
     ) -> dict[str, Any]:
         entries = (
             [{"integratedTime": integrated_time}]
             if tlog_entries is None
             else tlog_entries
         )
+        material: dict[str, Any] = {"tlogEntries": entries}
+        if use_cert_chain:
+            material["x509CertificateChain"] = {
+                "certificates": [{"rawBytes": _b64_encode(cert_der)}]
+            }
+        else:
+            material["certificate"] = {"rawBytes": _b64_encode(cert_der)}
         bundle: dict[str, Any] = {
             "mediaType": media_type,
-            "verificationMaterial": {
-                "certificate": {"rawBytes": _b64_encode(b"fake-der-cert")},
-                "tlogEntries": entries,
-            },
+            "verificationMaterial": material,
         }
         if include_dsse:
             bundle["dsseEnvelope"] = {"payload": ""}
@@ -2710,7 +2719,7 @@ class CustodyBundleFilesTests(unittest.TestCase):
             bundle["messageSignature"] = {"signature": _b64_encode(b"sig")}
         return bundle
 
-    def test_verifies_valid_v03_bundle_via_check_trust_signatures(self) -> None:
+    def test_verifies_valid_v03_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             list_path = root / "custody-accepted.json"
@@ -2734,7 +2743,7 @@ class CustodyBundleFilesTests(unittest.TestCase):
                     "    args[0] == 'verify-blob'\n"
                     "    and '--new-bundle-format' in args\n"
                     "    and args[args.index('--certificate-identity') + 1] == "
-                    "'https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main'\n"
+                    "'https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main'\n"
                     "    and args[args.index('--certificate-oidc-issuer') + 1] == "
                     "'https://token.actions.githubusercontent.com'\n"
                     ")\n"
@@ -2907,7 +2916,6 @@ class CustodyBundleFilesTests(unittest.TestCase):
             list_path.write_bytes(unsigned_list)
             bundle_path.write_bytes(original_bundle)
 
-            checker = skc._load_trust_signature_checker()
             observed_dirs: list[Path] = []
             observed_modes: list[int] = []
 
@@ -2925,7 +2933,7 @@ class CustodyBundleFilesTests(unittest.TestCase):
                 observed_modes.append(
                     stat.S_IMODE(seen_list_path.parent.stat().st_mode)
                 )
-                # The checker must receive private copies, not the original paths.
+                # The verifier must receive private copies, not the original paths.
                 self.assertNotEqual(seen_list_path.resolve(), list_path.resolve())
                 self.assertNotEqual(seen_bundle_path.resolve(), bundle_path.resolve())
                 verified = (
@@ -2940,12 +2948,7 @@ class CustodyBundleFilesTests(unittest.TestCase):
                     stderr="" if verified else "signature mismatch",
                 )
 
-            with (
-                patch.object(
-                    skc, "_load_trust_signature_checker", return_value=checker
-                ),
-                patch.object(checker.subprocess, "run", side_effect=fake_run),
-            ):
+            with patch.object(skc.subprocess, "run", side_effect=fake_run):
                 with self.assertRaises(skc.CheckError) as ctx:
                     skc.verify_custody_list_files(list_path, bundle_path)
             self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
@@ -2954,7 +2957,7 @@ class CustodyBundleFilesTests(unittest.TestCase):
 
             # Control: when the original paths hold the signed bytes at read time
             # and are overwritten and restored while cosign runs, verification
-            # succeeds and returns the exact bytes the checker saw.
+            # succeeds and returns the exact bytes cosign saw.
             list_path.write_bytes(signed_list)
             bundle_path.write_bytes(signed_bundle)
             observed_dirs.clear()
@@ -2984,12 +2987,7 @@ class CustodyBundleFilesTests(unittest.TestCase):
                     stderr="" if verified else "signature mismatch",
                 )
 
-            with (
-                patch.object(
-                    skc, "_load_trust_signature_checker", return_value=checker
-                ),
-                patch.object(checker.subprocess, "run", side_effect=fake_run_control),
-            ):
+            with patch.object(skc.subprocess, "run", side_effect=fake_run_control):
                 got_bytes, got_time = skc.verify_custody_list_files(
                     list_path, bundle_path
                 )
@@ -2997,6 +2995,677 @@ class CustodyBundleFilesTests(unittest.TestCase):
             self.assertEqual(got_time, NOW - 500)
             self.assertEqual(observed_modes, [0o700])
             self.assertFalse(observed_dirs[0].exists())
+
+    def test_custody_list_signer_constants_are_pinned(self) -> None:
+        self.assertEqual(
+            skc.CUSTODY_LIST_SIGNER_IDENTITY,
+            "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main",
+        )
+        self.assertEqual(
+            skc.CUSTODY_LIST_SIGNER_ISSUER,
+            "https://token.actions.githubusercontent.com",
+        )
+        self.assertFalse(hasattr(skc, "_load_trust_signature_checker"))
+        parser = skc._build_arg_parser()
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, {"COLUMNS": "200"}),
+            contextlib.redirect_stdout(buf),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["monitor", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = buf.getvalue()
+        self.assertIn(
+            "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main",
+            help_text,
+        )
+        self.assertIn("https://token.actions.githubusercontent.com", help_text)
+
+    def test_cosign_receives_exact_argument_list_via_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_record = root / "openssl-record.json"
+            cosign_record = root / "cosign-record.json"
+            list_path = root / "custody-accepted.json"
+            bundle_path = root / "custody-accepted.json.bundle"
+            list_bytes = _make_custody_list_bytes()
+            list_path.write_bytes(list_bytes)
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+            self._write_fake_tool(
+                bin_dir,
+                "openssl",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import base64, json, sys\n"
+                    "data = sys.stdin.buffer.read()\n"
+                    f"with open({str(openssl_record)!r}, 'w', encoding='utf-8') as f:\n"
+                    "    json.dump({'argv': sys.argv[1:], 'stdin_b64': base64.b64encode(data).decode('ascii')}, f)\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+            self._write_fake_tool(
+                bin_dir,
+                "cosign",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({str(cosign_record)!r}, 'w', encoding='utf-8') as f:\n"
+                    "    json.dump({'argv': sys.argv[1:]}, f)\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                got_bytes, got_time = skc.verify_custody_list_files(
+                    list_path, bundle_path
+                )
+            self.assertEqual(got_bytes, list_bytes)
+            self.assertEqual(got_time, NOW - 590)
+
+            openssl_seen = json.loads(openssl_record.read_text(encoding="utf-8"))
+            self.assertEqual(openssl_seen["argv"], ["x509", "-inform", "DER", "-noout"])
+            self.assertEqual(
+                base64.b64decode(openssl_seen["stdin_b64"]), b"fake-der-cert"
+            )
+
+            cosign_args = json.loads(cosign_record.read_text(encoding="utf-8"))["argv"]
+            self.assertEqual(len(cosign_args), 9)
+            seen_bundle = cosign_args[3]
+            seen_list = cosign_args[8]
+            self.assertEqual(
+                cosign_args,
+                [
+                    "verify-blob",
+                    "--new-bundle-format",
+                    "--bundle",
+                    seen_bundle,
+                    "--certificate-identity",
+                    "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main",
+                    "--certificate-oidc-issuer",
+                    "https://token.actions.githubusercontent.com",
+                    seen_list,
+                ],
+            )
+            self.assertNotEqual(Path(seen_bundle).resolve(), bundle_path.resolve())
+            self.assertNotEqual(Path(seen_list).resolve(), list_path.resolve())
+            self.assertFalse(Path(seen_bundle).parent.exists())
+
+            # Control: x509CertificateChain is also accepted.
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict(use_cert_chain=True)),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                got_chain_bytes, got_chain_time = skc.verify_custody_list_files(
+                    list_path, bundle_path
+                )
+            self.assertEqual(got_chain_bytes, list_bytes)
+            self.assertEqual(got_chain_time, NOW - 590)
+
+    def test_cosign_double_accepts_only_new_identity_and_issuer(self) -> None:
+        new_identity = (
+            "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
+            "custody-list-gcp.yml@refs/heads/main"
+        )
+        new_issuer = "https://token.actions.githubusercontent.com"
+        old_identity = (
+            "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
+            "publish-trust-gcp.yml@refs/heads/main"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            list_path = root / "custody-accepted.json"
+            bundle_path = root / "custody-accepted.json.bundle"
+            list_bytes = _make_custody_list_bytes()
+            list_path.write_bytes(list_bytes)
+
+            self._write_fake_tool(
+                bin_dir,
+                "openssl",
+                "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+            )
+            # Double enforces exact flags (no regexp flags), extracts the
+            # bundle's embedded signer identity and issuer, and accepts only
+            # when both match the CLI arguments and the literal new identity/issuer.
+            self._write_fake_tool(
+                bin_dir,
+                "cosign",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import base64, json, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) != 9 or args[0] != 'verify-blob' or args[1] != '--new-bundle-format' "
+                    "or args[2] != '--bundle' or args[4] != '--certificate-identity' "
+                    "or args[6] != '--certificate-oidc-issuer':\n"
+                    "    sys.stderr.write('unexpected flags\\n')\n"
+                    "    sys.exit(1)\n"
+                    "bundle = json.loads(open(args[3], 'r', encoding='utf-8').read())\n"
+                    "raw_der = base64.b64decode(bundle['verificationMaterial']['certificate']['rawBytes'])\n"
+                    "claims = json.loads(raw_der.decode('utf-8'))\n"
+                    "if args[5] != claims['identity'] or args[7] != claims['issuer']:\n"
+                    "    sys.stderr.write('certificate identity or issuer mismatch\\n')\n"
+                    "    sys.exit(1)\n"
+                    f"if args[5] != {new_identity!r} or args[7] != {new_issuer!r}:\n"
+                    "    sys.stderr.write('unexpected signer\\n')\n"
+                    "    sys.exit(1)\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+
+            valid_der = json.dumps(
+                {"identity": new_identity, "issuer": new_issuer}
+            ).encode("utf-8")
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict(cert_der=valid_der)),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                got_bytes, got_time = skc.verify_custody_list_files(
+                    list_path, bundle_path
+                )
+            self.assertEqual(got_bytes, list_bytes)
+            self.assertEqual(got_time, NOW - 590)
+
+            rejected_cases = [
+                ("old_identity", old_identity, new_issuer),
+                ("identity_missing_last_char", new_identity[:-1], new_issuer),
+                ("identity_extra_char", new_identity + "x", new_issuer),
+                ("identity_upper_case", new_identity.upper(), new_issuer),
+                ("issuer_trailing_slash", new_identity, new_issuer + "/"),
+            ]
+            for label, bad_identity, bad_issuer in rejected_cases:
+                with self.subTest(bundle_case=label):
+                    bad_der = json.dumps(
+                        {"identity": bad_identity, "issuer": bad_issuer}
+                    ).encode("utf-8")
+                    bundle_path.write_text(
+                        json.dumps(self._valid_bundle_dict(cert_der=bad_der)),
+                        encoding="utf-8",
+                    )
+                    with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                        with self.assertRaises(skc.CheckError) as ctx:
+                            skc.verify_custody_list_files(list_path, bundle_path)
+                    self.assertEqual(
+                        ctx.exception.reason, "custody_list_signature_invalid"
+                    )
+
+            # Also confirm the double rejects those same variants if passed as
+            # CLI arguments against a bundle signed by the new identity.
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict(cert_der=valid_der)),
+                encoding="utf-8",
+            )
+            for label, bad_identity, bad_issuer in rejected_cases:
+                with self.subTest(arg_case=label):
+                    with (
+                        patch.dict(os.environ, {"PATH": str(bin_dir)}),
+                        patch.object(skc, "CUSTODY_LIST_SIGNER_IDENTITY", bad_identity),
+                        patch.object(skc, "CUSTODY_LIST_SIGNER_ISSUER", bad_issuer),
+                    ):
+                        with self.assertRaises(skc.CheckError) as ctx:
+                            skc.verify_custody_list_files(list_path, bundle_path)
+                    self.assertEqual(
+                        ctx.exception.reason, "custody_list_signature_invalid"
+                    )
+
+    def _install_marker_doubles(
+        self, bin_dir: Path, root: Path, *, openssl_exit: int = 0
+    ) -> tuple[Path, Path]:
+        openssl_marker = root / "openssl.called"
+        cosign_marker = root / "cosign.called"
+        self._write_fake_tool(
+            bin_dir,
+            "openssl",
+            (
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"open({str(openssl_marker)!r}, 'w', encoding='utf-8').write('1')\n"
+                f"sys.exit({openssl_exit})\n"
+            ),
+        )
+        self._write_fake_tool(
+            bin_dir,
+            "cosign",
+            (
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"open({str(cosign_marker)!r}, 'w', encoding='utf-8').write('1')\n"
+                "sys.exit(0)\n"
+            ),
+        )
+        return openssl_marker, cosign_marker
+
+    def test_refuses_bundle_not_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_marker, cosign_marker = self._install_marker_doubles(bin_dir, root)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bad_bytes = b"{not-json-SECRET-BUNDLE-DATA"
+            bundle_path.write_bytes(bad_bytes)
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc._verify_custody_list_signature(
+                        bundle_path, list_path, bundle_bytes=bad_bytes
+                    )
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertNotIn("SECRET-BUNDLE-DATA", ctx.exception.detail)
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx2:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx2.exception.reason, "invalid_custody_bundle")
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+    def test_refuses_bundle_not_json_object(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_marker, cosign_marker = self._install_marker_doubles(bin_dir, root)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bad_bytes = b'["not", "an", "object"]'
+            bundle_path.write_bytes(bad_bytes)
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc._verify_custody_list_signature(
+                        bundle_path, list_path, bundle_bytes=bad_bytes
+                    )
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx2:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx2.exception.reason, "invalid_custody_bundle")
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+    def test_refuses_legacy_bundle_without_media_type(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_marker, cosign_marker = self._install_marker_doubles(bin_dir, root)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            # Valid JSON object with a valid certificate, missing only mediaType.
+            legacy = self._valid_bundle_dict()
+            del legacy["mediaType"]
+            legacy_bytes = json.dumps(legacy).encode("utf-8")
+            bundle_path.write_bytes(legacy_bytes)
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc._verify_custody_list_signature(
+                        bundle_path, list_path, bundle_bytes=legacy_bytes
+                    )
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx2:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx2.exception.reason, "invalid_custody_bundle_media_type")
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+    def test_refuses_bundle_with_bare_public_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_marker, cosign_marker = self._install_marker_doubles(bin_dir, root)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle = self._valid_bundle_dict()
+            bundle["verificationMaterial"]["publicKey"] = {"hint": "bare-key"}
+            bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+    def test_refuses_bundle_without_certificate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_marker, cosign_marker = self._install_marker_doubles(bin_dir, root)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle = self._valid_bundle_dict()
+            del bundle["verificationMaterial"]["certificate"]
+            bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertFalse(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+    def test_refuses_certificate_that_openssl_cannot_parse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_marker, cosign_marker = self._install_marker_doubles(
+                bin_dir, root, openssl_exit=1
+            )
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertTrue(openssl_marker.exists())
+            self.assertFalse(cosign_marker.exists())
+
+    def test_refuses_when_openssl_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cosign_marker = root / "cosign.called"
+            self._write_fake_tool(
+                bin_dir,
+                "cosign",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    f"open({str(cosign_marker)!r}, 'w', encoding='utf-8').write('1')\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertFalse(cosign_marker.exists())
+
+    def test_refuses_when_cosign_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            openssl_marker = root / "openssl.called"
+            self._write_fake_tool(
+                bin_dir,
+                "openssl",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    f"open({str(openssl_marker)!r}, 'w', encoding='utf-8').write('1')\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertTrue(openssl_marker.exists())
+
+    def test_refuses_on_openssl_timeout_and_enforces_30s_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+            calls: list[tuple[list[str], dict[str, Any]]] = []
+
+            def fake_run(command: list[str], **kwargs: Any) -> Any:
+                calls.append((command, kwargs))
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+            with patch.object(skc.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], ["openssl", "x509", "-inform", "DER", "-noout"])
+            self.assertEqual(calls[0][1]["timeout"], 30)
+            self.assertFalse(calls[0][1].get("shell", False))
+
+    def test_refuses_on_cosign_timeout_and_enforces_120s_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+            calls: list[tuple[list[str], dict[str, Any]]] = []
+            observed_dir: list[Path] = []
+
+            def fake_run(command: list[str], **kwargs: Any) -> Any:
+                calls.append((command, kwargs))
+                if command[1] == "x509":
+                    return types.SimpleNamespace(returncode=0, stderr=b"")
+                observed_dir.append(Path(command[-1]).parent)
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+            with patch.object(skc.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1]["timeout"], 30)
+            self.assertEqual(calls[1][1]["timeout"], 120)
+            self.assertFalse(calls[1][1].get("shell", False))
+            self.assertEqual(len(observed_dir), 1)
+            self.assertFalse(observed_dir[0].exists())
+
+    def test_cosign_error_reason_cuts_long_line_and_replaces_control_chars(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            list_path = root / "list.json"
+            bundle_path = root / "list.json.bundle"
+            list_path.write_bytes(_make_custody_list_bytes())
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+            self._write_fake_tool(
+                bin_dir,
+                "openssl",
+                "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+            )
+
+            # Long last line is cut to 200 characters, and earlier lines are ignored.
+            self._write_fake_tool(
+                bin_dir,
+                "cosign",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "sys.stderr.write('earlier line\\n' + ('E' * 260) + '\\n')\n"
+                    "sys.exit(1)\n"
+                ),
+            )
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            self.assertNotIn("earlier line", ctx.exception.detail)
+            self.assertIn("E" * 200, ctx.exception.detail)
+            self.assertNotIn("E" * 201, ctx.exception.detail)
+
+            # Control characters in the last line are replaced.
+            self._write_fake_tool(
+                bin_dir,
+                "cosign",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "sys.stderr.write('ignored\\nbad\\x1b[31m\\x00\\x07\\t\\x7f\\x85\\rline\\n')\n"
+                    "sys.exit(1)\n"
+                ),
+            )
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx2:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx2.exception.reason, "custody_list_signature_invalid")
+            detail = ctx2.exception.detail
+            self.assertNotIn("ignored", detail)
+            self.assertIn("bad", detail)
+            self.assertIn("[31m", detail)
+            self.assertIn("line", detail)
+            self.assertTrue(
+                all(
+                    ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F)
+                    for ch in detail
+                ),
+                f"control character remained in detail: {detail!r}",
+            )
+
+    def test_cosign_double_sees_private_copies_when_originals_change_after_read(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            record_path = root / "cosign-seen.json"
+            list_path = root / "custody-accepted.json"
+            bundle_path = root / "custody-accepted.json.bundle"
+
+            signed_list = _make_custody_list_bytes(digests=[DIGEST_A, DIGEST_B])
+            other_list = _make_custody_list_bytes(digests=[DIGEST_UNLISTED])
+            signed_bundle = json.dumps(
+                self._valid_bundle_dict(integrated_time=str(NOW - 510))
+            ).encode("utf-8")
+            other_bundle = json.dumps(
+                self._valid_bundle_dict(integrated_time=str(NOW - 590))
+            ).encode("utf-8")
+
+            # openssl double overwrites the original files after they were read.
+            swap_list_target = root / "swap-list.bin"
+            swap_bundle_target = root / "swap-bundle.bin"
+            self._write_fake_tool(
+                bin_dir,
+                "openssl",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import pathlib, sys\n"
+                    f"pathlib.Path({str(list_path)!r}).write_bytes(pathlib.Path({str(swap_list_target)!r}).read_bytes())\n"
+                    f"pathlib.Path({str(bundle_path)!r}).write_bytes(pathlib.Path({str(swap_bundle_target)!r}).read_bytes())\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+            # cosign double checks the files passed to it match signed_list and signed_bundle.
+            expected_list_file = root / "expected-list.bin"
+            expected_bundle_file = root / "expected-bundle.bin"
+            expected_list_file.write_bytes(signed_list)
+            expected_bundle_file.write_bytes(signed_bundle)
+            self._write_fake_tool(
+                bin_dir,
+                "cosign",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, stat, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "b_path = pathlib.Path(args[args.index('--bundle') + 1])\n"
+                    "l_path = pathlib.Path(args[-1])\n"
+                    "info = {\n"
+                    "    'bundle_path': str(b_path.resolve()),\n"
+                    "    'list_path': str(l_path.resolve()),\n"
+                    "    'dir_path': str(l_path.parent),\n"
+                    "    'dir_mode': stat.S_IMODE(l_path.parent.stat().st_mode),\n"
+                    "    'list_mode': stat.S_IMODE(l_path.stat().st_mode),\n"
+                    "    'bundle_mode': stat.S_IMODE(b_path.stat().st_mode),\n"
+                    "}\n"
+                    f"pathlib.Path({str(record_path)!r}).write_text(json.dumps(info), encoding='utf-8')\n"
+                    f"ok = (l_path.read_bytes() == pathlib.Path({str(expected_list_file)!r}).read_bytes() "
+                    f"and b_path.read_bytes() == pathlib.Path({str(expected_bundle_file)!r}).read_bytes())\n"
+                    "sys.exit(0 if ok else 1)\n"
+                ),
+            )
+
+            # Case 1: originals hold signed bytes at read time; openssl double
+            # overwrites originals with other bytes; cosign sees the private
+            # copies holding the original signed bytes and succeeds.
+            list_path.write_bytes(signed_list)
+            bundle_path.write_bytes(signed_bundle)
+            swap_list_target.write_bytes(other_list)
+            swap_bundle_target.write_bytes(other_bundle)
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                got_bytes, got_time = skc.verify_custody_list_files(
+                    list_path, bundle_path
+                )
+            self.assertEqual(got_bytes, signed_list)
+            self.assertEqual(got_time, NOW - 510)
+            info = json.loads(record_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(info["list_path"], str(list_path.resolve()))
+            self.assertNotEqual(info["bundle_path"], str(bundle_path.resolve()))
+            self.assertEqual(info["dir_mode"], 0o700)
+            self.assertEqual(info["list_mode"], 0o600)
+            self.assertEqual(info["bundle_mode"], 0o600)
+            self.assertFalse(Path(info["dir_path"]).exists())
+
+            # Case 2: originals hold other bytes at read time; openssl double
+            # swaps originals to signed bytes; cosign sees the private copies
+            # holding the other bytes that were read and refuses.
+            list_path.write_bytes(other_list)
+            bundle_path.write_bytes(other_bundle)
+            swap_list_target.write_bytes(signed_list)
+            swap_bundle_target.write_bytes(signed_bundle)
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.verify_custody_list_files(list_path, bundle_path)
+            self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+            info2 = json.loads(record_path.read_text(encoding="utf-8"))
+            self.assertFalse(Path(info2["dir_path"]).exists())
 
 
 # ---------------------------------------------------------------------------
