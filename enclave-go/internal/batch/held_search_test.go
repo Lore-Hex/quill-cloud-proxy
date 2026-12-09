@@ -577,6 +577,37 @@ func TestOnlyAMarkerThatIsToBeWrittenCostsAJudgement(t *testing.T) {
 	}
 }
 
+func TestAJudgementThatSomebodyElseIsMakingCostsARunNothing(t *testing.T) {
+	// A reader is having an epoch judged when the task reaches a record of
+	// that epoch. The task waits for the reader's pass and has started
+	// none: all of its sixteen are still there. And a run that has none
+	// left still takes a pass that somebody else is making, and does not
+	// stop at that record.
+	ctx := context.Background()
+	for _, left := range []int{heldSearchJudgements, 0} {
+		f := newSearchFixture()
+		epoch := testEpoch(9)
+		f.store.plant(holderMarkName(epoch, judgeOtherWorker), time.Minute)
+		id := managedID(1)
+		putObject(t, f.store, activeJobName(id), storedRecord(t, epoch, recordInside(id, heldTestOwner)))
+		object, _ := f.store.object(activeJobName(id))
+
+		gate := holdListings(f.judgeFixture, epoch)
+		go func() { _, _ = f.judge.verdict(ctx, epoch) }()
+		<-gate.started
+		f.jobs.judgements = left
+		visited := make(chan bool, 1)
+		go func() {
+			visited <- f.jobs.visit(ctx, activePrefix, ObjectMeta{Name: activeJobName(id), Generation: object.generation})
+		}()
+		time.Sleep(50 * time.Millisecond)
+		gate.let()
+		if goesOn := <-visited; !goesOn || f.jobs.judgements != left {
+			t.Errorf("with %d judgements left: the run goes on %v and has %d left, want true and %d", left, goesOn, f.jobs.judgements, left)
+		}
+	}
+}
+
 func TestAKeptJudgementCostsARunNoneOfItsNewOnes(t *testing.T) {
 	// Forty jobs of one epoch that nobody has a mark for, and behind them one
 	// job of a lost epoch. The first of the forty costs a judgement; the

@@ -473,3 +473,148 @@ func TestAJudgementOutlivesTheCallerWhoStartedIt(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
+
+// listingGate lets a test hold the listings of one epoch's marks and count
+// how many are on their way at once.
+type listingGate struct {
+	mu      sync.Mutex
+	open    chan struct{}
+	now     int
+	most    int
+	started chan struct{}
+}
+
+func holdListings(f *judgeFixture, epoch format3.EpochID) *listingGate {
+	g := &listingGate{open: make(chan struct{}), started: make(chan struct{}, 64)}
+	f.store.beforeList = func(_ context.Context, prefix string) error {
+		if prefix != epochMarksPrefix(epoch) {
+			return nil
+		}
+		g.mu.Lock()
+		g.now++
+		g.most = max(g.most, g.now)
+		open := g.open
+		g.mu.Unlock()
+		g.started <- struct{}{}
+		<-open
+		g.mu.Lock()
+		g.now--
+		g.mu.Unlock()
+		return nil
+	}
+	return g
+}
+
+// let lets the listings that wait go on, and holds the ones that come after.
+func (g *listingGate) let() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	close(g.open)
+	g.open = make(chan struct{})
+}
+
+func TestACallerThatMayStartNothingUsesWhatIsThere(t *testing.T) {
+	ctx := context.Background()
+	f := newJudgeFixture()
+	f.store.plant(holderMarkName(heldTestEpoch, judgeOtherWorker), 9*time.Hour)
+
+	// Nothing kept, nothing being made, and the caller may start nothing:
+	// nothing is done.
+	if got, made, ok := f.judge.verdictIf(ctx, heldTestEpoch, false); ok || made || got != heldNothing || len(f.store.puts) != 0 {
+		t.Fatalf("no judgement there and none may be started: %v, made %v, ok %v, %d writes", got, made, ok, len(f.store.puts))
+	}
+	// A judgement that another caller is making is there for it: it waits
+	// for that one and is told that it started nothing.
+	gate := holdListings(f, heldTestEpoch)
+	first := make(chan heldVerdict, 1)
+	go func() {
+		got, _ := f.judge.verdict(ctx, heldTestEpoch)
+		first <- got
+	}()
+	<-gate.started
+	joined := make(chan [3]any, 2)
+	for _, mayStart := range []bool{false, true} {
+		go func() {
+			got, made, ok := f.judge.verdictIf(ctx, heldTestEpoch, mayStart)
+			joined <- [3]any{got, made, ok}
+		}()
+	}
+	// Both have to be waiting for the pass before it is let go; they hold
+	// no listing of their own, so only time tells.
+	time.Sleep(50 * time.Millisecond)
+	gate.let()
+	if got := <-first; got != heldLost {
+		t.Fatalf("the pass that was being made: %v", got)
+	}
+	for range 2 {
+		if got := <-joined; got != [3]any{heldLost, false, true} {
+			t.Errorf("a caller that joined a pass: verdict, made, ok = %v, want lost, false, true", got)
+		}
+	}
+	if gate.most != 1 {
+		t.Errorf("%d listings of one epoch were on their way at once, want 1", gate.most)
+	}
+	// And one that is kept is there for it too.
+	f.store.beforeList = nil
+	if got, made, ok := f.judge.verdictIf(ctx, heldTestEpoch, false); !ok || made || got != heldLost {
+		t.Errorf("a kept judgement for a caller that may start nothing: %v, made %v, ok %v", got, made, ok)
+	}
+}
+
+func TestThePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
+	// Passes of one epoch are made one at a time, the one that is made once
+	// more before a marker included. It does not take the answer of a pass
+	// that began before it: it waits for that pass and then makes its own.
+	ctx := context.Background()
+	f := newJudgeFixture()
+	f.store.plant(holderMarkName(heldTestEpoch, judgeOtherWorker), 9*time.Hour)
+	gate := holdListings(f, heldTestEpoch)
+
+	ordinary := make(chan heldVerdict, 1)
+	go func() {
+		got, _ := f.judge.verdict(ctx, heldTestEpoch)
+		ordinary <- got
+	}()
+	<-gate.started
+	// A holder comes back while the first pass is listing: the first pass
+	// may or may not see its mark, the pass once more has to.
+	fresh := make(chan heldVerdict, 2)
+	for range 2 {
+		go func() { fresh <- f.judge.again(ctx, heldTestEpoch) }()
+	}
+	time.Sleep(50 * time.Millisecond)
+	f.store.plant(holderMarkName(heldTestEpoch, judgeThirdWorker), 0)
+	gate.let()
+	<-ordinary
+	// Each pass once more is a pass of its own, after the one before it.
+	for range 2 {
+		<-gate.started
+		gate.let()
+	}
+	for range 2 {
+		if got := <-fresh; got != heldSomewhere {
+			t.Errorf("a pass once more that began after the holder came back: %v, want held", got)
+		}
+	}
+	clockMarks := 0
+	for _, name := range f.store.puts {
+		if name == clockMarkName(marksTestWorker) {
+			clockMarks++
+		}
+	}
+	if clockMarks != 3 || gate.most != 1 {
+		t.Errorf("%d passes with at most %d at once, want 3 passes, one at a time", clockMarks, gate.most)
+	}
+	// A caller whose context ends while it waits for an earlier pass gets
+	// nothing and starts nothing.
+	f.store.beforeList = nil
+	gate = holdListings(f, heldOtherEpoch)
+	go func() { _, _ = f.judge.verdict(ctx, heldOtherEpoch) }()
+	<-gate.started
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := f.judge.again(ended, heldOtherEpoch); got != heldNothing {
+		t.Errorf("a pass once more whose caller had gone: %v", got)
+	}
+	gate.let()
+}

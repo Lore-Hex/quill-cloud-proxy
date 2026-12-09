@@ -1785,8 +1785,11 @@ forged record costs one judgement and delays what comes after it, and
 cannot push another job out of its turn. The judgement that is made once
 more before a job's marker is written ("Giving a job up") is a new one and
 one of the 16, so one instance's run gives up at most 16 jobs. A job whose
-marker another instance has written already costs none, so the instances
-share the work.
+marker another instance has written already needs no judgement before a
+marker, so the instances share that work; its epoch's judgement comes
+first as for any record, and costs one of the 16 when none is kept and
+nobody is making one. A judgement that is kept, or that another caller is
+making, costs a run nothing, also when the run has none of its own left.
 
 *Markers.* The same kind of run over `lost/`: in name order from where it
 stopped, at most four minutes. It takes up markers that are not closed,

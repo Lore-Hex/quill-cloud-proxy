@@ -354,6 +354,11 @@ func (s *GCSStore) ListAfter(ctx context.Context, prefix, after string, limit in
 	var out []ObjectMeta
 	last := after
 	pageToken := ""
+	// first: no item of this call has been looked at yet. The store's
+	// listing begins at the name after itself, if that object is still
+	// there; it is then the first item the call sees, on whichever page
+	// that is, and it is left out. Anywhere else the name is out of order.
+	first := true
 	for page := 0; page < gcsListAfterPages; page++ {
 		token, err := s.tokens.Token(ctx)
 		if err != nil {
@@ -380,7 +385,7 @@ func (s *GCSStore) ListAfter(ctx context.Context, prefix, after string, limit in
 		if err != nil {
 			return nil, false, err
 		}
-		for i, item := range decoded.Items {
+		for _, item := range decoded.Items {
 			generation, err := strconv.ParseInt(item.Generation, 10, 64)
 			if err != nil || generation <= 0 || item.Name == "" {
 				return nil, false, fmt.Errorf("batch gcs list: an entry without a valid name and generation")
@@ -388,9 +393,11 @@ func (s *GCSStore) ListAfter(ctx context.Context, prefix, after string, limit in
 			if !strings.HasPrefix(item.Name, prefix) {
 				return nil, false, fmt.Errorf("batch gcs list: an entry that is not under the prefix")
 			}
-			if after != "" && page == 0 && i == 0 && item.Name == after {
-				// The name the listing began at, if it is still there.
-				continue
+			if first {
+				first = false
+				if after != "" && item.Name == after {
+					continue
+				}
 			}
 			if item.Name <= last {
 				return nil, false, fmt.Errorf("batch gcs list: entries that are not in the order of their names")

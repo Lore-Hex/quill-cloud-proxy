@@ -250,13 +250,16 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 	if seen.schema != format3.RecordSchema || seen.closed || s.keyring.Has(seen.epoch) {
 		return true
 	}
-	verdict, kept := s.judge.keptVerdict(seen.epoch)
-	if !kept {
-		if s.judgements == 0 {
-			return false
-		}
+	// A judgement that is kept or that somebody is making costs the run
+	// nothing, also when the run has none of its own left. Only one that
+	// this call starts counts, and without one left none is started: the
+	// run stops at this record.
+	verdict, made, ok := s.judge.verdictIf(ctx, seen.epoch, s.judgements > 0)
+	if !ok {
+		return false
+	}
+	if made {
 		s.judgements--
-		verdict, _ = s.judge.verdict(ctx, seen.epoch)
 	}
 	if verdict != heldLost {
 		return true

@@ -129,32 +129,56 @@ func (j *heldJudge) keptVerdict(epoch format3.EpochID) (heldVerdict, bool) {
 // does not end it for the others; a caller whose ctx ends before the
 // judgement is there gets heldNothing.
 func (j *heldJudge) verdict(ctx context.Context, epoch format3.EpochID) (verdict heldVerdict, made bool) {
+	verdict, made, _ = j.verdictIf(ctx, epoch, true)
+	return verdict, made
+}
+
+// verdictIf is verdict for a caller that may start only so many judgements.
+// A judgement that is kept, and one that is being made, is there for every
+// caller. A new one is started only if mayStart says so; if none is there
+// and none may be started, ok is false and nothing was done. made reports
+// that this call started one: that, and nothing else, is what such a caller
+// counts. What is kept, what is being made and whether to start are decided
+// under one lock.
+func (j *heldJudge) verdictIf(ctx context.Context, epoch format3.EpochID, mayStart bool) (verdict heldVerdict, made, ok bool) {
 	j.mu.Lock()
 	// What is kept and what is being made are looked at under one lock: a
 	// judgement that is finished between the two looks would otherwise be
 	// found in neither place, and be made a second time. The clock is read
 	// with the lock held, as in keptVerdict.
 	now := j.running()
-	if judgement, ok := j.kept[epoch]; ok {
+	if judgement, kept := j.kept[epoch]; kept {
 		if now < judgement.until {
 			j.mu.Unlock()
-			return judgement.verdict, false
+			return judgement.verdict, false, true
 		}
 		delete(j.kept, epoch)
 	}
 	flight, waiting := j.making[epoch]
 	if !waiting {
-		flight = &heldJudgementInFlight{done: make(chan struct{})}
-		j.making[epoch] = flight
-		go j.make(context.WithoutCancel(ctx), epoch, flight)
+		if !mayStart {
+			j.mu.Unlock()
+			return heldNothing, false, false
+		}
+		flight = j.startLocked(ctx, epoch)
 	}
 	j.mu.Unlock()
 	select {
 	case <-flight.done:
-		return flight.verdict, !waiting
+		return flight.verdict, !waiting, true
 	case <-ctx.Done():
-		return heldNothing, !waiting
+		return heldNothing, !waiting, true
 	}
+}
+
+// startLocked starts a pass for the epoch and enters it as the one that is
+// being made. There is at most one for an epoch at a time. It is not tied
+// to the caller who started it.
+func (j *heldJudge) startLocked(ctx context.Context, epoch format3.EpochID) *heldJudgementInFlight {
+	flight := &heldJudgementInFlight{done: make(chan struct{})}
+	j.making[epoch] = flight
+	go j.make(context.WithoutCancel(ctx), epoch, flight)
+	return flight
 }
 
 // make makes one judgement, keeps it and lets the callers who wait for it
@@ -195,12 +219,33 @@ func (j *heldJudge) keepLocked(epoch format3.EpochID, verdict heldVerdict) {
 // keeps the new one if it is one. This is the judgement that comes
 // immediately before a marker is written: a marker never rests on a kept
 // judgement alone.
+//
+// It makes a pass of its own, and passes of one epoch are made one at a time
+// whoever asks: if one is on its way, this call waits for it to end and then
+// starts its own, since a pass that began before this call is not the pass
+// "once more". A caller of verdict that asks meanwhile waits for this one. A
+// caller whose ctx ends while it waits gets heldNothing.
 func (j *heldJudge) again(ctx context.Context, epoch format3.EpochID) heldVerdict {
-	verdict := j.judge(ctx, epoch)
-	j.mu.Lock()
-	j.keepLocked(epoch, verdict)
-	j.mu.Unlock()
-	return verdict
+	for {
+		j.mu.Lock()
+		earlier, busy := j.making[epoch]
+		if !busy {
+			flight := j.startLocked(ctx, epoch)
+			j.mu.Unlock()
+			select {
+			case <-flight.done:
+				return flight.verdict
+			case <-ctx.Done():
+				return heldNothing
+			}
+		}
+		j.mu.Unlock()
+		select {
+		case <-earlier.done:
+		case <-ctx.Done():
+			return heldNothing
+		}
+	}
 }
 
 // judge is one judgement, from the store's times alone.

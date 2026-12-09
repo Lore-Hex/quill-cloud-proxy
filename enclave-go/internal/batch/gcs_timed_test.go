@@ -224,6 +224,28 @@ func TestGCSStoreListAfterBeginsBehindAName(t *testing.T) {
 		seen[2].URL.Query().Get("startOffset") != "active/b.json" {
 		t.Errorf("past pages with nothing new: %+v, more %v, %v, %d requests", objects, more, err, len(seen))
 	}
+	// The name the listing began at is the first item the call sees, also
+	// when pages with nothing on them come before it: it is left out there
+	// as on the first page, and the names behind it are returned.
+	answers = []string{
+		`{"nextPageToken":"t1","items":[]}`,
+		`{"items":[{"name":"active/b.json","generation":"2"},{"name":"active/c.json","generation":"3"}]}`,
+	}
+	if objects, more, err = list("active/b.json", 2); err != nil || more || names(objects) != "active/c.json" || len(seen) != 2 {
+		t.Errorf("the boundary behind an empty page: %+v, more %v, %v, %d requests", objects, more, err, len(seen))
+	}
+	// It is left out once. A second time it is a name out of order, and so
+	// is the boundary behind a later name.
+	for label, items := range map[string]string{
+		"the boundary twice behind an empty page": `{"name":"active/b.json","generation":"2"},{"name":"active/b.json","generation":"2"}`,
+		"the boundary behind a later name":        `{"name":"active/c.json","generation":"3"},{"name":"active/b.json","generation":"2"}`,
+	} {
+		answers = []string{`{"nextPageToken":"t1","items":[]}`, `{"items":[` + items + `]}`}
+		if objects, _, err = list("active/b.json", 3); err == nil {
+			t.Errorf("%s: ListAfter = %+v, want an error", label, objects)
+		}
+	}
+
 	// A listing that never gives a name and never ends is an error, after a
 	// bounded number of pages.
 	answers = []string{`{"nextPageToken":"same","items":[]}`}
