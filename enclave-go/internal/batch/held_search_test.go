@@ -583,28 +583,36 @@ func TestAJudgementThatSomebodyElseIsMakingCostsARunNothing(t *testing.T) {
 	// none: all of its sixteen are still there. And a run that has none
 	// left still takes a pass that somebody else is making, and does not
 	// stop at that record.
-	ctx := context.Background()
 	for _, left := range []int{heldSearchJudgements, 0} {
-		f := newSearchFixture()
-		epoch := testEpoch(9)
-		f.store.plant(holderMarkName(epoch, judgeOtherWorker), time.Minute)
-		id := managedID(1)
-		putObject(t, f.store, activeJobName(id), storedRecord(t, epoch, recordInside(id, heldTestOwner)))
-		object, _ := f.store.object(activeJobName(id))
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			f := newSearchFixture()
+			epoch := testEpoch(9)
+			f.store.plant(holderMarkName(epoch, judgeOtherWorker), time.Minute)
+			id := managedID(1)
+			putObject(t, f.store, activeJobName(id), storedRecord(t, epoch, recordInside(id, heldTestOwner)))
+			object, _ := f.store.object(activeJobName(id))
 
-		gate := holdListings(f.judgeFixture, epoch)
-		go func() { _, _ = f.judge.verdict(ctx, epoch) }()
-		<-gate.started
-		f.jobs.judgements = left
-		visited := make(chan bool, 1)
-		go func() {
-			visited <- f.jobs.visit(ctx, activePrefix, ObjectMeta{Name: activeJobName(id), Generation: object.generation})
-		}()
-		time.Sleep(50 * time.Millisecond)
-		gate.let()
-		if goesOn := <-visited; !goesOn || f.jobs.judgements != left {
-			t.Errorf("with %d judgements left: the run goes on %v and has %d left, want true and %d", left, goesOn, f.jobs.judgements, left)
-		}
+			gate := holdListings(f.judgeFixture, epoch)
+			go func() { _, _ = f.judge.verdict(ctx, epoch) }()
+			<-gate.started
+			f.jobs.judgements = left
+			visited := make(chan bool, 1)
+			go func() {
+				visited <- f.jobs.visit(ctx, activePrefix, ObjectMeta{Name: activeJobName(id), Generation: object.generation})
+			}()
+			// Wait returns when every goroutine stands still: the pass at its
+			// listing, and the visit, which can only be waiting for it. The
+			// visit has neither gone on nor stopped, and has begun no pass.
+			synctest.Wait()
+			if len(visited) != 0 || len(gate.started) != 0 {
+				t.Fatalf("with %d judgements left, while a pass was at its listing: the visit was over (%d) or began a pass (%d)", left, len(visited), len(gate.started))
+			}
+			gate.let()
+			if goesOn := <-visited; !goesOn || f.jobs.judgements != left {
+				t.Errorf("with %d judgements left: the run goes on %v and has %d left, want true and %d", left, goesOn, f.jobs.judgements, left)
+			}
+		})
 	}
 }
 

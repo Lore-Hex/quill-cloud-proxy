@@ -124,10 +124,12 @@ func (j *heldJudge) keptVerdict(epoch format3.EpochID) (heldVerdict, bool) {
 
 // verdict returns the epoch's judgement: one made in the last five minutes,
 // or a new one. made reports that this call started a new one. A judgement
-// that is being made is made once: every caller who asks meanwhile waits for
-// it. It is not tied to the caller who started it, so a caller who goes away
-// does not end it for the others; a caller whose ctx ends before the
-// judgement is there gets heldNothing.
+// that is being made is made once: every caller who asks meanwhile and
+// finds none kept waits for it. One that is kept answers first, also while
+// another is being made. A judgement that is being made is not tied to the
+// caller who started it, so a caller who goes away does not end it for the
+// others; a caller whose ctx ends before the judgement is there gets
+// heldNothing.
 func (j *heldJudge) verdict(ctx context.Context, epoch format3.EpochID) (verdict heldVerdict, made bool) {
 	verdict, made, _ = j.verdictIf(ctx, epoch, true)
 	return verdict, made
@@ -223,8 +225,10 @@ func (j *heldJudge) keepLocked(epoch format3.EpochID, verdict heldVerdict) {
 // It makes a pass of its own, and passes of one epoch are made one at a time
 // whoever asks: if one is on its way, this call waits for it to end and then
 // starts its own, since a pass that began before this call is not the pass
-// "once more". A caller of verdict that asks meanwhile waits for this one. A
-// caller whose ctx ends while it waits gets heldNothing.
+// "once more". A caller of verdict that asks meanwhile and finds no judgement
+// kept waits for this one; one that finds a judgement kept is answered by
+// that, as the design lets a judgement be used for five minutes. A caller
+// whose ctx ends while it waits gets heldNothing.
 func (j *heldJudge) again(ctx context.Context, epoch format3.EpochID) heldVerdict {
 	for {
 		j.mu.Lock()

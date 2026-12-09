@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -517,6 +518,10 @@ func (g *listingGate) let() {
 }
 
 func TestACallerThatMayStartNothingUsesWhatIsThere(t *testing.T) {
+	synctest.Test(t, aCallerThatMayStartNothingUsesWhatIsThere)
+}
+
+func aCallerThatMayStartNothingUsesWhatIsThere(t *testing.T) {
 	ctx := context.Background()
 	f := newJudgeFixture()
 	f.store.plant(holderMarkName(heldTestEpoch, judgeOtherWorker), 9*time.Hour)
@@ -542,9 +547,13 @@ func TestACallerThatMayStartNothingUsesWhatIsThere(t *testing.T) {
 			joined <- [3]any{got, made, ok}
 		}()
 	}
-	// Both have to be waiting for the pass before it is let go; they hold
-	// no listing of their own, so only time tells.
-	time.Sleep(50 * time.Millisecond)
+	// Both have to be waiting for the pass before it is let go. Wait returns
+	// when every goroutine stands still: the pass at its listing, and the two
+	// callers, which can only be waiting for it. Neither has an answer.
+	synctest.Wait()
+	if len(joined) != 0 || len(gate.started) != 0 {
+		t.Fatalf("while a pass was at its listing: %d callers were answered and %d more passes began, want none", len(joined), len(gate.started))
+	}
 	gate.let()
 	if got := <-first; got != heldLost {
 		t.Fatalf("the pass that was being made: %v", got)
@@ -565,6 +574,10 @@ func TestACallerThatMayStartNothingUsesWhatIsThere(t *testing.T) {
 }
 
 func TestThePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
+	synctest.Test(t, thePassOnceMoreWaitsForOneThatIsOnItsWay)
+}
+
+func thePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
 	// Passes of one epoch are made one at a time, the one that is made once
 	// more before a marker included. It does not take the answer of a pass
 	// that began before it: it waits for that pass and then makes its own.
@@ -585,16 +598,28 @@ func TestThePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
 	for range 2 {
 		go func() { fresh <- f.judge.again(ctx, heldTestEpoch) }()
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Both stand still behind the pass that is on its way (Wait returns when
+	// every goroutine does): neither has an answer, and neither has begun a
+	// pass.
+	synctest.Wait()
+	if len(fresh) != 0 || len(gate.started) != 0 {
+		t.Fatalf("while a pass was at its listing: %d passes once more were answered and %d began, want none", len(fresh), len(gate.started))
+	}
 	f.store.plant(holderMarkName(heldTestEpoch, judgeThirdWorker), 0)
 	gate.let()
 	<-ordinary
 	// Each pass once more is a pass of its own, after the one before it.
-	for range 2 {
+	// The clock of the test is the bubble's: the ten seconds pass at once
+	// when nothing can go on any more.
+	for left := 2; left > 0; left-- {
 		select {
 		case <-gate.started:
 		case <-time.After(10 * time.Second):
 			t.Fatal("a pass once more made no pass of its own")
+		}
+		synctest.Wait()
+		if len(fresh) != 2-left || len(gate.started) != 0 {
+			t.Fatalf("while a pass once more was at its listing: %d were answered and %d more began, want %d and none", len(fresh), len(gate.started), 2-left)
 		}
 		gate.let()
 	}
