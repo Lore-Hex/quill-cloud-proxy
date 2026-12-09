@@ -21,7 +21,9 @@ import (
 //     file uses, then every name the declaration of a listed name uses in
 //     turn (for a type, its methods too), until nothing new is reached. What
 //     is reached has to be the list, exactly;
-//   - no method of a type declared in a held file is declared outside them;
+//   - no method of a type declared in a held file is declared outside them.
+//     A method belongs to the type its receiver has when the package is
+//     checked, whatever alias the receiver is written with;
 //   - of other packages, only the ones on the second list.
 //
 // What the test does not see: what is handed to the held code from outside.
@@ -51,6 +53,30 @@ var heldAllowedImports = map[string]bool{
 // todaysProtector is what the held files must never reach: today's
 // protector and its key service, by the names they are declared under.
 var todaysProtector = []string{"KMS", "Protector", "EnvelopeProtector"}
+
+// receiverOwner returns the type a method belongs to: the named type of its
+// receiver as the type check has it. An alias, a chain of aliases or an
+// alias of a pointer in the receiver's place names that type all the same,
+// so the method is counted for the type and not for the alias.
+func receiverOwner(info *types.Info, decl *ast.FuncDecl) types.Object {
+	function, ok := info.Defs[decl.Name].(*types.Func)
+	if !ok {
+		return nil
+	}
+	signature, ok := function.Type().(*types.Signature)
+	if !ok || signature.Recv() == nil {
+		return nil
+	}
+	receiver := types.Unalias(signature.Recv().Type())
+	if pointer, ok := receiver.(*types.Pointer); ok {
+		receiver = types.Unalias(pointer.Elem())
+	}
+	named, ok := receiver.(*types.Named)
+	if !ok {
+		return nil
+	}
+	return named.Origin().Obj()
+}
 
 func isHeldFile(name string) bool {
 	return strings.HasPrefix(name, "held_") && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
@@ -139,7 +165,9 @@ func checkHeldSource(t *testing.T, extra map[string]string) heldSourceReport {
 	config := types.Config{
 		Importer: emptyImporter{packages: map[string]*types.Package{}},
 		// Every name taken from another package is an error here, since the
-		// imports are empty. The names of this package resolve all the same.
+		// imports are empty. Most names of this package resolve all the
+		// same. One that does not is a problem of its own (see walk): the
+		// check never passes over a name it could not resolve.
 		Error:                    func(error) {},
 		DisableUnusedImportCheck: true,
 	}
@@ -181,29 +209,7 @@ func checkHeldSource(t *testing.T, extra map[string]string) heldSourceReport {
 					}
 					continue
 				}
-				receiver := decl.Recv.List[0].Type
-				for {
-					switch inner := receiver.(type) {
-					case *ast.StarExpr:
-						receiver = inner.X
-						continue
-					case *ast.ParenExpr:
-						receiver = inner.X
-						continue
-					case *ast.IndexExpr:
-						receiver = inner.X
-						continue
-					case *ast.IndexListExpr:
-						receiver = inner.X
-						continue
-					}
-					break
-				}
-				ident, ok := receiver.(*ast.Ident)
-				owner := types.Object(nil)
-				if ok {
-					owner = info.Uses[ident]
-				}
+				owner := receiverOwner(info, decl)
 				if owner == nil {
 					report.problems = append(report.problems, "the receiver of method "+decl.Name.Name+" in "+fileName[file]+" could not be resolved")
 					continue
@@ -438,7 +444,7 @@ func heldFixtureWithin(ctx context.Context, p *heldProtector, job *heldJob, read
 		file, source string
 		seen         func(heldSourceReport) bool
 	}{
-		"a function that is given the service and calls its reader of today's artifacts": {
+		"a function that is given the service and takes its reader of today's artifacts": {
 			"held_fixture.go", `package batch
 
 func heldFixtureService(s *Service, job *heldJob) any {
@@ -468,8 +474,8 @@ var heldFixtureMake = New
 		"a name outside as a key of a map": {
 			"held_fixture.go", `package batch
 
-var heldFixtureMap = map[string]int{activePrefix: 1}
-`, func(r heldSourceReport) bool { return r.reaches("activePrefix") }},
+var heldFixtureMap = map[any]int{defaultBatchDEKCacheTTL: 1}
+`, func(r heldSourceReport) bool { return r.reaches("defaultBatchDEKCacheTTL") }},
 		"a name the check cannot resolve": {
 			"held_fixture.go", `package batch
 
@@ -491,6 +497,33 @@ var heldFixtureClient = http.DefaultClient
 
 func (j *heldJob) fixtureElsewhere() {}
 `, func(r heldSourceReport) bool { return mentions(r, "fixtureElsewhere") }},
+		// The second review's case: the method is written on an alias of the
+		// held type, in another file. It is the held type's method all the
+		// same, a held file can call it on a job without naming anything
+		// outside, and its body leads to the service.
+		"a method of a held type, declared elsewhere on an alias of it": {
+			"other_fixture.go", `package batch
+
+type fixtureAlias = heldJob
+
+func (j *fixtureAlias) fixtureElsewhere() any { return New }
+`, func(r heldSourceReport) bool { return mentions(r, "method fixtureElsewhere of heldJob") }},
+		"a method of a held type, declared elsewhere on an alias of an alias": {
+			"other_fixture.go", `package batch
+
+type fixtureAliasOne = heldJob
+
+type fixtureAliasTwo = fixtureAliasOne
+
+func (j fixtureAliasTwo) fixtureElsewhere() any { return New }
+`, func(r heldSourceReport) bool { return mentions(r, "method fixtureElsewhere of heldJob") }},
+		"a method of a held type, declared elsewhere on an alias of its pointer": {
+			"other_fixture.go", `package batch
+
+type fixtureAliasPointer = *heldJob
+
+func (j fixtureAliasPointer) fixtureElsewhere() any { return New }
+`, func(r heldSourceReport) bool { return mentions(r, "method fixtureElsewhere of heldJob") }},
 	}
 	for label, way := range waysOut {
 		report := checkHeldSource(t, map[string]string{way.file: way.source})

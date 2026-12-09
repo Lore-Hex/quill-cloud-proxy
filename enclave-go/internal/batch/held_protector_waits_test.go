@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,12 +85,18 @@ func TestHeldProtectorAsksAgainAfterWaitingForItsLock(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- act() }()
 		// The act has asked and was told yes. It waits for the lock now, or
-		// is about to. The permission runs out before it gets the lock. (An
-		// act that went for the lock without asking never asks: this test
-		// goes on after a while, and others say that every act asks first.)
+		// is about to. The permission runs out before it gets the lock.
 		select {
 		case <-asked:
 		case <-time.After(2 * time.Second):
+			// The act went for the lock without a question. Then what
+			// follows would be a test of something else: the lock is
+			// given up, the act is let finish, and the case has failed.
+			f.protector.mu.Unlock()
+			<-done
+			f.keys.onAsk = nil
+			t.Errorf("%s went for the lock without asking first", label)
+			continue
 		}
 		f.keys.setUsable(heldTestEpoch, false)
 		f.protector.mu.Unlock()
@@ -478,45 +485,77 @@ func TestHeldContentKeysAreKeptAsTodaysAre(t *testing.T) {
 }
 
 func TestHeldProtectorAsksAtEachPoint(t *testing.T) {
-	// How often each act asks when the answer is yes every time: on entry;
-	// with the lock of its memory held, before anything is taken from there;
+	// Where each act asks when the answer is yes every time: on entry; with
+	// the lock of its memory held, before anything is taken from there;
 	// after the store has answered; and before something is encrypted or
 	// decrypted. The held key's own operations ask for themselves, at the
 	// moment they are made, and are not counted here.
+	//
+	// "held" is a question asked while the protector's lock is held, "free"
+	// one asked without it. The question before a kept key or a kept
+	// manifest is taken has to be a "held" one: asked before the lock was
+	// waited for, it would be an answer from before the wait.
 	f, name, sealed := warmFixture(t)
 	manifestName := manifestObjectName(heldTestID)
 	activeName := activeJobName(heldTestID)
 	envelope, _ := format3.ParseEnvelope(f.stored)
+	aad, err := format3.ContentKeyAAD(f.job.batchID, f.job.owner, f.job.manifestHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := format3.ParseArtifact(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestKept := heldManifestName{batchID: heldTestID, epoch: heldTestEpoch, hash: f.job.manifestHash}
 	cases := []struct {
 		label string
 		warm  bool
-		want  int
+		want  string
 		act   func(p *heldProtector) error
 	}{
-		{"open content, its key in memory", true, 3, func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err }},
-		{"open content, nothing in memory", false, 3, func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err }},
-		{"seal content, the key in memory", true, 3, func(p *heldProtector) error { _, err := p.seal(f.job, name, []byte("x")); return err }},
-		{"seal content, a new key", false, 3, func(p *heldProtector) error { _, err := p.seal(f.job, name, []byte("x")); return err }},
-		{"seal a record", true, 1, func(p *heldProtector) error { _, err := p.sealRecord(f.job, activeName, f.record); return err }},
-		{"check a record's MAC", true, 1, func(p *heldProtector) error { return p.checkRecordMAC(activeName, envelope) }},
-		{"the manifest, in memory", true, 2, func(p *heldProtector) error {
+		{"open content, its key in memory", true, "free held free", func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err }},
+		{"open content, nothing in memory", false, "free held free", func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err }},
+		{"seal content, the key in memory", true, "free held free", func(p *heldProtector) error { _, err := p.seal(f.job, name, []byte("x")); return err }},
+		{"seal content, a new key", false, "free held free", func(p *heldProtector) error { _, err := p.seal(f.job, name, []byte("x")); return err }},
+		{"seal a record", true, "free", func(p *heldProtector) error { _, err := p.sealRecord(f.job, activeName, f.record); return err }},
+		{"check a record's MAC", true, "free", func(p *heldProtector) error { return p.checkRecordMAC(activeName, envelope) }},
+		{"the manifest, in memory", true, "free held", func(p *heldProtector) error {
 			_, err := p.manifestFor(context.Background(), heldTestID, manifestName, heldTestEpoch, f.job.manifestHash, fetchBytes(f.manifest, nil))
 			return err
 		}},
-		{"the manifest, from the store", false, 4, func(p *heldProtector) error {
+		{"the manifest, from the store", false, "free held free free", func(p *heldProtector) error {
 			_, err := p.manifestFor(context.Background(), heldTestID, manifestName, heldTestEpoch, f.job.manifestHash, fetchBytes(f.manifest, nil))
 			return err
 		}},
-		{"a new manifest", false, 2, func(p *heldProtector) error {
+		{"a new manifest", false, "free free", func(p *heldProtector) error {
 			_, _, err := p.sealManifest(heldTestManifest(heldTestID, heldTestEpoch), manifestName)
 			return err
 		}},
-		{"open a job, its manifest in memory", true, 3, func(p *heldProtector) error {
+		{"open a job, its manifest in memory", true, "free held free", func(p *heldProtector) error {
 			_, _, err := p.openJob(context.Background(), heldTestID, activeName, manifestName, f.stored, fetchBytes(f.manifest, nil))
 			return err
 		}},
-		{"open a job, nothing in memory", false, 5, func(p *heldProtector) error {
+		{"open a job, nothing in memory", false, "free held free free free", func(p *heldProtector) error {
 			_, _, err := p.openJob(context.Background(), heldTestID, activeName, manifestName, f.stored, fetchBytes(f.manifest, nil))
+			return err
+		}},
+		// The three places where something is taken from memory, each alone.
+		{"take a kept key for opening", true, "held", func(p *heldProtector) error {
+			dek, err := p.openingKey(heldTestEpoch, aad, artifact.WrappedDEK)
+			clear(dek)
+			return err
+		}},
+		{"take the kept key for sealing", true, "held", func(p *heldProtector) error {
+			dek, _, err := p.sealingKey(heldTestEpoch, aad)
+			clear(dek)
+			return err
+		}},
+		{"take a kept manifest", true, "held", func(p *heldProtector) error {
+			_, ok, err := p.keptManifest(manifestKept)
+			if err == nil && !ok {
+				return errors.New("the manifest is not in memory")
+			}
 			return err
 		}},
 	}
@@ -525,12 +564,26 @@ func TestHeldProtectorAsksAtEachPoint(t *testing.T) {
 		if !tc.warm {
 			protector = f.fresh()
 		}
-		before, _, _, _ := f.keys.counts()
-		if err := tc.act(protector); err != nil {
+		var where []string
+		f.keys.onAsk = func() {
+			if protector.mu.TryLock() {
+				protector.mu.Unlock()
+				where = append(where, "free")
+				return
+			}
+			where = append(where, "held")
+		}
+		_, wrapsBefore, unwrapsBefore, _ := f.keys.counts()
+		err := tc.act(protector)
+		f.keys.onAsk = nil
+		if err != nil {
 			t.Errorf("%s: %v", tc.label, err)
 		}
-		if after, _, _, _ := f.keys.counts(); after-before != tc.want {
-			t.Errorf("%s asked %d times, want %d", tc.label, after-before, tc.want)
+		if got := strings.Join(where, " "); got != tc.want {
+			t.Errorf("%s asked %q, want %q", tc.label, got, tc.want)
+		}
+		if _, wraps, unwraps, _ := f.keys.counts(); tc.warm && (wraps != wrapsBefore || unwraps != unwrapsBefore) {
+			t.Errorf("%s did not work from memory", tc.label)
 		}
 	}
 }
