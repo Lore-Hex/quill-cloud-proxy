@@ -147,6 +147,41 @@ func (s *fakeTimedStore) List(ctx context.Context, prefix string, limit int, pag
 	return out, next, nil
 }
 
+// ListAfter lists the names under the prefix behind a name, in order: what
+// the store's adapter does with a listing that begins at a name.
+func (s *fakeTimedStore) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error) {
+	s.mu.Lock()
+	hook := s.beforeList
+	s.lists = append(s.lists, prefix)
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, prefix); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var names []string
+	for name := range s.objects {
+		if strings.HasPrefix(name, prefix) && name > after {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	more := len(names) > limit
+	if more {
+		names = names[:limit]
+	}
+	out := make([]ObjectMeta, 0, len(names))
+	for _, name := range names {
+		out = append(out, ObjectMeta{Name: name, Generation: s.objects[name].generation})
+	}
+	return out, more, nil
+}
+
 func (s *fakeTimedStore) ListTimed(ctx context.Context, prefix string, limit int, pageToken string) ([]TimedObject, string, error) {
 	s.mu.Lock()
 	hook := s.beforeList
