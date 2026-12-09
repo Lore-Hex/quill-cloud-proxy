@@ -851,7 +851,7 @@ func TestSealedCustodyModuleImportRule(t *testing.T) {
 		return root
 	}
 
-	t.Run("allows five custody packages, wiring files, tests, testdata, and nested modules", func(t *testing.T) {
+	t.Run("allows five custody packages, wiring files, tests, non-Go fixtures, and nested modules", func(t *testing.T) {
 		root := writeTree(t, map[string]string{
 			"internal/custody/core.go": `package custody`,
 			"internal/custody/manager/mgr.go": `package manager
@@ -867,10 +867,9 @@ import cs "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cst
 			"internal/byokcache/cache_test.go": `package byokcache
 import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
 `,
-			"internal/byokcache/testdata/fixture.go": `package fixture
-import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
-`,
-			"sidecar/go.mod": "module example.com/test/sidecar\n\ngo 1.26\n",
+			"internal/byokcache/testdata/sample.json": `{"ok":true}`,
+			"internal/byokcache/.hidden/note.txt":     "not a Go file\n",
+			"sidecar/go.mod":                          "module example.com/test/sidecar\n\ngo 1.26\n",
 			"sidecar/main.go": `package main
 import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 `,
@@ -889,88 +888,183 @@ import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 
 	refuseCases := []struct {
 		name           string
-		relPath        string
-		src            string
+		files          map[string]string
+		wantRelPath    string
 		wantReasonPart string
 	}{
 		{
-			name:    "other_package_untagged",
-			relPath: "internal/byokcache/extra.go",
-			src: `package byokcache
+			name: "other_package_untagged",
+			files: map[string]string{
+				"internal/byokcache/extra.go": `package byokcache
 import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
 `,
+			},
+			wantRelPath:    "internal/byokcache/extra.go",
 			wantReasonPart: "disallowed importer",
 		},
 		{
-			name:    "other_package_vertex_tagged",
-			relPath: "internal/byokcache/vertex_only.go",
-			src: `//go:build cloud_gcp && llm_vertex
+			name: "other_package_vertex_tagged",
+			files: map[string]string{
+				"internal/byokcache/vertex_only.go": `//go:build cloud_gcp && llm_vertex
 package byokcache
 import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
 `,
+			},
+			wantRelPath:    "internal/byokcache/vertex_only.go",
 			wantReasonPart: "disallowed importer",
 		},
 		{
-			name:    "non_wiring_file_in_cmd_enclave",
-			relPath: "cmd/enclave/other.go",
-			src: `package main
+			name: "testdata_fixture",
+			files: map[string]string{
+				"internal/byokcache/testdata/fixture.go": `package fixture
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			},
+			wantRelPath:    "internal/byokcache/testdata/fixture.go",
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name: "testdata_helper_imported_by_other_package",
+			files: map[string]string{
+				"internal/byokcache/testdata/helper/helper.go": `package helper
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+
+func Label() string {
+	var id custody.EpochID
+	return id.String()
+}
+`,
+				"internal/byokcache/use_testdata_helper.go": `package byokcache
+import "example.com/test/internal/byokcache/testdata/helper"
+
+var cachedLabel string
+
+func init() {
+	cachedLabel = helper.Label()
+}
+`,
+			},
+			wantRelPath:    "internal/byokcache/testdata/helper/helper.go",
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name: "dot_dir_helper_imported_by_other_package",
+			files: map[string]string{
+				"internal/byokcache/.helper/helper.go": `package helper
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+
+func Label() string {
+	var id custody.EpochID
+	return id.String()
+}
+`,
+				"internal/byokcache/use_dot_helper.go": `package byokcache
+import "example.com/test/internal/byokcache/.helper"
+
+var cachedLabel string
+
+func init() {
+	cachedLabel = helper.Label()
+}
+`,
+			},
+			wantRelPath:    "internal/byokcache/.helper/helper.go",
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name: "underscore_dir_helper",
+			files: map[string]string{
+				"internal/byokcache/_helper/helper.go": `package helper
 import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 `,
+			},
+			wantRelPath:    "internal/byokcache/_helper/helper.go",
 			wantReasonPart: "disallowed importer",
 		},
 		{
-			name:    "extra_subpackage_under_internal_custody",
-			relPath: "internal/custody/extra/helper.go",
-			src: `package extra
+			name: "non_wiring_file_in_cmd_enclave",
+			files: map[string]string{
+				"cmd/enclave/other.go": `package main
 import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 `,
+			},
+			wantRelPath:    "cmd/enclave/other.go",
 			wantReasonPart: "disallowed importer",
 		},
 		{
-			name:    "subdir_named_sealed_custody",
-			relPath: "cmd/enclave/sealed_custody/extra.go",
-			src: `package sealed_custody
+			name: "extra_subpackage_under_internal_custody",
+			files: map[string]string{
+				"internal/custody/extra/helper.go": `package extra
 import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 `,
+			},
+			wantRelPath:    "internal/custody/extra/helper.go",
 			wantReasonPart: "disallowed importer",
 		},
 		{
-			name:    "dot_import_in_wiring_file",
-			relPath: "cmd/enclave/sealed_custody_dot.go",
-			src: `package main
+			name: "subdir_named_sealed_custody",
+			files: map[string]string{
+				"cmd/enclave/sealed_custody/extra.go": `package sealed_custody
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+`,
+			},
+			wantRelPath:    "cmd/enclave/sealed_custody/extra.go",
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name: "dot_import_in_wiring_file",
+			files: map[string]string{
+				"cmd/enclave/sealed_custody_dot.go": `package main
 import . "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
 `,
+			},
+			wantRelPath:    "cmd/enclave/sealed_custody_dot.go",
 			wantReasonPart: "dot import",
 		},
 		{
-			name:    "blank_import_in_wiring_file",
-			relPath: "cmd/enclave/sealed_custody_blank.go",
-			src: `package main
+			name: "blank_import_in_wiring_file",
+			files: map[string]string{
+				"cmd/enclave/sealed_custody_blank.go": `package main
 import _ "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/trustfetch"
 `,
+			},
+			wantRelPath:    "cmd/enclave/sealed_custody_blank.go",
 			wantReasonPart: "blank import",
 		},
 	}
 
 	for _, tc := range refuseCases {
 		t.Run("refuse/"+tc.name, func(t *testing.T) {
-			root := writeTree(t, map[string]string{tc.relPath: tc.src})
+			root := writeTree(t, tc.files)
 			_, violations, err := checkModuleCustodyImports(root)
 			if err != nil {
 				t.Fatalf("checkModuleCustodyImports: %v", err)
 			}
 			if len(violations) == 0 {
-				t.Fatalf("expected violation for %s, got none", tc.relPath)
+				t.Fatalf("expected violation for %s, got none", tc.wantRelPath)
 			}
 			matched := false
 			for _, v := range violations {
-				if v.relPath == tc.relPath && strings.Contains(v.reason, tc.wantReasonPart) {
+				if v.relPath == tc.wantRelPath && strings.Contains(v.reason, tc.wantReasonPart) {
 					matched = true
 				}
 			}
 			if !matched {
-				t.Fatalf("violations = %+v, want relPath %q with reason containing %q", violations, tc.relPath, tc.wantReasonPart)
+				t.Fatalf("violations = %+v, want relPath %q with reason containing %q", violations, tc.wantRelPath, tc.wantReasonPart)
 			}
 		})
 	}
+
+	t.Run("refuse/unparseable_go_file_in_testdata", func(t *testing.T) {
+		root := writeTree(t, map[string]string{
+			"internal/byokcache/testdata/broken.go": "not valid go source\n",
+		})
+		_, _, err := checkModuleCustodyImports(root)
+		if err == nil {
+			t.Fatal("expected parse error for broken testdata Go file, got nil")
+		}
+		if !strings.Contains(err.Error(), "internal/byokcache/testdata/broken.go") {
+			t.Fatalf("error = %v, want path internal/byokcache/testdata/broken.go", err)
+		}
+	})
 }

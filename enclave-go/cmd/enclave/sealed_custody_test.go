@@ -792,11 +792,13 @@ type custodyImportViolation struct {
 }
 
 // checkModuleCustodyImports walks every non-test Go file of the main module
-// rooted at moduleRoot, independent of build tags, without descending into
-// testdata or any subdirectory that has its own go.mod. A file may import one
-// of the five custody packages only if it lies directly in one of those five
-// package directories or is cmd/enclave/sealed_custody*.go. Dot and blank
-// imports of a custody package are refused everywhere outside the five.
+// rooted at moduleRoot, independent of build tags, descending into every
+// subdirectory (including testdata and dot- or underscore-prefixed
+// directories) and skipping only subdirectories that have their own go.mod
+// (nested modules). A file may import one of the five custody packages only if
+// it lies directly in one of those five package directories or is
+// cmd/enclave/sealed_custody*.go. Dot and blank imports of a custody package
+// are refused everywhere outside the five.
 func checkModuleCustodyImports(moduleRoot string) (int, []custodyImportViolation, error) {
 	if _, err := os.Stat(filepath.Join(moduleRoot, "go.mod")); err != nil {
 		return 0, nil, fmt.Errorf("expected go.mod at module root %s: %w", moduleRoot, err)
@@ -811,10 +813,6 @@ func checkModuleCustodyImports(moduleRoot string) (int, []custodyImportViolation
 		}
 		if entry.IsDir() {
 			if filePath != moduleRoot {
-				name := entry.Name()
-				if name == "testdata" || strings.HasPrefix(name, ".") {
-					return filepath.SkipDir
-				}
 				info, statErr := os.Stat(filepath.Join(filePath, "go.mod"))
 				if statErr == nil && !info.IsDir() {
 					return filepath.SkipDir

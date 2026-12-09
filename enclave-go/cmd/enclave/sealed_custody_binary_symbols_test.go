@@ -12,16 +12,21 @@
 //       stays current).
 //   (d) Any package that enters the gateway's dependency graph only through a
 //       custody package.
-//   (e) Any import of a custody package anywhere in the main module outside
-//       the five custody packages and cmd/enclave/sealed_custody*.go, as well
-//       as any dot or blank import of a custody package outside the five
-//       (checked independent of build tags in sealed_custody_test.go).
+//   (e) Any import of a custody package in any non-test Go file of the main
+//       module (including under testdata and dot- or underscore-prefixed
+//       directories, skipping only nested modules with their own go.mod)
+//       outside the five custody packages and cmd/enclave/sealed_custody*.go,
+//       as well as any dot or blank import of a custody package outside the
+//       five (checked independent of build tags in sealed_custody_test.go).
 //
 // What these guards do not claim:
 //   - They do not prove that no future change of source can add work while the
 //     switch is off. A change that copies custody logic into another package,
 //     or reaches it through assembly, go:linkname, or C, is not seen by these
 //     checks.
+//   - The source import walk covers non-test Go files inside the main module
+//     without following directory symlinks; nested modules (subdirectories with
+//     their own go.mod) and external modules are outside that walk.
 //   - They inspect a gateway binary and package list built by the test in the
 //     test's own Go environment, not the stripped image the release ships.
 //   - A change to the custody wiring files is still reviewed as code like any
