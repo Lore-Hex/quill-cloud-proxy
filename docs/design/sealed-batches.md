@@ -1383,10 +1383,14 @@ made or checked; and before each request for the job is sent to a provider
 or to the control plane, each attempt of a retry and each other endpoint
 tried included. Work that was prepared before a pause asks again when it
 goes on. One kind of request is outside this rule and outside the marker's:
-a settlement or refund of a request that has already run is completed from
-its retry queue, after a restart too, whatever has happened to the job
-since. It finishes the accounting of work that was done; it uses no key
-and writes nothing of the job.
+a settlement or refund that is already queued for a request that has
+already run may still be sent, whatever has happened to the job since.
+That includes the replay, after a restart, of one that was durably parked
+in today's outbox, where its sweeper is enabled. The exception adds no
+guarantee of delivery or of recovery after a stop: a queued request that
+was not parked is gone with the process, as today. It finishes the
+accounting of past work, needs no key of the job, and writes no record or
+artifact of the job.
 
 Without a permission the instance behaves as one without the epoch. It
 goes on trying to write the mark, and one acknowledged write gives it a
@@ -1886,7 +1890,8 @@ Nothing is added to `internal/custody`.
   renewal is slow and while the task that takes up markers is far behind;
   a job whose look for its marker fails, or has not come back, sends
   nothing once it is no longer clear; a settlement already queued for a
-  request that ran is still sent; reads start for at most five minutes
+  request that ran may still be sent, and one parked in the outbox is
+  replayed after a restart; reads start for at most five minutes
   after a marker and one that had started goes on; a finished record
   landing after the marker changes nothing; a marker that does not parse
   releases nothing; a forged record under one
