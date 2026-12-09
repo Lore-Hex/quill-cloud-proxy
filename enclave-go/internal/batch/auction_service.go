@@ -656,9 +656,15 @@ func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID s
 }
 
 // auctionOrderCancelEnded reports whether an orders/cancel answer confirms
-// that orderID has ended in the control plane's book.
+// that orderID has ended in the control plane's book. A 404 order_not_found
+// counts, as it does for the sweep: an order the book does not have is given
+// no work. No other error does, and neither does an answer that names
+// another order.
 func auctionOrderCancelEnded(orderID string, res *trustedrouter.AuctionOrderCancelResult, err error) bool {
-	if err != nil || res == nil || (res.OrderID != "" && res.OrderID != orderID) {
+	if err != nil {
+		return isAuctionOrderNotFound(err)
+	}
+	if res == nil || (res.OrderID != "" && res.OrderID != orderID) {
 		return false
 	}
 	switch res.Status {

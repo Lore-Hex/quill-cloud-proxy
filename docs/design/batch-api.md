@@ -302,10 +302,15 @@ then names the batch's id, so that the buyer can look it up. For a caller
 that has gone nothing is confirmed, because no one would get the id: the
 order is canceled. After `orders/cancel`, creation runs the abandon step when
 the batch is instant (its order lives 60 seconds at most), or when
-`orders/cancel` answered that the order has ended (`canceled`, `expired`, or
-`rejected`). For a non-instant batch whose cancel call failed or returned
-another status, creation skips the abandon step; the stored job is left to run
-and can be read by its id. The abandon step runs apart from the request's
+`orders/cancel` answered that this order has ended: a status of `canceled`,
+`expired`, or `rejected` in an answer that names this order, or a 404
+`order_not_found`. For a non-instant batch whose cancel call failed some other
+way, returned another status, or named another order, creation skips the
+abandon step. What the stored record then does depends on what it reads. If
+the registered write landed, or lands late, the job runs and can be read by
+its id. If the record still reads `registering`, it never runs: the sweep
+cancels the order and deletes the record after its grace, and the id named in
+the `503` goes away with it. The abandon step runs apart from the request's
 context inside a 10-second limit and takes up to three read-and-write rounds.
 If the active job reads `registering` and is not leased, creation rewrites the
 same bytes conditional on the read generation. When that write lands, the
@@ -318,9 +323,15 @@ its generation. Nothing is claimed or run, and any grants on offer are left to
 lapse. If the job is absent, already terminal, held by a worker's lease,
 already carrying worker progress (grants, kept results, spot started, grants
 settled, or grant cost), or taken by a worker before the conditional write,
-creation leaves it alone. If storage fails or all three rounds hit a
-precondition conflict, creation logs `batch.auction_abandon_failed` (with `id`,
-`order_id`, and `reason`) and returns `503`; the stored job may then still run.
+creation leaves it alone. When the step cannot finish, creation logs
+`batch.auction_abandon_failed` (with `id`, `order_id`, and `reason`) and
+returns `503`. The reasons are `read_failed` and `write_failed` (storage did
+not answer; a late registered write may then still land and the job may
+run), `decode_failed` and `encode_failed` (the record could not be read or
+written as a job; it is left as it is), and `rounds_exhausted` (all three
+rounds met a precondition conflict; the record still reads `registering`
+under a later generation, so no registered write can land, and the sweep
+removes it).
 
 ### Statuses and reads
 
@@ -697,8 +708,9 @@ next tick. A scan whose page could not be listed starts at
 the first page next time and forgets its place inside the page:
 
 - A job left in `"registering"` for longer than the 5-minute sweep grace
-  stands for an `orders/register` call whose outcome is unknown; its buyer
-  was answered with an error. On every pass (30 seconds apart at the
+  stands for an `orders/register` call whose outcome is unknown, or for a
+  create whose registered write could not be confirmed and was shut out by
+  the abandon step; its buyer was answered with an error. On every pass (30 seconds apart at the
   earliest) the worker sends `orders/cancel` and then asks `orders/status`,
   and deletes the record (active job and sealed input) only on an answer
   that speaks about that order: a status of `canceled`, `expired` or

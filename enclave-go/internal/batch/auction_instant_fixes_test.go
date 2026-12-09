@@ -576,7 +576,7 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("non_instant_filled_also_abandoned_on_unanswered_create", func(t *testing.T) {
+	t.Run("non_instant_filled_abandoned_when_cancel_answers_canceled", func(t *testing.T) {
 		t.Parallel()
 		recording := newRecordingObjectStore(nil)
 		var regPuts, activeGets atomic.Int32
@@ -1149,6 +1149,37 @@ func TestAuctionAbandonConditionOnCancelOutcome(t *testing.T) {
 		})
 	}
 
+	// Non-instant, cancel answered 404 order_not_found: the book has no such
+	// order, so nothing can be granted to it. That counts as ended, as it
+	// does for the sweep.
+	t.Run("non_instant_cancel_order_not_found_abandoned", func(t *testing.T) {
+		t.Parallel()
+		h, recording, batchID, orderID := newLandedUnconfirmedHarness(t, false, "new",
+			func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusNotFound, Type: auctionOrderNotFoundType}
+			},
+		)
+		assertEndedWithoutRun(t, h, recording, batchID, orderID, "4h")
+	})
+
+	// A 404 of another type says nothing about the order (a deleted key is
+	// 404 invalid_api_key): the job is left as stored.
+	t.Run("non_instant_cancel_404_of_another_type_left_registered", func(t *testing.T) {
+		t.Parallel()
+		h, _, batchID, _ := newLandedUnconfirmedHarness(t, false, "new",
+			func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusNotFound, Type: "invalid_api_key"}
+			},
+		)
+		if countLogLines(h, "batch.auction_abandoned ") != 0 || countLogLines(h, "batch.auction_abandon_failed ") != 0 {
+			t.Fatalf("unexpected abandon logs: %v", h.logLines())
+		}
+		aj := readActiveAuctionJob(t, h, batchID)
+		if !auctionStateIsRegistered(aj.State) || aj.terminal() {
+			t.Fatalf("job state = %q status = %q, want registered and not ended", aj.State, aj.Status)
+		}
+	})
+
 	// Non-instant, "filled", cancel call fails: left registered and runs its grants as before.
 	t.Run("non_instant_filled_cancel_fails_left_registered_and_runs_grants", func(t *testing.T) {
 		t.Parallel()
@@ -1369,6 +1400,22 @@ func TestAuctionAbandonGuardsLeaveJobByteForByteUnchanged(t *testing.T) {
 			name: "registered_old_format",
 			mutate: func(aj *auctionJob, _ time.Time) {
 				aj.State = auctionStateRegisteredOld
+			},
+		},
+		// A record that still reads "registering" and is held by a lease
+		// belongs to the sweep: the step must not rewrite it under the sweep.
+		{
+			name: "registering_lease_owner_set",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.State = auctionStateRegistering
+				aj.LeaseOwner = "sweeping-worker"
+			},
+		},
+		{
+			name: "registering_lease_until_in_future",
+			mutate: func(aj *auctionJob, now time.Time) {
+				aj.State = auctionStateRegistering
+				aj.LeaseUntil = now.Add(time.Minute).Unix()
 			},
 		},
 	}
@@ -1751,6 +1798,39 @@ func TestAuctionInstantFallbackToOrdinaryHandling(t *testing.T) {
 			t.Fatalf("GET after stripped completion = (%#v, %#v), want completed 60s", got, getErr)
 		}
 	})
+}
+
+// A stored object that does not decode as a job is left as it is, with one
+// failure line that names the reason.
+func TestAuctionAbandonLeavesAnUnreadableRecordAndSaysWhy(t *testing.T) {
+	t.Parallel()
+	const id = "batch_pool_0123456789abcdef0123456789abcdef"
+	orderID := auctionOrderIDForBatch(id)
+	h := newWorkerHarness(t)
+	garbage := []byte(`{"state":`)
+	before, err := h.store.Put(t.Context(), auctionActiveJobName(id), garbage, PutCondition{Generation: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.service.abandonUnansweredAuctionJob(t.Context(), id, orderID)
+
+	if got := countLogLines(h, "batch.auction_abandon_failed "); got != 1 {
+		t.Fatalf("failure lines = %d, want 1: %v", got, h.logLines())
+	}
+	if !hasLogLineContaining(h, "batch.auction_abandon_failed ", `reason="decode_failed"`) {
+		t.Fatalf("failure line does not name decode_failed: %v", h.logLines())
+	}
+	if got := countLogLines(h, "batch.auction_abandoned "); got != 0 {
+		t.Fatalf("abandoned lines = %d, want 0", got)
+	}
+	after, err := h.store.inner.Get(t.Context(), auctionActiveJobName(id))
+	if err != nil {
+		t.Fatalf("record missing: %v", err)
+	}
+	if after.Generation != before.Generation || !bytes.Equal(after.Data, garbage) {
+		t.Fatalf("record changed: generation %d to %d, data %q", before.Generation, after.Generation, after.Data)
+	}
 }
 
 func hasLogLineContaining(h *workerHarness, prefix, substr string) bool {
