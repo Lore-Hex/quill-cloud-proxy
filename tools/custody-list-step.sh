@@ -445,7 +445,9 @@ stage() {
     if run_cmd "${cmd_timeout}" curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_LIST_BYTES}" \
          -o "${live_list}" "${base_url}/gcp/${LIST_NAME}?nocache=${cache_key}-list" >/dev/null 2>&1 &&
        run_cmd "${cmd_timeout}" curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_BUNDLE_BYTES}" \
-         -o "${live_bundle}" "${base_url}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-bundle" >/dev/null 2>&1; then
+         -o "${live_bundle}" "${base_url}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-bundle" >/dev/null 2>&1 &&
+       file_size_ok "${live_list}" "${MAX_LIST_BYTES}" &&
+       file_size_ok "${live_bundle}" "${MAX_BUNDLE_BYTES}"; then
       if verify_pair "${live_list}" "${live_bundle}" "${WORK_DIR}/live.der" "${cmd_timeout}" &&
          live_issued="$("${TOOL[@]}" check-candidate --bundle "${live_bundle}" --now "${now}" "${live_list}" 2>/dev/null)"; then
         live_ok=1
@@ -473,7 +475,9 @@ stage() {
   fi
 
   if [ -z "${winner}" ]; then
+    STAGING_IN_PROGRESS=1
     rm -f "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    STAGING_IN_PROGRESS=0
     note "stage: nothing staged (branch: ${branch_reason}; live: ${live_reason})"
     return 0
   fi
@@ -768,7 +772,7 @@ report() {
 import json, sys
 title = sys.argv[1]
 items = json.load(sys.stdin)
-matches = [str(item["number"]) for item in items if isinstance(item, dict) and item.get("title") == title and isinstance(item.get("number"), int)]
+matches = [str(item["number"]) for item in items if isinstance(item, dict) and item.get("title") == title and type(item.get("number")) is int]
 print(matches[0] if matches else "")
 ' "${REPORT_ISSUE_TITLE}")"
 

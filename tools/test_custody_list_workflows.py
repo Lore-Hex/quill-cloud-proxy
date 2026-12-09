@@ -139,6 +139,28 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(checkout_steps), 1)
         self.assertEqual(checkout_steps[0].get("with", {}).get("fetch-depth"), 0)
 
+        # issue and confirm both use the install-pause-install cosign pattern.
+        for name in ("issue", "confirm"):
+            steps = jobs[name]["steps"]
+            install_idx = next(i for i, s in enumerate(steps) if s.get("id") == "cosign-install")
+            self.assertIs(steps[install_idx].get("continue-on-error"), True)
+            self.assertIn("cosign-install@", str(steps[install_idx].get("uses", "")))
+            self.assertEqual(steps[install_idx + 1].get("if"), "steps.cosign-install.outcome == 'failure'")
+            self.assertEqual(str(steps[install_idx + 1].get("run", "")).strip(), "sleep 30")
+            self.assertEqual(steps[install_idx + 2].get("if"), "steps.cosign-install.outcome == 'failure'")
+            self.assertIn("cosign-install@", str(steps[install_idx + 2].get("uses", "")))
+            self.assertNotIn("continue-on-error", steps[install_idx + 2])
+
+        # Verify expected script commands in each job.
+        issue_runs = "\n".join(str(s.get("run", "")) for s in jobs["issue"]["steps"])
+        self.assertIn("bash tools/custody-list-step.sh health", issue_runs)
+        self.assertIn("unhealthy=true", issue_runs)
+        self.assertIn("bash tools/custody-list-step.sh issue", issue_runs)
+        confirm_runs = "\n".join(str(s.get("run", "")) for s in jobs["confirm"]["steps"])
+        self.assertIn("bash tools/custody-list-step.sh confirm", confirm_runs)
+        report_runs = "\n".join(str(s.get("run", "")) for s in jobs["report"]["steps"])
+        self.assertIn("bash tools/custody-list-step.sh report", report_runs)
+
         # All actions pinned by 40-hex commit SHA.
         for name, job in jobs.items():
             for step in job["steps"]:
@@ -342,6 +364,12 @@ class PublisherIntegrationTests(unittest.TestCase):
 
             # Case 1, 2, 3: stage fails, stage hits timeout, or custody branch does not exist ->
             # mirror script STILL syncs, and synced tree holds NO custody files.
+            before_main_origin = subprocess.check_output(
+                ["git", "-C", str(origin), "rev-parse", "refs/heads/main"], text=True
+            ).strip()
+            before_main_repo = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True
+            ).strip()
             for label, mode in (
                 ("stage fails", "fail"),
                 ("stage ended by time limit", "timeout"),
@@ -362,6 +390,14 @@ class PublisherIntegrationTests(unittest.TestCase):
                     self.assertEqual(len(aws_log.read_text(encoding="utf-8").splitlines()), 1)
                     synced = json.loads(synced_files_log.read_text(encoding="utf-8"))
                     self.assertFalse(any("custody" in f for f in synced), synced)
+                    self.assertEqual(
+                        subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/heads/main"], text=True).strip(),
+                        before_main_origin,
+                    )
+                    self.assertEqual(
+                        subprocess.check_output(["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True).strip(),
+                        before_main_repo,
+                    )
 
             # Case 4: valid custody branch exists -> stages both custody files and syncs them.
             now = int(time.time())
@@ -420,6 +456,14 @@ class PublisherIntegrationTests(unittest.TestCase):
             synced = json.loads(synced_files_log.read_text(encoding="utf-8"))
             self.assertIn("gcp/custody-accepted.json", synced)
             self.assertIn("gcp/custody-accepted.json.bundle", synced)
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/heads/main"], text=True).strip(),
+                before_main_origin,
+            )
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True).strip(),
+                before_main_repo,
+            )
 
 
 class UntouchedAndDeletedFilesTests(unittest.TestCase):

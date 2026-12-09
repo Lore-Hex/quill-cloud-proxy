@@ -592,6 +592,59 @@ class IssueTests(StepHarness):
         self.assertEqual(json.loads(list_raw4)["image_digests"], [D2])
         self.assertEqual(self.parse_outputs()["degraded"], "false")
 
+        # 5. Re-issue without any API call when final S equals P.
+        self.gh_log.write_text("", encoding="utf-8")
+        time.sleep(1.1)
+        self.github_output.write_text("", encoding="utf-8")
+        res = self.run_step("issue")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
+        _, list_raw5, _ = self.branch_tree_and_files()
+        self.assertEqual(json.loads(list_raw5)["image_digests"], [D2])
+        self.assertEqual(self.parse_outputs()["degraded"], "false")
+
+    def test_expired_prior_is_renewed_and_unreadable_branch_signs_nothing(self) -> None:
+        now = int(time.time())
+        expired_l, expired_b = signed_pair_bytes([D1], issued_at=now - cl.VALIDITY_SECONDS - 3600)
+        self.write_custody_branch(expired_l, expired_b)
+        self.gh_log.write_text("", encoding="utf-8")
+        res = self.run_step("issue")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        _, renewed_raw, _ = self.branch_tree_and_files()
+        renewed = json.loads(renewed_raw)
+        self.assertEqual(renewed["image_digests"], [D1])
+        self.assertGreater(renewed["issued_at"], now - 60)
+        self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
+
+        # Unreadable custody branch (ls-remote exits != 0, 2) must refuse and sign nothing,
+        # even when a valid build record exists that would allow issuing a first list.
+        head = self._git(self.checkout, "rev-parse", "HEAD")
+        self.set_gh_build_record(run_number=100, head_sha=head, digest=D1)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        git_double = self.bin_dir / "git"
+        git_double.write_text(
+            f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = ls-remote ]; then exit 128; fi; done\nexec {real_git} \"$@\"\n",
+            encoding="utf-8",
+        )
+        git_double.chmod(0o755)
+        try:
+            before = self.custody_sha()
+            self.cosign_log.write_text("", encoding="utf-8")
+            self.github_output.write_text("", encoding="utf-8")
+            res = self.run_step("issue")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(self.custody_sha(), before)
+            self.assertEqual(self.github_output.read_text(encoding="utf-8"), "")
+            signed = [
+                json.loads(line)
+                for line in self.cosign_log.read_text(encoding="utf-8").splitlines()
+                if json.loads(line)[0] == "sign-blob"
+            ]
+            self.assertEqual(signed, [])
+        finally:
+            git_double.unlink(missing_ok=True)
+
     def test_degraded_reissue_and_api_retry(self) -> None:
         now = int(time.time())
         prior_list, prior_bundle = signed_pair_bytes([D1], issued_at=now - 100)
@@ -781,6 +834,17 @@ class StageTests(StepHarness):
         now = int(time.time())
         site = self.checkout / "trust-page"
         good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
+        bad_der_bundle = json.loads(good_b)
+        bad_der_bundle["verificationMaterial"]["certificate"]["rawBytes"] = base64.b64encode(b"not-der").decode("ascii")
+        unsorted_list = json.dumps(
+            {
+                "schema": cl.SCHEMA,
+                "plane": cl.PLANE,
+                "issued_at": now - 100,
+                "expires_at": now - 100 + cl.VALIDITY_SECONDS,
+                "image_digests": [D2, D1],
+            }
+        ).encode("utf-8")
         bad_cases = {
             "expired": signed_pair_bytes([D1], issued_at=now - cl.VALIDITY_SECONDS - 1),
             "bad log time": signed_pair_bytes([D1], issued_at=now - 100, integrated_time=now - 500),
@@ -789,27 +853,60 @@ class StageTests(StepHarness):
                 issued_at=now - 100,
                 identity="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/other.yml@refs/heads/main",
             ),
+            "wrong OIDC issuer": signed_pair_bytes(
+                [D1],
+                issued_at=now - 100,
+                issuer="https://accounts.google.com",
+            ),
+            "signature hash mismatch": (good_l.replace(D1.encode(), D2.encode()), good_b),
+            "invalid DER certificate": (good_l, (json.dumps(bad_der_bundle) + "\n").encode("utf-8")),
             "bare publicKey in bundle": signed_pair_bytes([D1], issued_at=now - 100, public_key=True),
             "wrong bundle mediaType": signed_pair_bytes([D1], issued_at=now - 100, media_type="application/json"),
             "invalid JSON list": (b"{not json", good_b),
+            "invalid list schema (unsorted digests)": (unsorted_list, good_b),
             "oversized list": (good_l + b" " * cl.MAX_LIST_BYTES, good_b),
             "oversized bundle": (good_l, good_b + b" " * cl.MAX_BUNDLE_BYTES),
         }
         self.serve_pair("trust.trustedrouter.com", None, None)
         for label, (l_raw, b_raw) in bad_cases.items():
-            with self.subTest(reason=label):
+            with self.subTest(source="branch", reason=label):
                 self.write_custody_branch(l_raw, b_raw)
                 res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertFalse((site / "gcp/custody-accepted.json").exists())
                 self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
 
-        # Extra file in branch tree also does not count.
-        self.write_custody_branch(good_l, good_b, extra_files={"extra.txt": ("100644", b"x")})
-        res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
-        self.assertEqual(res.returncode, 0)
-        self.assertFalse((site / "gcp/custody-accepted.json").exists())
-        self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
+        # Branch tree anomalies (extra file, symlink, executable mode) do not count.
+        for label, extra, mode in (
+            ("extra file", {"extra.txt": ("100644", b"x")}, "100644"),
+            ("symlink in tree", None, "120000"),
+            ("executable mode", None, "100755"),
+        ):
+            with self.subTest(source="branch-tree", reason=label):
+                self.write_custody_branch(good_l, good_b, extra_files=extra, list_mode=mode)
+                res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                self.assertEqual(res.returncode, 0)
+                self.assertFalse((site / "gcp/custody-accepted.json").exists())
+                self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
+
+        # Live host candidates are checked by every rule as well, and curl carries both limits + max-filesize.
+        subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+        for label in ("expired", "bad log time", "wrong signer identity", "oversized list", "oversized bundle"):
+            with self.subTest(source="live", reason=label):
+                self.curl_log.write_text("", encoding="utf-8")
+                self.serve_pair("trust.trustedrouter.com", *bad_cases[label])
+                res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertFalse((site / "gcp/custody-accepted.json").exists())
+                self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
+                curl_calls = [json.loads(line) for line in self.curl_log.read_text(encoding="utf-8").splitlines()]
+                self.assertTrue(curl_calls)
+                for call in curl_calls:
+                    self.assertIn("--connect-timeout", call)
+                    self.assertEqual(call[call.index("--connect-timeout") + 1], "5")
+                    self.assertIn("--max-time", call)
+                    self.assertEqual(call[call.index("--max-time") + 1], "15")
+                    self.assertIn("--max-filesize", call)
 
     def test_sigterm_between_the_two_moves_never_leaves_one_file_alone(self) -> None:
         now = int(time.time())
@@ -818,6 +915,7 @@ class StageTests(StepHarness):
         self.serve_pair("trust.trustedrouter.com", None, None)
 
         site = self.checkout / "trust-page"
+        before_main = self.main_sha()
         before_snap = self._site_snapshot(site)
         moved_marker = self.root / "moved-first"
         release_marker = self.root / "release-mv"
@@ -869,6 +967,7 @@ class StageTests(StepHarness):
         leftover_temps = list((site / "gcp").glob(".custody-accepted*"))
         self.assertEqual(leftover_temps, [])
         self.assertEqual(self._site_snapshot(site), before_snap)
+        self.assertEqual(self.main_sha(), before_main, "refs/heads/main must never change")
 
     def test_hanging_git_curl_or_cosign_double_ends_within_limits_and_stages_nothing(self) -> None:
         now = int(time.time())
@@ -930,7 +1029,10 @@ class ConfirmTests(StepHarness):
         self.assertTrue(calls)
         for call in calls:
             self.assertIn("--connect-timeout", call)
+            self.assertEqual(call[call.index("--connect-timeout") + 1], "5")
             self.assertIn("--max-time", call)
+            self.assertEqual(call[call.index("--max-time") + 1], "15")
+            self.assertIn("--max-filesize", call)
 
     def test_good_at_first_look_does_not_start_publisher(self) -> None:
         now = int(time.time())
@@ -993,14 +1095,18 @@ class ConfirmTests(StepHarness):
             issued_at=now - 100,
             identity="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/other.yml@refs/heads/main",
         )
+        expired_l, expired_b = signed_pair_bytes([D1], issued_at=now - cl.VALIDITY_SECONDS - 10)
+        bad_log_l, bad_log_b = signed_pair_bytes([D1], issued_at=now - 100, integrated_time=now - 500)
         expected = hashlib.sha256(good_l).hexdigest()
 
         cases = {
-            "one host only": ((good_l, good_b), (None, None), "trust.quill.lorehex.co"),
-            "wrong bytes": ((good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co"),
-            "pair fails verification": ((bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com"),
+            "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co"),
+            "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co"),
+            "pair fails verification": (expected, (bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com"),
+            "expired pair": (hashlib.sha256(expired_l).hexdigest(), (expired_l, expired_b), (expired_l, expired_b), "trust.trustedrouter.com"),
+            "bad log time": (hashlib.sha256(bad_log_l).hexdigest(), (bad_log_l, bad_log_b), (bad_log_l, bad_log_b), "trust.trustedrouter.com"),
         }
-        for label, (h1, h2, expect_host) in cases.items():
+        for label, exp_sha, h1, h2, expect_host in ((k, *v) for k, v in cases.items()):
             with self.subTest(case=label):
                 self.gh_log.write_text("", encoding="utf-8")
                 self.curl_log.write_text("", encoding="utf-8")
@@ -1008,7 +1114,7 @@ class ConfirmTests(StepHarness):
                 self.serve_pair("trust.quill.lorehex.co", *h2)
                 res = self.run_step(
                     "confirm",
-                    expected,
+                    exp_sha,
                     extra_env={
                         "CUSTODY_CONFIRM_PHASE1_LOOKS": "2",
                         "CUSTODY_CONFIRM_PHASE1_SLEEP_SECONDS": "0",
@@ -1047,6 +1153,8 @@ class HealthAndReportTests(StepHarness):
         cases = [
             ("expired", signed_pair_bytes([D1], issued_at=now - cl.VALIDITY_SECONDS - 10), None, None, None),
             ("older than 3 days", signed_pair_bytes([D1], issued_at=now - cl.MAX_AGE_SECONDS - 10), None, None, None),
+            ("future issued_at", signed_pair_bytes([D1], issued_at=now + 600, integrated_time=now + 600), None, None, None),
+            ("bad log time on branch", signed_pair_bytes([D1], issued_at=now - 100, integrated_time=now - 500), None, None, None),
             ("more than 16 digests", signed_pair_bytes(seventeen, issued_at=now - 100), None, None, None),
             (
                 "invalid branch signature",
@@ -1057,7 +1165,12 @@ class HealthAndReportTests(StepHarness):
             ),
             ("extra file in branch tree", (good_l, good_b), {"extra.txt": ("100644", b"x")}, None, None),
             ("primary host missing list", (good_l, good_b), None, (None, good_b), (good_l, good_b)),
+            ("primary host missing bundle", (good_l, good_b), None, (good_l, None), (good_l, good_b)),
             ("primary host list differs", (good_l, good_b), None, (good_l + b"\n", good_b), (good_l, good_b)),
+            ("primary host bundle differs", (good_l, good_b), None, (good_l, good_b + b"\n"), (good_l, good_b)),
+            ("mirror host missing list", (good_l, good_b), None, (good_l, good_b), (None, good_b)),
+            ("mirror host missing bundle", (good_l, good_b), None, (good_l, good_b), (good_l, None)),
+            ("mirror host list differs", (good_l, good_b), None, (good_l, good_b), (good_l + b"\n", good_b)),
             ("mirror host bundle differs", (good_l, good_b), None, (good_l, good_b), (good_l, good_b + b"\n")),
         ]
         for label, (l_raw, b_raw), extra_files, h1_override, h2_override in cases:
@@ -1067,6 +1180,21 @@ class HealthAndReportTests(StepHarness):
                 self.serve_pair("trust.quill.lorehex.co", *(h2_override if h2_override is not None else (l_raw, b_raw)))
                 res = self.run_step("health")
                 self.assertNotEqual(res.returncode, 0, f"health unexpectedly passed for {label}")
+
+        # Unreadable origin (ls-remote exits != 0, 2) also fails health.
+        real_git = shutil.which("git")
+        assert real_git is not None
+        git_double = self.bin_dir / "git"
+        git_double.write_text(
+            f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = ls-remote ]; then exit 128; fi; done\nexec {real_git} \"$@\"\n",
+            encoding="utf-8",
+        )
+        git_double.chmod(0o755)
+        try:
+            res = self.run_step("health")
+            self.assertNotEqual(res.returncode, 0)
+        finally:
+            git_double.unlink(missing_ok=True)
 
     def test_report_creates_or_comments_exact_title_without_label_and_fails(self) -> None:
         action_log = self.root / "issue-actions.jsonl"

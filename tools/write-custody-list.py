@@ -38,6 +38,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -452,7 +453,7 @@ def parse_record_zip(zip_bytes: bytes, *, expected_source: str) -> str:
                 raise ValueError(
                     f"build record {RECORD_ZIP_MEMBER} declared size {info.file_size} exceeds {MAX_RECORD_JSON_BYTES}"
                 )
-            with archive.open(info, "r") as member:
+            with archive.open(RECORD_ZIP_MEMBER, "r") as member:
                 raw = member.read(MAX_RECORD_JSON_BYTES + 1)
     except zipfile.BadZipFile as exc:
         raise ValueError(f"build record archive is not a valid zip: {exc}") from exc
@@ -749,29 +750,70 @@ def _gh_api_bytes(
             )
             assert proc.stdout is not None and proc.stderr is not None
             chunks: list[bytes] = []
+            stderr_chunks: list[bytes] = []
             total = 0
+            stderr_total = 0
             oversized = False
             deadline = time.monotonic() + cmd_timeout
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    proc.terminate()
-                    raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
-                chunk = proc.stdout.read(min(4096, max_bytes + 1 - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-                if total > max_bytes:
-                    oversized = True
-                    proc.terminate()
-                    break
-            stderr_bytes = proc.stderr.read(4096)
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+                sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
+                    for key, _ in events:
+                        fd = key.fileobj.fileno()
+                        if key.data == "stdout":
+                            chunk = os.read(fd, min(4096, max_bytes + 1 - total))
+                            if not chunk:
+                                sel.unregister(key.fileobj)
+                                continue
+                            chunks.append(chunk)
+                            total += len(chunk)
+                            if total > max_bytes:
+                                oversized = True
+                                proc.terminate()
+                                sel.unregister(key.fileobj)
+                                break
+                        else:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                sel.unregister(key.fileobj)
+                                continue
+                            if stderr_total < 4096:
+                                take = chunk[: 4096 - stderr_total]
+                                stderr_chunks.append(take)
+                                stderr_total += len(take)
+                    if oversized:
+                        break
+            finally:
+                sel.close()
+                proc.stdout.close()
+                proc.stderr.close()
+            stderr_bytes = b"".join(stderr_chunks)
             try:
                 returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 proc.terminate()
-                proc.wait(timeout=2)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
                 raise
             if oversized:
                 raise ValueError(

@@ -14,11 +14,13 @@ import base64
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -655,6 +657,11 @@ class Section3RuleTableTests(unittest.TestCase):
                     {"runs_pages": {1: {"workflow_runs": [make_run(head_sha="A" * 40)]}}},
                 ),
                 (
+                    "run field: invalid head_sha (short)",
+                    base_policy,
+                    {"runs_pages": {1: {"workflow_runs": [make_run(head_sha="a" * 39)]}}},
+                ),
+                (
                     "run field: invalid id (zero)",
                     base_policy,
                     {"runs_pages": {1: {"workflow_runs": [make_run(run_id=0)]}}},
@@ -749,6 +756,61 @@ class Section3RuleTableTests(unittest.TestCase):
                     },
                 ),
                 (
+                    "artifact: size_in_bytes zero",
+                    base_policy,
+                    {
+                        "artifacts": make_artifacts_payload(
+                            entries=[
+                                {
+                                    "id": 101,
+                                    "name": "oci-record-gcp-1",
+                                    "expired": False,
+                                    "size_in_bytes": 0,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                                {
+                                    "id": 102,
+                                    "name": "oci-record-gcp-2",
+                                    "expired": False,
+                                    "size_in_bytes": 256,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                            ]
+                        )
+                    },
+                ),
+                (
+                    "artifact: second oci-record-gcp-1 marked expired",
+                    base_policy,
+                    {
+                        "artifacts": make_artifacts_payload(
+                            entries=[
+                                {
+                                    "id": 101,
+                                    "name": "oci-record-gcp-1",
+                                    "expired": False,
+                                    "size_in_bytes": 256,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                                {
+                                    "id": 102,
+                                    "name": "oci-record-gcp-2",
+                                    "expired": False,
+                                    "size_in_bytes": 256,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                                {
+                                    "id": 103,
+                                    "name": "oci-record-gcp-1",
+                                    "expired": True,
+                                    "size_in_bytes": 256,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                            ]
+                        )
+                    },
+                ),
+                (
                     "artifact: workflow_run.id mismatch",
                     base_policy,
                     {
@@ -806,6 +868,36 @@ class Section3RuleTableTests(unittest.TestCase):
                     "zip: not a zip archive",
                     base_policy,
                     {"zips": {101: b"not-a-zip", 102: good_zip}},
+                ),
+                (
+                    "zip: zero members",
+                    base_policy,
+                    {
+                        "zips": {
+                            101: (lambda b: (zipfile.ZipFile(b, "w").close(), b.getvalue())[1])(io.BytesIO()),
+                            102: good_zip,
+                        }
+                    },
+                ),
+                (
+                    "zip: directory member named record.json/",
+                    base_policy,
+                    {
+                        "zips": {
+                            101: make_record_zip(member_name="record.json/", raw_content=b""),
+                            102: good_zip,
+                        }
+                    },
+                ),
+                (
+                    "zip: empty record.json",
+                    base_policy,
+                    {
+                        "zips": {
+                            101: make_record_zip(raw_content=b""),
+                            102: good_zip,
+                        }
+                    },
                 ),
                 (
                     "zip: two members",
@@ -919,6 +1011,48 @@ class Section3RuleTableTests(unittest.TestCase):
                     base_policy,
                     {"zips": {101: make_record_zip(digest=D1), 102: make_record_zip(digest=D2)}},
                 ),
+                (
+                    "third replica artifact disagrees on digest",
+                    base_policy,
+                    {
+                        "artifacts": make_artifacts_payload(
+                            entries=[
+                                {
+                                    "id": 101,
+                                    "name": "oci-record-gcp-1",
+                                    "expired": False,
+                                    "size_in_bytes": 256,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                                {
+                                    "id": 102,
+                                    "name": "oci-record-gcp-2",
+                                    "expired": False,
+                                    "size_in_bytes": 256,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                                {
+                                    "id": 103,
+                                    "name": "oci-record-gcp-1",
+                                    "expired": False,
+                                    "size_in_bytes": 256,
+                                    "workflow_run": {"id": 9001, "head_sha": COMMIT_A},
+                                },
+                            ]
+                        ),
+                        "zips": {
+                            101: make_record_zip(digest=D2),
+                            102: make_record_zip(digest=D2),
+                            103: make_record_zip(digest=D1),
+                        },
+                    },
+                ),
+                # Final policy failure also degrades with P and refuses without P
+                (
+                    "final policy: build record not found",
+                    make_policy(kind="final", sequence=201, digests=[D2]),
+                    {"runs_pages": {1: {"workflow_runs": []}}},
+                ),
                 # D not among S's digests
                 (
                     "D not among S digests",
@@ -982,6 +1116,32 @@ class CliSmokeTests(unittest.TestCase):
                 timeout=5,
             )
             self.assertEqual(proc.returncode, 124)
+
+    def test_gh_api_bytes_enforces_wall_clock_timeout_on_silent_hang(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text(
+                f"#!{sys.executable}\nimport time\ntime.sleep(30)\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises(RuntimeError):
+                    cl._gh_api_bytes(
+                        "repos/test/hang",
+                        max_bytes=1024,
+                        retries=1,
+                        retry_sleep=0,
+                        cmd_timeout=0.25,
+                    )
+                self.assertLess(time.monotonic() - t0, 3.0)
+            finally:
+                os.environ["PATH"] = old_path
 
 
 if __name__ == "__main__":
