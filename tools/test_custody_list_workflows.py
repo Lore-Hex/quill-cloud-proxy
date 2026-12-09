@@ -372,6 +372,8 @@ class PublisherIntegrationTests(unittest.TestCase):
             synced_files_log = root / "synced-files.json"
             timeout_log = root / "timeout.jsonl"
             hang_pgid_file = root / "aws-hang.pgid"
+            remote_bucket = root / "remote-s3"
+            remote_bucket.mkdir()
 
             subprocess.check_call(["git", "init", "--bare", "--initial-branch=main", str(origin)], stdout=subprocess.DEVNULL)
             subprocess.check_call(["git", "clone", "--quiet", str(origin), str(repo)])
@@ -455,7 +457,9 @@ class PublisherIntegrationTests(unittest.TestCase):
                             sys.exit(1)
                         sys.exit(0)
                     if args[:2] == ["s3", "cp"]:
+                        src = pathlib.Path(args[2])
                         dst = args[3]
+                        obj_name = dst.rsplit("/", 1)[-1]
                         mode = os.environ.get("AWS_CP_MODE", "ok")
                         if mode == "fail_bundle" and dst.endswith(".bundle"):
                             print("aws cp bundle failed", file=sys.stderr)
@@ -468,6 +472,9 @@ class PublisherIntegrationTests(unittest.TestCase):
                             pathlib.Path(os.environ["AWS_HANG_PGID"]).write_text(str(os.getpgrp()))
                             time.sleep(60)
                             sys.exit(1)
+                        remote_dir = os.environ.get("REMOTE_S3_DIR")
+                        if remote_dir:
+                            (pathlib.Path(remote_dir) / obj_name).write_bytes(src.read_bytes())
                         sys.exit(0)
                     sys.exit(2)
                     """
@@ -548,6 +555,7 @@ class PublisherIntegrationTests(unittest.TestCase):
                 "SYNCED_FILES_LOG": str(synced_files_log),
                 "TIMEOUT_LOG": str(timeout_log),
                 "AWS_HANG_PGID": str(hang_pgid_file),
+                "REMOTE_S3_DIR": str(remote_bucket),
             }
 
             before_main_origin = subprocess.check_output(
@@ -643,7 +651,11 @@ class PublisherIntegrationTests(unittest.TestCase):
 
             # Case 2: verified pair succeeds -> mandatory sync first (no custody files in synced tree),
             # then bundle cp first, list cp second, both under timeout -k 5 60 with cache header,
-            # private dir removed afterwards.
+            # remote bucket receives both new objects, private dir removed afterwards.
+            old_list = b'{"old":"list"}\n'
+            old_bundle = b'{"old":"bundle"}\n'
+            (remote_bucket / "custody-accepted.json").write_bytes(old_list)
+            (remote_bucket / "custody-accepted.json.bundle").write_bytes(old_bundle)
             aws_log.write_text("", encoding="utf-8")
             timeout_log.write_text("", encoding="utf-8")
             res = subprocess.run(
@@ -664,6 +676,8 @@ class PublisherIntegrationTests(unittest.TestCase):
             self.assertEqual(calls[1][3:], ["s3://trust.quill.lorehex.co/gcp/custody-accepted.json.bundle", "--cache-control", "max-age=60, public"])
             self.assertEqual(calls[2][:2], ["s3", "cp"])
             self.assertEqual(calls[2][3:], ["s3://trust.quill.lorehex.co/gcp/custody-accepted.json", "--cache-control", "max-age=60, public"])
+            self.assertEqual((remote_bucket / "custody-accepted.json").read_bytes(), c_list)
+            self.assertEqual((remote_bucket / "custody-accepted.json.bundle").read_bytes(), c_bundle)
             t_calls = [json.loads(line) for line in timeout_log.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(t_calls[0][:3], ["-k", "5", "75"])
             self.assertEqual(t_calls[1][:3], ["-k", "5", "60"])
@@ -671,14 +685,17 @@ class PublisherIntegrationTests(unittest.TestCase):
             self.assertEqual(list(runner_temp.glob("custody-s3-*")), [])
             check_main_unchanged()
 
-            # Case 3, 4, 5: bundle cp fails, list cp fails, or upload never returns ->
-            # mandatory sync ran first with exact args, script exits 0, no hanging process left.
-            for label, extra in (
-                ("custody bundle upload fails", {"AWS_CP_MODE": "fail_bundle"}),
-                ("custody list upload fails", {"AWS_CP_MODE": "fail_list"}),
-                ("custody upload hangs and ignores TERM", {"AWS_CP_MODE": "hang_bundle", "TIMEOUT_FAST_CP": "1"}),
+            # Case 3, 4, 5:
+            # - bundle cp fails or hangs: list upload is NOT attempted, mirror keeps old pair unchanged, exits 0;
+            # - list cp fails after bundle succeeds: mirror holds new bundle beside old list, exits 0.
+            for label, extra, expected_calls, expected_list, expected_bundle in (
+                ("custody bundle upload fails", {"AWS_CP_MODE": "fail_bundle"}, 2, old_list, old_bundle),
+                ("custody upload hangs and ignores TERM", {"AWS_CP_MODE": "hang_bundle", "TIMEOUT_FAST_CP": "1"}, 2, old_list, old_bundle),
+                ("custody list upload fails after bundle", {"AWS_CP_MODE": "fail_list"}, 3, old_list, c_bundle),
             ):
                 with self.subTest(case=label):
+                    (remote_bucket / "custody-accepted.json").write_bytes(old_list)
+                    (remote_bucket / "custody-accepted.json.bundle").write_bytes(old_bundle)
                     aws_log.write_text("", encoding="utf-8")
                     hang_pgid_file.unlink(missing_ok=True)
                     t0 = time.monotonic()
@@ -694,7 +711,9 @@ class PublisherIntegrationTests(unittest.TestCase):
                     self.assertLess(time.monotonic() - t0, 10.0)
                     calls = read_aws_calls()
                     self.assertEqual(calls[0], expected_sync_args)
-                    self.assertEqual(len(calls), 3, calls)
+                    self.assertEqual(len(calls), expected_calls, calls)
+                    self.assertEqual((remote_bucket / "custody-accepted.json").read_bytes(), expected_list)
+                    self.assertEqual((remote_bucket / "custody-accepted.json.bundle").read_bytes(), expected_bundle)
                     if extra.get("AWS_CP_MODE") == "hang_bundle":
                         pgid = int(hang_pgid_file.read_text(encoding="utf-8").strip())
                         with self.assertRaises(ProcessLookupError):

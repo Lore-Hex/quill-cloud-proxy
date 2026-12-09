@@ -11,6 +11,7 @@ Run: python3 tools/test_custody_list.py
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import io
 import json
@@ -1467,6 +1468,59 @@ class Section3RuleTableTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self._run_rule(policy, None, **kwargs)
 
+    def test_plan_reason_is_bounded_ascii_and_64_digest_overflow_degrades(self) -> None:
+        # Bounded printable ASCII helper.
+        raw_reason = "prefix\n\t" + "\x80" * 500 + "suffix"
+        cleaned = cl.sanitize_plan_reason(raw_reason)
+        self.assertEqual(len(cleaned), cl.MAX_PLAN_REASON_CHARS)
+        self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in cleaned))
+
+        # 64 accepted digests + transitional policy adding a 65th verified digest ->
+        # re-issue prior 64 digests unchanged and mark degraded instead of stopping.
+        sixty_four = [f"sha256:{i:064x}" for i in range(64)]
+        extra_digest = f"sha256:{64:064x}"
+        prior64 = make_list(sixty_four, issued_at=NOW - 100)
+        trans_policy = make_policy(kind="transitional", sequence=200, digests=[sixty_four[0], extra_digest])
+        digests, degraded, reason = cl.decide_next_digests(
+            trans_policy,
+            prior64,
+            fetch_runs_page=lambda _p: {"workflow_runs": [make_run(run_number=100)]},
+            is_ancestor=lambda sha: sha == COMMIT_A,
+            fetch_artifacts=lambda _rid: make_artifacts_payload(),
+            download_artifact_zip=lambda _aid: make_record_zip(digest=extra_digest),
+        )
+        self.assertEqual(digests, sixty_four)
+        self.assertTrue(degraded)
+        self.assertLessEqual(len(reason), cl.MAX_PLAN_REASON_CHARS)
+        self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in reason))
+        built = cl.build_custody_list(digests, now=NOW, prior=prior64)
+        self.assertEqual(built["image_digests"], sixty_four)
+
+        # Max-size escape-heavy invalid Stage D policy with 64 accepted digests ->
+        # degraded plan fits well under the 32 KiB plan limit.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_policy = Path(tmp) / "stage-d-accepted.json"
+            raw = json.dumps({"\x80" * 8000: 0}, ensure_ascii=False).encode("utf-8")
+            self.assertLess(len(raw), cl.MAX_POLICY_BYTES)
+            bad_policy.write_bytes(raw)
+            digests2, degraded2, reason2 = cl.decide_from_stage_d_file(
+                bad_policy,
+                prior64,
+                fetch_runs_page=lambda _p: self.fail("API must not be called"),
+                is_ancestor=lambda _s: self.fail("git must not be called"),
+                fetch_artifacts=lambda _r: self.fail("API must not be called"),
+                download_artifact_zip=lambda _a: self.fail("API must not be called"),
+            )
+            self.assertEqual(digests2, sixty_four)
+            self.assertTrue(degraded2)
+            self.assertLessEqual(len(reason2), cl.MAX_PLAN_REASON_CHARS)
+            self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in reason2))
+            plan_bytes = (
+                json.dumps({"digests": digests2, "degraded": degraded2, "reason": reason2}, sort_keys=True, indent=2)
+                + "\n"
+            ).encode("utf-8")
+            self.assertLessEqual(len(plan_bytes), cl.MAX_LIST_BYTES * 2)
+
 
 class CliSmokeTests(unittest.TestCase):
     def test_cli_validate_bundle_log_time_candidate_fresh_clock_and_bounded(self) -> None:
@@ -1508,6 +1562,40 @@ class CliSmokeTests(unittest.TestCase):
             (stage_dir / "custody-accepted.json.bundle").write_bytes(bnd.read_bytes())
             marker = cl.write_stage_marker(stage_dir, winner="branch", issued_at=NOW)
             self.assertEqual(cl.check_stage_marker(stage_dir), marker)
+            # check-stage-marker also hashes explicit copied files beside destinations.
+            copy_dir = root / "copy-dest"
+            copy_dir.mkdir()
+            copy_l = copy_dir / ".custody-accepted.json.stage.1"
+            copy_b = copy_dir / ".custody-accepted.json.bundle.stage.1"
+            copy_l.write_bytes(lst.read_bytes())
+            copy_b.write_bytes(bnd.read_bytes())
+            self.assertEqual(
+                cl.main(
+                    [
+                        "check-stage-marker",
+                        "--list-file",
+                        str(copy_l),
+                        "--bundle-file",
+                        str(copy_b),
+                        str(stage_dir),
+                    ]
+                ),
+                0,
+            )
+            copy_l.write_bytes(lst.read_bytes() + b"\n")
+            self.assertEqual(
+                cl.main(
+                    [
+                        "check-stage-marker",
+                        "--list-file",
+                        str(copy_l),
+                        "--bundle-file",
+                        str(copy_b),
+                        str(stage_dir),
+                    ]
+                ),
+                1,
+            )
             # Mismatched file content fails check_stage_marker.
             (stage_dir / "custody-accepted.json").write_bytes(lst.read_bytes() + b"\n")
             with self.assertRaises(ValueError):
@@ -1557,40 +1645,111 @@ class CliSmokeTests(unittest.TestCase):
             pgid = int(pgid_file.read_text(encoding="utf-8").strip())
             self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived run-bounded")
 
-            # A grandchild that keeps stdout open after child exits must not hold run-bounded.
-            grandchild_pid_file = root / "grandchild.pid"
+            # A child that spawns a background descendant and exits (status 0 or non-zero)
+            # must have its process group stopped before run-bounded returns.
+            for exit_code, ignore_term in ((0, False), (22, False), (0, True)):
+                with self.subTest(exit_code=exit_code, ignore_term=ignore_term):
+                    grandchild_pid_file = root / f"grandchild-{exit_code}-{int(ignore_term)}.pid"
+                    child_code = (
+                        "import os, pathlib, signal, time\n"
+                        + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+                        + f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(os.getpid()))\n"
+                        + "time.sleep(60)\n"
+                    )
+                    parent_code = (
+                        "import pathlib, subprocess, sys, time\n"
+                        f"subprocess.Popen([sys.executable, '-S', '-c', {child_code!r}])\n"
+                        f"p = pathlib.Path({str(grandchild_pid_file)!r})\n"
+                        "while not p.exists(): time.sleep(0.01)\n"
+                        "print('done')\n"
+                        f"sys.exit({exit_code})\n"
+                    )
+                    t0 = time.monotonic()
+                    proc2 = subprocess.run(
+                        [
+                            sys.executable,
+                            "-S",
+                            str(TOOL_PATH),
+                            "run-bounded",
+                            "--timeout",
+                            "5",
+                            "--",
+                            sys.executable,
+                            "-S",
+                            "-c",
+                            parent_code,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(proc2.returncode, exit_code)
+                    self.assertEqual(proc2.stdout.strip(), "done")
+                    self.assertLess(time.monotonic() - t0, 6.0)
+                    child_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+                    survivor_alive = False
+                    try:
+                        os.kill(child_pid, 0)
+                        survivor_alive = True
+                    except ProcessLookupError:
+                        survivor_alive = False
+                    if survivor_alive:
+                        try:
+                            os.kill(child_pid, 9)
+                        except OSError:
+                            pass
+                    self.assertFalse(
+                        survivor_alive,
+                        f"background descendant {child_pid} survived run-bounded exit {exit_code}",
+                    )
+
+    def test_check_pair_shares_single_monotonic_deadline_across_openssl_and_cosign(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            lst = root / "list.json"
+            bnd = root / "list.json.bundle"
+            der = root / "cert.der"
+            cosign_done = root / "cosign-done.txt"
+            cl.write_list(lst, make_list([D1], issued_at=NOW))
+            bnd.write_bytes(make_bundle(integrated_time=NOW))
+            openssl_bin = bin_dir / "openssl"
+            openssl_bin.write_text(f"#!{sys.executable} -S\nimport time\ntime.sleep(1.3)\n", encoding="utf-8")
+            openssl_bin.chmod(0o755)
+            cosign_bin = bin_dir / "cosign"
+            cosign_bin.write_text(
+                f"#!{sys.executable} -S\nimport pathlib, time\ntime.sleep(1.3)\n"
+                f"pathlib.Path({str(cosign_done)!r}).write_text('done')\n",
+                encoding="utf-8",
+            )
+            cosign_bin.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
             t0 = time.monotonic()
-            proc2 = subprocess.run(
+            proc = subprocess.run(
                 [
                     sys.executable,
+                    "-S",
                     str(TOOL_PATH),
-                    "run-bounded",
+                    "check-pair",
+                    "--verify",
                     "--timeout",
-                    "5",
-                    "--",
-                    sys.executable,
-                    "-c",
-                    (
-                        "import pathlib, subprocess, sys\n"
-                        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-                        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(p.pid))\n"
-                        "print('done')\n"
-                    ),
+                    "2",
+                    "--bundle",
+                    str(bnd),
+                    "--cert-out",
+                    str(der),
+                    str(lst),
                 ],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
-            try:
-                self.assertEqual(proc2.returncode, 0)
-                self.assertEqual(proc2.stdout.strip(), "done")
-                self.assertLess(time.monotonic() - t0, 3.0)
-            finally:
-                if grandchild_pid_file.is_file():
-                    try:
-                        os.kill(int(grandchild_pid_file.read_text().strip()), 9)
-                    except OSError:
-                        pass
+            elapsed = time.monotonic() - t0
+            self.assertNotEqual(proc.returncode, 0, f"expected refusal, got 0 in {elapsed:.2f}s")
+            self.assertFalse(cosign_done.exists(), "cosign should have been stopped by the shared 2s deadline")
+            self.assertLess(elapsed, 6.5)
 
     def test_gh_api_bytes_enforces_wall_clock_timeout_on_term_ignoring_hang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1689,6 +1848,463 @@ class CliSmokeTests(unittest.TestCase):
                 ["decide", "--stage-d", "s.json", "--main-repo", "repo", "--out", "plan.json", "--retry-sleep", "0"]
             )
         self.assertEqual(ctx.exception.code, 2)
+
+
+class ConfirmTimingTests(unittest.TestCase):
+    """R2 & R3: monotonic phase bounds, per-child deadlines, and wall-clock independence."""
+
+    def _pair_bytes(self, *, issued_at: int = NOW - 100) -> tuple[bytes, bytes, str]:
+        list_raw = cl.encoded_list(make_list([D1], issued_at=issued_at))
+        bundle_raw = make_bundle(integrated_time=issued_at)
+        return list_raw, bundle_raw, hashlib.sha256(list_raw).hexdigest()
+
+    def _write_curl_target(self, cmd: list[str], served: dict[str, tuple[bytes | None, bytes | None]]) -> int:
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        url = cmd[-1]
+        no_scheme = url.split("://", 1)[1]
+        host = no_scheme.split("/", 1)[0]
+        is_bundle = ".bundle?" in url or url.endswith(".bundle")
+        pair = served.get(host, (None, None))
+        data = pair[1] if is_bundle else pair[0]
+        if data is None:
+            return 22
+        out_path.write_bytes(data)
+        return 0
+
+    def test_first_look_success_phase2_success_exhaustion_and_dispatch_timing(self) -> None:
+        list_raw, bundle_raw, expected = self._pair_bytes()
+
+        # 1. Good on first look: no sleep, no dispatch.
+        now_m = [1000.0]
+        sleeps: list[float] = []
+        dispatches: list[float] = []
+        served = {
+            "trust.trustedrouter.com": (list_raw, bundle_raw),
+            "trust.quill.lorehex.co": (list_raw, bundle_raw),
+        }
+
+        def runner_fast(limit: float, cmd: list[str]) -> int:
+            if cmd[0] == "curl":
+                return self._write_curl_target(cmd, served)
+            if cmd[0] in ("openssl", "cosign"):
+                return 0
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                return 0
+            raise AssertionError(cmd)
+
+        phase, look = cl.confirm_publication(
+            expected,
+            mono_clock=lambda: now_m[0],
+            wall_clock=lambda: NOW,
+            sleep_fn=lambda d: (sleeps.append(d), now_m.__setitem__(0, now_m[0] + d)) and None,
+            run_cmd=runner_fast,
+        )
+        self.assertEqual((phase, look), (1, 1))
+        self.assertEqual(sleeps, [])
+        self.assertEqual(dispatches, [])
+
+        # 2. Not served in phase 1 -> single dispatch at t=180 -> dispatch takes 25s ->
+        #    phase 2 starts at t=205 and succeeds on look 1.
+        now_m = [0.0]
+        sleeps = []
+        dispatches = []
+        served2: dict[str, tuple[bytes | None, bytes | None]] = {}
+
+        def runner_p2(limit: float, cmd: list[str]) -> int:
+            if cmd[0] == "curl":
+                return self._write_curl_target(cmd, served2)
+            if cmd[0] in ("openssl", "cosign"):
+                return 0
+            if cmd[0] == "gh":
+                self.assertEqual(limit, cl.CONFIRM_DISPATCH_MAX_SECONDS)
+                self.assertEqual(cmd, ["gh", "workflow", "run", "publish-trust-page.yml", "--ref", "main"])
+                dispatches.append(now_m[0])
+                now_m[0] += 25.0
+                served2["trust.trustedrouter.com"] = (list_raw, bundle_raw)
+                served2["trust.quill.lorehex.co"] = (list_raw, bundle_raw)
+                return 0
+            raise AssertionError(cmd)
+
+        phase, look = cl.confirm_publication(
+            expected,
+            mono_clock=lambda: now_m[0],
+            wall_clock=lambda: NOW,
+            sleep_fn=lambda d: (sleeps.append(d), now_m.__setitem__(0, now_m[0] + d)) and None,
+            run_cmd=runner_p2,
+        )
+        self.assertEqual((phase, look), (2, 1))
+        self.assertEqual(dispatches, [180.0])
+        self.assertEqual(now_m[0], 205.0)
+
+        # 3. Never served in phase 1 or phase 2, dispatch takes 25s -> phase 2 ends at 180 + 25 + 480 = 685,
+        #    never a second dispatch.
+        now_m = [0.0]
+        dispatches = []
+        p2_times: list[float] = []
+
+        def runner_never(limit: float, cmd: list[str]) -> int:
+            if cmd[0] == "curl":
+                if "-p2-" in cmd[-1]:
+                    p2_times.append(now_m[0])
+                return 22
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                now_m[0] += 25.0
+                return 0
+            raise AssertionError(cmd)
+
+        with self.assertRaises(ValueError):
+            cl.confirm_publication(
+                expected,
+                mono_clock=lambda: now_m[0],
+                wall_clock=lambda: NOW,
+                sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                run_cmd=runner_never,
+            )
+        self.assertEqual(dispatches, [180.0])
+        self.assertEqual(min(p2_times), 205.0)
+        self.assertLess(max(p2_times), 205.0 + 480.0)
+        self.assertEqual(now_m[0], 180.0 + 25.0 + 480.0)
+
+        # 4. Dispatch failure fails confirm immediately without phase 2 or retry.
+        now_m = [0.0]
+        dispatches = []
+        p2_called = False
+
+        def runner_dispatch_fail(limit: float, cmd: list[str]) -> int:
+            nonlocal p2_called
+            if cmd[0] == "curl":
+                if "-p2-" in cmd[-1]:
+                    p2_called = True
+                return 22
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                now_m[0] += 30.0
+                return 1
+            raise AssertionError(cmd)
+
+        with self.assertRaises(ValueError):
+            cl.confirm_publication(
+                expected,
+                mono_clock=lambda: now_m[0],
+                wall_clock=lambda: NOW,
+                sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                run_cmd=runner_dispatch_fail,
+            )
+        self.assertEqual(dispatches, [180.0])
+        self.assertFalse(p2_called)
+
+    def test_looks_of_every_length_respect_per_child_budget_and_minimum_one_second(self) -> None:
+        list_raw, bundle_raw, expected = self._pair_bytes()
+        stale_raw = cl.encoded_list(make_list([D2], issued_at=NOW - 200))
+        served = {
+            "trust.trustedrouter.com": (stale_raw, bundle_raw),
+            "trust.quill.lorehex.co": (stale_raw, bundle_raw),
+        }
+
+        for curl_dur in (0.0, 2.5, 7.5, 11.75, 15.0):
+            with self.subTest(curl_duration=curl_dur):
+                now_m = [0.0]
+                dispatches: list[float] = []
+                child_records: list[tuple[str, float, float, list[str]]] = []
+                p2_start = [0.0]
+
+                def runner(limit: float, cmd: list[str]) -> int:
+                    t_start = now_m[0]
+                    if cmd[0] == "gh":
+                        dispatches.append(t_start)
+                        p2_start[0] = now_m[0]
+                        return 0
+                    phase_end = 180.0 if "-p1-" in cmd[-1] else p2_start[0] + 480.0
+                    remaining = phase_end - t_start
+                    expected_limit = min(cl.CONFIRM_CURL_MAX_SECONDS, remaining - cl.STOP_OVERHEAD_SECONDS)
+                    self.assertGreaterEqual(limit, 1.0)
+                    self.assertAlmostEqual(limit, expected_limit, places=6)
+                    max_t = int(cmd[cmd.index("--max-time") + 1])
+                    conn_t = int(cmd[cmd.index("--connect-timeout") + 1])
+                    self.assertEqual(max_t, int(limit))
+                    self.assertEqual(conn_t, min(cl.CONFIRM_CURL_CONNECT_SECONDS, max_t))
+                    child_records.append((cmd[0], t_start, limit, cmd))
+                    if curl_dur > limit:
+                        now_m[0] += limit + cl.STOP_OVERHEAD_SECONDS
+                        return 124
+                    now_m[0] += curl_dur
+                    return self._write_curl_target(cmd, served)
+
+                with self.assertRaises(ValueError):
+                    cl.confirm_publication(
+                        expected,
+                        mono_clock=lambda: now_m[0],
+                        wall_clock=lambda: NOW,
+                        sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                        run_cmd=runner,
+                    )
+                self.assertEqual(len(dispatches), 1)
+                self.assertGreaterEqual(dispatches[0], 180.0)
+                self.assertLessEqual(dispatches[0], 180.0)
+                self.assertTrue(child_records)
+                self.assertLessEqual(now_m[0], 180.0 + 480.0)
+
+    def test_openssl_and_cosign_share_one_phase_deadline(self) -> None:
+        list_raw, bundle_raw, expected = self._pair_bytes()
+        served = {
+            "trust.trustedrouter.com": (list_raw, bundle_raw),
+            "trust.quill.lorehex.co": (list_raw, bundle_raw),
+        }
+
+        # Case A: with 15s left in phase 1 (11s after 4s stop overhead), openssl takes 10.5s ->
+        # only 4.5s remains (0.5s after stop overhead < 1s) -> cosign is NOT started.
+        now_m = [0.0]
+        started_cosign_p1 = False
+        dispatches: list[float] = []
+
+        def runner_skip_cosign(limit: float, cmd: list[str]) -> int:
+            nonlocal started_cosign_p1
+            if cmd[0] == "curl":
+                if now_m[0] < 165.0 and "-p1-" in cmd[-1]:
+                    now_m[0] = 165.0  # jump close to phase 1 end (15s remaining)
+                return self._write_curl_target(cmd, served)
+            if cmd[0] == "openssl":
+                if now_m[0] < 180.0:
+                    self.assertAlmostEqual(limit, 11.0, places=6)
+                    now_m[0] += 10.5  # now 175.5 (4.5s left -> 0.5s after overhead)
+                return 0
+            if cmd[0] == "cosign":
+                if now_m[0] < 180.0:
+                    started_cosign_p1 = True
+                return 0
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                return 0
+            raise AssertionError(cmd)
+
+        phase, look = cl.confirm_publication(
+            expected,
+            mono_clock=lambda: now_m[0],
+            wall_clock=lambda: NOW,
+            sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+            run_cmd=runner_skip_cosign,
+        )
+        self.assertFalse(started_cosign_p1, "cosign must not start with < 1s left after stop overhead")
+        self.assertEqual(dispatches, [180.0])
+        self.assertEqual((phase, look), (2, 1))
+
+        # Case B: with 15s left in phase 1, openssl takes 8.0s (leaving 7.0s -> 3.0s budget) ->
+        # cosign receives 3.0s (not 20s and not 15s), times out after 3s + 4s ending at t=180.0.
+        now_m = [0.0]
+        cosign_p1_limits: list[float] = []
+        dispatches = []
+
+        def runner_capped_cosign(limit: float, cmd: list[str]) -> int:
+            if cmd[0] == "curl":
+                if now_m[0] < 165.0 and "-p1-" in cmd[-1]:
+                    now_m[0] = 165.0
+                return self._write_curl_target(cmd, served)
+            if cmd[0] == "openssl":
+                if now_m[0] < 180.0:
+                    self.assertAlmostEqual(limit, 11.0, places=6)
+                    now_m[0] += 8.0  # now 173.0 (7.0s left -> 3.0s budget)
+                return 0
+            if cmd[0] == "cosign":
+                if now_m[0] < 180.0:
+                    cosign_p1_limits.append(limit)
+                    now_m[0] += limit + cl.STOP_OVERHEAD_SECONDS  # times out at 180.0
+                    return 124
+                return 0
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                return 0
+            raise AssertionError(cmd)
+
+        phase, look = cl.confirm_publication(
+            expected,
+            mono_clock=lambda: now_m[0],
+            wall_clock=lambda: NOW,
+            sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+            run_cmd=runner_capped_cosign,
+        )
+        self.assertEqual(cosign_p1_limits, [3.0])
+        self.assertEqual(dispatches, [180.0])
+        self.assertEqual((phase, look), (2, 1))
+
+    def test_look_finishing_just_after_phase_end_is_not_counted(self) -> None:
+        list_raw, bundle_raw, expected = self._pair_bytes()
+        served = {
+            "trust.trustedrouter.com": (list_raw, bundle_raw),
+            "trust.quill.lorehex.co": (list_raw, bundle_raw),
+        }
+
+        # Phase 1: look succeeds on both hosts, but finishes at t=180.05 (just past 180.0) ->
+        # NOT counted as good; publisher IS started once; phase 2 succeeds.
+        now_m = [0.0]
+        dispatches: list[float] = []
+        p1_cosign_calls = 0
+
+        def runner_late_p1(limit: float, cmd: list[str]) -> int:
+            nonlocal p1_cosign_calls
+            if cmd[0] == "curl":
+                return self._write_curl_target(cmd, served)
+            if cmd[0] == "openssl":
+                return 0
+            if cmd[0] == "cosign":
+                if not dispatches:
+                    p1_cosign_calls += 1
+                    if p1_cosign_calls == 2:
+                        now_m[0] = 180.05  # completes 50ms after phase 1 end
+                return 0
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                return 0
+            raise AssertionError(cmd)
+
+        phase, look = cl.confirm_publication(
+            expected,
+            mono_clock=lambda: now_m[0],
+            wall_clock=lambda: NOW,
+            sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+            run_cmd=runner_late_p1,
+        )
+        self.assertEqual(len(dispatches), 1)
+        self.assertAlmostEqual(dispatches[0], 180.05, places=6)
+        self.assertEqual((phase, look), (2, 1))
+
+        # Phase 2: look finishes at phase2_end + 0.05 -> NOT counted, confirm fails.
+        now_m = [0.0]
+        dispatches = []
+        p2_cosign_calls = 0
+
+        def runner_late_p2(limit: float, cmd: list[str]) -> int:
+            nonlocal p2_cosign_calls
+            if cmd[0] == "curl":
+                if not dispatches:
+                    return 22
+                return self._write_curl_target(cmd, served)
+            if cmd[0] == "openssl":
+                return 0
+            if cmd[0] == "cosign":
+                p2_cosign_calls += 1
+                if p2_cosign_calls == 2:
+                    now_m[0] = dispatches[0] + 480.05
+                return 0
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                return 0
+            raise AssertionError(cmd)
+
+        with self.assertRaises(ValueError):
+            cl.confirm_publication(
+                expected,
+                mono_clock=lambda: now_m[0],
+                wall_clock=lambda: NOW,
+                sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                run_cmd=runner_late_p2,
+            )
+        self.assertEqual(dispatches, [180.0])
+
+    def test_wall_clock_jumps_forward_and_backward_have_no_effect_on_phase_timing(self) -> None:
+        list_raw, bundle_raw, expected = self._pair_bytes()
+        for label, jump in (("forward +10m", 600), ("backward -10m", -600)):
+            with self.subTest(wall_jump=label):
+                now_m = [0.0]
+                dispatches: list[float] = []
+
+                def wall() -> int:
+                    # Persistent 10-minute wall-clock jump after monotonic t=60.
+                    return NOW + int(now_m[0]) + (jump if now_m[0] >= 60.0 else 0)
+
+                def runner(limit: float, cmd: list[str]) -> int:
+                    if cmd[0] == "curl":
+                        now_m[0] += 10.0
+                        return 22
+                    if cmd[0] == "gh":
+                        dispatches.append(now_m[0])
+                        return 0
+                    raise AssertionError(cmd)
+
+                with self.assertRaises(ValueError):
+                    cl.confirm_publication(
+                        expected,
+                        mono_clock=lambda: now_m[0],
+                        wall_clock=wall,
+                        sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                        run_cmd=runner,
+                    )
+                self.assertEqual(dispatches, [180.0])
+                self.assertEqual(now_m[0], 180.0 + 480.0)
+
+        # Wall clock IS used for list expiry: an expired list is rejected.
+        expired_list, expired_bundle, exp_sha = self._pair_bytes(issued_at=NOW - cl.VALIDITY_SECONDS - 10)
+        served_exp = {
+            "trust.trustedrouter.com": (expired_list, expired_bundle),
+            "trust.quill.lorehex.co": (expired_list, expired_bundle),
+        }
+        now_m = [0.0]
+        dispatches = []
+        with self.assertRaises(ValueError) as ctx:
+            cl.confirm_publication(
+                exp_sha,
+                mono_clock=lambda: now_m[0],
+                wall_clock=lambda: NOW + int(now_m[0]),
+                sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                run_cmd=lambda _lim, cmd: (
+                    dispatches.append(now_m[0]) or 0
+                    if cmd[0] == "gh"
+                    else self._write_curl_target(cmd, served_exp)
+                ),
+            )
+        self.assertIn("expired", str(ctx.exception))
+        self.assertEqual(dispatches, [180.0])
+
+    def test_worst_case_total_duration_matches_stated_bound(self) -> None:
+        list_raw, bundle_raw, expected = self._pair_bytes()
+        served = {
+            "trust.trustedrouter.com": (list_raw, bundle_raw),
+            "trust.quill.lorehex.co": (list_raw, bundle_raw),
+        }
+        # Stated worst-case bound: 180 + (20 + 4) + 30 + 480 + (20 + 4) = 738s.
+        stated_worst = (
+            cl.CONFIRM_PHASE1_SECONDS
+            + cl.CONFIRM_VERIFY_MAX_SECONDS
+            + cl.STOP_OVERHEAD_SECONDS
+            + cl.CONFIRM_DISPATCH_MAX_SECONDS
+            + cl.CONFIRM_PHASE2_SECONDS
+            + cl.CONFIRM_VERIFY_MAX_SECONDS
+            + cl.STOP_OVERHEAD_SECONDS
+        )
+        self.assertEqual(stated_worst, 738.0)
+
+        now_m = [0.0]
+        dispatches: list[float] = []
+
+        def runner_slowest(limit: float, cmd: list[str]) -> int:
+            if cmd[0] == "curl":
+                # Fast downloads so we reach cosign near the end of each phase.
+                return self._write_curl_target(cmd, served)
+            if cmd[0] == "openssl":
+                return 0
+            if cmd[0] == "cosign":
+                # Every cosign hits its limit and takes the full 4s ending time.
+                now_m[0] += limit + cl.STOP_OVERHEAD_SECONDS
+                return 124
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                now_m[0] += cl.CONFIRM_DISPATCH_MAX_SECONDS
+                return 0
+            raise AssertionError(cmd)
+
+        with self.assertRaises(ValueError):
+            cl.confirm_publication(
+                expected,
+                mono_clock=lambda: now_m[0],
+                wall_clock=lambda: NOW,
+                sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                run_cmd=runner_slowest,
+            )
+        self.assertEqual(len(dispatches), 1)
+        self.assertLessEqual(dispatches[0], cl.CONFIRM_PHASE1_SECONDS + cl.CONFIRM_VERIFY_MAX_SECONDS + cl.STOP_OVERHEAD_SECONDS)
+        self.assertLessEqual(now_m[0], stated_worst)
+        self.assertLess(now_m[0], 16 * 60)  # strictly inside the 16-minute job limit
 
 
 if __name__ == "__main__":

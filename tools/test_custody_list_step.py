@@ -923,6 +923,56 @@ class IssueTests(StepHarness):
                 ]
                 self.assertEqual(signed, [])
 
+    def test_max_size_escape_heavy_invalid_policy_and_64_digest_overflow_renew_degraded(self) -> None:
+        now = int(time.time())
+        sixty_four = [f"sha256:{i:064x}" for i in range(64)]
+        extra_digest = f"sha256:{64:064x}"
+        prior_l, prior_b = signed_pair_bytes(sixty_four, issued_at=now - 500)
+        self.write_custody_branch(prior_l, prior_b)
+
+        # 1. Max-size escape-heavy invalid Stage D policy on main (reviewer R01):
+        #    issue must still renew the 64 accepted digests unchanged (degraded=true).
+        target = self.checkout / "trust-page/gcp/stage-d-accepted.json"
+        raw = json.dumps({"\x80" * 8000: 0}, ensure_ascii=False).encode("utf-8")
+        self.assertLess(len(raw), cl.MAX_POLICY_BYTES)
+        target.write_bytes(raw)
+        self._git(self.checkout, "add", "trust-page/gcp/stage-d-accepted.json")
+        self._git(self.checkout, "commit", "-qm", "escape-heavy invalid stage-d policy")
+        self._git(self.checkout, "push", "-q", "origin", "main")
+        self.github_output.write_text("", encoding="utf-8")
+        res = self.run_step("issue")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        _, renewed_raw, _ = self.branch_tree_and_files()
+        renewed = json.loads(renewed_raw)
+        self.assertEqual(renewed["image_digests"], sixty_four)
+        self.assertGreater(renewed["issued_at"], now - 500)
+        self.assertEqual(self.parse_outputs()["degraded"], "true")
+
+        # 2. 64 accepted digests + transitional policy adding a 65th verified digest (reviewer R06):
+        #    re-issues the 64 accepted digests unchanged and marks degraded instead of stopping.
+        head2 = self.commit_stage_d(kind="transitional", sequence=202, digests=[sixty_four[0], extra_digest])
+        self.set_gh_build_record(run_number=101, head_sha=head2, digest=extra_digest, run_id=9002)
+        time.sleep(1.1)
+        self.github_output.write_text("", encoding="utf-8")
+        res2 = self.run_step("issue")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        _, renewed_raw2, _ = self.branch_tree_and_files()
+        renewed2 = json.loads(renewed_raw2)
+        self.assertEqual(renewed2["image_digests"], sixty_four)
+        self.assertGreater(renewed2["issued_at"], renewed["issued_at"])
+        self.assertEqual(self.parse_outputs()["degraded"], "true")
+
+        # 3. Final policy still collapses the 64-digest list down to the verified digest.
+        head3 = self.commit_stage_d(kind="final", sequence=203, digests=[extra_digest])
+        self.set_gh_build_record(run_number=101, head_sha=head3, digest=extra_digest, run_id=9002)
+        time.sleep(1.1)
+        self.github_output.write_text("", encoding="utf-8")
+        res3 = self.run_step("issue")
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        _, collapsed_raw, _ = self.branch_tree_and_files()
+        self.assertEqual(json.loads(collapsed_raw)["image_digests"], [extra_digest])
+        self.assertEqual(self.parse_outputs()["degraded"], "false")
+
     def test_branch_moved_during_run_refuses_push_without_forcing(self) -> None:
         now = int(time.time())
         p_list, p_bundle = signed_pair_bytes([D1], issued_at=now - 200)
@@ -1093,6 +1143,56 @@ class IssueTests(StepHarness):
                     if json.loads(line)[0] == "sign-blob"
                 ]
                 self.assertEqual(signed, [])
+
+    def test_max_size_escape_heavy_invalid_policy_and_64_digest_overflow_renew_degraded(self) -> None:
+        now = int(time.time())
+        sixty_four = [f"sha256:{i:064x}" for i in range(64)]
+        extra_digest = f"sha256:{64:064x}"
+        prior_l, prior_b = signed_pair_bytes(sixty_four, issued_at=now - 500)
+        self.write_custody_branch(prior_l, prior_b)
+
+        # 1. Max-size escape-heavy invalid Stage D policy on main (reviewer R01):
+        #    issue must still renew the 64 accepted digests unchanged (degraded=true).
+        target = self.checkout / "trust-page/gcp/stage-d-accepted.json"
+        raw = json.dumps({"\x80" * 8000: 0}, ensure_ascii=False).encode("utf-8")
+        self.assertLess(len(raw), cl.MAX_POLICY_BYTES)
+        target.write_bytes(raw)
+        self._git(self.checkout, "add", "trust-page/gcp/stage-d-accepted.json")
+        self._git(self.checkout, "commit", "-qm", "escape-heavy invalid stage-d policy")
+        self._git(self.checkout, "push", "-q", "origin", "main")
+        self.github_output.write_text("", encoding="utf-8")
+        res = self.run_step("issue")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        _, renewed_raw, _ = self.branch_tree_and_files()
+        renewed = json.loads(renewed_raw)
+        self.assertEqual(renewed["image_digests"], sixty_four)
+        self.assertGreater(renewed["issued_at"], now - 500)
+        self.assertEqual(self.parse_outputs()["degraded"], "true")
+
+        # 2. 64 accepted digests + transitional policy adding a 65th verified digest (reviewer R06):
+        #    re-issues the 64 accepted digests unchanged and marks degraded instead of stopping.
+        head2 = self.commit_stage_d(kind="transitional", sequence=202, digests=[sixty_four[0], extra_digest])
+        self.set_gh_build_record(run_number=101, head_sha=head2, digest=extra_digest, run_id=9002)
+        time.sleep(1.1)
+        self.github_output.write_text("", encoding="utf-8")
+        res2 = self.run_step("issue")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        _, renewed_raw2, _ = self.branch_tree_and_files()
+        renewed2 = json.loads(renewed_raw2)
+        self.assertEqual(renewed2["image_digests"], sixty_four)
+        self.assertGreater(renewed2["issued_at"], renewed["issued_at"])
+        self.assertEqual(self.parse_outputs()["degraded"], "true")
+
+        # 3. Final policy still collapses the 64-digest list down to the verified digest.
+        head3 = self.commit_stage_d(kind="final", sequence=203, digests=[extra_digest])
+        self.set_gh_build_record(run_number=101, head_sha=head3, digest=extra_digest, run_id=9002)
+        time.sleep(1.1)
+        self.github_output.write_text("", encoding="utf-8")
+        res3 = self.run_step("issue")
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        _, collapsed_raw, _ = self.branch_tree_and_files()
+        self.assertEqual(json.loads(collapsed_raw)["image_digests"], [extra_digest])
+        self.assertEqual(self.parse_outputs()["degraded"], "false")
 
 
 class StageTests(StepHarness):
@@ -1502,13 +1602,213 @@ class StageTests(StepHarness):
         self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived real-limit stage")
         self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
+    def test_preexisting_site_custody_files_are_removed_and_copies_hashed_before_rename(self) -> None:
+        now = int(time.time())
+        good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
+        site = self.checkout / "trust-page"
+        dst_l = site / "gcp/custody-accepted.json"
+        dst_b = site / "gcp/custody-accepted.json.bundle"
+        before_non_custody = self._site_snapshot(site)
+
+        def seed_site(kind: str) -> None:
+            dst_l.unlink(missing_ok=True)
+            dst_b.unlink(missing_ok=True)
+            if kind in ("lone list", "both"):
+                dst_l.write_bytes(b"unchecked list bytes from main\n")
+            if kind in ("lone bundle", "both"):
+                dst_b.write_bytes(b"unchecked bundle bytes from main\n")
+
+        # Every pre-existing shape (lone list, lone bundle, both) x (no candidate,
+        # valid candidate, worker ended before marker, missing timeout tool).
+        for seed in ("lone list", "lone bundle", "both"):
+            # 1. No candidate -> both paths removed.
+            with self.subTest(seed=seed, outcome="no candidate"):
+                seed_site(seed)
+                subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+                self.serve_pair("trust.trustedrouter.com", None, None)
+                res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertFalse(dst_l.exists())
+                self.assertFalse(dst_b.exists())
+                self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+            # 2. Valid candidate -> replaced with exact verified pair.
+            with self.subTest(seed=seed, outcome="valid candidate"):
+                seed_site(seed)
+                self.write_custody_branch(good_l, good_b)
+                self.serve_pair("trust.trustedrouter.com", None, None)
+                res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(dst_l.read_bytes(), good_l)
+                self.assertEqual(dst_b.read_bytes(), good_b)
+                self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+            # 3. Worker ended before writing marker -> both paths removed.
+            with self.subTest(seed=seed, outcome="worker ended"):
+                seed_site(seed)
+                self.write_custody_branch(good_l, good_b)
+                self.serve_pair("trust.trustedrouter.com", None, None)
+                py_path = self.bin_dir / "python3"
+                orig_py = py_path.read_text(encoding="utf-8")
+                py_path.write_text(
+                    f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = write-stage-marker ]; then exit 137; fi; done\nexec {sys.executable} -S \"$@\"\n",
+                    encoding="utf-8",
+                )
+                py_path.chmod(0o755)
+                try:
+                    res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                finally:
+                    py_path.write_text(orig_py, encoding="utf-8")
+                    py_path.chmod(0o755)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertFalse(dst_l.exists())
+                self.assertFalse(dst_b.exists())
+                self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+        # 4. Missing timeout binary -> pre-existing custody files are STILL removed.
+        seed_site("both")
+        self.write_custody_branch(good_l, good_b)
+        self.serve_pair("trust.trustedrouter.com", None, None)
+        no_timeout_bin = self.root / "no-timeout-bin"
+        no_timeout_bin.mkdir()
+        for tool in ("bash", "rm", "mktemp", "chmod", "mkdir", "cp", "mv", "head"):
+            found = shutil.which(tool)
+            if found:
+                (no_timeout_bin / tool).symlink_to(found)
+        res = self.run_step(
+            "stage",
+            str(site),
+            "https://trust.trustedrouter.com",
+            extra_env={"PATH": str(no_timeout_bin)},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(dst_l.exists())
+        self.assertFalse(dst_b.exists())
+        self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+        # 5. Copy-then-hash-then-rename: corrupting the temporary copy beside the
+        #    destination (while leaving out_dir intact) causes check-stage-marker to
+        #    reject the copies, remove them, and install nothing.
+        seed_site("lone list")
+        self.write_custody_branch(good_l, good_b)
+        self.serve_pair("trust.trustedrouter.com", None, None)
+        real_cp = shutil.which("cp")
+        assert real_cp is not None
+        cp_double = self.bin_dir / "cp"
+        cp_double.write_text(
+            textwrap.dedent(
+                f"""\
+                #!{sys.executable} -S
+                import pathlib, subprocess, sys
+                subprocess.check_call([{real_cp!r}, *sys.argv[1:]])
+                dst = sys.argv[-1]
+                if ".custody-accepted.json.stage." in dst:
+                    p = pathlib.Path(dst)
+                    p.write_bytes(p.read_bytes() + b"\\n")
+                """
+            ),
+            encoding="utf-8",
+        )
+        cp_double.chmod(0o755)
+        try:
+            res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+        finally:
+            cp_double.unlink(missing_ok=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(dst_l.exists())
+        self.assertFalse(dst_b.exists())
+        self.assertEqual(list((site / "gcp").glob(".custody-accepted*")), [])
+        self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+    def test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file(self) -> None:
+        # Reproduce the full Pages boundary (mandatory checkers + stage): a lone
+        # custody file on main passes the unchanged mandatory copy/signature checkers,
+        # and stage removes it before upload even with no custody candidate.
+        repo_trust_page = TOOLS_DIR.parent / "trust-page"
+        site = self.checkout / "trust-page"
+        shutil.rmtree(site)
+        shutil.copytree(repo_trust_page, site)
+
+        spec_sigs = importlib.util.spec_from_file_location(
+            "test_check_trust_sigs", TOOLS_DIR / "check-trust-signatures.py"
+        )
+        assert spec_sigs is not None and spec_sigs.loader is not None
+        check_sigs = importlib.util.module_from_spec(spec_sigs)
+        spec_sigs.loader.exec_module(check_sigs)
+
+        spec_copies = importlib.util.spec_from_file_location(
+            "test_check_trust_copies", TOOLS_DIR / "check-trust-copies.py"
+        )
+        assert spec_copies is not None and spec_copies.loader is not None
+        check_copies = importlib.util.module_from_spec(spec_copies)
+        spec_copies.loader.exec_module(check_copies)
+
+        lone = site / "gcp/custody-accepted.json"
+        lone.parent.mkdir(parents=True, exist_ok=True)
+        lone.write_bytes(b"unchecked main custody bytes\n")
+
+        self.assertIsNone(check_sigs.plane_of("gcp/custody-accepted.json"))
+        pass_cosign = self.root / "pass-cosign"
+        pass_cosign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        pass_cosign.chmod(0o755)
+        self.assertEqual(check_sigs.problems(site, cosign=str(pass_cosign)), [])
+        self.assertEqual(check_copies.problems(site), [])
+
+        subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+        self.serve_pair("trust.trustedrouter.com", None, None)
+        res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(lone.exists())
+        self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
+
+    def test_stage_stops_background_survivor_of_exited_command(self) -> None:
+        # Reviewer R07 / R1: a command that spawns a background child in its process
+        # group and exits (non-zero or zero) must have the survivor stopped before
+        # stage returns.
+        site = self.checkout / "trust-page"
+        subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+        for exit_code in (22, 0):
+            with self.subTest(exit_code=exit_code):
+                pid_file = self.root / f"stage-survivor-{exit_code}.pid"
+                child_code = (
+                    "import os, pathlib, time\n"
+                    f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                    "time.sleep(120)\n"
+                )
+                curl_path = self.bin_dir / "curl"
+                orig_curl = curl_path.read_text(encoding="utf-8")
+                curl_path.write_text(
+                    f"#!{sys.executable} -S\n"
+                    "import pathlib, subprocess, sys, time\n"
+                    f"subprocess.Popen([sys.executable, '-S', '-c', {child_code!r}])\n"
+                    f"p = pathlib.Path({str(pid_file)!r})\n"
+                    "while not p.exists(): time.sleep(0.01)\n"
+                    f"sys.exit({exit_code})\n",
+                    encoding="utf-8",
+                )
+                curl_path.chmod(0o755)
+                try:
+                    res = self.run_step("stage", str(site), "https://trust.trustedrouter.com", timeout=15)
+                finally:
+                    curl_path.write_text(orig_curl, encoding="utf-8")
+                    curl_path.chmod(0o755)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                alive = False
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except ProcessLookupError:
+                    alive = False
+                if alive:
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
+                self.assertFalse(alive, f"background child {pid} survived stage (exit {exit_code})")
+
 
 class ConfirmTests(StepHarness):
-    def _init_virtual_clock(self, start: int) -> Path:
-        vclock = self.root / "virtual-clock.txt"
-        vclock.write_text(str(start), encoding="utf-8")
-        return vclock
-
     def _assert_all_curl_calls_carry_both_time_limits(self, *, exact_fast: bool = True) -> None:
         calls = [json.loads(line) for line in self.curl_log.read_text(encoding="utf-8").splitlines()]
         self.assertTrue(calls)
@@ -1529,82 +1829,37 @@ class ConfirmTests(StepHarness):
                 self.assertLessEqual(conn, max_t)
 
     def test_good_at_first_look_does_not_start_publisher(self) -> None:
-        now = 1_800_000_000
-        vclock = self._init_virtual_clock(now)
+        now = int(time.time())
         l_raw, b_raw = signed_pair_bytes([D1], issued_at=now - 100)
         expected = hashlib.sha256(l_raw).hexdigest()
         for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
             self.serve_pair(host, l_raw, b_raw)
 
-        self.sleep_log.write_text("", encoding="utf-8")
-        res = self.run_step("confirm", expected, extra_env={"VIRTUAL_CLOCK_FILE": str(vclock)})
+        res = self.run_step("confirm", expected)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("phase 1 look 1", res.stdout)
         self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
-        self.assertEqual(self.read_sleep_args(), [])
         self._assert_all_curl_calls_carry_both_time_limits()
 
-    def test_starts_publisher_once_after_phase1_and_confirms_in_phase2(self) -> None:
-        now = 1_800_000_000
-        vclock = self._init_virtual_clock(now)
-        dispatch_times = self.root / "dispatch-times.txt"
-        l_raw, b_raw = signed_pair_bytes([D1], issued_at=now - 100)
-        expected = hashlib.sha256(l_raw).hexdigest()
+    def test_confirm_refuses_bad_sha_and_missing_tool_before_dispatch(self) -> None:
+        res = self.run_step("confirm", "not-a-sha256")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
 
-        snapshot_path = self.root / "dispatch_snapshot.json"
-        hook = self.root / "publish_on_dispatch.py"
-        hook.write_text(
-            textwrap.dedent(
-                f"""\
-                import json, pathlib
-                curl_calls = [json.loads(line) for line in pathlib.Path({str(self.curl_log)!r}).read_text().splitlines() if line.strip()]
-                sleep_calls = [json.loads(line) for line in pathlib.Path({str(self.sleep_log)!r}).read_text().splitlines() if line.strip()]
-                pathlib.Path({str(snapshot_path)!r}).write_text(json.dumps({{"curl": curl_calls, "sleep": sleep_calls}}))
-                for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
-                    d = pathlib.Path({str(self.served_dir)!r}) / host / "gcp"
-                    d.mkdir(parents=True, exist_ok=True)
-                    (d / "custody-accepted.json").write_bytes({l_raw!r})
-                    (d / "custody-accepted.json.bundle").write_bytes({b_raw!r})
-                """
-            ),
-            encoding="utf-8",
-        )
-        self.sleep_log.write_text("", encoding="utf-8")
-        res = self.run_step(
-            "confirm",
-            expected,
-            extra_env={
-                "VIRTUAL_CLOCK_FILE": str(vclock),
-                "GH_DISPATCH_TIME_LOG": str(dispatch_times),
-                "CUSTODY_CONFIRM_PHASE1_LOOKS": "1",
-                "CUSTODY_CONFIRM_PHASE1_SLEEP_SECONDS": "0",
-                "GH_DISPATCH_HOOK": str(hook),
-            },
-            timeout=60,
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
-        self.assertEqual(
-            [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()],
-            [now + 180],
-        )
-        snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
-        # Fast looks: 9 looks across 180s (2 hosts * 1 fetch each when 404 = 18 curls) and 9 pauses of 20s before dispatch.
-        self.assertEqual(len(snap["curl"]), 18)
-        urls_at_dispatch = [call[-1] for call in snap["curl"]]
-        for look in range(1, 10):
-            for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
-                self.assertTrue(
-                    any(host in u and f"-p1-{look}-list" in u for u in urls_at_dispatch),
-                    f"missing phase-1 look {look} for {host} before publisher dispatch",
-                )
-        self.assertFalse(any("-p2-" in u for u in urls_at_dispatch))
-        self.assertEqual(snap["sleep"], [["20"]] * 9)
-        self.assertEqual(self.read_sleep_args(), [["20"]] * 9)
-        self._assert_all_curl_calls_carry_both_time_limits()
+        empty_bin = self.root / "empty-bin"
+        empty_bin.mkdir()
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+        (empty_bin / "bash").symlink_to(bash_bin)
+        res2 = self.run_step("confirm", "a" * 64, extra_env={"PATH": str(empty_bin)})
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
 
-    def test_confirm_failure_modes_and_single_dispatch(self) -> None:
-        now = 1_800_000_000
+    def test_confirm_end_to_end_dispatch_recovery_and_failure_modes(self) -> None:
+        # Real subprocess execution of curl, openssl, cosign and gh doubles through
+        # confirm_publication with short phase windows so the step suite stays fast
+        # while verifying the full subprocess integration.
+        now = int(time.time())
         good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
         other_l, other_b = signed_pair_bytes([D2], issued_at=now - 100)
         bad_sig_l, bad_sig_b = signed_pair_bytes(
@@ -1616,170 +1871,75 @@ class ConfirmTests(StepHarness):
         bad_log_l, bad_log_b = signed_pair_bytes([D1], issued_at=now - 100, integrated_time=now - 500)
         expected = hashlib.sha256(good_l).hexdigest()
 
-        snapshot_path = self.root / "fail_dispatch_snapshot.json"
-        hook = self.root / "record_on_dispatch.py"
+        def run_confirm_subproc(exp_sha: str, *, extra_env: dict[str, str] | None = None) -> tuple[bool, str]:
+            env = self.make_env(extra_env)
+            old_env = os.environ.copy()
+            os.environ.clear()
+            os.environ.update(env)
+            mono_t = [0.0]
+            try:
+                cl.confirm_publication(
+                    exp_sha,
+                    cache_key="step-test",
+                    mono_clock=lambda: mono_t[0],
+                    sleep_fn=lambda d: mono_t.__setitem__(0, mono_t[0] + d),
+                    phase1_seconds=25.0,
+                    phase2_seconds=30.0,
+                    phase1_sleep=25.0,
+                    phase2_sleep=30.0,
+                )
+                return True, ""
+            except ValueError as exc:
+                return False, str(exc)
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        # 1. Not served in phase 1 -> single dispatch -> served on dispatch -> phase 2 succeeds.
+        hook = self.root / "publish_on_dispatch.py"
         hook.write_text(
             textwrap.dedent(
                 f"""\
-                import json, pathlib
-                curl_calls = [json.loads(line) for line in pathlib.Path({str(self.curl_log)!r}).read_text().splitlines() if line.strip()]
-                sleep_calls = [json.loads(line) for line in pathlib.Path({str(self.sleep_log)!r}).read_text().splitlines() if line.strip()]
-                pathlib.Path({str(snapshot_path)!r}).write_text(json.dumps({{"curl": curl_calls, "sleep": sleep_calls}}))
+                import pathlib
+                for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
+                    d = pathlib.Path({str(self.served_dir)!r}) / host / "gcp"
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / "custody-accepted.json").write_bytes({good_l!r})
+                    (d / "custody-accepted.json.bundle").write_bytes({good_b!r})
                 """
             ),
             encoding="utf-8",
         )
-
-        cases = {
-            "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co", 0),
-            "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co", 10),
-            "pair fails verification": (expected, (bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com", 10),
-            "expired pair": (hashlib.sha256(expired_l).hexdigest(), (expired_l, expired_b), (expired_l, expired_b), "trust.trustedrouter.com", 10),
-            "bad log time": (hashlib.sha256(bad_log_l).hexdigest(), (bad_log_l, bad_log_b), (bad_log_l, bad_log_b), "trust.trustedrouter.com", 10),
-        }
-        for label, exp_sha, h1, h2, expect_host, curl_lat in ((k, *v) for k, v in cases.items()):
-            with self.subTest(case=label):
-                vclock = self._init_virtual_clock(now)
-                dispatch_times = self.root / f"dispatch-{label.replace(' ', '-')}.txt"
-                dispatch_times.unlink(missing_ok=True)
-                self.gh_log.write_text("", encoding="utf-8")
-                self.curl_log.write_text("", encoding="utf-8")
-                self.sleep_log.write_text("", encoding="utf-8")
-                snapshot_path.unlink(missing_ok=True)
-                self.serve_pair("trust.trustedrouter.com", *h1)
-                self.serve_pair("trust.quill.lorehex.co", *h2)
-                extra_env = {
-                    "VIRTUAL_CLOCK_FILE": str(vclock),
-                    "GH_DISPATCH_TIME_LOG": str(dispatch_times),
-                    "GH_DISPATCH_HOOK": str(hook),
-                }
-                if curl_lat > 0:
-                    extra_env["CURL_LATENCY_SECONDS"] = str(curl_lat)
-                res = self.run_step(
-                    "confirm",
-                    exp_sha,
-                    extra_env=extra_env,
-                    timeout=90,
-                )
-                self.assertNotEqual(res.returncode, 0)
-                self.assertIn(expect_host, res.stderr)
-                gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
-                self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
-                self.assertEqual(
-                    [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()],
-                    [now + 180],
-                )
-                self.assertEqual(int(vclock.read_text(encoding="utf-8").strip()), now + 180 + 480)
-                snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
-                urls_at_dispatch = [call[-1] for call in snap["curl"]]
-                self.assertFalse(any("-p2-" in u for u in urls_at_dispatch))
-                if curl_lat == 0:
-                    self.assertEqual(snap["sleep"], [["20"]] * 9)
-                    self.assertTrue(any("-p1-9-list" in u for u in urls_at_dispatch))
-                    self.assertEqual(self.read_sleep_args(), [["20"]] * 9 + [["30"]] * 16)
-                    self._assert_all_curl_calls_carry_both_time_limits(exact_fast=True)
-                else:
-                    self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
-
-    def test_slow_60s_looks_dispatch_at_180s_and_never_start_after_phase_end(self) -> None:
-        now = 1_800_000_000
-        vclock = self._init_virtual_clock(now)
-        curl_events = self.root / "curl-events.jsonl"
-        dispatch_times = self.root / "slow-dispatch-times.txt"
-        # Both hosts serve a stale pair so every look performs all 4 curls (4 * 15s = 60s per look).
-        good_l, _good_b = signed_pair_bytes([D1], issued_at=now - 100)
-        stale_l, stale_b = signed_pair_bytes([D2], issued_at=now - 200)
-        expected = hashlib.sha256(good_l).hexdigest()
-        for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
-            self.serve_pair(host, stale_l, stale_b)
-
-        res = self.run_step(
-            "confirm",
-            expected,
-            extra_env={
-                "VIRTUAL_CLOCK_FILE": str(vclock),
-                "CURL_LATENCY_SECONDS": "15",
-                "CURL_EVENT_LOG": str(curl_events),
-                "GH_DISPATCH_TIME_LOG": str(dispatch_times),
-            },
-            timeout=60,
-        )
-        self.assertNotEqual(res.returncode, 0)
+        self.serve_pair("trust.trustedrouter.com", None, None)
+        self.serve_pair("trust.quill.lorehex.co", None, None)
+        self.gh_log.write_text("", encoding="utf-8")
+        self.curl_log.write_text("", encoding="utf-8")
+        ok, err = run_confirm_subproc(expected, extra_env={"GH_DISPATCH_HOOK": str(hook)})
+        self.assertTrue(ok, err)
         gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
-        # Publisher started at exactly 180s, not later.
-        self.assertEqual(
-            [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()],
-            [now + 180],
-        )
-        # Whole command ended by 180 + 480 seconds plus at most one request's limit.
-        final_t = int(vclock.read_text(encoding="utf-8").strip())
-        self.assertLessEqual(final_t, now + 180 + 480 + 15)
-        self.assertEqual(final_t, now + 180 + 480)
-
-        events = [json.loads(line) for line in curl_events.read_text(encoding="utf-8").splitlines() if line.strip()]
-        p1_events = [e for e in events if "-p1-" in e["url"]]
-        p2_events = [e for e in events if "-p2-" in e["url"]]
-        self.assertTrue(p1_events)
-        self.assertTrue(p2_events)
-        # No request in phase 1 started at or after 180s, and every request was capped by remaining time.
-        for e in p1_events:
-            self.assertLess(e["t"], now + 180, e)
-            self.assertLessEqual(e["max_time"], min(15, (now + 180) - e["t"]), e)
-        # No request in phase 2 started at or after 180 + 480s.
-        for e in p2_events:
-            self.assertGreaterEqual(e["t"], now + 180, e)
-            self.assertLess(e["t"], now + 180 + 480, e)
-            self.assertLessEqual(e["max_time"], min(15, (now + 180 + 480) - e["t"]), e)
         self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
 
-    def test_slow_cosign_verification_and_backward_clock_jump_keep_to_phase_bounds(self) -> None:
-        now = 1_800_000_000
-        vclock = self._init_virtual_clock(now)
-        backward_file = self.root / "backward-jump.txt"
-        # Once the virtual clock reaches now + 180, return a 50s backwards jump on
-        # the next date read. With a forward-only clock, remaining time stays small
-        # and dispatch still happens by now + 195; without it, confirm sleeps 20s
-        # past now + 180 and dispatches at or after now + 200.
-        backward_file.write_text(f"{now + 180} 0 50\n", encoding="utf-8")
-        cosign_events = self.root / "cosign-events.jsonl"
-        dispatch_times = self.root / "cosign-dispatch-times.txt"
-
-        bad_sig_l, bad_sig_b = signed_pair_bytes(
-            [D1],
-            issued_at=now - 100,
-            identity="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/other.yml@refs/heads/main",
-        )
-        expected = hashlib.sha256(bad_sig_l).hexdigest()
-        for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
-            self.serve_pair(host, bad_sig_l, bad_sig_b)
-
-        res = self.run_step(
-            "confirm",
-            expected,
-            extra_env={
-                "VIRTUAL_CLOCK_FILE": str(vclock),
-                "VIRTUAL_CLOCK_BACKWARD_FILE": str(backward_file),
-                "CURL_LATENCY_SECONDS": "5",
-                "COSIGN_LATENCY_SECONDS": "15",
-                "COSIGN_EVENT_LOG": str(cosign_events),
-                "GH_DISPATCH_TIME_LOG": str(dispatch_times),
-            },
-            timeout=60,
-        )
-        self.assertNotEqual(res.returncode, 0)
-        self.assertFalse(backward_file.exists(), "backward clock jump was never exercised")
-        d_times = [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(d_times), 1)
-        self.assertGreaterEqual(d_times[0], now + 180)
-        self.assertLessEqual(d_times[0], now + 180 + 15)
-        final_t = int(vclock.read_text(encoding="utf-8").strip())
-        self.assertLessEqual(final_t, d_times[0] + 480 + 20)
-        # No cosign verification started after its phase end.
-        c_events = [json.loads(line) for line in cosign_events.read_text(encoding="utf-8").splitlines() if line.strip()]
-        self.assertTrue(c_events)
-        for e in c_events:
-            self.assertLess(e["t"], d_times[0] + 480, e)
+        # 2. Failure modes: each fails after exactly one dispatch and names the failing host.
+        cases = {
+            "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co"),
+            "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co"),
+            "pair fails verification": (expected, (bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com"),
+            "expired pair": (hashlib.sha256(expired_l).hexdigest(), (expired_l, expired_b), (expired_l, expired_b), "trust.trustedrouter.com"),
+            "bad log time": (hashlib.sha256(bad_log_l).hexdigest(), (bad_log_l, bad_log_b), (bad_log_l, bad_log_b), "trust.trustedrouter.com"),
+        }
+        for label, (exp_sha, h1, h2, expect_host) in cases.items():
+            with self.subTest(case=label):
+                self.gh_log.write_text("", encoding="utf-8")
+                self.curl_log.write_text("", encoding="utf-8")
+                self.serve_pair("trust.trustedrouter.com", *h1)
+                self.serve_pair("trust.quill.lorehex.co", *h2)
+                ok, err = run_confirm_subproc(exp_sha)
+                self.assertFalse(ok)
+                self.assertIn(expect_host, err)
+                gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
+                self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
 
 
 class HealthAndReportTests(StepHarness):

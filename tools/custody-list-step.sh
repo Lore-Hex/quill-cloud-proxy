@@ -13,20 +13,25 @@
 #                                the clock, sign, verify, check log time, and
 #                                push one commit to custody-list-gcp without
 #                                force.
-#   stage SITE_DIR BASE_URL      run stage-work in a private directory under
-#                                timeout -k 5 75, check the marker hashes after
-#                                the worker has exited, and only then copy and
-#                                rename both files into SITE_DIR/gcp/. Always
-#                                prints one line and exits 0 unless stopped by
-#                                a signal.
+#   stage SITE_DIR BASE_URL      remove any pre-existing custody destination
+#                                paths in SITE_DIR/gcp/ first, run stage-work
+#                                in a private directory under timeout -k 5 75,
+#                                copy the worker's two files to temporary names
+#                                beside the destinations, hash those copies
+#                                against the marker, and only then rename them
+#                                into place (removing the copies on mismatch).
+#                                Always prints one line and exits 0 unless
+#                                stopped by a signal.
 #   stage-work OUT_DIR BASE_URL  worker that evaluates custody-list-gcp and
 #                                BASE_URL without touching any site tree, writes
 #                                the winning pair into OUT_DIR, and writes the
 #                                SHA-256 marker as its last action.
-#   confirm SHA256               verify both trust hosts serve SHA256 by a
-#                                forward-only clock (180s phase 1, then
-#                                dispatch publish-trust-page.yml at most once,
-#                                then 480s phase 2).
+#   confirm SHA256               verify both trust hosts serve SHA256 via
+#                                write-custody-list.py confirm on Python's
+#                                monotonic clock (180s phase 1, then dispatch
+#                                publish-trust-page.yml at most once with a 30s
+#                                limit, then 480s phase 2 from when dispatch
+#                                returns).
 #   health                       verify custody-list-gcp (when present) is
 #                                valid, fresh, <= 16 digests, and served
 #                                byte-for-byte by both trust hosts.
@@ -41,6 +46,7 @@ BRANCH_NAME=custody-list-gcp
 BRANCH_REF="refs/heads/${BRANCH_NAME}"
 LIST_NAME=custody-accepted.json
 BUNDLE_NAME=custody-accepted.json.bundle
+STAGE_MARKER_NAME=stage-ready.json
 STAGE_D_PATH=trust-page/gcp/stage-d-accepted.json
 REPO_SLUG=Lore-Hex/quill-cloud-proxy
 OIDC_ISSUER=https://token.actions.githubusercontent.com
@@ -53,14 +59,6 @@ MAX_BUNDLE_BYTES=65536
 STAGE_WORK_TIMEOUT_SECONDS=75
 STAGE_WORK_GRACE_SECONDS=5
 STAGE_CMD_TIMEOUT_SECONDS=20
-CONFIRM_PHASE1_SECONDS=180
-CONFIRM_PHASE1_SLEEP_SECONDS=20
-CONFIRM_PHASE2_SECONDS=480
-CONFIRM_PHASE2_SLEEP_SECONDS=30
-CONFIRM_CURL_CONNECT_SECONDS=5
-CONFIRM_CURL_MAX_SECONDS=15
-CONFIRM_VERIFY_MAX_SECONDS=20
-CONFIRM_DISPATCH_MAX_SECONDS=30
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOL=(python3 "${SCRIPT_DIR}/write-custody-list.py")
@@ -71,8 +69,6 @@ STAGE_TMP_LIST=""
 STAGE_TMP_BUNDLE=""
 STAGE_DST_LIST=""
 STAGE_DST_BUNDLE=""
-MONO_CLOCK_LAST=0
-CLOCK_NOW=0
 
 note() {
   echo "custody list: $*"
@@ -148,20 +144,6 @@ output() {
 
 require_sha256() {
   [[ "$1" =~ ^[0-9a-f]{64}$ ]] || die "$2"
-}
-
-read_clock_now() {
-  local raw
-  raw="$(date +%s)" || raw="${MONO_CLOCK_LAST}"
-  if ! [[ "${raw}" =~ ^[0-9]+$ ]]; then
-    raw="${MONO_CLOCK_LAST}"
-  fi
-  if [ "${raw}" -lt "${MONO_CLOCK_LAST}" ]; then
-    CLOCK_NOW="${MONO_CLOCK_LAST}"
-  else
-    MONO_CLOCK_LAST="${raw}"
-    CLOCK_NOW="${raw}"
-  fi
 }
 
 run_cmd() {
@@ -462,8 +444,7 @@ stage_work() {
   fi
 
   WORK_DIR="$(temporary_directory)"
-  read_clock_now
-  now="${CLOCK_NOW}"
+  now="$(date -u +%s)"
   cache_key="${GITHUB_RUN_ID:-local}-$$"
 
   # Candidate 1: custody-list-gcp branch (one shallow fetch, read with git show).
@@ -550,17 +531,20 @@ stage_work() {
   "${TOOL[@]}" write-stage-marker --winner "${winner}" --issued-at "${win_issued}" "${out_dir}" >/dev/null
 }
 
-# Caller install step: verify the marker and hashes in OUT_DIR, and only if
-# both match, copy and rename both files into SITE_DIR/gcp/. When nothing
-# verifies, SITE_DIR is not touched at all.
+# Caller install step: copy the worker's two files to temporary names beside
+# the destinations under SITE_DIR/gcp/, hash those copies against the marker,
+# and only then rename them into place. On any mismatch, remove the copies.
 install_staged_pair() {
   local out_dir="${1:-}" site_dir="${2:-}"
   local marker_info winner win_issued win_sha reason=""
 
-  if ! marker_info="$("${TOOL[@]}" check-stage-marker "${out_dir}" 2>/dev/null)"; then
-    if [ -f "${out_dir}/stage-reason.txt" ] && [ ! -L "${out_dir}/stage-reason.txt" ]; then
-      reason="$(head -n 1 "${out_dir}/stage-reason.txt" 2>/dev/null || true)"
-    fi
+  if [ -f "${out_dir}/stage-reason.txt" ] && [ ! -L "${out_dir}/stage-reason.txt" ]; then
+    reason="$(head -n 1 "${out_dir}/stage-reason.txt" 2>/dev/null || true)"
+  fi
+
+  if [ ! -f "${out_dir}/${STAGE_MARKER_NAME}" ] || [ -L "${out_dir}/${STAGE_MARKER_NAME}" ] ||
+     ! file_size_ok "${out_dir}/${LIST_NAME}" "${MAX_LIST_BYTES}" ||
+     ! file_size_ok "${out_dir}/${BUNDLE_NAME}" "${MAX_BUNDLE_BYTES}"; then
     if [ -z "${reason}" ]; then
       reason="worker did not produce a verified pair"
     fi
@@ -568,7 +552,6 @@ install_staged_pair() {
     return 0
   fi
 
-  read -r winner win_issued win_sha <<< "${marker_info}"
   STAGE_DST_LIST="${site_dir}/gcp/${LIST_NAME}"
   STAGE_DST_BUNDLE="${site_dir}/gcp/${BUNDLE_NAME}"
 
@@ -588,6 +571,21 @@ install_staged_pair() {
     return 0
   fi
 
+  if ! marker_info="$("${TOOL[@]}" check-stage-marker \
+       --list-file "${STAGE_TMP_LIST}" \
+       --bundle-file "${STAGE_TMP_BUNDLE}" \
+       "${out_dir}" 2>/dev/null)"; then
+    rm -f "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" 2>/dev/null || true
+    STAGE_TMP_LIST=""
+    STAGE_TMP_BUNDLE=""
+    if [ -z "${reason}" ]; then
+      reason="staged copies did not match marker"
+    fi
+    note "stage: nothing staged (${reason})"
+    return 0
+  fi
+
+  read -r winner win_issued win_sha <<< "${marker_info}"
   STAGING_IN_PROGRESS=1
   if ! mv -f "${STAGE_TMP_LIST}" "${STAGE_DST_LIST}" 2>/dev/null ||
      ! mv -f "${STAGE_TMP_BUNDLE}" "${STAGE_DST_BUNDLE}" 2>/dev/null; then
@@ -612,6 +610,13 @@ stage_with_limits() {
   local work_grace="${4:-${STAGE_WORK_GRACE_SECONDS}}"
   local cmd_timeout="${5:-${STAGE_CMD_TIMEOUT_SECONDS}}"
   local out_dir
+
+  # First action, outside the worker: remove any pre-existing custody destination
+  # paths from the site tree so unchecked files from main can never be published,
+  # even if timeout or another tool is missing or the worker fails in any way.
+  if [ -n "${site_dir}" ] && [ -d "${site_dir}" ]; then
+    rm -rf "${site_dir}/gcp/${LIST_NAME}" "${site_dir}/gcp/${BUNDLE_NAME}" 2>/dev/null || true
+  fi
 
   if ! [[ "${work_timeout}" =~ ^[1-9][0-9]*$ ]] || [ "${work_timeout}" -gt "${STAGE_WORK_TIMEOUT_SECONDS}" ]; then
     work_timeout="${STAGE_WORK_TIMEOUT_SECONDS}"
@@ -643,162 +648,14 @@ stage_with_limits() {
   install_staged_pair "${out_dir}" "${site_dir}"
 }
 
-# One look across both trust hosts for confirm, bounded by PHASE_END.
-# Sets CONFIRM_FAILURES.
-confirm_look() {
-  local expected="$1" tag="$2" phase_end="$3"
-  local remaining req_limit conn_limit host index=0 host_dir list_file bundle_file actual_sha
-  local cache_key="${GITHUB_RUN_ID:-local}-$$"
-  CONFIRM_FAILURES=""
-  for host in "${TRUST_HOSTS[@]}"; do
-    index=$((index + 1))
-    host_dir="${WORK_DIR}/confirm-${tag}-${index}"
-    list_file="${host_dir}/${LIST_NAME}"
-    bundle_file="${host_dir}/${BUNDLE_NAME}"
-    mkdir -p "${host_dir}"
-
-    read_clock_now
-    remaining=$((phase_end - CLOCK_NOW))
-    if [ "${remaining}" -le 0 ]; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: phase time limit reached"$'\n'
-      break
-    fi
-    req_limit="${CONFIRM_CURL_MAX_SECONDS}"
-    if [ "${remaining}" -lt "${req_limit}" ]; then
-      req_limit="${remaining}"
-    fi
-    conn_limit="${CONFIRM_CURL_CONNECT_SECONDS}"
-    if [ "${req_limit}" -lt "${conn_limit}" ]; then
-      conn_limit="${req_limit}"
-    fi
-    if ! run_cmd "${req_limit}" curl -fsS --connect-timeout "${conn_limit}" --max-time "${req_limit}" --max-filesize "${MAX_LIST_BYTES}" \
-         -o "${list_file}" "${host}/gcp/${LIST_NAME}?nocache=${cache_key}-${tag}-list" >/dev/null 2>&1; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: failed to fetch /gcp/${LIST_NAME}"$'\n'
-      continue
-    fi
-
-    read_clock_now
-    remaining=$((phase_end - CLOCK_NOW))
-    if [ "${remaining}" -le 0 ]; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: phase time limit reached"$'\n'
-      break
-    fi
-    req_limit="${CONFIRM_CURL_MAX_SECONDS}"
-    if [ "${remaining}" -lt "${req_limit}" ]; then
-      req_limit="${remaining}"
-    fi
-    conn_limit="${CONFIRM_CURL_CONNECT_SECONDS}"
-    if [ "${req_limit}" -lt "${conn_limit}" ]; then
-      conn_limit="${req_limit}"
-    fi
-    if ! run_cmd "${req_limit}" curl -fsS --connect-timeout "${conn_limit}" --max-time "${req_limit}" --max-filesize "${MAX_BUNDLE_BYTES}" \
-         -o "${bundle_file}" "${host}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-${tag}-bundle" >/dev/null 2>&1; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: failed to fetch /gcp/${BUNDLE_NAME}"$'\n'
-      continue
-    fi
-
-    if ! file_size_ok "${list_file}" "${MAX_LIST_BYTES}" || ! file_size_ok "${bundle_file}" "${MAX_BUNDLE_BYTES}"; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served file size outside limits"$'\n'
-      continue
-    fi
-    actual_sha="$(sha256_file "${list_file}")"
-    if [ "${actual_sha}" != "${expected}" ]; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served list sha256 ${actual_sha} does not match expected ${expected}"$'\n'
-      continue
-    fi
-
-    read_clock_now
-    remaining=$((phase_end - CLOCK_NOW))
-    if [ "${remaining}" -le 0 ]; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: phase time limit reached"$'\n'
-      break
-    fi
-    req_limit="${CONFIRM_VERIFY_MAX_SECONDS}"
-    if [ "${remaining}" -lt "${req_limit}" ]; then
-      req_limit="${remaining}"
-    fi
-    if ! verify_candidate_pair "${list_file}" "${bundle_file}" "${host_dir}/cert.der" "${req_limit}" "${CLOCK_NOW}" >/dev/null; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served pair failed signature, schema, log-time or expiry verification"$'\n'
-      continue
-    fi
-  done
-  [ -z "${CONFIRM_FAILURES}" ]
-}
-
 confirm() {
   local expected="${1:-}"
-  local phase1_start phase1_end phase2_start phase2_end
-  local look remaining sleep_for
   require_sha256 "${expected}" "confirm needs the 64-hex SHA-256 of the expected custody list"
   command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
   command -v openssl >/dev/null 2>&1 || die "openssl is not installed"
   command -v curl >/dev/null 2>&1 || die "curl is not installed"
   command -v gh >/dev/null 2>&1 || die "gh is not installed"
-
-  WORK_DIR="$(temporary_directory)"
-  CONFIRM_FAILURES=""
-
-  # Phase 1: ends CONFIRM_PHASE1_SECONDS (180s) after confirm starts.
-  read_clock_now
-  phase1_start="${CLOCK_NOW}"
-  phase1_end=$((phase1_start + CONFIRM_PHASE1_SECONDS))
-  look=0
-  while true; do
-    read_clock_now
-    if [ "${CLOCK_NOW}" -ge "${phase1_end}" ]; then
-      break
-    fi
-    look=$((look + 1))
-    if confirm_look "${expected}" "p1-${look}" "${phase1_end}"; then
-      note "confirmed ${expected} on both trust hosts (phase 1 look ${look})"
-      return 0
-    fi
-    read_clock_now
-    remaining=$((phase1_end - CLOCK_NOW))
-    if [ "${remaining}" -le 0 ]; then
-      break
-    fi
-    sleep_for="${CONFIRM_PHASE1_SLEEP_SECONDS}"
-    if [ "${remaining}" -lt "${sleep_for}" ]; then
-      sleep_for="${remaining}"
-    fi
-    sleep "${sleep_for}"
-  done
-
-  # Start the trust page publisher at most once, as soon as phase 1 ends.
-  note "expected list ${expected} not yet served on both hosts after phase 1; starting publish-trust-page.yml"
-  run_cmd "${CONFIRM_DISPATCH_MAX_SECONDS}" gh workflow run publish-trust-page.yml --ref main ||
-    die "could not start publish-trust-page.yml"
-
-  # Phase 2: ends CONFIRM_PHASE2_SECONDS (480s) after the publisher was started.
-  read_clock_now
-  phase2_start="${CLOCK_NOW}"
-  phase2_end=$((phase2_start + CONFIRM_PHASE2_SECONDS))
-  look=0
-  while true; do
-    read_clock_now
-    if [ "${CLOCK_NOW}" -ge "${phase2_end}" ]; then
-      break
-    fi
-    look=$((look + 1))
-    if confirm_look "${expected}" "p2-${look}" "${phase2_end}"; then
-      note "confirmed ${expected} on both trust hosts (phase 2 look ${look})"
-      return 0
-    fi
-    read_clock_now
-    remaining=$((phase2_end - CLOCK_NOW))
-    if [ "${remaining}" -le 0 ]; then
-      break
-    fi
-    sleep_for="${CONFIRM_PHASE2_SLEEP_SECONDS}"
-    if [ "${remaining}" -lt "${sleep_for}" ]; then
-      sleep_for="${remaining}"
-    fi
-    sleep "${sleep_for}"
-  done
-
-  printf '%s' "${CONFIRM_FAILURES}" >&2
-  die "expected custody list ${expected} was not confirmed on both trust hosts"
+  "${TOOL[@]}" confirm --run-id "${GITHUB_RUN_ID:-local}" "${expected}"
 }
 
 health() {

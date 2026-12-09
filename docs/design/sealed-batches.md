@@ -183,7 +183,10 @@ with issuer `https://token.actions.githubusercontent.com`. Nothing else is
 ever signed under that identity. The list and its signature live on a
 dedicated branch of this repository, `custody-list-gcp`, whose tree holds
 exactly two regular files: `custody-accepted.json` and
-`custody-accepted.json.bundle`. `main` never holds a custody file. The
+`custody-accepted.json.bundle`. `main` is not meant to hold a custody file,
+and the trust page publisher's staging caller removes both custody destination
+paths from `trust-page/gcp/` as its first action before running the worker, so
+unchecked custody files from `main` are never published. The
 workflow triggers on pushes to `main` touching
 `trust-page/gcp/stage-d-accepted.json`, once a day on a schedule, and on
 manual dispatch without inputs. It uses its own concurrency group
@@ -238,7 +241,11 @@ calling the GitHub API. Otherwise, it checks the release build record:
    whose `sha` equals `head_sha`, and whose `ref` is `refs/heads/main`.
    (That full-ref check excludes a tag named `main`; the tag-collision
    test is built from GitHub's documented `referenced_workflows` field
-   rather than captured from a real run.) Status and conclusion are not
+   rather than captured from a real run. This full-ref proof rests on GitHub
+   recording, for the qualification workflow that the release calls from its
+   own repository, the ref the release itself ran on; a release workflow of an
+   old commit that called it differently would not be covered by this
+   reasoning.) Status and conclusion are not
    checked, because the list is needed while a release is still running.
 3. Read that run's artifacts (one page of 100), requiring `total_count` to
    be an integer equal to the number of artifacts returned so the listing
@@ -255,10 +262,13 @@ calling the GitHub API. Otherwise, it checks the release build record:
 
 If all of this holds, a `transitional` policy yields `P`'s digests plus `D`
 (or `D` alone when there is no `P`), and a `final` policy yields `D` alone.
-If any check or API call (after three tries five seconds apart) fails: with
-a `P`, the workflow re-issues `P`'s digests unchanged and marks the run
-degraded so the list stays alive without naming anything new; without a `P`,
-it stops and signs nothing.
+When a `transitional` transition would exceed 64 digests (64 accepted digests
+plus a new one), or when any check or API call (after three tries five seconds
+apart) fails: with a `P`, the workflow re-issues `P`'s digests unchanged and
+marks the run degraded so the list stays alive without naming anything new;
+without a `P`, it stops and signs nothing. Any diagnostic reason written into
+the decision plan is bounded to at most 200 printable ASCII characters, so an
+unusable policy cannot expand past the plan's 32 KiB limit.
 
 Before signing, the workflow compares its clock with an outside clock,
 checks that the set holds 1 to 64 digests and that `issued_at` is strictly
@@ -266,7 +276,11 @@ later than `P.issued_at`, sets `expires_at` to exactly 14 days later, signs
 in a private temporary directory, verifies the new pair under its own
 identity (including bundle form and the 5-minute log-time rule), and
 pushes one non-forced commit on top of `custody-list-gcp` (failing without
-retrying if the push is refused).
+retrying if the push is refused). Renewal can still be stopped by an
+unreadable or invalid accepted list `P`, an unreadable `main`, the outside
+clock check, the signing service, a refused push, or the job's time limit;
+once a verified `P` exists, a commit of data alone on `main` can no longer
+stop renewal.
 
 **Trust boundary.** The build record rests on the workflow code of the
 commit that ran (also for old runs) and on GitHub's storage of a run's
@@ -303,66 +317,102 @@ runs in a private directory created by its caller, compares two
 candidates — a shallow fetch of `custody-list-gcp` (read with `git show`,
 nothing checked out) and the pair currently served by that host — and
 counts a candidate only if it is a verified pair and has not expired by
-the runner's clock. Every outside command inside the worker runs in its
-own process group with a wall-clock limit (TERM, then forced stop with
-signal 9 after 2 seconds, waited for) and file-backed output rather than
-pipes. Of the candidates that count, the worker writes the one with the
-greater `issued_at` (the branch's on a tie) into the caller's private
-directory and, as its very last action, writes a marker file holding the
-SHA-256 of both files.
+the runner's clock. Inside the worker, the shallow `git fetch`, the two
+`curl` downloads, and the two verification programs (`openssl` and `cosign`)
+each run through a bounded runner in their own process group with a
+time limit and file-backed output rather than pipes; local file work
+(directory setup, `git` plumbing, hashing, copying, marker writing and
+cleanup) does not. On every return (normal exit with any status, timeout, or
+handled signal), the bounded runner stops whatever remains of the child's
+process group (TERM, then forced stop with signal 9 after 2 seconds) and
+waits up to 2 seconds for the group to disappear. These limits end commands
+that stay in their process group while the supervising process lives; a
+program that leaves its group, or a supervisor that is itself ended from
+outside, is not covered. The tools involved (`git`, `curl`, `openssl`,
+`cosign`, `gh`, `aws`) are trusted programs and the limits exist to bound a
+hang, not to hold untrusted code. Of the candidates that count, the worker
+writes the one with the greater `issued_at` (the branch's on a tie) into
+the caller's private directory and, as its very last action, writes a marker
+file holding the SHA-256 of both files.
 
-Each publisher runs the worker as `timeout -k 5 75` (TERM at 75 seconds,
-forced stop with signal 9 at 80 seconds to the whole process group) and
-ignores its exit status. Only after the worker is gone does the caller
-read the marker and hash both files in the private directory again; if
-either does not match, it uses nothing.
+Each publisher runs the worker under `timeout -k 5 75` (TERM at 75 seconds,
+forced stop with signal 9 at 80 seconds), which normally ends the worker
+within 80 seconds, and ignores its exit status.
 
 - **Trust page publisher** (`.github/workflows/publish-trust-page.yml`):
   runs one step (`bash tools/custody-list-step.sh stage trust-page
   https://trust.trustedrouter.com`) after its existing copy and signature
   checks have passed (those checks never see custody files) and before
   `actions/configure-pages`, with `continue-on-error: true` and
-  `timeout-minutes: 2`. When the marker checks out, the caller copies
-  both files beside their destinations under `trust-page/gcp/` and
-  renames them into place; otherwise `trust-page/` is left untouched. The
-  Pages deployment publishes the whole tree at once, so the two files are
-  replaced together. This step can hold the publisher for at most 80
-  seconds plus the local copy.
+  `timeout-minutes: 2`. As its first action, outside the worker, the caller
+  removes both custody destination paths from `trust-page/gcp/` (this also
+  happens when `timeout` or another tool is missing or the worker fails in
+  any way). After the worker exits, the caller copies the worker's two files
+  to temporary names beside their destinations under `trust-page/gcp/`,
+  hashes those copies against the marker, and only then renames them into
+  place; on any mismatch it removes the copies and leaves both destination
+  paths absent. Custody normally costs at most 80 seconds of waiting plus
+  local file work; the step's two-minute limit (`timeout-minutes: 2`) is the
+  outer bound, enforced by the runner. For a completed install, Pages
+  deploys the whole tree at once, so no reader sees one file without the
+  other. A handled signal between the two renames triggers cleanup that
+  removes both destinations and temporary files; an untrappable forced stop
+  (signal 9) during those two renames skips cleanup and, because the step
+  carries `continue-on-error: true`, the upload step still runs and could
+  publish a lone file (which verifiers refuse).
 - **Mirror publisher** (`tools/publish-trust-s3.sh`): custody files never
   enter the tree that is synced. The mandatory `aws s3 sync` passes
   `--exclude "gcp/custody-accepted.json"` and `--exclude
   "gcp/custody-accepted.json.bundle"` (so it neither uploads nor deletes
   them) and is otherwise unchanged, including its failure stopping the
-  script. All custody work runs after the sync has succeeded, so
-  mandatory publication is not delayed at all. After running the worker
-  into a private directory (at most 80 seconds) and checking the marker,
-  the script uploads the bundle first and the list second, each via
-  `timeout -k 5 60 aws s3 cp` with the sync's cache header, printing and
-  ignoring any failure (at most 80 + 65 + 65 seconds longer afterwards).
-  With no verified pair, nothing is uploaded and nothing is deleted: the
-  mirror keeps the pair it has. The two files on the mirror are not
-  replaced together; a reader of the mirror can see a new bundle beside
-  the old list for a moment, and a verifier refuses such a pair.
+  script. All custody work runs after the sync has succeeded, so the
+  mandatory upload is not delayed at all; afterwards the mirror's run can
+  be longer by the three configured waits (80, 65 and 65 seconds) plus local
+  file work, and its later steps wait for that. After running the worker
+  into a private directory (`timeout -k 5 75`) and checking the marker, the
+  script uploads the bundle first via `timeout -k 5 60 aws s3 cp` with the
+  sync's cache header; if the bundle upload fails, it does not attempt the
+  list upload (so that failure never creates a new list beside the old
+  bundle). If the bundle upload succeeds, it uploads the list via
+  `timeout -k 5 60 aws s3 cp`, printing and ignoring any failure. With no
+  verified pair, nothing is uploaded and nothing is deleted: the mirror
+  keeps the pair it has. The two files on the mirror are not replaced
+  together: after a failed list upload the mirror holds the new bundle
+  beside the old list, and it stays so until a later publication succeeds; a
+  verifier refuses such a pair, so the mirror then serves no usable list
+  while the trust page still does.
 
-After `issue` pushes, the `confirm` job (16-minute job timeout) checks
-both trust hosts (`https://trust.trustedrouter.com` and
-`https://trust.quill.lorehex.co`) by a forward-only clock. Phase one ends
-180 seconds after `confirm` starts; if both hosts do not serve the
-expected verified, unexpired pair by then, `confirm` starts
-`publish-trust-page.yml` on `main` once (the S3 mirror follows it), and
-phase two ends 480 seconds after the publisher was started. Each request
-and verification in a look gets a limit equal to the smaller of its own
-limit and the remaining time in the phase (at least one second), no look
-starts after a phase ends, and pauses between looks (20 seconds in phase
-one, 30 seconds in phase two) never run past the phase's end. Before each
-`issue` run, a `health` check verifies that the branch's pair (when the
-branch exists) is a verified pair, is unexpired, at most 3 days old,
-names at most 16 digests, and matches both trust hosts byte-for-byte.
-When `issue` or `confirm` does not succeed, or `degraded` or `unhealthy`
-is true, a `report` job comments on (or creates, with no label) one open
-issue titled `Custody list (gcp) needs attention` with the run link and
-sanitized one-line reasons, and fails the run; keeping a single open
-issue is by convention and best effort.
+After `issue` pushes, the `confirm` job (`timeout-minutes: 16`, which is the
+outer bound enforced by the runner) checks both trust hosts
+(`https://trust.trustedrouter.com` and `https://trust.quill.lorehex.co`)
+inside `tools/write-custody-list.py confirm` using Python's monotonic clock
+(`time.monotonic()`), which cannot be set; Unix time is used only where a
+list's expiry is checked. Phase one lasts 180 seconds from the start of
+`confirm`. Before each child command in a look (each download, then
+`openssl`, then `cosign`), `confirm` computes the time remaining to the
+phase's end, gives the child the smaller of its own limit (15 seconds for
+downloads, 20 seconds for verification programs) and that remainder minus
+the 4 seconds ending it can take, and does not start a child with less than
+one second left. A look counts as good only if it completed before the
+phase's end. When phase one ends without a good look, `confirm` starts
+`publish-trust-page.yml` on `main` exactly once (its command has a
+30-second limit; a failure of that command fails `confirm`; never a second
+start). Phase two lasts 480 seconds from the moment the command that starts
+the publisher has returned (not from the moment a publisher job begins to
+run), and fails `confirm` if it ends without a good look. Pauses between
+looks (20 seconds in phase one, 30 seconds in phase two) never run past the
+phase's end. The worst-case end of `confirm` is 180 seconds, plus at most
+one child's limit (20 seconds) and its ending (4 seconds), plus 30 seconds
+for starting the publisher, plus 480 seconds, plus at most one child's limit
+(20 seconds) and its ending (4 seconds), plus local work (within the
+16-minute job limit enforced by the runner). Before each `issue` run, a
+`health` check verifies that the branch's pair (when the branch exists) is a
+verified pair, is unexpired, at most 3 days old, names at most 16 digests,
+and matches both trust hosts byte-for-byte. When `issue` or `confirm` does
+not succeed, or `degraded` or `unhealthy` is true, a `report` job comments
+on (or creates, with no label) one open issue titled `Custody list (gcp)
+needs attention` with the run link and sanitized one-line reasons, and fails
+the run; keeping a single open issue is by convention and best effort.
 
 **What can still touch a release.**
 
@@ -370,15 +420,18 @@ issue is by convention and best effort.
   run, wait for or read anything of the custody list. `main` gets no custody
   commits.
 - The trust page publisher gains one optional step whose failure is
-  ignored and whose real bound is at most 80 seconds plus the local copy.
-- The mirror publisher's mandatory publication is not delayed at all, and
-  its run can last at most 80 + 65 + 65 seconds longer afterwards.
-- When nothing else has published a new list within three minutes, the
-  custody workflow starts one extra run of the trust page publisher. That
-  run takes the publisher's concurrency group like any run, can replace a
-  waiting run of that publisher (the run that remains publishes `main`'s
-  current content), and costs a full ordinary publication (whose
-  completion triggers the mirror publisher as usual).
+  ignored; custody normally costs at most 80 seconds of waiting plus local
+  file work, and the step's two-minute limit is the outer bound enforced by
+  the runner.
+- The mirror publisher's mandatory upload is not delayed at all; afterwards
+  its run can be longer by the three waits (80, 65 and 65 seconds) plus
+  local file work, and its later steps wait for that.
+- When phase one (180 seconds from the start of `confirm`) ends without a
+  good look, the custody workflow starts one extra run of the trust page
+  publisher. That run takes the publisher's concurrency group like any run,
+  can replace a waiting run of that publisher (the run that remains
+  publishes `main`'s current content), and costs a full ordinary publication
+  (whose completion triggers the mirror publisher as usual).
 - Custody jobs use hosted runners like every other job of the repository,
   sharing runner capacity.
 - The custody test suites run in a dedicated 10-minute step inside the CI

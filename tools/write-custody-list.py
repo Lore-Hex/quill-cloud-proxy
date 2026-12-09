@@ -39,6 +39,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -61,6 +62,7 @@ SIGNER_IDENTITY = (
     ".github/workflows/custody-list-gcp.yml@refs/heads/main"
 )
 OIDC_ISSUER = "https://token.actions.githubusercontent.com"
+TRUST_HOSTS = ("https://trust.trustedrouter.com", "https://trust.quill.lorehex.co")
 # In the order they are written.
 LIST_KEYS = ("schema", "plane", "issued_at", "expires_at", "image_digests")
 RECORD_KEYS = ("digest", "plane", "source")
@@ -87,6 +89,7 @@ MAX_BUNDLE_BYTES = 64 * 1024
 MAX_STAGE_MARKER_BYTES = 1024
 MAX_ARTIFACT_ZIP_BYTES = 16 * 1024
 MAX_RECORD_JSON_BYTES = 1024
+MAX_PLAN_REASON_CHARS = 200
 MAX_API_JSON_BYTES = 16 * 1024 * 1024
 MAX_RUN_PAGES = 3
 RUNS_PER_PAGE = 100
@@ -94,6 +97,16 @@ ARTIFACTS_PER_PAGE = 100
 API_RETRIES = 3
 API_RETRY_SLEEP_SECONDS = 5
 STOP_GRACE_SECONDS = 2.0
+STOP_SETTLE_SECONDS = 2.0
+STOP_OVERHEAD_SECONDS = STOP_GRACE_SECONDS + STOP_SETTLE_SECONDS
+CONFIRM_PHASE1_SECONDS = 180.0
+CONFIRM_PHASE1_SLEEP_SECONDS = 20.0
+CONFIRM_PHASE2_SECONDS = 480.0
+CONFIRM_PHASE2_SLEEP_SECONDS = 30.0
+CONFIRM_CURL_CONNECT_SECONDS = 5
+CONFIRM_CURL_MAX_SECONDS = 15.0
+CONFIRM_VERIFY_MAX_SECONDS = 20.0
+CONFIRM_DISPATCH_MAX_SECONDS = 30.0
 BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 # A list may not claim an issue time further ahead of its signature's log time.
 MAX_ISSUE_LEAD_SECONDS = 300
@@ -561,6 +574,14 @@ def resolve_build_digest(
     return digest
 
 
+def sanitize_plan_reason(reason: str) -> str:
+    """Keep a plan diagnostic within MAX_PLAN_REASON_CHARS printable ASCII characters."""
+    cleaned = "".join(ch if 0x20 <= ord(ch) <= 0x7E else "?" for ch in reason)
+    if len(cleaned) > MAX_PLAN_REASON_CHARS:
+        return cleaned[:MAX_PLAN_REASON_CHARS]
+    return cleaned
+
+
 def decide_next_digests(
     policy: object,
     prior: dict[str, Any] | None,
@@ -573,8 +594,9 @@ def decide_next_digests(
     """Execute Section 3 (Steps A and B). Returns (digests, degraded, reason).
 
     When Step A says no change is asked for, none of the callbacks are called.
-    When Stage D policy is invalid or Step B fails:
-      - with a prior list P: returns (P's digests, True, reason);
+    When Stage D policy is invalid, Step B fails, or a transitional addition
+    would exceed MAX_DIGESTS:
+      - with a prior list P: returns (P's digests, True, bounded ASCII reason);
       - without a prior list P: raises ValueError (sign nothing).
     """
     if prior is not None:
@@ -583,11 +605,19 @@ def decide_next_digests(
         valid_policy = load_stage_d_validator()(policy)
     except (ValueError, TypeError) as exc:
         if prior is not None:
-            return list(prior["image_digests"]), True, f"Stage D policy invalid: {exc}"
+            return (
+                list(prior["image_digests"]),
+                True,
+                sanitize_plan_reason(f"Stage D policy invalid: {exc}"),
+            )
         raise ValueError(f"cannot issue first custody list: Stage D policy invalid: {exc}") from exc
     if not needs_build_record(valid_policy, prior):
         assert prior is not None
-        return list(prior["image_digests"]), False, "no change asked for; re-issuing prior digests"
+        return (
+            list(prior["image_digests"]),
+            False,
+            sanitize_plan_reason("no change asked for; re-issuing prior digests"),
+        )
     try:
         digest = resolve_build_digest(
             policy=valid_policy,
@@ -598,14 +628,32 @@ def decide_next_digests(
         )
     except (ValueError, OSError, RuntimeError) as exc:
         if prior is not None:
-            return list(prior["image_digests"]), True, f"build record check failed: {exc}"
+            return (
+                list(prior["image_digests"]),
+                True,
+                sanitize_plan_reason(f"build record check failed: {exc}"),
+            )
         raise ValueError(f"cannot issue first custody list: {exc}") from exc
     if valid_policy["kind"] == "transitional":
         new_set = {digest}
         if prior is not None:
             new_set.update(prior["image_digests"])
-        return sorted(new_set), False, f"transitional release verified digest {digest}"
-    return [digest], False, f"final release verified digest {digest}"
+        if len(new_set) > MAX_DIGESTS:
+            assert prior is not None
+            return (
+                list(prior["image_digests"]),
+                True,
+                sanitize_plan_reason(
+                    f"transitional release would exceed {MAX_DIGESTS} digests; "
+                    "re-issuing prior digests unchanged"
+                ),
+            )
+        return (
+            sorted(new_set),
+            False,
+            sanitize_plan_reason(f"transitional release verified digest {digest}"),
+        )
+    return [digest], False, sanitize_plan_reason(f"final release verified digest {digest}")
 
 
 def decide_from_stage_d_file(
@@ -628,19 +676,27 @@ def decide_from_stage_d_file(
         prior = validate_list(prior)
     if stage_d_error:
         if prior is not None:
-            return list(prior["image_digests"]), True, f"Stage D policy unusable: {stage_d_error}"
+            return (
+                list(prior["image_digests"]),
+                True,
+                sanitize_plan_reason(f"Stage D policy unusable: {stage_d_error}"),
+            )
         raise ValueError(
             f"cannot issue first custody list: Stage D policy unusable: {stage_d_error}"
         )
     if stage_d_path is None:
         if prior is not None:
-            return list(prior["image_digests"]), True, "Stage D policy missing"
+            return list(prior["image_digests"]), True, sanitize_plan_reason("Stage D policy missing")
         raise ValueError("cannot issue first custody list: Stage D policy missing")
     try:
         policy = read_stage_d_policy(stage_d_path)
     except (ValueError, OSError) as exc:
         if prior is not None:
-            return list(prior["image_digests"]), True, f"Stage D policy unusable: {exc}"
+            return (
+                list(prior["image_digests"]),
+                True,
+                sanitize_plan_reason(f"Stage D policy unusable: {exc}"),
+            )
         raise ValueError(
             f"cannot issue first custody list: Stage D policy unusable: {exc}"
         ) from exc
@@ -851,8 +907,13 @@ def write_stage_marker(out_dir: Path, *, winner: str, issued_at: int) -> dict[st
     return marker
 
 
-def check_stage_marker(out_dir: Path) -> dict[str, Any]:
-    """Verify the staging marker and re-hash both files in `out_dir`."""
+def check_stage_marker(
+    out_dir: Path,
+    *,
+    list_path: Path | None = None,
+    bundle_path: Path | None = None,
+) -> dict[str, Any]:
+    """Verify the staging marker in `out_dir` and re-hash both files."""
     marker_raw = _read_limited(
         out_dir / STAGE_MARKER_NAME, MAX_STAGE_MARKER_BYTES, "stage marker"
     )
@@ -875,8 +936,10 @@ def check_stage_marker(out_dir: Path) -> dict[str, Any]:
         raise ValueError("stage marker winner is invalid")
     if not _is_time(issued_at):
         raise ValueError("stage marker issued_at is invalid")
-    list_raw = _read_limited(out_dir / STAGE_LIST_NAME, MAX_LIST_BYTES, "staged custody list")
-    bundle_raw = _read_limited(out_dir / STAGE_BUNDLE_NAME, MAX_BUNDLE_BYTES, "staged custody bundle")
+    target_list = out_dir / STAGE_LIST_NAME if list_path is None else list_path
+    target_bundle = out_dir / STAGE_BUNDLE_NAME if bundle_path is None else bundle_path
+    list_raw = _read_limited(target_list, MAX_LIST_BYTES, "staged custody list")
+    bundle_raw = _read_limited(target_bundle, MAX_BUNDLE_BYTES, "staged custody bundle")
     if not list_raw or not bundle_raw:
         raise ValueError("staged custody files must be non-empty")
     if hashlib.sha256(list_raw).hexdigest() != list_sha:
@@ -909,8 +972,11 @@ def _stop_process_group(
     pgid: int,
     *,
     grace: float = STOP_GRACE_SECONDS,
+    settle: float = STOP_SETTLE_SECONDS,
 ) -> None:
-    """Stop every process in `pgid` (TERM, then signal 9 after `grace`) and reap `proc`."""
+    """Stop every remaining process in `pgid` (TERM, then signal 9 after `grace`) and reap `proc`."""
+    if proc.poll() is not None and not _group_alive(pgid):
+        return
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
@@ -935,17 +1001,21 @@ def _stop_process_group(
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    while proc.poll() is None:
-        try:
-            proc.wait(timeout=0.1)
-        except subprocess.TimeoutExpired:
+    settle_deadline = time.monotonic() + settle
+    while time.monotonic() < settle_deadline:
+        rem = settle_deadline - time.monotonic()
+        if proc.poll() is None:
             try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    settle_deadline = time.monotonic() + 2.0
-    while _group_alive(pgid) and time.monotonic() < settle_deadline:
-        time.sleep(0.02)
+                proc.wait(timeout=min(0.05, max(0.0, rem)))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        elif not _group_alive(pgid):
+            return
+        else:
+            time.sleep(min(0.02, max(0.0, rem)))
 
 
 def _copy_file_snapshot(path: Path, dst: Any) -> None:
@@ -990,29 +1060,32 @@ def _gh_api_bytes(
                         start_new_session=True,
                     )
                     pgid = proc.pid
-                    deadline = time.monotonic() + cmd_timeout
-                    oversized = False
-                    timed_out = False
-                    while proc.poll() is None:
-                        if os.fstat(out_f.fileno()).st_size > max_bytes:
-                            oversized = True
-                            break
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            timed_out = True
-                            break
-                        try:
-                            proc.wait(timeout=min(0.05, remaining))
-                        except subprocess.TimeoutExpired:
-                            continue
-                    if oversized or timed_out:
+                    try:
+                        deadline = time.monotonic() + cmd_timeout
+                        oversized = False
+                        timed_out = False
+                        while proc.poll() is None:
+                            if os.fstat(out_f.fileno()).st_size > max_bytes:
+                                oversized = True
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                timed_out = True
+                                break
+                            try:
+                                proc.wait(timeout=min(0.05, remaining))
+                            except subprocess.TimeoutExpired:
+                                continue
+                        if oversized or timed_out:
+                            _stop_process_group(proc, pgid)
+                            if oversized:
+                                raise ValueError(
+                                    f"gh api {endpoint} returned more than {max_bytes} bytes"
+                                )
+                            raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
+                        returncode = proc.wait()
+                    finally:
                         _stop_process_group(proc, pgid)
-                        if oversized:
-                            raise ValueError(
-                                f"gh api {endpoint} returned more than {max_bytes} bytes"
-                            )
-                        raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
-                    returncode = proc.wait()
                     if os.fstat(out_f.fileno()).st_size > max_bytes:
                         raise ValueError(
                             f"gh api {endpoint} returned more than {max_bytes} bytes"
@@ -1054,7 +1127,16 @@ def _run_bounded(
     *,
     suppress_output: bool = False,
 ) -> int:
-    """Run `command` in its own process group with file-backed output and hard cleanup."""
+    """Run `command` in its own process group with file-backed output and group cleanup.
+
+    Stops any remaining members of the child's process group on every return
+    (normal exit with any status, timeout, or handled signal) and waits for the
+    group to disappear. These limits end commands that stay in their process
+    group while this supervising process lives; a program that leaves its group,
+    or a supervisor ended from outside, is not covered. The tools involved
+    (`git`, `curl`, `openssl`, `cosign`, `gh`, `aws`) are trusted programs and
+    the limits exist to bound a hang, not to contain untrusted code.
+    """
     if not command:
         raise ValueError("run-bounded requires a command")
 
@@ -1101,6 +1183,11 @@ def _run_bounded(
                 if proc is not None and pgid is not None:
                     _stop_process_group(proc, pgid)
                 return 128 + exc.signum
+            finally:
+                if proc is not None and pgid is not None:
+                    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                        signal.signal(sig, signal.SIG_IGN)
+                    _stop_process_group(proc, pgid)
             if not suppress_output:
                 _copy_file_snapshot(out_path, sys.stdout.buffer)
                 _copy_file_snapshot(err_path, sys.stderr.buffer)
@@ -1109,6 +1196,253 @@ def _run_bounded(
         signal.signal(signal.SIGTERM, old_term)
         signal.signal(signal.SIGINT, old_int)
         signal.signal(signal.SIGHUP, old_hup)
+
+
+def confirm_publication(
+    expected_sha256: str,
+    *,
+    hosts: tuple[str, ...] = TRUST_HOSTS,
+    cache_key: str = "local",
+    mono_clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], int] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    run_cmd: Callable[[float, list[str]], int] | None = None,
+    work_dir: Path | None = None,
+    phase1_seconds: float = CONFIRM_PHASE1_SECONDS,
+    phase2_seconds: float = CONFIRM_PHASE2_SECONDS,
+    phase1_sleep: float = CONFIRM_PHASE1_SLEEP_SECONDS,
+    phase2_sleep: float = CONFIRM_PHASE2_SLEEP_SECONDS,
+    stop_overhead: float = STOP_OVERHEAD_SECONDS,
+    note_fn: Callable[[str], None] | None = None,
+) -> tuple[int, int]:
+    """Confirm both trust hosts serve `expected_sha256` on a monotonic clock.
+
+    Phase one lasts `phase1_seconds` from entry. If no look completes with both
+    hosts verified before phase one ends, `publish-trust-page.yml` is started
+    once (30-second limit; failure fails immediately; never a second start).
+    Phase two lasts `phase2_seconds` from the moment the dispatch command
+    returns. Unix wall time (`wall_clock`) is used only to check list expiry.
+    """
+    if type(expected_sha256) is not str or SHA256_HEX_RE.fullmatch(expected_sha256) is None:
+        raise ValueError("confirm needs the 64-hex SHA-256 of the expected custody list")
+    wall_now: Callable[[], int] = (lambda: int(time.time())) if wall_clock is None else wall_clock
+    if run_cmd is None:
+        for tool in ("cosign", "openssl", "curl", "gh"):
+            if shutil.which(tool) is None:
+                raise ValueError(f"{tool} is not installed")
+        runner: Callable[[float, list[str]], int] = (
+            lambda limit, cmd: _run_bounded(limit, cmd, suppress_output=True)
+        )
+    else:
+        runner = run_cmd
+
+    def _child_limit(own_limit: float, phase_end: float) -> float | None:
+        remaining = phase_end - mono_clock()
+        budget = min(own_limit, remaining - stop_overhead)
+        if budget < 1.0:
+            return None
+        return budget
+
+    def _run_with_dir(base_dir: Path) -> tuple[int, int]:
+        def _look(tag: str, phase_end: float) -> tuple[bool, list[str], bool]:
+            failures: list[str] = []
+            phase_exhausted = False
+            for index, host in enumerate(hosts, start=1):
+                host_dir = base_dir / f"confirm-{tag}-{index}"
+                host_dir.mkdir(parents=True, exist_ok=True)
+                list_file = host_dir / STAGE_LIST_NAME
+                bundle_file = host_dir / STAGE_BUNDLE_NAME
+                cert_file = host_dir / "cert.der"
+
+                limit = _child_limit(CONFIRM_CURL_MAX_SECONDS, phase_end)
+                if limit is None:
+                    failures.append(f"{host}: phase time limit reached")
+                    phase_exhausted = True
+                    break
+                max_t = int(limit)
+                conn_t = min(CONFIRM_CURL_CONNECT_SECONDS, max_t)
+                rc = runner(
+                    limit,
+                    [
+                        "curl",
+                        "-fsS",
+                        "--connect-timeout",
+                        str(conn_t),
+                        "--max-time",
+                        str(max_t),
+                        "--max-filesize",
+                        str(MAX_LIST_BYTES),
+                        "-o",
+                        str(list_file),
+                        f"{host}/gcp/{STAGE_LIST_NAME}?nocache={cache_key}-{tag}-list",
+                    ],
+                )
+                if rc != 0:
+                    failures.append(f"{host}: failed to fetch /gcp/{STAGE_LIST_NAME}")
+                    continue
+
+                limit = _child_limit(CONFIRM_CURL_MAX_SECONDS, phase_end)
+                if limit is None:
+                    failures.append(f"{host}: phase time limit reached")
+                    phase_exhausted = True
+                    break
+                max_t = int(limit)
+                conn_t = min(CONFIRM_CURL_CONNECT_SECONDS, max_t)
+                rc = runner(
+                    limit,
+                    [
+                        "curl",
+                        "-fsS",
+                        "--connect-timeout",
+                        str(conn_t),
+                        "--max-time",
+                        str(max_t),
+                        "--max-filesize",
+                        str(MAX_BUNDLE_BYTES),
+                        "-o",
+                        str(bundle_file),
+                        f"{host}/gcp/{STAGE_BUNDLE_NAME}?nocache={cache_key}-{tag}-bundle",
+                    ],
+                )
+                if rc != 0:
+                    failures.append(f"{host}: failed to fetch /gcp/{STAGE_BUNDLE_NAME}")
+                    continue
+
+                try:
+                    list_raw = _read_limited(list_file, MAX_LIST_BYTES, "custody list")
+                    bundle_raw = _read_limited(bundle_file, MAX_BUNDLE_BYTES, "bundle")
+                except ValueError as exc:
+                    failures.append(f"{host}: {exc}")
+                    continue
+                if not list_raw or not bundle_raw:
+                    failures.append(f"{host}: served file size outside limits")
+                    continue
+                actual_sha = hashlib.sha256(list_raw).hexdigest()
+                if actual_sha != expected_sha256:
+                    failures.append(
+                        f"{host}: served list sha256 {actual_sha} does not match expected {expected_sha256}"
+                    )
+                    continue
+                try:
+                    payload = validate_list(_strict_json(list_raw, "custody list"))
+                    der = bundle_certificate_der(bundle_raw)
+                    check_candidate(payload, bundle_raw, wall_now())
+                except ValueError as exc:
+                    failures.append(f"{host}: {exc}")
+                    continue
+                _write_atomic(cert_file, der)
+
+                limit = _child_limit(CONFIRM_VERIFY_MAX_SECONDS, phase_end)
+                if limit is None:
+                    failures.append(f"{host}: phase time limit reached")
+                    phase_exhausted = True
+                    break
+                rc = runner(
+                    limit,
+                    ["openssl", "x509", "-inform", "DER", "-noout", "-in", str(cert_file)],
+                )
+                if rc != 0:
+                    failures.append(f"{host}: openssl verification failed (exit {rc})")
+                    continue
+
+                limit = _child_limit(CONFIRM_VERIFY_MAX_SECONDS, phase_end)
+                if limit is None:
+                    failures.append(f"{host}: phase time limit reached")
+                    phase_exhausted = True
+                    break
+                rc = runner(
+                    limit,
+                    [
+                        "cosign",
+                        "verify-blob",
+                        "--new-bundle-format",
+                        "--bundle",
+                        str(bundle_file),
+                        "--certificate-identity",
+                        SIGNER_IDENTITY,
+                        "--certificate-oidc-issuer",
+                        OIDC_ISSUER,
+                        str(list_file),
+                    ],
+                )
+                if rc != 0:
+                    failures.append(f"{host}: cosign verification failed (exit {rc})")
+                    continue
+
+            if not failures:
+                if mono_clock() < phase_end:
+                    return True, [], False
+                return False, ["look completed after phase time limit"], True
+            return False, failures, phase_exhausted
+
+        # Phase 1: lasts `phase1_seconds` from the start of confirm.
+        phase1_end = mono_clock() + phase1_seconds
+        last_failures: list[str] = []
+        look = 0
+        while True:
+            remaining = phase1_end - mono_clock()
+            if remaining <= 0:
+                break
+            if remaining - stop_overhead < 1.0:
+                sleep_fn(remaining)
+                break
+            look += 1
+            ok, failures, exhausted = _look(f"p1-{look}", phase1_end)
+            if ok:
+                if note_fn is not None:
+                    note_fn(f"confirmed {expected_sha256} on both trust hosts (phase 1 look {look})")
+                return (1, look)
+            last_failures = failures
+            remaining = phase1_end - mono_clock()
+            if remaining <= 0:
+                break
+            if exhausted:
+                sleep_fn(remaining)
+                break
+            sleep_fn(min(phase1_sleep, remaining))
+
+        # Start the trust page publisher at most once, when phase 1 ends without a good look.
+        if note_fn is not None:
+            note_fn(
+                f"expected list {expected_sha256} not yet served on both hosts after phase 1; "
+                "starting publish-trust-page.yml"
+            )
+        dispatch_rc = runner(
+            CONFIRM_DISPATCH_MAX_SECONDS,
+            ["gh", "workflow", "run", "publish-trust-page.yml", "--ref", "main"],
+        )
+        if dispatch_rc != 0:
+            raise ValueError(f"could not start publish-trust-page.yml (exit {dispatch_rc})")
+
+        # Phase 2: lasts `phase2_seconds` from the moment the dispatch command returned.
+        phase2_end = mono_clock() + phase2_seconds
+        look = 0
+        while True:
+            remaining = phase2_end - mono_clock()
+            if remaining <= 0 or remaining - stop_overhead < 1.0:
+                break
+            look += 1
+            ok, failures, exhausted = _look(f"p2-{look}", phase2_end)
+            if ok:
+                if note_fn is not None:
+                    note_fn(f"confirmed {expected_sha256} on both trust hosts (phase 2 look {look})")
+                return (2, look)
+            last_failures = failures
+            remaining = phase2_end - mono_clock()
+            if remaining <= 0 or exhausted:
+                break
+            sleep_fn(min(phase2_sleep, remaining))
+
+        detail = "; ".join(last_failures) if last_failures else "phase time limit reached"
+        raise ValueError(
+            f"expected custody list {expected_sha256} was not confirmed on both trust hosts: {detail}"
+        )
+
+    if work_dir is not None:
+        return _run_with_dir(work_dir)
+    with tempfile.TemporaryDirectory(prefix="custody-confirm-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        return _run_with_dir(Path(tmp_dir))
 
 
 def _seconds_argument(value: str) -> int:
@@ -1195,7 +1529,13 @@ def _parser() -> argparse.ArgumentParser:
     wmarker.add_argument("out_dir", type=Path)
 
     cmarker = commands.add_parser("check-stage-marker", allow_abbrev=False)
+    cmarker.add_argument("--list-file", type=Path, action=_Once)
+    cmarker.add_argument("--bundle-file", type=Path, action=_Once)
     cmarker.add_argument("out_dir", type=Path)
+
+    confirm_p = commands.add_parser("confirm", allow_abbrev=False)
+    confirm_p.add_argument("--run-id", type=str, action=_Once)
+    confirm_p.add_argument("expected_sha256", type=str)
 
     return parser
 
@@ -1249,9 +1589,13 @@ def run(args: argparse.Namespace) -> int:
                 OIDC_ISSUER,
                 str(args.file),
             ]
+            deadline = time.monotonic() + timeout if timeout > 0 else None
             for cmd in (openssl_cmd, cosign_cmd):
-                if timeout > 0:
-                    rc = _run_bounded(timeout, cmd, suppress_output=True)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError(f"{cmd[0]} verification exceeded time limit")
+                    rc = _run_bounded(remaining, cmd, suppress_output=True)
                 else:
                     try:
                         rc = subprocess.run(
@@ -1264,6 +1608,8 @@ def run(args: argparse.Namespace) -> int:
                         rc = 127
                 if rc != 0:
                     raise ValueError(f"{cmd[0]} verification failed (exit {rc})")
+            if deadline is not None and time.monotonic() > deadline:
+                raise ValueError("pair verification exceeded time limit")
         print(payload["issued_at"])
         return 0
     if args.command == "check-fresh":
@@ -1293,8 +1639,21 @@ def run(args: argparse.Namespace) -> int:
         print(f"{marker['winner']} {marker['issued_at']} {marker['list_sha256']}")
         return 0
     if args.command == "check-stage-marker":
-        marker = check_stage_marker(args.out_dir)
+        marker = check_stage_marker(
+            args.out_dir,
+            list_path=getattr(args, "list_file", None),
+            bundle_path=getattr(args, "bundle_file", None),
+        )
         print(f"{marker['winner']} {marker['issued_at']} {marker['list_sha256']}")
+        return 0
+    if args.command == "confirm":
+        raw_run_id = getattr(args, "run_id", None) or "local"
+        safe_run_id = raw_run_id if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", raw_run_id) else "local"
+        confirm_publication(
+            args.expected_sha256,
+            cache_key=f"{safe_run_id}-{os.getpid()}",
+            note_fn=lambda msg: print(f"custody list: {msg}", flush=True),
+        )
         return 0
     if args.command == "decide":
         stage_d_path = getattr(args, "stage_d", None)
@@ -1332,9 +1691,13 @@ def run(args: argparse.Namespace) -> int:
             fetch_artifacts=fetch_artifacts,
             download_artifact_zip=download_artifact_zip,
         )
-        plan = {"digests": digests, "degraded": degraded, "reason": reason}
+        plan = {
+            "digests": digests,
+            "degraded": degraded,
+            "reason": sanitize_plan_reason(reason),
+        }
         _write_atomic(args.out, (json.dumps(plan, sort_keys=True, indent=2) + "\n").encode("utf-8"))
-        print(f"custody plan: digests={len(digests)} degraded={str(degraded).lower()} ({reason})")
+        print(f"custody plan: digests={len(digests)} degraded={str(degraded).lower()} ({plan['reason']})")
         return 0
     if args.command == "write":
         raw_plan = _read_limited(args.plan, MAX_LIST_BYTES * 2, "custody plan")

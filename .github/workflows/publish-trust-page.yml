@@ -186,11 +186,16 @@ jobs:
       # run that stops here on such a commit is expected.
       - name: Verify each bundle signs its document
         run: python3 tools/check-trust-signatures.py trust-page
-      # The custody list is an optional surface; this step cannot fail this job
-      # and can hold it for at most 80 seconds (75s + 5s grace) plus the local
-      # copy, and the checks above it never see the custody files. Pages
-      # deploys the whole tree at once, so no reader sees one file without the
-      # other.
+      # The custody list is an optional surface; this step cannot fail this job.
+      # Its caller first removes both custody destination paths from trust-page/
+      # (so unchecked files from main are never published), then runs the worker
+      # under timeout -k 5 75 (normally ending within 80 seconds plus local file
+      # work); timeout-minutes: 2 is the outer bound enforced by the runner.
+      # For a completed install, Pages deploys the whole tree at once so both
+      # files are replaced together; a handled signal between the two renames
+      # removes both destinations, whereas an untrappable forced stop (signal 9)
+      # mid-rename skips cleanup and continue-on-error lets the upload proceed
+      # (verifiers refuse a lone file).
       - name: Stage the custody list
         continue-on-error: true
         timeout-minutes: 2

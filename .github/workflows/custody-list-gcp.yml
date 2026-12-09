@@ -7,9 +7,9 @@ name: Publish custody list (gcp)
 #
 # The release workflow (deploy-enclave-gcp.yml) and the GCP trust signer
 # (publish-trust-gcp.yml) do not run, wait for or read anything of the custody
-# list, and `main` receives no custody commits. When nothing else has published
-# a new list within three minutes, `confirm` starts one ordinary run of
-# publish-trust-page.yml.
+# list, and `main` receives no custody commits. When phase one (180 seconds on
+# Python's monotonic clock) ends without both trust hosts serving the new list,
+# `confirm` starts one ordinary run of publish-trust-page.yml.
 
 on:
   push:

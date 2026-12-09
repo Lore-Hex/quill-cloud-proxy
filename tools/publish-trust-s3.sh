@@ -36,12 +36,16 @@ aws s3 sync "${source_dir}/" "s3://${bucket}/" \
   --cache-control "max-age=60, public"
 
 # The custody list is an optional surface published after the mandatory sync
-# has succeeded, so mandatory publication is not delayed at all and cannot be
-# failed by custody work. This trailing section can extend the run by at most
-# 80 + 65 + 65 seconds (75s + 5s grace for staging, 60s + 5s grace per upload).
-# Because the mirror uploads the two objects separately (bundle first, list
-# second), a reader of the mirror can see a new bundle beside the old list for
-# a moment; a verifier refuses such a pair.
+# has succeeded, so mandatory upload is not delayed at all and cannot be failed
+# by custody work (later steps of the mirror workflow wait for this trailing
+# section). Configured waits are 80 seconds (75s + 5s grace) for staging and
+# 65 seconds (60s + 5s grace) per upload, plus local file work.
+# The mirror uploads the bundle first and skips the list upload if the bundle
+# upload fails (so a failed bundle upload never places a new list beside an old
+# bundle). After a failed list upload, the mirror holds the new bundle beside
+# the old list, and it stays so until a later publication succeeds; a verifier
+# refuses such a pair, so the mirror then serves no usable list while the trust
+# page still does.
 custody_dir=""
 cleanup_custody_dir() {
   if [ -n "${custody_dir}" ]; then
@@ -54,17 +58,18 @@ if custody_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/custody-s3-XXXXXX" 
   chmod 700 "${custody_dir}" 2>/dev/null || true
   timeout -k 5 75 bash "${script_dir}/custody-list-step.sh" stage-work "${custody_dir}" https://trust.quill.lorehex.co || true
   if python3 "${script_dir}/write-custody-list.py" check-stage-marker "${custody_dir}" >/dev/null 2>&1; then
-    if ! timeout -k 5 60 aws s3 cp \
+    if timeout -k 5 60 aws s3 cp \
          "${custody_dir}/custody-accepted.json.bundle" \
          "s3://${bucket}/gcp/custody-accepted.json.bundle" \
          --cache-control "max-age=60, public"; then
-      echo "custody list: mirror upload of gcp/custody-accepted.json.bundle failed; continuing" >&2
-    fi
-    if ! timeout -k 5 60 aws s3 cp \
-         "${custody_dir}/custody-accepted.json" \
-         "s3://${bucket}/gcp/custody-accepted.json" \
-         --cache-control "max-age=60, public"; then
-      echo "custody list: mirror upload of gcp/custody-accepted.json failed; continuing" >&2
+      if ! timeout -k 5 60 aws s3 cp \
+           "${custody_dir}/custody-accepted.json" \
+           "s3://${bucket}/gcp/custody-accepted.json" \
+           --cache-control "max-age=60, public"; then
+        echo "custody list: mirror upload of gcp/custody-accepted.json failed; continuing" >&2
+      fi
+    else
+      echo "custody list: mirror upload of gcp/custody-accepted.json.bundle failed; skipping list upload and continuing" >&2
     fi
   else
     echo "custody list: no verified pair for mirror; keeping existing mirror objects" >&2
