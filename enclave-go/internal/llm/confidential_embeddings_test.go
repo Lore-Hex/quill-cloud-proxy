@@ -10,14 +10,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 func TestConfidentialEmbeddingsDispatchUsesVerifiedTransport(t *testing.T) {
 	defer ConfigurePrivatemode(nil)
-	for _, provider := range []string{"tinfoil", "privatemode"} {
-		t.Run(provider, func(t *testing.T) {
+	for _, route := range []string{"tinfoil", "tinfoil-qwen", "privatemode"} {
+		provider := strings.TrimSuffix(route, "-qwen")
+		t.Run(route, func(t *testing.T) {
 			model, native, url := "nomic-ai/nomic-embed-text", "nomic-embed-text", "https://inference.tinfoil.sh/v1/embeddings"
+			if route == "tinfoil-qwen" {
+				model, native = "qwen/qwen3-embedding-0.6b-tinfoil", "qwen-embed-text"
+			}
 			if provider == "privatemode" {
 				model, native, url = "qwen/qwen3-embedding-4b", "qwen3-embedding-4b", "https://privatemode.internal:18489/v1/embeddings"
 			}
@@ -115,6 +120,56 @@ func TestPrivatemodeOCRDoesNotInjectReasoning(t *testing.T) {
 	for _, reasoning := range []any{map[string]any{"enabled": true}, map[string]any{"effort": "high"}, map[string]any{"max_tokens": 10}} {
 		if err := preparePrivatemodeWire(&qtypes.OpenAIChatRequest{Reasoning: reasoning}, nil, &openAICompatibleRequest{Model: "deepseek-ocr-2"}, "workspace"); err == nil {
 			t.Fatal("OCR silently accepted unsupported reasoning")
+		}
+	}
+}
+
+// A Confidential or Trusted embedding for Tinfoil's Qwen3-Embedding-0.6B
+// passes the dispatch-time route check for managed credentials and the
+// customer's own key, over the verified transport only; the shared
+// qwen/qwen3-embedding-0.6b ID is refused at the same floor before any input
+// is sent.
+func TestTinfoilQwenEmbeddingConfidentialDispatch(t *testing.T) {
+	const model, native = "qwen/qwen3-embedding-0.6b-tinfoil", "qwen-embed-text"
+	noFallback := false
+	for _, floor := range []string{"confidential", "trusted"} {
+		ctx := trustedrouter.WithRequestPrivacy(t.Context(), model, nil, &qtypes.ProviderRouting{
+			Only: qtypes.StringList{"tinfoil"}, MinPrivacy: floor, AllowFallbacks: &noFallback,
+		})
+		for _, tc := range []struct {
+			name, model, usage, customerKey, wantKey string
+			wantCalls                                int
+		}{
+			{"managed", model, "Credits", "", "managed-key", 1},
+			{"byok", model, "BYOK", "customer-key", "customer-key", 1},
+			{"shared id", "qwen/qwen3-embedding-0.6b", "Credits", "", "", 0},
+		} {
+			t.Run(floor+"/"+tc.name, func(t *testing.T) {
+				calls := 0
+				verified := &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					var wire map[string]any
+					if r.URL.String() != "https://inference.tinfoil.sh/v1/embeddings" ||
+						r.Header.Get("Authorization") != "Bearer "+tc.wantKey ||
+						json.NewDecoder(r.Body).Decode(&wire) != nil || wire["model"] != native {
+						t.Error("embedding request left the verified Tinfoil route")
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"embedding":[0.1,0.2],"index":0}],"usage":{"prompt_tokens":3}}`))}, nil
+				})}
+				client := newTinfoilAttested("managed-key")
+				client.httpcGetter = func() (*http.Client, error) { return verified, nil }
+				client.httpc = &http.Client{Transport: byokRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					t.Error("unverified transport used")
+					return nil, errors.New("must not run")
+				})}
+				multi := &multiClient{tinfoil: client}
+				_, err := multi.InvokeEmbedding(ctx, &qtypes.EmbeddingRequest{Model: tc.model, Input: "synthetic"}, InvokeOptions{
+					Provider: "tinfoil", Model: tc.model, UpstreamModel: native, UsageType: tc.usage, ProviderAPIKey: tc.customerKey,
+				})
+				if (err == nil) != (tc.wantCalls == 1) || calls != tc.wantCalls {
+					t.Fatalf("err=%v calls=%d, want calls=%d", err, calls, tc.wantCalls)
+				}
+			})
 		}
 	}
 }
