@@ -1,15 +1,16 @@
 package adapter
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 func TestContextWebSearchSelection(t *testing.T) {
-	for _, engine := range []string{"context.dev", " CONTEXT.DEV "} {
+	for engine, want := range map[string]string{"context.dev": "context.dev", " CONTEXT.DEV ": "context.dev", "nimbleway": "nimbleway", " NIMBLEWAY ": "nimbleway"} {
 		config, err := ResponsesWebSearchConfig([]any{map[string]any{"type": "web_search", "engine": engine}}, nil, nil)
-		if err != nil || config.Engine != "context.dev" || config.MaxCalls != 3 {
+		if err != nil || config.Engine != want || config.MaxCalls != 3 {
 			t.Fatalf("config=%+v err=%v", config, err)
 		}
 		for _, tool := range []map[string]any{
@@ -17,13 +18,32 @@ func TestContextWebSearchSelection(t *testing.T) {
 			{"type": "openrouter:web_search", "parameters": map[string]any{"engine": engine, "max_uses": 1}},
 		} {
 			req := &types.OpenAIChatRequest{Tools: []any{tool}}
-			if err := ConfigureChatWebSearch(req); err != nil || req.Response.WebSearch.Engine != "context.dev" {
+			if err := ConfigureChatWebSearch(req); err != nil || req.Response.WebSearch.Engine != want {
 				t.Fatalf("chat: %v", err)
 			}
 		}
 		req := &types.OpenAIChatRequest{Plugins: []any{map[string]any{"id": "web", "engine": engine}}}
-		if err := ConfigureChatWebSearch(req); err != nil || req.Response.WebSearch.Engine != "context.dev" {
+		if err := ConfigureChatWebSearch(req); err != nil || req.Response.WebSearch.Engine != want {
 			t.Fatalf("plugin: %v", err)
+		}
+	}
+}
+
+func TestNimblewayDomainLimits(t *testing.T) {
+	domains := make([]any, 51)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("example%d.org", i)
+	}
+	for _, count := range []int{50, 51} {
+		_, err := ResponsesWebSearchConfig([]any{map[string]any{
+			"type": "web_search", "engine": "nimbleway", "filters": map[string]any{"blocked_domains": domains[:count]},
+		}}, nil, nil)
+		if (err != nil) != (count > 50) {
+			t.Fatalf("Responses: count=%d err=%v", count, err)
+		}
+		_, err = parseExaWebSearchParameters(map[string]any{"engine": "nimbleway", "allowed_domains": domains[:count]}, "tools.parameters")
+		if (err != nil) != (count > 50) {
+			t.Fatalf("Chat: count=%d err=%v", count, err)
 		}
 	}
 }
@@ -31,6 +51,9 @@ func TestContextWebSearchSelection(t *testing.T) {
 func TestContextWebSearchRejectsUnsupportedSettings(t *testing.T) {
 	for _, parameters := range []map[string]any{
 		{"engine": "context.dev", "mode": "deep"},
+		{"engine": "nimbleway", "mode": "deep"},
+		{"engine": "nimbleway", "api_key": "never-forward"},
+		{"engine": "nimbleway", "full_content": true},
 		{"engine": "context.dev", "max_characters": 1},
 		{"engine": "context.dev", "max_characters": 99},
 		{"engine": "context.dev", "max_characters": 20001},

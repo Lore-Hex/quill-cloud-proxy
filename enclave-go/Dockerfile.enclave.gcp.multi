@@ -145,6 +145,7 @@ ENV QUILL_CLOUDFLARE_WORKERS_AI_SECRET=trustedrouter-cloudflare-workers-ai-api-t
 ENV QUILL_COHERE_SECRET=trustedrouter-cohere-api-key
 ENV QUILL_CONFIDENTIAL_AI_SECRET=trustedrouter-confidential-ai-api-key
 ENV QUILL_CONTEXT_DEV_SECRET=trustedrouter-context-dev-api-key
+ENV QUILL_NIMBLEWAY_SECRET=trustedrouter-nimbleway-api-key
 ENV QUILL_CORALBRICKS_SECRET=trustedrouter-coralbricks-api-key
 ENV QUILL_CRUSOE_SECRET=trustedrouter-crusoe-api-key
 ENV QUILL_DATABRICKS_HOST_SECRET=trustedrouter-databricks-host

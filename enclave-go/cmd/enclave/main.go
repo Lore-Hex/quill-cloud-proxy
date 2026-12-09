@@ -275,6 +275,7 @@ func main() {
 	configureAdvisorPrompts(boot)
 	configureResponsesWebSearch(boot.ExaAPIKey)
 	configureContextSearch(boot.ContextDevAPIKey)
+	configureNimblewaySearch(boot.NimblewayAPIKey)
 	configureModelSelector(boot.ProviderAPIKeys["telluvian"])
 
 	// 2. Build registries. Capture a canonical hash of the device list

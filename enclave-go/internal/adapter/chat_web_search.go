@@ -224,11 +224,12 @@ func parseExaWebSearchParameters(parameters map[string]any, context string) (*ty
 			if !ok {
 				return nil, &AdapterError{Status: 400, Message: "web search engine must be a string", Context: context + ".engine"}
 			}
-			switch strings.ToLower(strings.TrimSpace(engine)) {
+			engine = strings.ToLower(strings.TrimSpace(engine))
+			switch engine {
 			case "", "auto", "exa":
 				config.Engine = "exa"
-			case "context.dev":
-				config.Engine = "context.dev"
+			case "context.dev", "nimbleway":
+				config.Engine = engine
 			default:
 				return nil, &AdapterError{Status: 501, Message: "not_supported_in_alpha", Context: context + ".engine"}
 			}
@@ -300,11 +301,18 @@ func parseExaWebSearchParameters(parameters map[string]any, context string) (*ty
 			return nil, unknownRequestParameter(context + "." + key)
 		}
 	}
-	if config.Engine == "context.dev" && config.Mode != "auto" {
-		return nil, &AdapterError{Status: 400, Message: "context.dev supports mode auto only", Context: context + ".mode"}
+	if config.Engine != "exa" && config.Mode != "auto" {
+		return nil, &AdapterError{Status: 400, Message: config.Engine + " supports mode auto only", Context: context + ".mode"}
 	}
 	if config.Engine == "context.dev" && config.MaxCharacters != 0 && (config.MaxCharacters < 100 || config.MaxCharacters > 20_000) {
 		return nil, &AdapterError{Status: 400, Message: "context.dev max_characters must be between 100 and 20000", Context: context + ".max_characters"}
+	}
+	return validateSearchDomains(config)
+}
+
+func validateSearchDomains(config *types.ResponseWebSearchConfig) (*types.ResponseWebSearchConfig, error) {
+	if config.Engine == "nimbleway" && (len(config.AllowedDomains) > 50 || len(config.BlockedDomains) > 50) {
+		return nil, &AdapterError{Status: 400, Message: "Nimbleway supports up to 50 domains per filter", Context: "tools.filters"}
 	}
 	return config, nil
 }

@@ -1,16 +1,10 @@
 package websearch
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
 
@@ -18,38 +12,16 @@ import (
 // measured upstream dollar cost: twice the published $0.003/credit top-up rate.
 const ContextCreditMicrodollars = 6_000
 
-type ContextOptions struct {
-	APIKey     string
-	Endpoint   string
-	HTTPClient *http.Client
-}
+type ContextOptions = BearerOptions
 
-type ContextClient struct {
-	apiKey   string
-	endpoint string
-	http     *http.Client
-}
+type ContextClient struct{ *bearerClient }
 
 func NewContextClient(options ContextOptions) (*ContextClient, error) {
-	key := strings.TrimSpace(options.APIKey)
-	if key == "" {
-		return nil, errors.New("web search is not configured")
+	client, err := newBearerClient(options, "https://api.context.dev/v1/web/search")
+	if err != nil {
+		return nil, err
 	}
-	endpoint := options.Endpoint
-	if endpoint == "" {
-		endpoint = "https://api.context.dev/v1/web/search"
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && !isLocalTestEndpoint(u)) {
-		return nil, errors.New("web search endpoint is invalid")
-	}
-	client := http.Client{Timeout: 15 * time.Second}
-	if options.HTTPClient != nil {
-		client = *options.HTTPClient
-	}
-	// Never forward the managed credential to a redirect destination.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &ContextClient{apiKey: key, endpoint: endpoint, http: &client}, nil
+	return &ContextClient{client}, nil
 }
 
 func ContextMaxCredits(results int) int {
@@ -91,29 +63,6 @@ func (c *ContextClient) Search(ctx context.Context, query string, options Search
 	if options.UserLocation != "" {
 		payload["country"] = strings.ToLower(options.UserLocation)
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return Result{}, errors.New("could not encode web search request")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return Result{}, errors.New("could not create web search request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return Result{}, errors.New("web search provider unavailable")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
-		return Result{}, &ProviderError{StatusCode: resp.StatusCode, Retryable: resp.StatusCode == 429 || resp.StatusCode >= 500}
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil || len(raw) > maxResponseBytes {
-		return Result{}, errors.New("invalid web search response size")
-	}
 	var decoded struct {
 		RequestID   string `json:"request_id"`
 		KeyMetadata struct {
@@ -129,8 +78,9 @@ func (c *ContextClient) Search(ctx context.Context, query string, options Search
 			} `json:"highlights"`
 		} `json:"results"`
 	}
-	if json.Unmarshal(raw, &decoded) != nil {
-		return Result{}, errors.New("web search provider returned invalid JSON")
+	headers, err := c.post(ctx, payload, &decoded)
+	if err != nil {
+		return Result{}, err
 	}
 	if decoded.KeyMetadata.Credits == nil || decoded.Results == nil || strings.TrimSpace(decoded.RequestID) == "" {
 		return Result{}, errors.New("web search provider returned incomplete metadata")
@@ -139,7 +89,7 @@ func (c *ContextClient) Search(ctx context.Context, query string, options Search
 	if credits < 0 || credits > ContextMaxCredits(count) {
 		return Result{}, errors.New("web search provider returned invalid credit usage")
 	}
-	if header := resp.Header.Get("X-Credits-Used"); header != "" {
+	if header := headers.Get("X-Credits-Used"); header != "" {
 		h, err := strconv.ParseInt(header, 10, 64)
 		if err != nil || h != int64(credits) {
 			return Result{}, errors.New("web search provider credit usage disagrees")
