@@ -26,7 +26,11 @@ func TestProviderContracts(t *testing.T) {
 			}
 			client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
-				if r.URL.String() != spec.URL || r.Header.Get("Authorization") != "Bearer private-key" {
+				auth, xi := "Bearer private-key", ""
+				if spec.Provider == "elevenlabs" {
+					auth, xi = "", "private-key"
+				}
+				if r.URL.String() != spec.URL || r.Header.Get("Authorization") != auth || r.Header.Get("xi-api-key") != xi {
 					t.Fatal("wrong destination or credential")
 				}
 				reader, err := r.MultipartReader()
@@ -44,10 +48,17 @@ func TestProviderContracts(t *testing.T) {
 					}
 					b, _ := io.ReadAll(p)
 					fields[p.FormName()] = string(b)
+					if p.FormName() == "file" && spec.basicBatch() && p.Header.Get("Content-Type") != "audio/wav" {
+						t.Fatal("missing MIME type")
+					}
 				}
 				if spec.Provider == "deepinfra" {
 					if !strings.HasPrefix(spec.URL, "https://api.deepinfra.com/v1/inference/") || !strings.HasSuffix(spec.URL, "/"+spec.Upstream) || len(fields) != 1 || fields["audio"] != "audio-bytes" {
 						t.Fatal("wrong native transcription target or form")
+					}
+				} else if spec.Provider == "elevenlabs" {
+					if spec.URL != "https://api.elevenlabs.io/v1/speech-to-text" || fields["model_id"] != spec.Upstream || len(fields) != 2 || fields["file"] != "audio-bytes" {
+						t.Fatal("wrong Scribe model, destination or paid add-on")
 					}
 				} else if fields["model"] != spec.Upstream || fields["file"] != "audio-bytes" {
 					t.Fatal("lost audio or native model")
@@ -59,7 +70,7 @@ func TestProviderContracts(t *testing.T) {
 					if fields["timestamp_granularities"] != "segment" || fields["response_format"] != "" {
 						t.Fatal(fields)
 					}
-				} else if spec.Provider == "deepinfra" {
+				} else if spec.Provider == "deepinfra" || spec.Provider == "elevenlabs" {
 					// The exact one-field native request was checked above.
 				} else if spec.JSONOnly() {
 					if fields["timestamp_granularities[]"] != "" || fields["response_format"] != "json" {
@@ -68,7 +79,7 @@ func TestProviderContracts(t *testing.T) {
 				} else if fields["timestamp_granularities[]"] != "segment" || fields["response_format"] != "verbose_json" {
 					t.Fatal(fields)
 				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"text":"Paris","segments":[],"private_echo":"secret"}`)), Header: http.Header{}}, nil
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"text":"Paris","segments":[],"private_echo":"secret","usage":{"type":"duration","seconds":1}}`)), Header: http.Header{}}, nil
 			})}
 			verified := func() (*http.Client, error) { attestations++; return client, nil }
 			c := New(client, map[string]string{spec.Provider: "private-key"}, verified).WithPrivatemodeAttestation(verified)
@@ -80,6 +91,36 @@ func TestProviderContracts(t *testing.T) {
 				t.Fatal("attestation bypass")
 			}
 		})
+	}
+}
+
+func TestGPTTranscribeMeterMustMatchWholeSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		ms     int
+		fields string
+		ok     bool
+	}{
+		{2439, `"usage":{"type":"duration","seconds":3}`, true},
+		{3000, `"usage":{"type":"duration","seconds":3}`, true},
+		{3001, `"usage":{"type":"duration","seconds":4}`, true},
+		{3750, `"usage":{"type":"duration","seconds":4},"model":"gpt-transcribe"`, true},
+		{3001, `"usage":{"type":"duration","seconds":3}`, false},
+		{3000, `"usage":{"type":"duration","seconds":4}`, false},
+		{3000, `"usage":{"type":"tokens","seconds":3}`, false},
+		{3000, `"usage":{"type":"duration","seconds":3.5}`, false},
+		{3000, `"usage":{"type":"duration","seconds":4,"seconds":3}`, false},
+		{3000, `"usage":{"type":"duration","seconds":3},"model":"whisper-1"`, false},
+		{3000, `"usage":null`, false},
+		{0, `"usage":{"type":"duration","seconds":0}`, false},
+	} {
+		client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"text":"Paris",` + tc.fields + `}`)), Header: http.Header{}}, nil
+		})}
+		c := New(client, map[string]string{"openai": "test"}, nil)
+		out, err := c.Transcribe(context.Background(), &Request{Model: "openai/gpt-transcribe", Audio: []byte("test"), AudioFormat: "wav", Format: "json", DurationMS: tc.ms})
+		if (err == nil) != tc.ok || (tc.ok && out["text"] != "Paris") {
+			t.Fatalf("ms=%d %s success=%v want %v", tc.ms, tc.fields, err == nil, tc.ok)
+		}
 	}
 }
 

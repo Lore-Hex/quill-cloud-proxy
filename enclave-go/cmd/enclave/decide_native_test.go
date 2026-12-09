@@ -622,7 +622,34 @@ func TestHostedDecidePrefersTheVendorAndBillsInputOnly(t *testing.T) {
 
 func TestBasetenPinnedDecision(t *testing.T) {
 	const model = "decision-models/baseten-bison-latest"
-	prefs := `"provider":{"only":["baseten"],"allow_fallbacks":false,"usage":"credits"}`
+	testHostedPin(t, model, "baseten", model)
+}
+
+func TestGooglePinnedDecision(t *testing.T) {
+	testHostedPin(t, "google/gemini-decision-1", "google-ai-studio", "gemini-decision-1")
+}
+
+func TestManagedDecisionPins(t *testing.T) {
+	for _, tc := range []struct{ model, host, native string }{
+		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max"},
+		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance"},
+		{"upstage/solar-decide", "upstage", "solar-decide"},
+		{"upstage/solar-decide-flash", "upstage", "solar-decide-flash"},
+		{"jaredpalmer/kev-4b", "siliconflow", "Kev-4B"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			testHostedPin(t, tc.model, tc.host, tc.native)
+			body := strings.Replace(decideBody, "typesafe-ai/jev", tc.model, 1)
+			if status, _ := runDecide(t, &fakeDecider{}, body); status != 503 {
+				t.Errorf("unauthorized managed decision returned %d", status)
+			}
+		})
+	}
+}
+
+func testHostedPin(t *testing.T, model, host, upstream string) {
+	t.Helper()
+	prefs := fmt.Sprintf(`"provider":{"only":[%q],"allow_fallbacks":false,"usage":"credits"}`, host)
 	body := strings.Replace(decideBody, `"model":"typesafe-ai/jev"`, `"model":"`+model+`",`+prefs, 1)
 	for _, tc := range []struct {
 		name                                string
@@ -634,7 +661,7 @@ func TestBasetenPinnedDecision(t *testing.T) {
 		{"byok", 503, 0, 0, 1}, {"empty route", 503, 0, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			candidate := map[string]any{"model": model, "upstream_model": model, "provider": "baseten", "endpoint_id": model + "@baseten/prepaid", "usage_type": "Credits"}
+			candidate := map[string]any{"model": model, "upstream_model": upstream, "provider": host, "endpoint_id": model + "@" + host + "/prepaid", "usage_type": "Credits"}
 			auth := map[string]any{"authorization_id": "auth_h", "workspace_id": "ws_1", "api_key_hash": "key_1"}
 			for k, v := range candidate {
 				auth[k] = v
@@ -660,7 +687,7 @@ func TestBasetenPinnedDecision(t *testing.T) {
 				switch r.URL.Path {
 				case "/internal/gateway/authorize":
 					var req struct{ Provider *types.ProviderRouting }
-					if json.NewDecoder(r.Body).Decode(&req) != nil || req.Provider == nil || len(req.Provider.Only) != 1 || req.Provider.Only[0] != "baseten" ||
+					if json.NewDecoder(r.Body).Decode(&req) != nil || req.Provider == nil || len(req.Provider.Only) != 1 || req.Provider.Only[0] != host ||
 						req.Provider.AllowFallbacks == nil || *req.Provider.AllowFallbacks || req.Provider.Usage != "credits" {
 						t.Error("lost caller pin")
 					}
@@ -670,7 +697,7 @@ func TestBasetenPinnedDecision(t *testing.T) {
 					_, _ = io.WriteString(w, `{"data":{"refunded":true}}`)
 				case "/internal/gateway/settle":
 					settlements++
-					_, _ = fmt.Fprintf(w, `{"data":{"settled":true,"generation_id":"gen_h","model":%q,"provider":"baseten","cost_microdollars":20}}`, model)
+					_, _ = fmt.Fprintf(w, `{"data":{"settled":true,"generation_id":"gen_h","model":%q,"provider":%q,"cost_microdollars":20}}`, model, host)
 				default:
 					t.Errorf("unexpected path: %s", r.URL.Path)
 					http.NotFound(w, r)
@@ -679,17 +706,21 @@ func TestBasetenPinnedDecision(t *testing.T) {
 			defer server.Close()
 			backend := &hostScriptedDecider{answers: hostedAnswers()}
 			if tc.name == "provider error" {
-				backend.failing = map[string]error{"baseten": errors.New("provider unavailable")}
+				backend.failing = map[string]error{host: errors.New("provider unavailable")}
 			}
 			var out bytes.Buffer
 			serveDecide(context.Background(), &out, backend, []byte(body), trustedrouter.New(server.URL, "internal-token", server.Client()), true, "sk-tr-test-bearer", nil, "", requestAttributionHeaders{}, "log")
+			headers, _, _ := strings.Cut(out.String(), "\r\n\r\n")
+			if strings.Contains(headers, "\r\nX-Generation-Id: gen_h") != (tc.settlements == 1) {
+				t.Errorf("receipt header does not match settlement: %s", headers)
+			}
 			if !strings.HasPrefix(out.String(), fmt.Sprintf("HTTP/1.1 %d ", tc.status)) || len(backend.called) != tc.calls ||
 				settlements != tc.settlements || refunds != tc.refunds {
 				t.Fatalf("calls=%v settles=%d refunds=%d: %s", backend.called, settlements, refunds, out.String())
 			}
 		})
 	}
-	for _, bad := range []string{strings.Replace(prefs, "false", "true", 1), strings.Replace(prefs, "baseten", "relay", 1),
+	for _, bad := range []string{strings.Replace(prefs, "false", "true", 1), strings.Replace(prefs, host, "relay", 1),
 		strings.Replace(prefs, "credits", "byok", 1), strings.Replace(prefs, `"usage":`, `"unknown_constraint":true,"usage":`, 1)} {
 		if status, _ := runDecide(t, &fakeDecider{}, strings.Replace(body, prefs, bad, 1)); status != 400 {
 			t.Errorf("unsupported pin returned %d", status)

@@ -253,7 +253,10 @@ again, so that a normal key rotation at Sigstore does not block hand-off
 for half a day. Until a refresh has succeeded, the root embedded in the
 image is used. That root is a fixed, authenticated fallback; it is not
 evidence that the trust root is current, and it does not apply later
-revocations.
+revocations. Between refreshes the sidecar keeps the TUF metadata it last
+accepted, and a refresh that offers older metadata is refused and changes
+nothing. This state is held in memory only, so a newly started instance
+begins again from the roots embedded in the image.
 
 **Fetching.** The main binary fetches the list and its bundle from the two
 live trust hosts with a dedicated client: fixed hosts and paths, `GET` only,
@@ -473,7 +476,12 @@ The signature is checked first. Then all of these must hold, each read at
 its documented place in the token and nowhere else:
 
 - the header says `RS256` and names a `kid`; the signature verifies under
-  that key from Google's key set for the issuer;
+  that key from Google's key set for the issuer. A header with a `crit`
+  member is refused. Any other header member is ignored and never used: the
+  key always comes from the key set, so a header that carries or points at
+  a key gains nothing. (Refusing unknown members instead would mean that a
+  new member from the issuer stops every hand-off, to the release that
+  fixes it included.)
 - `iss` is exactly `https://confidentialcomputing.googleapis.com`;
 - `aud` is exactly the expected audience (a string, or a list of exactly
   that one string);
@@ -483,13 +491,19 @@ its documented place in the token and nowhere else:
   hex digits;
 - `swname` is `CONFIDENTIAL_SPACE`; `dbgstat` is `disabled-since-boot`;
   `submods.confidential_space.support_attributes` contains `STABLE`;
+- `hwmodel` is `GCP_AMD_SEV`, `GCP_AMD_SEV_ES` or `GCP_INTEL_TDX`, so not a
+  virtual machine whose memory is not encrypted. (The fleet runs on the
+  last. A move to another hardware family takes two releases: the one that
+  accepts the new value must run everywhere before the first such instance
+  starts.)
 - `submods.gce.project_number` is the production project's number;
   `google_service_accounts` contains the workload service account;
-- `submods.container.image_digest` is a well-formed digest.
+- `submods.container.image_digest` is a well-formed digest, and
+  `submods.gce.instance_id` is present.
 
 These are the conditions the workload identity provider already enforces
 before the cloud key service releases today's batch key, plus the time
-window, the audience and the single nonce. They do not by themselves tell a
+window, the audience, the single nonce and the hardware model. They do not by themselves tell a
 gateway from any other image an administrator runs in the project; the
 custody list does that. The verifier returns the image digest, the nonce,
 and the virtual machine's id and zone from the same verified token; the
@@ -579,6 +593,10 @@ order:
 7. For each epoch: the holder implements the epoch's rule and the rule
    allows this recipient. For `release-list-v1` that is condition 6.
 
+The holder judges the requester against its accepted list and takes the
+epochs it hands over in one step: no list is accepted and no epoch is made
+or merged in between.
+
 A request that passes 1 to 6 is evidence that its sender, in the region
 its token names, holds the epochs in `have` (see "The keyring"). The holder then answers only if it holds an
 epoch that is not in `have`. A refusal writes nothing and is counted by
@@ -616,12 +634,14 @@ changes nothing:
    response is refused. If it is older, the requester keeps its own.
 7. Only now are the epochs merged.
 
-So after taking seeds from a donor, an instance's list is never older than
-the list the donor exported under, and it hands those seeds on only to
-images which that list or a newer one names. The check is mutual on
-purpose: a requester that took seeds from an unverified sender could be
-given a key that someone outside an enclave knows, and would then publish
-it as its own.
+The check of the responder against the requester's accepted list, the
+adoption of the donor's list and the merge happen in one step at one
+reading of the clock. So after taking seeds from a donor, an instance's
+list is never older than the list the donor exported under, and it hands
+those seeds on only to images which that list or a newer one names. The
+check is mutual on purpose: a requester that took seeds from an unverified
+sender could be given a key that someone outside an enclave knows, and
+would then publish it as its own.
 
 **Replays.** A replayed request only produces ciphertext for the original
 requester's hand-off key. A response is bound to one request hash.

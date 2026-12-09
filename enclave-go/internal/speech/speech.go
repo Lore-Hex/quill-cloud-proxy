@@ -48,6 +48,13 @@ var elevenLabsVoices = []string{
 }
 
 var Models = map[string]Spec{
+	"minimax/speech-2.8-hd":               {"minimax", "speech-2.8-hd", []string{miniMaxVoice}, []string{"mp3"}, 256, 1, 1},
+	"minimax/speech-2.8-turbo":            {"minimax", "speech-2.8-turbo", []string{miniMaxVoice}, []string{"mp3"}, 256, 1, 1},
+	"elevenlabs/eleven-v4":                {"elevenlabs", "eleven_v4", elevenLabsVoices, []string{"pcm", "mp3"}, 10000, 1, 1},
+	"elevenlabs/eleven-v4-turbo":          {"elevenlabs", "eleven_v4_turbo", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"elevenlabs/eleven-v3-conversational": {"elevenlabs", "eleven_v3_conversational", elevenLabsVoices, []string{"pcm", "mp3"}, 5000, 1, 1},
+	"elevenlabs/eleven-flash-v2":          {"elevenlabs", "eleven_flash_v2", elevenLabsVoices, []string{"pcm", "mp3"}, 30000, 1, 1},
+
 	"hexgrad/kokoro-82m":                {"deepinfra", "hexgrad/Kokoro-82M", []string{"default"}, []string{"wav"}, 256, 1, 1},
 	"sesame/csm-1b":                     {"deepinfra", "sesame/csm-1b", []string{"default"}, []string{"wav"}, 256, 1, 1},
 	"canopylabs/orpheus-3b-0.1-ft":      {"deepinfra", "canopylabs/orpheus-3b-0.1-ft", []string{"default"}, []string{"wav"}, 256, 1, 1},
@@ -106,10 +113,16 @@ func Parse(raw []byte) (*Request, error) {
 	if !slices.Contains(spec.Voices, req.Voice) {
 		return nil, &RequestError{"voice", "unsupported voice; see the model's supported_voices"}
 	}
+	if spec.Provider == "minimax" && !miniMaxBillableText(req.Input) {
+		return nil, &RequestError{"input", "These MiniMax routes support printable ASCII text only"}
+	}
 	if req.Format == "" {
 		req.Format = "pcm"
 		if spec.Provider == "tinfoil" || spec.Provider == "deepinfra" {
 			req.Format = "wav"
+		}
+		if spec.Provider == "minimax" {
+			req.Format = "mp3"
 		}
 	}
 	if !slices.Contains(spec.Formats, req.Format) {
@@ -166,6 +179,9 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	key := c.keys[spec.Provider]
 	if key == "" {
 		return nil, &ProviderError{Status: 503}
+	}
+	if spec.Provider == "minimax" {
+		return c.generateMiniMax(ctx, spec, req, key)
 	}
 	url := "https://api.x.ai/v1/tts"
 	body := map[string]any{

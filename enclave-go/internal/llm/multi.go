@@ -183,6 +183,14 @@ func (m *multiClient) InvokeStreaming(
 		return fmt.Errorf("llm: private dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	if provider == "doubleword" {
+		client := m.direct[provider]
+		if client == nil || req == nil || option.UpstreamModel != doublewordKimi ||
+			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" {
+			return fmt.Errorf("llm/doubleword: managed realtime Kimi route required")
+		}
+		return client.InvokeStreaming(ctx, req, body, out, options...)
+	}
 	if provider == "perceptron-inc" {
 		client := m.direct[provider]
 		if client == nil || req == nil || option.UpstreamModel != "perceptron-mk1.5" ||

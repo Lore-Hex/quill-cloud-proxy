@@ -5,6 +5,8 @@ package llm
 import (
 	"context"
 	"strings"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 )
 
 // InvokeDecide dispatches a hosted decision request to the direct provider the
@@ -15,6 +17,22 @@ import (
 func (m *multiClient) InvokeDecide(ctx context.Context, req *DecideRequest, options ...InvokeOptions) (*DecideResponse, error) {
 	option := firstOptions(options)
 	provider := normalizeDirectProvider(option.Provider)
+	if req == nil {
+		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+	}
+	if host, _ := decide.ManagedDecision(req.Model); host != "" || managedDecisionBase(provider) != "" {
+		client := m.direct[host]
+		switch host {
+		case "deepinfra":
+			client = m.deepinfra
+		case "siliconflow":
+			client = m.siliconflow
+		}
+		if host == "" || host != provider || client == nil {
+			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+		}
+		return client.InvokeDecide(ctx, req, options...)
+	}
 	if req != nil && req.Model == googleDecisionModel {
 		if provider != googleDecisionHost || m.googleAIStudio == nil {
 			return nil, &DecideError{Provider: googleDecisionHost, Class: DecideErrConfig}

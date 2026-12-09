@@ -1,0 +1,694 @@
+package custody
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/hpke"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+	"time"
+)
+
+var (
+	// ErrEpochNotHeld is returned by a keyring operation for an epoch the
+	// keyring does not hold, or holds past its open_not_after. The two are
+	// one error on purpose: once a sweep has run they cannot be told apart.
+	ErrEpochNotHeld = errors.New("custody: the epoch is not held or has reached open_not_after")
+
+	// ErrUnknownKeyID is returned by NewRecipient when no held, unexpired
+	// epoch has a key with the given id.
+	ErrUnknownKeyID = errors.New("custody: no held epoch has a key with this id")
+
+	// ErrSealWindowClosed is returned by NewRecipient when the epoch's seal
+	// window ended two minutes ago or more.
+	ErrSealWindowClosed = errors.New("custody: the epoch's seal window has closed")
+)
+
+// KeyringOptions configures a Keyring. Every field but SelfZone is required.
+type KeyringOptions struct {
+	// Now is the platform clock. The keyring reads it through the custody
+	// clock of Lists, which never goes back, and judges every deadline
+	// against that, at every use.
+	Now func() time.Time
+	// Rand is the randomness source: crypto/rand.Reader in production.
+	Rand io.Reader
+	// SelfDigest is this instance's own image digest, from its own launcher
+	// token.
+	SelfDigest string
+	// SelfZone is this instance's own zone, from its own launcher token, as
+	// in us-central1-a. Its region counts as holding whatever this keyring
+	// holds. Without a zone of that shape no region is covered that way.
+	SelfZone string
+	// Lists is the instance's custody list state. An epoch is made only
+	// under an accepted, unexpired list that names SelfDigest.
+	Lists *ListState
+}
+
+// Keyring is the set of epochs an instance holds. It only grows, by union,
+// and an epoch leaves it only at open_not_after. Every operation refuses an
+// epoch from its open_not_after on, whether or not a sweep has run. A
+// Keyring is made by NewKeyring and is safe for concurrent use.
+type Keyring struct {
+	now        func() time.Time
+	self       string
+	selfRegion string
+	lists      *ListState
+
+	randMu sync.Mutex
+	rand   io.Reader
+
+	mu     sync.RWMutex
+	epochs map[EpochID]*heldEpoch
+	// swept holds the ids of epochs destroyed since the last Sweep call.
+	swept []EpochID
+	// heard maps a region to the time of the last valid request seen from
+	// another boot in it.
+	heard map[string]int64
+	// unheard is set when a request came from a region that could not be
+	// remembered because heard was full; unheardAt is when.
+	unheard   bool
+	unheardAt int64
+	// draining is the drain state: no epoch is made and none starts to be
+	// advertised.
+	draining bool
+}
+
+// heldEpoch is one epoch in the keyring: its record, its seed, the keys
+// derived from them once, and what this instance knows about its spread.
+type heldEpoch struct {
+	record EpochRecord
+	seed   Seed
+	keys   *epochKeys
+	// heldSince is when this keyring made or first imported the epoch.
+	heldSince int64
+	// regions are the regions in which another holder is known, at most
+	// maxKnownRegions.
+	regions map[string]struct{}
+	// advertised is set when this instance starts to advertise the epoch
+	// for sealing. It is never cleared.
+	advertised bool
+}
+
+// epochHandle is an epoch on its way out of or into the keyring during a
+// hand-off: a record and a seed handle, never seed bytes.
+type epochHandle struct {
+	record EpochRecord
+	seed   Seed
+}
+
+// NewKeyring returns an empty keyring.
+func NewKeyring(options KeyringOptions) (*Keyring, error) {
+	if options.Now == nil || options.Rand == nil || options.Lists == nil {
+		return nil, errors.New("custody: keyring needs a clock, a randomness source and a list state")
+	}
+	// The list state has checked its digest's form; this one must be it.
+	if options.SelfDigest != options.Lists.self {
+		return nil, errors.New("custody: keyring and list state disagree on this instance's image digest")
+	}
+	return &Keyring{
+		now:        options.Lists.clock.over(options.Now),
+		self:       options.SelfDigest,
+		selfRegion: regionOf(options.SelfZone),
+		lists:      options.Lists,
+		rand:       options.Rand,
+		epochs:     map[EpochID]*heldEpoch{},
+		heard:      map[string]int64{},
+	}, nil
+}
+
+// Create makes a new epoch and returns its record. The lifetimes are the
+// compiled ones: seal_not_after is created_at plus 7 days, open_not_after is
+// 35 days later. The epoch starts pending: this instance does not advertise
+// it until it has spread.
+//
+// Create refuses, with a *Refusal, when there is no accepted list
+// (no_accepted_list), when that list has expired (list_expired), when the
+// list does not name this instance's own digest at that moment
+// (self_not_listed), while the instance is draining (draining), and when
+// the keyring is at capacity (capacity).
+func (k *Keyring) Create() (EpochRecord, error) {
+	// Draw the epoch id and seed before taking the custody lock so the
+	// caller's randomness source never runs under it. Destroy the seed on
+	// every refusal or error before it is stored in the keyring.
+	var id EpochID
+	seed, err := k.freshEpoch(&id)
+	if err != nil {
+		return EpochRecord{}, err
+	}
+	stored := false
+	defer func() {
+		if !stored {
+			seed.destroy()
+		}
+	}()
+
+	// Read the clock, judge the accepted list and create the epoch in one
+	// step under the custody lock. Lock order: custody lock first, then
+	// k.mu.
+	k.lists.lockCustody()
+	defer k.lists.unlockCustody()
+	now := k.now().Unix()
+	list, err := k.lists.acceptedLocked(now)
+	if err != nil {
+		return EpochRecord{}, err
+	}
+	if !list.Contains(k.self) {
+		return EpochRecord{}, refuse(ReasonSelfNotListed)
+	}
+
+	record := EpochRecord{
+		Version:             epochVersion,
+		EpochID:             id,
+		CreatedAt:           now,
+		SealNotAfter:        now + sealWindowSeconds,
+		OpenNotAfter:        now + sealWindowSeconds + openWindowSeconds,
+		Rule:                RuleReleaseListV1,
+		GenesisDigest:       k.self,
+		GenesisListIssuedAt: list.IssuedAt(),
+	}
+	if err := record.validate(); err != nil {
+		return EpochRecord{}, err
+	}
+	keys, err := deriveEpochKeys(seed, record)
+	if err != nil {
+		return EpochRecord{}, err
+	}
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.sweepLocked(now)
+	if k.draining {
+		// Checked under the lock that guards the keyring, so that no epoch
+		// is added once the drain state is set.
+		keys.wipe()
+		return EpochRecord{}, refuse(ReasonDraining)
+	}
+	if len(k.epochs) >= maxEpochs {
+		keys.wipe()
+		return EpochRecord{}, refuse(ReasonCapacity)
+	}
+	if _, taken := k.epochs[id]; taken {
+		keys.wipe()
+		return EpochRecord{}, errors.New("custody: the new epoch id is already in use")
+	}
+	k.epochs[id] = &heldEpoch{record: record, seed: seed, keys: keys, heldSince: now, regions: map[string]struct{}{}}
+	stored = true
+	return record, nil
+}
+
+// SetDraining sets or clears the drain state. The deploy puts an instance
+// it is about to delete into it. While draining, an instance makes no epoch
+// and does not start to advertise one: an epoch it already advertises stays
+// advertised, and a pending one stays pending until the state is cleared.
+// Nothing else changes: it still answers requests, imports, opens, wraps,
+// signs and sweeps. Draining is never an input to who may receive a key.
+func (k *Keyring) SetDraining(draining bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.draining = draining
+}
+
+// Draining reports whether the instance is in the drain state.
+func (k *Keyring) Draining() bool {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	return k.draining
+}
+
+// freshEpoch reads an epoch id and then a seed from the randomness source.
+func (k *Keyring) freshEpoch(id *EpochID) (Seed, error) {
+	k.randMu.Lock()
+	defer k.randMu.Unlock()
+	if _, err := io.ReadFull(k.rand, id[:]); err != nil {
+		return Seed{}, fmt.Errorf("custody: read epoch id randomness: %w", err)
+	}
+	return newSeed(k.rand)
+}
+
+// Public returns every held, unexpired epoch, sorted by created_at and then
+// id. Each is marked as advertised or not, and the preferred one is marked.
+func (k *Keyring) Public() []EpochPublic {
+	return k.publicAt(k.now().Unix())
+}
+
+// Sealable returns the epochs this instance advertises for sealing: held,
+// inside their seal window, and spread. They are sorted by created_at and
+// then id. A held epoch inside its seal window that is not in this list is
+// pending.
+func (k *Keyring) Sealable() []EpochPublic {
+	all := k.publicAt(k.now().Unix())
+	sealable := all[:0]
+	for _, epoch := range all {
+		if epoch.Advertised {
+			sealable = append(sealable, epoch)
+		}
+	}
+	return sealable
+}
+
+// Preferred returns the epoch clients should seal to: the newest advertised
+// epoch inside its seal window, ties broken by the lowest id.
+func (k *Keyring) Preferred() (EpochPublic, bool) {
+	for _, epoch := range k.publicAt(k.now().Unix()) {
+		if epoch.Preferred {
+			return epoch, true
+		}
+	}
+	return EpochPublic{}, false
+}
+
+// Has reports whether the keyring holds the epoch and the epoch has not
+// reached open_not_after.
+func (k *Keyring) Has(id EpochID) bool {
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	_, err := k.liveLocked(id, now)
+	return err == nil
+}
+
+// NeedsEpoch reports whether the keyring holds no epoch inside its seal
+// window, advertised or pending.
+func (k *Keyring) NeedsEpoch() bool {
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	for _, epoch := range k.epochs {
+		if now < epoch.record.SealNotAfter {
+			return false
+		}
+	}
+	return true
+}
+
+// NeedsRotation reports whether no held epoch has more than 24 hours of seal
+// window left.
+func (k *Keyring) NeedsRotation() bool {
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	for _, epoch := range k.epochs {
+		if epoch.record.SealNotAfter-now > rotationMarginSeconds {
+			return false
+		}
+	}
+	return true
+}
+
+// Sweep destroys the seed and every derived key of each epoch at or past
+// open_not_after, and returns the ids destroyed since the last call, sorted.
+// Sweep is cleanup only: the deadline is enforced where a key is used.
+func (k *Keyring) Sweep() []EpochID {
+	now := k.now().Unix()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.sweepLocked(now)
+	destroyed := k.swept
+	k.swept = nil
+	slices.SortFunc(destroyed, func(a, b EpochID) int { return bytes.Compare(a[:], b[:]) })
+	return destroyed
+}
+
+// sweepLocked destroys every epoch at or past open_not_after.
+func (k *Keyring) sweepLocked(now int64) {
+	for id, epoch := range k.epochs {
+		if now < epoch.record.OpenNotAfter {
+			continue
+		}
+		epoch.seed.destroy()
+		epoch.keys.wipe()
+		delete(k.epochs, id)
+		k.swept = append(k.swept, id)
+	}
+}
+
+// liveLocked returns a held epoch that has not reached open_not_after. This
+// is where the deadline is checked for every key operation.
+func (k *Keyring) liveLocked(id EpochID, now int64) (*heldEpoch, error) {
+	epoch, held := k.epochs[id]
+	if !held {
+		return nil, ErrEpochNotHeld
+	}
+	if now >= epoch.record.OpenNotAfter {
+		return nil, ErrEpochNotHeld
+	}
+	return epoch, nil
+}
+
+// liveSortedLocked returns the held, unexpired epochs sorted by created_at
+// and then id.
+func (k *Keyring) liveSortedLocked(now int64) []*heldEpoch {
+	live := make([]*heldEpoch, 0, len(k.epochs))
+	for _, epoch := range k.epochs {
+		if now < epoch.record.OpenNotAfter {
+			live = append(live, epoch)
+		}
+	}
+	slices.SortFunc(live, func(a, b *heldEpoch) int { return compareRecords(a.record, b.record) })
+	return live
+}
+
+// compareRecords orders epochs by created_at and then id.
+func compareRecords(a, b EpochRecord) int {
+	if a.CreatedAt != b.CreatedAt {
+		if a.CreatedAt < b.CreatedAt {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(a.EpochID[:], b.EpochID[:])
+}
+
+// publicAt returns the public view of every held epoch that is unexpired at
+// now, sorted, with the advertised and the preferred ones marked. Looking is
+// what starts an epoch being advertised, so this takes the write lock.
+func (k *Keyring) publicAt(now int64) []EpochPublic {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	live := k.liveSortedLocked(now)
+	advertised := make([]bool, len(live))
+	var preferred *heldEpoch
+	for i, epoch := range live {
+		advertised[i] = k.advertisedLocked(epoch, now)
+		if !advertised[i] {
+			continue
+		}
+		if preferred == nil || epoch.record.CreatedAt > preferred.record.CreatedAt {
+			// At the same created_at the earlier one stays: live is sorted
+			// by created_at and then id, so it has the lower id.
+			preferred = epoch
+		}
+	}
+	out := make([]EpochPublic, 0, len(live))
+	for i, epoch := range live {
+		out = append(out, EpochPublic{
+			Record: epoch.record,
+			Keys: []PublicKeyInfo{
+				{KeyID: epoch.keys.x25519ID, Suite: SuiteX25519, PublicKey: bytes.Clone(epoch.keys.x25519Public)},
+				{KeyID: epoch.keys.xwingID, Suite: SuiteXWing, PublicKey: bytes.Clone(epoch.keys.xwingPublic)},
+			},
+			ResultSigningKey: bytes.Clone(epoch.keys.resultPublic),
+			PossessionKey:    bytes.Clone(epoch.keys.possessionPublic),
+			Advertised:       advertised[i],
+			Preferred:        epoch == preferred,
+		})
+	}
+	return out
+}
+
+// heldIDs returns the id of every held epoch unexpired at now, in ascending
+// order: the have list of a request.
+func (k *Keyring) heldIDs(now int64) []EpochID {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	ids := make([]EpochID, 0, len(k.epochs))
+	for id, epoch := range k.epochs {
+		if now < epoch.record.OpenNotAfter {
+			ids = append(ids, id)
+		}
+	}
+	slices.SortFunc(ids, func(a, b EpochID) int { return bytes.Compare(a[:], b[:]) })
+	return ids
+}
+
+// Recipient opens what a client sealed to one epoch key. It wraps the
+// library's HPKE context so that every Open checks the epoch's deadline
+// again. A Recipient is safe for concurrent use, but ciphertexts open only
+// in the order they were sealed.
+type Recipient struct {
+	keyring *Keyring
+	epoch   EpochID
+
+	mu sync.Mutex
+	// open is the library context's Open. The context holds the keys of
+	// this one sealed message, and stays in the closure.
+	open func(aad, ciphertext []byte) ([]byte, error)
+}
+
+// Open decrypts the next ciphertext of the context with its additional
+// data. It returns ErrEpochNotHeld from the epoch's open_not_after on.
+func (r *Recipient) Open(aad, ciphertext []byte) ([]byte, error) {
+	now := r.keyring.now().Unix()
+	r.keyring.mu.RLock()
+	_, err := r.keyring.liveLocked(r.epoch, now)
+	r.keyring.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	plaintext, err := r.open(aad, ciphertext)
+	if err != nil {
+		return nil, errors.New("custody: the ciphertext does not open")
+	}
+	return plaintext, nil
+}
+
+// NewRecipient opens an HPKE recipient context for the key with the given
+// id, and returns the epoch the key belongs to. It works for any held epoch
+// inside its seal window, advertised here or still pending: a peer may have
+// advertised it. It returns ErrUnknownKeyID when no held, unexpired epoch
+// has that key, and ErrSealWindowClosed from two minutes after the epoch's
+// seal_not_after.
+func (k *Keyring) NewRecipient(keyID string, enc, info []byte) (*Recipient, EpochID, error) {
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	for _, epoch := range k.liveSortedLocked(now) {
+		var key hpke.PrivateKey
+		switch keyID {
+		case epoch.keys.x25519ID:
+			key = epoch.keys.secret().x25519
+		case epoch.keys.xwingID:
+			key = epoch.keys.secret().xwing
+		default:
+			continue
+		}
+		if now >= epoch.record.SealNotAfter+recipientGraceSeconds {
+			return nil, EpochID{}, ErrSealWindowClosed
+		}
+		inner, err := hpke.NewRecipient(enc, key, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
+		if err != nil {
+			return nil, EpochID{}, errors.New("custody: the encapsulation is not valid for this key")
+		}
+		return &Recipient{keyring: k, epoch: epoch.record.EpochID, open: inner.Open}, epoch.record.EpochID, nil
+	}
+	return nil, EpochID{}, ErrUnknownKeyID
+}
+
+// WrapDEK wraps a 32-byte data key under an epoch with AES-256-GCM, a random
+// 12-byte nonce and the caller's additional data. The output is the nonce
+// followed by the ciphertext.
+func (k *Keyring) WrapDEK(id EpochID, dek, aad []byte) ([]byte, error) {
+	if len(dek) != dekSize {
+		return nil, errors.New("custody: a data key must be 32 bytes")
+	}
+	nonce := make([]byte, wrapNonceSize, wrapNonceSize+dekSize+wrapTagSize)
+	k.randMu.Lock()
+	_, err := io.ReadFull(k.rand, nonce)
+	k.randMu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("custody: read nonce randomness: %w", err)
+	}
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	epoch, err := k.liveLocked(id, now)
+	if err != nil {
+		return nil, err
+	}
+	return epoch.keys.secret().wrap.Seal(nonce, nonce, dek, aad), nil
+}
+
+// UnwrapDEK opens a data key that WrapDEK wrapped under the same epoch with
+// the same additional data.
+func (k *Keyring) UnwrapDEK(id EpochID, wrapped, aad []byte) ([]byte, error) {
+	if len(wrapped) != wrapNonceSize+dekSize+wrapTagSize {
+		return nil, errors.New("custody: a wrapped data key must be 60 bytes")
+	}
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	epoch, err := k.liveLocked(id, now)
+	if err != nil {
+		return nil, err
+	}
+	dek, err := epoch.keys.secret().wrap.Open(nil, wrapped[:wrapNonceSize], wrapped[wrapNonceSize:], aad)
+	if err != nil {
+		return nil, errors.New("custody: the wrapped data key does not open")
+	}
+	return dek, nil
+}
+
+// Sign signs message with the epoch's Ed25519 result-signing key. The
+// caller builds the message; bytes chosen by a party outside the enclave are
+// never passed here as they are.
+func (k *Keyring) Sign(id EpochID, message []byte) ([]byte, error) {
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	epoch, err := k.liveLocked(id, now)
+	if err != nil {
+		return nil, err
+	}
+	return ed25519.Sign(epoch.keys.secret().resultSign, message), nil
+}
+
+// MAC returns the HMAC-SHA-256 of message under the epoch's job record key.
+func (k *Keyring) MAC(id EpochID, message []byte) ([]byte, error) {
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	epoch, err := k.liveLocked(id, now)
+	if err != nil {
+		return nil, err
+	}
+	mac := hmac.New(sha256.New, epoch.keys.secret().recordMAC)
+	_, _ = mac.Write(message)
+	return mac.Sum(nil), nil
+}
+
+// ProvePossession signs the possession message of one epoch with that
+// epoch's possession key: the nonce, the boot id, the epoch id and the time
+// at, in Unix seconds. The possession key signs nothing else, so this takes
+// the message's parts and never bytes to sign as they are.
+func (k *Keyring) ProvePossession(id EpochID, nonce [32]byte, boot BootID, at int64) ([]byte, error) {
+	message, err := possessionMessage(nonce, boot, id, at)
+	if err != nil {
+		return nil, err
+	}
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	epoch, err := k.liveLocked(id, now)
+	if err != nil {
+		return nil, err
+	}
+	return ed25519.Sign(epoch.keys.secret().possession, message), nil
+}
+
+// possessionProofs signs, at the keyring's own time, the possession message
+// of every held, unexpired epoch, in ascending id order. It returns that
+// time and the drain state at that moment with the proofs.
+func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID) (at int64, draining bool, proofs []possessionProof, err error) {
+	at = k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	draining = k.draining
+	live := k.liveSortedLocked(at)
+	slices.SortFunc(live, func(a, b *heldEpoch) int { return bytes.Compare(a.record.EpochID[:], b.record.EpochID[:]) })
+	proofs = make([]possessionProof, 0, len(live))
+	for _, epoch := range live {
+		message, err := possessionMessage(nonce, boot, epoch.record.EpochID, at)
+		if err != nil {
+			return 0, false, nil, err
+		}
+		proofs = append(proofs, possessionProof{
+			epoch:     epoch.record.EpochID,
+			signature: ed25519.Sign(epoch.keys.secret().possession, message),
+		})
+	}
+	return at, draining, proofs, nil
+}
+
+// exportable returns every held epoch unexpired at now as a record and a
+// seed handle, sorted by created_at and then id. Only the hand-off's answer
+// path calls it; a source test pins that.
+func (k *Keyring) exportable(now int64) []epochHandle {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	live := k.liveSortedLocked(now)
+	handles := make([]epochHandle, 0, len(live))
+	for _, epoch := range live {
+		handles = append(handles, epochHandle{record: epoch.record, seed: epoch.seed})
+	}
+	return handles
+}
+
+// EpochRefusal names an incoming epoch that was not imported, and why:
+// epoch_conflict, epoch_expired, epoch_not_yet_valid, capacity or
+// epoch_unusable.
+type EpochRefusal struct {
+	EpochID EpochID
+	Reason  string
+}
+
+// importOutcome is what a merge did.
+type importOutcome struct {
+	added   []EpochID
+	skipped []EpochID
+	refused []EpochRefusal
+	total   int
+}
+
+// merge imports epochs that arrived in a verified bundle. The caller has
+// checked every record's form; merge applies the rules that depend on the
+// clock and on what is held, to each epoch on its own and in created_at and
+// then id order:
+//
+//   - an epoch bound to a rule this build does not implement is skipped;
+//   - an epoch at or past open_not_after is refused (epoch_expired);
+//   - an epoch made more than five minutes ahead of this clock is refused
+//     (epoch_not_yet_valid);
+//   - an epoch already held must have an equal record and an equal seed,
+//     compared in constant time; otherwise it is refused and the held one
+//     stays (epoch_conflict);
+//   - a new epoch is imported while there is room; at capacity it is
+//     refused (capacity), and no held epoch is dropped for it;
+//   - a new epoch whose keys cannot be derived is refused (epoch_unusable).
+//
+// Every epoch of the bundle that is held afterwards, new or not, is also
+// held by the bundle's sender: its region, if it has one, is recorded.
+// Deadlines are judged at now, supplied by the caller under the custody lock.
+func (k *Keyring) merge(incoming []epochHandle, senderRegion string, now int64) importOutcome {
+	ordered := slices.Clone(incoming)
+	slices.SortStableFunc(ordered, func(a, b epochHandle) int { return compareRecords(a.record, b.record) })
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.sweepLocked(now)
+	var outcome importOutcome
+	for _, epoch := range ordered {
+		id := epoch.record.EpochID
+		if _, implemented := ruleByID(epoch.record.Rule); !implemented {
+			outcome.skipped = append(outcome.skipped, id)
+			continue
+		}
+		if now >= epoch.record.OpenNotAfter {
+			outcome.refused = append(outcome.refused, EpochRefusal{EpochID: id, Reason: ReasonEpochExpired})
+			continue
+		}
+		if epoch.record.CreatedAt > now+clockSkewSeconds {
+			outcome.refused = append(outcome.refused, EpochRefusal{EpochID: id, Reason: ReasonEpochNotYetValid})
+			continue
+		}
+		if held, ok := k.epochs[id]; ok {
+			if held.record != epoch.record || !held.seed.equal(epoch.seed) {
+				outcome.refused = append(outcome.refused, EpochRefusal{EpochID: id, Reason: ReasonEpochConflict})
+				continue
+			}
+			held.knownIn(senderRegion)
+			continue
+		}
+		if len(k.epochs) >= maxEpochs {
+			outcome.refused = append(outcome.refused, EpochRefusal{EpochID: id, Reason: ReasonCapacity})
+			continue
+		}
+		keys, err := deriveEpochKeys(epoch.seed, epoch.record)
+		if err != nil {
+			outcome.refused = append(outcome.refused, EpochRefusal{EpochID: id, Reason: ReasonEpochUnusable})
+			continue
+		}
+		added := &heldEpoch{record: epoch.record, seed: epoch.seed, keys: keys, heldSince: now, regions: map[string]struct{}{}}
+		added.knownIn(senderRegion)
+		k.epochs[id] = added
+		outcome.added = append(outcome.added, id)
+	}
+	outcome.total = len(k.epochs)
+	return outcome
+}

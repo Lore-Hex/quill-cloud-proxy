@@ -552,6 +552,7 @@ configure_optional_provider_secret QUILL_BAIDU_SECRET trustedrouter-baidu-api-ke
 configure_optional_provider_secret QUILL_RIVERFLOW_SECRET trustedrouter-riverflow-api-key
 configure_optional_provider_secret QUILL_JUICE_SECRET trustedrouter-juice-api-key
 configure_optional_provider_secret QUILL_PERCEPTRON_INC_SECRET trustedrouter-perceptron-inc-api-key
+configure_optional_provider_secret QUILL_DOUBLEWORD_SECRET trustedrouter-doubleword-api-key
 
 # Azure Foundry stays dark until its account key exists. An explicitly supplied
 # empty value also keeps it disabled; this prevents an unrelated gateway roll
