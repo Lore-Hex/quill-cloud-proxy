@@ -233,8 +233,10 @@ func (c *heldClearance) look(ctx context.Context) error {
 	defer c.mu.Unlock()
 	switch {
 	case counts.look.givenUp():
-		c.givenUp, c.until = true, 0
+		// The marker is in the instance's memory now: clearLocked ends this
+		// job's clearance, as it does when another look saw the marker.
 	case c.givenUp:
+		// The job's own knowledge, which outlasts the instance's memory.
 	case c.turn > counts.turn:
 		// A look that began later has counted already.
 	default:

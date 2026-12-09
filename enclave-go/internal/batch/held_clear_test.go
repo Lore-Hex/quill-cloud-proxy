@@ -147,6 +147,12 @@ func TestAReadsLookIsAsOldAsItsBeginning(t *testing.T) {
 	if _, err := f.looks.forRead(ctx, heldTestID); err != nil || f.reads(heldTestID) != 2 {
 		t.Errorf("a second later: %v, %d looks, want a new one", err, f.reads(heldTestID))
 	}
+	// The new look is the one that is kept from then on: reads start on it
+	// for its own five minutes.
+	f.clocks.advanceRunning(heldReadLookFor)
+	if _, err := f.looks.forRead(ctx, heldTestID); err != nil || f.reads(heldTestID) != 2 {
+		t.Errorf("five minutes after the second look: %v, %d looks, want still two", err, f.reads(heldTestID))
+	}
 }
 
 func TestAReadsLookWhenTheStoreFailsOrHoldsSomethingElse(t *testing.T) {
@@ -440,16 +446,26 @@ func TestJobsAreClearEachOnItsOwn(t *testing.T) {
 }
 
 func TestTheJobItselfRemembersThatItsMarkerWasSeen(t *testing.T) {
-	// A worker's look saw the job's marker. Since then this instance looked
-	// for so many other jobs that its kept looks no longer hold this one,
-	// and the marker is gone from the store. The job is not clear all the
+	// A worker's look saw the job's marker. Since then this instance saw
+	// more markers of other jobs than it remembers (its memory of seen
+	// markers holds one job here), looked for more other jobs than it keeps
+	// looks of, and the marker is gone from the store. So the instance knows
+	// nothing of the job's marker any more. The job is not clear all the
 	// same: the job's own state says that its marker was seen.
 	ctx := context.Background()
 	f := newLooksFixture()
+	f.looks.seen = newHeldRemembered[heldMarkerLook](1)
 	working := f.looks.clearance(markerPoolID)
 	f.mark(t, markerPoolID, format3.PhaseMarked)
 	if err := working.look(ctx); !errors.Is(err, errHeldNotClear) {
 		t.Fatalf("the look that sees the marker: %v", err)
+	}
+	f.mark(t, heldTestID, format3.PhaseMarked)
+	if look, err := f.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked {
+		t.Fatalf("the look that sees another job's marker: %+v, %v", look, err)
+	}
+	if f.looks.markerSeen(markerPoolID) {
+		t.Fatal("the instance still remembers the job's marker")
 	}
 	for i := range heldLooksKept {
 		if _, err := f.looks.forRead(ctx, managedID(i)); err != nil {
@@ -805,5 +821,39 @@ func TestOfTwoLooksTheOneThatBeganLaterCountsWhateverTheyFound(t *testing.T) {
 				t.Errorf("tick %v: something that does not read, then nothing: the first look's call %v, may send %v, a read starts on state %v", tick, err, working.maySend(), read.state)
 			}
 		}
+	}
+}
+
+func TestAnAnswerThatArrivesAfterALaterLookWasForgottenChangesNothingForTheJob(t *testing.T) {
+	// Two looks of one worker are on their way. The later one finds
+	// something that does not read at the marker's name, so the job is not
+	// clear. Then the instance looks for more other jobs than it keeps looks
+	// of, and no longer keeps that look. Then the answer of the earlier
+	// look, nothing, arrives. For the job it changes nothing: the job knows
+	// the turn of the look that counts for it.
+	ctx := context.Background()
+	f := newLooksFixture()
+	working := f.looks.clearance(heldTestID)
+	inner := false
+	f.store.after = func(name string) {
+		if inner || name != lostMarkerName(heldTestID) {
+			return
+		}
+		inner = true
+		putObject(t, f.store.fakeTimedStore, lostMarkerName(heldTestID), []byte("x"))
+		if err := working.look(ctx); !errors.Is(err, errHeldNotClear) {
+			t.Errorf("the later look, which found something that does not read: %v", err)
+		}
+		for i := range heldLooksKept + 1 {
+			if _, err := f.looks.forRead(ctx, managedID(i)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := working.look(ctx); !errors.Is(err, errHeldNotClear) {
+		t.Errorf("the earlier look, answered last, after the later one was forgotten: %v", err)
+	}
+	if err := working.maySend(); !errors.Is(err, errHeldNotClear) {
+		t.Errorf("after both looks: %v", err)
 	}
 }
