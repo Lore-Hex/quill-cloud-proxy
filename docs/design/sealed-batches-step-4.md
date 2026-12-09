@@ -116,7 +116,9 @@ One JSON file, written with permissions that let only its owner read it.
      "state":"sealed" | "accepted" | "refused",
      "body":"orders-2026-12.sealed.body",
      "receipt":"<base64>", "refusal":"<base64>",
-     "replaces":{"batch_id":"batch_..","header":"<base64>","enc":"<base64>"},
+     "replaces":{"batch_id":"batch_..","header":"<base64>","enc":"<base64>",
+                 "epoch":{"id":"<32 hex>","result_signing_key":"<base64>"},
+                 "job_file":"orders-2026-12.sealed.json"},
      "custom_ids":["a","b"]}
 
 - `header`, `enc` and the result key are what step 3 calls the sealed job
@@ -136,9 +138,12 @@ One JSON file, written with permissions that let only its owner read it.
   holds the key refused the body. It is not the last word: a later
   `refresh` that finds the batch makes the job `accepted`.
 - `replaces` is in a job file that was made by sealing the requests of
-  another job again ("What the client does when the gateway says no"):
-  the id, the header and the `enc` of the job it replaces, which is all
-  that a read of that job needs.
+  another job again ("What the client does when the gateway says no").
+  It holds, copied from the file of the job it replaces: the id, the
+  header and the `enc`, which is what a read of that job needs; that
+  job's epoch id and `result_signing_key`, which is what checking the
+  read's answer needs; and the name of that job's file as the caller
+  gave it. It holds nothing of that job's result key.
 - `body` names a second file beside the job file: **the exact bytes of the
   create's body**, as sealed. The sealing cannot be repeated (the sender's
   side of the HPKE context is gone when sealing ends, by design), so
@@ -286,22 +291,27 @@ the batch may exist. From there the caller can run `create` on the job
 file again (the same bytes), `refresh` it, or ask for the requests to be
 sealed again (`reseal=True`, `--reseal` in the tool), knowing that a
 second batch may then run and be charged beside the first. After the
-epoch's `seal_not_after` has passed by more than two minutes, a create
-can no longer be accepted for the first time by an instance that keeps
-to step 3; it may still have been accepted before, and only something
-that the epoch signed for the batch tells.
+epoch's `seal_not_after` has passed by more than two minutes, no new
+attempt passes the epoch's check at an instance that keeps to step 3. An
+attempt that passed it before can still write its record afterwards, and
+with that write the batch is accepted. So a batch can be accepted later
+than the cutoff, and only something that the epoch signed for it tells.
 
 **Sealing again** is a new create in every respect: the key document is
 got and checked again, and there is a new `enc`, so a new batch id, a
 new job file and a new body file. The new job file names the job it
 replaces (`replaces`). From then on `refresh` and `wait` of the new job
-also read the replaced batch by its id, with its header and `enc`. If
-something that the epoch signed for it verifies, the first batch exists
-after all: the SDK says that both batches exist and names both job
-files. It does nothing more by itself: which of the two the caller
-keeps, and whether they delete the other's answers, is theirs to
-decide. The first job's file stays as it is, under its own name: it
-alone opens that batch's answers.
+also read the replaced batch by its id, with its header and `enc`, and
+check what comes back with the replaced job's `result_signing_key` from
+`replaces`: a receipt, a final summary or an answer. No key and no
+statement is taken from the answer itself. If one of the three verifies,
+the first batch exists after all: the SDK says that both batches exist
+and names both job files, the first by the name in `replaces`. It does
+nothing more by itself: which of the two the caller keeps, and whether
+they delete the other's answers, is theirs to decide. The first job's
+file stays as it is, under its own name: it alone opens that batch's
+answers. If it has been moved or lost since, the SDK still reports that
+the first batch exists, and says that it cannot find the file.
 
 | Answer to a read or a delete | The client |
 | --- | --- |
@@ -415,8 +425,11 @@ and nothing else changes.
   instance and signs a refusal for it on another, the SDK ends with one
   batch, found by its id. A receipt handed on from storage that does not
   verify leaves the create uncertain. After a reseal on the caller's
-  word, a first batch that turns out to exist is reported by `refresh`
-  of the new job.
+  word, under another epoch than the first job's, a first batch that
+  turns out to exist is reported by `refresh` of the new job in a later
+  process that was given the new job file alone, checked with the first
+  job's signing key from `replaces`. An answer that says the first batch
+  exists and holds nothing that verifies under that key is not believed.
 - **A validation error**: the detail is shown only when its signature
   verifies and it opens; a detail of another batch, a changed byte and a
   detail without one of its three members are each reported as an answer

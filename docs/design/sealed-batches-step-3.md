@@ -545,7 +545,10 @@ it writes into a record or deletes rests on a summary only after the
 check above.
 
 Two instances that finish the same job write the same answers or lose the
-create-only write, and only one summary that verifies is ever stored.
+create-only write, and only one summary that verifies is ever stored. For
+a Pool job the summary's `kept` is the kept list of the record as the
+finisher itself last wrote it. A worker whose rewrite of the record was
+refused has lost the job, as today, and writes no summary.
 
 Every write and every deletion of these steps asks first what step 2 asks
 of a worker: the permission, and that the job is clear. From this step on
@@ -579,7 +582,7 @@ request headers. What an instance does with `GET /api/beta/batches/{id}`:
 | --- | --- | --- |
 | 1 | The caller is authenticated as today | as today |
 | 2 | With the two headers: the batch id that they hash to is the id asked for, and the header's owner is the hash of the caller's API key | `404`, as for an unknown batch |
-| 3 | The job's deletion marker, with a look at most five minutes old | `410 batch_deleted` if there is one |
+| 3 | The job's deletion marker, with a look at most five minutes old | if there is one: `410 batch_deleted` to the owner, `404` to anyone else ("Deleting" says how the owner is known then) |
 | 4 | With the two headers: the final summary | if it exists, the **finished-answers branch** below; with `sealedDeleteMode` `on`, `410 batch_expired` instead once the job's 7 days are over |
 | 5 | The job's lost marker, as in step 2 | `410 sealing_key_lost` to the owner, `404` to others; with the two headers see "A lost key and a sealed job" |
 | 6 | The record, by the table of step 2, "Which path a job takes", with the six checks | as in step 2 |
@@ -639,6 +642,15 @@ unnoticed, or pass off another batch's or another run's answer.
 `DELETE /api/beta/batches/{id}`, with the two headers for a sealed job.
 The route is open where `sealedDeleteMode` is `on`.
 
+**A job that is already deleted.** The instance looks for the job's
+deletion marker first. If there is one, the deletion has happened, and
+all that is left to check is whether the caller is the one to be told:
+for a sealed job by the two headers, as step 2 of "Reading" does it; for
+an unsealed job by the marker's `owner`, which has to be the hash of the
+caller's API key. The owner is answered `200` with
+`{"id":"..","deleted":true}`, and anyone else `404`. Nothing else of the
+job has to be there for this, and no epoch. If there is no marker:
+
 1. The caller is authenticated, and is the owner: for a sealed job by step
    2 of "Reading", which needs no epoch; for an unsealed job by the five
    checks of step 2, which need it. So an unsealed job whose epoch is lost
@@ -654,20 +666,25 @@ The route is open where `sealedDeleteMode` is `on`.
 3. The **deletion marker** is written create-only at
    `deleted/<batch id>.json`:
 
-       {"v":1,"batch_id":"..","by":"owner","at":<unix>}
+       {"v":1,"batch_id":"..","owner":"<64 hex>","by":"owner","at":<unix>}
 
+   `owner` is the key hash of the job's owner, as step 1 established it.
+   It is in the marker for one purpose: to know the owner once the job's
+   objects are gone.
 4. Once a write or a read has shown the marker, the answer is `200` with
    `{"id":"..","deleted":true}`. From the first look that sees the marker,
-   every read of the job is `410 batch_deleted`, whatever else is there:
-   a deletion marker comes before a lost marker.
+   every read of the job is `410 batch_deleted` for its owner and `404`
+   for anyone else, whatever else is there: a deletion marker comes
+   before a lost marker.
 5. The instance removes the job's objects: everything under the job's
    artifact prefix, its final summary, its stored receipt, its finished
    record, and an active record if one is there. What it does not get
    done, the deletion task does.
 
-The marker stays until the bucket's deletion age, so that a later read is
-answered with `410` and not with `404`. It holds no content. Deleting is
-idempotent: a second `DELETE` finds the marker and answers `200`.
+The marker stays until the bucket's deletion age, so that a later read by
+the owner is answered with `410` and not with `404`. It holds no content.
+Deleting is idempotent: a second `DELETE` finds the marker and answers
+its owner `200`, on any instance and whatever is left of the job.
 
 No worker writes anything for a job that has a deletion marker ("clear",
 above). A write that was already on its way when the marker was written
@@ -676,7 +693,10 @@ active record that appears under a deleted job.
 
 Whoever can write the bucket can write a deletion marker, as they can
 delete the objects. The marker authorizes nothing but the removal of the
-objects of the job it names, by name.
+objects of the job it names, by name, and its `owner` gives nobody
+anything of the job: it decides who is told that the job is gone. A
+marker counts only under the name `deleted/<batch id>.json` of a
+well-formed batch id that is also its `batch_id`.
 
 ## The seven days
 
@@ -722,7 +742,12 @@ four minutes, in name order from where the last one stopped, over
 - For a deletion marker: it removes what is left of that job. This is
   the one thing it also does with `sealedDeleteMode` `off`.
 - For an ended job whose 7 days are over: it writes the deletion marker
-  (`"by":"age"`) and removes the job's objects, as "Deleting" does.
+  (`"by":"age"`) and removes the job's objects, as "Deleting" does. The
+  marker's `owner` is the one that the job's record states, as it is
+  stored: the finished record, or an active record if that is all there
+  is, or the lost marker of a job that was given up. When nothing states
+  one it is 64 zeros, which no caller's key hashes to. A sealed job's
+  owner is known from the two headers in any case.
 - For a lost marker, at once: the job's input and state objects, by name.
   The answers that the job had sealed stay for its 7 days ("A lost key
   and a sealed job").
@@ -988,7 +1013,7 @@ item runs. That is the trust the attestation carries.
 | The same sealed body again | as for a create whose id has a record or a final summary; `410` if it was deleted or given up since |
 | A read of a sealed job without the two headers | `400 sealed_header_required` |
 | The two headers do not hash to the id, or name another owner | `404` |
-| A read or a delete of a job that has a deletion marker | `410 batch_deleted` (a delete: `200`) |
+| A read or a delete of a job that has a deletion marker | for its owner `410 batch_deleted` (a delete: `200`), also when nothing else of the job is left; for anyone else `404` |
 | A delete of a job that has not ended, or that is being finished | `409 batch_not_finished` |
 | A delete while `sealedDeleteMode` is `off` | `404`, as an unknown route today |
 | A delete of a job of format 2 | `409 batch_format_old` |
@@ -1104,7 +1129,12 @@ know schema 2 does nothing with it.
   there, `409`; after it the marker comes first, a read is `410` from the
   first look that sees it, a stop after each step is completed by the
   task, a stale active record is removed, and a second delete is `200`; a
-  given-up job can be deleted; a job of format 2 is refused. With
+  given-up job can be deleted; a job of format 2 is refused. A second
+  delete on another instance, with every object of the job gone and with
+  a keyring that holds no epoch, is `200` for the owner of an unsealed
+  job and of a sealed one, and `404` for another key; so is a read, with
+  `410`. A marker under another name than its `batch_id`'s names nothing.
+  With
   `sealedDeleteMode` `off`: the route is today's `404` byte for byte, no
   read is refused for age, the task marks nothing and removes nothing by
   its own decision, and a deletion marker that is there is honoured and
@@ -1217,7 +1247,7 @@ JSON objects. Each has one spelling, by the rules of Appendix B.
 | stored answer | 256 MiB for the whole object | `v` 1, `index` integer, `run` (empty for a managed job), `enc` base64, `ciphertext` base64 of at least 17 bytes, `sig` base64 of 64 bytes, `state` a format 3 artifact |
 | answer as returned | | `index`, `run`, `enc`, `ciphertext`, `sig` as stored |
 | final summary | 4 MiB | `v` 1, `batch_id`, `header_hash` hex 64, `epoch` hex 32, `status` (`completed`, `expired`, `cancelled` or `failed`), `count`, `completed`, `failed`, `created_at`, `finalized_at`, `ended_at` integers (`ended_at` not later than `finalized_at`), `usage` {`prompt_tokens`, `completion_tokens`, `cost_microdollars` integers, `is_byok` true or false}, for a Pool job `kept` [{`run`, `items`}], `sig` base64 of 64 bytes |
-| deletion marker | 4 KiB | `v` 1, `batch_id`, `by` `owner` or `age`, `at` integer of at least 1 |
+| deletion marker | 4 KiB | `v` 1, `batch_id`, `owner` hex 64, `by` `owner` or `age`, `at` integer of at least 1 |
 
 The suites are the two of Appendix A. An encapsulation is 32 bytes for the
 X25519 suite and 1120 for X-Wing; a public key 32 and 1216.

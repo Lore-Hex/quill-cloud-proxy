@@ -85,13 +85,17 @@ name **files**, and the files are sent afterwards.
 Where the route's body would carry a file (a reference image, a frame, an
 input video; as a data URL or a base64 field today), the batch's body
 carries `{"$file":<k>}` instead, the index into the item's `files`. A body
-that carries media inline is refused: inside a batch, media goes in parts.
+that carries media inline is refused, as step 3 refuses a request that is
+not valid: inside a batch, media goes in parts.
 An item without files has no `files` field and is complete as it is.
 
 **The create.** The body is step 3's, with `"parts":true` in the `seal`
 block when any item has files. The enclave opens and validates the items
-as in step 3, checks the declared sizes against the kind's limits, and
-then:
+as in step 3, and checks the declared sizes against the kind's limits. A
+refusal that comes from what an item says (media inline, a file over a
+limit, too many files in an item) is step 3's `sealed_request_rejected`:
+the clear part says only that a request was not valid, and the item and
+the rule are in the sealed detail (step 3's rule 1). Then:
 
 - With no files in the batch, the create is step 3's create: the job
   exists and runs.
@@ -143,14 +147,26 @@ that it opens each stored artifact and then the part in it, one at a
 time. Then
 it rewrites the record from `uploading` to `validating`, and the job runs.
 A commit of a job that is already committed is answered as the first one
-was. A file that does not match its declared length or hash is `400`
-naming the item and the file, and **the job cannot be repaired**: the
+was. A file that does not match its declared length or hash is
+`400 batch_commit_rejected`, and **the job cannot be repaired**: the
 right bytes would have to be sealed for places that already had parts
 (rule 4). The job ends as `failed` without having been committed ("A job
 that ends without a commit", below), and the client makes the batch
 again: a new create, so a new encapsulation, a new parts secret and a
 new batch id. The SDKs make this case all but impossible on their side
 ("SDKs and the tool").
+
+Which item and which file did not match comes from what the sealed items
+say, so it is not in the clear part of that answer. It is in a sealed
+detail, made as step 3 makes the detail of a validation error, with
+labels of its own (Appendix D):
+
+    {"error":{"code":"batch_commit_rejected",
+              "detail":{"enc":"..","ciphertext":"..","sig":".."}}}
+
+The detail is given with that one answer. A commit that is sent again
+finds a job that is not `uploading` and is answered
+`409 batch_not_uploading`.
 
 **The upload window and the job's times.** A job that is `uploading` has
 24 hours from its create to be committed.
@@ -180,8 +196,10 @@ plus 48 hours (24 to upload, 24 to run) and `end_bound` is
 no commit: its record never has `committed_at`, and its deadline is
 `deadline_bound`, the create plus 24 hours, as in step 2.
 
-Check four of step 2 compares the record with the manifest. For a `v` 3
-manifest it is, exactly:
+Check four of step 2 compares the record with the manifest. It keeps
+every other comparison of step 2 (the id, the owner, the endpoint, the
+model, the count, the create time). Its comparison of the deadline is,
+for a `v` 3 manifest, exactly:
 
 - a manifest without files: `committed_at` is absent, and the record's
   deadline equals `deadline_bound`;
@@ -201,8 +219,46 @@ end that is acted on if that is earlier. For a job with files that hard
 end is before `end_bound`, so a job that was committed early does not
 keep its answers longer for the upload time it did not use.
 
+**How a job leaves `uploading`.** There are three ways out. Each is one
+rewrite of the record at the generation that was read, so exactly one of
+them happens:
+
+- **The commit** rewrites `uploading` to `validating`, with
+  `committed_at`. Before it reads the files it checks by its own clock
+  that the window is still open, and `committed_at` is that reading of
+  the clock. If the window has closed, the commit is answered
+  `409 batch_not_uploading` and rewrites nothing.
+- **A commit that finds a file that does not match** rewrites `uploading`
+  to `failed`, without `committed_at`.
+- **The end of the window.** A worker that meets an `uploading` record
+  whose deadline has passed rewrites it to `expired`, without
+  `committed_at`.
+
+Whoever loses reads the record again and goes by what it says. A commit
+that lost to `expired` or `failed` answers `409 batch_not_uploading`. A
+commit that lost to another commit answers as that one did. A worker
+that lost to a commit does nothing more for the upload: the job is an
+ordinary job now, and the worker writes no error answer and no summary
+for it and deletes nothing of it.
+
+**A job without `committed_at` is never claimed the way a running job
+is.** Step 2's claim writes `in_progress` with the worker's lease, and for
+a job with files that status belongs to committed jobs (check four). A
+worker that works on a job without `committed_at`, to end its window or
+to finish it afterwards, writes its lease into the record and leaves the
+status as it is: `uploading` until one of the rewrites above, then
+`expired` or `failed` through all of finishing, in the active record and
+in the finished one. So a stop at any point leaves a record that passes
+check four, and the next worker goes on from it. The error answers, the
+summary and the deletions of a job that ended without a commit are
+written only after the rewrite to `expired` or `failed` has succeeded.
+Nothing is sent to a provider for a job whose record has no
+`committed_at`.
+
 What an observer of storage or of the network sees more than for a text
-batch: how many files each item has, and each file's size.
+batch: how many files each item has, each file's size, which parts have
+arrived, and of a commit that was refused, that it was. Not which item or
+which file a refusal is about.
 
 ## Running a media item
 
@@ -246,6 +302,11 @@ stored answer carries `{"$file":<k>}` and a `files` list:
 
 A provider's URL is never passed on: the enclave fetches the file and the
 customer gets it from us, sealed.
+
+An answer without files has an empty `files` list: an error (the
+`batch_item_not_run` of a job that ended without a commit among them),
+or an answer that is JSON only. It names an attempt all the same, under
+which nothing is stored.
 
 **A file.** For each file, one HPKE sender context to the customer's
 result key, with an `info` that names the batch, the item, the file and
@@ -292,9 +353,11 @@ reply does not carry the files. Each is fetched on its own:
 
     GET /api/beta/batches/{id}/items/{i}/files/{k}
 
-with the two headers. The instance checks the caller as always, reads the
-item's answer to learn the attempt and the number of parts, and streams
-the stored parts of that attempt in order. The body is exactly the parts
+with the two headers. The instance checks the caller as always and makes
+the checks of a read of the job first (step 3, "Reading": the deletion
+marker, and the 7 days where deleting is on). Then it reads the item's
+answer to learn the attempt and the number of parts, and streams the
+stored parts of that attempt in order. The body is exactly the parts
 one after another, each as a 4-byte big-endian length followed by that
 many bytes of the sealed part (the ciphertext with its tag), and nothing
 else; the client knows from the answer's `files` how many parts to
@@ -344,8 +407,8 @@ its price today.
 | Case | Answer |
 | --- | --- |
 | A media create without a `seal` block | `400 sealed_batch_required` |
-| Media inline in an item's body | `400`, naming the item |
-| A declared file over a limit, too many files or items | `400` |
+| Media inline in an item's body, a declared file over a limit, too many files in an item | step 3's `400 sealed_request_rejected`: the item and the rule are in the sealed detail |
+| Too many items | `400`, in the clear: the number of items is in the clear |
 | The account's storage hold is refused | `402` or `429`, as the control plane says |
 | A part for a job that is not `uploading` | `409 batch_not_uploading` |
 | A part that does not open | `400 sealed_part_invalid` |
@@ -353,7 +416,7 @@ its price today.
 | A part for a place whose stored object does not open | `500 batch_state_invalid`; the stored object stays |
 | A part beyond the declared count or length | `400` |
 | A commit with parts missing | `409 batch_parts_missing`, with how many |
-| A commit whose file does not match its declared length or hash | `400`, naming the item and the file; the job is `failed` and has to be made again |
+| A commit whose file does not match its declared length or hash | `400 batch_commit_rejected`, with the item and the file in a sealed detail; the job is `failed` and has to be made again |
 | An upload window that ran out | the job is `expired`; a part or a commit is `409 batch_not_uploading` |
 | A file of an item that has not finished | `409 batch_item_not_finished` |
 
@@ -446,6 +509,24 @@ switch of this design.
   part missing or a wrong file runs nothing; the window ends the job with
   nothing charged and its parts deleted; the storage hold is taken before
   the first part and released at the end.
+- **Leaving `uploading`**: a commit and the end of the window, started at
+  the same moment in both orders: exactly one rewrite succeeds; after a
+  commit has won, nothing of an upload's ending is written (no error
+  answer, no summary, no deletion); after the window's end has won, the
+  commit is `409` and nothing runs. A stop after the worker's lease write
+  on an `uploading` job, after the rewrite to `expired` or `failed`, and
+  after each step of the finishing is taken up by the next worker, and
+  the record passes check four at each of those points on another
+  instance. No record without `committed_at` ever has another status
+  than `uploading`, `expired` or `failed`, and nothing is sent to a
+  provider for it. A commit that began inside the window and whose
+  rewrite lands after it has a `committed_at` inside the window, or has
+  lost to the window's end.
+- **Sealed stays sealed, for media**: for each refusal of a create that
+  comes from an item (media inline, a file over a limit, too many files)
+  and for a commit whose file does not match, the clear part of the
+  answer is the same bytes whichever item and file it was, and the sealed
+  detail verifies, opens under the result key and names them.
 - **Video items**: a stop after each state is taken up from that state; a
   submit is never repeated for a job whose `submitted` state is stored;
   the hard end ends polling.
@@ -522,6 +603,8 @@ step 3's.
 | nonce of output part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
 | additional data of output part `p` | `trustedrouter-sealed-v1/batch-file-part` | batch id text, index u64, `k` u64, `p` u64, `last` u64 |
 | digest of an output file | `trustedrouter-sealed-v1/batch-file-digest` (SHA-256 of the canonical bytes) | part count u64, then the SHA-256 of each sealed part in order, each as a hash |
+| `info` of a commit error's sealed detail | `trustedrouter-sealed-v1/batch-commit-error` | batch id text, header hash |
+| signature input of a commit error's sealed detail (signed as is) | `trustedrouter-sealed-v1/batch-commit-error-sig` | batch id text, header hash, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
 
 An input part and an output part are AES-256-GCM with the key, nonce and
 additional data above. A key is used for one file. Under one key each
@@ -544,7 +627,8 @@ sealed items, which the header's context covers.
 | item plaintext of a media create | part of the create | `custom_id`, `body`, and when it has files `files` [{`bytes` integer of at least 1, `sha256` hex 64, `media_type`}] |
 | manifest, `v` 3 | 16 KiB | the fields of `v` 2, and after `seal`: `media` {`route`, `parts_secret` base64 of 32 bytes, `files` integer, `bytes` integer}. `deadline_bound` is `created_at` plus 172800 when `files` is at least 1 and plus 86400 otherwise; `end_bound` is `deadline_bound` plus 3600 |
 | record of a media job, inside the envelope (`schema` 3) | as step 2 | today's fields and step 3's, and `committed_at`, an integer of at least 1, present exactly when the job was committed. What it and the record's deadline have to be beside the manifest is check four, under "The upload window and the job's times" |
-| stored answer of a media item | as step 3 | step 3's fields, and after `ciphertext`: `attempt` hex 32 and `files` [{`bytes`, `media_type`, `parts` integer of at least 1, `enc` base64, `digest` hex 64}]. The signature input of step 3 gains, after the ciphertext's hash, the attempt as an id16 and the SHA-256 of the `files` array's stored bytes, as a hash |
+| stored answer of a media item | as step 3 | step 3's fields, and after `ciphertext`: `attempt` hex 32 and `files`, a list that may be empty, of {`bytes`, `media_type`, `parts` integer of at least 1, `enc` base64, `digest` hex 64}. The signature input of step 3 gains, after the ciphertext's hash, the attempt as an id16 and the SHA-256 of the `files` array's stored bytes, as a hash |
 | answer of a media item as returned | | `index`, `run`, `enc`, `ciphertext`, `attempt`, `files`, `sig` as stored; `files` in the exact bytes that are stored, since their hash is under the signature |
+| sealed detail of a commit error, and its plaintext | as step 3's for a validation error | the detail as step 3's: `enc`, `ciphertext`, `sig`, sealed to the result key as an answer is, with the `info` and the signature input above. The plaintext as step 3's, with one more member: `file`, an integer from 0, the position of the file in the item's `files` |
 | stored input part | a plaintext of at most 4 MiB and 16 bytes, and the format's overhead | a format 3 artifact (Appendix B) under the held key, and nothing beside it. Its plaintext is the sealed part exactly as it arrived: the part's ciphertext followed by its 16-byte tag. Its name is `artifacts/<batch id>/parts/<i as 8 digits>/<k as 2 digits>/<p as 4 digits>.enc`, which the artifact's additional data binds, as for every format 3 artifact |
 | stored output part | 4 MiB and 16 bytes | the sealed bytes as they are returned, and nothing else, at `artifacts/<batch id>/files/<i as 8 digits>/<attempt as 32 hex>/<k as 2 digits>/<p as 4 digits>.bin` |
