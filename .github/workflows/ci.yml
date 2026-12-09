@@ -342,6 +342,12 @@ jobs:
           python3 tools/test_relieve_mig_stockout.py
           python3 tools/test_ensure_trustedrouter_control_host_cert.py
           python3 -m unittest discover -s tools -p 'test_maple*.py'
+      - name: Test custody list publisher
+        timeout-minutes: 10
+        run: |
+          python3 tools/test_custody_list.py
+          python3 tools/test_custody_list_step.py
+          python3 tools/test_custody_list_workflows.py
       - name: Verify the attestation dependency lock
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags
