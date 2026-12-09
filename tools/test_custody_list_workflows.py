@@ -119,8 +119,21 @@ class CustodyWorkflowContractTests(unittest.TestCase):
 
         # Timeouts, dependencies, outputs and conditions.
         self.assertEqual(jobs["issue"]["timeout-minutes"], 15)
-        self.assertEqual(jobs["confirm"]["timeout-minutes"], 16)
+        self.assertEqual(jobs["confirm"]["timeout-minutes"], 51)
         self.assertEqual(jobs["report"]["timeout-minutes"], 5)
+        # The runner's limit for `confirm` is the tool's own worst case and the 146 seconds
+        # that the design leaves for the job's setup: the two numbers move together.
+        spec = importlib.util.spec_from_file_location("write_custody_list_limits", TOOLS / "write-custody-list.py")
+        assert spec is not None and spec.loader is not None
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        worst = (
+            tool.CONFIRM_PHASE1_SECONDS
+            + tool.CONFIRM_DISPATCH_MAX_SECONDS
+            + tool.STOP_OVERHEAD_SECONDS
+            + tool.CONFIRM_PHASE2_SECONDS
+        )
+        self.assertEqual(jobs["confirm"]["timeout-minutes"] * 60 - worst, 146.0)
         self.assertEqual(set(jobs["issue"]["outputs"].keys()), {"list_sha256", "degraded", "unhealthy"})
         self.assertEqual(jobs["confirm"]["needs"], "issue")
         self.assertEqual(jobs["report"]["needs"], ["issue", "confirm"])

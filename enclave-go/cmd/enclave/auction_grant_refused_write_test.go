@@ -12,6 +12,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 )
 
 // A write of the provider's output that the gateway's own end of the stream
@@ -45,7 +46,8 @@ func TestAuctionGrantWriteTheGatewayRefusedIsNotTheProvidersFailure(t *testing.T
 
 	closed := make(chan struct{})
 	var refused atomic.Bool
-	provider := streamingProviderFunc(func(_ context.Context, w io.Writer, _ llm.InvokeOptions) error {
+	provider := streamingProviderFunc(func(ctx context.Context, w io.Writer, _ llm.InvokeOptions) error {
+		upstreamtrace.MarkAsked(ctx) // a provider that answered
 		if _, err := io.WriteString(w, "first"); err != nil {
 			return err
 		}

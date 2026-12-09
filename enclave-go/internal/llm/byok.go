@@ -16,6 +16,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 )
 
 var claude5Generation = regexp.MustCompile(`claude-[a-z][a-z0-9]*-5([.-]|$)`)
@@ -203,11 +204,23 @@ func invokeOpenAICompatibleBYOKStreaming(
 	out io.Writer,
 	options InvokeOptions,
 ) error {
-	httpc, err := byokTransport(provider, tinfoilHTTPClientGetter)
+	httpc, err := byokClient(ctx, provider, tinfoilHTTPClientGetter)
 	if err != nil {
 		return err
 	}
 	return invokeOpenAICompatibleBYOKStreamingWithClient(ctx, httpc, provider, req, body, out, options)
+}
+
+// byokClient is byokTransport for ctx's invocation. Tinfoil's attested client
+// is built on a context of its own and may fetch the provider's attestation
+// while it is built, so a failure to build it marks ctx as having reached the
+// provider, as resolveHTTPClient does for the managed route.
+func byokClient(ctx context.Context, provider string, verifiedTinfoil func() (*http.Client, error)) (*http.Client, error) {
+	httpc, err := byokTransport(provider, verifiedTinfoil)
+	if err != nil && provider == "tinfoil" {
+		upstreamtrace.MarkAsked(ctx)
+	}
+	return httpc, err
 }
 
 func byokTransport(provider string, verifiedTinfoil func() (*http.Client, error)) (*http.Client, error) {

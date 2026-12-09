@@ -36,7 +36,7 @@
 #                                write-custody-list.py confirm on Python's
 #                                monotonic clock (180s phase 1, then dispatch
 #                                publish-trust-page.yml at most once with a 30s
-#                                limit, then 600s phase 2 from when dispatch
+#                                limit, then 2700s phase 2 from when dispatch
 #                                returns; in phase 2, dispatch
 #                                publish-trust-s3.yml at most once when the
 #                                first host has the list and the second has

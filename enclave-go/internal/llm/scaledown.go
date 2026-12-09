@@ -195,7 +195,7 @@ func (c *openAICompatibleClient) invokeScaleDown(ctx context.Context, req *qtype
 	request.Header.Set("x-api-key", c.apiKey)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", "TrustedRouter/1.0")
-	httpc, err := c.resolveHTTPClient()
+	httpc, err := c.resolveHTTPClient(ctx)
 	if err != nil || httpc == nil {
 		return fmt.Errorf("llm/scaledown: http client unavailable")
 	}

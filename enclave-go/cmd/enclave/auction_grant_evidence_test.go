@@ -17,18 +17,23 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 )
 
 // auctionStep is one scripted invocation of the provider's adapter: whether
 // it first reports the provider's success status line, whether it then writes
 // the start of an answer, and what it does after that (return err, wait for
-// the context to end, end without output, or answer in full).
+// the context to end, end without output, or answer in full). A step stands
+// for an adapter that reached the provider and marks its invocation so,
+// unless beforeSending: then it is an adapter that refused before asking the
+// network for anything, and it returns err at once.
 type auctionStep struct {
-	open    bool
-	partial bool
-	err     error
-	block   bool
-	empty   bool
+	open          bool
+	partial       bool
+	err           error
+	block         bool
+	empty         bool
+	beforeSending bool
 }
 
 // auctionScriptedLLM plays its steps in order and repeats the last one.
@@ -50,6 +55,10 @@ func (f *auctionScriptedLLM) InvokeStreaming(
 	step := f.steps[min(f.calls, len(f.steps)-1)]
 	f.calls++
 	f.mu.Unlock()
+	if step.beforeSending {
+		return step.err
+	}
+	upstreamtrace.MarkAsked(ctx)
 	if step.open {
 		upstreamerror.Open(out)
 	}
@@ -134,7 +143,7 @@ func TestAuctionGrantProviderAttemptClassifier(t *testing.T) {
 		{"fault in the request, a write refused", &auctionClientInputError{err: errors.New("invalid input")}, 5, false, true, false, attempt{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			counted, got := auctionProviderAttempt(tc.err, tc.output, tc.cancelled, tc.refused)
+			counted, got := auctionProviderAttempt(tc.err, tc.output, tc.cancelled, tc.refused, true)
 			if counted != tc.wantCounted || got != tc.want {
 				t.Fatalf("auctionProviderAttempt = (%t, %+v), want (%t, %+v)", counted, got, tc.wantCounted, tc.want)
 			}
