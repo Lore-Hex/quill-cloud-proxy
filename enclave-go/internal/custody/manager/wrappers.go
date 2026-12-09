@@ -50,7 +50,14 @@ func (s timeoutStore) Delete(ctx context.Context, name string, generation int64)
 }
 
 // serializedTokens wraps a TokenVerifier so that at most one verification runs
-// at a time across the manager. Waiters leave promptly when ctx ends.
+// at a time across the manager, each attempt (wait plus inner call) bounded by
+// verifyAttemptTimeout. Waiters leave promptly when ctx ends.
+//
+// If the attempt's context has ended by the time the inner verifier returns
+// success, VerifyToken refuses that success and returns the context's error
+// with a zero value instead. This does not promise that nothing is committed
+// after a context ends: the core's commit that follows a returned result is
+// not tied to the context.
 type serializedTokens struct {
 	sem   chan struct{}
 	inner custody.TokenVerifier
@@ -63,6 +70,10 @@ func newSerializedTokens(inner custody.TokenVerifier) *serializedTokens {
 	}
 }
 
+// VerifyToken runs at most one token verification at a time within
+// verifyAttemptTimeout. A successful inner result is refused when the attempt's
+// context had ended by the time the verifier returned; any inner error is
+// returned unchanged.
 func (s *serializedTokens) VerifyToken(ctx context.Context, token []byte, audience string) (custody.PeerEvidence, error) {
 	if err := ctx.Err(); err != nil {
 		return custody.PeerEvidence{}, err
@@ -78,11 +89,25 @@ func (s *serializedTokens) VerifyToken(ctx context.Context, token []byte, audien
 	if err := callCtx.Err(); err != nil {
 		return custody.PeerEvidence{}, err
 	}
-	return s.inner.VerifyToken(callCtx, token, audience)
+	ev, err := s.inner.VerifyToken(callCtx, token, audience)
+	if err != nil {
+		return custody.PeerEvidence{}, err
+	}
+	if err := callCtx.Err(); err != nil {
+		return custody.PeerEvidence{}, err
+	}
+	return ev, nil
 }
 
 // serializedLists wraps a ListVerifier so that at most one verification runs
-// at a time across the manager. Waiters leave promptly when ctx ends.
+// at a time across the manager, each attempt (wait plus inner call) bounded by
+// verifyAttemptTimeout. Waiters leave promptly when ctx ends.
+//
+// If the attempt's context has ended by the time the inner verifier returns
+// success, VerifyCustodyList refuses that success and returns the context's
+// error with a zero value instead. This does not promise that nothing is
+// committed after a context ends: the core's commit that follows a returned
+// result is not tied to the context.
 type serializedLists struct {
 	sem   chan struct{}
 	inner custody.ListVerifier
@@ -95,6 +120,10 @@ func newSerializedLists(inner custody.ListVerifier) *serializedLists {
 	}
 }
 
+// VerifyCustodyList runs at most one list verification at a time within
+// verifyAttemptTimeout. A successful inner result is refused when the attempt's
+// context had ended by the time the verifier returned; any inner error is
+// returned unchanged.
 func (s *serializedLists) VerifyCustodyList(ctx context.Context, listDocument, listBundle []byte) (time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return time.Time{}, err
@@ -110,7 +139,14 @@ func (s *serializedLists) VerifyCustodyList(ctx context.Context, listDocument, l
 	if err := callCtx.Err(); err != nil {
 		return time.Time{}, err
 	}
-	return s.inner.VerifyCustodyList(callCtx, listDocument, listBundle)
+	integratedAt, err := s.inner.VerifyCustodyList(callCtx, listDocument, listBundle)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := callCtx.Err(); err != nil {
+		return time.Time{}, err
+	}
+	return integratedAt, nil
 }
 
 // lockedReader serializes reads from Options.Rand so concurrent goroutines

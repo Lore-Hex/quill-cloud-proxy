@@ -128,8 +128,6 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 				if !now.Before(eligibleAt) && (s.nextColdCreateAt.IsZero() || !now.Before(s.nextColdCreateAt)) {
 					if m.tryCreateEpoch(ctx, s) {
 						s.nextColdCreateAt = time.Time{}
-						needsEpoch = m.keyringRef.NeedsEpoch()
-						needsRotation = m.keyringRef.NeedsRotation()
 					} else if ctx.Err() != nil {
 						return
 					} else {

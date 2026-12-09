@@ -351,6 +351,10 @@ func serveDecide(
 		}
 	}
 	if decide.IsHostedModel(req.Model) {
+		if host, _ := decide.ManagedDecision(req.Model); host != "" && len(req.Images) > 0 {
+			writeOpenAIError(conn, 400, "images are not supported for this model", "invalid_request_error", "bad_request", "images")
+			return
+		}
 		// A hosted decision model has no thinking to turn on and no token
 		// budget, and its hosts are the vendor and its relay in that order.
 		// Saying so beats silently ignoring the parameter. "Set" means a value
@@ -405,6 +409,9 @@ func exactGoogleDecisionRoute(options []llm.InvokeOptions) bool {
 }
 
 func hostedDecisionPin(model string) (host, upstream string) {
+	if host, native := decide.ManagedDecision(model); host != "" {
+		return host, native
+	}
 	if model == "google/gemini-decision-1" {
 		return "google-ai-studio", "gemini-decision-1"
 	}
@@ -478,7 +485,9 @@ func serveHostedDecide(
 
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
-	if req.Provider != nil && !trEnabled {
+	managedHost, _ := decide.ManagedDecision(publicModel)
+	requiresExactAuth := req.Provider != nil || managedHost != ""
+	if requiresExactAuth && !trEnabled {
 		writeError(conn, 503, "pinned decisions require route authorization")
 		return
 	}
@@ -491,7 +500,7 @@ func serveHostedDecide(
 		}
 		var err error
 		authorize := trGateway.AuthorizeEmbeddingsWithRoute
-		if len(req.Images) > 0 || req.Provider != nil {
+		if len(req.Images) > 0 || requiresExactAuth {
 			authorize = trGateway.AuthorizeEmbeddingsWithRouteSync
 		}
 		authorization, err = authorize(ctx, bearer, authReq, inputTokens, decideRouteType)
@@ -510,7 +519,7 @@ func serveHostedDecide(
 		}
 	}
 	if trEnabled {
-		if req.Provider != nil && !exactPinnedDecisionAuthorization(publicModel, authorization) {
+		if requiresExactAuth && !exactPinnedDecisionAuthorization(publicModel, authorization) {
 			refund(503, "decision_route_unavailable")
 			writeError(conn, 503, "no eligible pinned decision route")
 			return

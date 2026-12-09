@@ -11,6 +11,8 @@ import (
 	"net/textproto"
 	"strconv"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 )
 
 type Client struct {
@@ -151,6 +153,21 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 		return nil, errors.New("invalid transcription JSON")
 	}
 	var text string
+	if spec.UsesProviderSeconds() {
+		// The control plane quotes whole seconds. Never settle the quoted
+		// amount when the provider reports a different or missing meter.
+		var meter struct {
+			Type    string `json:"type"`
+			Seconds int    `json:"seconds"`
+		}
+		var returnedModel string
+		if decide.CheckNoDuplicateKeys(data) != nil ||
+			req.DurationMS < 1 || req.DurationMS > MaxDurationMS ||
+			json.Unmarshal(upstream["usage"], &meter) != nil || meter.Type != "duration" || meter.Seconds != req.WholeSeconds() ||
+			(upstream["model"] != nil && (json.Unmarshal(upstream["model"], &returnedModel) != nil || returnedModel != spec.Upstream)) {
+			return nil, errors.New("transcription provider duration or identity mismatch")
+		}
+	}
 	if upstream["text"] == nil || bytes.Equal(upstream["text"], []byte("null")) || json.Unmarshal(upstream["text"], &text) != nil {
 		return nil, errors.New("missing transcription text")
 	}

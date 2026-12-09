@@ -43,7 +43,15 @@ type Options struct {
 	// FetchLists fetches signed custody list pairs. It must return promptly
 	// when ctx ends.
 	FetchLists func(ctx context.Context) ([]ListPair, error)
-	// Now returns the current platform time. It must be a quick local call.
+	// Now returns the current platform time. It must be a quick local call and
+	// must not panic. If it does panic, the panic propagates to the caller: no
+	// clock or custody lock stays held, and the step that needed the reading
+	// (an authorization, an export, a commit, or a publication) does not happen
+	// and never proceeds on an old reading. Steps that completed before the
+	// panic stay completed (for example, a custody list adopted earlier in the
+	// same call). The manager's own loops are supervised and restarted after a
+	// panic, whereas a caller that invokes the keyring returned by Keyring()
+	// directly receives the panic itself.
 	Now func() time.Time
 	// Rand supplies randomness (crypto/rand.Reader in production). Read must be
 	// a quick local call.
@@ -133,6 +141,10 @@ type Manager struct {
 	reqOutState  requestsOutState
 	reqInState   requestsInState
 	cleanupState cleanupLoopState
+
+	// testMintExitGate, when non-nil in package tests, holds the mint worker
+	// between sending its result and closing its done channel.
+	testMintExitGate chan struct{}
 }
 
 // New validates options and returns a new Manager without starting any
@@ -178,9 +190,12 @@ func New(options Options) (*Manager, error) {
 	}, nil
 }
 
-// SealingKey returns the current /sealing-key JSON envelope, or false when no
-// attested answer is ready. It is safe for the request path and performs one
-// atomic pointer load with no lock and no copy.
+// SealingKey returns the published /sealing-key JSON envelope, or false when
+// no attested answer is ready. Its document content was compared once against
+// the keyring and accepted list at the moment the result was installed; the
+// content may change afterwards and is then replaced within the launcher
+// budget. SealingKey is safe for the request path and performs one atomic
+// pointer load with no lock and no copy.
 func (m *Manager) SealingKey() (string, bool) {
 	p := m.published.Load()
 	if p == nil {
@@ -217,8 +232,11 @@ func (m *Manager) Keyring() *custody.Keyring {
 
 // Run initializes the instance identity, peer token, custody core and starts
 // all manager loops. It blocks until ctx ends and every goroutine it started
-// has returned. No panic may escape Run, and the published answer is always
-// cleared before Run returns.
+// has returned, including any active mint worker (Run returns only after the
+// worker's done channel has closed). When ctx ends, the published /sealing-key
+// answer is cleared; a Mint that ignores cancellation holds Run (and the
+// cleared, no longer refreshed answer) until Mint returns. No panic may escape
+// Run.
 func (m *Manager) Run(ctx context.Context) {
 	if !m.started.CompareAndSwap(false, true) {
 		return
@@ -313,9 +331,11 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 
 	// 2. Mint the first peer token.
 	mintStart := now()
-	mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
-	peerToken, err := m.opts.Mint(mintCtx, custody.AudiencePeer, identity.Binding())
-	cancel()
+	peerToken, err := func() ([]byte, error) {
+		mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
+		defer cancel()
+		return m.opts.Mint(mintCtx, custody.AudiencePeer, identity.Binding())
+	}()
 	if ctx.Err() != nil {
 		return startCanceled
 	}
@@ -403,6 +423,13 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 
 func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Context)) {
 	defer m.wg.Done()
+	if name == "tokens" {
+		defer func() {
+			m.published.Store(nil)
+			m.tokensState.docWithdrawAt = time.Time{}
+			m.tokensState.stopWorker()
+		}()
+	}
 	for {
 		panicked := false
 		func() {
@@ -529,7 +556,7 @@ func (m *Manager) randInt64(n int64) int64 {
 		}
 		v := binary.BigEndian.Uint64(buf[:])
 		if v < limit {
-			return int64(v % un)
+			return int64(v % un) //nolint:gosec // v % un is strictly less than un = uint64(n) <= math.MaxInt64.
 		}
 	}
 }
