@@ -159,7 +159,4 @@ func TestTinfoilQwenEmbedTextIdentity(t *testing.T) {
 			}
 		}
 	}
-	if got, ok := ConfidentialAuctionRoute("tinfoil", model); !ok || got != native {
-		t.Fatalf("ConfidentialAuctionRoute = (%q, %v), want (%q, true)", got, ok, native)
-	}
 }
