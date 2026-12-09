@@ -4,6 +4,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -825,6 +827,149 @@ import _ "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/trus
 				if !v.pos.IsValid() || v.pos.Filename != "sealed_custody_case.go" || v.pos.Line != tc.wantLine {
 					t.Errorf("violation %q has pos %v, want sealed_custody_case.go:%d", v.desc, v.pos, tc.wantLine)
 				}
+			}
+		})
+	}
+}
+
+func TestSealedCustodyModuleImportRule(t *testing.T) {
+	writeTree := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.26\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for rel, content := range files {
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+
+	t.Run("allows five custody packages, wiring files, tests, testdata, and nested modules", func(t *testing.T) {
+		root := writeTree(t, map[string]string{
+			"internal/custody/core.go": `package custody`,
+			"internal/custody/manager/mgr.go": `package manager
+import _ "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+`,
+			"cmd/enclave/sealed_custody.go": `package main
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
+`,
+			"cmd/enclave/sealed_custody_gcp.go": `//go:build cloud_gcp
+package main
+import cs "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			"internal/byokcache/cache_test.go": `package byokcache
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			"internal/byokcache/testdata/fixture.go": `package fixture
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			"sidecar/go.mod": "module example.com/test/sidecar\n\ngo 1.26\n",
+			"sidecar/main.go": `package main
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+`,
+		})
+		scanned, violations, err := checkModuleCustodyImports(root)
+		if err != nil {
+			t.Fatalf("checkModuleCustodyImports: %v", err)
+		}
+		if scanned != 4 {
+			t.Fatalf("scanned = %d, want 4", scanned)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("got violations %+v, want none", violations)
+		}
+	})
+
+	refuseCases := []struct {
+		name           string
+		relPath        string
+		src            string
+		wantReasonPart string
+	}{
+		{
+			name:    "other_package_untagged",
+			relPath: "internal/byokcache/extra.go",
+			src: `package byokcache
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name:    "other_package_vertex_tagged",
+			relPath: "internal/byokcache/vertex_only.go",
+			src: `//go:build cloud_gcp && llm_vertex
+package byokcache
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name:    "non_wiring_file_in_cmd_enclave",
+			relPath: "cmd/enclave/other.go",
+			src: `package main
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+`,
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name:    "extra_subpackage_under_internal_custody",
+			relPath: "internal/custody/extra/helper.go",
+			src: `package extra
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+`,
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name:    "subdir_named_sealed_custody",
+			relPath: "cmd/enclave/sealed_custody/extra.go",
+			src: `package sealed_custody
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+`,
+			wantReasonPart: "disallowed importer",
+		},
+		{
+			name:    "dot_import_in_wiring_file",
+			relPath: "cmd/enclave/sealed_custody_dot.go",
+			src: `package main
+import . "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			wantReasonPart: "dot import",
+		},
+		{
+			name:    "blank_import_in_wiring_file",
+			relPath: "cmd/enclave/sealed_custody_blank.go",
+			src: `package main
+import _ "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/trustfetch"
+`,
+			wantReasonPart: "blank import",
+		},
+	}
+
+	for _, tc := range refuseCases {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			root := writeTree(t, map[string]string{tc.relPath: tc.src})
+			_, violations, err := checkModuleCustodyImports(root)
+			if err != nil {
+				t.Fatalf("checkModuleCustodyImports: %v", err)
+			}
+			if len(violations) == 0 {
+				t.Fatalf("expected violation for %s, got none", tc.relPath)
+			}
+			matched := false
+			for _, v := range violations {
+				if v.relPath == tc.relPath && strings.Contains(v.reason, tc.wantReasonPart) {
+					matched = true
+				}
+			}
+			if !matched {
+				t.Fatalf("violations = %+v, want relPath %q with reason containing %q", violations, tc.relPath, tc.wantReasonPart)
 			}
 		})
 	}

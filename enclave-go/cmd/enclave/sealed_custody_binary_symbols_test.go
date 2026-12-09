@@ -1,4 +1,31 @@
-//go:build cloud_gcp && llm_multi
+// Guards for the compiled "off" state of sealed-batch key custody.
+//
+// What these guards catch, for each of the five CI build tag sets
+// (cloud_aws,llm_bedrock; cloud_aws,llm_multi; cloud_azure,llm_multi;
+// cloud_gcp,llm_vertex; cloud_gcp,llm_multi):
+//   (a) Work in the initialization of any of the five custody packages.
+//   (b) Any custody code linked into the gateway while sealedCustodyMode is
+//       "off", including when the caller is a function of package main (caught
+//       by a second build with inlining turned off for cmd/enclave).
+//   (c) Any custody data symbol linked beyond the exact expected table set
+//       recorded in this file (missing expected symbols also fail so the list
+//       stays current).
+//   (d) Any package that enters the gateway's dependency graph only through a
+//       custody package.
+//   (e) Any import of a custody package anywhere in the main module outside
+//       the five custody packages and cmd/enclave/sealed_custody*.go, as well
+//       as any dot or blank import of a custody package outside the five
+//       (checked independent of build tags in sealed_custody_test.go).
+//
+// What these guards do not claim:
+//   - They do not prove that no future change of source can add work while the
+//     switch is off. A change that copies custody logic into another package,
+//     or reaches it through assembly, go:linkname, or C, is not seen by these
+//     checks.
+//   - They inspect a gateway binary and package list built by the test in the
+//     test's own Go environment, not the stripped image the release ships.
+//   - A change to the custody wiring files is still reviewed as code like any
+//     other change.
 
 package main
 
@@ -13,6 +40,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -20,7 +48,10 @@ import (
 	"time"
 )
 
-const sealedCustodyModulePath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go"
+const (
+	sealedCustodyModulePath  = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go"
+	enclaveMainPkgImportPath = sealedCustodyModulePath + "/cmd/enclave"
+)
 
 var sealedCustodyPackagePaths = []string{
 	sealedCustodyModulePath + "/internal/custody",
@@ -30,63 +61,110 @@ var sealedCustodyPackagePaths = []string{
 	sealedCustodyModulePath + "/internal/custody/trustfetch",
 }
 
-// TestSealedCustodyBuiltBinarySymbols builds the production GCP/multi gateway
-// binary (without ever executing it) and inspects its linked symbol table with
-// `go tool nm`.
-//
-// This is the check of the real property: that none of the five custody
-// packages contributes start-up initialization work to the built gateway, and
-// that with sealedCustodyMode at "off" the linker drops the custody wiring
-// symbols in main as well as every code symbol (type T or t) of the five
-// custody packages. The source rules beside it exist to give a precise source
-// position early.
+var allowedCITagSets = []string{
+	"cloud_aws,llm_bedrock",
+	"cloud_aws,llm_multi",
+	"cloud_azure,llm_multi",
+	"cloud_gcp,llm_vertex",
+	"cloud_gcp,llm_multi",
+}
+
+var offForbiddenMainSymbols = []string{
+	"main.startSealedCustody",
+	"main.startSealedCustodyWithMode",
+	"main.maybeServeSealingKey",
+	"main.serveSealingKey",
+	"main.sealedCustodyManager",
+}
+
+// TestSealedCustodyBuiltBinarySymbols builds the gateway binary twice for the
+// CI build tag set this test binary was compiled with (never executing either):
+// once with normal compilation, and once with inlining switched off for
+// cmd/enclave only (-gcflags=<cmd/enclave>=-l) so calls from package main into
+// custody code remain visible in the symbol table. It inspects both binaries
+// with `go tool nm`.
 func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
+	if sealedCustodyMode != "off" {
+		t.Fatalf("sealedCustodyMode = %q, want \"off\"; revisit this test when changing the compiled switch", sealedCustodyMode)
+	}
+
+	tagSet := requireCITagSet(t)
+	expectedDataSyms, err := expectedCustodyDataSymbolsForTagSet(tagSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	goBin := findGoToolBinary(t)
 	moduleRoot := resolveEnclaveModuleRoot(t)
 
-	outBin := filepath.Join(t.TempDir(), "enclave-symbol-check")
+	builds := []struct {
+		name      string
+		extraArgs []string
+	}{
+		{
+			name:      "default",
+			extraArgs: nil,
+		},
+		{
+			name:      "main_noinline",
+			extraArgs: []string{"-gcflags=" + enclaveMainPkgImportPath + "=-l"},
+		},
+	}
+
+	for _, b := range builds {
+		t.Run(b.name, func(t *testing.T) {
+			inspectBuiltGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, expectedDataSyms, b.extraArgs)
+		})
+	}
+}
+
+func inspectBuiltGatewaySymbols(
+	t *testing.T,
+	goBin string,
+	moduleRoot string,
+	tagSet string,
+	buildName string,
+	expectedDataSyms []string,
+	extraBuildArgs []string,
+) {
+	t.Helper()
+
+	if sealedCustodyMode != "off" {
+		t.Fatalf("sealedCustodyMode = %q, want \"off\"; revisit this test when changing the compiled switch", sealedCustodyMode)
+	}
+
+	outBin := filepath.Join(t.TempDir(), "enclave-symbol-check-"+buildName)
+
+	buildArgs := make([]string, 0, 5+len(extraBuildArgs))
+	buildArgs = append(buildArgs, "build", "-tags", tagSet)
+	buildArgs = append(buildArgs, extraBuildArgs...)
+	buildArgs = append(buildArgs, "-o", outBin, "./cmd/enclave")
 
 	buildCtx, buildCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer buildCancel()
-	buildCmd := exec.CommandContext(buildCtx, goBin, "build", "-tags", "cloud_gcp,llm_multi", "-o", outBin, "./cmd/enclave")
+	buildCmd := exec.CommandContext(buildCtx, goBin, buildArgs...) // #nosec G204 -- test invokes local go toolchain with pinned tag set and temp output path
 	buildCmd.Dir = moduleRoot
 	buildCmd.Env = os.Environ()
 	buildOut, err := buildCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build -tags cloud_gcp,llm_multi ./cmd/enclave failed: %v\nlast build output lines:\n%s",
-			err, lastOutputLines(string(buildOut), 40))
+		t.Fatalf("go %s failed: %v\nlast build output lines:\n%s",
+			strings.Join(buildArgs, " "), err, lastOutputLines(string(buildOut), 40))
 	}
 
 	nmCtx, nmCancel := context.WithTimeout(context.Background(), time.Minute)
 	defer nmCancel()
-	nmCmd := exec.CommandContext(nmCtx, goBin, "tool", "nm", outBin)
+	nmCmd := exec.CommandContext(nmCtx, goBin, "tool", "nm", outBin) // #nosec G204 -- test inspects the built binary with go tool nm without executing it
 	nmCmd.Dir = moduleRoot
 	nmCmd.Env = os.Environ()
 	var nmStdout, nmStderr bytes.Buffer
 	nmCmd.Stdout = &nmStdout
 	nmCmd.Stderr = &nmStderr
 	if err := nmCmd.Run(); err != nil {
-		t.Fatalf("go tool nm failed: %v\nlast stderr lines:\n%s",
-			err, lastOutputLines(nmStderr.String(), 40))
+		t.Fatalf("go tool nm (%s) failed: %v\nlast stderr lines:\n%s",
+			buildName, err, lastOutputLines(nmStderr.String(), 40))
 	}
 
-	offForbiddenMainSymbols := []string{
-		"main.startSealedCustody",
-		"main.startSealedCustodyWithMode",
-		"main.maybeServeSealingKey",
-		"main.serveSealingKey",
-		"main.sealedCustodyManager",
-	}
-
-	var (
-		symbols         []nmSymbol
-		sawMainMain     bool
-		custodyInits    []string
-		custodyCodeSyms []string
-		custodyDataSyms []string
-		offMainFound    []string
-	)
-
+	var symbols []nmSymbol
 	scanner := bufio.NewScanner(&nmStdout)
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	for scanner.Scan() {
@@ -95,76 +173,141 @@ func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
 			continue
 		}
 		symbols = append(symbols, sym)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan go tool nm output (%s): %v", buildName, err)
+	}
+
+	report := analyzeBuiltGatewaySymbols(symbols, expectedDataSyms)
+	if report.totalSymbols == 0 || !report.sawMainMain {
+		t.Fatalf("go tool nm output (%s) did not look like a gateway binary (parsed %d symbols, saw main.main=%v)",
+			buildName, report.totalSymbols, report.sawMainMain)
+	}
+
+	for _, sym := range report.custodyInits {
+		t.Errorf("built gateway (%s, tags=%s) contains custody initialization symbol %q", buildName, tagSet, sym)
+	}
+
+	for _, sym := range report.offMainFound {
+		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q contains symbol %q (linker should have dropped it)",
+			buildName, tagSet, sealedCustodyMode, sym)
+	}
+
+	if len(report.custodyCodeSyms) > 0 {
+		const maxShown = 10
+		shown := report.custodyCodeSyms
+		if len(shown) > maxShown {
+			shown = shown[:maxShown]
+		}
+		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q contains %d custody code symbol(s) (showing %d):\n%s",
+			buildName, tagSet, sealedCustodyMode, len(report.custodyCodeSyms), len(shown), strings.Join(shown, "\n"))
+	}
+
+	for _, sym := range report.unexpectedDataSyms {
+		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q contains unexpected custody data symbol %q",
+			buildName, tagSet, sealedCustodyMode, sym)
+	}
+
+	for _, sym := range report.missingDataSyms {
+		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q is missing expected custody data symbol %q (update expectedCustodyDataSymbolsForTagSet if intentional)",
+			buildName, tagSet, sealedCustodyMode, sym)
+	}
+}
+
+type builtGatewaySymbolReport struct {
+	totalSymbols       int
+	sawMainMain        bool
+	custodyInits       []string
+	custodyCodeSyms    []string
+	unexpectedDataSyms []string
+	missingDataSyms    []string
+	offMainFound       []string
+}
+
+func analyzeBuiltGatewaySymbols(symbols []nmSymbol, expectedDataSyms []string) builtGatewaySymbolReport {
+	expectedSet := make(map[string]bool, len(expectedDataSyms))
+	for _, name := range expectedDataSyms {
+		expectedSet[name] = true
+	}
+	seenExpected := make(map[string]bool, len(expectedDataSyms))
+
+	report := builtGatewaySymbolReport{
+		totalSymbols: len(symbols),
+	}
+
+	for _, sym := range symbols {
 		if sym.name == "main.main" {
-			sawMainMain = true
+			report.sawMainMain = true
 		}
 		for _, pkg := range sealedCustodyPackagePaths {
 			if isCustodyInitSymbol(sym.name, pkg) {
-				custodyInits = append(custodyInits, sym.name)
+				report.custodyInits = append(report.custodyInits, sym.name)
 			}
 			if strings.HasPrefix(sym.name, pkg+".") {
 				entry := sym.typ + " " + sym.name
 				if sym.typ == "T" || sym.typ == "t" {
-					custodyCodeSyms = append(custodyCodeSyms, entry)
+					report.custodyCodeSyms = append(report.custodyCodeSyms, entry)
+				} else if expectedSet[sym.name] {
+					seenExpected[sym.name] = true
 				} else {
-					custodyDataSyms = append(custodyDataSyms, entry)
+					report.unexpectedDataSyms = append(report.unexpectedDataSyms, entry)
 				}
 			}
 		}
 		for _, forbidden := range offForbiddenMainSymbols {
 			if sym.name == forbidden || strings.HasPrefix(sym.name, forbidden+".") {
-				offMainFound = append(offMainFound, sym.name)
+				report.offMainFound = append(report.offMainFound, sym.name)
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("scan go tool nm output: %v", err)
-	}
-	if len(symbols) == 0 || !sawMainMain {
-		t.Fatalf("go tool nm output did not look like a gateway binary (parsed %d symbols, saw main.main=%v)", len(symbols), sawMainMain)
-	}
 
-	if len(custodyDataSyms) == 0 {
-		t.Log("remaining non-code custody symbols in built gateway: none")
-	} else {
-		t.Logf("remaining non-code custody symbols in built gateway (%d):\n%s",
-			len(custodyDataSyms), strings.Join(custodyDataSyms, "\n"))
-	}
-
-	for _, sym := range custodyInits {
-		t.Errorf("built gateway contains custody initialization symbol %q", sym)
-	}
-
-	if sealedCustodyMode != "off" {
-		t.Fatalf("sealedCustodyMode = %q, want \"off\"; revisit this test when changing the compiled switch", sealedCustodyMode)
-	}
-
-	for _, sym := range offMainFound {
-		t.Errorf("built gateway with sealedCustodyMode=%q contains symbol %q (linker should have dropped it)", sealedCustodyMode, sym)
-	}
-
-	if len(custodyCodeSyms) > 0 {
-		const maxShown = 10
-		shown := custodyCodeSyms
-		if len(shown) > maxShown {
-			shown = shown[:maxShown]
+	for _, name := range expectedDataSyms {
+		if !seenExpected[name] {
+			report.missingDataSyms = append(report.missingDataSyms, name)
 		}
-		t.Errorf("built gateway with sealedCustodyMode=%q contains %d custody code symbol(s) (showing %d):\n%s",
-			sealedCustodyMode, len(custodyCodeSyms), len(shown), strings.Join(shown, "\n"))
+	}
+
+	sort.Strings(report.custodyInits)
+	sort.Strings(report.custodyCodeSyms)
+	sort.Strings(report.unexpectedDataSyms)
+	sort.Strings(report.missingDataSyms)
+	sort.Strings(report.offMainFound)
+
+	return report
+}
+
+// expectedCustodyDataSymbolsForTagSet returns the exact set of non-code custody
+// symbol names expected in a gateway binary built with tagSet while
+// sealedCustodyMode is "off" (both default and main-noinline builds). On
+// non-GCP builds no custody data symbol is linked; on GCP builds only the two
+// static type-assertion tables of internal/custody remain (emitted as type D
+// on Mach-O and d on Linux ELF).
+func expectedCustodyDataSymbolsForTagSet(tagSet string) ([]string, error) {
+	switch tagSet {
+	case "cloud_aws,llm_bedrock", "cloud_aws,llm_multi", "cloud_azure,llm_multi":
+		return nil, nil
+	case "cloud_gcp,llm_vertex", "cloud_gcp,llm_multi":
+		return []string{
+			sealedCustodyModulePath + "/internal/custody..typeAssert.2",
+			sealedCustodyModulePath + "/internal/custody..typeAssert.3",
+		}, nil
+	default:
+		return nil, fmt.Errorf("unexpected CI tag set %q", tagSet)
 	}
 }
 
 // TestSealedCustodyImportClosure checks that the five custody packages add no
-// package to the gateway's import closure under cloud_gcp,llm_multi. A custody
-// package may import only packages that ./cmd/enclave already links without
-// custody.
+// package to the gateway's import closure for the CI build tag set this test
+// binary was compiled with. A custody package may import only packages that
+// ./cmd/enclave already links without custody.
 func TestSealedCustodyImportClosure(t *testing.T) {
+	tagSet := requireCITagSet(t)
 	goBin := findGoToolBinary(t)
 	moduleRoot := resolveEnclaveModuleRoot(t)
 
 	listCtx, listCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer listCancel()
-	listCmd := exec.CommandContext(listCtx, goBin, "list", "-deps", "-tags", "cloud_gcp,llm_multi", "-json", "./cmd/enclave")
+	listCmd := exec.CommandContext(listCtx, goBin, "list", "-deps", "-tags", tagSet, "-json", "./cmd/enclave") // #nosec G204 -- test invokes local go toolchain with pinned tag set
 	listCmd.Dir = moduleRoot
 	listCmd.Env = os.Environ()
 	var stdout, stderr bytes.Buffer
@@ -175,24 +318,75 @@ func TestSealedCustodyImportClosure(t *testing.T) {
 		if strings.TrimSpace(errOut) == "" {
 			errOut = stdout.String()
 		}
-		t.Fatalf("go list -deps -tags cloud_gcp,llm_multi -json ./cmd/enclave failed: %v\nlast output lines:\n%s",
-			err, lastOutputLines(errOut, 40))
+		t.Fatalf("go list -deps -tags %s -json ./cmd/enclave failed: %v\nlast output lines:\n%s",
+			tagSet, err, lastOutputLines(errOut, 40))
 	}
 
 	importsByPkg, err := decodeGoListImports(&stdout)
 	if err != nil {
 		t.Fatalf("decode go list -json output: %v", err)
 	}
-	const rootPkg = sealedCustodyModulePath + "/cmd/enclave"
-	if _, ok := importsByPkg[rootPkg]; !ok {
-		t.Fatalf("go list -deps output missing root package %q (parsed %d packages)", rootPkg, len(importsByPkg))
+	if _, ok := importsByPkg[enclaveMainPkgImportPath]; !ok {
+		t.Fatalf("go list -deps output missing root package %q (parsed %d packages)", enclaveMainPkgImportPath, len(importsByPkg))
 	}
 
-	extras := findCustodyOnlyImports(rootPkg, importsByPkg, sealedCustodyPackagePaths)
+	extras := findCustodyOnlyImports(enclaveMainPkgImportPath, importsByPkg, sealedCustodyPackagePaths)
 	for _, extra := range extras {
-		t.Errorf("custody adds package %q to gateway import closure (imported by %s; paths: %s)",
-			extra.pkg, strings.Join(extra.custodyImporters, ", "), strings.Join(extra.chains, "; "))
+		t.Errorf("custody adds package %q to gateway import closure under tags=%s (imported by %s; paths: %s)",
+			extra.pkg, tagSet, strings.Join(extra.custodyImporters, ", "), strings.Join(extra.chains, "; "))
 	}
+}
+
+func requireCITagSet(t *testing.T) string {
+	t.Helper()
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Fatal("runtime/debug.ReadBuildInfo returned ok=false; cannot determine build tags")
+	}
+	tagSet, err := resolveCITagSetFromBuildInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tagSet
+}
+
+func resolveCITagSetFromBuildInfo(info *debug.BuildInfo) (string, error) {
+	if info == nil {
+		return "", errors.New("build info is nil; cannot determine -tags setting")
+	}
+	var rawTags string
+	found := false
+	for _, s := range info.Settings {
+		if s.Key == "-tags" {
+			rawTags = s.Value
+			found = true
+			break
+		}
+	}
+	if !found || strings.TrimSpace(rawTags) == "" {
+		return "", fmt.Errorf("test binary was built without -tags; must be built with exactly one of the five CI tag sets: %s",
+			strings.Join(allowedCITagSets, ", "))
+	}
+
+	gotTags := splitBuildTags(rawTags)
+	sort.Strings(gotTags)
+
+	for _, allowed := range allowedCITagSets {
+		wantTags := splitBuildTags(allowed)
+		sort.Strings(wantTags)
+		if slices.Equal(gotTags, wantTags) {
+			return allowed, nil
+		}
+	}
+
+	return "", fmt.Errorf("test binary was built with -tags=%q; must be built with exactly one of the five CI tag sets: %s",
+		rawTags, strings.Join(allowedCITagSets, ", "))
+}
+
+func splitBuildTags(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
 }
 
 func resolveEnclaveModuleRoot(t *testing.T) string {
@@ -421,6 +615,141 @@ func lastOutputLines(s string, maxLines int) string {
 		lines = lines[len(lines)-maxLines:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+func TestSealedCustodyResolveCITagSet(t *testing.T) {
+	validCases := []struct {
+		name     string
+		raw      string
+		wantTags string
+	}{
+		{"aws_bedrock", "cloud_aws,llm_bedrock", "cloud_aws,llm_bedrock"},
+		{"aws_multi", "cloud_aws,llm_multi", "cloud_aws,llm_multi"},
+		{"azure_multi", "cloud_azure,llm_multi", "cloud_azure,llm_multi"},
+		{"gcp_vertex", "cloud_gcp,llm_vertex", "cloud_gcp,llm_vertex"},
+		{"gcp_multi", "cloud_gcp,llm_multi", "cloud_gcp,llm_multi"},
+		{"reordered", "llm_multi,cloud_gcp", "cloud_gcp,llm_multi"},
+		{"space_separated", "cloud_aws llm_multi", "cloud_aws,llm_multi"},
+	}
+	for _, tc := range validCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			info := &debug.BuildInfo{
+				Settings: []debug.BuildSetting{{Key: "-tags", Value: tc.raw}},
+			}
+			got, err := resolveCITagSetFromBuildInfo(info)
+			if err != nil {
+				t.Fatalf("resolveCITagSetFromBuildInfo(%q) error = %v", tc.raw, err)
+			}
+			if got != tc.wantTags {
+				t.Fatalf("resolveCITagSetFromBuildInfo(%q) = %q, want %q", tc.raw, got, tc.wantTags)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		info *debug.BuildInfo
+	}{
+		{"nil_info", nil},
+		{"no_tags_setting", &debug.BuildInfo{}},
+		{"empty_tags", &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-tags", Value: ""}}}},
+		{"single_tag", &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-tags", Value: "cloud_gcp"}}}},
+		{"extra_tag", &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-tags", Value: "cloud_gcp,llm_multi,pq_required"}}}},
+		{"duplicate_tag", &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-tags", Value: "cloud_gcp,cloud_gcp,llm_multi"}}}},
+		{"unknown_pair", &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-tags", Value: "cloud_azure,llm_bedrock"}}}},
+	}
+	for _, tc := range invalidCases {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			got, err := resolveCITagSetFromBuildInfo(tc.info)
+			if err == nil {
+				t.Fatalf("resolveCITagSetFromBuildInfo succeeded with %q, want error", got)
+			}
+		})
+	}
+}
+
+func TestSealedCustodyAnalyzeBuiltGatewaySymbols(t *testing.T) {
+	const (
+		typeAssert2 = sealedCustodyModulePath + "/internal/custody..typeAssert.2"
+		typeAssert3 = sealedCustodyModulePath + "/internal/custody..typeAssert.3"
+	)
+	gcpExpected := []string{typeAssert2, typeAssert3}
+
+	t.Run("clean_gcp_darwin_D", func(t *testing.T) {
+		r := analyzeBuiltGatewaySymbols([]nmSymbol{
+			{typ: "T", name: "main.main"},
+			{typ: "D", name: typeAssert2},
+			{typ: "D", name: typeAssert3},
+		}, gcpExpected)
+		if !r.sawMainMain || len(r.custodyInits) != 0 || len(r.custodyCodeSyms) != 0 ||
+			len(r.unexpectedDataSyms) != 0 || len(r.missingDataSyms) != 0 || len(r.offMainFound) != 0 {
+			t.Fatalf("unexpected findings: %+v", r)
+		}
+	})
+
+	t.Run("clean_gcp_linux_d", func(t *testing.T) {
+		r := analyzeBuiltGatewaySymbols([]nmSymbol{
+			{typ: "T", name: "main.main"},
+			{typ: "d", name: typeAssert2},
+			{typ: "d", name: typeAssert3},
+		}, gcpExpected)
+		if !r.sawMainMain || len(r.unexpectedDataSyms) != 0 || len(r.missingDataSyms) != 0 {
+			t.Fatalf("unexpected findings: %+v", r)
+		}
+	})
+
+	t.Run("clean_non_gcp_empty", func(t *testing.T) {
+		r := analyzeBuiltGatewaySymbols([]nmSymbol{
+			{typ: "T", name: "main.main"},
+		}, nil)
+		if !r.sawMainMain || len(r.unexpectedDataSyms) != 0 || len(r.missingDataSyms) != 0 {
+			t.Fatalf("unexpected findings: %+v", r)
+		}
+	})
+
+	t.Run("refuse_unexpected_custody_data_symbol", func(t *testing.T) {
+		r := analyzeBuiltGatewaySymbols([]nmSymbol{
+			{typ: "T", name: "main.main"},
+			{typ: "D", name: typeAssert2},
+			{typ: "D", name: typeAssert3},
+			{typ: "D", name: sealedCustodyModulePath + "/internal/custody.errSeedEncoding"},
+		}, gcpExpected)
+		if len(r.unexpectedDataSyms) != 1 || !strings.Contains(r.unexpectedDataSyms[0], "errSeedEncoding") {
+			t.Fatalf("unexpectedDataSyms = %v, want errSeedEncoding", r.unexpectedDataSyms)
+		}
+	})
+
+	t.Run("refuse_missing_expected_custody_data_symbol", func(t *testing.T) {
+		r := analyzeBuiltGatewaySymbols([]nmSymbol{
+			{typ: "T", name: "main.main"},
+			{typ: "D", name: typeAssert2},
+		}, gcpExpected)
+		if !slices.Equal(r.missingDataSyms, []string{typeAssert3}) {
+			t.Fatalf("missingDataSyms = %v, want [%s]", r.missingDataSyms, typeAssert3)
+		}
+	})
+
+	t.Run("refuse_custody_code_and_init_and_main_symbols", func(t *testing.T) {
+		r := analyzeBuiltGatewaySymbols([]nmSymbol{
+			{typ: "T", name: "main.main"},
+			{typ: "T", name: "main.startSealedCustody"},
+			{typ: "T", name: sealedCustodyModulePath + "/internal/custody.EpochID.String"},
+			{typ: "t", name: sealedCustodyModulePath + "/internal/custody.helper"},
+			{typ: "D", name: sealedCustodyModulePath + "/internal/custody/cstoken..inittask"},
+		}, nil)
+		if len(r.offMainFound) != 1 {
+			t.Errorf("offMainFound = %v, want 1", r.offMainFound)
+		}
+		if len(r.custodyCodeSyms) != 2 {
+			t.Errorf("custodyCodeSyms = %v, want 2", r.custodyCodeSyms)
+		}
+		if len(r.custodyInits) != 1 {
+			t.Errorf("custodyInits = %v, want 1", r.custodyInits)
+		}
+		if len(r.unexpectedDataSyms) != 1 {
+			t.Errorf("unexpectedDataSyms = %v, want 1", r.unexpectedDataSyms)
+		}
+	})
 }
 
 func TestSealedCustodyParseGoToolNMSymbol(t *testing.T) {

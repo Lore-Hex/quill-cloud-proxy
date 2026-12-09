@@ -7,12 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -729,6 +732,20 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		}
 	})
 
+	t.Run("custody packages are imported only by the five custody packages and cmd/enclave/sealed_custody*.go", func(t *testing.T) {
+		moduleRoot := resolveEnclaveModuleRoot(t)
+		filesScanned, violations, err := checkModuleCustodyImports(moduleRoot)
+		if err != nil {
+			t.Fatalf("checkModuleCustodyImports: %v", err)
+		}
+		if filesScanned < 100 {
+			t.Fatalf("scanned only %d non-test Go files under %s, expected main module", filesScanned, moduleRoot)
+		}
+		for _, v := range violations {
+			t.Errorf("%s (%s): %s %q", v.relPath, v.pos, v.reason, v.pkgPath)
+		}
+	})
+
 	t.Run("cmd/enclave/sealed_custody*.go package-level var and custody identifier pin", func(t *testing.T) {
 		entries, err := os.ReadDir(".")
 		if err != nil {
@@ -741,23 +758,14 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 				continue
 			}
+			if !strings.HasPrefix(name, "sealed_custody") {
+				continue
+			}
 			parsed, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
 			if err != nil {
 				t.Fatalf("parse %s: %v", name, err)
 			}
-			if strings.HasPrefix(name, "sealed_custody") {
-				wiringFiles = append(wiringFiles, parsed)
-				continue
-			}
-			for _, imp := range parsed.Imports {
-				p, err := strconv.Unquote(imp.Path.Value)
-				if err != nil {
-					continue
-				}
-				if custodyImportPaths[p] {
-					t.Errorf("non-wiring file %s imports custody package %q (only sealed_custody*.go may import custody packages)", name, p)
-				}
-			}
+			wiringFiles = append(wiringFiles, parsed)
 		}
 		if len(wiringFiles) == 0 {
 			t.Fatal("found 0 non-test sealed_custody*.go files in cmd/enclave")
@@ -766,6 +774,131 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			t.Errorf("%s at %s", v.desc, v.pos)
 		}
 	})
+}
+
+var custodyPackageDirs = map[string]bool{
+	"internal/custody":            true,
+	"internal/custody/cstoken":    true,
+	"internal/custody/manager":    true,
+	"internal/custody/gcsdrop":    true,
+	"internal/custody/trustfetch": true,
+}
+
+type custodyImportViolation struct {
+	relPath string
+	pos     token.Position
+	pkgPath string
+	reason  string
+}
+
+// checkModuleCustodyImports walks every non-test Go file of the main module
+// rooted at moduleRoot, independent of build tags, without descending into
+// testdata or any subdirectory that has its own go.mod. A file may import one
+// of the five custody packages only if it lies directly in one of those five
+// package directories or is cmd/enclave/sealed_custody*.go. Dot and blank
+// imports of a custody package are refused everywhere outside the five.
+func checkModuleCustodyImports(moduleRoot string) (int, []custodyImportViolation, error) {
+	if _, err := os.Stat(filepath.Join(moduleRoot, "go.mod")); err != nil {
+		return 0, nil, fmt.Errorf("expected go.mod at module root %s: %w", moduleRoot, err)
+	}
+	fset := token.NewFileSet()
+	filesScanned := 0
+	var violations []custodyImportViolation
+
+	err := filepath.WalkDir(moduleRoot, func(filePath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if filePath != moduleRoot {
+				name := entry.Name()
+				if name == "testdata" || strings.HasPrefix(name, ".") {
+					return filepath.SkipDir
+				}
+				info, statErr := os.Stat(filepath.Join(filePath, "go.mod"))
+				if statErr == nil && !info.IsDir() {
+					return filepath.SkipDir
+				}
+				if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+					return statErr
+				}
+			}
+			return nil
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(moduleRoot, filePath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+
+		parsed, err := parser.ParseFile(fset, filePath, nil, parser.ImportsOnly)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", relSlash, err)
+		}
+		filesScanned++
+
+		dir := path.Dir(relSlash)
+		base := path.Base(relSlash)
+		if custodyPackageDirs[dir] {
+			return nil
+		}
+		isWiringFile := dir == "cmd/enclave" && strings.HasPrefix(base, "sealed_custody")
+
+		for _, imp := range parsed.Imports {
+			pkgPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				return fmt.Errorf("unquote import in %s: %w", relSlash, err)
+			}
+			if !custodyImportPaths[pkgPath] {
+				continue
+			}
+			pos := fset.Position(imp.Pos())
+			if imp.Name != nil && imp.Name.Name == "." {
+				violations = append(violations, custodyImportViolation{
+					relPath: relSlash,
+					pos:     pos,
+					pkgPath: pkgPath,
+					reason:  "forbidden dot import of custody package",
+				})
+			} else if imp.Name != nil && imp.Name.Name == "_" {
+				violations = append(violations, custodyImportViolation{
+					relPath: relSlash,
+					pos:     pos,
+					pkgPath: pkgPath,
+					reason:  "forbidden blank import of custody package",
+				})
+			}
+			if !isWiringFile {
+				violations = append(violations, custodyImportViolation{
+					relPath: relSlash,
+					pos:     pos,
+					pkgPath: pkgPath,
+					reason:  "disallowed importer of custody package (only the five custody packages and cmd/enclave/sealed_custody*.go may import custody packages)",
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return filesScanned, nil, err
+	}
+	sort.Slice(violations, func(i, j int) bool {
+		if violations[i].relPath != violations[j].relPath {
+			return violations[i].relPath < violations[j].relPath
+		}
+		if violations[i].pos.Line != violations[j].pos.Line {
+			return violations[i].pos.Line < violations[j].pos.Line
+		}
+		if violations[i].pkgPath != violations[j].pkgPath {
+			return violations[i].pkgPath < violations[j].pkgPath
+		}
+		return violations[i].reason < violations[j].reason
+	})
+	return filesScanned, violations, nil
 }
 
 var custodyImportPaths = map[string]bool{
