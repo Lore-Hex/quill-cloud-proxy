@@ -52,13 +52,34 @@ Limits that public text must state:
   or grade, token totals for billing, and which key owns the batch. See "What
   stays visible".
 - **If every enclave that holds the key stops at once, the key is gone.**
-  Waiting jobs then have to be submitted again. Finished answers stay
-  readable, because they are sealed to the customer's key and not to ours.
+  Jobs that still need that epoch then fail at once and have to be
+  submitted again. Finished answers of sealed jobs stay readable, because
+  they are sealed to the customer's key and not to ours, and they can still
+  be fetched (step 3 says how). Finished answers of unsealed jobs that have
+  not been fetched yet are lost with the key. All of this is about
+  artifacts stored only under the held key: during step 2's `shadow` phase,
+  and for older artifacts until they age out, a copy of the data key under
+  the cloud key service remains.
+- **An unsealed batch is protected at rest, not sealed.** It arrives over
+  TLS that ends inside an enclave, like any other request, and that enclave
+  sees its plaintext whether or not it holds an epoch: custody decides how
+  the batch is stored afterwards, not which enclave sees it first, and an
+  unsealed client does not make the sealed client's check of the key's
+  attestation. From step 2 the batch is stored under the held key, which no
+  cloud key service can release. Its answers are not sealed to the
+  customer: an enclave that holds the epoch can decrypt the stored requests
+  and answers, and any copy of their ciphertext, until the epoch expires.
+  Answers are deleted from our storage 7 days after the job ends, or
+  earlier when the customer asks; deleting them does not take the key away
+  from an enclave that holds it and does not erase a copy already taken
+  (see "Expiry"). The claim above is made for sealed jobs only.
 - **A key is as safe as every image that has held it.** An image that
   received a key keeps it until the key expires, even after a later list
   drops that image.
 - **A discounted provider-native batch is not a sealed batch.** Its content
-  is uploaded to the provider as a file.
+  is uploaded to the provider as a file. It is offered as a kind of its own
+  and is labelled as not sealed wherever it is chosen and wherever it is
+  shown.
 
 ## Decisions
 
@@ -67,21 +88,14 @@ Taken:
 | Question | Decision |
 | --- | --- |
 | Who holds the key | The enclaves. No cloud key service can release it. |
-| Which batches | All of them in the end, image and video batches included, not only Pool orders. |
+| Which batches | Sealed batches will cover the text, image and video endpoints, Pool orders included. Unsealed batches stay accepted, and provider-native discounted batches stay a separate kind that is not sealed. |
 | Must the model provider be an enclave | No. Public text says what a provider that is not one can see. |
 | Clouds | GCP only at first. Batches exist only in GCP builds. |
 | Recipient rule | For now the custody list alone: a release that the pipeline publishes may receive the key. The claim is worded accordingly. Stricter rules can follow without a format change (see "Recipient rule"). |
-
-Open, and not needed for step 1:
-
-1. **Refusing unsealed batches** ends drop-in compatibility for batches,
-   because a customer then needs our SDK or tool.
-2. **Provider-native discounted batches** cannot be sealed. Remove them, or
-   keep them as a separate, plainly labelled kind.
-3. **When the key is lost**, do waiting jobs fail at once or at their
-   deadline.
-4. **How long finished answers are kept**, and whether customers can delete
-   them.
+| Unsealed batches | Stay accepted, so a customer needs no SDK or tool to keep using batches. From step 2 they are stored under the held key like sealed ones (step 2 describes the transition). No create is refused for being unsealed. |
+| Provider-native discounted batches | Kept, as a separate kind that is plainly labelled as not sealed. A sealed job never takes that path. |
+| When the key is lost | Jobs that need it fail at once, not at their deadline. |
+| Finished answers | Kept for 7 days after the job ends. The customer can delete them earlier. |
 
 ## Steps and switches
 
@@ -95,10 +109,11 @@ image digest. Environment variables and bootstrap data never change one.
 | 2 | **Storage.** Batches are stored under that key instead of the cloud key service. First both keys side by side, then only the held one. Job records become authenticated. | `sealedStorageMode`: `off`, `shadow`, `held` |
 | 3 | **Sealed requests and answers** for the text endpoints: the sealed create format, answers sealed to the customer, a reference client. | `sealedCreateMode`: `off`, `accept` |
 | 4 | **SDK batch clients** (Go, Python, JavaScript first) and a command-line tool. | per SDK |
-| 5 | **Refuse unsealed batches**, then image and video batches. | `sealedCreateMode`: `required` |
+| 5 | **Image and video batches.** Unsealed text batches stay accepted. | new batch kinds |
 
-Off always means unavailable. No switch position falls back silently to an
-unsealed path or to the cloud key service.
+Off always means unavailable. A sealed create is never served through an
+unsealed path, and no switch position falls back silently to the cloud key
+service.
 
 ## Terms
 
@@ -1196,8 +1211,27 @@ as interfaces.
   asked for. The MAC shows that a record is one the enclave wrote; it does
   not show that it is the latest, so putting back an older record can cost
   a repeated run but not a disclosure.
-- The worker does not claim a job whose epoch it does not hold, and a job
-  whose epoch is gone everywhere ends through a path that opens nothing.
+- All of this holds for sealed and unsealed jobs alike: every stored
+  artifact names its epoch, every batch has the manifest, every job record
+  carries the MAC.
+- An unsealed create names no key, so the instance that receives it picks
+  one: an epoch it holds that is inside its seal window. It records that
+  epoch in the manifest. If it holds none, the create is answered with a
+  retryable error. In `held` it never falls back to the cloud key service,
+  and a job never moves to another epoch later.
+- An operation on an existing job that needs the job's epoch (reading its
+  state or its answers, cancelling it, deleting it, the worker's claim),
+  on an instance that does not hold that epoch, asks the peers for it and
+  is answered with a retryable error meanwhile. Not holding an epoch is
+  never taken for the epoch being lost.
+- **When an epoch counts as lost.** After its `open_not_after`, always.
+  Before that, only by a rule that this step's detailed section has to
+  define before anything is built. That rule must rest on more than one
+  instance not holding the epoch, a request to the peers going unanswered,
+  or a newer epoch having been made: a holder that is cut off for a while
+  is not a lost key. Once an epoch counts as lost, every job that still
+  needs it and has not ended fails at once, through a path that opens
+  nothing; it does not wait for its deadline.
 
 ## Step 3: sealed requests and answers
 
@@ -1227,12 +1261,40 @@ Same endpoint, `POST /api/beta/batches`, with a `sealed` block before
 - The reply carries the epoch's signature over the batch id and the header
   hash, so the client knows a key holder accepted it.
 - Each answer is sealed to the customer's result key with its own
-  encapsulation, and signed by the epoch's signing key. The enclave keeps
-  nothing that opens a finished answer.
+  encapsulation, and signed by the epoch's signing key. The signature
+  binds the batch id, the item's index, the declared count and the sealed
+  answer. The enclave keeps nothing that opens a finished answer.
 - A sealed job never takes the provider-native path, and client-supplied
   labels are not forwarded to the control plane for its items.
-- The deadline becomes a per-job value, and stored objects must outlive the
-  longest deadline plus the retention.
+- The deadline becomes a per-job value, checked at create for both kinds
+  of create: the epoch must be inside its seal window (the two minutes of
+  grace for opening a sealed create do not count here), and the deadline
+  must be no later than the epoch's `open_not_after` minus 7 days, so that
+  a job's answers can be kept their 7 days under a key that still works. A
+  job ends by its deadline.
+- Finished answers are kept for 7 days after the job ends, and the
+  customer can delete a job's answers earlier. The bucket's lifecycle rule
+  must leave room for the longest deadline plus those 7 days; that is the
+  room the rule has to leave, not a reason to keep any answer longer than
+  its own 7 days.
+- Fetching and deleting the finished answers of a sealed job needs no
+  epoch, so that they outlive a lost key. The answers are stored as they
+  are returned, sealed to the customer and signed by the epoch, with no
+  layer under the held key around them. The request to fetch or to
+  delete them carries the header and the encapsulation of the create,
+  which the client has (the SDKs keep them beside the result key). The
+  batch id is the hash of those two, and the header names the owner: the
+  enclave recomputes the id, compares it with the id asked for, and
+  compares the header's owner with the hash of the caller's API key.
+  Nobody else can be made the owner of that id, and nothing more has to be
+  stored in the clear for it. The client verifies each answer's signature
+  and checks the batch id, the index and the count against its saved
+  create, as it does in any case, so an answer of another batch cannot be
+  passed off as this one's. What needs the epoch is the job's state while
+  it runs.
+- An unsealed create stays accepted beside the sealed one. It is validated
+  as today and stored under the held key; its answers are stored under the
+  held key and are not sealed to the customer.
 
 ## Step 4: SDKs and tool
 
@@ -1240,11 +1302,11 @@ No SDK has a batch client today. Go, Python and JavaScript get one with
 sealing built in, driven by shared test vectors for the header and the
 suites, and a small command-line tool covers plain HTTP users.
 
-## Step 5: refusing unsealed batches, then media
+## Step 5: media
 
-An unsealed create is first answered with a deprecation header, then with
-`400 sealed_batch_required`. Image and video batches need new batch kinds, a
-binary sealed framing for large inputs, and outputs stored sealed in parts.
+Nothing is refused: unsealed text batches stay accepted (see "Decisions").
+Image and video batches need new batch kinds, a binary sealed framing for
+large inputs, and outputs stored sealed in parts.
 
 ## What stays visible
 
