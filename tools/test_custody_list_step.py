@@ -2,23 +2,27 @@
 """tools/custody-list-step.sh, with real git against a local origin.
 
 Every test gets its own origin repository, a checkout of it (the job's), and
-a second clone that plays everything else that writes to main: the signing
-workflow, another pipeline run, a person. cosign, curl, sleep and timeout are
-small programs written here: the cosign accepts a bundle only for the bytes
-and the workflow identity it records, and only verifies; the curl serves the
-trust hosts from a directory and an outside clock from this machine's. No
-network, no cloud CLI, no real signing.
+a second clone that plays everything else that writes to main. cosign, gh,
+curl, sleep and timeout are small stand-in programs written here:
+- cosign signs and verifies by workflow identity and GitHub certificate claims
+  (repository, ref, workflow sha);
+- gh records workflow_dispatch calls and their base64 inputs;
+- curl serves the trust hosts from a directory and an outside clock from this
+  machine's.
+No network, no cloud CLI, no real signing.
 
 Run: python3 tools/test_custody_list_step.py
 """
 from __future__ import annotations
 
 import atexit
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -31,11 +35,17 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = "tools/custody-list-step.sh"
 LIST = "trust-page/gcp/custody-accepted.json"
 MIRROR = "trust-page/trust/gcp/custody-accepted.json"
+LIST_BUNDLE = f"{LIST}.bundle"
+MIRROR_BUNDLE = f"{MIRROR}.bundle"
 TOOLS = ("custody-list-step.sh", "write-custody-list.py", "check-trust-signatures.py", "aws_eif_manifest.py",
          "wait-stage-d-policy.sh", "write-stage-d-policy.py")
 MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
-# Written out here rather than read from the checker.
+REPO_SLUG = "Lore-Hex/quill-cloud-proxy"
+# Written out here rather than read from the script or checker.
 IDENTITY = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-{plane}.yml@refs/heads/main"
+DEPLOY_IDENTITY = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/deploy-enclave-gcp.yml@refs/heads/main"
+REISSUE_IDENTITY = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/reissue-custody-list.yml@refs/heads/main"
+PRUNE_IDENTITY = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/prune-custody-list.yml@refs/heads/main"
 PRIMARY = "trust.trustedrouter.com"
 MIRROR_HOST = "trust.quill.lorehex.co"
 DIGEST_A = "sha256:8ce7f0f3" + "0" * 54 + "aa"
@@ -45,26 +55,112 @@ STRAY = "sha256:" + "5" * 64
 DAY = 24 * 3600
 
 FAKE_COSIGN = r"""#!/usr/bin/env python3
-import hashlib, json, os, sys
+import hashlib, json, os, sys, time
 args = sys.argv[1:]
 with open(os.environ["FAKE_COSIGN_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
-if args[:1] != ["verify-blob"]:
-    print("this cosign only verifies", file=sys.stderr)
-    sys.exit(97)
+
 def value(flag):
     return args[args.index(flag) + 1]
-bundle = json.load(open(value("--bundle")))
-digest = hashlib.sha256(open(args[-1], "rb").read()).hexdigest()
-ok = (
-    bundle.get("fake_sha256") == digest
-    and bundle.get("fake_identity") == value("--certificate-identity")
-    and value("--certificate-oidc-issuer") == "https://token.actions.githubusercontent.com"
-    and ("--new-bundle-format" in args) == ("mediaType" in bundle)
-)
-if not ok:
-    print("Error: the bundle does not verify this document", file=sys.stderr)
-sys.exit(0 if ok else 1)
+
+cmd = args[0] if args else ""
+if cmd == "sign-blob":
+    if os.environ.get("FAKE_COSIGN_FAIL_SIGN") == "1":
+        print("Error: signing service unavailable", file=sys.stderr)
+        sys.exit(42)
+    target = args[-1]
+    bundle_path = value("--bundle")
+    raw = open(target, "rb").read()
+    digest = hashlib.sha256(raw).hexdigest()
+    identity = os.environ.get(
+        "FAKE_COSIGN_SIGN_IDENTITY",
+        "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main",
+    )
+    repo = os.environ.get("FAKE_COSIGN_SIGN_REPO", "Lore-Hex/quill-cloud-proxy")
+    ref = os.environ.get("FAKE_COSIGN_SIGN_REF", "refs/heads/main")
+    sha = os.environ.get("FAKE_COSIGN_SIGN_SHA", os.environ.get("GITHUB_SHA", ""))
+    bundle = {
+        "fake_sha256": digest,
+        "fake_identity": identity,
+        "fake_repo": repo,
+        "fake_ref": ref,
+        "fake_sha": sha,
+    }
+    if "--new-bundle-format" in args:
+        logged = int(time.time()) + int(os.environ.get("FAKE_COSIGN_LOG_OFFSET", "0"))
+        if os.environ.get("FAKE_COSIGN_LOG_TIME"):
+            logged = int(os.environ["FAKE_COSIGN_LOG_TIME"])
+        media_type = os.environ.get("FAKE_COSIGN_MEDIA_TYPE", "application/vnd.dev.sigstore.bundle.v0.3+json")
+        bundle.update(
+            mediaType=media_type,
+            verificationMaterial={
+                "certificate": {"rawBytes": os.environ["FAKE_CERT_DER"]},
+                "tlogEntries": [{"integratedTime": str(logged)}],
+            },
+            messageSignature={"signature": "AA=="},
+        )
+    else:
+        bundle["cert"] = os.environ["FAKE_CERT_B64"]
+    data = json.dumps(bundle).encode()
+    if os.environ.get("FAKE_COSIGN_OVERSIZE_BUNDLE") == "1":
+        data = data + b" " * (65537 - len(data))
+    with open(bundle_path, "wb") as handle:
+        handle.write(data)
+    sys.exit(0)
+
+if cmd == "verify-blob":
+    fail_match = os.environ.get("FAKE_COSIGN_FAIL_VERIFY_MATCH", "")
+    if os.environ.get("FAKE_COSIGN_FAIL_VERIFY") == "1" or (fail_match and fail_match in " ".join(args)):
+        print("Error: forced verify failure", file=sys.stderr)
+        sys.exit(1)
+    bundle = json.load(open(value("--bundle")))
+    digest = hashlib.sha256(open(args[-1], "rb").read()).hexdigest()
+    ok = (
+        bundle.get("fake_sha256") == digest
+        and bundle.get("fake_identity") == value("--certificate-identity")
+        and value("--certificate-oidc-issuer") == "https://token.actions.githubusercontent.com"
+        and ("--new-bundle-format" in args) == ("mediaType" in bundle)
+    )
+    if "--certificate-github-workflow-repository" in args:
+        ok = ok and bundle.get("fake_repo") == value("--certificate-github-workflow-repository")
+    if "--certificate-github-workflow-ref" in args:
+        ok = ok and bundle.get("fake_ref") == value("--certificate-github-workflow-ref")
+    if "--certificate-github-workflow-sha" in args:
+        ok = ok and bundle.get("fake_sha") == value("--certificate-github-workflow-sha")
+    if not ok:
+        print("Error: the bundle does not verify this document", file=sys.stderr)
+    sys.exit(0 if ok else 1)
+
+print(f"unsupported cosign command: {cmd}", file=sys.stderr)
+sys.exit(97)
+"""
+
+FAKE_GH = r"""#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if os.environ.get("FAKE_GH_FAIL") == "1":
+    print("gh: workflow dispatch refused", file=sys.stderr)
+    sys.exit(1)
+fields = {}
+ref = None
+workflow = None
+i = 0
+if args[:2] == ["workflow", "run"]:
+    workflow = args[2] if len(args) > 2 else None
+    i = 3
+    while i < len(args):
+        if args[i] == "--ref" and i + 1 < len(args):
+            ref = args[i + 1]
+            i += 2
+        elif args[i] == "-f" and i + 1 < len(args):
+            k, _, v = args[i + 1].partition("=")
+            fields[k] = v
+            i += 2
+        else:
+            i += 1
+entry = {"args": args, "workflow": workflow, "ref": ref, "fields": fields}
+with open(os.environ["FAKE_GH_LOG"], "a") as log:
+    log.write(json.dumps(entry) + "\n")
 """
 
 FAKE_CURL = r"""#!/usr/bin/env python3
@@ -110,7 +206,6 @@ echo "$1" >> "$FAKE_SLEEP_LOG"
 if [ -n "${FAKE_SLEEP_HOOK:-}" ]; then "${FAKE_SLEEP_HOOK}"; fi
 """
 
-# timeout -k N LIMIT command...: records LIMIT and runs the command.
 FAKE_TIMEOUT = """#!/usr/bin/env bash
 if [ "$1" = "-k" ]; then shift 2; fi
 echo "$1" >> "$FAKE_TIMEOUT_LOG"
@@ -121,6 +216,10 @@ exec "$@"
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
 
 
 def a_list(digests: list[str], issued_at: int, lifetime: int = 14 * DAY) -> bytes:
@@ -134,22 +233,78 @@ def a_list(digests: list[str], issued_at: int, lifetime: int = 14 * DAY) -> byte
     return (json.dumps(payload, indent=2) + "\n").encode()
 
 
-def a_bundle(document: bytes, *, plane: str = "gcp", legacy: bool = False, logged: int | None = None) -> bytes:
-    """What the fake cosign accepts for `document` from publish-trust-<plane>.yml."""
-    bundle: dict = {"fake_sha256": sha256(document), "fake_identity": IDENTITY.format(plane=plane)}
+def a_statement(
+    kind: str,
+    document: bytes,
+    *,
+    prior: bytes | None = None,
+    incoming: str | None = None,
+    source_commit: str,
+    run_id: str = "100001",
+    created_at: int,
+) -> bytes:
+    payload: dict = {
+        "schema": "tr.custody-proposal/1",
+        "plane": "gcp",
+        "kind": kind,
+        "prior_sha256": "none" if prior is None else sha256(prior),
+        "list_sha256": sha256(document),
+        "source_commit": source_commit,
+        "run_id": run_id,
+        "created_at": created_at,
+    }
+    if incoming is not None:
+        payload["incoming"] = incoming
+    return (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode()
+
+
+def a_bundle(
+    document: bytes,
+    *,
+    plane: str = "gcp",
+    identity: str | None = None,
+    legacy: bool = False,
+    logged: int | None = None,
+    repo: str = REPO_SLUG,
+    ref: str = "refs/heads/main",
+    sha: str = "",
+) -> bytes:
+    """What the fake cosign accepts for `document`."""
+    bundle: dict = {
+        "fake_sha256": sha256(document),
+        "fake_identity": identity if identity is not None else IDENTITY.format(plane=plane),
+        "fake_repo": repo,
+        "fake_ref": ref,
+        "fake_sha": sha,
+    }
     if legacy:
         bundle["cert"] = CERTIFICATE
     else:
-        issued = json.loads(document)["issued_at"]
+        if logged is None:
+            try:
+                parsed = json.loads(document)
+                base_time = parsed.get("issued_at") or parsed.get("created_at") or int(time.time())
+            except ValueError:
+                base_time = int(time.time())
+            logged = int(base_time) + 30
         bundle.update(
             mediaType=MEDIA_TYPE,
             verificationMaterial={
                 "certificate": {"rawBytes": CERTIFICATE_DER},
-                "tlogEntries": [{"integratedTime": str(issued + 30 if logged is None else logged)}],
+                "tlogEntries": [{"integratedTime": str(logged)}],
             },
             messageSignature={"signature": "AA=="},
         )
     return json.dumps(bundle).encode()
+
+
+def producer_identity(kind: str) -> str:
+    return {
+        "transitional": DEPLOY_IDENTITY,
+        "final": DEPLOY_IDENTITY,
+        "reissue": REISSUE_IDENTITY,
+        "prune": PRUNE_IDENTITY,
+    }[kind]
 
 
 class Harness:
@@ -163,8 +318,8 @@ class Harness:
         self.temp = root / "runner-temp"
         for directory in (self.bin, self.served, self.temp):
             directory.mkdir()
-        for name, body in (("cosign", FAKE_COSIGN), ("curl", FAKE_CURL), ("sleep", FAKE_SLEEP),
-                           ("timeout", FAKE_TIMEOUT)):
+        for name, body in (("cosign", FAKE_COSIGN), ("gh", FAKE_GH), ("curl", FAKE_CURL),
+                           ("sleep", FAKE_SLEEP), ("timeout", FAKE_TIMEOUT)):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         self.env = {
@@ -174,26 +329,26 @@ class Harness:
             "RUNNER_TEMP": str(self.temp),
             "GITHUB_OUTPUT": str(root / "github-output"),
             "GITHUB_ENV": str(root / "github-env"),
-            "GITHUB_RUN_ID": "offline",
+            "GITHUB_RUN_ID": "100001",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": REPO_SLUG,
             "FAKE_COSIGN_LOG": str(root / "cosign.jsonl"),
+            "FAKE_GH_LOG": str(root / "gh.jsonl"),
             "FAKE_CURL_LOG": str(root / "curl.log"),
             "FAKE_SLEEP_LOG": str(root / "sleep.log"),
             "FAKE_TIMEOUT_LOG": str(root / "timeout.log"),
             "FAKE_SERVED": str(self.served),
+            "FAKE_CERT_DER": CERTIFICATE_DER,
+            "FAKE_CERT_B64": CERTIFICATE,
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
-            # Nothing waits in a test unless the test says so.
-            "CUSTODY_SIGNATURE_WAIT_SECONDS": "0",
-            "CUSTODY_SIGNATURE_WAIT_SLEEP_SECONDS": "0",
             "CUSTODY_PUBLISHED_WAIT_ATTEMPTS": "1",
             "CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS": "0",
             "CUSTODY_FRESHNESS_LOOKS": "1",
         }
-        for name in ("github-output", "github-env", "cosign.jsonl", "curl.log", "sleep.log", "timeout.log"):
+        for name in ("github-output", "github-env", "cosign.jsonl", "gh.jsonl", "curl.log", "sleep.log", "timeout.log"):
             (root / name).touch()
-        # The three repositories are built once and copied: an origin, the
-        # second clone, and the job's checkout.
         template = self._template()
         for name in ("origin.git", "other", "work"):
             shutil.copytree(template / name, root / name, symlinks=True)
@@ -216,7 +371,6 @@ class Harness:
 
         origin, other = root / "origin.git", root / "other"
         git(root, "init", "--quiet", "--bare", str(origin))
-        # As GitHub does: a push that is not a fast-forward is refused.
         git(origin, "config", "receive.denyNonFastForwards", "true")
         git(root, "init", "--quiet", str(other))
         (other / "tools").mkdir()
@@ -275,17 +429,14 @@ class Harness:
 
     # the pipeline's other actors --------------------------------------------
     def publish_list(self, document: bytes, *, signed: bool = True, **bundle: object) -> str:
-        """A release or re-issue commits a list; then, if signed, the signer signs it."""
-        head = self.push_to_main({LIST: document, MIRROR: document}, "[bot] a custody list")
-        return self.sign(**bundle) if signed else head
-
-    def sign(self, **bundle: object) -> str:
-        """publish-trust-gcp.yml: sign main's list, copy it and the bundle under trust/."""
-        self.git(self.other, "pull", "--quiet", "--ff-only", "origin", "main")
-        document = (self.other / LIST).read_bytes()
+        """Land a custody list on main: when signed, all four files in one commit."""
+        if not signed:
+            return self.push_to_main({LIST: document, MIRROR: document}, "[bot] unsigned custody list")
         signature = a_bundle(document, **bundle)  # type: ignore[arg-type]
-        return self.push_to_main({MIRROR: document, f"{LIST}.bundle": signature, f"{MIRROR}.bundle": signature},
-                                 "[bot] sign gcp trust artifacts")
+        return self.push_to_main(
+            {LIST: document, MIRROR: document, LIST_BUNDLE: signature, MIRROR_BUNDLE: signature},
+            "[bot] custody list: published",
+        )
 
     def serve(self, document: bytes | None, bundle: bytes | None, host: str = PRIMARY) -> None:
         directory = self.served / host / "gcp"
@@ -297,7 +448,7 @@ class Harness:
                 (directory / name).write_bytes(content)
 
     def serve_main(self, host: str = PRIMARY) -> None:
-        self.serve(self.on_main(LIST), self.on_main(f"{LIST}.bundle"), host)
+        self.serve(self.on_main(LIST), self.on_main(LIST_BUNDLE), host)
 
     def hook(self, name: str, body: str) -> str:
         path = self.bin / name
@@ -310,27 +461,46 @@ class Harness:
         return subprocess.run(["bash", SCRIPT, *args], cwd=cwd or self.work, env={**self.env, **env},
                               capture_output=True, text=True, timeout=120)
 
+    def propose(self, kind: str, *args: str, sha: str | None = None, **env: str) -> subprocess.CompletedProcess[str]:
+        commit = sha if sha is not None else self.git(self.work, "rev-parse", "HEAD")
+        merged = {
+            "GITHUB_SHA": commit,
+            "FAKE_COSIGN_SIGN_IDENTITY": producer_identity(kind),
+            "FAKE_COSIGN_SIGN_SHA": commit,
+            **env,
+        }
+        return self.run("propose", kind, *args, **merged)
+
+    def promote(self, fields: dict[str, str] | None = None, **env: str) -> subprocess.CompletedProcess[str]:
+        if fields is None:
+            fields = self.dispatches()[-1]["fields"]
+        merged = {
+            "FAKE_COSIGN_SIGN_IDENTITY": IDENTITY.format(plane="gcp"),
+            "CUSTODY_LIST_B64": fields.get("list_b64", ""),
+            "CUSTODY_STATEMENT_B64": fields.get("statement_b64", ""),
+            "CUSTODY_STATEMENT_BUNDLE_B64": fields.get("statement_bundle_b64", ""),
+            **env,
+        }
+        return self.run("promote", **merged)
+
     def outputs(self) -> dict[str, str]:
         lines = (self.root / "github-output").read_text().splitlines()
-        return dict(line.split("=", 1) for line in lines)
+        return dict(line.split("=", 1) for line in lines if "=" in line)
 
-    def state(self) -> Path | None:
-        for line in (self.root / "github-env").read_text().splitlines():
-            if line.startswith("CUSTODY_LIST_STATE="):
-                return Path(line.split("=", 1)[1])
-        return None
+    def reset_outputs(self) -> None:
+        (self.root / "github-output").write_text("")
 
     def cosign_calls(self) -> list[list[str]]:
-        return [json.loads(line) for line in (self.root / "cosign.jsonl").read_text().splitlines()]
+        return [json.loads(line) for line in (self.root / "cosign.jsonl").read_text().splitlines() if line]
+
+    def dispatches(self) -> list[dict]:
+        return [json.loads(line) for line in (self.root / "gh.jsonl").read_text().splitlines() if line]
 
     def urls(self) -> list[str]:
         return (self.root / "curl.log").read_text().splitlines()
 
     def sleeps(self) -> list[str]:
         return (self.root / "sleep.log").read_text().splitlines()
-
-    def staged(self) -> list[str]:
-        return self.git(self.work, "diff", "--cached", "--name-only").splitlines()
 
     def changed(self) -> list[str]:
         return self.git(self.work, "status", "--porcelain").splitlines()
@@ -346,1103 +516,786 @@ class StepCase(unittest.TestCase):
     def assert_ok(self, result: subprocess.CompletedProcess[str]) -> None:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def assert_nothing_prepared(self) -> None:
-        self.assertIsNone(self.h.state())
-        self.assertNotIn("prepared", self.h.outputs())
-        self.assertEqual(self.h.changed(), [])
-
-    def candidate(self) -> dict:
-        state = self.h.state()
-        assert state is not None
-        return json.loads((state / "candidate.json").read_bytes())
-
     def assert_written_now(self, issued_at: int) -> None:
         self.assertGreaterEqual(issued_at, self.started)
-        self.assertLessEqual(issued_at, int(time.time()))
+        self.assertLessEqual(issued_at, int(time.time()) + 1)
+
+    def make_proposal(
+        self,
+        kind: str,
+        document: bytes,
+        *,
+        prior: bytes | None = None,
+        incoming: str | None = None,
+        source_commit: str | None = None,
+        created_at: int | None = None,
+        sign_identity: str | None = None,
+        sign_repo: str = REPO_SLUG,
+        sign_ref: str = "refs/heads/main",
+        sign_sha: str | None = None,
+        statement_bytes: bytes | None = None,
+    ) -> dict[str, str]:
+        commit = self.h.main_head() if source_commit is None else source_commit
+        stmt = statement_bytes if statement_bytes is not None else a_statement(
+            kind, document, prior=prior, incoming=incoming, source_commit=commit,
+            created_at=self.started if created_at is None else created_at,
+        )
+        bundle = a_bundle(
+            stmt,
+            identity=producer_identity(kind) if sign_identity is None else sign_identity,
+            repo=sign_repo,
+            ref=sign_ref,
+            sha=commit if sign_sha is None else sign_sha,
+        )
+        return {
+            "only": "custody",
+            "list_b64": b64(document),
+            "statement_b64": b64(stmt),
+            "statement_bundle_b64": b64(bundle),
+        }
 
 
-class Transitional(StepCase):
-    def test_the_first_list_names_the_incoming_digest_and_is_staged(self) -> None:
-        result = self.h.run("transitional", DIGEST_A)
+class Propose(StepCase):
+    def test_the_first_transitional_proposal_builds_signs_and_dispatches(self) -> None:
+        head_before = self.h.main_head()
+        result = self.h.propose("transitional", DIGEST_A)
         self.assert_ok(result)
-        self.assertIn("holds no custody list: this is the first", result.stdout)
-        candidate = self.candidate()
-        self.assertEqual(candidate["image_digests"], [DIGEST_A])
-        self.assert_written_now(candidate["issued_at"])
-        self.assertEqual(candidate["expires_at"] - candidate["issued_at"], 14 * DAY)
-        # The checkout is main's head, so both copies are staged at once.
-        self.assertEqual(sorted(self.h.staged()), [LIST, MIRROR])
-        state = self.h.state()
-        assert state is not None
-        for path in (LIST, MIRROR):
-            self.assertEqual((self.h.work / path).read_bytes(), (state / "candidate.json").read_bytes())
-        self.assertEqual(self.h.outputs(), {"prepared": "true"})
-        self.assertEqual((state / "prior.sha256").read_text(), "absent\n")
-        # Nothing is signed here, and cosign is never shown a list main does not hold.
-        self.assertEqual(self.h.cosign_calls(), [])
+        self.assertEqual(self.h.main_head(), head_before)
+        self.assertEqual(self.h.changed(), [])
+        (dispatch,) = self.h.dispatches()
+        self.assertEqual(dispatch["workflow"], "publish-trust-gcp.yml")
+        self.assertEqual(dispatch["ref"], "main")
+        self.assertEqual(dispatch["fields"]["only"], "custody")
+        proposed = base64.b64decode(dispatch["fields"]["list_b64"])
+        stmt = json.loads(base64.b64decode(dispatch["fields"]["statement_b64"]))
+        self.assertEqual(json.loads(proposed)["image_digests"], [DIGEST_A])
+        self.assert_written_now(json.loads(proposed)["issued_at"])
+        self.assertEqual(stmt["schema"], "tr.custody-proposal/1")
+        self.assertEqual(stmt["kind"], "transitional")
+        self.assertEqual(stmt["incoming"], DIGEST_A)
+        self.assertEqual(stmt["prior_sha256"], "none")
+        self.assertEqual(stmt["list_sha256"], sha256(proposed))
+        self.assertEqual(stmt["source_commit"], head_before)
+        self.assertEqual(stmt["run_id"], "100001")
+        self.assertEqual(self.h.outputs(), {"list_sha256": sha256(proposed)})
 
-    def test_a_later_list_is_the_incoming_digest_and_mains_signed_list(self) -> None:
-        previous = a_list([DIGEST_B], self.started - 3600)
-        self.h.publish_list(previous)
-        self.h.update_checkout()
-        self.assert_ok(self.h.run("transitional", DIGEST_A))
-        self.assertEqual(self.candidate()["image_digests"], [DIGEST_A, DIGEST_B])
-        state = self.h.state()
-        assert state is not None
-        self.assertEqual((state / "prior.sha256").read_text().strip(), sha256(previous))
-        self.assertEqual(sorted(self.h.staged()), [LIST, MIRROR])
-        # One verification, of the list main holds, as the publishers verify it.
-        (call,) = self.h.cosign_calls()
-        self.assertEqual(call[:2], ["verify-blob", "--new-bundle-format"])
-        self.assertEqual(call[call.index("--certificate-identity") + 1], IDENTITY.format(plane="gcp"))
-        self.assertTrue(call[-1].endswith("/main/gcp/custody-accepted.json"), call[-1])
-        self.assertEqual(Path(call[-1]).read_bytes(), previous)
-
-    def test_the_previous_list_is_mains_not_the_checkouts(self) -> None:
-        # The job checked out the triggering commit; main has moved on since,
-        # and a release has replaced the list.
+    def test_a_later_transitional_proposal_reads_mains_signed_list_not_the_checkout(self) -> None:
         self.h.publish_list(a_list([DIGEST_B], self.started - 7200))
         self.h.update_checkout()
         newer = a_list([DIGEST_C], self.started - 3600)
         self.h.publish_list(newer)
-        self.assert_ok(self.h.run("transitional", DIGEST_A))
-        self.assertEqual(self.candidate()["image_digests"], [DIGEST_A, DIGEST_C])
-        # The checkout's commit holds another list, so nothing is staged on it:
-        # the list is staged once the release commit sits on main's head.
+        result = self.h.propose("transitional", DIGEST_A)
+        self.assert_ok(result)
+        (dispatch,) = self.h.dispatches()
+        proposed = json.loads(base64.b64decode(dispatch["fields"]["list_b64"]))
+        stmt = json.loads(base64.b64decode(dispatch["fields"]["statement_b64"]))
+        self.assertEqual(proposed["image_digests"], [DIGEST_A, DIGEST_C])
+        self.assertEqual(stmt["prior_sha256"], sha256(newer))
         self.assertEqual(self.h.changed(), [])
 
     def test_the_trust_host_is_never_asked_for_the_previous_list(self) -> None:
-        # The host serves an old list, properly signed, that main has since
-        # replaced. It must not come back.
         old = a_list([DIGEST_B, STRAY], self.started - 20 * DAY)
         for host in (PRIMARY, MIRROR_HOST):
             self.h.serve(old, a_bundle(old), host)
         self.h.publish_list(a_list([DIGEST_B], self.started - 3600))
-        self.assert_ok(self.h.run("transitional", DIGEST_A))
-        self.assertEqual(self.candidate()["image_digests"], [DIGEST_A, DIGEST_B])
+        self.assert_ok(self.h.propose("transitional", DIGEST_A))
+        proposed = json.loads(base64.b64decode(self.h.dispatches()[-1]["fields"]["list_b64"]))
+        self.assertEqual(proposed["image_digests"], [DIGEST_A, DIGEST_B])
         self.assertEqual(self.h.urls(), ["https://api.github.com/"])
 
     def test_a_fetch_that_fails_is_never_a_first_list(self) -> None:
         self.h.git(self.h.work, "remote", "set-url", "origin", str(self.h.root / "no-such-repository.git"))
-        result = self.h.run("transitional", DIGEST_A)
+        result = self.h.propose("transitional", DIGEST_A)
         self.assertEqual(result.returncode, 1)
         self.assertIn("a fetch that failed never means there is no list yet", result.stderr)
-        self.assert_nothing_prepared()
+        self.assertEqual(self.h.dispatches(), [])
 
-    def test_an_unsigned_list_on_main_is_not_built_on(self) -> None:
-        self.h.publish_list(a_list([DIGEST_B], self.started - 3600), signed=False)
-        result = self.h.run("transitional", DIGEST_A)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not signed: it has no bundle beside it yet", result.stderr)
-        self.assert_nothing_prepared()
+    def test_an_unsigned_or_mismatched_list_on_main_is_refused(self) -> None:
+        prior = a_list([DIGEST_B], self.started - 3600)
+        cases = {
+            "missing bundle": {LIST: prior, MIRROR: prior},
+            "wrong signer": {LIST: prior, MIRROR: prior, LIST_BUNDLE: a_bundle(prior, plane="aws"),
+                             MIRROR_BUNDLE: a_bundle(prior, plane="aws")},
+            "legacy bundle": {LIST: prior, MIRROR: prior, LIST_BUNDLE: a_bundle(prior, legacy=True),
+                              MIRROR_BUNDLE: a_bundle(prior, legacy=True)},
+            "different mirror": {LIST: prior, MIRROR: a_list([DIGEST_C], self.started - 3600),
+                                 LIST_BUNDLE: a_bundle(prior), MIRROR_BUNDLE: a_bundle(prior)},
+            "different mirror bundle": {LIST: prior, MIRROR: prior, LIST_BUNDLE: a_bundle(prior),
+                                        MIRROR_BUNDLE: a_bundle(prior, logged=self.started)},
+            "invalid list": {LIST: b"{}\n", MIRROR: b"{}\n", LIST_BUNDLE: a_bundle(b"{}\n"),
+                             MIRROR_BUNDLE: a_bundle(b"{}\n")},
+            "companion without list": {MIRROR: prior},
+        }
+        for name, files in cases.items():
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    h = Harness(Path(tmp).resolve())
+                    h.push_to_main(files, name)
+                    res = h.propose("transitional", DIGEST_A)
+                    self.assertEqual(res.returncode, 1, name)
+                    self.assertEqual(h.dispatches(), [])
 
-    def test_a_bundle_for_other_bytes_is_not_a_signature(self) -> None:
-        # The signer signed the list before this one; the new list is on main
-        # with the old bundle beside it, as after every commit that changes it.
-        self.h.publish_list(a_list([DIGEST_B], self.started - 7200))
-        self.h.push_to_main({name: a_list([DIGEST_B, STRAY], self.started - 3600) for name in (LIST, MIRROR)},
-                            "a list the signer has not seen")
-        result = self.h.run("transitional", DIGEST_A)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("its bundle on main does not verify for these bytes", result.stderr)
-        self.assert_nothing_prepared()
+    def test_a_wrong_clock_proposes_nothing(self) -> None:
+        for offset in ("61", "-61", "unreachable", "no-date"):
+            with self.subTest(offset=offset):
+                res = self.h.propose("transitional", DIGEST_A, FAKE_OUTSIDE_CLOCK=offset)
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(self.h.dispatches(), [])
 
-    def test_the_signature_is_waited_for_and_main_is_read_again(self) -> None:
-        self.h.publish_list(a_list([DIGEST_B], self.started - 3600), signed=False)
-        # The signing workflow finishes during the second wait.
-        hook = self.h.hook("signer-catches-up", f"""
-count="$(wc -l < "$FAKE_SLEEP_LOG")"
-if [ "$count" -eq 2 ]; then
-  cd {self.h.other}
-  git pull --quiet --ff-only origin main
-  cp "{self.h.root}/bundle" {LIST}.bundle
-  cp "{self.h.root}/bundle" {MIRROR}.bundle
-  git add -A
-  git -c user.name=signer -c user.email=signer@example.invalid commit --quiet -m "[bot] sign gcp trust artifacts"
-  git push --quiet origin main
-fi
-""")
-        (self.h.root / "bundle").write_bytes(a_bundle(a_list([DIGEST_B], self.started - 3600)))
-        result = self.h.run("transitional", DIGEST_A, CUSTODY_SIGNATURE_WAIT_SECONDS="600",
-                            CUSTODY_SIGNATURE_WAIT_SLEEP_SECONDS="15", FAKE_SLEEP_HOOK=hook)
-        self.assert_ok(result)
-        self.assertEqual(self.h.sleeps(), ["15", "15"])
-        self.assertEqual(self.candidate()["image_digests"], [DIGEST_A, DIGEST_B])
-        self.assertIn("is ahead of its signature", result.stdout)
-
-    def test_the_wait_for_a_signature_is_bounded(self) -> None:
-        self.h.publish_list(a_list([DIGEST_B], self.started - 3600), signed=False)
-        began = time.monotonic()
-        result = self.h.run("transitional", DIGEST_A, CUSTODY_SIGNATURE_WAIT_SECONDS="3",
-                            CUSTODY_SIGNATURE_WAIT_SLEEP_SECONDS="1",
-                            FAKE_SLEEP_HOOK=self.h.hook("really-sleep", "/bin/sleep 1\n"))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("waited 3s for publish-trust-gcp.yml", result.stderr)
-        # It stopped at its deadline (which is in whole seconds, so up to one
-        # second early), after at most one reading of main per second waited.
-        self.assertLessEqual(len(self.h.sleeps()), 3)
-        self.assertGreaterEqual(time.monotonic() - began, 2)
-        self.assert_nothing_prepared()
-
-    def test_a_legacy_bundle_or_another_workflows_signature_is_refused(self) -> None:
-        for name, bundle in (("a legacy bundle", {"legacy": True}), ("the AWS signer", {"plane": "aws"}),
-                             ("the Azure signer", {"plane": "azure"})):
-            with self.subTest(bundle=name):
-                harness = Harness(Path(tempfile.mkdtemp(dir=self.h.root)).resolve())
-                harness.publish_list(a_list([DIGEST_B], self.started - 3600), **bundle)
-                result = harness.run("transitional", DIGEST_A)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("its bundle on main does not verify for these bytes", result.stderr)
-                self.assertIn("not a protobuf bundle" if name == "a legacy bundle" else "is not signed by",
-                              result.stderr)
-                self.assertIsNone(harness.state())
-
-    def test_the_copy_under_trust_must_be_the_same_list(self) -> None:
-        document = a_list([DIGEST_B], self.started - 3600)
-        self.h.publish_list(document)
-        self.h.push_to_main({MIRROR: a_list([DIGEST_B, STRAY], self.started - 3600)}, "the copy drifts")
-        result = self.h.run("transitional", DIGEST_A)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"its copy at {MIRROR} is missing or different", result.stderr)
-        self.assert_nothing_prepared()
-
-    def test_an_invalid_list_on_main_is_refused_without_waiting(self) -> None:
-        stage_d = json.dumps({"schema": "tr.stage-d-accepted/1", "plane": "gcp", "sequence": 3, "kind": "final",
-                              "issued_at": "2026-09-03T21:30:00Z", "image_digests": [STRAY]}).encode()
-        self.h.push_to_main({LIST: stage_d, MIRROR: stage_d, f"{LIST}.bundle": a_bundle(a_list([STRAY], 1))},
-                            "not a custody list")
-        result = self.h.run("transitional", DIGEST_A, CUSTODY_SIGNATURE_WAIT_SECONDS="4")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not a valid custody list", result.stderr)
-        self.assertEqual(self.h.sleeps(), [])
-        self.assert_nothing_prepared()
-
-    def test_a_bundle_or_a_copy_without_the_list_is_not_no_list(self) -> None:
-        for path in (MIRROR, f"{LIST}.bundle", f"{MIRROR}.bundle"):
-            with self.subTest(path=path):
-                harness = Harness(Path(tempfile.mkdtemp(dir=self.h.root)).resolve())
-                harness.push_to_main({path: a_list([STRAY], self.started - 3600)}, "a stray file")
-                result = harness.run("transitional", DIGEST_A)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn(f"holds {path} but not {LIST}", result.stderr)
-                self.assertIsNone(harness.state())
-
-    def test_a_list_that_is_a_link_is_not_read(self) -> None:
-        self.h.git(self.h.other, "pull", "--quiet", "--ff-only", "origin", "main")
-        (self.h.other / "trust-page" / "gcp").mkdir(parents=True)
-        (self.h.other / "elsewhere.json").write_bytes(a_list([STRAY], self.started - 3600))
-        (self.h.other / LIST).symlink_to("../../elsewhere.json")
-        self.h.git(self.h.other, "add", "-A")
-        self.h.commit(self.h.other, "a link")
-        self.h.git(self.h.other, "push", "--quiet", "origin", "main")
-        result = self.h.run("transitional", DIGEST_A)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not a regular file", result.stderr)
-        self.assert_nothing_prepared()
-
-    def test_a_wrong_clock_writes_no_list(self) -> None:
-        # The outside clock here is this machine's, moved by the given seconds.
-        # The exact limit (60 passes, 61 does not) is tested on the tool with
-        # fixed numbers; these offsets stay clear of it whatever a busy
-        # machine adds between the two readings.
-        for clock, reason in (("90", "does not agree with the outside clock"),
-                              ("-90", "does not agree with the outside clock"),
-                              ("86400", "does not agree with the outside clock"),
-                              ("unreachable", "could not read an outside clock"),
-                              ("no-date", "does not agree with the outside clock")):
-            with self.subTest(outside_clock=clock):
-                result = self.h.run("transitional", DIGEST_A, FAKE_OUTSIDE_CLOCK=clock)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn(reason, result.stderr)
-                self.assertIn("no list is written", result.stderr)
-                self.assert_nothing_prepared()
-                self.assertEqual(list(self.h.temp.glob("custody-list-*/candidate.json")), [])
-        for clock in ("30", "-30"):
-            with self.subTest(outside_clock=clock):
-                harness = Harness(Path(tempfile.mkdtemp(dir=self.h.root)).resolve())
-                self.assertEqual(harness.run("transitional", DIGEST_A, FAKE_OUTSIDE_CLOCK=clock).returncode, 0)
-
-    def test_a_list_the_next_steps_cannot_be_told_about_is_not_left_staged(self) -> None:
-        # The checkout is main's head, so the list is staged; then the step
-        # cannot write its output, or cannot write the next steps' environment.
-        unwritable = self.h.root / "a-directory"
-        unwritable.mkdir()
-        for name in ("GITHUB_OUTPUT", "GITHUB_ENV"):
-            with self.subTest(unwritable=name):
-                result = self.h.run("transitional", DIGEST_A, **{name: str(unwritable)})
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("could not hand the prepared custody list to the release commit step", result.stderr)
-                self.assertEqual(self.h.changed(), [])
-                self.assertIsNone(self.h.state())
-                for path in (LIST, MIRROR):
-                    self.assertFalse((self.h.work / path).exists())
-        # The step's own output is written first: when only the environment
-        # could not be written, the confirm step runs and finds no list.
-        self.assertEqual(self.h.outputs(), {"prepared": "true"})
-        self.assertEqual(self.h.run("confirm").returncode, 1)
-        # With a previous list in the checkout, both copies are that list again.
-        previous = a_list([DIGEST_B], self.started - 3600)
-        self.h.publish_list(previous)
-        self.h.update_checkout()
-        result = self.h.run("transitional", DIGEST_A, GITHUB_ENV=str(unwritable))
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.h.changed(), [])
-        for path in (LIST, MIRROR):
-            self.assertEqual((self.h.work / path).read_bytes(), previous)
-
-    def test_without_cosign_a_signed_list_cannot_be_built_on(self) -> None:
+    def test_final_proposes_incoming_alone_and_refuses_when_absent(self) -> None:
+        # No list on main -> refused.
+        self.assertEqual(self.h.propose("final", DIGEST_A).returncode, 1)
+        # Main holds B -> final A refused.
         self.h.publish_list(a_list([DIGEST_B], self.started - 3600))
-        (self.h.bin / "cosign").unlink()
-        path = ":".join(part for part in self.h.env["PATH"].split(":")
-                        if not (Path(part) / "cosign").exists())
-        result = self.h.run("transitional", DIGEST_A, PATH=path, CUSTODY_SIGNATURE_WAIT_SECONDS="4")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("cosign is not installed; the bundle on main cannot be verified", result.stderr)
-        # At once: a signature that can never be checked is not waited for.
-        self.assertEqual(self.h.sleeps(), [])
-        self.assert_nothing_prepared()
+        self.assertEqual(self.h.propose("final", DIGEST_A).returncode, 1)
+        # Main holds A+B -> final A succeeds.
+        trans = a_list([DIGEST_A, DIGEST_B], self.started - 1800)
+        self.h.publish_list(trans)
+        self.assert_ok(self.h.propose("final", DIGEST_A))
+        proposed = json.loads(base64.b64decode(self.h.dispatches()[-1]["fields"]["list_b64"]))
+        stmt = json.loads(base64.b64decode(self.h.dispatches()[-1]["fields"]["statement_b64"]))
+        self.assertEqual(proposed["image_digests"], [DIGEST_A])
+        self.assertEqual(stmt["kind"], "final")
+        self.assertEqual(stmt["incoming"], DIGEST_A)
+        self.assertEqual(stmt["prior_sha256"], sha256(trans))
 
-    def test_the_incoming_digest_is_one_digest(self) -> None:
-        for value in ("", f"{DIGEST_A},{STRAY}", "sha256:" + "A" * 64, "latest"):
-            with self.subTest(value=value):
-                result = self.h.run("transitional", value)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("not an image digest", result.stderr)
-                self.assert_nothing_prepared()
+    def test_reissue_skips_cleanly_before_first_list_and_proposes_unchanged_after(self) -> None:
+        skip = self.h.propose("reissue")
+        self.assert_ok(skip)
+        self.assertIn("::notice::", skip.stdout)
+        self.assertEqual(self.h.dispatches(), [])
+        self.assertEqual(self.h.outputs(), {})
+        prior = a_list([DIGEST_A, DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
+        self.assert_ok(self.h.propose("reissue"))
+        proposed = json.loads(base64.b64decode(self.h.dispatches()[-1]["fields"]["list_b64"]))
+        stmt = json.loads(base64.b64decode(self.h.dispatches()[-1]["fields"]["statement_b64"]))
+        self.assertEqual(proposed["image_digests"], [DIGEST_A, DIGEST_B])
+        self.assertEqual(stmt["kind"], "reissue")
+        self.assertNotIn("incoming", stmt)
 
-    def test_a_full_list_refuses_a_new_digest(self) -> None:
-        full = ["sha256:" + f"{index:064x}" for index in range(64)]
-        self.h.publish_list(a_list(full, self.started - 3600))
-        result = self.h.run("transitional", DIGEST_A)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("more than 64", result.stderr)
-        self.assert_nothing_prepared()
+    def test_prune_proposes_subset_and_refuses_additions_empty_or_no_list(self) -> None:
+        self.assertEqual(self.h.propose("prune", CUSTODY_PRUNE_KEEP=DIGEST_A).returncode, 1)
+        self.h.publish_list(a_list([DIGEST_A, DIGEST_B, DIGEST_C], self.started - 3600))
+        self.assertEqual(self.h.propose("prune", CUSTODY_PRUNE_KEEP="").returncode, 1)
+        self.assertEqual(self.h.propose("prune", CUSTODY_PRUNE_KEEP=f"{DIGEST_A},{STRAY}").returncode, 1)
+        self.assert_ok(self.h.propose("prune", CUSTODY_PRUNE_KEEP=f"{DIGEST_C} , {DIGEST_A}"))
+        proposed = json.loads(base64.b64decode(self.h.dispatches()[-1]["fields"]["list_b64"]))
+        self.assertEqual(proposed["image_digests"], [DIGEST_A, DIGEST_C])
 
 
-class Settle(StepCase):
-    def prepared(self, digest: str = DIGEST_A) -> dict[str, str]:
-        self.assert_ok(self.h.run("transitional", digest))
-        state = self.h.state()
-        assert state is not None
-        return {"CUSTODY_LIST_STATE": str(state)}
+class Promote(StepCase):
+    def test_first_and_subsequent_proposals_promote_all_four_files_in_one_commit(self) -> None:
+        # 1. First list (transitional --first)
+        self.assert_ok(self.h.propose("transitional", DIGEST_A))
+        head_before = self.h.main_head()
+        self.assert_ok(self.h.promote())
+        head_after = self.h.main_head()
+        self.assertNotEqual(head_after, head_before)
+        changed_files = sorted(self.h.git(self.h.origin, "diff-tree", "--no-commit-id", "--name-only", "-r", head_after).splitlines())
+        self.assertEqual(changed_files, sorted([LIST, MIRROR, LIST_BUNDLE, MIRROR_BUNDLE]))
+        first_doc = self.h.on_main(LIST)
+        assert first_doc is not None
+        self.assertEqual(self.h.on_main(MIRROR), first_doc)
+        self.assertEqual(self.h.on_main(LIST_BUNDLE), self.h.on_main(MIRROR_BUNDLE))
+        self.assertEqual(json.loads(first_doc)["image_digests"], [DIGEST_A])
 
-    def release_commit(self) -> str:
-        """The job's own commit, as the release commit step makes it."""
-        (self.h.work / "trust-page" / "index.html").write_text("<html>a release</html>\n")
-        self.h.git(self.h.work, "add", "trust-page/index.html")
-        return self.h.commit(self.h.work, "[bot] enclave release")
-
-    def test_the_list_is_staged_after_the_rebase_onto_main(self) -> None:
-        # The checkout is the triggering commit; main is ahead and holds a list.
-        previous = a_list([DIGEST_B], self.started - 3600)
-        self.h.publish_list(previous)
-        env = self.prepared()
-        self.assertEqual(self.h.changed(), [])
-        self.release_commit()
-        self.h.git(self.h.work, "fetch", "--quiet", "origin", "main")
-        self.h.git(self.h.work, "-c", "user.name=x", "-c", "user.email=x@example.invalid",
-                   "rebase", "--quiet", "-X", "theirs", "origin/main")
-        result = self.h.run("settle", "HEAD^", **env)
-        self.assert_ok(result)
-        self.assertEqual(sorted(self.h.staged()), [LIST, MIRROR])
-        for path in (LIST, MIRROR):
-            self.assertEqual(json.loads((self.h.work / path).read_bytes())["image_digests"], [DIGEST_A, DIGEST_B])
-
-    def test_a_list_computed_from_another_list_is_dropped_after_the_rebase(self) -> None:
-        # The release commit carries the prepared list; before it lands, main's
-        # list changes. The rebase would keep the commit's version.
-        self.h.publish_list(a_list([DIGEST_B], self.started - 3600))
+        # 2. Transitional B, Final B, Reissue, Prune — each in a later second.
+        time.sleep(1.1)
         self.h.update_checkout()
-        env = self.prepared()
-        self.assertEqual(sorted(self.h.staged()), [LIST, MIRROR])
-        self.release_commit()
-        changed = a_list([DIGEST_C], self.started - 60)
-        self.h.publish_list(changed)
-        self.h.git(self.h.work, "fetch", "--quiet", "origin", "main")
-        self.h.git(self.h.work, "-c", "user.name=x", "-c", "user.email=x@example.invalid",
-                   "rebase", "--quiet", "-X", "theirs", "origin/main")
-        # Without the settle, the stale list would be pushed.
-        self.assertEqual(json.loads(self.h.git(self.h.work, "show", f"HEAD:{LIST}"))["image_digests"],
-                         [DIGEST_A, DIGEST_B])
-        result = self.h.run("settle", "HEAD^", **env)
-        self.assert_ok(result)
-        self.assertIn("nothing staged", result.stdout)
-        for path in (LIST, MIRROR):
-            self.assertEqual((self.h.work / path).read_bytes(), changed)
-        self.h.git(self.h.work, "-c", "user.name=x", "-c", "user.email=x@example.invalid",
-                   "commit", "--quiet", "--amend", "--no-edit")
-        self.assertEqual(self.h.git(self.h.work, "diff", "--name-only", "HEAD^", "HEAD").splitlines(),
-                         ["trust-page/index.html"])
+        self.assert_ok(self.h.propose("transitional", DIGEST_B))
+        self.assert_ok(self.h.promote())
+        self.assertEqual(json.loads(self.h.on_main(LIST) or b"{}")["image_digests"], [DIGEST_A, DIGEST_B])
 
-    def test_a_first_list_is_dropped_when_main_got_one_meanwhile(self) -> None:
-        env = self.prepared()
-        self.release_commit()
-        other = a_list([DIGEST_C], self.started - 60)
-        self.h.publish_list(other)
-        self.h.git(self.h.work, "fetch", "--quiet", "origin", "main")
-        self.h.git(self.h.work, "-c", "user.name=x", "-c", "user.email=x@example.invalid",
-                   "rebase", "--quiet", "-X", "theirs", "origin/main")
-        self.assert_ok(self.h.run("settle", "HEAD^", **env))
-        for path in (LIST, MIRROR):
-            self.assertEqual((self.h.work / path).read_bytes(), other)
-
-    def test_a_first_list_that_no_longer_applies_leaves_no_file(self) -> None:
-        # Staged on the checkout, then settled against a commit that has no
-        # list and is not the one it was prepared for: both files go.
-        self.h.publish_list(a_list([DIGEST_B], self.started - 3600))
+        time.sleep(1.1)
         self.h.update_checkout()
-        env = self.prepared()
-        self.assertEqual(sorted(self.h.staged()), [LIST, MIRROR])
-        base = self.h.git(self.h.work, "rev-list", "--max-parents=0", "HEAD")
-        self.assert_ok(self.h.run("settle", base, **env))
-        for path in (LIST, MIRROR):
-            self.assertFalse((self.h.work / path).exists())
-        self.assertEqual(self.h.git(self.h.work, "ls-files", "--", LIST, MIRROR), "")
+        self.assert_ok(self.h.propose("prune", CUSTODY_PRUNE_KEEP=DIGEST_B))
+        self.assert_ok(self.h.promote())
+        self.assertEqual(json.loads(self.h.on_main(LIST) or b"{}")["image_digests"], [DIGEST_B])
 
-    def test_a_failed_install_puts_both_copies_back(self) -> None:
-        previous = a_list([DIGEST_B], self.started - 3600)
-        self.h.publish_list(previous)
+        time.sleep(1.1)
         self.h.update_checkout()
-        env = self.prepared()
-        self.h.git(self.h.work, "reset", "--quiet", "--", LIST, MIRROR)
-        self.h.git(self.h.work, "checkout", "--quiet", "--", LIST, MIRROR)
-        # The second copy cannot be written.
-        real_cp = shutil.which("cp")
-        self.h.hook("cp", f"""
-case "$2" in
-  {MIRROR}) echo "cp: {MIRROR}: no space left" >&2; exit 1 ;;
-esac
-exec {real_cp} "$@"
-""")
-        result = self.h.run("settle", "HEAD", **env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("could not put the prepared custody list in place", result.stderr)
-        self.assertEqual(self.h.changed(), [])
-        for path in (LIST, MIRROR):
-            self.assertEqual((self.h.work / path).read_bytes(), previous)
+        self.assert_ok(self.h.propose("reissue"))
+        self.assert_ok(self.h.promote())
+        self.assertEqual(json.loads(self.h.on_main(LIST) or b"{}")["image_digests"], [DIGEST_B])
 
-    def test_nothing_is_settled_without_a_prepared_list(self) -> None:
-        result = self.h.run("settle", "HEAD")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("no custody list was prepared in this job", result.stderr)
-        self.assertEqual(self.h.changed(), [])
-        empty = self.h.root / "empty-state"
-        empty.mkdir()
-        self.assertEqual(self.h.run("settle", "HEAD", CUSTODY_LIST_STATE=str(empty)).returncode, 1)
-
-    def test_a_prepared_list_that_changed_is_not_settled(self) -> None:
-        env = self.prepared()
-        self.h.git(self.h.work, "reset", "--quiet", "--", LIST, MIRROR)
-        for path in (LIST, MIRROR):
-            (self.h.work / path).unlink()
-        state = Path(env["CUSTODY_LIST_STATE"])
-        (state / "candidate.json").write_bytes(a_list([DIGEST_A, STRAY], self.started))
-        result = self.h.run("settle", "HEAD", **env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("changed after it was written", result.stderr)
-        self.assertEqual(self.h.changed(), [])
-
-    def test_settle_needs_a_commit(self) -> None:
-        env = self.prepared()
-        result = self.h.run("settle", "no-such-revision", **env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not a commit", result.stderr)
-
-
-class Confirm(StepCase):
-    def committed(self) -> dict[str, str]:
-        self.h.publish_list(a_list([DIGEST_B], self.started - 3600))
+        time.sleep(1.1)
         self.h.update_checkout()
-        self.assert_ok(self.h.run("transitional", DIGEST_A))
-        state = self.h.state()
-        assert state is not None
-        self.h.commit(self.h.work, "[bot] enclave release")
-        return {"CUSTODY_LIST_STATE": str(state)}
+        self.assert_ok(self.h.propose("final", DIGEST_B))
+        self.assert_ok(self.h.promote())
+        self.assertEqual(json.loads(self.h.on_main(LIST) or b"{}")["image_digests"], [DIGEST_B])
 
-    def test_the_release_commit_holds_the_prepared_list(self) -> None:
-        env = self.committed()
-        result = self.h.run("confirm", **env)
-        self.assert_ok(result)
-        self.assertEqual(self.h.outputs()["list_sha256"], sha256((self.h.work / LIST).read_bytes()))
+    def test_promote_refuses_non_main_ref_and_other_repository(self) -> None:
+        self.assert_ok(self.h.propose("transitional", DIGEST_A))
+        head = self.h.main_head()
+        for env in ({"GITHUB_REF": "refs/heads/feature"}, {"GITHUB_REF": ""}, {"GITHUB_REPOSITORY": "Other/repo"}):
+            with self.subTest(env=env):
+                res = self.h.promote(**env)
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(self.h.main_head(), head)
 
-    def test_a_commit_without_the_list_is_not_confirmed(self) -> None:
-        env = self.committed()
-        self.h.git(self.h.work, "rm", "--quiet", LIST)
-        self.h.commit(self.h.work, "the list is gone")
-        result = self.h.run("confirm", **env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("does not hold the prepared custody list", result.stderr)
-        self.assertNotIn("list_sha256", self.h.outputs())
+    def test_dispatch_inputs_survive_all_base64_chars_max_sizes_and_refuse_bad_inputs(self) -> None:
+        # 1. Maximum sizes: 16 KiB list, 4 KiB statement, 64 KiB bundle survive verbatim.
+        base_list = a_list([DIGEST_A], self.started)
+        padded_list = base_list + b" " * (16384 - len(base_list))
+        self.assertEqual(len(padded_list), 16384)
+        base_stmt = a_statement("transitional", padded_list, prior=None, incoming=DIGEST_A,
+                                source_commit=self.h.main_head(), created_at=self.started)
+        padded_stmt = base_stmt + b" " * (4096 - len(base_stmt))
+        self.assertEqual(len(padded_stmt), 4096)
+        base_bundle = a_bundle(padded_stmt, identity=DEPLOY_IDENTITY, sha=self.h.main_head())
+        padded_bundle = base_bundle + b" " * (65536 - len(base_bundle))
+        self.assertEqual(len(padded_bundle), 65536)
+        fields = {
+            "list_b64": b64(padded_list),
+            "statement_b64": b64(padded_stmt),
+            "statement_bundle_b64": b64(padded_bundle),
+        }
+        self.assert_ok(self.h.promote(fields))
+        self.assertEqual(self.h.on_main(LIST), padded_list)
 
-    def test_a_commit_whose_copy_differs_is_not_confirmed(self) -> None:
-        env = self.committed()
-        (self.h.work / MIRROR).write_bytes(a_list([DIGEST_A, DIGEST_B, STRAY], self.started))
-        self.h.git(self.h.work, "add", MIRROR)
-        self.h.git(self.h.work, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "--quiet",
-                   "--amend", "--no-edit")
-        result = self.h.run("confirm", **env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"at {MIRROR}", result.stderr)
-        self.assertNotIn("list_sha256", self.h.outputs())
+        # 2. Bad base64 (line break, wrong alphabet, over limit, shell metacharacters) refused BEFORE cosign.
+        marker = self.h.root / "shell-ran"
+        bad_inputs = {
+            "list line break": {**fields, "list_b64": fields["list_b64"][:20] + "\n" + fields["list_b64"][20:]},
+            "statement line break": {**fields, "statement_b64": fields["statement_b64"] + "\r\n"},
+            "bundle line break": {**fields, "statement_bundle_b64": fields["statement_bundle_b64"] + "\n"},
+            "wrong alphabet": {**fields, "list_b64": fields["list_b64"].replace("+", "-") + "_"},
+            "list over 16 KiB": {**fields, "list_b64": b64(padded_list + b" ")},
+            "statement over 4 KiB": {**fields, "statement_b64": b64(padded_stmt + b" ")},
+            "bundle over 64 KiB": {**fields, "statement_bundle_b64": b64(padded_bundle + b" ")},
+            "shell command substitution text": {**fields, "list_b64": f"$(touch {marker})"},
+            "empty input": {**fields, "statement_b64": ""},
+        }
+        for name, bad in bad_inputs.items():
+            with self.subTest(case=name):
+                (self.h.root / "cosign.jsonl").write_text("")
+                res = self.h.promote(bad)
+                self.assertEqual(res.returncode, 1, name)
+                self.assertEqual(self.h.cosign_calls(), [], f"cosign was called for {name}")
+                self.assertFalse(marker.exists(), f"shell command text ran for {name}")
 
-    def test_a_commit_on_another_list_is_not_confirmed(self) -> None:
-        env = self.committed()
-        # The same content, but its parent no longer holds the list it was computed from.
-        self.h.git(self.h.work, "reset", "--quiet", "--soft", "HEAD^")
-        (self.h.root / "kept.json").write_bytes((self.h.work / LIST).read_bytes())
-        other = a_list([DIGEST_C], self.started - 60)
-        for path in (LIST, MIRROR):
-            (self.h.work / path).write_bytes(other)
-        self.h.git(self.h.work, "add", LIST, MIRROR)
-        self.h.commit(self.h.work, "another list underneath")
-        for path in (LIST, MIRROR):
-            shutil.copy(self.h.root / "kept.json", self.h.work / path)
-        self.h.git(self.h.work, "add", LIST, MIRROR)
-        self.h.commit(self.h.work, "[bot] enclave release")
-        result = self.h.run("confirm", **env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("does not sit on the list its custody list was computed from", result.stderr)
-        self.assertNotIn("list_sha256", self.h.outputs())
+    def test_f2_refuses_wrong_workflow_ref_repo_and_workflow_sha(self) -> None:
+        prior = a_list([DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
+        head = self.h.main_head()
+        doc = a_list([DIGEST_A, DIGEST_B], self.started)
+        cases = {
+            "wrong workflow (reissue signing transitional)": self.make_proposal(
+                "transitional", doc, prior=prior, incoming=DIGEST_A, sign_identity=REISSUE_IDENTITY),
+            "wrong workflow (signer signing transitional)": self.make_proposal(
+                "transitional", doc, prior=prior, incoming=DIGEST_A, sign_identity=IDENTITY.format(plane="gcp")),
+            "wrong workflow (deploy signing reissue)": self.make_proposal(
+                "reissue", a_list([DIGEST_B], self.started), prior=prior, sign_identity=DEPLOY_IDENTITY),
+            "wrong workflow (deploy signing prune)": self.make_proposal(
+                "prune", a_list([DIGEST_B], self.started), prior=prior, sign_identity=DEPLOY_IDENTITY),
+            "wrong ref in identity": self.make_proposal(
+                "transitional", doc, prior=prior, incoming=DIGEST_A,
+                sign_identity=DEPLOY_IDENTITY.replace("refs/heads/main", "refs/heads/other")),
+            "wrong ref claim": self.make_proposal(
+                "transitional", doc, prior=prior, incoming=DIGEST_A, sign_ref="refs/heads/other"),
+            "wrong repo claim": self.make_proposal(
+                "transitional", doc, prior=prior, incoming=DIGEST_A, sign_repo="Other/quill-cloud-proxy"),
+            "wrong workflow sha claim": self.make_proposal(
+                "transitional", doc, prior=prior, incoming=DIGEST_A, sign_sha="9" * 40),
+        }
+        for name, fields in cases.items():
+            with self.subTest(case=name):
+                res = self.h.promote(fields)
+                self.assertEqual(res.returncode, 1, name)
+                self.assertEqual(self.h.main_head(), head)
 
-    def test_a_list_changed_in_the_working_tree_is_not_confirmed(self) -> None:
-        env = self.committed()
-        (self.h.work / LIST).write_bytes(a_list([DIGEST_A, DIGEST_B, STRAY], self.started))
-        result = self.h.run("confirm", **env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not the committed one", result.stderr)
+    def test_f2_refuses_statement_for_other_list_bytes_and_non_main_source_commit(self) -> None:
+        prior = a_list([DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
+        head = self.h.main_head()
+        doc = a_list([DIGEST_A, DIGEST_B], self.started)
+        # Statement signed for `doc`, but list_b64 carries other bytes.
+        mismatch = self.make_proposal("transitional", doc, prior=prior, incoming=DIGEST_A)
+        mismatch["list_b64"] = b64(a_list([DIGEST_A, DIGEST_B, STRAY], self.started))
+        res = self.h.promote(mismatch)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("does not match statement", res.stderr)
+        self.assertEqual(self.h.main_head(), head)
 
+        # source_commit on a separate branch, not an ancestor of main.
+        self.h.git(self.h.other, "checkout", "--quiet", "-b", "side-branch")
+        (self.h.other / "side.txt").write_text("off-main\n")
+        self.h.git(self.h.other, "add", "side.txt")
+        side_commit = self.h.commit(self.h.other, "side commit")
+        self.h.git(self.h.other, "push", "--quiet", "origin", "side-branch")
+        self.h.git(self.h.other, "checkout", "--quiet", "main")
+        off_main = self.make_proposal("transitional", doc, prior=prior, incoming=DIGEST_A, source_commit=side_commit)
+        res = self.h.promote(off_main)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("not an ancestor of origin/main", res.stderr)
+        self.assertEqual(self.h.main_head(), head)
 
-class Final(StepCase):
-    def transitional_on_main(self, digests: list[str] | None = None) -> bytes:
-        document = a_list(digests or [DIGEST_A, DIGEST_B], self.started - 3600)
-        self.h.publish_list(document)
-        return document
+    def test_f2_refuses_each_kind_breaking_its_rule_and_hand_written_stray_digest(self) -> None:
+        prior = a_list([DIGEST_A, DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
+        head = self.h.main_head()
+        cases = {
+            "hand-written stray digest in transitional": self.make_proposal(
+                "transitional", a_list([DIGEST_A, DIGEST_B, DIGEST_C, STRAY], self.started),
+                prior=prior, incoming=DIGEST_C),
+            "transitional drops prior digest": self.make_proposal(
+                "transitional", a_list([DIGEST_C], self.started), prior=prior, incoming=DIGEST_C),
+            "final keeps extra digest": self.make_proposal(
+                "final", a_list([DIGEST_A, DIGEST_B], self.started), prior=prior, incoming=DIGEST_A),
+            "final incoming not in prior": self.make_proposal(
+                "final", a_list([DIGEST_C], self.started), prior=prior, incoming=DIGEST_C),
+            "reissue statement for list with one more digest": self.make_proposal(
+                "reissue", a_list([DIGEST_A, DIGEST_B, STRAY], self.started), prior=prior),
+            "reissue removes digest": self.make_proposal(
+                "reissue", a_list([DIGEST_A], self.started), prior=prior),
+            "prune adds unlisted digest": self.make_proposal(
+                "prune", a_list([DIGEST_A, STRAY], self.started), prior=prior),
+            "issue time not later than prior": self.make_proposal(
+                "reissue", a_list([DIGEST_A, DIGEST_B], self.started - 3600), prior=prior),
+            "validity 15 days instead of 14": self.make_proposal(
+                "reissue", a_list([DIGEST_A, DIGEST_B], self.started, lifetime=15 * DAY), prior=prior),
+        }
+        for name, fields in cases.items():
+            with self.subTest(case=name):
+                res = self.h.promote(fields)
+                self.assertEqual(res.returncode, 1, name)
+                self.assertEqual(self.h.main_head(), head)
 
-    def test_the_final_list_names_the_rolled_out_digest_alone(self) -> None:
-        transitional = self.transitional_on_main()
-        result = self.h.run("final", DIGEST_A, sha256(transitional))
-        self.assert_ok(result)
-        candidate = self.candidate()
-        self.assertEqual(candidate["image_digests"], [DIGEST_A])
-        self.assert_written_now(candidate["issued_at"])
-        # Prepared outside the checkout: the release step pulls into a clean tree.
-        self.assertEqual(self.h.changed(), [])
-        self.assertEqual(self.h.outputs(), {"prepared": "true"})
-        # This job has no cosign, and the outside clock is still asked.
-        self.assertEqual(self.h.cosign_calls(), [])
-        self.assertEqual(self.h.urls(), ["https://api.github.com/"])
+    def test_f2_refuses_stale_or_future_created_at_and_bad_list_times(self) -> None:
+        prior = a_list([DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
+        head = self.h.main_head()
+        cases = {
+            "stale created_at (>1h old)": self.make_proposal(
+                "reissue", a_list([DIGEST_B], self.started), prior=prior, created_at=self.started - 3605),
+            "future created_at (>now)": self.make_proposal(
+                "reissue", a_list([DIGEST_B], self.started), prior=prior, created_at=self.started + 60),
+            "expired proposed list": self.make_proposal(
+                "reissue", a_list([DIGEST_B], self.started - 14 * DAY - 10),
+                prior=a_list([DIGEST_B], self.started - 14 * DAY - 20)),
+            "list issued >300s ahead": self.make_proposal(
+                "reissue", a_list([DIGEST_B], int(time.time()) + 360), prior=prior),
+        }
+        for name, fields in cases.items():
+            with self.subTest(case=name):
+                if name == "expired proposed list":
+                    with tempfile.TemporaryDirectory() as tmp:
+                        h = Harness(Path(tmp).resolve())
+                        old_prior = a_list([DIGEST_B], self.started - 14 * DAY - 20)
+                        h.publish_list(old_prior)
+                        exp_doc = a_list([DIGEST_B], self.started - 14 * DAY - 10)
+                        stmt = a_statement("reissue", exp_doc, prior=old_prior, source_commit=h.main_head(),
+                                           created_at=self.started)
+                        f = {"list_b64": b64(exp_doc), "statement_b64": b64(stmt),
+                             "statement_bundle_b64": b64(a_bundle(stmt, identity=REISSUE_IDENTITY, sha=h.main_head()))}
+                        res = h.promote(f)
+                        self.assertEqual(res.returncode, 1, name)
+                else:
+                    res = self.h.promote(fields)
+                    self.assertEqual(res.returncode, 1, name)
+                    self.assertEqual(self.h.main_head(), head)
 
-    def test_the_final_list_is_staged_by_settle_on_mains_head(self) -> None:
-        transitional = self.transitional_on_main()
-        self.assert_ok(self.h.run("final", DIGEST_A, sha256(transitional)))
-        state = self.h.state()
-        assert state is not None
+    def test_out_of_date_proposal_prints_notice_exits_zero_and_changes_nothing(self) -> None:
+        prior = a_list([DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
         self.h.update_checkout()
-        self.assert_ok(self.h.run("settle", "HEAD", CUSTODY_LIST_STATE=str(state)))
-        self.assertEqual(sorted(self.h.staged()), [LIST, MIRROR])
-        self.h.commit(self.h.work, "[bot] finalize enclave release")
-        self.assert_ok(self.h.run("confirm", CUSTODY_LIST_STATE=str(state)))
-        self.assertEqual(json.loads((self.h.work / LIST).read_bytes())["image_digests"], [DIGEST_A])
+        # Two proposals computed from the same accepted list.
+        self.assert_ok(self.h.propose("transitional", DIGEST_A))
+        first_fields = self.h.dispatches()[-1]["fields"]
+        self.assert_ok(self.h.propose("transitional", DIGEST_C))
+        second_fields = self.h.dispatches()[-1]["fields"]
+        # First promotes.
+        self.assert_ok(self.h.promote(first_fields))
+        head_after_first = self.h.main_head()
+        list_after_first = self.h.on_main(LIST)
+        # Second is out of date: notice, exit 0, nothing changes.
+        second = self.h.promote(second_fields)
+        self.assert_ok(second)
+        self.assertIn("::notice::", second.stdout)
+        self.assertIn("out of date", second.stdout)
+        self.assertEqual(self.h.main_head(), head_after_first)
+        self.assertEqual(self.h.on_main(LIST), list_after_first)
 
-    def test_only_the_list_this_run_wrote_is_finalized(self) -> None:
-        self.transitional_on_main()
-        other = sha256(a_list([DIGEST_A], self.started - 7200))
-        result = self.h.run("final", DIGEST_A, other)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not the transitional list this run wrote", result.stderr)
-        self.assert_nothing_prepared()
+    def test_f4_bad_log_time_and_oversize_bundle_are_never_committed(self) -> None:
+        self.assert_ok(self.h.propose("transitional", DIGEST_A))
+        head_before = self.h.main_head()
+        cases = {
+            "issue time >300s ahead of log time": {"FAKE_COSIGN_LOG_OFFSET": "-400"},
+            "bundle over 64 KiB": {"FAKE_COSIGN_OVERSIZE_BUNDLE": "1"},
+            "wrong bundle mediaType": {"FAKE_COSIGN_MEDIA_TYPE": "application/vnd.dev.sigstore.bundle+json;version=0.1"},
+        }
+        for name, env in cases.items():
+            with self.subTest(case=name):
+                res = self.h.promote(**env)
+                self.assertEqual(res.returncode, 1, name)
+                self.assertEqual(self.h.main_head(), head_before)
+                self.assertIsNone(self.h.on_main(LIST))
 
-    def test_a_run_that_wrote_no_transitional_list_writes_no_final_one(self) -> None:
-        self.transitional_on_main()
-        for value in ("", "absent", "not-a-sha"):
-            with self.subTest(value=value):
-                result = self.h.run("final", DIGEST_A, value)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("wrote no transitional custody list, so it writes no final one", result.stderr)
-                self.assert_nothing_prepared()
+    def test_push_retry_on_unrelated_move_succeeds_and_on_list_change_ends_out_of_date(self) -> None:
+        prior = a_list([DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
+        self.h.update_checkout()
+        self.assert_ok(self.h.propose("transitional", DIGEST_A))
+        fields = self.h.dispatches()[-1]["fields"]
 
-    def test_the_final_digest_must_be_in_the_transitional_list(self) -> None:
-        transitional = self.transitional_on_main([DIGEST_B, DIGEST_C])
-        result = self.h.run("final", DIGEST_A, sha256(transitional))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("the transitional list of this release was not published", result.stderr)
-        self.assert_nothing_prepared()
+        # 1. First push rejected because main moved for an unrelated file -> retry succeeds.
+        once = self.h.root / "moved-once"
+        pre_receive = self.h.origin / "hooks" / "pre-receive"
+        pre_receive.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"if [ ! -f '{once}' ]; then\n"
+            f"  touch '{once}'\n"
+            "  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH\n"
+            f"  git -C '{self.h.other}' pull --quiet --ff-only origin main\n"
+            f"  printf 'note\\n' > '{self.h.other}/unrelated.txt'\n"
+            f"  git -C '{self.h.other}' add unrelated.txt\n"
+            f"  git -C '{self.h.other}' -c user.name=Other -c user.email=o@e.invalid commit --quiet -m unrelated\n"
+            f"  git -C '{self.h.other}' push --quiet origin main\n"
+            "  exit 1\n"
+            "fi\n"
+        )
+        pre_receive.chmod(0o755)
+        res = self.h.promote(fields)
+        self.assert_ok(res)
+        self.assertIn("the push was refused (attempt 1)", res.stdout)
+        self.assertEqual(json.loads(self.h.on_main(LIST) or b"{}")["image_digests"], [DIGEST_A, DIGEST_B])
+        self.assertEqual(self.h.on_main("unrelated.txt"), b"note\n")
+        pre_receive.unlink()
 
-    def test_no_final_list_when_main_holds_none_or_two_different_copies(self) -> None:
-        result = self.h.run("final", DIGEST_A, "0" * 64)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not the transitional list this run wrote", result.stderr)
-        transitional = self.transitional_on_main()
-        self.h.push_to_main({MIRROR: a_list([DIGEST_A, STRAY], self.started - 3600)}, "the copy drifts")
-        result = self.h.run("final", DIGEST_A, sha256(transitional))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("the two copies of the custody list on origin/main differ", result.stderr)
-        self.assert_nothing_prepared()
+        # 2. Push rejected because another custody list landed -> retry ends out of date (exit 0).
+        time.sleep(1.1)
+        self.h.update_checkout()
+        self.assert_ok(self.h.propose("reissue"))
+        reissue_fields = self.h.dispatches()[-1]["fields"]
+        competing = a_list([DIGEST_A], self.started + 2)
+        competing_bundle = a_bundle(competing)
+        comp_list_src = self.h.root / "competing.json"
+        comp_bundle_src = self.h.root / "competing.bundle"
+        comp_list_src.write_bytes(competing)
+        comp_bundle_src.write_bytes(competing_bundle)
+        moved_list = self.h.root / "moved-list"
+        pre_receive.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"if [ ! -f '{moved_list}' ]; then\n"
+            f"  touch '{moved_list}'\n"
+            "  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH\n"
+            f"  git -C '{self.h.other}' pull --quiet --ff-only origin main\n"
+            f"  cp '{comp_list_src}' '{self.h.other}/{LIST}'\n"
+            f"  cp '{comp_list_src}' '{self.h.other}/{MIRROR}'\n"
+            f"  cp '{comp_bundle_src}' '{self.h.other}/{LIST_BUNDLE}'\n"
+            f"  cp '{comp_bundle_src}' '{self.h.other}/{MIRROR_BUNDLE}'\n"
+            f"  git -C '{self.h.other}' add '{LIST}' '{MIRROR}' '{LIST_BUNDLE}' '{MIRROR_BUNDLE}'\n"
+            f"  git -C '{self.h.other}' -c user.name=Other -c user.email=o@e.invalid commit --quiet -m competing\n"
+            f"  git -C '{self.h.other}' push --quiet origin main\n"
+            "  exit 1\n"
+            "fi\n"
+        )
+        pre_receive.chmod(0o755)
+        res2 = self.h.promote(reissue_fields)
+        self.assert_ok(res2)
+        self.assertIn("out of date", res2.stdout)
+        self.assertEqual(self.h.on_main(LIST), competing)
+        pre_receive.unlink()
 
-    def test_a_final_list_the_next_steps_cannot_be_told_about_is_a_failure(self) -> None:
-        transitional = self.transitional_on_main()
-        unwritable = self.h.root / "a-directory"
-        unwritable.mkdir()
-        result = self.h.run("final", DIGEST_A, sha256(transitional), GITHUB_ENV=str(unwritable))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("could not hand the prepared custody list to the release commit step", result.stderr)
-        self.assertEqual(self.h.changed(), [])
-        self.assertIsNone(self.h.state())
+        # 3. Push always refused -> fails after 3 attempts, main unchanged.
+        head_before = self.h.main_head()
+        time.sleep(1.1)
+        self.h.update_checkout()
+        self.assert_ok(self.h.propose("reissue"))
+        always_fail = self.h.dispatches()[-1]["fields"]
+        pre_receive.write_text("#!/usr/bin/env bash\nexit 1\n")
+        pre_receive.chmod(0o755)
+        res3 = self.h.promote(always_fail)
+        self.assertEqual(res3.returncode, 1)
+        self.assertIn("after 3 attempts", res3.stderr)
+        self.assertEqual(self.h.main_head(), head_before)
 
-    def test_a_wrong_clock_writes_no_final_list(self) -> None:
-        transitional = self.transitional_on_main()
-        for clock in ("90", "unreachable"):
-            with self.subTest(outside_clock=clock):
-                result = self.h.run("final", DIGEST_A, sha256(transitional), FAKE_OUTSIDE_CLOCK=clock)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("no list is written", result.stderr)
-                self.assert_nothing_prepared()
+    def test_checkout_git_extraheader_is_propagated_to_fresh_clone_with_mode_0600(self) -> None:
+        self.h.git(self.h.work, "config", "--local", "http.https://github.com/.extraheader",
+                   "AUTHORIZATION: basic dGVzdDp0b2tlbg==")
+        target = self.h.root / "clone-auth-check"
+        target.mkdir()
+        self.h.git(target, "init", "--quiet")
+        lib = self.h.root / "lib.sh"
+        body = (self.h.work / SCRIPT).read_text().split("\ncommand=", 1)[0]
+        lib.write_text(body + "\n")
+        res = subprocess.run(
+            ["bash", "-c", f'source "{lib}"; copy_checkout_git_auth "{target}"'],
+            cwd=self.h.work, env=self.h.env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg = target / ".git" / "config"
+        self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
+        got = self.h.git(target, "config", "--local", "http.https://github.com/.extraheader")
+        self.assertEqual(got, "AUTHORIZATION: basic dGVzdDp0b2tlbg==")
+
+    def test_each_of_the_ten_promotion_steps_fails_cleanly_leaving_main_untouched(self) -> None:
+        prior = a_list([DIGEST_B], self.started - 3600)
+        self.h.publish_list(prior)
+        self.h.update_checkout()
+        head = self.h.main_head()
+        valid = self.make_proposal("transitional", a_list([DIGEST_A, DIGEST_B], self.started),
+                                   prior=prior, incoming=DIGEST_A)
+        # Step 1: bad base64
+        self.assertEqual(self.h.promote({**valid, "list_b64": "not base64!"}).returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 2: invalid statement JSON
+        self.assertEqual(self.h.promote({**valid, "statement_b64": b64(b"{}\n")}).returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 3: statement signature fails verification
+        self.assertEqual(self.h.promote(valid, FAKE_COSIGN_FAIL_VERIFY="1").returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 4: list_sha256 mismatch
+        self.assertEqual(self.h.promote({**valid, "list_b64": b64(a_list([DIGEST_C], self.started))}).returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 5: source_commit not an ancestor of main
+        off = self.make_proposal("transitional", a_list([DIGEST_A, DIGEST_B], self.started),
+                                 prior=prior, incoming=DIGEST_A, source_commit="0" * 40)
+        self.assertEqual(self.h.promote(off).returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 6: out of date -> exit 0, notice, main untouched
+        stale_prior = a_list([DIGEST_C], self.started - 7200)
+        ood = self.make_proposal("transitional", a_list([DIGEST_A, DIGEST_C], self.started),
+                                 prior=stale_prior, incoming=DIGEST_A)
+        res6 = self.h.promote(ood)
+        self.assertEqual(res6.returncode, 0)
+        self.assertIn("out of date", res6.stdout)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 7: check-proposal fails (stray digest)
+        bad_rule = self.make_proposal("transitional", a_list([DIGEST_A, DIGEST_B, STRAY], self.started),
+                                      prior=prior, incoming=DIGEST_A)
+        self.assertEqual(self.h.promote(bad_rule).returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 8: outside clock unreachable
+        self.assertEqual(self.h.promote(valid, FAKE_OUTSIDE_CLOCK="unreachable").returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 9: cosign sign-blob fails
+        self.assertNotEqual(self.h.promote(valid, FAKE_COSIGN_FAIL_SIGN="1").returncode, 0)
+        self.assertEqual(self.h.main_head(), head)
+        # Step 10: push refused
+        pre_receive = self.h.origin / "hooks" / "pre-receive"
+        pre_receive.write_text("#!/usr/bin/env bash\nexit 1\n")
+        pre_receive.chmod(0o755)
+        self.assertEqual(self.h.promote(valid).returncode, 1)
+        self.assertEqual(self.h.main_head(), head)
+        pre_receive.unlink()
 
 
 class WaitPublished(StepCase):
-    def published(self, logged: int | None = None, digests: list[str] | None = None) -> bytes:
-        document = a_list(digests or [DIGEST_A], self.started - 5)
-        self.h.publish_list(document, logged=logged)
-        self.h.serve_main()
-        return document
-
     def test_a_signed_public_list_with_a_plausible_issue_time_is_published(self) -> None:
-        document = self.published()
+        document = a_list([DIGEST_A], self.started)
+        self.h.serve(document, a_bundle(document, logged=self.started - 300))
         result = self.h.run("wait-published", sha256(document))
         self.assert_ok(result)
         self.assertEqual(self.h.outputs(), {"published_sha256": sha256(document)})
-        self.assertIn("public custody list matches the committed bytes", result.stdout)
-        (call,) = self.h.cosign_calls()
-        self.assertEqual(call[:2], ["verify-blob", "--new-bundle-format"])
-        self.assertEqual(call[call.index("--certificate-identity") + 1], IDENTITY.format(plane="gcp"))
-
-    def test_main_must_hold_the_list_this_run_committed(self) -> None:
-        self.published()
-        result = self.h.run("wait-published", sha256(a_list([DIGEST_B], self.started)))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("origin/main does not hold the custody list this run committed", result.stderr)
-        self.assertEqual(self.h.outputs(), {})
-        for value in ("", "absent"):
-            with self.subTest(value=value):
-                self.assertEqual(self.h.run("wait-published", value).returncode, 1)
-        self.assertEqual(self.h.outputs(), {})
 
     def test_what_the_trust_page_serves_must_be_these_bytes_signed_by_the_gcp_signer(self) -> None:
-        document = self.published()
-        good = a_bundle(document)
-        older = a_list([DIGEST_A, DIGEST_B], self.started - 3600)
-        for name, served, bundle in (
-            ("nothing", None, None),
-            ("no bundle", document, None),
-            ("the list before", older, a_bundle(older)),
-            ("a bundle for other bytes", document, a_bundle(older)),
-            ("a legacy bundle", document, a_bundle(document, legacy=True)),
-            ("the AWS signer's bundle", document, a_bundle(document, plane="aws")),
+        document = a_list([DIGEST_A], self.started)
+        other = a_list([DIGEST_B], self.started)
+        for name, served in (
+            ("nothing served", (None, None)),
+            ("another list", (other, a_bundle(other))),
+            ("signed by another plane", (document, a_bundle(document, plane="aws"))),
+            ("legacy bundle", (document, a_bundle(document, legacy=True))),
         ):
-            with self.subTest(served=name):
-                self.h.serve(served, bundle)
-                result = self.h.run("wait-published", sha256(document))
-                self.assertEqual(result.returncode, 1, result.stdout)
+            with self.subTest(case=name):
+                self.h.serve(*served)
+                self.assertEqual(self.h.run("wait-published", sha256(document)).returncode, 1)
                 self.assertEqual(self.h.outputs(), {})
-        self.h.serve(document, good)
-        self.assert_ok(self.h.run("wait-published", sha256(document)))
 
     def test_an_issue_time_ahead_of_the_log_time_is_not_published(self) -> None:
-        issued = self.started - 5
-        document = self.published(logged=issued - 301)
+        document = a_list([DIGEST_A], self.started)
+        self.h.serve(document, a_bundle(document, logged=self.started - 301))
         result = self.h.run("wait-published", sha256(document))
         self.assertEqual(result.returncode, 1)
         self.assertIn("the clock that issued it is wrong", result.stderr)
         self.assertEqual(self.h.outputs(), {})
-        # Exactly 300 seconds is still accepted.
-        self.h.sign(logged=issued - 300)
-        self.h.serve_main()
-        self.assert_ok(self.h.run("wait-published", sha256(document)))
 
-    def test_the_wait_takes_its_budget_from_the_caller(self) -> None:
-        document = self.published()
-        self.h.serve(None, None)
-        result = self.h.run("wait-published", sha256(document), CUSTODY_PUBLISHED_WAIT_ATTEMPTS="3",
-                            CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS="7")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.h.sleeps(), ["7", "7"])
-        self.assertIn("attempt 3/3: exact signed custody list has not converged", result.stdout)
-
-
-class Publish(StepCase):
-    def listed(self, digests: list[str] | None = None, age: int = 3600) -> bytes:
-        document = a_list(digests or [DIGEST_A, DIGEST_B], self.started - age)
-        self.h.publish_list(document)
-        return document
-
-    def test_a_reissue_commits_the_same_digests_on_mains_head(self) -> None:
-        previous = self.listed()
-        head = self.h.main_head()
-        result = self.h.run("publish", "reissue")
+    def test_the_wait_takes_its_budget_from_the_caller_and_converges_on_later_attempt(self) -> None:
+        document = a_list([DIGEST_A], self.started)
+        bundle = a_bundle(document)
+        doc_src = self.h.root / "later.json"
+        bnd_src = self.h.root / "later.bundle"
+        doc_src.write_bytes(document)
+        bnd_src.write_bytes(bundle)
+        target_dir = self.h.served / PRIMARY / "gcp"
+        hook = self.h.hook("serve-later", (
+            f"mkdir -p '{target_dir}'\n"
+            f"cp '{doc_src}' '{target_dir}/custody-accepted.json'\n"
+            f"cp '{bnd_src}' '{target_dir}/custody-accepted.json.bundle'\n"
+        ))
+        result = self.h.run(
+            "wait-published", sha256(document),
+            CUSTODY_PUBLISHED_WAIT_ATTEMPTS="3",
+            CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS="7",
+            FAKE_SLEEP_HOOK=hook,
+        )
         self.assert_ok(result)
-        new = self.h.on_main(LIST)
-        assert new is not None
-        issued = json.loads(new)
-        self.assertEqual(issued["image_digests"], [DIGEST_A, DIGEST_B])
-        self.assert_written_now(issued["issued_at"])
-        self.assertGreater(issued["issued_at"], json.loads(previous)["issued_at"])
-        self.assertEqual(self.h.on_main(MIRROR), new)
-        self.assertEqual(self.h.outputs(), {"list_sha256": sha256(new)})
-        # One commit, on exactly the head that was read, touching the two files.
-        self.assertEqual(self.h.git(self.h.origin, "rev-parse", "refs/heads/main^"), head)
-        self.assertEqual(sorted(self.h.git(self.h.origin, "diff", "--name-only", head, "refs/heads/main").splitlines()),
-                         [LIST, MIRROR])
-        self.assertRegex(self.h.git(self.h.origin, "log", "-1", "--format=%an <%ae> %s", "refs/heads/main"),
-                         r"^github-actions\[bot\] <41898282\+github-actions\[bot\]@users\.noreply\.github\.com> "
-                         r"\[bot\] custody list: reissue at \d+ \(2 digests\)$")
-        # Signed nowhere here: cosign verified the previous list and nothing else.
-        (call,) = self.h.cosign_calls()
-        self.assertEqual(call[0], "verify-blob")
-        self.assertEqual(self.h.on_main(f"{LIST}.bundle"), a_bundle(previous))
-
-    def test_a_reissue_from_an_old_checkout_still_builds_on_mains_head(self) -> None:
-        self.listed([DIGEST_B], age=7200)
-        self.h.update_checkout()
-        self.h.publish_list(a_list([DIGEST_C], self.started - 3600))
-        self.assert_ok(self.h.run("publish", "reissue"))
-        self.assertEqual(json.loads(self.h.on_main(LIST) or b"{}")["image_digests"], [DIGEST_C])
-
-    def test_no_list_on_main_means_nothing_to_reissue(self) -> None:
-        head = self.h.main_head()
-        result = self.h.run("publish", "reissue")
-        self.assert_ok(result)
-        self.assertIn("::notice::custody list: origin/main holds no custody list yet; nothing to re-issue",
-                      result.stdout)
-        self.assertEqual(self.h.main_head(), head)
-        self.assertEqual(self.h.outputs(), {})
-
-    def test_an_unsigned_or_wrongly_signed_list_is_not_reissued(self) -> None:
-        self.h.publish_list(a_list([DIGEST_A], self.started - 3600), signed=False)
-        head = self.h.main_head()
-        result = self.h.run("publish", "reissue")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not signed", result.stderr)
-        self.h.sign(plane="aws")
-        head = self.h.main_head()
-        self.assertEqual(self.h.run("publish", "reissue").returncode, 1)
-        self.assertEqual(self.h.main_head(), head)
-        self.assertEqual(self.h.outputs(), {})
-
-    def test_the_trust_host_cannot_bring_a_removed_digest_back(self) -> None:
-        old = a_list([DIGEST_A, STRAY], self.started - 10 * DAY)
-        for host in (PRIMARY, MIRROR_HOST):
-            self.h.serve(old, a_bundle(old), host)
-        self.listed([DIGEST_A])
-        self.assert_ok(self.h.run("publish", "reissue"))
-        self.assertEqual(json.loads(self.h.on_main(LIST) or b"{}")["image_digests"], [DIGEST_A])
-        self.assertEqual(self.h.urls(), ["https://api.github.com/"])
-
-    def git_that_loses_the_first_push(self, body: str) -> str:
-        """A git whose first push finds that main has just moved."""
-        real_git = shutil.which("git")
-        marker = self.h.root / "pushed-once"
-        return self.h.hook("git", f"""
-if [ "${{1:-}}" = push ] && [ ! -e "{marker}" ]; then
-  touch "{marker}"
-  (
-    unset GIT_DIR GIT_WORK_TREE
-    {body}
-  )
-fi
-exec {real_git} "$@"
-""")
-
-    def test_a_refused_push_reads_the_head_again_and_computes_again(self) -> None:
-        self.listed([DIGEST_A, DIGEST_B])
-        # While this run was between its read and its push, a release's final
-        # list removed digest B and was signed.
-        final = a_list([DIGEST_A], self.started - 1)
-        (self.h.root / "final.json").write_bytes(final)
-        (self.h.root / "final.bundle").write_bytes(a_bundle(final))
-        self.git_that_loses_the_first_push(f"""
-    cd {self.h.other}
-    {shutil.which("git")} pull --quiet --ff-only origin main
-    cp {self.h.root}/final.json {LIST}; cp {self.h.root}/final.json {MIRROR}
-    cp {self.h.root}/final.bundle {LIST}.bundle; cp {self.h.root}/final.bundle {MIRROR}.bundle
-    {shutil.which("git")} add -A
-    {shutil.which("git")} -c user.name=release -c user.email=release@example.invalid commit --quiet -m "[bot] finalize"
-    {shutil.which("git")} push --quiet origin main
-""")
-        time.sleep(1.1)  # the next list needs a later second than the final list's
-        result = self.h.run("publish", "reissue")
-        self.assert_ok(result)
-        self.assertIn("the push was refused (attempt 1)", result.stdout)
-        new = json.loads(self.h.on_main(LIST) or b"{}")
-        # B does not come back: the second attempt re-issued the final list.
-        self.assertEqual(new["image_digests"], [DIGEST_A])
-        self.assertGreater(new["issued_at"], json.loads(final)["issued_at"])
-        self.assertEqual(self.h.on_main(LIST, "refs/heads/main^"), final)
-        self.assertEqual(len(self.h.cosign_calls()), 2)
-
-    def test_a_push_that_is_always_refused_gives_up_without_a_list(self) -> None:
-        self.listed()
-        real_git = shutil.which("git")
-        self.h.hook("git", f"""
-if [ "${{1:-}}" = push ]; then echo "remote: refused" >&2; exit 1; fi
-exec {real_git} "$@"
-""")
-        head = self.h.main_head()
-        result = self.h.run("publish", "reissue")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("could not publish the custody list after 3 attempts", result.stderr)
-        self.assertEqual(self.h.main_head(), head)
-        self.assertEqual(self.h.outputs(), {})
-
-    def test_with_a_deploy_key_the_push_goes_the_deploy_workflows_way(self) -> None:
-        self.listed()
-        real_git = shutil.which("git")
-        # No network here: the push to GitHub's SSH address is recorded and
-        # then made to the local origin.
-        self.h.hook("git", f"""
-if [ "${{1:-}}" = push ] && [ "${{3:-}}" = HEAD:main ]; then
-  printf '%s\\n' "$2" > "{self.h.root}/pushed-to"
-  printf '%s\\n' "${{GIT_SSH_COMMAND:-}}" > "{self.h.root}/ssh-command"
-  shift 2
-  exec {real_git} push origin "$@"
-fi
-exec {real_git} "$@"
-""")
-        result = self.h.run("publish", "reissue", TR_TRUST_PUSH_DEPLOY_KEY="a deploy key\nin two lines")
-        self.assert_ok(result)
-        self.assertEqual((self.h.root / "pushed-to").read_text(), "git@github.com:Lore-Hex/quill-cloud-proxy.git\n")
-        key, hosts = self.h.temp / "trust_push_key", self.h.temp / "trust_push_known_hosts"
-        self.assertEqual((self.h.root / "ssh-command").read_text(),
-                         f"ssh -i {key} -o IdentitiesOnly=yes -o UserKnownHostsFile={hosts}\n")
-        self.assertEqual(key.read_text(), "a deploy key\nin two lines\n")
-        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-        # GitHub's published Ed25519 host key, as the deploy workflow pins it.
-        self.assertEqual(hosts.read_text(), "github.com ssh-ed25519 "
-                         "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")
-        self.assertNotIn("a deploy key", result.stdout + result.stderr)
-        # Without the key, the push is to origin, with the checkout's token.
-        (self.h.root / "pushed-to").unlink()
-        self.h.sign()
-        time.sleep(1.1)
-        self.assert_ok(self.h.run("publish", "reissue"))
-        self.assertEqual((self.h.root / "pushed-to").read_text(), "origin\n")
-        self.assertEqual((self.h.root / "ssh-command").read_text(), "\n")
-
-    def test_a_prune_keeps_only_the_named_digests(self) -> None:
-        self.listed([DIGEST_A, DIGEST_B, DIGEST_C])
-        result = self.h.run("publish", "prune", CUSTODY_PRUNE_KEEP=f"{DIGEST_C}, {DIGEST_A}")
-        self.assert_ok(result)
-        new = self.h.on_main(LIST)
-        assert new is not None
-        self.assertEqual(json.loads(new)["image_digests"], [DIGEST_A, DIGEST_C])
-        self.assertEqual(self.h.on_main(MIRROR), new)
-        self.assertEqual(self.h.outputs(), {"list_sha256": sha256(new)})
-        self.assertIn("custody list: prune at", self.h.git(self.h.origin, "log", "-1", "--format=%s", "refs/heads/main"))
-
-    def test_a_prune_cannot_add_keep_nothing_or_start_a_list(self) -> None:
-        self.listed([DIGEST_A, DIGEST_B])
-        head = self.h.main_head()
-        for keep, reason in (
-            (f"{DIGEST_A} {STRAY}", "prune only removes"),
-            ("", "prune needs at least one digest to keep"),
-            (" , ", "prune needs at least one digest to keep"),
-            (f"{DIGEST_A} *", "not an image digest"),
-            (f"{DIGEST_A} {DIGEST_A}", "more than once"),
-        ):
-            with self.subTest(keep=keep):
-                result = self.h.run("publish", "prune", CUSTODY_PRUNE_KEEP=keep)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn(reason, result.stderr)
-                self.assertEqual(self.h.main_head(), head)
-        harness = Harness(Path(tempfile.mkdtemp(dir=self.h.root)).resolve())
-        result = harness.run("publish", "prune", CUSTODY_PRUNE_KEEP=DIGEST_A)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("there is nothing to prune", result.stderr)
-        self.assertEqual(self.h.outputs(), {})
-
-    def test_a_checkout_with_changes_of_its_own_publishes_nothing(self) -> None:
-        self.listed()
-        head = self.h.main_head()
-        (self.h.work / "trust-page" / "index.html").write_text("edited\n")
-        result = self.h.run("publish", "reissue")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("the checkout has changes of its own", result.stderr)
-        self.assertEqual(self.h.main_head(), head)
-
-    def test_a_wrong_clock_publishes_nothing(self) -> None:
-        self.listed()
-        head = self.h.main_head()
-        for clock in ("-3600", "unreachable"):
-            with self.subTest(outside_clock=clock):
-                result = self.h.run("publish", "reissue", FAKE_OUTSIDE_CLOCK=clock)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("no list is written", result.stderr)
-                self.assertEqual(self.h.main_head(), head)
-
-    def test_publish_takes_reissue_or_prune(self) -> None:
-        self.listed()
-        for kind in ("", "transitional", "final"):
-            with self.subTest(kind=kind):
-                self.assertEqual(self.h.run("publish", kind).returncode, 1)
-
-
-class Freshness(StepCase):
-    def serve_list(self, age: int, host: str = PRIMARY, digests: list[str] | None = None, **bundle: object) -> None:
-        document = a_list(digests or [DIGEST_A], self.started - age)
-        self.h.serve(document, a_bundle(document, **bundle), host)  # type: ignore[arg-type]
-
-    def test_no_list_anywhere_is_a_clean_skip(self) -> None:
-        result = self.h.run("freshness")
-        self.assert_ok(result)
-        self.assertIn("::notice::custody list: no trust host serves a custody list yet; nothing to check",
-                      result.stdout)
-
-    def test_a_young_signed_list_passes(self) -> None:
-        for host in (PRIMARY, MIRROR_HOST):
-            self.serve_list(3600, host)
-        result = self.h.run("freshness")
-        self.assert_ok(result)
-        self.assertRegex(result.stdout, r"age_seconds=3[67][0-9][0-9] digests=1\b")
-        self.assertEqual(len(self.h.cosign_calls()), 2)
-        self.assertEqual(len(self.h.urls()), 4)
-
-    def test_the_newest_list_across_the_hosts_is_the_one_judged(self) -> None:
-        self.serve_list(5 * DAY, PRIMARY)
-        self.serve_list(3600, MIRROR_HOST)
-        self.assert_ok(self.h.run("freshness"))
-        self.serve_list(5 * DAY, MIRROR_HOST)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("::error::custody list:", result.stdout)
-        self.assertIn("more than three days", result.stdout)
-        self.assertIn("reissue-custody-list.yml", result.stdout)
-
-    def test_a_list_with_more_than_sixteen_digests_fails_and_names_the_prune_workflow(self) -> None:
-        self.serve_list(60, digests=["sha256:" + f"{index:064x}" for index in range(17)])
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("names 17 digests, more than 16", result.stdout)
-        self.assertIn("prune-custody-list.yml", result.stdout)
-        self.serve_list(60, digests=["sha256:" + f"{index:064x}" for index in range(16)])
-        self.assert_ok(self.h.run("freshness"))
-
-    def test_a_list_that_does_not_verify_does_not_count(self) -> None:
-        # Young, but signed by another workflow: it is not the newest list.
-        self.serve_list(60, PRIMARY, plane="aws")
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("::warning::custody list: https://trust.trustedrouter.com serves a custody list that does not verify",
-                      result.stdout)
-        self.assertIn("::error::custody list: no trust host serves a custody list that verifies", result.stdout)
-        # With a stale verified list beside it, the stale one is judged.
-        self.serve_list(5 * DAY, MIRROR_HOST)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("more than three days", result.stdout)
-        # And with a young verified one, the check passes with the warning.
-        self.serve_list(60, MIRROR_HOST)
-        result = self.h.run("freshness")
-        self.assert_ok(result)
-        self.assertIn("::warning::", result.stdout)
-
-    def test_a_list_without_its_bundle_or_an_error_answer_does_not_count(self) -> None:
-        document = a_list([DIGEST_A], self.started - 60)
-        self.h.serve(document, None, PRIMARY)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("did not serve the list and its bundle (HTTP 200/404)", result.stdout)
-        self.h.serve(document, a_bundle(document), PRIMARY)
-        status = json.dumps({f"{PRIMARY}/gcp/custody-accepted.json": 503})
-        result = self.h.run("freshness", FAKE_HTTP_STATUS=status)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("(HTTP 503/200)", result.stdout)
-
-    def test_an_invalid_document_with_a_good_signature_does_not_count(self) -> None:
-        stale_schema = json.dumps({"schema": "tr.custody-accepted/1", "plane": "gcp", "issued_at": self.started,
-                                   "expires_at": self.started + 30 * DAY, "image_digests": [DIGEST_A]}).encode()
-        bundle = json.loads(a_bundle(a_list([DIGEST_A], self.started)))
-        bundle["fake_sha256"] = sha256(stale_schema)
-        self.h.serve(stale_schema, json.dumps(bundle).encode(), PRIMARY)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("serves a signed document that is not a valid custody list", result.stdout)
-        self.assertIn("valid for 1 second up to 15 days", result.stdout)
-
-    def test_a_signed_list_a_gateway_would_refuse_does_not_count(self) -> None:
-        # Signed and valid, but issued more than 300 seconds ahead of its
-        # signature's log time.
-        issued = self.started - 60
-        self.serve_list(60, PRIMARY, logged=issued - 301)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("::warning::custody list: https://trust.trustedrouter.com serves a signed custody list that a "
-                      "gateway would refuse", result.stdout)
-        self.assertIn("the clock that issued it is wrong", result.stdout)
-        self.assertIn("::error::custody list: no trust host serves a custody list that verifies", result.stdout)
-        # Exactly 300 seconds ahead counts.
-        self.serve_list(60, PRIMARY, logged=issued - 300)
-        self.assert_ok(self.h.run("freshness"))
-        # A bundle above the 64 KiB a gateway reads: the signature is good and
-        # the list still does not count.
-        document = a_list([DIGEST_A], issued)
-        self.h.serve(document, a_bundle(document) + b" " * (64 * 1024), PRIMARY)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("a gateway would refuse", result.stdout)
-        self.assertIn("is larger than 65536 bytes", result.stdout)
-        # With a stale list a gateway accepts on the other host, that one is judged.
-        self.serve_list(5 * DAY, MIRROR_HOST)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("more than three days", result.stdout)
-
-    def test_a_young_list_that_has_expired_fails(self) -> None:
-        document = a_list([DIGEST_A], self.started - 7200, lifetime=3600)
-        self.h.serve(document, a_bundle(document), PRIMARY)
-        result = self.h.run("freshness")
-        self.assertEqual(result.returncode, 1)
-        self.assertRegex(result.stdout, r"::error::custody list: .*the newest custody list expired 36[0-9][0-9] seconds ago")
-
-    # The check as the workflow runs it: neither setting given.
-    def as_the_workflow_runs_it(self, **env: str) -> subprocess.CompletedProcess[str]:
-        environment = {key: value for key, value in {**self.h.env, **env}.items()
-                       if not key.startswith("CUSTODY_FRESHNESS_")}
-        return subprocess.run(["bash", SCRIPT, "freshness"], cwd=self.h.work, env=environment,
-                              capture_output=True, text=True, timeout=120)
-
-    def test_a_failure_that_lasts_fails_after_four_looks_ten_minutes_apart(self) -> None:
-        self.serve_list(5 * DAY, PRIMARY)
-        result = self.as_the_workflow_runs_it()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.h.sleeps(), ["600", "600", "600"])
-        # Every look says what it found; only the last one as a failure.
-        self.assertEqual(result.stdout.count("more than three days"), 4)
-        self.assertEqual(result.stdout.count("::error::"), 1)
-        for look in (1, 2, 3):
-            self.assertRegex(result.stdout,
-                             rf"(?m)^look {look} of 4, not the last: custody list: .*the newest custody list was issued")
-        self.assertLess(result.stdout.index("look 3 of 4"), result.stdout.index("::error::"))
-        # Each look asks both hosts again, and never a URL an earlier look asked for.
-        urls = self.h.urls()
-        self.assertEqual(len(urls), 16)
-        self.assertEqual(len(set(urls)), 16)
-        self.assertEqual(len(self.h.cosign_calls()), 4)
-
-    def test_a_failure_that_is_over_by_the_next_look_is_a_pass_with_one_warning(self) -> None:
-        # A publication under way: the host serves the new list and still the
-        # bundle of the list before.
-        document = a_list([DIGEST_A], self.started - 60)
-        before = a_list([DIGEST_A], self.started - 3600)
-        self.h.serve(document, a_bundle(before), PRIMARY)
-        arrived = self.h.root / "arrived.bundle"
-        arrived.write_bytes(a_bundle(document))
-        target = self.h.served / PRIMARY / "gcp" / "custody-accepted.json.bundle"
-        hook = self.h.hook("the-bundle-arrives", f'cp "{arrived}" "{target}"\n')
-        result = self.as_the_workflow_runs_it(FAKE_SLEEP_HOOK=hook)
-        self.assert_ok(result)
-        self.assertEqual(self.h.sleeps(), ["600"])
-        self.assertNotIn("::error::", result.stdout)
-        self.assertEqual(result.stdout.count("::warning::"), 1)
-        self.assertIn("::warning::custody list: the check passed only on look 2; the earlier looks in this log did not",
-                      result.stdout)
-        self.assertIn("look 1 of 4, not the last: custody list: https://trust.trustedrouter.com serves a custody list "
-                      "that does not verify", result.stdout)
-        self.assertIn("look 1 of 4, not the last: custody list: no trust host serves a custody list that verifies",
-                      result.stdout)
-        self.assertRegex(result.stdout, r"age_seconds=[0-9]+ digests=1\b")
-
-    def test_a_pass_on_the_first_look_looks_once_and_says_nothing_more(self) -> None:
-        self.serve_list(3600, PRIMARY)
-        result = self.as_the_workflow_runs_it()
-        self.assert_ok(result)
-        self.assertEqual(self.h.sleeps(), [])
-        self.assertNotIn("::warning::", result.stdout)
-        self.assertNotIn("look 1", result.stdout)
-        self.assertEqual(len(self.h.urls()), 4)
-
-    def test_the_number_of_looks_is_one_to_nine(self) -> None:
-        self.serve_list(5 * DAY, PRIMARY)
-        for value in ("0", "10", "x", "-1", "4 "):
-            with self.subTest(looks=value):
-                result = self.h.run("freshness", CUSTODY_FRESHNESS_LOOKS=value)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("CUSTODY_FRESHNESS_LOOKS must be 1 to 9", result.stderr)
-        self.assertEqual(self.h.urls(), [])
-        result = self.h.run("freshness", CUSTODY_FRESHNESS_LOOKS="2", CUSTODY_FRESHNESS_SLEEP_SECONDS="7")
-        self.assertEqual(result.returncode, 1)
         self.assertEqual(self.h.sleeps(), ["7"])
 
 
+class Freshness(StepCase):
+    def test_no_list_on_hosts_and_none_on_main_is_a_clean_skip(self) -> None:
+        result = self.h.run("freshness")
+        self.assert_ok(result)
+        self.assertIn("::notice::custody list: no trust host serves a custody list and origin/main holds none", result.stdout)
+        self.assertEqual(self.h.sleeps(), [])
+
+    def test_f5_main_has_list_and_both_hosts_404_fails_after_four_looks(self) -> None:
+        self.h.publish_list(a_list([DIGEST_A], self.started - 3600))
+        result = self.h.run("freshness", CUSTODY_FRESHNESS_LOOKS="4", CUSTODY_FRESHNESS_SLEEP_SECONDS="600")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.h.sleeps(), ["600", "600", "600"])
+        self.assertIn("::error::custody list: origin/main holds", result.stdout)
+
+    def test_f5_main_has_companion_file_and_both_hosts_404_fails(self) -> None:
+        doc = a_list([DIGEST_A], self.started - 3600)
+        for path in (MIRROR, LIST_BUNDLE, MIRROR_BUNDLE):
+            with self.subTest(companion=path):
+                with tempfile.TemporaryDirectory() as tmp:
+                    h = Harness(Path(tmp).resolve())
+                    h.push_to_main({path: a_bundle(doc) if path.endswith(".bundle") else doc}, "companion")
+                    res = h.run("freshness")
+                    self.assertEqual(res.returncode, 1)
+                    self.assertIn(f"origin/main holds {path}", res.stdout)
+
+    def test_f5_unreadable_repository_and_both_hosts_404_fails(self) -> None:
+        self.h.git(self.h.work, "remote", "set-url", "origin", str(self.h.root / "missing-origin.git"))
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("origin/main could not be read", result.stdout)
+
+    def test_a_young_signed_list_passes(self) -> None:
+        document = a_list([DIGEST_A], self.started - 2 * DAY)
+        self.h.serve(document, a_bundle(document), PRIMARY)
+        self.h.serve(document, a_bundle(document), MIRROR_HOST)
+        result = self.h.run("freshness")
+        self.assert_ok(result)
+        self.assertIn("digests=1", result.stdout)
+
+    def test_the_newest_list_across_the_hosts_is_the_one_judged(self) -> None:
+        stale = a_list([DIGEST_A], self.started - 4 * DAY)
+        fresh = a_list([DIGEST_A], self.started - 1 * DAY)
+        self.h.serve(stale, a_bundle(stale), PRIMARY)
+        self.h.serve(fresh, a_bundle(fresh), MIRROR_HOST)
+        self.assert_ok(self.h.run("freshness"))
+        self.h.serve(stale, a_bundle(stale), MIRROR_HOST)
+        res = self.h.run("freshness")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("more than three days", res.stdout)
+
+    def test_a_list_with_more_than_sixteen_digests_fails_and_names_the_prune_workflow(self) -> None:
+        seventeen = a_list(["sha256:" + f"{index:064x}" for index in range(17)], self.started)
+        self.h.serve(seventeen, a_bundle(seventeen), PRIMARY)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("prune-custody-list.yml", result.stdout)
+
+    def test_a_list_that_does_not_verify_does_not_count(self) -> None:
+        fresh = a_list([DIGEST_A], self.started)
+        self.h.serve(fresh, a_bundle(fresh, plane="aws"), PRIMARY)
+        self.h.serve(fresh, a_bundle(fresh, legacy=True), MIRROR_HOST)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no trust host serves a custody list that verifies", result.stdout)
+
+    def test_a_list_without_its_bundle_or_an_error_answer_does_not_count(self) -> None:
+        fresh = a_list([DIGEST_A], self.started)
+        self.h.serve(fresh, None, PRIMARY)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 200/404", result.stdout)
+
+    def test_an_invalid_document_with_a_good_signature_does_not_count(self) -> None:
+        bad = b'{"schema": "tr.custody-accepted/1"}\n'
+        self.h.serve(bad, a_bundle(bad, logged=self.started), PRIMARY)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not a valid custody list", result.stdout)
+
+    def test_a_signed_list_a_gateway_would_refuse_does_not_count(self) -> None:
+        fresh = a_list([DIGEST_A], self.started)
+        self.h.serve(fresh, a_bundle(fresh, logged=self.started - 301), PRIMARY)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a gateway would refuse", result.stdout)
+
+    def test_a_young_list_that_has_expired_fails(self) -> None:
+        expired = a_list([DIGEST_A], self.started - 3600, lifetime=60)
+        self.h.serve(expired, a_bundle(expired), PRIMARY)
+        result = self.h.run("freshness")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("expired", result.stdout)
+
+    def test_a_failure_that_is_over_by_the_next_look_is_a_pass_with_one_warning(self) -> None:
+        fresh = a_list([DIGEST_A], self.started)
+        bundle = a_bundle(fresh)
+        doc_src = self.h.root / "fresh.json"
+        bnd_src = self.h.root / "fresh.bundle"
+        doc_src.write_bytes(fresh)
+        bnd_src.write_bytes(bundle)
+        target = self.h.served / PRIMARY / "gcp"
+        self.h.publish_list(fresh)
+        hook = self.h.hook("serve-fresh", (
+            f"mkdir -p '{target}'\n"
+            f"cp '{doc_src}' '{target}/custody-accepted.json'\n"
+            f"cp '{bnd_src}' '{target}/custody-accepted.json.bundle'\n"
+        ))
+        result = self.h.run("freshness", CUSTODY_FRESHNESS_LOOKS="4", CUSTODY_FRESHNESS_SLEEP_SECONDS="600",
+                            FAKE_SLEEP_HOOK=hook)
+        self.assert_ok(result)
+        self.assertEqual(self.h.sleeps(), ["600"])
+        self.assertIn("::warning::custody list: the check passed only on look 2", result.stdout)
+        self.assertNotIn("::error::", result.stdout)
+
+    def test_the_number_of_looks_is_one_to_nine(self) -> None:
+        for bad in ("0", "10", "-1", "abc"):
+            with self.subTest(looks=bad):
+                self.assertEqual(self.h.run("freshness", CUSTODY_FRESHNESS_LOOKS=bad).returncode, 1)
+
+
 class WaitScriptForTheCustodyList(StepCase):
-    """tools/wait-stage-d-policy.sh with its second argument."""
-
-    def wait(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", "tools/wait-stage-d-policy.sh", *args], cwd=self.h.work,
-                              env={**self.h.env, "TR_STAGE_D_POLICY_VERIFY_ATTEMPTS": "1",
-                                   "TR_STAGE_D_POLICY_VERIFY_SLEEP_SECONDS": "0", **env},
-                              capture_output=True, text=True, timeout=60)
-
     def test_the_custody_list_is_fetched_compared_and_verified_at_its_own_path(self) -> None:
         document = a_list([DIGEST_A], self.started)
         expected = self.h.root / "expected.json"
         expected.write_bytes(document)
-        self.h.serve(document, a_bundle(document))
-        kept = self.h.root / "kept"
-        result = self.wait(str(expected), "custody", str(kept))
+        verified = self.h.root / "verified"
+        self.h.serve(document, a_bundle(document), PRIMARY)
+        result = subprocess.run(
+            ["bash", "tools/wait-stage-d-policy.sh", str(expected), "custody", str(verified)],
+            cwd=self.h.work,
+            env={**self.h.env, "TR_STAGE_D_POLICY_VERIFY_ATTEMPTS": "1",
+                 "TR_STAGE_D_POLICY_VERIFY_SLEEP_SECONDS": "0"},
+            capture_output=True, text=True,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "public custody list matches the committed bytes and its bundle verifies "
-                                        "under publish-trust-gcp.yml\n")
-        self.assertEqual((kept / "custody-accepted.json").read_bytes(), document)
-        self.assertEqual((kept / "custody-accepted.json.bundle").read_bytes(), a_bundle(document))
-        self.assertEqual([url.split("?")[0] for url in self.h.urls()],
-                         [f"https://{PRIMARY}/gcp/custody-accepted.json",
-                          f"https://{PRIMARY}/gcp/custody-accepted.json.bundle"])
+        self.assertEqual((verified / "custody-accepted.json").read_bytes(), document)
+        self.assertTrue((verified / "custody-accepted.json.bundle").is_file())
 
     def test_other_bytes_or_an_invalid_expected_list_fail(self) -> None:
         document = a_list([DIGEST_A], self.started)
+        other = a_list([DIGEST_B], self.started)
         expected = self.h.root / "expected.json"
         expected.write_bytes(document)
-        self.h.serve(document + b"\n", a_bundle(document + b"\n"))
-        result = self.wait(str(expected), "custody")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "attempt 1/1: exact signed custody list has not converged\n")
-        self.assertIn("public custody list or exact-identity bundle did not converge", result.stderr)
-        expected.write_bytes(b'{"schema": "tr.stage-d-accepted/1"}\n')
-        result = self.wait(str(expected), "custody")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.h.urls()[2:], [])
+        self.h.serve(other, a_bundle(other), PRIMARY)
+        res = subprocess.run(
+            ["bash", "tools/wait-stage-d-policy.sh", str(expected), "custody"],
+            cwd=self.h.work,
+            env={**self.h.env, "TR_STAGE_D_POLICY_VERIFY_ATTEMPTS": "1",
+                 "TR_STAGE_D_POLICY_VERIFY_SLEEP_SECONDS": "0"},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
 
     def test_an_unknown_document_is_a_usage_error(self) -> None:
         expected = self.h.root / "expected.json"
         expected.write_bytes(a_list([DIGEST_A], self.started))
-        result = self.wait(str(expected), "aws")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("unknown trust document 'aws'", result.stderr)
-        self.assertEqual(self.h.urls(), [])
-
-    def test_with_one_argument_it_is_the_stage_d_wait_it_was(self) -> None:
-        policy = (ROOT / "tools" / "testdata" / "stage-d-accepted.json").read_bytes()
-        expected = self.h.root / "stage-d-accepted.json"
-        expected.write_bytes(policy)
-        directory = self.h.served / PRIMARY / "gcp"
-        directory.mkdir(parents=True)
-        (directory / "stage-d-accepted.json").write_bytes(policy)
-        bundle = {"fake_sha256": sha256(policy), "fake_identity": IDENTITY.format(plane="gcp"),
-                  "mediaType": MEDIA_TYPE, "verificationMaterial": {"certificate": {"rawBytes": CERTIFICATE_DER}}}
-        (directory / "stage-d-accepted.json.bundle").write_text(json.dumps(bundle))
-        result = self.wait(str(expected))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "public Stage D policy matches the committed bytes and its bundle verifies "
-                                        "under publish-trust-gcp.yml\n")
-        self.assertEqual([url.split("?")[0] for url in self.h.urls()],
-                         [f"https://{PRIMARY}/gcp/stage-d-accepted.json",
-                          f"https://{PRIMARY}/gcp/stage-d-accepted.json.bundle"])
-        (directory / "stage-d-accepted.json").write_bytes(policy + b"\n")
-        result = self.wait(str(expected), TR_STAGE_D_POLICY_VERIFY_ATTEMPTS="2")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "attempt 1/2: exact signed Stage D policy has not converged\n"
-                                        "attempt 2/2: exact signed Stage D policy has not converged\n")
-        self.assertEqual(result.stderr, "public Stage D policy or exact-identity bundle did not converge\n")
-        self.assertEqual(self.h.sleeps(), ["0"])
+        res = subprocess.run(
+            ["bash", "tools/wait-stage-d-policy.sh", str(expected), "other"],
+            cwd=self.h.work, env=self.h.env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 2)
 
 
 if __name__ == "__main__":

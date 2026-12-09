@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import contextlib
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -564,15 +566,15 @@ class NoOtherInput(Scratch):
             {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
             | {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         )
-        self.assertEqual(imported, ["__future__", "argparse", "datetime", "json", "os", "pathlib", "re", "sys",
-                                    "tempfile", "typing"])
-        # Of os, only what writing one file takes. Of sys, only exit and stderr.
+        self.assertEqual(imported, ["__future__", "argparse", "base64", "binascii", "datetime", "hashlib",
+                                    "json", "os", "pathlib", "re", "sys", "tempfile", "typing"])
+        # Of os, only what writing one file takes. Of sys, only exit, stderr and stdin (for decode-b64).
         used = sorted({
             f"{node.value.id}.{node.attr}" for node in ast.walk(tree)
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in ("os", "sys")
         })
         self.assertEqual(used, ["os.chmod", "os.fdopen", "os.fsync", "os.replace", "os.unlink",
-                                "sys.exit", "sys.stderr"])
+                                "sys.exit", "sys.stderr", "sys.stdin"])
         # Outside its header, the tool names nothing a deploy observes.
         code = "\n".join(line for line in source.split('"""', 2)[2].splitlines()
                          if not line.lstrip().startswith("#"))
@@ -796,6 +798,264 @@ class Clock(Scratch):
         self.assertIn("61 seconds apart", stderr)
         self.assertEqual(self.cli("check-clock", "--now", NOW, "--headers", self.dir / "absent")[0], 1)
         self.assertEqual(self.cli("check-clock", "--now", NOW, "--headers", self.write("empty", b""))[0], 1)
+
+
+COMMIT_1 = "1" * 40
+RUN_1 = "1234567890"
+
+
+def a_statement(
+    kind: str,
+    list_raw: bytes,
+    *,
+    prior_raw: bytes | None = None,
+    incoming: str | None = None,
+    source_commit: str = COMMIT_1,
+    run_id: str = RUN_1,
+    created_at: int = NOW,
+) -> dict:
+    payload: dict = {
+        "schema": "tr.custody-proposal/1",
+        "plane": "gcp",
+        "kind": kind,
+        "prior_sha256": "none" if prior_raw is None else hashlib.sha256(prior_raw).hexdigest(),
+        "list_sha256": hashlib.sha256(list_raw).hexdigest(),
+        "source_commit": source_commit,
+        "run_id": run_id,
+        "created_at": created_at,
+    }
+    if incoming is not None:
+        payload["incoming"] = incoming
+    return payload
+
+
+class Statement(Scratch):
+    def test_statement_writes_sorted_json_for_every_kind(self) -> None:
+        prior_raw = expected_bytes([DIGEST_A, DIGEST_B], EARLIER)
+        prior_file = self.write("prior.json", prior_raw)
+        cases = (
+            ("transitional", DIGEST_C, None, expected_bytes([DIGEST_C], NOW)),
+            ("transitional", DIGEST_C, prior_file, expected_bytes([DIGEST_A, DIGEST_B, DIGEST_C], NOW)),
+            ("final", DIGEST_A, prior_file, expected_bytes([DIGEST_A], NOW)),
+            ("reissue", None, prior_file, expected_bytes([DIGEST_A, DIGEST_B], NOW)),
+            ("prune", None, prior_file, expected_bytes([DIGEST_B], NOW)),
+        )
+        for index, (kind, incoming, prior, list_raw) in enumerate(cases):
+            with self.subTest(kind=kind, has_prior=prior is not None):
+                list_file = self.write(f"list-{index}.json", list_raw)
+                stmt_out = self.dir / f"stmt-{index}.json"
+                args: list[object] = [
+                    "statement", "--kind", kind, "--list", list_file,
+                    "--source-commit", COMMIT_1, "--run-id", RUN_1, "--now", NOW, "--out", stmt_out,
+                ]
+                if incoming is not None:
+                    args += ["--incoming", incoming]
+                if prior is not None:
+                    args += ["--prior", prior]
+                else:
+                    args += ["--first"]
+                status, stderr = self.cli(*args)
+                self.assertEqual(status, 0, stderr)
+                raw = stmt_out.read_bytes()
+                parsed = json.loads(raw)
+                self.assertEqual(raw, (json.dumps(parsed, sort_keys=True, indent=2) + "\n").encode())
+                self.assertEqual(list(parsed), sorted(parsed))
+                self.assertEqual("incoming" in parsed, kind in ("transitional", "final"))
+                self.assertEqual(parsed["prior_sha256"],
+                                 "none" if prior is None else hashlib.sha256(prior_raw).hexdigest())
+                self.assertEqual(parsed["list_sha256"], hashlib.sha256(list_raw).hexdigest())
+                self.assertEqual(self.cli("validate-statement", stmt_out)[0], 0)
+
+    def test_statement_validation_refuses_every_schema_and_type_violation(self) -> None:
+        prior_raw = expected_bytes([DIGEST_A], EARLIER)
+        list_raw = expected_bytes([DIGEST_A, DIGEST_B], NOW)
+        good = a_statement("transitional", list_raw, prior_raw=prior_raw, incoming=DIGEST_B)
+        custody.validate_statement(good)
+        bad_cases = {
+            "not an object": [],
+            "unknown key": {**good, "extra": 1},
+            "bad kind": {**good, "kind": "bootstrap"},
+            "incoming on reissue": {**a_statement("reissue", list_raw, prior_raw=prior_raw), "incoming": DIGEST_A},
+            "incoming on prune": {**a_statement("prune", list_raw, prior_raw=prior_raw), "incoming": DIGEST_A},
+            "missing incoming on transitional": {k: v for k, v in good.items() if k != "incoming"},
+            "missing incoming on final": {k: v for k, v in a_statement("final", list_raw, prior_raw=prior_raw, incoming=DIGEST_A).items() if k != "incoming"},
+            "wrong schema": {**good, "schema": "tr.custody-proposal/2"},
+            "wrong plane": {**good, "plane": "aws"},
+            "bad incoming digest": {**good, "incoming": "sha256:short"},
+            "prior none on final": a_statement("final", list_raw, prior_raw=None, incoming=DIGEST_A),
+            "prior none on reissue": a_statement("reissue", list_raw, prior_raw=None),
+            "prior none on prune": a_statement("prune", list_raw, prior_raw=None),
+            "bad prior_sha256": {**good, "prior_sha256": "A" * 64},
+            "bad list_sha256": {**good, "list_sha256": "1" * 63},
+            "bad source_commit": {**good, "source_commit": "1" * 39},
+            "non-digit run_id": {**good, "run_id": "offline"},
+            "int run_id": {**good, "run_id": 12345},
+            "zero created_at": {**good, "created_at": 0},
+            "bool created_at": {**good, "created_at": True},
+            "float created_at": {**good, "created_at": float(NOW)},
+            "string created_at": {**good, "created_at": str(NOW)},
+        }
+        for name, payload in bad_cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                custody.validate_statement(payload)
+        for key in ("schema", "plane", "prior_sha256", "list_sha256", "source_commit", "run_id", "created_at"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                custody.validate_statement({k: v for k, v in good.items() if k != key})
+        # Duplicate key and > 4 KiB size limit on file read.
+        good_bytes = custody.encoded_statement(good)
+        dup = self.write("dup-stmt.json", good_bytes.replace(b'"plane": "gcp",', b'"plane": "aws",\n  "plane": "gcp",'))
+        self.assertEqual(self.cli("validate-statement", dup)[0], 1)
+        at_limit = self.write("stmt-4k.json", good_bytes + b" " * (4096 - len(good_bytes)))
+        self.assertEqual(self.cli("validate-statement", at_limit)[0], 0)
+        over_limit = self.write("stmt-over.json", good_bytes + b" " * (4096 - len(good_bytes) + 1))
+        self.assertEqual(self.cli("validate-statement", over_limit)[0], 1)
+
+
+class CheckProposal(Scratch):
+    def test_every_kind_passes_when_valid_and_refuses_rule_violations(self) -> None:
+        prior_raw = expected_bytes([DIGEST_A, DIGEST_B], EARLIER)
+        prior_file = self.write("prior.json", prior_raw)
+        # Valid first transitional, normal transitional, final, reissue, prune.
+        first_raw = expected_bytes([DIGEST_A], NOW)
+        custody.check_proposal(
+            a_statement("transitional", first_raw, prior_raw=None, incoming=DIGEST_A),
+            list_raw=first_raw, prior_raw=None,
+        )
+        trans_raw = expected_bytes([DIGEST_A, DIGEST_B, DIGEST_C], NOW)
+        custody.check_proposal(
+            a_statement("transitional", trans_raw, prior_raw=prior_raw, incoming=DIGEST_C),
+            list_raw=trans_raw, prior_raw=prior_raw,
+        )
+        final_raw = expected_bytes([DIGEST_A], NOW)
+        custody.check_proposal(
+            a_statement("final", final_raw, prior_raw=prior_raw, incoming=DIGEST_A),
+            list_raw=final_raw, prior_raw=prior_raw,
+        )
+        reissue_raw = expected_bytes([DIGEST_A, DIGEST_B], NOW)
+        custody.check_proposal(
+            a_statement("reissue", reissue_raw, prior_raw=prior_raw),
+            list_raw=reissue_raw, prior_raw=prior_raw,
+        )
+        prune_raw = expected_bytes([DIGEST_B], NOW)
+        custody.check_proposal(
+            a_statement("prune", prune_raw, prior_raw=prior_raw),
+            list_raw=prune_raw, prior_raw=prior_raw,
+        )
+
+        # Violations: each breaks one rule.
+        bad = (
+            ("transitional drops prior", a_statement("transitional", expected_bytes([DIGEST_C], NOW), prior_raw=prior_raw, incoming=DIGEST_C),
+             expected_bytes([DIGEST_C], NOW), prior_raw),
+            ("transitional adds stray", a_statement("transitional", expected_bytes([DIGEST_A, DIGEST_B, DIGEST_C, STRAY], NOW), prior_raw=prior_raw, incoming=DIGEST_C),
+             expected_bytes([DIGEST_A, DIGEST_B, DIGEST_C, STRAY], NOW), prior_raw),
+            ("first transitional adds stray", a_statement("transitional", expected_bytes([DIGEST_A, STRAY], NOW), prior_raw=None, incoming=DIGEST_A),
+             expected_bytes([DIGEST_A, STRAY], NOW), None),
+            ("final keeps extra digest", a_statement("final", expected_bytes([DIGEST_A, DIGEST_B], NOW), prior_raw=prior_raw, incoming=DIGEST_A),
+             expected_bytes([DIGEST_A, DIGEST_B], NOW), prior_raw),
+            ("final incoming absent from prior", a_statement("final", expected_bytes([DIGEST_C], NOW), prior_raw=prior_raw, incoming=DIGEST_C),
+             expected_bytes([DIGEST_C], NOW), prior_raw),
+            ("reissue adds digest", a_statement("reissue", expected_bytes([DIGEST_A, DIGEST_B, STRAY], NOW), prior_raw=prior_raw),
+             expected_bytes([DIGEST_A, DIGEST_B, STRAY], NOW), prior_raw),
+            ("reissue removes digest", a_statement("reissue", expected_bytes([DIGEST_A], NOW), prior_raw=prior_raw),
+             expected_bytes([DIGEST_A], NOW), prior_raw),
+            ("prune adds unlisted digest", a_statement("prune", expected_bytes([DIGEST_A, STRAY], NOW), prior_raw=prior_raw),
+             expected_bytes([DIGEST_A, STRAY], NOW), prior_raw),
+            ("list_sha256 mismatch", a_statement("reissue", reissue_raw, prior_raw=prior_raw),
+             expected_bytes([DIGEST_A, DIGEST_B], NOW + 1), prior_raw),
+            ("prior_sha256 mismatch", a_statement("reissue", reissue_raw, prior_raw=expected_bytes([DIGEST_A], EARLIER)),
+             reissue_raw, prior_raw),
+            ("issue time not later than prior", a_statement("reissue", expected_bytes([DIGEST_A, DIGEST_B], EARLIER), prior_raw=prior_raw),
+             expected_bytes([DIGEST_A, DIGEST_B], EARLIER), prior_raw),
+            ("validity 15 days not 14", a_statement("reissue", (json.dumps(a_list([DIGEST_A, DIGEST_B], NOW, lifetime=15 * DAY), indent=2) + "\n").encode(), prior_raw=prior_raw),
+             (json.dumps(a_list([DIGEST_A, DIGEST_B], NOW, lifetime=15 * DAY), indent=2) + "\n").encode(), prior_raw),
+            ("validity 1 day not 14", a_statement("reissue", (json.dumps(a_list([DIGEST_A, DIGEST_B], NOW, lifetime=DAY), indent=2) + "\n").encode(), prior_raw=prior_raw),
+             (json.dumps(a_list([DIGEST_A, DIGEST_B], NOW, lifetime=DAY), indent=2) + "\n").encode(), prior_raw),
+        )
+        for name, stmt, list_raw, prior in bad:
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                custody.check_proposal(stmt, list_raw=list_raw, prior_raw=prior)
+
+        # CLI check-proposal works end-to-end.
+        stmt_file = self.write("stmt.json", custody.encoded_statement(
+            a_statement("reissue", reissue_raw, prior_raw=prior_raw)))
+        list_file = self.write("list.json", reissue_raw)
+        self.assertEqual(self.cli("check-proposal", "--statement", stmt_file, "--list", list_file, "--prior", prior_file)[0], 0)
+        bad_list = self.write("bad-list.json", expected_bytes([DIGEST_A, DIGEST_B, STRAY], NOW))
+        bad_stmt = self.write("bad-stmt.json", custody.encoded_statement(
+            a_statement("reissue", bad_list.read_bytes(), prior_raw=prior_raw)))
+        self.assertEqual(self.cli("check-proposal", "--statement", bad_stmt, "--list", bad_list, "--prior", prior_file)[0], 1)
+
+
+class CheckProposalTime(Scratch):
+    def test_statement_age_and_list_times_are_bounded(self) -> None:
+        list_raw = expected_bytes([DIGEST_A], NOW)
+        payload = json.loads(list_raw)
+        stmt = a_statement("transitional", list_raw, incoming=DIGEST_A, created_at=NOW)
+        # Same second, 3600s later, and list 300s ahead all pass.
+        custody.check_proposal_time(stmt, payload, NOW)
+        custody.check_proposal_time(stmt, payload, NOW + 3600)
+        custody.check_proposal_time(a_statement("transitional", list_raw, incoming=DIGEST_A, created_at=NOW - 300), payload, NOW - 300)
+        # Refusals.
+        with self.assertRaisesRegex(ValueError, "more than 3600"):
+            custody.check_proposal_time(stmt, payload, NOW + 3601)
+        with self.assertRaisesRegex(ValueError, "ahead of the clock"):
+            custody.check_proposal_time(stmt, payload, NOW - 1)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            custody.check_proposal_time(
+                a_statement("transitional", list_raw, incoming=DIGEST_A, created_at=NOW + 14 * DAY),
+                payload, NOW + 14 * DAY,
+            )
+        with self.assertRaisesRegex(ValueError, "more than 300 seconds ahead"):
+            custody.check_proposal_time(
+                a_statement("transitional", list_raw, incoming=DIGEST_A, created_at=NOW - 301),
+                payload, NOW - 301,
+            )
+
+
+class DecodeBase64AndBundle(Scratch):
+    def test_strict_base64_roundtrips_all_alphabet_chars_and_limits(self) -> None:
+        # Contains all 256 byte values so standard base64 emits every symbol A-Z a-z 0-9 + / =.
+        all_bytes = bytes(range(256))
+        encoded = base64.b64encode(all_bytes)
+        for char in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=":
+            self.assertIn(char, encoded)
+        self.assertEqual(custody.decode_strict_base64(encoded, 256, "test"), all_bytes)
+        # Maximum limits: 16 KiB, 4 KiB, 64 KiB pass; +1 byte fails.
+        for limit in (4096, 16384, 65536):
+            data = (all_bytes * (limit // 256 + 1))[:limit]
+            self.assertEqual(custody.decode_strict_base64(base64.b64encode(data), limit, "exact"), data)
+            over = base64.b64encode(data + b"x")
+            with self.assertRaisesRegex(ValueError, "limit|outside"):
+                custody.decode_strict_base64(over, limit, "over")
+        # Refusals: empty, line breaks, whitespace, wrong alphabet, bad padding, non-canonical padding bits.
+        for name, bad in (
+            ("empty", b""),
+            ("newline inside", encoded[:16] + b"\n" + encoded[16:]),
+            ("trailing newline", encoded + b"\n"),
+            ("carriage return", encoded + b"\r"),
+            ("space", b" " + encoded),
+            ("url-safe alphabet", base64.urlsafe_b64encode(all_bytes)),
+            ("bad length", b"AAA"),
+            ("non-canonical pad bit", b"AB=="),
+        ):
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                custody.decode_strict_base64(bad, 1024, name)
+
+    def test_bundle_certificate_der_rejects_public_key_and_missing_cert(self) -> None:
+        self.assertEqual(custody.bundle_certificate_der(a_bundle()), b"\x00")
+        no_cert = a_bundle(verificationMaterial={"tlogEntries": [{"integratedTime": str(NOW)}]})
+        pub_key = a_bundle(verificationMaterial={
+            "publicKey": {"hint": "k"},
+            "certificate": {"rawBytes": "AA=="},
+            "tlogEntries": [{"integratedTime": str(NOW)}],
+        })
+        bad_b64 = a_bundle(verificationMaterial={
+            "certificate": {"rawBytes": "not-base64!!!"},
+            "tlogEntries": [{"integratedTime": str(NOW)}],
+        })
+        for name, raw in (("no cert", no_cert), ("publicKey present", pub_key), ("bad base64", bad_b64)):
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                custody.bundle_certificate_der(raw)
 
 
 if __name__ == "__main__":
