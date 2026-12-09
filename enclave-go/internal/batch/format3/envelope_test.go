@@ -2,8 +2,10 @@ package format3
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -156,6 +158,60 @@ func TestEnvelopeSizeAndValues(t *testing.T) {
 	}
 	if _, err := envelope.encode(len(envelope.Record) - 1); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("writing a record that alone is over the limit: %v", err)
+	}
+
+	// The largest record that fits is known exactly, for every limit and
+	// every number of digits in the schema: it encodes within the limit, and
+	// one byte more does not.
+	for _, schema := range []int64{0, 1, 9, 10, 12345, maxInteger} {
+		for limit := envelopeFixedBytes + 1; limit < envelopeFixedBytes+60; limit++ {
+			most := maxRecordBytes(schema, limit)
+			e := testEnvelope(t)
+			e.Schema = schema
+			if most > 0 {
+				e.Record = bytes.Repeat([]byte{'r'}, most)
+				stored, err := e.encode(limit)
+				if err != nil || len(stored) > limit {
+					t.Fatalf("schema %d, limit %d: the largest record (%d bytes) gives %d bytes, %v", schema, limit, most, len(stored), err)
+				}
+				if _, ok := parseEnvelope(stored, limit); !ok {
+					t.Fatalf("schema %d, limit %d: the largest envelope is not read back", schema, limit)
+				}
+			}
+			e.Record = bytes.Repeat([]byte{'r'}, most+1)
+			if _, err := e.encode(limit); !errors.Is(err, ErrTooLarge) {
+				t.Fatalf("schema %d, limit %d: a record of %d bytes was written: %v", schema, limit, most+1, err)
+			}
+		}
+	}
+	// With the store's limit: 201,326,433 bytes beside a one-digit schema,
+	// as the design says. Checked by arithmetic, without such an object.
+	if got := MaxRecordBytes(RecordSchema); got != 201326433 {
+		t.Errorf("MaxRecordBytes(%d) = %d, want 201326433", RecordSchema, got)
+	}
+	fits := envelopeFixedBytes + 1 + base64.StdEncoding.EncodedLen(MaxRecordBytes(RecordSchema))
+	over := envelopeFixedBytes + 1 + base64.StdEncoding.EncodedLen(MaxRecordBytes(RecordSchema)+1)
+	if fits > MaxObjectBytes || over <= MaxObjectBytes {
+		t.Errorf("the largest record gives %d bytes and one byte more gives %d, against a limit of %d", fits, over, MaxObjectBytes)
+	}
+	if MaxRecordBytes(maxInteger) >= MaxRecordBytes(1) || maxRecordBytes(1, 10) != 0 {
+		t.Error("MaxRecordBytes: more digits leave less room, and no room is no record")
+	}
+
+	// A record that does not fit is refused before anything is built: the
+	// refusal allocates next to nothing, however large the record.
+	big := testEnvelope(t)
+	big.Record = bytes.Repeat([]byte{'r'}, 4<<20)
+	limit := envelopeFixedBytes + 1 + base64.StdEncoding.EncodedLen(len(big.Record)) - 1
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := big.encode(limit)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("a record one byte too large for its limit: %v", err)
+	}
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > 64<<10 {
+		t.Errorf("refusing a record of %d bytes allocated %d bytes", len(big.Record), grown)
 	}
 
 	for name, change := range map[string]func(*Envelope){

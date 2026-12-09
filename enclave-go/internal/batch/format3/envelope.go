@@ -20,6 +20,11 @@ const (
 
 	// envelopeTailBytes is the length of what follows the record's base64.
 	envelopeTailBytes = len(envelopeMAC) + macText + len(envelopeClose)
+
+	// envelopeFixedBytes is the length of a stored envelope without its
+	// schema's digits and its record's base64.
+	envelopeFixedBytes = len(envelopeOpen) + len(envelopeEpoch) + 2*EpochIDSize +
+		len(envelopeManifest) + 2*HashSize + len(envelopeRecord) + envelopeTailBytes
 )
 
 // Envelope is a format 3 job record.
@@ -56,15 +61,19 @@ func (e Envelope) encode(limit int) ([]byte, error) {
 	if !validInteger(e.Schema) || len(e.Record) == 0 {
 		return nil, ErrValue
 	}
+	// The size is known before anything is built: the record's base64 and
+	// what stands around it. A record that does not fit is refused here.
 	if len(e.Record) > limit {
 		return nil, ErrTooLarge
 	}
-	size := len(envelopeOpen) + maxIntegerDigits + len(envelopeEpoch) + 2*EpochIDSize +
-		len(envelopeManifest) + 2*HashSize + len(envelopeRecord) +
-		base64.StdEncoding.EncodedLen(len(e.Record)) + envelopeTailBytes
+	schema := appendInteger(nil, e.Schema)
+	size := envelopeFixedBytes + len(schema) + base64.StdEncoding.EncodedLen(len(e.Record))
+	if size > limit {
+		return nil, ErrTooLarge
+	}
 	out := make([]byte, 0, size)
 	out = append(out, envelopeOpen...)
-	out = appendInteger(out, e.Schema)
+	out = append(out, schema...)
 	out = append(out, envelopeEpoch...)
 	out = appendHex(out, e.Epoch[:])
 	out = append(out, envelopeManifest...)
@@ -74,10 +83,23 @@ func (e Envelope) encode(limit int) ([]byte, error) {
 	out = append(out, envelopeMAC...)
 	out = appendBase64(out, e.MAC[:])
 	out = append(out, envelopeClose...)
-	if len(out) > limit {
-		return nil, ErrTooLarge
-	}
 	return out, nil
+}
+
+// MaxRecordBytes is the largest record that fits an envelope beside the
+// given schema: the store's limit for one object, less what stands around
+// the record, at three bytes for every four of base64. For a one-digit
+// schema it is 201,326,433.
+func MaxRecordBytes(schema int64) int {
+	return maxRecordBytes(schema, MaxObjectBytes)
+}
+
+func maxRecordBytes(schema int64, limit int) int {
+	room := limit - envelopeFixedBytes - len(appendInteger(nil, schema))
+	if room < 0 {
+		return 0
+	}
+	return room / 4 * 3
 }
 
 // ParseEnvelope reads a stored record as a format 3 envelope. It reports

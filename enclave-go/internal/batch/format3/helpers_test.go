@@ -81,6 +81,18 @@ func poolManifest() Manifest {
 	}
 }
 
+// instantManifest is the manifest of a Pool order whose finish time was
+// asked for as "instant": it is stored as 60 seconds with instant true, as
+// the order's record has it.
+func instantManifest() Manifest {
+	m := poolManifest()
+	m.Pool.LifetimeSeconds = 60
+	m.Pool.FinishWithin = "60s"
+	m.Pool.Instant = true
+	m.DeadlineBound = m.CreatedAt + 60 + poolDeadlineMarginSeconds
+	return m
+}
+
 func testArtifact(t *testing.T) Artifact {
 	t.Helper()
 	ciphertext, err := EncryptContent(testDEK(), testNonce(), testManagedID, testArtifactName, []byte(testPlaintext))

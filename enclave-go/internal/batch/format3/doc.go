@@ -3,10 +3,10 @@
 // "Step 2: storage" and Appendix B).
 //
 // It is formats and nothing else: the canonical structures that a wrap, an
-// encryption and a MAC are bound to, and the stored objects (an artifact, the
-// manifest, the record envelope, the marker of a job given up, a holder
-// mark), each with its writer and its reader. It holds no key, reads no
-// clock, and makes no call. Whoever uses it supplies the data key and decides
+// encryption and a MAC are bound to; the stored objects that are read (an
+// artifact, the manifest, the record envelope, the marker of a job given
+// up), each with its writer and its reader; and the bytes of a holder mark,
+// which is written only. It holds no key, reads no clock, and makes no call. Whoever uses it supplies the data key and decides
 // what a job's objects are called.
 //
 // Three rules shape the code:

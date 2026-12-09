@@ -1108,11 +1108,15 @@ spelling (Appendix B):
      "pool":{..}}
 
 - `kind` is `managed` or `pool`. `sealed` is false in this step.
-- `pool` is present exactly for a Pool job and holds the order's terms as
-  the customer asked for them: the order id, the grade, the price limit,
-  the lifetime, what to do at the deadline, the least privacy accepted, the
-  highest price, the finish time, and whether the finish time asked for
-  was "instant".
+- `pool` is present exactly for a Pool job and holds the order's terms in
+  the form the record keeps them, so that the two can be compared field by
+  field: the order id, the grade, the price limit, the lifetime, what to do
+  at the deadline, the least privacy accepted, the highest price, the
+  finish time, and `instant`. They are what the customer asked for, with
+  one term in another form: an order whose finish time was asked for as
+  "instant" has `finish_within` "60s", `lifetime_seconds` 60 and `instant`
+  true, as its record has; every other order has `instant` false and its
+  finish time as it was written in the create.
 - `deadline_bound` is the latest time the job's deadline can be. For a
   managed job it is the deadline itself, 24 hours after the create. For a
   Pool job it is the create time plus the lifetime asked for plus one hour;
@@ -1162,9 +1166,14 @@ record:
   or beside another manifest, does not verify: an active record cannot be
   passed off as a finished one, and a record cannot be moved to another
   batch. `mac` is always present.
-- The record inside is bounded as today's record is, by the store's limit
-  for one object; nothing smaller is introduced, because a Pool record
-  grows with the runs it has kept.
+- The envelope as stored is bounded as today's record is, by the store's
+  limit for one object, 256 MiB. The record inside is carried in base64, so
+  it can be about three quarters of that: at most 201,326,433 bytes beside
+  a one-digit `schema`. That is less than today's 256 MiB and still far
+  beyond any record: a Pool record grows with the runs it has kept and
+  stays in the kilobytes. No smaller limit is introduced. A record that
+  would not fit is not written (the writer refuses it before it builds
+  anything).
 
 **A schema this image does not know stops everything.** An image passes
 such a job over: it does not work on it, rewrite it, finish it or give it
@@ -1781,7 +1790,7 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | Thing | Limit |
 | --- | --- |
 | Manifest plaintext | 16 KiB; `model` 1024 bytes, `endpoint` 256, each text among a Pool order's terms 128 |
-| Record inside an envelope | as today's record |
+| Record envelope as stored | 256 MiB, the store's limit for one object; the record inside at most 201,326,433 bytes beside a one-digit `schema` |
 | Marker of a job given up | 4 KiB |
 | Opened manifests kept in memory | 4096 |
 | Holder marks | every 5 minutes |
@@ -1815,7 +1824,7 @@ release failed and will be tried again; at most one per job an hour).
 
 ## Code layout
 
-    enclave-go/internal/batch/format3/    the byte formats alone: the structures of Appendix B, and the artifact, the manifest, the record envelope, the marker and the holder mark, each with its writer and its reader. It imports the standard library only
+    enclave-go/internal/batch/format3/    the byte formats alone: the structures of Appendix B; the artifact, the manifest, the record envelope and the marker, each with its writer and its reader; and the holder mark's bytes. It imports the standard library only
     enclave-go/internal/batch/            everything that uses them: the side fields, holder marks, the loss rule, giving a job up; an interface for the held key
     enclave-go/cmd/enclave/               sealedStorageMode; the adapter from that interface to the keyring and the manager, in a sealed_custody*.go file
 
@@ -2141,13 +2150,20 @@ spelling and nothing else, and checks the size before it looks at a byte.
 What step 1's rules for JSON exclude (a duplicate key, an unknown or
 missing field, anything after the value) is excluded by that.
 
+The values: an integer is a whole number from 0 to 2^53, both included;
+where the table says "at least 1" zero is excluded too. A text is never
+empty. `deadline_bound` is itself an integer of this range, so a manifest
+whose arithmetic would leave the range does not exist. A reader refuses an
+object in the right spelling whose values break one of these rules, as it
+refuses a wrong spelling.
+
 | Object | Limit | Fields |
 | --- | --- | --- |
-| artifact, format 3 | as today | `version` 3, `epoch` hex 32, `wrapped_dek` base64 of 60 bytes, `nonce` base64 of 12 bytes, `ciphertext` base64 of at least 16 bytes |
-| manifest (plaintext) | 16 KiB | `v` 1, `batch_id`, `kind` `managed` or `pool`, `sealed` false, `owner`, `endpoint` (at most 256 bytes), `model` (at most 1024 bytes), `count` integer of at least 1, `created_at` integer, `deadline_bound` integer, `epoch` hex 32, and for a Pool job `pool` {`order_id`, `grade`, `limit_bps` integer, `lifetime_seconds` integer, `on_deadline`, `min_privacy`, `max_price`, `finish_within`, `instant` true or false; each text at most 128 bytes} |
-| record envelope, format 3 | as today's record, after base64 | `format` 3, `schema` integer, `epoch` hex 32, `manifest` hex 64, `record` base64 of at least one byte, `mac` base64 of 32 bytes |
-| marker of a job given up | 4 KiB | `v` 1, `batch_id`, `epoch` hex 32, `owner`, `phase` `marked` or `closed`, `at` integer, and when closed `released` (`all`, `part` or `none`; `all` when there was nothing to release) |
-| holder mark, clock mark | 64 bytes | `v` 1 |
+| artifact, format 3 | 256 MiB for the whole stored object, as today | `version` 3, `epoch` hex 32, `wrapped_dek` base64 of 60 bytes, `nonce` base64 of 12 bytes, `ciphertext` base64 of at least 16 bytes |
+| manifest (plaintext) | 16 KiB | `v` 1, `batch_id`, `kind` `managed` or `pool`, `sealed` false, `owner`, `endpoint` (at most 256 bytes), `model` (at most 1024 bytes), `count` integer of at least 1, `created_at` integer of at least 1, `deadline_bound` integer, `epoch` hex 32, and for a Pool job `pool` {`order_id`, `grade`, `limit_bps` integer, `lifetime_seconds` integer of at least 1, `on_deadline`, `min_privacy`, `max_price`, `finish_within`, `instant` true or false; each text at most 128 bytes} |
+| record envelope, format 3 | 256 MiB for the whole stored object, the base64 included | `format` 3, `schema` integer, `epoch` hex 32, `manifest` hex 64, `record` base64 of at least one byte, `mac` base64 of 32 bytes |
+| marker of a job given up | 4 KiB | `v` 1, `batch_id`, `epoch` hex 32, `owner`, `phase` `marked` or `closed`, `at` integer of at least 1, and when closed `released` (`all`, `part` or `none`; `all` when there was nothing to release) |
+| holder mark, clock mark | 64 bytes | `v` 1. It is written only: nothing reads a mark's content |
 
 The two `side` fields of `shadow` are not parsed strictly by anything that
 decides: today's decoders ignore them, and the checks beside a job count

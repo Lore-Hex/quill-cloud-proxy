@@ -47,6 +47,9 @@ type vectorFile struct {
 	ManifestManagedSHA256 string `json:"manifest_managed_sha256"`
 	ManifestPool          string `json:"manifest_pool"`
 	ManifestPoolSHA256    string `json:"manifest_pool_sha256"`
+	// A Pool order whose finish time was asked for as "instant".
+	ManifestPoolInstant       string `json:"manifest_pool_instant"`
+	ManifestPoolInstantSHA256 string `json:"manifest_pool_instant_sha256"`
 	// The additional data of the two wraps and of the artifact's encryption.
 	ManifestKeyAADHex string `json:"manifest_key_aad_hex"`
 	ContentKeyAADHex  string `json:"content_key_aad_hex"`
@@ -120,10 +123,14 @@ func computeVectors(t *testing.T, in vectorInputs) vectorFile {
 	managed.BatchID, managed.Owner, managed.Epoch = in.ManagedBatchID, in.Owner, epoch
 	pool := poolManifest()
 	pool.BatchID, pool.Owner, pool.Epoch = in.PoolBatchID, in.Owner, epoch
+	instant := instantManifest()
+	instant.BatchID, instant.Owner, instant.Epoch = in.PoolBatchID, in.Owner, epoch
 	managedText := mustBytes(t)(managed.Encode())
 	poolText := mustBytes(t)(pool.Encode())
+	instantText := mustBytes(t)(instant.Encode())
 	managedHash := ManifestHash(managedText)
 	poolHash := ManifestHash(poolText)
+	instantHash := ManifestHash(instantText)
 
 	manifestKeyAAD := mustBytes(t)(ManifestKeyAAD(in.ManagedBatchID))
 	contentKeyAAD := mustBytes(t)(ContentKeyAAD(in.ManagedBatchID, in.Owner, managedHash))
@@ -148,25 +155,27 @@ func computeVectors(t *testing.T, in vectorInputs) vectorFile {
 	closed.BatchID, closed.Owner, closed.Epoch = in.PoolBatchID, in.Owner, epoch
 
 	return vectorFile{
-		Note:                  vectorsNote,
-		Inputs:                in,
-		ManifestManaged:       string(managedText),
-		ManifestManagedSHA256: hex.EncodeToString(managedHash[:]),
-		ManifestPool:          string(poolText),
-		ManifestPoolSHA256:    hex.EncodeToString(poolHash[:]),
-		ManifestKeyAADHex:     hex.EncodeToString(manifestKeyAAD),
-		ContentKeyAADHex:      hex.EncodeToString(contentKeyAAD),
-		ArtifactAADHex:        hex.EncodeToString(artifactAAD),
-		CiphertextHex:         hex.EncodeToString(ciphertext),
-		Artifact:              string(artifact),
-		RecordMACInputHex:     hex.EncodeToString(macInput),
-		RecordMACHex:          hex.EncodeToString(envelope.MAC[:]),
-		Envelope:              string(envelopeText),
-		RecordSideMACInputHex: hex.EncodeToString(sideInput),
-		RecordSideMACHex:      hex.EncodeToString(sideMAC.Sum(nil)),
-		MarkerMarked:          string(mustBytes(t)(marked.Encode())),
-		MarkerClosed:          string(mustBytes(t)(closed.Encode())),
-		HolderMark:            string(HolderMark()),
+		Note:                      vectorsNote,
+		Inputs:                    in,
+		ManifestManaged:           string(managedText),
+		ManifestManagedSHA256:     hex.EncodeToString(managedHash[:]),
+		ManifestPool:              string(poolText),
+		ManifestPoolSHA256:        hex.EncodeToString(poolHash[:]),
+		ManifestPoolInstant:       string(instantText),
+		ManifestPoolInstantSHA256: hex.EncodeToString(instantHash[:]),
+		ManifestKeyAADHex:         hex.EncodeToString(manifestKeyAAD),
+		ContentKeyAADHex:          hex.EncodeToString(contentKeyAAD),
+		ArtifactAADHex:            hex.EncodeToString(artifactAAD),
+		CiphertextHex:             hex.EncodeToString(ciphertext),
+		Artifact:                  string(artifact),
+		RecordMACInputHex:         hex.EncodeToString(macInput),
+		RecordMACHex:              hex.EncodeToString(envelope.MAC[:]),
+		Envelope:                  string(envelopeText),
+		RecordSideMACInputHex:     hex.EncodeToString(sideInput),
+		RecordSideMACHex:          hex.EncodeToString(sideMAC.Sum(nil)),
+		MarkerMarked:              string(mustBytes(t)(marked.Encode())),
+		MarkerClosed:              string(mustBytes(t)(closed.Encode())),
+		HolderMark:                string(HolderMark()),
 	}
 }
 
@@ -255,6 +264,13 @@ func TestVectors(t *testing.T) {
 			t.Errorf("the %s manifest vector reads back as %+v", name, manifest)
 		}
 	}
+	instant, err := ParseManifest([]byte(file.ManifestPoolInstant))
+	if err != nil {
+		t.Fatalf("the instant manifest vector: %v", err)
+	}
+	if terms := instant.Pool; terms == nil || !terms.Instant || terms.FinishWithin != "60s" || terms.LifetimeSeconds != 60 {
+		t.Errorf("the instant manifest vector reads back as %+v", instant.Pool)
+	}
 	for name, text := range map[string]string{PhaseMarked: file.MarkerMarked, PhaseClosed: file.MarkerClosed} {
 		marker, err := ParseMarker([]byte(text))
 		if err != nil {
@@ -267,6 +283,7 @@ func TestVectors(t *testing.T) {
 
 	// The texts written out in the other tests are these vectors.
 	if file.ManifestManaged != managedManifestText || file.ManifestPool != poolManifestText ||
+		file.ManifestPoolInstant != instantManifestText ||
 		file.MarkerMarked != markedMarkerText || file.MarkerClosed != closedMarkerText {
 		t.Error("the manifests and markers written out in the tests are not those of the vectors")
 	}

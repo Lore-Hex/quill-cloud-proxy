@@ -22,6 +22,12 @@ const (
 		`"created_at":1800000000,"deadline_bound":1800608400,"epoch":"000102030405060708090a0b0c0d0e0f",` +
 		`"pool":{"order_id":"pool_ffeeddccbbaa99887766554433221100","grade":"efficient","limit_bps":2500,` +
 		`"lifetime_seconds":604800,"on_deadline":"spot","min_privacy":"confidential","max_price":"25%","finish_within":"7d","instant":false}}`
+	instantManifestText = `{"v":1,"batch_id":"batch_pool_ffeeddccbbaa99887766554433221100","kind":"pool","sealed":false,` +
+		`"owner":"5f6466209de59eb7cd7a4b56b6eee8aa7e9104c88a797d6a0d9710dcccb397de",` +
+		`"endpoint":"/v1/responses","model":"trustedrouter/efficient","count":3,` +
+		`"created_at":1800000000,"deadline_bound":1800003660,"epoch":"000102030405060708090a0b0c0d0e0f",` +
+		`"pool":{"order_id":"pool_ffeeddccbbaa99887766554433221100","grade":"efficient","limit_bps":2500,` +
+		`"lifetime_seconds":60,"on_deadline":"spot","min_privacy":"confidential","max_price":"25%","finish_within":"60s","instant":true}}`
 )
 
 func TestManifestBytes(t *testing.T) {
@@ -31,6 +37,7 @@ func TestManifestBytes(t *testing.T) {
 	}{
 		"managed": {managedManifest(), managedManifestText},
 		"pool":    {poolManifest(), poolManifestText},
+		"instant": {instantManifest(), instantManifestText},
 	} {
 		got := mustBytes(t)(tc.manifest.Encode())
 		if string(got) != tc.want {
@@ -157,14 +164,7 @@ func TestManifestRefusesEveryValueWithoutAForm(t *testing.T) {
 	poolAtLimit.Pool.LimitBPS = 0
 	roundTrip(t, poolAtLimit)
 	// An order that asked for "instant".
-	instant := poolManifest()
-	instant.Pool.Instant = true
-	instant.Pool.LifetimeSeconds, instant.Pool.FinishWithin = 60, "60s"
-	instant.DeadlineBound = instant.CreatedAt + 60 + poolDeadlineMarginSeconds
-	roundTrip(t, instant)
-	if text := string(mustBytes(t)(instant.Encode())); !strings.HasSuffix(text, `"finish_within":"60s","instant":true}}`) {
-		t.Errorf("an instant order is written as %s", text)
-	}
+	roundTrip(t, instantManifest())
 	// Every character a text may hold.
 	var all []byte
 	for c := 0; c < 256; c++ {
