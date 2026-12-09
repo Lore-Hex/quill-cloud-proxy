@@ -41,11 +41,11 @@ func newAzure(apiKey string) *azureClient {
 }
 
 func (c *azureClient) InvokeDecide(ctx context.Context, req *DecideRequest, options ...InvokeOptions) (*DecideResponse, error) {
-	if c == nil || c.decision == nil || req == nil || req.Model != "microsoft/microsoft-decision-1" || len(req.Images) != 0 {
+	if c == nil || c.decision == nil || req == nil || len(req.Images) != 0 {
 		return nil, &DecideError{Provider: "azure", Class: DecideErrConfig}
 	}
 	option := firstOptions(options)
-	if option.UpstreamModel != "tr-decision-1" {
+	if !azureDecisionPair(req.Model, option.UpstreamModel) {
 		return nil, &DecideError{Provider: "azure", Class: DecideErrConfig}
 	}
 	option.Provider = "azure"

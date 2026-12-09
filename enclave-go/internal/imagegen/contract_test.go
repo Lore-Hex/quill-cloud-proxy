@@ -23,6 +23,21 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 )
 
+func TestNanoBanana3OnlyQualifiedSizes(t *testing.T) {
+	const prefix = `{"model":"google/gemini-nano-banana-3","prompt":"blue"`
+	for field, units := range map[string]int{"": 1120, `,"resolution":"2K"`: 1680, `,"size":"2048x2048"`: 1680} {
+		r, err := Parse([]byte(prefix + field + "}"))
+		if err != nil || r.Spec.UpstreamID != "gemini-nano-banana-3" || r.BilledGeminiOutputTokens() != units || r.MaxOutputTokens() != units {
+			t.Fatalf("%s: unexpected quote: %+v, %v", field, r, err)
+		}
+	}
+	for _, field := range []string{`"resolution":"512"`, `"resolution":"4K"`, `"size":"4096x4096"`, `"size":"512x512"`, `"size":"1376x768"`, `"aspect_ratio":"16:9"`, `"n":2`, `"input_references":[{}]`} {
+		if _, err := Parse([]byte(prefix + "," + field + "}")); err == nil {
+			t.Errorf("accepted %s", field)
+		}
+	}
+}
+
 func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 	want := []string{
 		"black-forest-labs/flux-2-flex",
@@ -39,6 +54,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"fal/flux-1-schnell",
 		"google/gemini-3.1-flash-image",
 		"google/gemini-3.1-flash-image-preview",
+		"google/gemini-nano-banana-3",
 		"krea/krea-2-large",
 		"krea/krea-2-medium",
 		"krea/krea-2-medium-turbo",
@@ -50,6 +66,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"openai/gpt-image-2.6-flare",
 		"openai/gpt-image-2.6-sunburst",
 		"qwen/qwen-image-2.1-pro",
+		"qwen/qwen-image-2.1-turbo",
 		"qwen/qwen-image-3",
 		"qwen/qwen-image-3-pro",
 		"recraft/recraft-v4.1-flash-v2",
