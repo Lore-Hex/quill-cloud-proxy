@@ -426,6 +426,7 @@ func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Cont
 	if name == "tokens" {
 		defer func() {
 			m.published.Store(nil)
+			m.tokensState.docWithdrawAt = time.Time{}
 			m.tokensState.stopWorker()
 		}()
 	}

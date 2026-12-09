@@ -25,6 +25,7 @@ type tokensLoopState struct {
 	peerNextDue    time.Time
 	peerBackoff    time.Duration
 	docIssuedAt    time.Time
+	docWithdrawAt  time.Time
 	docLastMintEnd time.Time
 	docLastContent []byte
 	docRetryAfter  time.Time
@@ -176,6 +177,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		// context end) using a plain store that cannot fail, so no stale
 		// answer remains published during a restart pause.
 		m.published.Store(nil)
+		s.docWithdrawAt = time.Time{}
 		// Only the end of Run's context cancels and joins an active worker;
 		// on a panic while ctx is still live, the worker keeps running so
 		// the restarted loop adopts it.
@@ -302,6 +304,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			freshDocBytes, freshErr := custody.BuildDocument(m.keyringRef, m.lists)
 			if errors.Is(freshErr, custody.ErrNothingToPublish) {
 				m.published.Store(nil)
+				s.docWithdrawAt = time.Time{}
 				s.docLastContent = nil
 				s.pendingResult = nil
 				return
@@ -340,18 +343,25 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 					m.counts.addOpError("document_content")
 				}
 				m.published.Store(nil)
+				s.docWithdrawAt = time.Time{}
 				s.docLastContent = nil
 				s.pendingResult = nil
 				return
 			}
-			// Decide installation at one clock reading: the token must be
-			// younger than 55 minutes and the retained document must still
-			// name at least one live epoch (latest open_not_after strictly
-			// after installNow). Otherwise clear publication and drop the
+			// Compute the answer's fixed withdrawal time once from the
+			// token's issue time (+ 55m) and the retained document's latest
+			// open_not_after, then decide installation at one clock reading.
+			// If the document names no live epoch or the withdrawal time is
+			// not strictly after installNow, clear publication and drop the
 			// result; docLastMintEnd was already recorded above.
+			withdrawAt := active.start.Add(docTokenWithdrawAge)
+			if !latestOpenNotAfter.IsZero() && latestOpenNotAfter.Before(withdrawAt) {
+				withdrawAt = latestOpenNotAfter
+			}
 			installNow := m.now()
-			if installNow.Sub(active.start) >= docTokenWithdrawAge || latestOpenNotAfter.IsZero() || !latestOpenNotAfter.After(installNow) {
+			if latestOpenNotAfter.IsZero() || !withdrawAt.After(installNow) {
 				m.published.Store(nil)
+				s.docWithdrawAt = time.Time{}
 				s.docLastContent = nil
 				s.pendingResult = nil
 				return
@@ -372,6 +382,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			}
 			m.published.Store(&publishedAnswer{body: string(envelopeBytes)})
 			s.docIssuedAt = active.start
+			s.docWithdrawAt = withdrawAt
 			s.docLastContent = active.contentKey
 			s.pendingResult = nil
 		}
@@ -401,20 +412,25 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 
 		now := m.now()
 
-		// Withdraw any published answer whose token is 55 minutes old or older,
-		// even while waiting out the five-minute budget or while a mint is in flight.
-		if m.published.Load() != nil && !s.docIssuedAt.IsZero() && now.Sub(s.docIssuedAt) >= docTokenWithdrawAge {
+		// Withdraw any published answer once its stored withdrawal time (the
+		// earlier of token issue + 55m and the document's latest
+		// open_not_after) is reached, using only this pass's reading and
+		// without consulting the keyring, even while waiting out the
+		// five-minute budget or while a mint is in flight.
+		if m.published.Load() != nil && (s.docWithdrawAt.IsZero() || !now.Before(s.docWithdrawAt)) {
 			m.published.Store(nil)
+			s.docWithdrawAt = time.Time{}
 		}
 
-		// Rebuild the document snapshot so expiry of the last epoch clears the
-		// pointer at once, even while waiting out the five-minute budget or
-		// while a mint is in flight. An empty keyring preserves failed-mint
-		// backoff and its retry deadline; only a completed non-error Mint
-		// resets them.
+		// Rebuild the document snapshot so "nothing to publish" from the core
+		// also clears the pointer at once as an independent reason to clear,
+		// even while waiting out the five-minute budget or while a mint is in
+		// flight. An empty keyring preserves failed-mint backoff and its retry
+		// deadline; only a completed non-error Mint resets them.
 		documentBytes, docErr := custody.BuildDocument(m.keyringRef, m.lists)
 		if errors.Is(docErr, custody.ErrNothingToPublish) {
 			m.published.Store(nil)
+			s.docWithdrawAt = time.Time{}
 			s.docLastContent = nil
 		}
 
@@ -473,8 +489,8 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 					if bindErr != nil {
 						m.counts.addOpError("document_binding")
 						s.docBackoff = nextBackoff(s.docBackoff)
-						s.docRetryAfter = m.now().Add(s.docBackoff)
-						s.docCheckDue = m.now().Add(docCheckInterval)
+						s.docRetryAfter = now.Add(s.docBackoff)
+						s.docCheckDue = now.Add(docCheckInterval)
 						continue
 					}
 					startMint(mintDoc, custody.AudienceSealingKey, binding, documentBytes, contentKey)
@@ -505,12 +521,12 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			addWake(s.docCheckDue)
 		}
 
-		if m.published.Load() != nil && !s.docIssuedAt.IsZero() {
-			addWake(s.docIssuedAt.Add(docTokenWithdrawAge))
+		if m.published.Load() != nil && !s.docWithdrawAt.IsZero() {
+			addWake(s.docWithdrawAt)
 		}
 		addWake(m.nextEpochDeadline(now))
 
-		delay := nextWake.Sub(m.now())
+		delay := nextWake.Sub(now)
 		if delay <= 0 {
 			continue
 		}
