@@ -1019,6 +1019,12 @@ serves a document only together with the token minted for those exact
 bytes, so a key is never advertised before it is attested. Until then, and
 while it holds no epoch, the route answers 503.
 
+A build for a plane without custody (every plane but GCP, for now) has the
+route as well while the switch is `dark`. Such a build never has a manager
+and so never an answer: it answers that 503 always, as its batch routes
+answer that batches are unavailable there. Of the custody packages it links
+only what that answer needs; a test pins the exact set.
+
 **What a client checks:**
 
 1. The token: signature, issuer, the sealing-key audience, the time window,
