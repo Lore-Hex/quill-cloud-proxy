@@ -1025,8 +1025,9 @@ Same endpoint, `POST /api/beta/batches`, with a `sealed` block before
 - The reply carries the epoch's signature over the batch id and the header
   hash, so the client knows a key holder accepted it.
 - Each answer is sealed to the customer's result key with its own
-  encapsulation, and signed by the epoch's signing key. The enclave keeps
-  nothing that opens a finished answer.
+  encapsulation, and signed by the epoch's signing key. The signature
+  binds the batch id, the item's index, the declared count and the sealed
+  answer. The enclave keeps nothing that opens a finished answer.
 - A sealed job never takes the provider-native path, and client-supplied
   labels are not forwarded to the control plane for its items.
 - The deadline becomes a per-job value, checked at create for both kinds
@@ -1050,9 +1051,11 @@ Same endpoint, `POST /api/beta/batches`, with a `sealed` block before
   enclave recomputes the id, compares it with the id asked for, and
   compares the header's owner with the hash of the caller's API key.
   Nobody else can be made the owner of that id, and nothing more has to be
-  stored in the clear for it. The client checks each answer's signature,
-  index and count itself, as it does in any case. What needs the epoch is
-  the job's state while it runs.
+  stored in the clear for it. The client verifies each answer's signature
+  and checks the batch id, the index and the count against its saved
+  create, as it does in any case, so an answer of another batch cannot be
+  passed off as this one's. What needs the epoch is the job's state while
+  it runs.
 - An unsealed create stays accepted beside the sealed one. It is validated
   as today and stored under the held key; its answers are stored under the
   held key and are not sealed to the customer.
