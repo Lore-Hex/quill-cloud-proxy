@@ -741,6 +741,9 @@ func serveOne(
 			break
 		}
 	}
+	if statsConn.drainCatalogOnClose {
+		drainCatalogClose(statsConn.Conn, 30*time.Second)
+	}
 }
 
 func armRequestReadDeadline(conn *requestDeadlineConn, reader *bufio.Reader, requestCount int, config keepAliveConfig) {
