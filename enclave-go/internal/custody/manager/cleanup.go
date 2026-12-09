@@ -35,13 +35,15 @@ type cleanupLoopState struct {
 	lastRan cleanupKind
 }
 
+const cleanupPrefixCount = 3
+
 type cleanupPrefix struct {
 	prefix  string
 	maxSize int64
 }
 
-func cleanupPrefixes() [3]cleanupPrefix {
-	return [3]cleanupPrefix{
+func cleanupPrefixes() [cleanupPrefixCount]cleanupPrefix {
+	return [cleanupPrefixCount]cleanupPrefix{
 		{prefix: prefixRequests, maxSize: maxRequestObjectBytes},
 		{prefix: prefixResponses, maxSize: maxResponseObjectBytes},
 		{prefix: prefixLocks, maxSize: maxLockObjectBytes},
@@ -150,10 +152,9 @@ func (m *Manager) nextDeleteSlotAt(now time.Time) time.Time {
 }
 
 func (s *cleanupLoopState) startAgePass() {
-	prefixes := cleanupPrefixes()
 	s.agePass = agePassState{
 		active:      true,
-		startPrefix: s.tick % len(prefixes),
+		startPrefix: s.tick % cleanupPrefixCount,
 	}
 	s.tick++
 }
@@ -177,11 +178,10 @@ func (s *cleanupLoopState) currentAgeTarget() cleanupPrefix {
 }
 
 func (s *cleanupLoopState) advanceAgePrefix() {
-	prefixes := cleanupPrefixes()
 	s.agePass.prefixOffset++
 	s.agePass.listed = false
 	s.agePass.pending = nil
-	if s.agePass.prefixOffset >= len(prefixes) {
+	if s.agePass.prefixOffset >= cleanupPrefixCount {
 		s.agePass = agePassState{}
 	}
 }

@@ -550,7 +550,7 @@ func (m *Manager) randInt64(n int64) int64 {
 		}
 		v := binary.BigEndian.Uint64(buf[:])
 		if v < limit {
-			return int64(v % un)
+			return int64(v % un) //nolint:gosec // v % un is strictly less than un = uint64(n) <= math.MaxInt64.
 		}
 	}
 }
