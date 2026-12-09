@@ -19,12 +19,20 @@ import (
 const (
 	// heldMarkEvery: a pass begins this long after the last one began.
 	heldMarkEvery = 5 * time.Minute
-	// heldMarkWriteLimit bounds one mark write, its second try included.
+	// heldMarkWriteLimit bounds the writes of a pass twice over: the marks
+	// of all epochs together, each with its second try, and then, anew, the
+	// clock mark. A store that returns when its context ends therefore has
+	// a pass's writes over a minute and a half after the pass began,
+	// however many epochs the keyring holds and however slow each write is.
+	// That leaves the look two and a half of its four minutes, and the pass
+	// is over before the next one is due.
 	heldMarkWriteLimit = 45 * time.Second
-	// heldMarkWritesAtOnce: this many epochs' marks are written at the same
-	// time, so that the time a pass's writes take does not grow with the
-	// number of epochs the keyring holds (it can hold 256).
-	heldMarkWritesAtOnce = 16
+	// heldMarkWritesAtOnce: the marks of this many epochs are written at the
+	// same time. It is the most epochs a keyring holds (step 1's limit), so
+	// no epoch's mark waits for another's. If a keyring ever held more, the
+	// marks beyond that many would wait for a free place inside the same
+	// limit, and one that found none would not be written in that pass.
+	heldMarkWritesAtOnce = 256
 	// heldMarkLookLimit: the look at the others' marks is over this long
 	// after its pass began, finished or not, so that the next pass's writes
 	// begin on time whatever a listing or a removal does.
@@ -114,18 +122,22 @@ func (m *heldMarks) pass(ctx context.Context, lookUntil time.Time) {
 	m.look(lookCtx, held, storeNow)
 }
 
-// writeAll writes the mark of every epoch the keyring holds, up to 16 at a
-// time and each on its own, and then the clock mark. Each acknowledged
-// epoch mark gives the instance a permission for that epoch which lasts 30
-// minutes from the moment that write was sent. A write that is not
-// acknowledged gives nothing, and takes nothing from another epoch. It
-// returns the epochs it wrote for and, when the clock mark was
+// writeAll writes the mark of every epoch the keyring holds, all of them
+// side by side and each on its own, and then the clock mark. The epoch
+// marks have one limit together and the clock mark has the same limit anew,
+// so the writes of a pass are over within twice heldMarkWriteLimit. Each
+// acknowledged epoch mark gives the instance a permission for that epoch
+// which lasts 30 minutes from the moment that write was sent. A write that
+// is not acknowledged gives nothing, and takes nothing from another epoch.
+// It returns the epochs it wrote for and, when the clock mark was
 // acknowledged, the store's time of that write.
 func (m *heldMarks) writeAll(ctx context.Context) ([]HeldEpoch, time.Time, bool) {
 	held := m.keyring.Held()
 	holding := make(map[format3.EpochID]bool, len(held))
 	var writes sync.WaitGroup
 	slots := make(chan struct{}, heldMarkWritesAtOnce)
+	// One limit for the marks of all epochs together.
+	epochsCtx, cancelEpochs := context.WithTimeout(ctx, heldMarkWriteLimit)
 	for _, epoch := range held {
 		holding[epoch.ID] = true
 		slots <- struct{}{}
@@ -133,7 +145,7 @@ func (m *heldMarks) writeAll(ctx context.Context) ([]HeldEpoch, time.Time, bool)
 		go func(epoch format3.EpochID) {
 			defer writes.Done()
 			defer func() { <-slots }()
-			if _, sent, err := m.writeMark(ctx, holderMarkName(epoch, m.workerID)); err == nil {
+			if _, sent, err := m.writeMark(epochsCtx, holderMarkName(epoch, m.workerID)); err == nil {
 				m.permissions.acknowledged(epoch, sent)
 			} else {
 				m.logf("batch.custody_mark_failed epoch=%s", epoch)
@@ -141,6 +153,7 @@ func (m *heldMarks) writeAll(ctx context.Context) ([]HeldEpoch, time.Time, bool)
 		}(epoch.ID)
 	}
 	writes.Wait()
+	cancelEpochs()
 	m.permissions.forget(holding)
 	m.mu.Lock()
 	for epoch := range m.others {
@@ -239,8 +252,9 @@ func (m *heldMarks) look(ctx context.Context, held []HeldEpoch, storeNow time.Ti
 }
 
 // listMarks reads one prefix of marks to its end: at most 20 pages of 1000
-// names, in at most two minutes. It reports false when the listing fails or
-// does not end within that.
+// names, in at most two minutes and within the time its caller gives it. It
+// reports false when the listing fails or does not end within that; a page
+// that arrives after the time is over is a listing that did not end.
 func (m *heldMarks) listMarks(ctx context.Context, prefix string) ([]TimedObject, bool) {
 	ctx, cancel := context.WithTimeout(ctx, heldMarkListLimit)
 	defer cancel()
@@ -248,7 +262,10 @@ func (m *heldMarks) listMarks(ctx context.Context, prefix string) ([]TimedObject
 	token := ""
 	for page := 0; page < heldMarkListPages; page++ {
 		entries, next, err := m.store.ListTimed(ctx, prefix, heldMarkListPageSize, token)
-		if err != nil {
+		if err != nil || ctx.Err() != nil {
+			// A page that comes back when the listing's time is over counts
+			// for nothing, also when the store returned it without an
+			// error: what it held was waiting somewhere on the way.
 			return nil, false
 		}
 		all = append(all, entries...)

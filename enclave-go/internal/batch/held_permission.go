@@ -23,6 +23,11 @@ const heldPermissionFor = 30 * time.Minute
 // has to know it.
 type HeldEpoch struct {
 	ID format3.EpochID
+	// CreatedAt is the epoch's created_at, in Unix seconds. Step 1 orders
+	// epochs by it and then by id, and whoever has to take the newest
+	// usable epoch goes by the same two: the order cannot be told from the
+	// deadlines, and Held promises none.
+	CreatedAt int64
 	// SealNotAfter and OpenNotAfter are the epoch's two deadlines, in Unix
 	// seconds.
 	SealNotAfter int64
@@ -57,7 +62,7 @@ var ErrHeldEpochNotHeld = errors.New("batch: the held keyring does not hold the 
 //     returns belongs to the caller alone.
 type HeldKeyring interface {
 	// Held returns the epochs the keyring holds that have not reached their
-	// open_not_after.
+	// open_not_after, in no order that a caller may rely on.
 	Held() []HeldEpoch
 	// Has reports whether the keyring holds the epoch and the epoch has not
 	// reached its open_not_after.

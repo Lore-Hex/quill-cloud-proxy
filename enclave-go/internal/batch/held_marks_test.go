@@ -947,7 +947,7 @@ func TestMarksOfManyEpochsAreWrittenSideBySide(t *testing.T) {
 	var epochs []format3.EpochID
 	for i := 0; i < 3*heldMarkWritesAtOnce; i++ {
 		epoch := heldTestEpoch
-		epoch[15] = byte(i)
+		epoch[14], epoch[15] = byte(i>>8), byte(i)
 		epochs = append(epochs, epoch)
 	}
 
