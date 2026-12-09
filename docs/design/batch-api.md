@@ -637,7 +637,7 @@ Under the lease:
      counted, and one that returned no error is read as before. Three
      adapters reach their provider other than through a connection on the
      invocation's context, and mark the invocation themselves: Tinfoil, when
-     building its attested client (once, on a context of its own) fails, on
+     building its attested client (lazily, on a context of its own) fails, on
      the managed and the BYOK route; Maple, just before it calls
      `maple.Start`, whose helper process reaches Maple over its own
      connection (`maple.Start`'s own local checks, such as size, capacity and

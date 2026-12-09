@@ -195,7 +195,13 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 		secondID <- currentGoroutineID()
 		second <- invoke(ctx)
 	}()
-	waitForSingleflightWaiter(t, <-secondID)
+	var id string
+	select {
+	case id = <-secondID:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second invocation never started")
+	}
+	waitForSingleflightWaiter(t, id)
 	releaseFetch()
 	if err := within("the first invocation", first); err == nil {
 		t.Fatal("control: the shared fetch must fail")

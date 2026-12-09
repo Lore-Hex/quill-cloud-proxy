@@ -1937,11 +1937,13 @@ func isAuctionProviderAccountFailure(outcome trustedrouter.AuctionGrantOutcome) 
 
 // isAuctionClientErrorStatus reports whether a status says the request
 // itself is invalid, from the gateway or from a provider.
-// AuctionRequestRefusalStatus reports whether status is one the worker reads
-// as a refusal of the request's own content when a counted invocation of the
-// provider's adapter answers with it: the item's final result, with nothing
-// reported against the provider. The gateway's attempt classifier uses it to
-// keep counting an adapter's own refusals of the request.
+// AuctionRequestRefusalStatus reports whether status is one of the client
+// error statuses (400, 413, 415, 422) that the worker's settle steps treat as
+// a provider's refusal of the request's content. It goes by the status alone;
+// what becomes of an item that carries one is decided by those steps (an
+// interruption or a provider-funding classification comes first). The
+// gateway's attempt classifier uses it to keep counting adapters' own
+// refusals with these statuses, as it did before connections were watched.
 func AuctionRequestRefusalStatus(status int) bool { return isAuctionClientErrorStatus(status) }
 
 func isAuctionClientErrorStatus(status int) bool {
