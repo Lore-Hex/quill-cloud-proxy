@@ -5,7 +5,9 @@ import (
 	"crypto/hpke"
 	"encoding/base64"
 	"errors"
+	"io"
 	"testing"
+	"time"
 )
 
 func allZero(b []byte) bool {
@@ -225,6 +227,177 @@ func TestDecodeBundleClearsSeedsOnSuccessAndRefusal(t *testing.T) {
 		}
 		if !allZero(buf1[:base64.StdEncoding.DecodedLen(len(partial))]) {
 			t.Fatalf("second epoch partial base64 decode buffer was not cleared")
+		}
+	})
+}
+
+// captureRand retains the exact destination slice passed to each Read call.
+// Because newSeed passes box.material[:] directly to io.ReadFull, the 32-byte
+// slice recorded for a Create call aliases the seedBox's backing array.
+type captureRand struct {
+	t      *testing.T
+	source io.Reader
+	reads  [][]byte
+}
+
+func (r *captureRand) Read(p []byte) (int, error) {
+	n, err := r.source.Read(p)
+	if err == nil && n == len(p) && allZero(p) {
+		r.t.Fatalf("randomness source produced all-zero bytes")
+	}
+	r.reads = append(r.reads, p)
+	return n, err
+}
+
+func (r *captureRand) lastSeedSlice() []byte {
+	r.t.Helper()
+	if len(r.reads) < 2 {
+		r.t.Fatalf("expected at least 2 reads (id and seed), got %d", len(r.reads))
+	}
+	idBuf := r.reads[len(r.reads)-2]
+	seedBuf := r.reads[len(r.reads)-1]
+	if len(idBuf) != idSize || len(seedBuf) != seedSize {
+		r.t.Fatalf("unexpected read sizes %d and %d, want %d and %d", len(idBuf), len(seedBuf), idSize, seedSize)
+	}
+	return seedBuf
+}
+
+func TestRefusedCreateDestroysDrawnSeed(t *testing.T) {
+	t.Run("positive control: kept seed is non-zero until swept", func(t *testing.T) {
+		fleet, a := soloInstance(t)
+		captured := &captureRand{t: t, source: newTestRand("create-seed-control")}
+		a.keyring.rand = captured
+
+		rec, err := a.keyring.Create()
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		seedBuf := captured.lastSeedSlice()
+		if allZero(seedBuf) {
+			t.Fatalf("captured seed slice was unexpectedly zero for a kept epoch")
+		}
+		fleet.clock.Set(rec.OpenNotAfter)
+		a.keyring.Sweep()
+		if !allZero(seedBuf) {
+			t.Fatalf("captured seed slice did not alias the epoch's seedBox")
+		}
+	})
+
+	t.Run("no accepted list", func(t *testing.T) {
+		fleet := newTestFleet(t)
+		a := fleet.start("a", testDigest("a"), "us-central1-a")
+		captured := &captureRand{t: t, source: newTestRand("refused-no-list")}
+		a.keyring.rand = captured
+
+		if _, err := a.keyring.Create(); RefusalReason(err) != ReasonNoAcceptedList {
+			t.Fatalf("Create err = %v, want no_accepted_list", err)
+		}
+		if !allZero(captured.lastSeedSlice()) {
+			t.Fatalf("seed drawn by Create was not destroyed on no_accepted_list")
+		}
+	})
+
+	t.Run("expired list", func(t *testing.T) {
+		fleet, a := soloInstance(t)
+		fleet.clock.Set(a.lists.latest().ExpiresAt())
+		captured := &captureRand{t: t, source: newTestRand("refused-expired-list")}
+		a.keyring.rand = captured
+
+		if _, err := a.keyring.Create(); RefusalReason(err) != ReasonListExpired {
+			t.Fatalf("Create err = %v, want list_expired", err)
+		}
+		if !allZero(captured.lastSeedSlice()) {
+			t.Fatalf("seed drawn by Create was not destroyed on list_expired")
+		}
+	})
+
+	t.Run("self not listed", func(t *testing.T) {
+		fleet, a := soloInstance(t)
+		l2Doc, l2Bundle := fleet.publishAt(testStart+1, testDigest("other"))
+		a.mustAccept(l2Doc, l2Bundle)
+		captured := &captureRand{t: t, source: newTestRand("refused-self-not-listed")}
+		a.keyring.rand = captured
+
+		if _, err := a.keyring.Create(); RefusalReason(err) != ReasonSelfNotListed {
+			t.Fatalf("Create err = %v, want self_not_listed", err)
+		}
+		if !allZero(captured.lastSeedSlice()) {
+			t.Fatalf("seed drawn by Create was not destroyed on self_not_listed")
+		}
+	})
+
+	t.Run("draining", func(t *testing.T) {
+		_, a := soloInstance(t)
+		a.keyring.SetDraining(true)
+		captured := &captureRand{t: t, source: newTestRand("refused-draining")}
+		a.keyring.rand = captured
+
+		if _, err := a.keyring.Create(); RefusalReason(err) != ReasonDraining {
+			t.Fatalf("Create err = %v, want draining", err)
+		}
+		if !allZero(captured.lastSeedSlice()) {
+			t.Fatalf("seed drawn by Create was not destroyed on draining")
+		}
+	})
+
+	t.Run("capacity", func(t *testing.T) {
+		_, a := soloInstance(t)
+		for range maxEpochs {
+			a.mustCreate()
+		}
+		captured := &captureRand{t: t, source: newTestRand("refused-capacity")}
+		a.keyring.rand = captured
+
+		if _, err := a.keyring.Create(); RefusalReason(err) != ReasonCapacity {
+			t.Fatalf("Create err = %v, want capacity", err)
+		}
+		if !allZero(captured.lastSeedSlice()) {
+			t.Fatalf("seed drawn by Create was not destroyed on capacity")
+		}
+	})
+
+	t.Run("invalid record", func(t *testing.T) {
+		clock := &fakeClock{t: time.Unix(0, 0)}
+		signer := newTestSigner()
+		lists, err := NewListState(testDigest("a"), signer, clock.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		document := listDocument(1, 1000, testDigest("a"))
+		if adopted, err := lists.Offer(t.Context(), document, signer.sign(gcpWorkflow, document, 1)); !adopted || err != nil {
+			t.Fatalf("setup: adopted=%v err=%v", adopted, err)
+		}
+		captured := &captureRand{t: t, source: newTestRand("refused-invalid-record")}
+		keyring, err := NewKeyring(KeyringOptions{Now: clock.Now, Rand: captured, SelfDigest: testDigest("a"), Lists: lists})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := keyring.Create(); err == nil {
+			t.Fatalf("Create succeeded with created_at=0")
+		}
+		if !allZero(captured.lastSeedSlice()) {
+			t.Fatalf("seed drawn by Create was not destroyed on invalid record")
+		}
+	})
+
+	t.Run("epoch id already in use", func(t *testing.T) {
+		_, a := soloInstance(t)
+		captured := &captureRand{t: t, source: repeatingRand{}}
+		a.keyring.rand = captured
+
+		if _, err := a.keyring.Create(); err != nil {
+			t.Fatalf("first Create: %v", err)
+		}
+		firstSeed := captured.lastSeedSlice()
+		if _, err := a.keyring.Create(); err == nil {
+			t.Fatalf("second Create with duplicate id succeeded")
+		}
+		secondSeed := captured.lastSeedSlice()
+		if !allZero(secondSeed) {
+			t.Fatalf("seed drawn by Create was not destroyed when epoch id was taken")
+		}
+		if allZero(firstSeed) {
+			t.Fatalf("existing epoch's seed was cleared by a colliding Create")
 		}
 	})
 }

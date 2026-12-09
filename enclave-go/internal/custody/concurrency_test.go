@@ -1,10 +1,15 @@
 package custody
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/hpke"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -361,25 +366,13 @@ func TestAcceptDoesNotImportFromSenderDroppedBeforeCommit(t *testing.T) {
 //  1. Create first: epoch is made with GenesisListIssuedAt == L1, then Offer
 //     adopts L2 (which drops self).
 //  2. Offer first: L2 is adopted, then Create is refused with self_not_listed.
-//
-// Pausing Create while drawing randomness also detects a Create that reads
-// the accepted list outside the custody lock.
 func TestInterleaveOfferAndCreate(t *testing.T) {
 	t.Run("Create paused while Offer drops self", func(t *testing.T) {
 		fleet, a := soloInstance(t)
 		l1IssuedAt := a.lists.latest().IssuedAt()
 
-		entered, resume := make(chan struct{}), make(chan struct{})
-		var once atomic.Bool
-		a.keyring.rand = &onReadRand{
-			source: newTestRand("create-offer"),
-			before: func() {
-				if once.CompareAndSwap(false, true) {
-					close(entered)
-					<-resume
-				}
-			},
-		}
+		fn, entered, resume := pauseOnce(fleet.clock, func(n int) bool { return n == 1 })
+		a.keyring.now = a.lists.clock.over(fn)
 
 		type createRes struct {
 			rec EpochRecord
@@ -413,7 +406,7 @@ func TestInterleaveOfferAndCreate(t *testing.T) {
 			offerErr = <-offerDone
 		}
 		if finishedDuringPause {
-			t.Fatalf("Offer completed while Create was running: Create did not hold the custody lock across list check and epoch creation")
+			t.Fatalf("Offer completed while Create held the custody lock: Create did not serialize list check and epoch insertion")
 		}
 		if offerErr != nil {
 			t.Fatalf("Offer: %v", offerErr)
@@ -1319,6 +1312,315 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 				t.Fatalf("node b (dropped in L3) holds epoch %s created under list %d",
 					ep.Record.EpochID, ep.Record.GenesisListIssuedAt)
 			}
+		}
+	}
+}
+
+// TestCreateAndWrapDEKFinishWhenRandReadsAcceptedList checks that a
+// randomness source may call Lists.Accepted() before answering while WrapDEK
+// and Create run at the same time: both must finish. If Create read
+// randomness while holding the custody lock, WrapDEK would block on the
+// custody lock inside rand.Read while Create waited for randMu under the
+// custody lock.
+func TestCreateAndWrapDEKFinishWhenRandReadsAcceptedList(t *testing.T) {
+	_, a := soloInstance(t)
+	record := a.mustCreate()
+
+	entered, consult := make(chan struct{}), make(chan struct{})
+	var readOnce atomic.Bool
+	a.keyring.rand = &onReadRand{
+		source: newTestRand("create-wrap-rand-callback"),
+		before: func() {
+			if readOnce.CompareAndSwap(false, true) {
+				close(entered)
+				<-consult
+				_, _, _ = a.lists.Accepted()
+			}
+		},
+	}
+
+	createClock := make(chan struct{})
+	var clockOnce atomic.Bool
+	a.keyring.now = a.lists.clock.over(func() time.Time {
+		if clockOnce.CompareAndSwap(false, true) {
+			close(createClock)
+		}
+		return time.Unix(testStart, 0)
+	})
+
+	wrapDone := make(chan error, 1)
+	go func() {
+		_, err := a.keyring.WrapDEK(record.EpochID, bytes.Repeat([]byte{1}, dekSize), nil)
+		wrapDone <- err
+	}()
+	<-entered
+
+	createDone := make(chan error, 1)
+	go func() {
+		_, err := a.keyring.Create()
+		createDone <- err
+	}()
+
+	// If Create held the custody lock across the random draw, createClock
+	// would close immediately while WrapDEK still holds randMu, lining up the
+	// lock cycle. With randomness drawn before the custody lock, Create waits
+	// for randMu first so createClock does not close until consult does.
+	select {
+	case <-createClock:
+	case <-time.After(pauseWindow):
+	}
+	close(consult)
+
+	deadline := time.After(2 * time.Second)
+	for range 2 {
+		select {
+		case err := <-createDone:
+			createDone = nil
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+		case err := <-wrapDone:
+			wrapDone = nil
+			if err != nil {
+				t.Fatalf("WrapDEK: %v", err)
+			}
+		case <-deadline:
+			stack := make([]byte, 1<<18)
+			n := runtime.Stack(stack, true)
+			t.Fatalf("Create and WrapDEK did not finish (lock cycle between custody lock and randMu)\n%s", stack[:n])
+		}
+	}
+}
+
+// unlockedCustodyRand verifies on every read that the instance's custody
+// lock is not held.
+type unlockedCustodyRand struct {
+	t      *testing.T
+	name   string
+	lists  *ListState
+	source io.Reader
+	reads  atomic.Int64
+}
+
+func (r *unlockedCustodyRand) Read(p []byte) (int, error) {
+	if !r.lists.mu.TryLock() {
+		r.t.Errorf("%s: randomness source was read while the custody lock was held", r.name)
+	} else {
+		r.lists.mu.Unlock()
+	}
+	r.reads.Add(1)
+	return r.source.Read(p)
+}
+
+// TestRandNeverReadUnderCustodyLock wires a checking randomness source into
+// every instance of a several-instance run covering Offer, Create,
+// BuildRequest, Answer, Accept, BuildDocument, WrapDEK and NewRecipient, and
+// fails if any path reads randomness while holding the custody lock.
+func TestRandNeverReadUnderCustodyLock(t *testing.T) {
+	fleet := newTestFleet(t)
+
+	type checkedNode struct {
+		name     string
+		digest   string
+		zone     string
+		lists    *ListState
+		identity *Identity
+		keyring  *Keyring
+		handoff  *Handoff
+		rand     *unlockedCustodyRand
+		refresh  func()
+	}
+	startChecked := func(name, digest, zone string) *checkedNode {
+		t.Helper()
+		lists, err := NewListState(digest, fleet.signer, fleet.clock.Now)
+		if err != nil {
+			t.Fatalf("%s NewListState: %v", name, err)
+		}
+		rnd := &unlockedCustodyRand{
+			t:      t,
+			name:   name,
+			lists:  lists,
+			source: newTestRand("unlocked-custody-" + name),
+		}
+		id, err := NewIdentity(rnd)
+		if err != nil {
+			t.Fatalf("%s NewIdentity: %v", name, err)
+		}
+		kr, err := NewKeyring(KeyringOptions{
+			Now: fleet.clock.Now, Rand: rnd, SelfDigest: digest, SelfZone: zone, Lists: lists,
+		})
+		if err != nil {
+			t.Fatalf("%s NewKeyring: %v", name, err)
+		}
+		node := &checkedNode{name: name, digest: digest, zone: zone, lists: lists, identity: id, keyring: kr, rand: rnd}
+		ho, err := NewHandoff(HandoffOptions{
+			Identity: id,
+			Keyring:  kr,
+			Lists:    lists,
+			Tokens:   fleet.launcher,
+			Now:      fleet.clock.Now,
+			Rand:     rnd,
+			RefreshList: func(context.Context) {
+				if node.refresh != nil {
+					node.refresh()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s NewHandoff: %v", name, err)
+		}
+		node.handoff = ho
+		return node
+	}
+	tokenOf := func(n *checkedNode) []byte {
+		return fleet.launcher.mint(AudiencePeer, n.digest, n.zone, "vm-"+n.name, n.identity.Binding())
+	}
+
+	a := startChecked("a", testDigest("nr-a"), "us-central1-a")
+	b := startChecked("b", testDigest("nr-b"), "europe-west4-b")
+	c := startChecked("c", testDigest("nr-c"), "asia-northeast1-c")
+	nodes := []*checkedNode{a, b, c}
+
+	// Refused Create before any list is accepted.
+	if _, err := a.keyring.Create(); RefusalReason(err) != ReasonNoAcceptedList {
+		t.Fatalf("Create without list: err=%v, want no_accepted_list", err)
+	}
+
+	// L1 names A and B; L2 adds C.
+	l1Doc, l1Bundle := fleet.publish(a.digest, b.digest)
+	l2Doc, l2Bundle := fleet.publishAt(testStart+1, a.digest, b.digest, c.digest)
+	for _, n := range []*checkedNode{a, b} {
+		if adopted, err := n.lists.Offer(t.Context(), l1Doc, l1Bundle); err != nil || !adopted {
+			t.Fatalf("%s Offer L1: adopted=%v err=%v", n.name, adopted, err)
+		}
+	}
+	if adopted, err := c.lists.Offer(t.Context(), l2Doc, l2Bundle); err != nil || !adopted {
+		t.Fatalf("c Offer L2: adopted=%v err=%v", adopted, err)
+	}
+
+	// Create on A and B.
+	eA, err := a.keyring.Create()
+	if err != nil {
+		t.Fatalf("a Create: %v", err)
+	}
+	if _, err := b.keyring.Create(); err != nil {
+		t.Fatalf("b Create: %v", err)
+	}
+
+	// BuildRequest, Answer and Accept between A and B.
+	reqB, _, err := b.handoff.BuildRequest(tokenOf(b))
+	if err != nil {
+		t.Fatalf("b BuildRequest: %v", err)
+	}
+	respAB, _, err := a.handoff.Answer(t.Context(), reqB, tokenOf(a))
+	if err != nil {
+		t.Fatalf("a Answer b: %v", err)
+	}
+	if _, err := b.handoff.Accept(t.Context(), respAB); err != nil {
+		t.Fatalf("b Accept from a: %v", err)
+	}
+
+	// BuildRequest from C triggers A's RefreshList (adopting L2), Answer,
+	// and Accept on C (which imports A's epoch).
+	a.refresh = func() {
+		_, _ = a.lists.Offer(t.Context(), l2Doc, l2Bundle)
+	}
+	reqC, _, err := c.handoff.BuildRequest(tokenOf(c))
+	if err != nil {
+		t.Fatalf("c BuildRequest: %v", err)
+	}
+	respAC, _, err := a.handoff.Answer(t.Context(), reqC, tokenOf(a))
+	if err != nil {
+		t.Fatalf("a Answer c: %v", err)
+	}
+	if _, err := c.handoff.Accept(t.Context(), respAC); err != nil {
+		t.Fatalf("c Accept from a: %v", err)
+	}
+
+	// Exchange back from B to A so every node holds both epochs and learns
+	// about the other regions.
+	reqA, _, err := a.handoff.BuildRequest(tokenOf(a))
+	if err != nil {
+		t.Fatalf("a BuildRequest: %v", err)
+	}
+	respBA, _, err := b.handoff.Answer(t.Context(), reqA, tokenOf(b))
+	if err != nil {
+		t.Fatalf("b Answer a: %v", err)
+	}
+	if _, err := a.handoff.Accept(t.Context(), respBA); err != nil {
+		t.Fatalf("a Accept from b: %v", err)
+	}
+
+	// Advance clock so epochs can advertise, then BuildDocument, WrapDEK,
+	// UnwrapDEK, NewRecipient and Recipient.Open on every instance.
+	fleet.clock.Advance(30 * minute)
+	dek := bytes.Repeat([]byte{0x42}, dekSize)
+	aad := []byte("checked-aad")
+	info := []byte("checked-info")
+	secret := []byte("sealed payload")
+	for _, n := range nodes {
+		if _, err := BuildDocument(n.keyring, n.lists); err != nil {
+			t.Fatalf("%s BuildDocument: %v", n.name, err)
+		}
+		wrapped, err := n.keyring.WrapDEK(eA.EpochID, dek, aad)
+		if err != nil {
+			t.Fatalf("%s WrapDEK: %v", n.name, err)
+		}
+		openedDEK, err := n.keyring.UnwrapDEK(eA.EpochID, wrapped, aad)
+		if err != nil || !bytes.Equal(openedDEK, dek) {
+			t.Fatalf("%s UnwrapDEK: err=%v", n.name, err)
+		}
+
+		// Exercise NewRecipient and Recipient.Open for both sealing suites.
+		var ep EpochPublic
+		for _, candidate := range n.keyring.Public() {
+			if candidate.Record.EpochID == eA.EpochID {
+				ep = candidate
+				break
+			}
+		}
+		for _, key := range ep.Keys {
+			var kem hpke.KEM
+			switch key.Suite {
+			case SuiteX25519:
+				kem = hpke.DHKEM(ecdh.X25519())
+			case SuiteXWing:
+				kem = hpke.MLKEM768X25519()
+			default:
+				t.Fatalf("unexpected suite %q", key.Suite)
+			}
+			enc, ct := sealTo(t, kem, key.PublicKey, info, aad, secret)
+			rec, gotEpoch, err := n.keyring.NewRecipient(key.KeyID, enc, info)
+			if err != nil || gotEpoch != eA.EpochID {
+				t.Fatalf("%s NewRecipient(%s): epoch=%s err=%v", n.name, key.Suite, gotEpoch, err)
+			}
+			plain, err := rec.Open(aad, ct)
+			if err != nil || !bytes.Equal(plain, secret) {
+				t.Fatalf("%s Recipient.Open(%s): err=%v", n.name, key.Suite, err)
+			}
+		}
+	}
+
+	// Refused Create paths (draining, self_not_listed, list_expired).
+	a.keyring.SetDraining(true)
+	if _, err := a.keyring.Create(); RefusalReason(err) != ReasonDraining {
+		t.Fatalf("a Create while draining: err=%v, want draining", err)
+	}
+	l3Doc, l3Bundle := fleet.publishAt(fleet.clock.Unix()+1, a.digest, b.digest)
+	if adopted, err := c.lists.Offer(t.Context(), l3Doc, l3Bundle); err != nil || !adopted {
+		t.Fatalf("c Offer L3: adopted=%v err=%v", adopted, err)
+	}
+	if _, err := c.keyring.Create(); RefusalReason(err) != ReasonSelfNotListed {
+		t.Fatalf("c Create after drop: err=%v, want self_not_listed", err)
+	}
+	fleet.clock.Advance(15 * day)
+	if _, err := b.keyring.Create(); RefusalReason(err) != ReasonListExpired {
+		t.Fatalf("b Create after expiry: err=%v, want list_expired", err)
+	}
+
+	for _, n := range nodes {
+		if n.rand.reads.Load() == 0 {
+			t.Fatalf("%s: checking randomness source was never read", n.name)
 		}
 	}
 }
