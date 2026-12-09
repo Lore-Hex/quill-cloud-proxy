@@ -1486,7 +1486,10 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 		t.Fatalf("Create without list: err=%v, want no_accepted_list", err)
 	}
 
-	// L1 names A and B; L2 adds C.
+	// L0 names A, B and C; L1 drops C; L2 adds C back.
+	// A and B start on L1 while C starts on L0, so C's request carries an
+	// older list that A cannot adopt and A must call RefreshList to fetch L2.
+	l0Doc, l0Bundle := fleet.publishAt(testStart-1, a.digest, b.digest, c.digest)
 	l1Doc, l1Bundle := fleet.publish(a.digest, b.digest)
 	l2Doc, l2Bundle := fleet.publishAt(testStart+1, a.digest, b.digest, c.digest)
 	for _, n := range []*checkedNode{a, b} {
@@ -1494,8 +1497,8 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 			t.Fatalf("%s Offer L1: adopted=%v err=%v", n.name, adopted, err)
 		}
 	}
-	if adopted, err := c.lists.Offer(t.Context(), l2Doc, l2Bundle); err != nil || !adopted {
-		t.Fatalf("c Offer L2: adopted=%v err=%v", adopted, err)
+	if adopted, err := c.lists.Offer(t.Context(), l0Doc, l0Bundle); err != nil || !adopted {
+		t.Fatalf("c Offer L0: adopted=%v err=%v", adopted, err)
 	}
 
 	// Create on A and B.
@@ -1520,10 +1523,15 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 		t.Fatalf("b Accept from a: %v", err)
 	}
 
-	// BuildRequest from C triggers A's RefreshList (adopting L2), Answer,
-	// and Accept on C (which imports A's epoch).
+	// C's request carries L0 (stale for A, which holds L1 without C), so A
+	// cannot adopt the request's list and must call RefreshList to obtain L2
+	// before answering. C then adopts L2 and imports A's epoch.
+	var aRefreshes atomic.Int64
 	a.refresh = func() {
-		_, _ = a.lists.Offer(t.Context(), l2Doc, l2Bundle)
+		aRefreshes.Add(1)
+		if adopted, err := a.lists.Offer(t.Context(), l2Doc, l2Bundle); err != nil || !adopted {
+			t.Errorf("a refresh Offer L2: adopted=%v err=%v", adopted, err)
+		}
 	}
 	reqC, _, err := c.handoff.BuildRequest(tokenOf(c))
 	if err != nil {
@@ -1532,6 +1540,9 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 	respAC, _, err := a.handoff.Answer(t.Context(), reqC, tokenOf(a))
 	if err != nil {
 		t.Fatalf("a Answer c: %v", err)
+	}
+	if got := aRefreshes.Load(); got != 1 {
+		t.Fatalf("a RefreshList ran %d times, want 1", got)
 	}
 	if _, err := c.handoff.Accept(t.Context(), respAC); err != nil {
 		t.Fatalf("c Accept from a: %v", err)

@@ -2,6 +2,7 @@ package custody
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/hpke"
 	"encoding/base64"
 	"errors"
@@ -398,6 +399,124 @@ func TestRefusedCreateDestroysDrawnSeed(t *testing.T) {
 		}
 		if allZero(firstSeed) {
 			t.Fatalf("existing epoch's seed was cleared by a colliding Create")
+		}
+	})
+}
+
+type partialReadStep struct {
+	fill byte
+	n    int
+	err  error
+}
+
+// scriptedPartialRand replays fixed Read outcomes and retains the exact
+// destination slice passed to each Read call so the caller can check whether
+// partial writes were cleared after a failure.
+type scriptedPartialRand struct {
+	steps []partialReadStep
+	reads [][]byte
+}
+
+func (r *scriptedPartialRand) Read(p []byte) (int, error) {
+	r.reads = append(r.reads, p)
+	idx := len(r.reads) - 1
+	if idx >= len(r.steps) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	step := r.steps[idx]
+	n := min(step.n, len(p))
+	for i := range n {
+		p[i] = step.fill
+	}
+	return n, step.err
+}
+
+func TestPartialSeedReadClearsDestination(t *testing.T) {
+	t.Run("short seed read after id", func(t *testing.T) {
+		_, a := soloInstance(t)
+		source := &scriptedPartialRand{
+			steps: []partialReadStep{
+				{fill: 0x23, n: idSize, err: nil},
+				{fill: 0x71, n: seedSize - 1, err: io.ErrUnexpectedEOF},
+			},
+		}
+		a.keyring.rand = source
+
+		if _, err := a.keyring.Create(); err == nil {
+			t.Fatalf("Create succeeded after a partial seed read")
+		}
+		if len(source.reads) != 2 || len(source.reads[1]) != seedSize {
+			t.Fatalf("unexpected reads: count=%d", len(source.reads))
+		}
+		if len(a.keyring.epochs) != 0 {
+			t.Fatalf("failed Create inserted %d epochs, want 0", len(a.keyring.epochs))
+		}
+		if !allZero(source.reads[1]) {
+			t.Fatalf("partial seed read left non-zero bytes in seed destination")
+		}
+	})
+
+	t.Run("two-chunk partial seed read", func(t *testing.T) {
+		_, a := soloInstance(t)
+		source := &scriptedPartialRand{
+			steps: []partialReadStep{
+				{fill: 0x23, n: idSize, err: nil},
+				{fill: 0x71, n: seedSize / 2, err: nil},
+				{fill: 0x72, n: seedSize/2 - 1, err: io.ErrUnexpectedEOF},
+			},
+		}
+		a.keyring.rand = source
+
+		if _, err := a.keyring.Create(); err == nil {
+			t.Fatalf("Create succeeded after a two-chunk partial seed read")
+		}
+		if len(source.reads) != 3 || len(source.reads[1]) != seedSize {
+			t.Fatalf("unexpected reads: count=%d", len(source.reads))
+		}
+		if len(a.keyring.epochs) != 0 {
+			t.Fatalf("failed Create inserted %d epochs, want 0", len(a.keyring.epochs))
+		}
+		if !allZero(source.reads[1]) {
+			t.Fatalf("two-chunk partial seed read left non-zero bytes in seed destination")
+		}
+	})
+}
+
+func TestPartialIdentityReadClearsBuffer(t *testing.T) {
+	const total = idSize + ed25519.SeedSize + seedSize
+
+	t.Run("single partial read", func(t *testing.T) {
+		source := &scriptedPartialRand{
+			steps: []partialReadStep{
+				{fill: 0x5c, n: total - 1, err: io.ErrUnexpectedEOF},
+			},
+		}
+		if _, err := NewIdentity(source); err == nil {
+			t.Fatalf("NewIdentity succeeded after a partial randomness read")
+		}
+		if len(source.reads) != 1 || len(source.reads[0]) != total {
+			t.Fatalf("unexpected reads: count=%d", len(source.reads))
+		}
+		if !allZero(source.reads[0]) {
+			t.Fatalf("partial identity read left non-zero bytes in draw buffer")
+		}
+	})
+
+	t.Run("two-chunk partial read", func(t *testing.T) {
+		source := &scriptedPartialRand{
+			steps: []partialReadStep{
+				{fill: 0x5c, n: total / 2, err: nil},
+				{fill: 0x5d, n: total/2 - 1, err: io.ErrUnexpectedEOF},
+			},
+		}
+		if _, err := NewIdentity(source); err == nil {
+			t.Fatalf("NewIdentity succeeded after a two-chunk partial randomness read")
+		}
+		if len(source.reads) != 2 || len(source.reads[0]) != total {
+			t.Fatalf("unexpected reads: count=%d", len(source.reads))
+		}
+		if !allZero(source.reads[0]) {
+			t.Fatalf("two-chunk partial identity read left non-zero bytes in draw buffer")
 		}
 	})
 }
