@@ -788,41 +788,42 @@ def _extract_ips_from_addrinfo(infos: Any) -> list[Any]:
 
 
 _NAME_LOOKUP_LOCK = threading.Lock()
-_outstanding_name_lookups = 0
+# Only the worker thread mutates _active_name_lookups (under _NAME_LOOKUP_LOCK):
+# membership in this set is the slot, and at most MAX_OUTSTANDING_NAME_LOOKUPS
+# lookups may be active at once.
+_active_name_lookups: set[_NameLookupState] = set()
 
 
 class _NameLookupState:
     """Shared handoff object between one lookup daemon thread and its caller."""
 
-    __slots__ = ("done", "infos", "error", "slot_released")
+    __slots__ = ("done", "infos", "error", "abandoned")
 
     def __init__(self) -> None:
         self.done = threading.Event()
         self.infos: Any = None
         self.error: BaseException | None = None
-        self.slot_released = False
-
-
-def _outstanding_name_lookup_count() -> int:
-    with _NAME_LOOKUP_LOCK:
-        return _outstanding_name_lookups
-
-
-def _release_name_lookup_slot(state: _NameLookupState) -> None:
-    global _outstanding_name_lookups
-    with _NAME_LOOKUP_LOCK:
-        if not state.slot_released:
-            state.slot_released = True
-            _outstanding_name_lookups -= 1
+        self.abandoned = False
 
 
 def _run_name_lookup(host: str, port: int, state: _NameLookupState) -> None:
     try:
+        with _NAME_LOOKUP_LOCK:
+            if state.abandoned:
+                return
+            if len(_active_name_lookups) >= MAX_OUTSTANDING_NAME_LOOKUPS:
+                state.error = CheckError(
+                    "name_lookup_busy",
+                    "too many name lookups are still running in the background",
+                )
+                return
+            _active_name_lookups.add(state)
         state.infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     except BaseException as exc:
         state.error = exc
     finally:
-        _release_name_lookup_slot(state)
+        with _NAME_LOOKUP_LOCK:
+            _active_name_lookups.discard(state)
         state.done.set()
 
 
@@ -831,27 +832,37 @@ def _resolve_host_with_deadline(
     port: int,
     deadline: float,
 ) -> list[str]:
-    """Resolve host:port in a daemon thread with a bounded wait for the caller.
+    """Resolve host:port in a daemon thread with a bounded result wait.
 
     An IP address literal is returned directly without starting a thread.
     Otherwise one daemon thread calls
     ``socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)`` and the caller
     waits on an event for at most the remaining time until ``deadline``.
 
-    The lookup is bounded for the caller by ``deadline``, raising
-    ``TimeoutError`` if it does not finish in time (or if completion is
-    observed past the deadline). A lookup that was given up may still be
-    running in the background for as long as the system's resolver takes, and
-    its result is dropped when it returns. At most four such lookups exist at
-    a time; while four are outstanding, a new lookup is refused at once with
-    ``CheckError("name_lookup_busy")`` without starting a thread. The worker
-    is a daemon thread and so never keeps the process from ending.
+    What ``deadline`` covers:
+    - bounded wait: waiting on the completion event for the lookup's result;
+    - checked, not interrupted: a result first seen after ``deadline`` is
+      refused with ``TimeoutError``;
+    - not bounded by this tool: starting the thread (the runtime waits without
+      a time limit for the new thread to report that it has started), the final
+      checks of the returned addresses, and scheduler delay before returning.
+
+    A lookup that was given up may still run in the background for as long as
+    the system's resolver takes, and its result is dropped when it returns.
+    At most four lookups run at a time: the caller checks the active set
+    without locking as a shortcut and refuses at once with
+    ``CheckError("name_lookup_busy")`` without starting a thread when four are
+    running, and each worker enforces the limit under the lock (so two callers
+    that both pass the shortcut with three running can briefly have more than
+    four lookup threads exist, while the extra worker reports
+    ``name_lookup_busy`` without running a system lookup). If the runtime
+    cannot start a thread (``RuntimeError``), this function raises ``OSError``.
+    Each worker is a daemon thread and never keeps the process from ending.
 
     Results are validated so every entry parses as an IP address, empty
     results are refused, and at most 16 unique canonical addresses are
     returned.
     """
-    global _outstanding_name_lookups
     if not isinstance(host, str) or not host:
         raise OSError("host must be a non-empty string")
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
@@ -864,38 +875,38 @@ def _resolve_host_with_deadline(
     if literal is not None:
         return [literal]
 
-    state = _NameLookupState()
-    with _NAME_LOOKUP_LOCK:
-        if _outstanding_name_lookups >= MAX_OUTSTANDING_NAME_LOOKUPS:
-            raise CheckError(
-                "name_lookup_busy",
-                "too many name lookups are still running in the background",
-            )
-        thread = threading.Thread(
-            target=_run_name_lookup,
-            args=(host, port, state),
-            name="sealing-key-dns",
-            daemon=True,
+    if len(_active_name_lookups) >= MAX_OUTSTANDING_NAME_LOOKUPS:
+        raise CheckError(
+            "name_lookup_busy",
+            "too many name lookups are still running in the background",
         )
-        _outstanding_name_lookups += 1
-    started = False
-    try:
-        thread.start()
-        started = True
-    finally:
-        if not started and thread.ident is None and not thread.is_alive():
-            _release_name_lookup_slot(state)
 
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("DNS resolution timed out")
-    if not state.done.wait(timeout=remaining):
-        raise TimeoutError("DNS resolution timed out")
+    state = _NameLookupState()
+    thread = threading.Thread(
+        target=_run_name_lookup,
+        args=(host, port, state),
+        name="sealing-key-dns",
+        daemon=True,
+    )
+    try:
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            raise OSError(f"failed to start DNS lookup thread for {host!r}") from exc
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("DNS resolution timed out")
+        if not state.done.wait(timeout=remaining):
+            raise TimeoutError("DNS resolution timed out")
+    finally:
+        state.abandoned = True
+
     if time.monotonic() > deadline:
         raise TimeoutError("DNS resolution timed out")
 
     if state.error is not None:
-        if isinstance(state.error, OSError):
+        if isinstance(state.error, (CheckError, OSError)):
             raise state.error
         if isinstance(state.error, Exception):
             raise OSError(f"DNS resolution failed for {host!r}") from state.error
@@ -908,16 +919,23 @@ def _resolve_host_with_deadline(
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection enforcing one monotonic deadline across a request.
 
-    Bounds every wait and refuses a hostname lookup (in a daemon thread for
-    non-IP hosts; IP literals use AI_NUMERICHOST directly and start no thread),
-    TCP connect, TLS handshake, request send, or response read that completes
-    after the deadline, raising TimeoutError at those checked points. A name
-    lookup that was given up may still run in the background for as long as the
-    system's resolver takes, at most four such lookups exist at a time (further
-    lookups are refused with ``CheckError("name_lookup_busy")``), and because
-    each worker is a daemon thread it never keeps the process from ending.
-    Building results, closing the connection, and scheduling pauses in the last
-    instants before returning are not covered.
+    Bounds the wait for a daemon-thread hostname lookup's result (for non-IP
+    hosts; IP literals use AI_NUMERICHOST directly and start no thread) as well
+    as TCP connect, TLS handshake, request send, and response read waits.
+    Checks (without interrupting) and refuses with ``TimeoutError`` a lookup
+    result first seen after the deadline, checks the deadline again before
+    connecting, and refuses a connect, TLS handshake, send, or read that
+    completes after the deadline. Starting the lookup thread (the runtime waits
+    without a time limit for the new thread to report that it has started), the
+    final checks of the returned addresses, building results, closing the
+    connection, and scheduler delay before returning are not bounded by this
+    tool. A name lookup that was given up may still run in the background for
+    as long as the system's resolver takes; at most four lookups run at a time
+    (further lookups are refused with ``CheckError("name_lookup_busy")``,
+    though concurrent callers can briefly have more than four lookup threads
+    exist while the extra worker reports busy without running a lookup), and
+    because each worker is a daemon thread it never keeps the process from
+    ending.
     """
 
     def __init__(
@@ -1056,17 +1074,24 @@ def _https_get_no_redirects(
 ) -> FetchResponse:
     """HTTPS GET to a googleapis.com URL without following redirects.
 
-    Uses one monotonic deadline to bound every wait and refuse a daemon-thread
-    name lookup (when host is a name), TCP connect, TLS handshake, request
-    send, response head (including non-200 and 3xx statuses), or bounded body
-    read (including EOF) that completes after the deadline, raising
-    TimeoutError at those checked points. A lookup that was given up may still
-    run in the background for as long as the system's resolver takes, at most
-    four such lookups exist at a time (further lookups raise
-    ``CheckError("name_lookup_busy")``), and the daemon thread never keeps the
-    process from ending. Building the return value, closing the response and
-    connection, and the last instants before returning are not covered, and
-    CPU work or OS scheduling pauses cannot be pre-empted mid-call.
+    Uses one monotonic deadline to bound the wait for a daemon-thread name
+    lookup's result (when host is a name) as well as TCP connect, TLS
+    handshake, request send, response head (including non-200 and 3xx
+    statuses), and bounded body read (including EOF) waits. Checks (without
+    interrupting) and refuses with ``TimeoutError`` a lookup result first seen
+    after the deadline, checks the deadline again before connecting, and
+    refuses a connect, TLS handshake, send, response head, or read that
+    completes after the deadline. Starting the lookup thread (the runtime waits
+    without a time limit for the new thread to report that it has started), the
+    final checks of the returned addresses, building the return value, closing
+    the response and connection, and scheduler delay before returning are not
+    bounded by this tool, and CPU work cannot be pre-empted mid-call. A lookup
+    that was given up may still run in the background for as long as the
+    system's resolver takes; at most four lookups run at a time (further
+    lookups raise ``CheckError("name_lookup_busy")``, though concurrent callers
+    can briefly have more than four lookup threads exist while the extra worker
+    reports busy without running a lookup), and the daemon thread never keeps
+    the process from ending.
     """
     host, port, path = _validate_googleapis_url(url)
     effective_deadline = (
@@ -1126,18 +1151,25 @@ class GoogleKeys:
     - both OpenID configuration and jwks_uri are https on googleapis.com
     - redirects refused
     - bounded response sizes and, on the built-in HTTPS transport, one shared
-      monotonic deadline across both fetches that bounds every wait and refuses
-      a daemon-thread name lookup, TCP connect, TLS handshake, request send,
-      response head, or body read (including EOF) that completes after it, at
-      those checked points; a time-out of this transport becomes CheckError
-      with reason ``key_fetch_failed``. A name lookup that was given up may
-      still run in the background for as long as the system's resolver takes,
-      at most four such lookups exist at a time (further lookups raise
-      CheckError with reason ``name_lookup_busy``), and the daemon thread
-      never keeps the process from ending. Building the return value, closing
-      the connection, post-read JSON/JWKS parsing, and the last instants before
-      returning are not covered, and a ``fetcher`` passed in by the caller is
-      outside this deadline.
+      monotonic deadline across both fetches that bounds the wait for a
+      daemon-thread name lookup's result as well as TCP connect, TLS handshake,
+      request send, response head, and body read (including EOF) waits, checks
+      (without interrupting) and refuses a lookup result first seen after the
+      deadline, checks the deadline again before connecting, and refuses a
+      connect, TLS handshake, send, response head, or read that completes after
+      it; a time-out of this transport becomes CheckError with reason
+      ``key_fetch_failed``. Starting the lookup thread (the runtime waits
+      without a time limit for the new thread to report that it has started),
+      the final checks of the returned addresses, building the return value,
+      closing the connection, post-read JSON/JWKS parsing, and scheduler delay
+      before returning are not bounded by this tool, and a ``fetcher`` passed
+      in by the caller is outside this deadline. A name lookup that was given
+      up may still run in the background for as long as the system's resolver
+      takes; at most four lookups run at a time (further lookups raise
+      CheckError with reason ``name_lookup_busy``, though concurrent callers
+      can briefly have more than four lookup threads exist while the extra
+      worker reports busy without running a lookup), and the daemon thread
+      never keeps the process from ending.
     - 1-hour cache lifetime (measured on the monotonic clock)
     - at most one discovery attempt per minute, including after failed attempts
     - RSA keys under 2048 bits refused

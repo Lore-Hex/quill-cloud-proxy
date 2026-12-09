@@ -7,8 +7,10 @@ import ast
 import base64
 import contextlib
 from dataclasses import dataclass
+import dis
 import hashlib
 import http.client
+import inspect
 import io
 import ipaddress
 import json
@@ -16,9 +18,11 @@ import math
 import os
 from pathlib import Path
 import random
+import signal
 import socket
 import ssl
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -3300,23 +3304,29 @@ class HTTPDeadlineTests(unittest.TestCase):
                     url, max_bytes=1024, timeout=1.0, resolver=slow_resolver
                 )
 
-    def _track_resolver_threads(self) -> tuple[list[threading.Thread], Any]:
+    def _track_resolver_threads(
+        self, base: type[threading.Thread] = threading.Thread
+    ) -> tuple[list[threading.Thread], Any]:
+        self.assertEqual(skc._active_name_lookups, set())
         started: list[threading.Thread] = []
-        real_thread = threading.Thread
 
-        class _TrackedThread(real_thread):  # type: ignore[valid-type,misc]
+        class _TrackedThread(base):  # type: ignore[valid-type,misc]
             def start(self) -> None:
                 started.append(self)
                 super().start()
 
         def _cleanup() -> None:
             for t in started:
-                t.join(timeout=5.0)
+                if t.is_alive() or t.ident is not None:
+                    t.join(timeout=5.0)
                 self.assertFalse(t.is_alive(), "resolver thread did not finish")
-            self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+            self.assertEqual(skc._active_name_lookups, set())
 
         self.addCleanup(_cleanup)
         return started, _TrackedThread
+
+    def test_max_outstanding_name_lookups_constant_is_four(self) -> None:
+        self.assertEqual(skc.MAX_OUTSTANDING_NAME_LOOKUPS, 4)
 
     def test_name_lookup_resolves_localhost_in_daemon_thread(self) -> None:
         started, tracked_thread = self._track_resolver_threads()
@@ -3335,7 +3345,7 @@ class HTTPDeadlineTests(unittest.TestCase):
         self.assertTrue(started[0].daemon)
         started[0].join(timeout=2.0)
         self.assertFalse(started[0].is_alive())
-        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+        self.assertEqual(skc._active_name_lookups, set())
 
     def test_name_lookup_blocking_times_out_and_releases_count(self) -> None:
         started, tracked_thread = self._track_resolver_threads()
@@ -3365,74 +3375,804 @@ class HTTPDeadlineTests(unittest.TestCase):
         self.assertTrue(started[0].daemon)
         self.assertTrue(entered.wait(timeout=1.0))
         self.assertTrue(started[0].is_alive())
-        self.assertEqual(skc._outstanding_name_lookup_count(), 1)
+        self.assertEqual(len(skc._active_name_lookups), 1)
 
         release.set()
         started[0].join(timeout=2.0)
         self.assertFalse(started[0].is_alive())
-        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+        self.assertEqual(skc._active_name_lookups, set())
 
     def test_name_lookup_busy_after_four_outstanding_and_recovers_after_release(
         self,
     ) -> None:
-        started, tracked_thread = self._track_resolver_threads()
-        release = threading.Event()
-        self.addCleanup(release.set)
-        entered_lock = threading.Lock()
-        entered_count = [0]
+        self.assertEqual(skc._active_name_lookups, set())
+        real_thread = threading.Thread
+        constructed: list[threading.Thread] = []
+        started: list[threading.Thread] = []
+
+        class _RecordingThread(real_thread):  # type: ignore[valid-type,misc]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                constructed.append(self)
+
+            def start(self) -> None:
+                started.append(self)
+                super().start()
+
+        def _cleanup_threads() -> None:
+            for t in started:
+                if t.is_alive() or t.ident is not None:
+                    t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "resolver thread did not finish")
+            self.assertEqual(skc._active_name_lookups, set())
+
+        self.addCleanup(_cleanup_threads)
+
+        entered_events = [threading.Event() for _ in range(4)]
+        release_events = [threading.Event() for _ in range(4)]
+        for ev in release_events:
+            self.addCleanup(ev.set)
+        worker_by_idx: dict[int, threading.Thread] = {}
+        worker_lock = threading.Lock()
+
+        wait_calls: list[float | None] = []
+        real_state_cls = skc._NameLookupState
+
+        class _RecordingEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                wait_calls.append(timeout)
+                return super().wait(timeout)
+
+        class _RecordingState(real_state_cls):  # type: ignore[valid-type,misc]
+            def __init__(self) -> None:
+                super().__init__()
+                self.done = _RecordingEvent()
 
         def blocking_getaddrinfo(
             host: str, port: int, family: int, socktype: int
         ) -> list[Any]:
-            del host, family, socktype
-            with entered_lock:
-                entered_count[0] += 1
-            release.wait(timeout=5.0)
+            del family, socktype
+            if host.startswith("slow-"):
+                idx = int(host.split("-")[1].split(".")[0])
+                with worker_lock:
+                    worker_by_idx[idx] = threading.current_thread()
+                entered_events[idx].set()
+                release_events[idx].wait(timeout=5.0)
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.20", port))]
 
+        setup_outcomes: list[str] = []
+        setup_lock = threading.Lock()
+
+        def run_setup_caller(idx: int) -> None:
+            try:
+                skc._resolve_host_with_deadline(
+                    f"slow-{idx}.test", 443, time.monotonic() + 0.08
+                )
+                outcome = "returned"
+            except TimeoutError:
+                outcome = "timeout"
+            except BaseException as exc:
+                outcome = f"{type(exc).__name__}:{exc}"
+            with setup_lock:
+                setup_outcomes.append(outcome)
+
         with (
-            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.threading, "Thread", _RecordingThread),
+            patch.object(skc, "_NameLookupState", _RecordingState),
             patch.object(skc.socket, "getaddrinfo", side_effect=blocking_getaddrinfo),
         ):
-            for idx in range(skc.MAX_OUTSTANDING_NAME_LOOKUPS):
-                with self.assertRaises(TimeoutError):
-                    skc._resolve_host_with_deadline(
-                        f"slow-{idx}.test", 443, time.monotonic() + 0.05
-                    )
-            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS)
-            self.assertEqual(
-                skc._outstanding_name_lookup_count(), skc.MAX_OUTSTANDING_NAME_LOOKUPS
-            )
+            setup_callers = [
+                real_thread(target=run_setup_caller, args=(idx,)) for idx in range(4)
+            ]
+            for c in setup_callers:
+                c.start()
+            for ev in entered_events:
+                self.assertTrue(ev.wait(timeout=2.0))
+            for c in setup_callers:
+                c.join(timeout=2.0)
+                self.assertFalse(c.is_alive())
+            self.assertEqual(setup_outcomes, ["timeout", "timeout", "timeout", "timeout"])
+            self.assertEqual(len(constructed), 4)
+            self.assertEqual(len(started), 4)
+            self.assertEqual(len(skc._active_name_lookups), 4)
 
-            # Fifth lookup is refused at once with name_lookup_busy and starts no thread.
+            waits_before = len(wait_calls)
+
+            # Fifth lookup with a 60-second deadline is refused at once with
+            # name_lookup_busy, constructs no thread, and waits on no event.
+            t0 = time.monotonic()
             with self.assertRaises(skc.CheckError) as ctx:
-                skc._resolve_host_with_deadline(
-                    "fifth.test", 443, time.monotonic() + 1.0
-                )
+                skc._resolve_host_with_deadline("fifth.test", 443, t0 + 60.0)
+            elapsed = time.monotonic() - t0
             self.assertEqual(ctx.exception.reason, "name_lookup_busy")
-            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS)
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(len(constructed), 4)
+            self.assertEqual(len(started), 4)
+            self.assertEqual(len(wait_calls), waits_before)
 
             # GoogleKeys propagates name_lookup_busy without turning it into key_fetch_failed.
-            keys = skc.GoogleKeys(timeout=1.0)
+            keys = skc.GoogleKeys(timeout=60.0)
             with self.assertRaises(skc.CheckError) as gk_ctx:
                 keys.get_key("kid-primary", now=NOW)
             self.assertEqual(gk_ctx.exception.reason, "name_lookup_busy")
-            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS)
+            self.assertEqual(len(constructed), 4)
+            self.assertEqual(len(wait_calls), waits_before)
 
-            release.set()
-            for t in started:
-                t.join(timeout=2.0)
-                self.assertFalse(t.is_alive())
-            self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+            # Release one blocked lookup; once its thread ends, the next call is admitted.
+            release_events[0].set()
+            worker_by_idx[0].join(timeout=2.0)
+            self.assertFalse(worker_by_idx[0].is_alive())
+            self.assertEqual(len(skc._active_name_lookups), 3)
 
             got = skc._resolve_host_with_deadline(
                 "recovered.test", 443, time.monotonic() + 2.0
             )
             self.assertEqual(got, ["203.0.113.20"])
-            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS + 1)
+            self.assertEqual(len(constructed), 5)
+            self.assertEqual(len(started), 5)
             started[-1].join(timeout=2.0)
             self.assertFalse(started[-1].is_alive())
-            self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+            self.assertEqual(len(skc._active_name_lookups), 3)
+
+            for ev in release_events[1:]:
+                ev.set()
+            for t in started:
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(skc._active_name_lookups, set())
+
+    def _assert_four_block_and_fifth_busy(self) -> None:
+        entered = [threading.Event() for _ in range(4)]
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started_workers, tracked_thread = self._track_resolver_threads()
+        caller_errors: list[BaseException] = []
+        caller_results: list[list[str]] = []
+        result_lock = threading.Lock()
+
+        def blocking_lookup(
+            host: str, port: int, family: int, socktype: int
+        ) -> list[Any]:
+            del family, socktype
+            idx = int(host.split("-")[1].split(".")[0])
+            entered[idx].set()
+            release.wait(timeout=5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.41", port))]
+
+        def run_caller(idx: int) -> None:
+            try:
+                res = skc._resolve_host_with_deadline(
+                    f"cap-{idx}.test", 443, time.monotonic() + 5.0
+                )
+                with result_lock:
+                    caller_results.append(res)
+            except BaseException as exc:
+                with result_lock:
+                    caller_errors.append(exc)
+
+        real_thread = threading.Thread
+        callers: list[threading.Thread] = []
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", side_effect=blocking_lookup),
+        ):
+            for idx in range(4):
+                c = real_thread(target=run_caller, args=(idx,))
+                callers.append(c)
+                c.start()
+            for ev in entered:
+                self.assertTrue(ev.wait(timeout=2.0))
+            self.assertEqual(len(skc._active_name_lookups), 4)
+            with self.assertRaises(skc.CheckError) as ctx:
+                skc._resolve_host_with_deadline(
+                    "cap-fifth.test", 443, time.monotonic() + 5.0
+                )
+            self.assertEqual(ctx.exception.reason, "name_lookup_busy")
+            release.set()
+            for c in callers:
+                c.join(timeout=2.0)
+                self.assertFalse(c.is_alive())
+            for w in started_workers:
+                if w.is_alive() or w.ident is not None:
+                    w.join(timeout=2.0)
+                self.assertFalse(w.is_alive())
+        self.assertEqual(caller_errors, [])
+        self.assertEqual(len(caller_results), 4)
+        self.assertEqual(skc._active_name_lookups, set())
+
+    def test_name_lookup_interrupt_at_every_caller_line_preserves_capacity(
+        self,
+    ) -> None:
+        target_code = skc._resolve_host_with_deadline.__code__
+        candidate_lines = sorted(
+            {
+                lineno
+                for _, lineno in dis.findlinestarts(target_code)
+                if lineno is not None
+            }
+        )
+        self.assertTrue(candidate_lines)
+        main_thread = threading.current_thread()
+        interrupted_lines = 0
+
+        for line_no in candidate_lines:
+            started, tracked_thread = self._track_resolver_threads()
+            fired = [False]
+
+            def _trace(
+                frame: Any,
+                event: str,
+                arg: Any,
+                *,
+                _line_no: int = line_no,
+                _fired: list[bool] = fired,
+            ) -> Any:
+                del arg
+                if (
+                    not _fired[0]
+                    and threading.current_thread() is main_thread
+                    and frame.f_code is target_code
+                    and event == "line"
+                    and frame.f_lineno == _line_no
+                ):
+                    _fired[0] = True
+                    raise KeyboardInterrupt(f"interrupt at line {_line_no}")
+                return _trace
+
+            old_trace = sys.gettrace()
+            raised_interrupt = False
+            with (
+                patch.object(skc.threading, "Thread", tracked_thread),
+                patch.object(
+                    skc.socket,
+                    "getaddrinfo",
+                    return_value=[
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.40", 443))
+                    ],
+                ),
+            ):
+                sys.settrace(_trace)
+                try:
+                    skc._resolve_host_with_deadline(
+                        "trace.test", 443, time.monotonic() + 2.0
+                    )
+                except KeyboardInterrupt:
+                    raised_interrupt = True
+                finally:
+                    sys.settrace(old_trace)
+
+            for t in started:
+                if t.is_alive() or t.ident is not None:
+                    t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(skc._active_name_lookups, set())
+            if fired[0]:
+                self.assertTrue(raised_interrupt)
+                interrupted_lines += 1
+                self._assert_four_block_and_fifth_busy()
+            else:
+                self.assertFalse(raised_interrupt)
+
+        self.assertGreaterEqual(interrupted_lines, 10)
+
+    def test_name_lookup_interrupt_during_native_start_bounds_active_lookups(
+        self,
+    ) -> None:
+        real_thread = threading.Thread
+        start_lines, start_first = inspect.getsourcelines(real_thread.start)
+        wait_line = start_first + next(
+            i for i, line in enumerate(start_lines) if "self._started.wait()" in line
+        )
+        main_thread = threading.current_thread()
+
+        for mark_abandoned in (True, False):
+            boot_entered = threading.Event()
+            boot_release = threading.Event()
+            boot_done = threading.Event()
+            dns_release = threading.Event()
+            self.addCleanup(boot_release.set)
+            self.addCleanup(dns_release.set)
+
+            class _DelayedBootstrap(real_thread):  # type: ignore[valid-type,misc]
+                def _bootstrap_inner(self) -> None:
+                    boot_entered.set()
+                    boot_release.wait(timeout=5.0)
+                    try:
+                        super()._bootstrap_inner()
+                    finally:
+                        boot_done.set()
+
+            started_delayed, tracked_delayed = self._track_resolver_threads(
+                _DelayedBootstrap
+            )
+            started_more, tracked_more = self._track_resolver_threads(real_thread)
+
+            in_lookup_lock = threading.Lock()
+            in_lookup_count = [0]
+            max_in_lookup = [0]
+            entered_hosts: list[str] = []
+            entered_by_host: dict[str, threading.Event] = {
+                "interrupted.test": threading.Event(),
+                **{f"extra-{i}.test": threading.Event() for i in range(5)},
+            }
+
+            def blocking_lookup(
+                host: str, port: int, family: int, socktype: int
+            ) -> list[Any]:
+                del family, socktype
+                with in_lookup_lock:
+                    in_lookup_count[0] += 1
+                    if in_lookup_count[0] > max_in_lookup[0]:
+                        max_in_lookup[0] = in_lookup_count[0]
+                    entered_hosts.append(host)
+                ev = entered_by_host.get(host)
+                if ev is not None:
+                    ev.set()
+                try:
+                    dns_release.wait(timeout=5.0)
+                    return [
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.50", port))
+                    ]
+                finally:
+                    with in_lookup_lock:
+                        in_lookup_count[0] -= 1
+
+            real_state_cls = skc._NameLookupState
+
+            class _NonAbandoningState(real_state_cls):  # type: ignore[valid-type,misc]
+                abandoned = property(lambda self: False, lambda self, value: None)
+
+            state_cls = real_state_cls if mark_abandoned else _NonAbandoningState
+            signaled = [False]
+
+            def _interrupt_start(frame: Any, event: str, arg: Any) -> Any:
+                del arg
+                if (
+                    not signaled[0]
+                    and threading.current_thread() is main_thread
+                    and frame.f_code is real_thread.start.__code__
+                    and event == "line"
+                    and frame.f_lineno == wait_line
+                ):
+                    signaled[0] = True
+                    if not boot_entered.wait(timeout=2.0):
+                        raise AssertionError("native thread did not reach bootstrap")
+                    signal.raise_signal(signal.SIGINT)
+                return _interrupt_start
+
+            with (
+                patch.object(skc.socket, "getaddrinfo", side_effect=blocking_lookup),
+                patch.object(skc, "_NameLookupState", state_cls),
+            ):
+                old_trace = sys.gettrace()
+                with patch.object(skc.threading, "Thread", tracked_delayed):
+                    sys.settrace(_interrupt_start)
+                    try:
+                        with self.assertRaises(KeyboardInterrupt):
+                            skc._resolve_host_with_deadline(
+                                "interrupted.test", 443, time.monotonic() + 2.0
+                            )
+                    finally:
+                        sys.settrace(old_trace)
+                self.assertTrue(signaled[0])
+                self.assertEqual(len(started_delayed), 1)
+                self.assertEqual(skc._active_name_lookups, set())
+
+                boot_release.set()
+                if mark_abandoned:
+                    self.assertTrue(boot_done.wait(timeout=2.0))
+                    started_delayed[0].join(timeout=2.0)
+                    self.assertFalse(started_delayed[0].is_alive())
+                    self.assertNotIn("interrupted.test", entered_hosts)
+                    self.assertEqual(in_lookup_count[0], 0)
+                    self.assertEqual(len(skc._active_name_lookups), 0)
+                else:
+                    self.assertTrue(entered_by_host["interrupted.test"].wait(timeout=2.0))
+                    self.assertEqual(in_lookup_count[0], 1)
+                    self.assertEqual(len(skc._active_name_lookups), 1)
+
+                # Make five more calls; active lookups inside getaddrinfo never
+                # exceed 4 and always equal len(_active_name_lookups).
+                callers: list[threading.Thread] = []
+                busy_count = [0]
+                caller_lock = threading.Lock()
+                expected_admitted = 4 if mark_abandoned else 3
+
+                def run_extra(idx: int) -> None:
+                    try:
+                        skc._resolve_host_with_deadline(
+                            f"extra-{idx}.test", 443, time.monotonic() + 5.0
+                        )
+                    except skc.CheckError as exc:
+                        if exc.reason == "name_lookup_busy":
+                            with caller_lock:
+                                busy_count[0] += 1
+                        else:
+                            raise
+
+                with patch.object(skc.threading, "Thread", tracked_more):
+                    for idx in range(expected_admitted):
+                        c = real_thread(target=run_extra, args=(idx,))
+                        callers.append(c)
+                        c.start()
+                        self.assertTrue(
+                            entered_by_host[f"extra-{idx}.test"].wait(timeout=2.0)
+                        )
+                        with in_lookup_lock:
+                            active_now = in_lookup_count[0]
+                        self.assertLessEqual(active_now, 4)
+                        self.assertEqual(active_now, len(skc._active_name_lookups))
+
+                    for idx in range(expected_admitted, 5):
+                        with self.assertRaises(skc.CheckError) as ctx:
+                            skc._resolve_host_with_deadline(
+                                f"extra-{idx}.test", 443, time.monotonic() + 5.0
+                            )
+                        self.assertEqual(ctx.exception.reason, "name_lookup_busy")
+                        with in_lookup_lock:
+                            active_now = in_lookup_count[0]
+                        self.assertEqual(active_now, 4)
+                        self.assertEqual(len(skc._active_name_lookups), 4)
+
+                    self.assertEqual(max_in_lookup[0], 4)
+                    self.assertEqual(busy_count[0], 0)
+                    dns_release.set()
+                    for c in callers:
+                        c.join(timeout=2.0)
+                        self.assertFalse(c.is_alive())
+                    if not mark_abandoned:
+                        self.assertTrue(boot_done.wait(timeout=2.0))
+                        started_delayed[0].join(timeout=2.0)
+                        self.assertFalse(started_delayed[0].is_alive())
+                    for t in started_more:
+                        if t.is_alive() or t.ident is not None:
+                            t.join(timeout=2.0)
+                        self.assertFalse(t.is_alive())
+                self.assertEqual(in_lookup_count[0], 0)
+                self.assertEqual(skc._active_name_lookups, set())
+
+    def test_name_lookup_twenty_concurrent_callers_with_four_blocked(self) -> None:
+        started, tracked_thread = self._track_resolver_threads()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        barrier = threading.Barrier(21)
+        results: list[str] = []
+        result_lock = threading.Lock()
+        in_lookup_lock = threading.Lock()
+        in_lookup_count = [0]
+        max_in_lookup = [0]
+
+        def blocking_lookup(
+            host: str, port: int, family: int, socktype: int
+        ) -> list[Any]:
+            del host, family, socktype
+            with in_lookup_lock:
+                in_lookup_count[0] += 1
+                if in_lookup_count[0] > max_in_lookup[0]:
+                    max_in_lookup[0] = in_lookup_count[0]
+            try:
+                gate.wait(timeout=5.0)
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.55", port))
+                ]
+            finally:
+                with in_lookup_lock:
+                    in_lookup_count[0] -= 1
+
+        def caller(idx: int) -> None:
+            barrier.wait(timeout=5.0)
+            try:
+                skc._resolve_host_with_deadline(
+                    f"burst-{idx}.test", 443, time.monotonic() + 0.25
+                )
+                outcome = "returned"
+            except skc.CheckError as exc:
+                outcome = exc.reason
+            except TimeoutError:
+                outcome = "timeout"
+            with result_lock:
+                results.append(outcome)
+
+        real_thread = threading.Thread
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", side_effect=blocking_lookup),
+        ):
+            callers = [real_thread(target=caller, args=(i,)) for i in range(20)]
+            for c in callers:
+                c.start()
+            barrier.wait(timeout=5.0)
+            for c in callers:
+                c.join(timeout=5.0)
+                self.assertFalse(c.is_alive())
+            self.assertEqual(results.count("timeout"), 4)
+            self.assertEqual(results.count("name_lookup_busy"), 16)
+            self.assertEqual(max_in_lookup[0], 4)
+            self.assertEqual(in_lookup_count[0], 4)
+            self.assertEqual(len(skc._active_name_lookups), 4)
+            gate.set()
+            for t in started:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+        self.assertEqual(in_lookup_count[0], 0)
+        self.assertEqual(skc._active_name_lookups, set())
+
+    def test_name_lookup_two_callers_past_shortcut_with_three_running(self) -> None:
+        real_thread = threading.Thread
+        entered_base = [threading.Event() for _ in range(3)]
+        fourth_entered = threading.Event()
+        release_lookups = threading.Event()
+        both_past_shortcut = threading.Event()
+        release_race_workers = threading.Event()
+        self.addCleanup(release_lookups.set)
+        self.addCleanup(release_race_workers.set)
+
+        race_lock = threading.Lock()
+        race_ready = [0]
+        lookup_lock = threading.Lock()
+        lookup_calls = [0]
+
+        class _GatedRaceThread(real_thread):  # type: ignore[valid-type,misc]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                t_args = kwargs.get("args", ())
+                self._is_race = bool(t_args) and str(t_args[0]).startswith("race-")
+
+            def run(self) -> None:
+                if self._is_race:
+                    with race_lock:
+                        race_ready[0] += 1
+                        if race_ready[0] == 2:
+                            both_past_shortcut.set()
+                    release_race_workers.wait(timeout=5.0)
+                super().run()
+
+        started, tracked_thread = self._track_resolver_threads(_GatedRaceThread)
+
+        def blocking_lookup(
+            host: str, port: int, family: int, socktype: int
+        ) -> list[Any]:
+            del family, socktype
+            with lookup_lock:
+                lookup_calls[0] += 1
+            if host.startswith("base-"):
+                idx = int(host.split("-")[1].split(".")[0])
+                entered_base[idx].set()
+            elif host.startswith("race-"):
+                fourth_entered.set()
+            release_lookups.wait(timeout=5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.60", port))]
+
+        race_outcomes: dict[str, Any] = {}
+        race_outcome_lock = threading.Lock()
+
+        def run_base(idx: int) -> None:
+            skc._resolve_host_with_deadline(
+                f"base-{idx}.test", 443, time.monotonic() + 5.0
+            )
+
+        def run_race(name: str) -> None:
+            try:
+                res = skc._resolve_host_with_deadline(name, 443, time.monotonic() + 5.0)
+                outcome: Any = ("ok", res)
+            except skc.CheckError as exc:
+                outcome = ("check_error", exc.reason)
+            with race_outcome_lock:
+                race_outcomes[name] = outcome
+
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", side_effect=blocking_lookup),
+        ):
+            base_callers = [real_thread(target=run_base, args=(i,)) for i in range(3)]
+            for c in base_callers:
+                c.start()
+            for ev in entered_base:
+                self.assertTrue(ev.wait(timeout=2.0))
+            self.assertEqual(len(skc._active_name_lookups), 3)
+
+            race_callers = [
+                real_thread(target=run_race, args=("race-a.test",)),
+                real_thread(target=run_race, args=("race-b.test",)),
+            ]
+            for c in race_callers:
+                c.start()
+            self.assertTrue(both_past_shortcut.wait(timeout=2.0))
+            self.assertEqual(len(started), 5)
+
+            release_race_workers.set()
+            self.assertTrue(fourth_entered.wait(timeout=2.0))
+            # Wait for the busy caller to return while lookups remain blocked.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with race_outcome_lock:
+                    if race_outcomes:
+                        break
+                time.sleep(0.005)
+            with race_outcome_lock:
+                self.assertEqual(len(race_outcomes), 1)
+                self.assertEqual(
+                    list(race_outcomes.values()), [("check_error", "name_lookup_busy")]
+                )
+            self.assertEqual(len(skc._active_name_lookups), 4)
+            self.assertEqual(lookup_calls[0], 4)
+
+            release_lookups.set()
+            for c in base_callers + race_callers:
+                c.join(timeout=2.0)
+                self.assertFalse(c.is_alive())
+            for t in started:
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(lookup_calls[0], 4)
+        self.assertEqual(
+            sorted(race_outcomes.values()),
+            [("check_error", "name_lookup_busy"), ("ok", ["203.0.113.60"])],
+        )
+        self.assertEqual(skc._active_name_lookups, set())
+
+    def test_name_lookup_thread_start_runtime_error_and_keyboard_interrupt(
+        self,
+    ) -> None:
+        real_thread = threading.Thread
+        created: list[threading.Thread] = []
+
+        class _FailingStartThread(real_thread):  # type: ignore[valid-type,misc]
+            error_to_raise: BaseException = RuntimeError("can't start new thread")
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+            def start(self) -> None:
+                raise self.error_to_raise
+
+        self.assertEqual(skc._active_name_lookups, set())
+
+        # 1. RuntimeError from Thread.start becomes OSError (preserving cause)
+        #    and key_fetch_failed through GoogleKeys.
+        _FailingStartThread.error_to_raise = RuntimeError("can't start new thread")
+        with patch.object(skc.threading, "Thread", _FailingStartThread):
+            with self.assertRaises(OSError) as os_ctx:
+                skc._resolve_host_with_deadline(
+                    "start-fail.test", 443, time.monotonic() + 2.0
+                )
+            self.assertIsInstance(os_ctx.exception.__cause__, RuntimeError)
+            self.assertEqual(skc._active_name_lookups, set())
+
+            keys = skc.GoogleKeys(timeout=1.0)
+            with self.assertRaises(skc.CheckError) as gk_ctx:
+                keys.get_key("kid-primary", now=NOW)
+            self.assertEqual(gk_ctx.exception.reason, "key_fetch_failed")
+            self.assertEqual(skc._active_name_lookups, set())
+
+        # 2. KeyboardInterrupt from Thread.start comes out unchanged.
+        _FailingStartThread.error_to_raise = KeyboardInterrupt("stop")
+        with patch.object(skc.threading, "Thread", _FailingStartThread):
+            with self.assertRaises(KeyboardInterrupt):
+                skc._resolve_host_with_deadline(
+                    "start-int.test", 443, time.monotonic() + 2.0
+                )
+            self.assertEqual(skc._active_name_lookups, set())
+
+            keys = skc.GoogleKeys(timeout=1.0)
+            with self.assertRaises(KeyboardInterrupt):
+                keys.get_key("kid-primary", now=NOW)
+            self.assertEqual(skc._active_name_lookups, set())
+
+        # 3. SystemExit from Thread.start comes out unchanged.
+        _FailingStartThread.error_to_raise = SystemExit(2)
+        with patch.object(skc.threading, "Thread", _FailingStartThread):
+            with self.assertRaises(SystemExit):
+                skc._resolve_host_with_deadline(
+                    "start-exit.test", 443, time.monotonic() + 2.0
+                )
+            self.assertEqual(skc._active_name_lookups, set())
+
+        self.assertTrue(created)
+        for t in created:
+            self.assertFalse(t.is_alive())
+        self.assertEqual(skc._active_name_lookups, set())
+
+    def test_name_lookup_result_observed_after_deadline_is_refused(self) -> None:
+        started, tracked_thread = self._track_resolver_threads()
+        real_state_cls = skc._NameLookupState
+
+        for advance_to, expect_timeout in ((0.5, False), (2.0, True)):
+            clock = [0.0]
+            wait_entered = threading.Event()
+            self.addCleanup(wait_entered.set)
+
+            class _ClockAdvancingEvent(threading.Event):
+                def wait(self, timeout: float | None = None) -> bool:
+                    wait_entered.set()
+                    return super().wait(timeout)
+
+                def set(self) -> None:
+                    clock[0] = advance_to
+                    super().set()
+
+            class _ClockAdvancingState(real_state_cls):  # type: ignore[valid-type,misc]
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.done = _ClockAdvancingEvent()
+
+            def gated_getaddrinfo(
+                host: str, port: int, family: int, socktype: int
+            ) -> list[Any]:
+                del host, family, socktype
+                wait_entered.wait(timeout=2.0)
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.70", port))
+                ]
+
+            with (
+                patch.object(skc.threading, "Thread", tracked_thread),
+                patch.object(skc, "_NameLookupState", _ClockAdvancingState),
+                patch.object(skc.socket, "getaddrinfo", side_effect=gated_getaddrinfo),
+                patch.object(skc.time, "monotonic", side_effect=lambda: clock[0]),
+            ):
+                if expect_timeout:
+                    with self.assertRaises(TimeoutError):
+                        skc._resolve_host_with_deadline("late.test", 443, 1.0)
+                else:
+                    got = skc._resolve_host_with_deadline("ontime.test", 443, 1.0)
+                    self.assertEqual(got, ["203.0.113.70"])
+            started[-1].join(timeout=2.0)
+            self.assertFalse(started[-1].is_alive())
+            self.assertEqual(skc._active_name_lookups, set())
+
+    def test_name_lookup_abandoned_result_cannot_reach_later_call(self) -> None:
+        started, tracked_thread = self._track_resolver_threads()
+        old_entered = threading.Event()
+        old_release = threading.Event()
+        self.addCleanup(old_release.set)
+
+        def fake_getaddrinfo(
+            host: str, port: int, family: int, socktype: int
+        ) -> list[Any]:
+            del family, socktype
+            if host == "old.test":
+                old_entered.set()
+                old_release.wait(timeout=5.0)
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.71", port))
+                ]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.72", port))]
+
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc._resolve_host_with_deadline(
+                    "old.test", 443, time.monotonic() + 0.08
+                )
+            self.assertTrue(old_entered.wait(timeout=2.0))
+            self.assertEqual(len(skc._active_name_lookups), 1)
+
+            self.assertEqual(
+                skc._resolve_host_with_deadline(
+                    "new.test", 443, time.monotonic() + 2.0
+                ),
+                ["203.0.113.72"],
+            )
+            old_release.set()
+            for t in started:
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(skc._active_name_lookups, set())
+
+            self.assertEqual(
+                skc._resolve_host_with_deadline(
+                    "next.test", 443, time.monotonic() + 2.0
+                ),
+                ["203.0.113.72"],
+            )
+            started[-1].join(timeout=2.0)
+            self.assertFalse(started[-1].is_alive())
+            self.assertEqual(skc._active_name_lookups, set())
 
     def test_name_lookup_keyboard_interrupt_propagates_and_thread_ends_on_release(
         self,
@@ -3477,12 +4217,12 @@ class HTTPDeadlineTests(unittest.TestCase):
         self.assertTrue(started[0].daemon)
         self.assertTrue(entered.is_set())
         self.assertTrue(started[0].is_alive())
-        self.assertEqual(skc._outstanding_name_lookup_count(), 1)
+        self.assertEqual(len(skc._active_name_lookups), 1)
 
         release.set()
         started[0].join(timeout=2.0)
         self.assertFalse(started[0].is_alive())
-        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+        self.assertEqual(skc._active_name_lookups, set())
 
     def test_name_lookup_gaierror_and_result_validation(self) -> None:
         started, tracked_thread = self._track_resolver_threads()
@@ -3548,7 +4288,7 @@ class HTTPDeadlineTests(unittest.TestCase):
         for t in started:
             t.join(timeout=2.0)
             self.assertFalse(t.is_alive())
-        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+        self.assertEqual(skc._active_name_lookups, set())
 
     def test_name_lookup_ip_literal_starts_no_thread(self) -> None:
         started, tracked_thread = self._track_resolver_threads()
@@ -3573,7 +4313,7 @@ class HTTPDeadlineTests(unittest.TestCase):
                 ["2001:db8::1"],
             )
         self.assertEqual(started, [])
-        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+        self.assertEqual(skc._active_name_lookups, set())
 
     def test_pinned_fetch_does_not_run_name_lookup(self) -> None:
         clock_box = [0.0]
