@@ -99,14 +99,20 @@ func BuildDocument(keyring *Keyring, lists *ListState) ([]byte, error) {
 	// Take the clock reading, list reference and held epochs in one step
 	// under the custody lock. Lock order: custody lock first, then the
 	// keyring's lock (inside publicAt).
-	lists.lockCustody()
-	at := keyring.now().Unix()
-	list := lists.latestLocked()
-	var held []EpochPublic
-	if list != nil {
-		held = keyring.publicAt(at)
-	}
-	lists.unlockCustody()
+	var (
+		at   int64
+		list *CustodyList
+		held []EpochPublic
+	)
+	func() {
+		lists.lockCustody()
+		defer lists.unlockCustody()
+		at = keyring.now().Unix()
+		list = lists.latestLocked()
+		if list != nil {
+			held = keyring.publicAt(at)
+		}
+	}()
 	if len(held) == 0 || list == nil {
 		return nil, ErrNothingToPublish
 	}
