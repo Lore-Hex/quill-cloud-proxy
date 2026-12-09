@@ -414,9 +414,9 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 
 		// Withdraw any published answer once its stored withdrawal time (the
 		// earlier of token issue + 55m and the document's latest
-		// open_not_after) is reached, using only this pass's reading and
-		// without consulting the keyring, even while waiting out the
-		// five-minute budget or while a mint is in flight.
+		// open_not_after) is reached, using only this pass's top-of-loop
+		// reading and without consulting the keyring, even while waiting out
+		// the five-minute budget or while a mint is in flight.
 		if m.published.Load() != nil && (s.docWithdrawAt.IsZero() || !now.Before(s.docWithdrawAt)) {
 			m.published.Store(nil)
 			s.docWithdrawAt = time.Time{}
@@ -526,7 +526,11 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		}
 		addWake(m.nextEpochDeadline(now))
 
-		delay := nextWake.Sub(now)
+		// Convert the selected wake time to a timer delay with a fresh clock
+		// reading taken after all pass work. This reading decides nothing
+		// else; if delay <= 0, another pass runs at once so its top-of-pass
+		// reading performs whatever is now due.
+		delay := nextWake.Sub(m.now())
 		if delay <= 0 {
 			continue
 		}
