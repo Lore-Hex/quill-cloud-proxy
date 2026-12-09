@@ -83,7 +83,7 @@ func (c *openAICompatibleClient) InvokeEmbedding(
 			return nil, err
 		}
 	}
-	httpc, err := c.resolveHTTPClient()
+	httpc, err := c.resolveHTTPClient(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("llm/%s: http client unavailable: %w", provider, err)
 	}

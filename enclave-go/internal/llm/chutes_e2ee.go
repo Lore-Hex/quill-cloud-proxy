@@ -21,6 +21,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -132,6 +133,13 @@ func (c *chutesE2EEClient) InvokeStreaming(
 	}
 	requestBody := buildOpenAICompatibleRequest("chutes", upstreamID, req, body, messages)
 	requestBody.Stream = true
+	// From here on the invocation works from what the provider published:
+	// its model map, its instances and nonces, and their attestation, read
+	// from a cache or from a fetch another invocation started and this one
+	// waited for. Neither asks for a connection on ctx, so the invocation is
+	// marked as having reached the provider: a failure from here on is the
+	// provider's, as it is when this invocation does the fetch itself.
+	upstreamtrace.MarkAsked(ctx)
 	chuteID, err := c.resolveChuteID(ctx, apiKey, upstreamID)
 	if err != nil {
 		return err
