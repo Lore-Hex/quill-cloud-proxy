@@ -199,6 +199,95 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         )
         self.assertTrue(issue_start < lineno < next_fn, f"sign-blob at line {lineno} outside issue()")
 
+    def test_script_and_tool_read_only_allowed_custody_env_vars(self) -> None:
+        allowed_custody = {"CUSTODY_DEGRADED", "CUSTODY_UNHEALTHY", "CUSTODY_LIST_SHA256"}
+        allowed_shell_env = {
+            "BASH_SOURCE",
+            "RUNNER_TEMP",
+            "TMPDIR",
+            "GITHUB_OUTPUT",
+            "GITHUB_RUN_ID",
+            "GITHUB_SERVER_URL",
+            "ISSUE_RESULT",
+            "CONFIRM_RESULT",
+            *allowed_custody,
+        }
+
+        script_text = (TOOLS / "custody-list-step.sh").read_text(encoding="utf-8")
+        tool_text = (TOOLS / "write-custody-list.py").read_text(encoding="utf-8")
+
+        # 1. Exact CUSTODY_* names across both files.
+        script_custody = set(re.findall(r"\bCUSTODY_[A-Z0-9_]*\b", script_text))
+        tool_custody = set(re.findall(r"\bCUSTODY_[A-Z0-9_]*\b", tool_text))
+        self.assertEqual(script_custody, allowed_custody)
+        self.assertEqual(tool_custody, set())
+
+        # 2. The Python tool reads nothing from the environment.
+        self.assertIsNone(re.search(r"\bos\.(?:environ|getenv)\b", tool_text))
+
+        # 3. Every CUSTODY_* reference in custody-list-step.sh sits inside report().
+        lines = script_text.splitlines()
+        report_start = next(i for i, l in enumerate(lines, start=1) if l.startswith("report()"))
+        report_end = next(
+            i for i, l in enumerate(lines[report_start:], start=report_start + 1)
+            if l.startswith("main()")
+        )
+        for lineno, line in enumerate(lines, start=1):
+            if re.search(r"\bCUSTODY_[A-Z0-9_]*\b", line):
+                self.assertTrue(
+                    report_start < lineno < report_end,
+                    f"CUSTODY_* reference at line {lineno} outside report(): {line.strip()}",
+                )
+
+        # 4. Every uppercase shell variable read without being assigned in the script
+        #    must belong to the fixed runner/report allowlist.
+        assigned = set(re.findall(r"(?m)^[ \t]*(?:local\s+)?([A-Z][A-Z0-9_]*)=", script_text))
+        referenced = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)\b|\$([A-Z][A-Z0-9_]*)\b", script_text))
+        read_names = {a or b for a, b in referenced} - assigned
+        self.assertLessEqual(read_names, allowed_shell_env, f"unexpected env vars read: {sorted(read_names - allowed_shell_env)}")
+
+    def test_no_workflow_sets_unexpected_custody_env_var(self) -> None:
+        allowed_custody = {"CUSTODY_DEGRADED", "CUSTODY_UNHEALTHY", "CUSTODY_LIST_SHA256"}
+
+        def collect_env_custody_keys(node: object, path: str = "") -> list[tuple[str, str]]:
+            found: list[tuple[str, str]] = []
+            if isinstance(node, dict):
+                env = node.get("env")
+                if isinstance(env, dict):
+                    for key in env:
+                        if isinstance(key, str) and key.startswith("CUSTODY_"):
+                            found.append((path or "root", key))
+                for k, v in node.items():
+                    if k != "env":
+                        child = f"{path}.{k}" if path else str(k)
+                        found.extend(collect_env_custody_keys(v, child))
+            elif isinstance(node, list):
+                for idx, item in enumerate(node):
+                    found.extend(collect_env_custody_keys(item, f"{path}[{idx}]"))
+            return found
+
+        wf_files = sorted(
+            p for p in WORKFLOWS.iterdir() if p.is_file() and p.suffix in (".yml", ".yaml")
+        )
+        self.assertTrue(wf_files)
+        for wf_path in wf_files:
+            with self.subTest(workflow=wf_path.name):
+                raw = wf_path.read_text(encoding="utf-8")
+                raw_vars = set(re.findall(r"\bCUSTODY_[A-Z0-9_]*\b", raw))
+                doc = _load_yaml(wf_path)
+                env_entries = collect_env_custody_keys(doc)
+                if wf_path.name != "custody-list-gcp.yml":
+                    self.assertEqual(raw_vars, set(), f"{wf_path.name} mentions unexpected CUSTODY_* vars: {sorted(raw_vars)}")
+                    self.assertEqual(env_entries, [], f"{wf_path.name} sets unexpected CUSTODY_* env vars: {env_entries}")
+                else:
+                    self.assertEqual(raw_vars, allowed_custody)
+                    self.assertEqual({k for _, k in env_entries}, allowed_custody)
+                    for loc, key in env_entries:
+                        self.assertTrue(
+                            loc.startswith("jobs.report."),
+                            f"{key} set outside jobs.report ({loc})",
+                        )
+
 
 class PublisherIntegrationTests(unittest.TestCase):
     def test_publish_trust_page_has_only_the_bounded_stage_step_in_exact_position(self) -> None:

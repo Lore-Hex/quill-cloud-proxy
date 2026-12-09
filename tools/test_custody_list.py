@@ -1136,12 +1136,76 @@ class CliSmokeTests(unittest.TestCase):
                         "repos/test/hang",
                         max_bytes=1024,
                         retries=1,
-                        retry_sleep=0,
                         cmd_timeout=0.25,
                     )
                 self.assertLess(time.monotonic() - t0, 3.0)
             finally:
                 os.environ["PATH"] = old_path
+
+    def test_gh_api_bytes_pauses_five_seconds_via_sleep_program_between_tries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fail_count = root / "fail-count"
+            sleep_log = root / "sleep.jsonl"
+
+            gh = bin_dir / "gh"
+            gh.write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib, sys\n"
+                "p = pathlib.Path(os.environ['TEST_FAIL_COUNT'])\n"
+                "rem = int(p.read_text().strip())\n"
+                "if rem > 0:\n"
+                "    p.write_text(str(rem - 1))\n"
+                "    print('transient error', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "sys.stdout.write('{\"ok\": true}')\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+
+            sleep_double = bin_dir / "sleep"
+            sleep_double.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['TEST_SLEEP_LOG'], 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            sleep_double.chmod(0o755)
+
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            os.environ["TEST_FAIL_COUNT"] = str(fail_count)
+            os.environ["TEST_SLEEP_LOG"] = str(sleep_log)
+            try:
+                # Two transient failures then success on third try: two 5s pauses via sleep.
+                fail_count.write_text("2", encoding="utf-8")
+                sleep_log.write_text("", encoding="utf-8")
+                out = cl._gh_api_bytes("repos/test/retry", max_bytes=1024)
+                self.assertEqual(out, b'{"ok": true}')
+                sleeps = [json.loads(line) for line in sleep_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(sleeps, [["5"], ["5"]])
+
+                # Three consecutive failures: two 5s pauses then RuntimeError.
+                fail_count.write_text("3", encoding="utf-8")
+                sleep_log.write_text("", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    cl._gh_api_bytes("repos/test/retry", max_bytes=1024)
+                sleeps = [json.loads(line) for line in sleep_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(sleeps, [["5"], ["5"]])
+            finally:
+                os.environ["PATH"] = old_path
+                os.environ.pop("TEST_FAIL_COUNT", None)
+                os.environ.pop("TEST_SLEEP_LOG", None)
+
+    def test_decide_cli_rejects_retry_sleep_option(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            cl._parser().parse_args(
+                ["decide", "--stage-d", "s.json", "--main-repo", "repo", "--out", "plan.json", "--retry-sleep", "0"]
+            )
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

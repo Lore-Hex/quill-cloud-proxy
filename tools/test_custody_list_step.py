@@ -138,64 +138,66 @@ FAKE_COSIGN = textwrap.dedent(
 
 FAKE_CURL = textwrap.dedent(
     f"""\
-    #!{sys.executable}
-    import json, os, pathlib, sys, time, urllib.parse
+    #!/bin/sh
+    if [ -n "${{CURL_LOG:-}}" ]; then
+      sep=""
+      line="["
+      for arg in "$@"; do
+        line="${{line}}${{sep}}\\"${{arg}}\\""
+        sep=","
+      done
+      printf '%s]\\n' "${{line}}" >> "${{CURL_LOG}}"
+    fi
+    if [ "${{CURL_HANG:-0}}" = "1" ]; then
+      exec {sys.executable} -c 'import sys, time; time.sleep(60); sys.exit(1)'
+    fi
+    out_path=""
+    is_head=0
+    url=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) out_path="$2"; shift 2 ;;
+        --connect-timeout|--max-time|--max-filesize|-w) shift 2 ;;
+        --head|-I) is_head=1; shift ;;
+        http://*|https://*) url="$1"; shift ;;
+        *) shift ;;
+      esac
+    done
+    if [ -z "${{url}}" ]; then
+      exit 2
+    fi
+    no_scheme="${{url#*://}}"
+    no_query="${{no_scheme%%\\?*}}"
+    host="${{no_query%%/*}}"
+    rel="${{no_query#*/}}"
+    if [ "${{host}}" = "api.github.com" ] && [ "${{is_head}}" -eq 1 ]; then
+      exec {sys.executable} - "${{out_path}}" <<'PY'
+    import os, pathlib, sys, time
     from datetime import datetime, timezone
-    args = sys.argv[1:]
-    log_path = os.environ.get("CURL_LOG")
-    if log_path:
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(args) + "\\n")
-    if os.environ.get("CURL_HANG") == "1":
-        time.sleep(60)
-        sys.exit(1)
-    out_path = None
-    is_head = False
-    url = None
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "-o":
-            out_path = args[i + 1]
-            i += 2
-        elif a in ("--connect-timeout", "--max-time", "--max-filesize", "-w"):
-            i += 2
-        elif a in ("--head", "-I"):
-            is_head = True
-            i += 1
-        elif a.startswith("http://") or a.startswith("https://"):
-            url = a
-            i += 1
-        else:
-            i += 1
-    if url is None:
-        sys.exit(2)
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.netloc == "api.github.com" and is_head:
-        if os.environ.get("CLOCK_FAIL") == "1":
-            sys.exit(22)
-        skew = int(os.environ.get("CLOCK_SKEW_SECONDS", "0"))
-        ts = int(time.time()) - skew
-        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-        date_hdr = dt.strftime("%a, %d %b %Y %H:%M:%S GMT")
-        body = f"HTTP/2 200\\r\\nDate: {{date_hdr}}\\r\\n\\r\\n".encode("iso-8859-1")
-        if out_path:
-            pathlib.Path(out_path).write_bytes(body)
-        else:
-            sys.stdout.buffer.write(body)
-        sys.exit(0)
-    served_root = pathlib.Path(os.environ["SERVED_DIR"])
-    rel = parsed.path.lstrip("/")
-    target = served_root / parsed.netloc / rel
-    if not target.is_file():
-        print(f"404: {{url}}", file=sys.stderr)
+    if os.environ.get("CLOCK_FAIL") == "1":
         sys.exit(22)
-    data = target.read_bytes()
+    skew = int(os.environ.get("CLOCK_SKEW_SECONDS", "0"))
+    ts = int(time.time()) - skew
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    date_hdr = dt.strftime("%a, %d %b %Y %H:%M:%S GMT")
+    body = f"HTTP/2 200\\r\\nDate: {{date_hdr}}\\r\\n\\r\\n".encode("iso-8859-1")
+    out_path = sys.argv[1]
     if out_path:
-        pathlib.Path(out_path).write_bytes(data)
+        pathlib.Path(out_path).write_bytes(body)
     else:
-        sys.stdout.buffer.write(data)
-    sys.exit(0)
+        sys.stdout.buffer.write(body)
+    PY
+    fi
+    target="${{SERVED_DIR}}/${{host}}/${{rel}}"
+    if [ ! -f "${{target}}" ]; then
+      printf '404: %s\\n' "${{url}}" >&2
+      exit 22
+    fi
+    if [ -n "${{out_path}}" ]; then
+      cp "${{target}}" "${{out_path}}"
+    else
+      cat "${{target}}"
+    fi
     """
 )
 
@@ -252,6 +254,20 @@ FAKE_GH = textwrap.dedent(
         sys.exit(0)
     print(f"fake gh: unexpected {{args!r}}", file=sys.stderr)
     sys.exit(2)
+    """
+)
+
+FAKE_SLEEP = textwrap.dedent(
+    """\
+    #!/bin/sh
+    if [ -n "${SLEEP_LOG:-}" ]; then
+      if [ "$#" -eq 1 ]; then
+        printf '["%s"]\\n' "$1" >> "${SLEEP_LOG}"
+      else
+        printf 'bad-args:%s\\n' "$*" >> "${SLEEP_LOG}"
+      fi
+    fi
+    exit 0
     """
 )
 
@@ -320,11 +336,17 @@ class StepHarness(unittest.TestCase):
         self.cosign_log = self.root / "cosign.jsonl"
         self.curl_log = self.root / "curl.jsonl"
         self.gh_log = self.root / "gh.jsonl"
+        self.sleep_log = self.root / "sleep.jsonl"
         self.github_output = self.root / "github-output.txt"
-        for log in (self.cosign_log, self.curl_log, self.gh_log, self.github_output):
+        for log in (self.cosign_log, self.curl_log, self.gh_log, self.sleep_log, self.github_output):
             log.touch()
 
-        for name, content in (("cosign", FAKE_COSIGN), ("curl", FAKE_CURL), ("gh", FAKE_GH)):
+        for name, content in (
+            ("cosign", FAKE_COSIGN),
+            ("curl", FAKE_CURL),
+            ("gh", FAKE_GH),
+            ("sleep", FAKE_SLEEP),
+        ):
             path = self.bin_dir / name
             path.write_text(content, encoding="utf-8")
             path.chmod(0o755)
@@ -485,15 +507,52 @@ class StepHarness(unittest.TestCase):
             "COSIGN_LOG": str(self.cosign_log),
             "CURL_LOG": str(self.curl_log),
             "GH_LOG": str(self.gh_log),
+            "SLEEP_LOG": str(self.sleep_log),
             "SERVED_DIR": str(self.served_dir),
             "GH_API_DIR": str(self.api_dir),
             "GITHUB_OUTPUT": str(self.github_output),
             "GITHUB_RUN_ID": "12345",
-            "CUSTODY_API_RETRY_SLEEP_SECONDS": "0",
         }
         if extra:
             env.update(extra)
         return env
+
+    def read_sleep_args(self) -> list[list[str]]:
+        return [
+            json.loads(line)
+            for line in self.sleep_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def run_stage_with_limit(
+        self,
+        site_dir: Path,
+        base_url: str,
+        limit: int,
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout: int = 15,
+    ) -> subprocess.CompletedProcess[str]:
+        before_main = self.main_sha()
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source tools/custody-list-step.sh && stage_with_limit "$1" "$2" "$3"',
+                "_",
+                str(site_dir),
+                base_url,
+                str(limit),
+            ],
+            cwd=self.checkout,
+            env=self.make_env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        self.assertEqual(self.main_sha(), before_main, "refs/heads/main must never change")
+        return proc
 
     def run_step(
         self,
@@ -649,27 +708,31 @@ class IssueTests(StepHarness):
         now = int(time.time())
         prior_list, prior_bundle = signed_pair_bytes([D1], issued_at=now - 100)
         self.write_custody_branch(prior_list, prior_bundle)
-        # S asks for D2, but gh api routes are empty -> build record fails -> degraded reissue of [D1].
+        # S asks for D2, but gh api routes are empty -> 3 tries with 5s pauses -> degraded reissue of [D1].
         self.commit_stage_d(kind="transitional", sequence=202, digests=[D1, D2])
         (self.api_dir / "routes.json").write_text("{}\n", encoding="utf-8")
-        res = self.run_step("issue")
+        self.sleep_log.write_text("", encoding="utf-8")
+        res = self.run_step("issue", extra_env={"CUSTODY_API_RETRY_SLEEP_SECONDS": "0"})
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         _, new_list, _ = self.branch_tree_and_files()
         self.assertEqual(json.loads(new_list)["image_digests"], [D1])
         self.assertEqual(self.parse_outputs()["degraded"], "true")
+        self.assertEqual(self.read_sleep_args(), [["5"], ["5"]])
 
-        # Transient API error (2 failures, succeeds on 3rd try) -> non-degraded update!
+        # Transient API error (2 failures, succeeds on 3rd try) -> two 5s pauses and non-degraded update.
         head = self._git(self.checkout, "rev-parse", "HEAD")
         self.set_gh_build_record(run_number=101, head_sha=head, digest=D2, run_id=9002)
         fail_counter = self.root / "fail-count"
         fail_counter.write_text("2", encoding="utf-8")
         time.sleep(1.1)
         self.github_output.write_text("", encoding="utf-8")
+        self.sleep_log.write_text("", encoding="utf-8")
         res = self.run_step("issue", extra_env={"GH_API_FAIL_COUNT_FILE": str(fail_counter)})
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         _, updated_list, _ = self.branch_tree_and_files()
         self.assertEqual(json.loads(updated_list)["image_digests"], [D1, D2])
         self.assertEqual(self.parse_outputs()["degraded"], "false")
+        self.assertEqual(self.read_sleep_args(), [["5"], ["5"]])
 
     def test_invalid_prior_branch_signs_nothing_and_leaves_branch_untouched(self) -> None:
         now = int(time.time())
@@ -974,12 +1037,12 @@ class StageTests(StepHarness):
         good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
         site = self.checkout / "trust-page"
 
-        # 1. Hanging curl with absent branch.
+        # 1. Hanging curl with absent branch (test entry passes small limit argument).
         subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
         t0 = time.monotonic()
-        res = self.run_step(
-            "stage", str(site), "https://trust.trustedrouter.com",
-            extra_env={"CUSTODY_STAGE_CMD_TIMEOUT": "1", "CURL_HANG": "1"},
+        res = self.run_stage_with_limit(
+            site, "https://trust.trustedrouter.com", 1,
+            extra_env={"CURL_HANG": "1"},
             timeout=10,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -990,9 +1053,9 @@ class StageTests(StepHarness):
         self.write_custody_branch(good_l, good_b)
         self.serve_pair("trust.trustedrouter.com", good_l, good_b)
         t0 = time.monotonic()
-        res = self.run_step(
-            "stage", str(site), "https://trust.trustedrouter.com",
-            extra_env={"CUSTODY_STAGE_CMD_TIMEOUT": "1", "COSIGN_HANG": "1"},
+        res = self.run_stage_with_limit(
+            site, "https://trust.trustedrouter.com", 1,
+            extra_env={"COSIGN_HANG": "1"},
             timeout=10,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -1011,9 +1074,8 @@ class StageTests(StepHarness):
         git_double.chmod(0o755)
         try:
             t0 = time.monotonic()
-            res = self.run_step(
-                "stage", str(site), "https://trust.trustedrouter.com",
-                extra_env={"CUSTODY_STAGE_CMD_TIMEOUT": "1"},
+            res = self.run_stage_with_limit(
+                site, "https://trust.trustedrouter.com", 1,
                 timeout=10,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -1021,6 +1083,24 @@ class StageTests(StepHarness):
             self.assertFalse((site / "gcp/custody-accepted.json").exists())
         finally:
             git_double.unlink(missing_ok=True)
+
+    def test_stage_real_20s_limit_holds_for_hanging_command(self) -> None:
+        # End-to-end test using the real 20-second constant (no shortened limit),
+        # also confirming an unrelated environment variable has no effect.
+        site = self.checkout / "trust-page"
+        subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+        t0 = time.monotonic()
+        res = self.run_step(
+            "stage", str(site), "https://trust.trustedrouter.com",
+            extra_env={"CURL_HANG": "1", "CUSTODY_STAGE_CMD_TIMEOUT": "1"},
+            timeout=35,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertGreaterEqual(elapsed, 19.0)
+        self.assertLess(elapsed, 28.0)
+        self.assertFalse((site / "gcp/custody-accepted.json").exists())
+        self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
 
 
 class ConfirmTests(StepHarness):
@@ -1041,9 +1121,11 @@ class ConfirmTests(StepHarness):
         for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
             self.serve_pair(host, l_raw, b_raw)
 
+        self.sleep_log.write_text("", encoding="utf-8")
         res = self.run_step("confirm", expected)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
+        self.assertEqual(self.read_sleep_args(), [])
         self._assert_all_curl_calls_carry_both_time_limits()
 
     def test_starts_publisher_once_after_phase1_and_confirms_in_phase2(self) -> None:
@@ -1051,14 +1133,15 @@ class ConfirmTests(StepHarness):
         l_raw, b_raw = signed_pair_bytes([D1], issued_at=now - 100)
         expected = hashlib.sha256(l_raw).hexdigest()
 
+        snapshot_path = self.root / "dispatch_snapshot.json"
         hook = self.root / "publish_on_dispatch.py"
         hook.write_text(
             textwrap.dedent(
                 f"""\
                 import json, pathlib
-                # Confirm all 3 phase-1 looks (2 hosts * 2 files * 3 = 12 curl calls) happened first.
-                curl_calls = pathlib.Path({str(self.curl_log)!r}).read_text().splitlines()
-                pathlib.Path({str(self.root / 'curl_count_at_dispatch')!r}).write_text(str(len(curl_calls)))
+                curl_calls = [json.loads(line) for line in pathlib.Path({str(self.curl_log)!r}).read_text().splitlines() if line.strip()]
+                sleep_calls = [json.loads(line) for line in pathlib.Path({str(self.sleep_log)!r}).read_text().splitlines() if line.strip()]
+                pathlib.Path({str(snapshot_path)!r}).write_text(json.dumps({{"curl": curl_calls, "sleep": sleep_calls}}))
                 for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
                     d = pathlib.Path({str(self.served_dir)!r}) / host / "gcp"
                     d.mkdir(parents=True, exist_ok=True)
@@ -1068,13 +1151,15 @@ class ConfirmTests(StepHarness):
             ),
             encoding="utf-8",
         )
+        self.sleep_log.write_text("", encoding="utf-8")
+        # Also set the old environment variable names to prove they have no effect.
         res = self.run_step(
             "confirm",
             expected,
             extra_env={
-                "CUSTODY_CONFIRM_PHASE1_LOOKS": "3",
+                "CUSTODY_CONFIRM_PHASE1_LOOKS": "1",
                 "CUSTODY_CONFIRM_PHASE1_SLEEP_SECONDS": "0",
-                "CUSTODY_CONFIRM_PHASE2_LOOKS": "3",
+                "CUSTODY_CONFIRM_PHASE2_LOOKS": "1",
                 "CUSTODY_CONFIRM_PHASE2_SLEEP_SECONDS": "0",
                 "GH_DISPATCH_HOOK": str(hook),
             },
@@ -1082,8 +1167,19 @@ class ConfirmTests(StepHarness):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
-        # At least 3 phase-1 looks (1 curl per host per look when 404 on list = 6 curls) happened before dispatch.
-        self.assertEqual(int((self.root / "curl_count_at_dispatch").read_text()), 6)
+        snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        # Exactly 10 phase-1 looks (2 hosts * 1 list fetch each when 404 = 20 curls) and 9 pauses of 20s before dispatch.
+        self.assertEqual(len(snap["curl"]), 20)
+        urls_at_dispatch = [call[-1] for call in snap["curl"]]
+        for look in range(1, 11):
+            for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
+                self.assertTrue(
+                    any(host in u and f"-p1-{look}-list" in u for u in urls_at_dispatch),
+                    f"missing phase-1 look {look} for {host} before publisher dispatch",
+                )
+        self.assertFalse(any("-p2-" in u for u in urls_at_dispatch))
+        self.assertEqual(snap["sleep"], [["20"]] * 9)
+        self.assertEqual(self.read_sleep_args(), [["20"]] * 9)
         self._assert_all_curl_calls_carry_both_time_limits()
 
     def test_confirm_failure_modes_and_single_dispatch(self) -> None:
@@ -1099,6 +1195,20 @@ class ConfirmTests(StepHarness):
         bad_log_l, bad_log_b = signed_pair_bytes([D1], issued_at=now - 100, integrated_time=now - 500)
         expected = hashlib.sha256(good_l).hexdigest()
 
+        snapshot_path = self.root / "fail_dispatch_snapshot.json"
+        hook = self.root / "record_on_dispatch.py"
+        hook.write_text(
+            textwrap.dedent(
+                f"""\
+                import json, pathlib
+                curl_calls = [json.loads(line) for line in pathlib.Path({str(self.curl_log)!r}).read_text().splitlines() if line.strip()]
+                sleep_calls = [json.loads(line) for line in pathlib.Path({str(self.sleep_log)!r}).read_text().splitlines() if line.strip()]
+                pathlib.Path({str(snapshot_path)!r}).write_text(json.dumps({{"curl": curl_calls, "sleep": sleep_calls}}))
+                """
+            ),
+            encoding="utf-8",
+        )
+
         cases = {
             "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co"),
             "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co"),
@@ -1110,22 +1220,26 @@ class ConfirmTests(StepHarness):
             with self.subTest(case=label):
                 self.gh_log.write_text("", encoding="utf-8")
                 self.curl_log.write_text("", encoding="utf-8")
+                self.sleep_log.write_text("", encoding="utf-8")
+                snapshot_path.unlink(missing_ok=True)
                 self.serve_pair("trust.trustedrouter.com", *h1)
                 self.serve_pair("trust.quill.lorehex.co", *h2)
                 res = self.run_step(
                     "confirm",
                     exp_sha,
-                    extra_env={
-                        "CUSTODY_CONFIRM_PHASE1_LOOKS": "2",
-                        "CUSTODY_CONFIRM_PHASE1_SLEEP_SECONDS": "0",
-                        "CUSTODY_CONFIRM_PHASE2_LOOKS": "2",
-                        "CUSTODY_CONFIRM_PHASE2_SLEEP_SECONDS": "0",
-                    },
+                    extra_env={"GH_DISPATCH_HOOK": str(hook)},
+                    timeout=90,
                 )
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(expect_host, res.stderr)
                 gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
-                self.assertEqual(len(gh_calls), 1)
+                self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
+                snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["sleep"], [["20"]] * 9)
+                urls_at_dispatch = [call[-1] for call in snap["curl"]]
+                self.assertTrue(any("-p1-10-list" in u for u in urls_at_dispatch))
+                self.assertFalse(any("-p2-" in u for u in urls_at_dispatch))
+                self.assertEqual(self.read_sleep_args(), [["20"]] * 9 + [["30"]] * 16)
                 self._assert_all_curl_calls_carry_both_time_limits()
 
 

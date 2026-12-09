@@ -736,7 +736,6 @@ def _gh_api_bytes(
     *,
     max_bytes: int,
     retries: int = API_RETRIES,
-    retry_sleep: float = API_RETRY_SLEEP_SECONDS,
     cmd_timeout: float = 30.0,
 ) -> bytes:
     """Call `gh api <endpoint>` with bounded stdout read and retries."""
@@ -827,8 +826,8 @@ def _gh_api_bytes(
             raise
         except (OSError, subprocess.TimeoutExpired) as exc:
             last_error = str(exc)
-        if attempt < retries and retry_sleep > 0:
-            time.sleep(retry_sleep)
+        if attempt < retries:
+            subprocess.run(["sleep", str(API_RETRY_SLEEP_SECONDS)], check=True)
     raise RuntimeError(f"gh api {endpoint} failed after {retries} tries: {last_error}")
 
 
@@ -907,12 +906,6 @@ def _parser() -> argparse.ArgumentParser:
     decide.add_argument("--prior", type=Path, action=_Once)
     decide.add_argument("--main-repo", type=Path, required=True, action=_Once)
     decide.add_argument("--out", type=Path, required=True, action=_Once)
-    decide.add_argument(
-        "--retry-sleep",
-        type=_nonneg_float_argument,
-        default=None,
-        action=_Once,
-    )
 
     write = commands.add_parser("write", allow_abbrev=False)
     write.add_argument("--plan", type=Path, required=True, action=_Once)
@@ -1021,14 +1014,12 @@ def run(args: argparse.Namespace) -> int:
         policy = read_stage_d_policy(args.stage_d)
         prior_path = getattr(args, "prior", None)
         prior = read_list(prior_path) if prior_path is not None else None
-        retry_sleep = float(API_RETRY_SLEEP_SECONDS) if args.retry_sleep is None else float(args.retry_sleep)
-
         def fetch_runs_page(page: int) -> object:
             endpoint = (
                 f"repos/{REPO_SLUG}/actions/workflows/{DEPLOY_WORKFLOW_FILE}/runs"
                 f"?branch=main&per_page={RUNS_PER_PAGE}&page={page}"
             )
-            raw = _gh_api_bytes(endpoint, max_bytes=MAX_API_JSON_BYTES, retry_sleep=retry_sleep)
+            raw = _gh_api_bytes(endpoint, max_bytes=MAX_API_JSON_BYTES)
             return _strict_json(raw, f"workflow runs page {page}")
 
         def fetch_artifacts(run_id: int) -> object:
@@ -1036,14 +1027,12 @@ def run(args: argparse.Namespace) -> int:
                 f"repos/{REPO_SLUG}/actions/runs/{run_id}/artifacts"
                 f"?per_page={ARTIFACTS_PER_PAGE}"
             )
-            raw = _gh_api_bytes(endpoint, max_bytes=MAX_API_JSON_BYTES, retry_sleep=retry_sleep)
+            raw = _gh_api_bytes(endpoint, max_bytes=MAX_API_JSON_BYTES)
             return _strict_json(raw, f"run {run_id} artifacts")
 
         def download_artifact_zip(artifact_id: int) -> bytes:
             endpoint = f"repos/{REPO_SLUG}/actions/artifacts/{artifact_id}/zip"
-            return _gh_api_bytes(
-                endpoint, max_bytes=MAX_ARTIFACT_ZIP_BYTES, retry_sleep=retry_sleep
-            )
+            return _gh_api_bytes(endpoint, max_bytes=MAX_ARTIFACT_ZIP_BYTES)
 
         digests, degraded, reason = decide_next_digests(
             policy,

@@ -32,8 +32,8 @@
 # Written for the bash of the runners and for bash 3.2.
 set -euo pipefail
 
-CUSTODY_BRANCH=custody-list-gcp
-CUSTODY_REF="refs/heads/${CUSTODY_BRANCH}"
+BRANCH_NAME=custody-list-gcp
+BRANCH_REF="refs/heads/${BRANCH_NAME}"
 LIST_NAME=custody-accepted.json
 BUNDLE_NAME=custody-accepted.json.bundle
 STAGE_D_PATH=trust-page/gcp/stage-d-accepted.json
@@ -45,6 +45,11 @@ REPORT_ISSUE_TITLE="Custody list (gcp) needs attention"
 MAX_LIST_BYTES=16384
 MAX_POLICY_BYTES=16384
 MAX_BUNDLE_BYTES=65536
+STAGE_CMD_TIMEOUT_SECONDS=20
+CONFIRM_PHASE1_LOOKS=10
+CONFIRM_PHASE1_SLEEP_SECONDS=20
+CONFIRM_PHASE2_LOOKS=17
+CONFIRM_PHASE2_SLEEP_SECONDS=30
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOL=(python3 "${SCRIPT_DIR}/write-custody-list.py")
@@ -104,11 +109,20 @@ temporary_directory() {
 }
 
 sha256_file() {
-  python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+  fi
 }
 
 file_size_ok() {
-  python3 -c 'import os, sys; p, lim = sys.argv[1], int(sys.argv[2]); s = os.path.getsize(p); sys.exit(0 if 1 <= s <= lim else 1)' "$1" "$2"
+  local path="$1" limit="$2" size
+  [ -f "${path}" ] && [ ! -L "${path}" ] || return 1
+  size="$(wc -c < "${path}" | tr -d '[:space:]')" || return 1
+  [[ "${size}" =~ ^[0-9]+$ ]] && [ "${size}" -ge 1 ] && [ "${size}" -le "${limit}" ]
 }
 
 output() {
@@ -222,6 +236,20 @@ verify_pair() {
     "${list_file}" >/dev/null 2>&1 || return 1
 }
 
+# Verify a candidate (list, bundle) pair including log-time and non-expiry at NOW.
+# Prints issued_at on stdout when valid.
+verify_candidate_pair() {
+  local list_file="$1" bundle_file="$2" cert_der="$3" limit="$4" now="$5" issued
+  issued="$("${TOOL[@]}" check-pair --bundle "${bundle_file}" --cert-out "${cert_der}" --now "${now}" "${list_file}" 2>/dev/null)" || return 1
+  run_cmd "${limit}" openssl x509 -inform DER -noout -in "${cert_der}" >/dev/null 2>&1 || return 1
+  run_cmd "${limit}" cosign verify-blob --new-bundle-format \
+    --bundle "${bundle_file}" \
+    --certificate-identity "${SIGNER_IDENTITY}" \
+    --certificate-oidc-issuer "${OIDC_ISSUER}" \
+    "${list_file}" >/dev/null 2>&1 || return 1
+  printf '%s\n' "${issued}"
+}
+
 # Runner's clock in Unix seconds, once it agrees with api.github.com's Date header.
 checked_now() {
   local headers="$1/outside-clock.headers" now
@@ -237,7 +265,7 @@ checked_now() {
 # Returns 0 if present, 2 if absent, 1 on any read/network error.
 branch_exists_on_origin() {
   local repo_dir="$1" limit="$2" rc=0
-  if run_cmd "${limit}" git -C "${repo_dir}" ls-remote --exit-code --heads origin "${CUSTODY_REF}" >/dev/null 2>&1; then
+  if run_cmd "${limit}" git -C "${repo_dir}" ls-remote --exit-code --heads origin "${BRANCH_REF}" >/dev/null 2>&1; then
     return 0
   else
     rc=$?
@@ -252,7 +280,7 @@ issue() {
   local main_repo custody_repo stage_d_file stage_d_entry stage_d_size
   local has_prior=0 prior_commit="" prior_list prior_bundle plan_file
   local new_dir new_list new_bundle now list_blob bundle_blob tree commit
-  local count degraded new_sha retry_sleep rc=0
+  local count degraded new_sha rc=0
 
   command -v git >/dev/null 2>&1 || die "git is not installed"
   command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
@@ -291,41 +319,38 @@ issue() {
     die "could not read ${STAGE_D_PATH} from origin main"
 
   # Read prior accepted pair P from custody-list-gcp (or confirm branch is absent).
-  init_private_repo "${custody_repo}" || die "could not prepare private repository for ${CUSTODY_BRANCH}"
+  init_private_repo "${custody_repo}" || die "could not prepare private repository for ${BRANCH_NAME}"
   rc=0
   branch_exists_on_origin "${custody_repo}" 0 || rc=$?
   if [ "${rc}" -eq 0 ]; then
     has_prior=1
-    git -C "${custody_repo}" fetch --quiet --no-tags origin "${CUSTODY_REF}:refs/remotes/origin/${CUSTODY_BRANCH}" ||
-      die "could not fetch ${CUSTODY_BRANCH}; refusing to treat as no prior"
-    prior_commit="$(git -C "${custody_repo}" rev-parse --verify --quiet "refs/remotes/origin/${CUSTODY_BRANCH}^{commit}")" ||
-      die "could not resolve ${CUSTODY_BRANCH} head commit"
+    git -C "${custody_repo}" fetch --quiet --no-tags origin "${BRANCH_REF}:refs/remotes/origin/${BRANCH_NAME}" ||
+      die "could not fetch ${BRANCH_NAME}; refusing to treat as no prior"
+    prior_commit="$(git -C "${custody_repo}" rev-parse --verify --quiet "refs/remotes/origin/${BRANCH_NAME}^{commit}")" ||
+      die "could not resolve ${BRANCH_NAME} head commit"
     extract_branch_pair "${custody_repo}" "${prior_commit}" "${prior_list}" "${prior_bundle}" ||
-      die "${CUSTODY_BRANCH} tree is not the exact two regular custody files within size limits"
+      die "${BRANCH_NAME} tree is not the exact two regular custody files within size limits"
     verify_pair "${prior_list}" "${prior_bundle}" "${WORK_DIR}/prior.der" 0 ||
-      die "prior custody list on ${CUSTODY_BRANCH} (${prior_commit}) failed verification"
+      die "prior custody list on ${BRANCH_NAME} (${prior_commit}) failed verification"
   elif [ "${rc}" -eq 2 ]; then
     has_prior=0
-    note "${CUSTODY_BRANCH} branch does not exist yet; building the first list"
+    note "${BRANCH_NAME} branch does not exist yet; building the first list"
   else
-    die "could not read ${CUSTODY_BRANCH} from origin; an unreadable prior is never treated as no prior"
+    die "could not read ${BRANCH_NAME} from origin; an unreadable prior is never treated as no prior"
   fi
 
   # Decide the next digest set (Steps A and B).
-  retry_sleep="${CUSTODY_API_RETRY_SLEEP_SECONDS:-5}"
   if [ "${has_prior}" -eq 1 ]; then
     "${TOOL[@]}" decide \
       --stage-d "${stage_d_file}" \
       --prior "${prior_list}" \
       --main-repo "${main_repo}" \
-      --out "${plan_file}" \
-      --retry-sleep "${retry_sleep}"
+      --out "${plan_file}"
   else
     "${TOOL[@]}" decide \
       --stage-d "${stage_d_file}" \
       --main-repo "${main_repo}" \
-      --out "${plan_file}" \
-      --retry-sleep "${retry_sleep}"
+      --out "${plan_file}"
   fi
 
   # Check clock against outside time source and build the new list.
@@ -372,8 +397,8 @@ issue() {
     )"
   fi
   git -C "${custody_repo}" update-ref --no-deref HEAD "${commit}"
-  git -C "${custody_repo}" push origin "HEAD:${CUSTODY_REF}" ||
-    die "push to ${CUSTODY_BRANCH} was refused; not forcing or retrying"
+  git -C "${custody_repo}" push origin "HEAD:${BRANCH_REF}" ||
+    die "push to ${BRANCH_NAME} was refused; not forcing or retrying"
 
   # Write outputs only after the push succeeded.
   new_sha="$(sha256_file "${new_list}")"
@@ -383,15 +408,18 @@ issue() {
 }
 
 stage() {
-  local site_dir="${1:-}" base_url="${2:-}"
-  local cmd_timeout="${CUSTODY_STAGE_CMD_TIMEOUT:-20}"
+  stage_with_limit "${1:-}" "${2:-}" "${STAGE_CMD_TIMEOUT_SECONDS}"
+}
+
+stage_with_limit() {
+  local site_dir="${1:-}" base_url="${2:-}" cmd_timeout="${3:-}"
   local now cache_key
   local branch_repo branch_list branch_bundle branch_commit branch_ok=0 branch_issued=0 branch_reason="unavailable"
   local live_list live_bundle live_ok=0 live_issued=0 live_reason="unavailable"
   local winner="" win_list="" win_bundle="" win_issued=0 win_sha=""
 
-  if ! [[ "${cmd_timeout}" =~ ^[1-9][0-9]*$ ]] || [ "${cmd_timeout}" -gt 20 ]; then
-    cmd_timeout=20
+  if ! [[ "${cmd_timeout}" =~ ^[1-9][0-9]*$ ]] || [ "${cmd_timeout}" -gt "${STAGE_CMD_TIMEOUT_SECONDS}" ]; then
+    cmd_timeout="${STAGE_CMD_TIMEOUT_SECONDS}"
   fi
   if [ -z "${site_dir}" ] || [ -z "${base_url}" ] || [ ! -d "${site_dir}" ]; then
     note "stage: nothing staged (invalid site directory or base URL)"
@@ -418,11 +446,10 @@ stage() {
   mkdir -p "${WORK_DIR}/branch"
   if command -v git >/dev/null 2>&1 && init_private_repo "${branch_repo}" 2>/dev/null; then
     if run_cmd "${cmd_timeout}" git -C "${branch_repo}" fetch --quiet --no-tags --depth 1 \
-         origin "${CUSTODY_REF}:refs/remotes/origin/${CUSTODY_BRANCH}" >/dev/null 2>&1; then
-      if branch_commit="$(git -C "${branch_repo}" rev-parse --verify --quiet "refs/remotes/origin/${CUSTODY_BRANCH}^{commit}" 2>/dev/null)" &&
+         origin "${BRANCH_REF}:refs/remotes/origin/${BRANCH_NAME}" >/dev/null 2>&1; then
+      if branch_commit="$(git -C "${branch_repo}" rev-parse --verify --quiet "refs/remotes/origin/${BRANCH_NAME}^{commit}" 2>/dev/null)" &&
          extract_branch_pair "${branch_repo}" "${branch_commit}" "${branch_list}" "${branch_bundle}" 2>/dev/null; then
-        if verify_pair "${branch_list}" "${branch_bundle}" "${WORK_DIR}/branch.der" "${cmd_timeout}" &&
-           branch_issued="$("${TOOL[@]}" check-candidate --bundle "${branch_bundle}" --now "${now}" "${branch_list}" 2>/dev/null)"; then
+        if branch_issued="$(verify_candidate_pair "${branch_list}" "${branch_bundle}" "${WORK_DIR}/branch.der" "${cmd_timeout}" "${now}")"; then
           branch_ok=1
         else
           branch_reason="verification or expiry check failed"
@@ -448,8 +475,7 @@ stage() {
          -o "${live_bundle}" "${base_url}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-bundle" >/dev/null 2>&1 &&
        file_size_ok "${live_list}" "${MAX_LIST_BYTES}" &&
        file_size_ok "${live_bundle}" "${MAX_BUNDLE_BYTES}"; then
-      if verify_pair "${live_list}" "${live_bundle}" "${WORK_DIR}/live.der" "${cmd_timeout}" &&
-         live_issued="$("${TOOL[@]}" check-candidate --bundle "${live_bundle}" --now "${now}" "${live_list}" 2>/dev/null)"; then
+      if live_issued="$(verify_candidate_pair "${live_list}" "${live_bundle}" "${WORK_DIR}/live.der" "${cmd_timeout}" "${now}")"; then
         live_ok=1
       else
         live_reason="verification or expiry check failed"
@@ -559,12 +585,8 @@ confirm_look() {
       CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served list sha256 ${actual_sha} does not match expected ${expected}"$'\n'
       continue
     fi
-    if ! verify_pair "${list_file}" "${bundle_file}" "${host_dir}/cert.der" 0; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served pair failed signature or schema verification"$'\n'
-      continue
-    fi
-    if ! "${TOOL[@]}" check-candidate --bundle "${bundle_file}" --now "${now}" "${list_file}" >/dev/null 2>&1; then
-      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served pair failed log-time or expiry check"$'\n'
+    if ! verify_candidate_pair "${list_file}" "${bundle_file}" "${host_dir}/cert.der" 0 "${now}" >/dev/null; then
+      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served pair failed signature, schema, log-time or expiry verification"$'\n'
       continue
     fi
   done
@@ -573,10 +595,6 @@ confirm_look() {
 
 confirm() {
   local expected="${1:-}"
-  local phase1_looks="${CUSTODY_CONFIRM_PHASE1_LOOKS:-10}"
-  local phase1_sleep="${CUSTODY_CONFIRM_PHASE1_SLEEP_SECONDS:-20}"
-  local phase2_looks="${CUSTODY_CONFIRM_PHASE2_LOOKS:-17}"
-  local phase2_sleep="${CUSTODY_CONFIRM_PHASE2_SLEEP_SECONDS:-30}"
   local look
   require_sha256 "${expected}" "confirm needs the 64-hex SHA-256 of the expected custody list"
   command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
@@ -588,13 +606,13 @@ confirm() {
   CONFIRM_FAILURES=""
 
   # Phase 1: look every 20 seconds for 3 minutes (9 intervals across 10 looks).
-  for ((look = 1; look <= phase1_looks; look++)); do
+  for ((look = 1; look <= CONFIRM_PHASE1_LOOKS; look++)); do
     if confirm_look "${expected}" "p1-${look}"; then
       note "confirmed ${expected} on both trust hosts (phase 1 look ${look})"
       return 0
     fi
-    if (( look < phase1_looks )); then
-      sleep "${phase1_sleep}"
+    if (( look < CONFIRM_PHASE1_LOOKS )); then
+      sleep "${CONFIRM_PHASE1_SLEEP_SECONDS}"
     fi
   done
 
@@ -604,13 +622,13 @@ confirm() {
     die "could not start publish-trust-page.yml"
 
   # Phase 2: look every 30 seconds for 8 minutes (16 intervals across 17 looks).
-  for ((look = 1; look <= phase2_looks; look++)); do
+  for ((look = 1; look <= CONFIRM_PHASE2_LOOKS; look++)); do
     if confirm_look "${expected}" "p2-${look}"; then
       note "confirmed ${expected} on both trust hosts (phase 2 look ${look})"
       return 0
     fi
-    if (( look < phase2_looks )); then
-      sleep "${phase2_sleep}"
+    if (( look < CONFIRM_PHASE2_LOOKS )); then
+      sleep "${CONFIRM_PHASE2_SLEEP_SECONDS}"
     fi
   done
 
@@ -639,23 +657,23 @@ health() {
   rc=0
   branch_exists_on_origin "${health_repo}" 0 || rc=$?
   if [ "${rc}" -eq 2 ]; then
-    note "health: no ${CUSTODY_BRANCH} branch; nothing to check"
+    note "health: no ${BRANCH_NAME} branch; nothing to check"
     return 0
   elif [ "${rc}" -ne 0 ]; then
-    die "health: could not check ${CUSTODY_BRANCH} on origin"
+    die "health: could not check ${BRANCH_NAME} on origin"
   fi
 
   git -C "${health_repo}" fetch --quiet --no-tags --depth 1 \
-    origin "${CUSTODY_REF}:refs/remotes/origin/${CUSTODY_BRANCH}" ||
-    die "health: could not fetch ${CUSTODY_BRANCH}"
-  branch_commit="$(git -C "${health_repo}" rev-parse --verify --quiet "refs/remotes/origin/${CUSTODY_BRANCH}^{commit}")" ||
-    die "health: could not resolve ${CUSTODY_BRANCH} head commit"
+    origin "${BRANCH_REF}:refs/remotes/origin/${BRANCH_NAME}" ||
+    die "health: could not fetch ${BRANCH_NAME}"
+  branch_commit="$(git -C "${health_repo}" rev-parse --verify --quiet "refs/remotes/origin/${BRANCH_NAME}^{commit}")" ||
+    die "health: could not resolve ${BRANCH_NAME} head commit"
   extract_branch_pair "${health_repo}" "${branch_commit}" "${branch_list}" "${branch_bundle}" ||
-    die "health: ${CUSTODY_BRANCH} tree is not the exact two regular custody files within size limits"
+    die "health: ${BRANCH_NAME} tree is not the exact two regular custody files within size limits"
   verify_pair "${branch_list}" "${branch_bundle}" "${WORK_DIR}/branch.der" 0 ||
-    die "health: ${CUSTODY_BRANCH} pair failed verification"
+    die "health: ${BRANCH_NAME} pair failed verification"
   "${TOOL[@]}" check-log-time --bundle "${branch_bundle}" "${branch_list}" >/dev/null ||
-    die "health: ${CUSTODY_BRANCH} pair failed log-time check"
+    die "health: ${BRANCH_NAME} pair failed log-time check"
 
   now="$(date -u +%s)"
   if ! fresh_out="$("${TOOL[@]}" check-fresh --now "${now}" "${branch_list}" 2>&1)"; then
@@ -673,13 +691,13 @@ health() {
          -o "${host_list}" "${host}/gcp/${LIST_NAME}?nocache=${cache_key}-list" >/dev/null 2>&1; then
       problems+=("${host}: could not fetch /gcp/${LIST_NAME}")
     elif ! cmp -s "${branch_list}" "${host_list}"; then
-      problems+=("${host}: /gcp/${LIST_NAME} differs from ${CUSTODY_BRANCH}")
+      problems+=("${host}: /gcp/${LIST_NAME} differs from ${BRANCH_NAME}")
     fi
     if ! curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_BUNDLE_BYTES}" \
          -o "${host_bundle}" "${host}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-bundle" >/dev/null 2>&1; then
       problems+=("${host}: could not fetch /gcp/${BUNDLE_NAME}")
     elif ! cmp -s "${branch_bundle}" "${host_bundle}"; then
-      problems+=("${host}: /gcp/${BUNDLE_NAME} differs from ${CUSTODY_BRANCH}")
+      problems+=("${host}: /gcp/${BUNDLE_NAME} differs from ${BRANCH_NAME}")
     fi
   done
 
@@ -692,7 +710,7 @@ health() {
   fi
 
   branch_sha="$(sha256_file "${branch_list}")"
-  note "health: ok (${branch_sha}) on ${CUSTODY_BRANCH} and both trust hosts"
+  note "health: ok (${branch_sha}) on ${BRANCH_NAME} and both trust hosts"
 }
 
 report() {
@@ -786,13 +804,19 @@ print(matches[0] if matches else "")
   die "custody list run needs attention; see the issue comment and run log"
 }
 
-command="${1:-}"
-[ "$#" -gt 0 ] && shift
-case "${command}" in
-  issue) issue "$@" ;;
-  stage) stage "$@" ;;
-  confirm) confirm "$@" ;;
-  health) health "$@" ;;
-  report) report "$@" ;;
-  *) die "unknown command '${command}'" ;;
-esac
+main() {
+  local command="${1:-}"
+  [ "$#" -gt 0 ] && shift
+  case "${command}" in
+    issue) issue "$@" ;;
+    stage) stage "$@" ;;
+    confirm) confirm "$@" ;;
+    health) health "$@" ;;
+    report) report "$@" ;;
+    *) die "unknown command '${command}'" ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+  main "$@"
+fi
