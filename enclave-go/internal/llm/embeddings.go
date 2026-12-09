@@ -144,7 +144,8 @@ func invokeOpenAICompatibleEmbeddings(
 		return nil, classifyEmbeddingHTTPError(provider, resp.StatusCode, errBody)
 	}
 	var parsed struct {
-		Data []struct {
+		Model string `json:"model"`
+		Data  []struct {
 			Object    string          `json:"object"`
 			Embedding json.RawMessage `json:"embedding"`
 			Index     int             `json:"index"`
@@ -155,6 +156,10 @@ func invokeOpenAICompatibleEmbeddings(
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return nil, fmt.Errorf("llm/%s: decode embeddings response: %w", provider, err)
+	}
+	if provider == "doubleword" && (parsed.Model != upstreamModel || parsed.Usage.PromptTokens <= 0 ||
+		len(parsed.Data) != len(req.Inputs())) {
+		return nil, fmt.Errorf("llm/doubleword: invalid embedding identity, count or usage")
 	}
 	data := make([]qtypes.EmbeddingData, 0, len(parsed.Data))
 	for _, row := range parsed.Data {
@@ -192,6 +197,9 @@ func openAICompatibleEmbeddingWirePayload(
 	payload := map[string]any{
 		"model": embeddingUpstreamModel(provider, req.Model, upstreamModel),
 		"input": inputs,
+	}
+	if provider == "doubleword" {
+		payload["service_tier"] = "priority"
 	}
 	if req.EncodingFormat != "" {
 		payload["encoding_format"] = req.EncodingFormat

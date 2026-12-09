@@ -1343,9 +1343,20 @@ func directChatCompletionsPath(provider string) string {
 
 const doublewordKimi = "moonshotai/Kimi-K3.1-Pro"
 
+// Only use the control plane's opaque, case-sensitive upstream ID. Never
+// infer one from user input, strip the author, or accept routing suffixes.
+var doublewordID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$`)
+
+func doublewordChatID(id string) bool {
+	if strings.EqualFold(id, doublewordKimi) {
+		return id == doublewordKimi
+	}
+	return doublewordID.MatchString(id) && !strings.Contains(strings.ToLower(id), "embed")
+}
+
 func directModelID(provider, model, upstreamModel string) string {
 	if provider == "doubleword" {
-		if upstreamModel == doublewordKimi {
+		if doublewordChatID(upstreamModel) {
 			return upstreamModel
 		}
 		return ""
