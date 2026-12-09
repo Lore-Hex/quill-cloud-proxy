@@ -114,45 +114,74 @@ func (s *GCSStore) Get(ctx context.Context, name string) (StoredObject, error) {
 }
 
 func (s *GCSStore) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	stored, _, err := s.put(ctx, name, data, condition)
+	return stored, err
+}
+
+// PutTimed writes like Put and also returns the time the store recorded for
+// the generation it wrote: the object's timeCreated, which the store sets
+// when it creates a generation. If the answer carries no such time, that is
+// an error, and the object may have been written all the same.
+func (s *GCSStore) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
+	stored, timeCreated, err := s.put(ctx, name, data, condition)
+	if err != nil {
+		return TimedObject{}, err
+	}
+	var text string
+	if err := json.Unmarshal(timeCreated, &text); err != nil {
+		return TimedObject{}, fmt.Errorf("batch gcs put: the answer carries no valid time")
+	}
+	at, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return TimedObject{}, fmt.Errorf("batch gcs put: the answer carries no valid time")
+	}
+	return TimedObject{Name: name, Generation: stored.Generation, Stored: at}, nil
+}
+
+// put is the one write. It returns what Put returns, and the timeCreated of
+// the store's answer as the raw JSON it was sent as. Put does not look at
+// it, so no form of it can make a Put fail that succeeded before.
+func (s *GCSStore) put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, json.RawMessage, error) {
 	maxObjectBytes := s.objectLimit()
 	if int64(len(data)) > maxObjectBytes {
-		return StoredObject{}, fmt.Errorf("batch gcs put: object too large")
+		return StoredObject{}, nil, fmt.Errorf("batch gcs put: object too large")
 	}
 	token, err := s.tokens.Token(ctx)
 	if err != nil {
-		return StoredObject{}, fmt.Errorf("batch gcs token: %w", err)
+		return StoredObject{}, nil, fmt.Errorf("batch gcs token: %w", err)
 	}
 	values := url.Values{"uploadType": {"media"}, "name": {name}}
 	values.Set("ifGenerationMatch", strconv.FormatInt(condition.Generation, 10))
 	reqURL := fmt.Sprintf("%s/b/%s/o?%s", gcsUploadBase, url.PathEscape(s.bucket), values.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(data))
 	if err != nil {
-		return StoredObject{}, err
+		return StoredObject{}, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := s.httpc.Do(req)
 	if err != nil {
-		return StoredObject{}, fmt.Errorf("batch gcs put: %w", err)
+		return StoredObject{}, nil, fmt.Errorf("batch gcs put: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusPreconditionFailed {
-		return StoredObject{}, ErrPrecondition
+		return StoredObject{}, nil, ErrPrecondition
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return StoredObject{}, gcsStatusError("put", resp)
+		return StoredObject{}, nil, gcsStatusError("put", resp)
 	}
 	var metadata struct {
-		Generation string `json:"generation"`
+		Generation  string          `json:"generation"`
+		TimeCreated json.RawMessage `json:"timeCreated"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&metadata); err != nil {
-		return StoredObject{}, fmt.Errorf("batch gcs put metadata: %w", err)
+		return StoredObject{}, nil, fmt.Errorf("batch gcs put metadata: %w", err)
 	}
 	generation, err := strconv.ParseInt(metadata.Generation, 10, 64)
 	if err != nil || generation <= 0 {
-		return StoredObject{}, fmt.Errorf("batch gcs put: invalid generation")
+		return StoredObject{}, nil, fmt.Errorf("batch gcs put: invalid generation")
 	}
-	return StoredObject{Name: name, Data: append([]byte(nil), data...), Generation: generation}, nil
+	return StoredObject{Name: name, Data: append([]byte(nil), data...), Generation: generation}, metadata.TimeCreated, nil
 }
 
 func (s *GCSStore) Delete(ctx context.Context, name string, generation int64) error {
@@ -240,6 +269,71 @@ func (s *GCSStore) List(
 			continue
 		}
 		out = append(out, ObjectMeta{Name: item.Name, Generation: generation})
+	}
+	return out, decoded.NextPageToken, nil
+}
+
+// ListTimed lists like List and returns each entry's generation and the time
+// the store recorded for it (timeCreated). Unlike List it leaves nothing out:
+// an entry whose name, generation or time is missing or does not parse fails
+// the whole listing.
+func (s *GCSStore) ListTimed(
+	ctx context.Context,
+	prefix string,
+	limit int,
+	pageToken string,
+) ([]TimedObject, string, error) {
+	token, err := s.tokens.Token(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("batch gcs token: %w", err)
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	values := url.Values{
+		"prefix":     {prefix},
+		"maxResults": {strconv.Itoa(limit)},
+		"fields":     {"items(name,generation,timeCreated),nextPageToken"},
+	}
+	if pageToken != "" {
+		values.Set("pageToken", pageToken)
+	}
+	reqURL := fmt.Sprintf("%s/b/%s/o?%s", gcsAPIBase, url.PathEscape(s.bucket), values.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := s.httpc.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("batch gcs list: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", gcsStatusError("list", resp)
+	}
+	var decoded struct {
+		NextPageToken string `json:"nextPageToken"`
+		Items         []struct {
+			Name        string `json:"name"`
+			Generation  string `json:"generation"`
+			TimeCreated string `json:"timeCreated"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&decoded); err != nil {
+		return nil, "", fmt.Errorf("batch gcs list decode: %w", err)
+	}
+	out := make([]TimedObject, 0, len(decoded.Items))
+	for _, item := range decoded.Items {
+		generation, err := strconv.ParseInt(item.Generation, 10, 64)
+		if err != nil || generation <= 0 || item.Name == "" {
+			return nil, "", fmt.Errorf("batch gcs list: an entry without a valid name and generation")
+		}
+		at, err := time.Parse(time.RFC3339Nano, item.TimeCreated)
+		if err != nil {
+			return nil, "", fmt.Errorf("batch gcs list: an entry without a valid time")
+		}
+		out = append(out, TimedObject{Name: item.Name, Generation: generation, Stored: at})
 	}
 	return out, decoded.NextPageToken, nil
 }
