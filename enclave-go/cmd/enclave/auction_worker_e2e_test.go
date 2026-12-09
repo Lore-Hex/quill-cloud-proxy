@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,10 @@ import (
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
+
+// grantPriceInResult finds the price of the test's grant, 4321, where it
+// stands as a number of its own: with no hex digit before or after it.
+var grantPriceInResult = regexp.MustCompile(`(^|[^0-9a-fA-F])4321([^0-9a-fA-F]|$)`)
 
 type e2eMemoryStore struct {
 	mu            sync.Mutex
@@ -387,10 +392,17 @@ func TestAuctionWorkerT20EndToEndWithRealBatchEnclaveExecutor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, secret := range []string{grantFixture.Provider, grantFixture.UpstreamModel, grantFixture.EndpointID, "msg_upstream_secret", "4321"} {
+		for _, secret := range []string{grantFixture.Provider, grantFixture.UpstreamModel, grantFixture.EndpointID, "msg_upstream_secret"} {
 			if bytes.Contains(rawResult, []byte(secret)) {
 				t.Fatalf("result[%d] leaked %q: %s", i, secret, string(rawResult))
 			}
+		}
+		// The grant's price would be in a result as a number. Its digits
+		// alone are also found in a request id that happens to hold them
+		// (the ids are random hex), so they count only where no hex digit
+		// stands beside them.
+		if grantPriceInResult.Match(rawResult) {
+			t.Fatalf("result[%d] leaked the grant's price: %s", i, string(rawResult))
 		}
 	}
 }
