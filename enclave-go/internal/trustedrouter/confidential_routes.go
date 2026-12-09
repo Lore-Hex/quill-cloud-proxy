@@ -34,6 +34,7 @@ var confidentialRoutes = map[[3]string]bool{
 	{"tinfoil", "openai/gpt-oss-120b", "gpt-oss-120b"}:                                                true,
 	{"tinfoil", "openai/gpt-oss-safeguard-120b", "gpt-oss-safeguard-120b"}:                            true,
 	{"tinfoil", "openai/whisper-large-v3-turbo", "whisper-large-v3-turbo"}:                            false,
+	{"tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil", "qwen-embed-text"}:                               true, // Own ID: never mixes vectors with non-confidential qwen/qwen3-embedding-0.6b hosts.
 	{"tinfoil", "qwen/qwen3-tts", "qwen3-tts"}:                                                        false,
 	{"tinfoil", "thinkingmachines/inkling-2-small", "inkling-2-small"}:                                false,
 	{"tinfoil", "z-ai/glm-5.3", "glm-5-3"}:                                                            true,
