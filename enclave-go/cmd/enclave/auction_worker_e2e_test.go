@@ -39,8 +39,13 @@ var generatedResultIDs = []struct {
 // in a number, in a text, and in something that only looks like an id.
 func resultLeaksGrantPrice(t *testing.T, rawResult []byte) bool {
 	t.Helper()
+	// Numbers are kept as they are written: read as floats, a long one
+	// would be rounded and one with an exponent written another way, and
+	// the digits could be gone before they are looked for.
+	decoder := json.NewDecoder(bytes.NewReader(rawResult))
+	decoder.UseNumber()
 	var result map[string]any
-	if err := json.Unmarshal(rawResult, &result); err != nil {
+	if err := decoder.Decode(&result); err != nil {
 		t.Fatalf("a result that is no JSON object: %v", err)
 	}
 	for _, id := range generatedResultIDs {
@@ -77,6 +82,10 @@ func TestTheGrantPriceCheckSeesThePriceEverywhereButInTheThreeGeneratedIDs(t *te
 		`{"id":"batch_req_4321","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b4a321330de0","body":{"id":"chatcmpl-0f0321aa06cbc6a589e0bb87b4a3300d"}}}`:                       true,
 		`{"id":"batch_req_5de90321638a3380b9da3f53","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b44321330de0ff","body":{"id":"chatcmpl-0f0321aa06cbc6a589e0bb87b4a3300d"}}}`: true,
 		`{"id":"batch_req_5de90321638a3380b9da3f53","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b4a321330de0","body":{"id":"cmpl-4321"}}}`:                                   true,
+		// Numbers that a float would round or write another way.
+		`{` + ids + `,"usage":{"cost":100000000000004321}}}}`: true,
+		`{` + ids + `,"usage":{"cost":4321e100}}}}`:           true,
+		`{` + ids + `,"usage":{"cost":0.4321}}}}`:             true,
 		// A result without a body to look into.
 		`{"id":"batch_req_5de94321638a3380b9da3f53","error":{"code":"x"}}`:    false,
 		`{"id":"batch_req_5de90321638a3380b9da3f53","error":{"code":"4321"}}`: true,
