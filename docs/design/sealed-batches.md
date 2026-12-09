@@ -480,13 +480,15 @@ earlier, and a list that was published was reported as needing attention.
 2700 seconds is 45 minutes. That does not cover the worst that day could
 have produced: the trust page run that `confirm` started took 28 minutes and
 the mirror run that it started 42, which one after the other is about 70;
-the list was earlier only because other runs of the two publishers, which
-begin when a release run or a trust record run ends, carried it. Phase two
-is not made long enough for that too, for this reason: a `confirm` that is
-still looking keeps the next run of this workflow waiting (the whole
-workflow is one concurrency group), and that run is the one that issues the
-next list. Phase two ends at the first good look, so its length costs time
-only when the list is late. `confirm` does not rely on the mirror
+the list was earlier only because other runs carried it: a trust page run
+begins when a release run or a trust record run ends, and a mirror run
+begins when a trust page run has ended in success. Phase two is not made
+long enough for that too, for this reason: a `confirm` that is still
+looking keeps the next run of this workflow waiting (the whole workflow is
+one concurrency group), that run is the one that issues the next list, and
+the report of a run that needs attention waits for `confirm` as well.
+Phase two ends at the first good look, so its length costs time only when
+the list is late. `confirm` does not rely on the mirror
 publisher following that publisher run by itself. On the first real run, on
 2026-12-09, the publisher run that `confirm` had started published the trust
 page and no mirror run was seen to begin, so the second host never had the
