@@ -47,6 +47,8 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"openai/gpt-image-2",
 		"openai/gpt-image-2.5-flare",
 		"openai/gpt-image-2.5-sunburst",
+		"openai/gpt-image-2.6-flare",
+		"openai/gpt-image-2.6-sunburst",
 		"qwen/qwen-image-2.1-pro",
 		"qwen/qwen-image-3",
 		"qwen/qwen-image-3-pro",

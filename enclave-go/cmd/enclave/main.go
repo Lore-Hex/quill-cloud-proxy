@@ -301,6 +301,7 @@ func main() {
 	imageProviderGateway = imagegen.NewRegistry(imageProviderKeys(boot), llm.NewProviderHTTPClient())
 	webFetchProviderGateway = webfetch.New(llm.NewProviderHTTPClient(), boot.DeepSeekAPIKey)
 	speechProviderGateway = speech.New(llm.NewProviderHTTPClient(), map[string]string{
+		"minimax":   boot.MiniMaxAPIKey,
 		"deepinfra": boot.DeepInfraAPIKey,
 		"grok":      boot.GrokAPIKey, "mistral": boot.MistralAPIKey,
 		"google-ai-studio": boot.GeminiAPIKey,
