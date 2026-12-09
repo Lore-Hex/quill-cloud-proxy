@@ -1,0 +1,398 @@
+# Sealed batches, step 5: image and video batches
+
+Status: design, not built, and the furthest out of the five steps. The
+formats and rules below are meant to be complete enough to build from.
+"Open points" at the end lists what has to be settled against the image
+and video code of the day before building starts. It stands on step 3
+(`sealed-batches-step-3.md`) and step 4 (`sealed-batches-step-4.md`).
+
+## What this step adds
+
+Batches for the gateway's image and video routes (`/v1/images` and
+`/v1/videos` today), sealed like text batches. Nothing about text batches
+changes, and nothing is refused that was accepted before: unsealed text
+batches stay accepted.
+
+Why this is a step of its own. A text batch is a list of small JSON
+requests and small JSON answers, sent and returned in one HTTP body each.
+A media batch is not:
+
+| | Text batch | Media batch |
+| --- | --- | --- |
+| A request | a few KiB of JSON | JSON plus, for some models, reference images, frames or an input video: up to hundreds of MiB |
+| An answer | up to 64 MiB of JSON, usually a few KiB | one or more files: an image up to 32 MiB, a video up to about 100 MiB with today's providers |
+| The whole batch | fits the 32 MiB create body, answers fit one reply | fits neither |
+| At the provider | one call per item | for video: a job that is started, polled and downloaded, over minutes |
+
+So this step adds three things: **inputs sent in sealed parts**, **outputs
+stored and returned in sealed parts**, and **batch kinds** for the two
+routes with their own limits and their own per-item state.
+
+## Rules for this code
+
+Rules 1 to 6 of step 3 hold unchanged. In addition:
+
+1. **A media batch is sealed.** There is no unsealed media batch. The kinds
+   are new, so nobody depends on an unsealed form, and an unsealed one
+   would put customers' images and videos under a key that an enclave
+   holding the epoch can use.
+2. **Nothing large is ever whole in memory** on either side. Inputs are
+   sealed, sent, opened and stored part by part; outputs are fetched from
+   the provider, sealed and stored part by part; the client opens and
+   writes them part by part.
+3. **Any instance that may use the epoch can take any part.** No step of
+   an upload depends on the instance that took the step before.
+4. **A part is bound to its place.** A part opens only as the part it was
+   sealed as: of this batch, this item, this file, this position, and as
+   the last part or not. A file cannot be cut short, extended, reordered or
+   stitched from two files without a part failing to open.
+5. **An output file is one answer.** It is sealed to the customer's key,
+   signed by the epoch, and covered by the 7 days like any answer. The
+   enclave keeps nothing that opens it.
+
+## Batch kinds
+
+| `endpoint` of the create | Items | Outputs |
+| --- | --- | --- |
+| `/v1/images` | the request body of the image route | the route's JSON answer, and each image as a file |
+| `/v1/videos` | the request body of the video route's create | the job's final status as JSON, and the video as a file |
+
+- Both are managed jobs in step 2's sense: the gateway runs each item
+  through the route's ordinary path, with its authorization, pricing and
+  provider choice. There is no Pool for media in this step and no
+  provider-native path.
+- A media batch has a 24-hour deadline and step 3's hard end.
+- The job record's `kind` stays `managed`. The manifest (`v` 3, record
+  `schema` 3) says which route the batch is for and that it has parts.
+
+## Sending the inputs
+
+A media create is step 3's sealed create with two differences: an item may
+name **files**, and the files are sent afterwards.
+
+**The item.** The plaintext of sealed request `i` is
+
+    {"custom_id":"..","body":{..},
+     "files":[{"bytes":<n>,"sha256":"<64 hex>","media_type":"image/png"}, ..]}
+
+Where the route's body would carry a file (a reference image, a frame, an
+input video; as a data URL or a base64 field today), the batch's body
+carries `{"$file":<k>}` instead, the index into the item's `files`. A body
+that carries media inline is refused: inside a batch, media goes in parts.
+An item without files has no `files` field and is complete as it is.
+
+**The create.** The body is step 3's, with `"parts":true` in the `sealed`
+block when any item has files. The enclave opens and validates the items
+as in step 3, checks the declared sizes against the kind's limits, and
+then:
+
+- With no files in the batch, the create is step 3's create: the job
+  exists and runs.
+- With files, the job is created in the state `uploading`. Its manifest
+  and input are written as always, and its record says `uploading`. It is
+  not run. The reply is `202` with the receipt, as in step 3.
+
+**The parts secret.** At the create, the enclave takes 32 bytes from the
+create's HPKE context by the context's export function (RFC 9180, section
+5.3), with the label of Appendix D. The client does the same on its side.
+Nobody else can: it takes the epoch's private key or the sender's
+ephemeral one. The enclave stores the secret in the manifest, under the
+held key. From then on a part needs no HPKE and no seal window to be
+opened, only an instance that may use the epoch.
+
+**A part.** A file is cut into parts of 4 MiB (the last one shorter). Part
+`p` of file `k` of item `i` is encrypted with AES-256-GCM under a key
+derived from the parts secret for exactly that file, with the part's
+position as the nonce and its place as additional data (Appendix D):
+
+    PUT /api/beta/batches/{id}/items/{i}/files/{k}/parts/{p}
+    TR-Sealed-Header: ..      TR-Sealed-Enc: ..
+    <the sealed part: at most 4 MiB and 16 bytes>
+
+The instance checks the caller as step 3's reads do (the two headers hash
+to the id, the header's owner is the caller), opens the part, and stores
+it under the held key, create-only, at a name that follows from the id,
+`i`, `k` and `p`. A part that is already stored is answered as stored: a
+client may send a part again. Parts can be sent in any order and several
+at once.
+
+**The commit.**
+
+    POST /api/beta/batches/{id}/commit
+
+The instance checks that every declared part of every file is stored, and
+that each file's parts together have the declared length and SHA-256. Then
+it rewrites the record from `uploading` to `validating`, and the job runs.
+A commit of a job that is already committed is answered as the first one
+was. A file that does not match is `400` naming the item and the file;
+the client can send the right parts and commit again while the upload
+window is open.
+
+**The upload window.** A job that is `uploading` has 24 hours from its
+create to be committed. After that the first worker that meets it ends it
+as `expired` with nothing run and nothing charged, and its parts are
+deleted. The job's deadline is 24 hours from the **commit**; the hard end
+of step 3 is counted from there too, and the manifest's `end_bound` is
+written for the latest possible commit, so that the epoch's rule can be
+checked once, at the create.
+
+What an observer of storage or of the network sees more than for a text
+batch: how many files each item has, and each file's size.
+
+## Running a media item
+
+The worker runs item `i` through the route's ordinary path, as a text
+item is run through `serveOne` today. Where the body says `{"$file":k}`,
+the path is given a reader over the stored parts of that file, opened one
+part at a time.
+
+**Images** are one call to the provider. Its answer, JSON and image
+bytes, is sealed as below when the call returns.
+
+**Videos** are jobs at the provider. The item goes through three states,
+each written under the held key before the next step is taken, as the
+provider-native state of a text batch is today:
+
+| State | Written when | After a stop, the next worker |
+| --- | --- | --- |
+| `submitted`, with the provider's job id | the provider accepted the job | polls that job; it does not submit again |
+| `ready`, with where to fetch the file | the provider says it is done | fetches |
+| done | the output is stored | nothing |
+
+The request that submits a job carries the item's idempotency key, as
+text items do, so a submit whose answer was lost is not charged twice;
+where a provider cannot guarantee that, "Open points" applies.
+
+The permission, the clearance and the hard end of steps 2 and 3 are asked
+before each of these steps, the polls and the fetch included.
+
+## The outputs
+
+An item's answer is step 3's answer, with files.
+
+**The JSON.** Sealed and signed exactly as in step 3. Where the route's
+answer would carry media (base64 image data, a URL at the provider), the
+stored answer carries `{"$file":<k>}` and a `files` list:
+
+    "files":[{"bytes":<n>,"media_type":"video/mp4","parts":<count>,
+              "enc":"<base64>","digest":"<64 hex>"}]
+
+A provider's URL is never passed on: the enclave fetches the file and the
+customer gets it from us, sealed.
+
+**A file.** One HPKE sender context to the customer's result key for each
+file, with an `info` that names the batch, the item and the file. The
+file is cut into parts of 4 MiB; part `p` is the context's `p`-th message,
+with its position and whether it is the last as additional data. `enc` is
+in the JSON above. `digest` is a hash over the hashes of the sealed parts
+in order (Appendix D), and the answer's signature covers the JSON, so it
+covers every part of every file.
+
+Parts are stored create-only as they are produced, at names that follow
+from the id, the index, the file and the part. The answer object, with its
+signature and the item's state, is written last: an item whose parts are
+there and whose answer is not has not finished, and its parts are
+replaced when it runs again.
+
+The enclave seals a part and drops it. It never holds a whole file, and it
+keeps nothing that opens one.
+
+## Fetching
+
+The job, its status and the JSON answers are read as in step 3, with the
+finished-answers branch and everything it does not need. A media batch's
+reply does not carry the files. Each is fetched on its own:
+
+    GET /api/beta/batches/{id}/items/{i}/files/{k}
+
+with the two headers. The instance checks the caller as always, and
+streams the stored parts in order, each as stored, framed by its length.
+It needs no epoch for a finished job. A range of parts can be asked for
+(`?from=<p>`), so that a download that broke off goes on where it
+stopped.
+
+The client opens each part as it arrives, checks the running hash of the
+sealed parts against `digest` at the end, and writes the plaintext to a
+file. Until the digest has matched it treats what it wrote as not yet
+verified: the SDK writes to a temporary name and renames at the end.
+
+## Deleting and the seven days
+
+As in step 3. Deleting a job removes its files' parts with everything
+else, and the 7 days apply to them. The parts of inputs are deleted when
+the job ends, with the input. For media this is where most of the storage
+is, so the deletion task takes these jobs first: an ended media job's
+parts are removed as soon as its 7 days are over, before the task goes on
+with its walk.
+
+## Limits
+
+Starting values, to be set from what the routes allow on the day:
+
+| Thing | Limit |
+| --- | --- |
+| Items in a media batch | 1,000 |
+| Files in one item | 8 |
+| One input file | 256 MiB |
+| All input files of a batch | 16 GiB |
+| One output file | 512 MiB |
+| A part | 4 MiB |
+| Parts of one file | 64 (inputs), 128 (outputs) |
+| Upload window | 24 hours from the create |
+| Parts stored for an account at one time | a quota that the control plane sets; a create that would pass it is refused before anything is stored |
+
+The last row is new and matters: a media batch lets a caller store
+gigabytes with us for a day without having run anything. The create
+therefore asks the control plane to hold the batch's worst-case storage
+against the account before the first part is taken, as a Pool batch holds
+its price today.
+
+## Answers and log lines
+
+| Case | Answer |
+| --- | --- |
+| A media create without a `sealed` block | `400 sealed_batch_required` |
+| Media inline in an item's body | `400`, naming the item |
+| A declared file over a limit, too many files or items | `400` |
+| The account's storage hold is refused | `402` or `429`, as the control plane says |
+| A part for a job that is not `uploading` | `409 batch_not_uploading` |
+| A part that does not open | `400 sealed_part_invalid` |
+| A part beyond the declared count or length | `400` |
+| A commit with parts missing | `409 batch_parts_missing`, with how many |
+| A commit whose file does not match its declared length or hash | `400`, naming the item and the file |
+| An upload window that ran out | the job is `expired`; a part or a commit is `409 batch_not_uploading` |
+| A file of an item that has not finished | `409 batch_item_not_finished` |
+
+Log lines, none with a prompt, a file name the customer chose, or a byte
+of media: `batch.media_created` (batch id, kind, items, files, bytes),
+`batch.media_committed`, `batch.media_item` (batch id, index, the state it
+moved to), `batch.media_upload_expired`.
+
+## SDKs and the tool
+
+Step 4's clients gain, in each language:
+
+- `create` takes items whose files are paths or readers. It hashes each
+  file while reading it once, seals the items, creates the job, then sends
+  the parts, several at once, and commits. The job file records which
+  parts were acknowledged, so a stopped upload goes on from there.
+- `results` yields each answer with its files as handles;
+  `file.save(path)` fetches, opens, checks and renames.
+- The tool: `trustedrouter batch create items.jsonl --files-from dir/`,
+  `trustedrouter batch files job.sealed.json --out dir/`.
+- The vectors gain the parts secret, sealed input parts, sealed output
+  parts and a file digest, with one case for each way a part can be out of
+  place.
+
+## Order of releases
+
+1. The reader: an image that knows manifest `v` 3 and record `schema` 3,
+   the part routes, and the file route, with the media kinds switched off
+   (`sealedMediaMode` `off`: a media create is refused as an unknown
+   endpoint is today).
+2. `sealedMediaMode` `images`, when no image older than the reader runs.
+3. `sealedMediaMode` `images+videos`, after images have run in production.
+
+Each is a compiled constant, a reviewed change and a release, like every
+switch of this design.
+
+## Tests for step 5
+
+- **Byte formats**: vectors for the parts secret, a part's key, nonce and
+  additional data, an output file's `info`, its parts and its digest.
+- **A part is bound to its place**: a part sent as another part, another
+  file, another item or another batch does not open; a file cut short,
+  extended by a part, or with its last part not marked last is refused at
+  the commit (inputs) or by the client (outputs).
+- **Any instance takes any part**: parts of one file sent to several
+  instances in one process, in any order, some twice, commit on another.
+- **Nothing large in memory**: with files near the limits, the enclave's
+  and the client's memory stay bounded by a few parts.
+- **Uploading**: a job that is `uploading` is never run; a commit with a
+  part missing or a wrong file runs nothing; the window ends the job with
+  nothing charged and its parts deleted; the storage hold is taken before
+  the first part and released at the end.
+- **Video items**: a stop after each state is taken up from that state; a
+  submit is never repeated for a job whose `submitted` state is stored;
+  the hard end ends polling.
+- **Outputs**: a provider's URL never reaches the customer; an answer
+  whose parts are incomplete does not exist; a rerun replaces parts.
+- **Fetching**: with a keyring that holds no epoch, a finished job's files
+  are served; a broken download goes on from a part; a changed, missing or
+  reordered part is refused by the client and nothing is renamed into
+  place.
+- **Off**: with `sealedMediaMode` off a media create is today's answer for
+  an unknown endpoint, byte for byte.
+- Every refusing test is shown to fail when its check is removed.
+
+## Decisions this document takes
+
+| Decision | Taken here | The other way |
+| --- | --- | --- |
+| Unsealed media batches | none | Accept them as text batches are accepted; then media sits under a key an enclave can use, for no existing customer's sake |
+| How large inputs travel | sealed parts after the create, any order, any instance | One streamed upload; cannot be resumed and ties the upload to one instance |
+| The key of the parts | exported from the create's HPKE context, kept in the manifest | A second HPKE message per part; then every part needs the epoch's private key and its seal window |
+| Outputs in the reply | never; each file is fetched on its own | Inline as base64; does not fit |
+| Pool for media | not in this step | Media grants need the auction to price images and seconds |
+| The deadline | 24 hours from the commit | From the create; then a slow upload eats the run's time |
+
+## Open points
+
+To settle against the code of the day before this step is built. None
+changes the formats above.
+
+1. **Idempotent submits.** Which video providers accept an idempotency
+   key on the submit. For one that does not, a stop between the submit and
+   the stored `submitted` state can start a second job; the item then
+   needs the provider's list of recent jobs, or the provider is left out
+   of batches.
+2. **What the routes charge and when.** The image and video routes
+   authorize and settle in their own ways (per image, per second of
+   video). The batch worker has to reuse those paths as the text worker
+   reuses `serveOne`, and "Money" of step 2 needs a row for a video job
+   that was submitted and never fetched.
+3. **Confidential routes.** Which image and video providers run in
+   enclaves, if any. Public text for media batches has to say that the
+   provider sees the prompt and the media, as it says for text.
+4. **Audio.** Speech and transcription have the same shape (a file in, or
+   a file out) and fit these formats. They are not in this step's scope
+   because the decisions name text, image and video.
+5. **The storage hold.** The control plane has no hold for storage today.
+   Its unit (bytes for a time), its price if any, and its quota are the
+   owner's to decide.
+6. **Limits.** The table above, against what the providers of the day
+   take and return.
+
+---
+
+# Appendix D: byte formats for step 5
+
+`canonical` and the field types are those of Appendix A of
+`sealed-batches.md`. The header, the batch id and the answer formats are
+step 3's.
+
+| Structure | Label or rule | Fields in order |
+| --- | --- | --- |
+| parts secret (32 bytes) | the create's HPKE context's export, with the exporter context `trustedrouter-sealed-v1/batch-parts` | |
+| key of the parts of input file `k` of item `i` (32 bytes) | HKDF-Expand(SHA-256, the parts secret, `canonical(label, i, k)`) | label `trustedrouter-sealed-v1/batch-part-key`, `i` u64, `k` u64 |
+| nonce of input part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
+| additional data of input part `p` | `trustedrouter-sealed-v1/batch-part` | batch id text, `i` u64, `k` u64, `p` u64, `last` u64 (1 for the file's last part, else 0) |
+| `info` of an output file's HPKE context | `trustedrouter-sealed-v1/batch-file` | batch id text, header hash, index u64, `k` u64, run text (empty) |
+| additional data of output part `p` | `trustedrouter-sealed-v1/batch-file-part` | `p` u64, `last` u64 |
+| digest of an output file | `trustedrouter-sealed-v1/batch-file-digest` (SHA-256 of the canonical bytes) | part count u64, then the SHA-256 of each sealed part in order, each as a hash |
+
+An input part is AES-256-GCM with the key, nonce and additional data
+above. A key is used for one file, and a file has at most 64 parts, so no
+nonce repeats under a key. An output part is a message of an HPKE context
+in the result key's suite; the context counts the messages.
+
+The `sealed` block of a media create has `"parts":true` after `count` when
+any item has files. The header gains nothing: what the files are is in the
+sealed items, which the header's context covers.
+
+| Object | Limit | Fields |
+| --- | --- | --- |
+| item plaintext of a media create | part of the create | `custom_id`, `body`, and when it has files `files` [{`bytes` integer of at least 1, `sha256` hex 64, `media_type`}] |
+| manifest, `v` 3 | 16 KiB | the fields of `v` 2, and after `sealed`: `media` {`route`, `parts_secret` base64 of 32 bytes, `files` integer, `bytes` integer} |
+| stored answer of a media item | as step 3 | step 3's fields, and after `ciphertext`: `files` [{`bytes`, `media_type`, `parts` integer of at least 1, `enc` base64, `digest` hex 64}]. The signature input of step 3 gains, after the ciphertext's hash, the SHA-256 of the `files` array's stored bytes |
+| stored input part, stored output part | 4 MiB and the format's overhead | an input part is a format 3 artifact under the held key; an output part is the sealed bytes as they are returned |

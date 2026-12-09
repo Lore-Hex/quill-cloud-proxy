@@ -1,0 +1,399 @@
+# Sealed batches: rollout plan
+
+How the five steps of sealed batches reach production: in which order, on
+what condition each stage begins, who has to do what, what is watched, what
+stops a stage, and how to go back. The designs are `sealed-batches.md`
+(the goal, steps 1 and 2 in full, the byte formats of both),
+`sealed-batches-step-3.md`, `sealed-batches-step-4.md` and
+`sealed-batches-step-5.md`. Where this plan and a design disagree about a
+condition, the design is right and this plan has to be corrected.
+
+## The shape of it
+
+- **Every stage is a release.** A switch is a compiled constant in
+  `cmd/enclave`. Turning one is a reviewed change, a new image digest, and
+  a rollout through the release pipeline, region by region, like any
+  other (`gateway-release-trains.md`). Nothing is turned on by an
+  environment variable, a flag or a console.
+- **Every stage starts off and is told apart from the last.** A stage
+  ships code that does nothing new until the next stage's switch. Each
+  switch has tests that pin what the earlier position does, and those
+  tests stay when the switch moves, so that the way back is always a
+  tested state.
+- **Readers before writers.** Whatever writes a new format ships one
+  release after everything that has to read it.
+- **Soaks are counted in events, not only in days.** A stage has to see
+  the things that can break it: releases, a rotation of the epoch, real
+  traffic. Days alone do not end a stage.
+- **Going back is a release too**, to a tested earlier position. From two
+  points on, going back is limited, and the plan says where: after `held`
+  no image older than the first one that handles format 3; after the end
+  of the cloud key no image that can call the cloud key service.
+
+## The switches
+
+| Constant | Positions | Step |
+| --- | --- | --- |
+| `sealedCustodyMode` | `off`, `dark` | 1 |
+| `sealedStorageMode` | `off`, `shadow`, `held` | 2 |
+| `sealedCreateMode` | `off`, `accept` | 3 |
+| `sealedMediaMode` | `off`, `images`, `images+videos` | 5 |
+
+Allowed together, and pinned by a test that refuses every other
+combination:
+
+| Custody | Storage | Create | Media |
+| --- | --- | --- | --- |
+| `off` | `off` | `off` | `off` |
+| `dark` | `off`, `shadow` or `held` | `off` | `off` |
+| `dark` | `held` | `accept` | any |
+
+## Stages
+
+| # | Stage | Begins when | Ends when |
+| --- | --- | --- | --- |
+| 1a | Custody runs, dark | the custody list is issued and can be verified from both trust hosts; the gateway's verifier accepts the list's signer | two releases and one rotation of the epoch have passed with every epoch held by every instance afterwards |
+| 1b | The deploy reports custody | 1a has started | it has reported through one release |
+| 1c | Proof of possession, the drain state, the deploy gate | 1b | the gate has passed and has refused, each in a real release or a rehearsal of one |
+| 2a | Format 3 code, storage switch off | any time; independent of 1a to 1c | every piece is merged and an image with all of it runs everywhere |
+| 2b | `shadow` | 1a has ended; 2a has ended; the store's acceptance test has passed | 14 days, two releases and one rotation with the counts the design names at zero |
+| 2c | `held` | 2b has ended; 1c has ended; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
+| 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
+| 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
+| 3b | `accept`: sealed creates | 3a has ended; the reference client's vectors pass | does not end |
+| 4 | SDK batch clients and the tool | the vectors exist (with 3a) | the three SDKs are released without the preview label |
+| 5a | Media reader | 3b, 4 | an image with it runs everywhere |
+| 5b | `images`, then `images+videos` | 5a has ended; the open points of step 5 are settled | does not end |
+
+Stages 2a and 4 are building, and run beside the soaks. The soaks are what
+the calendar is made of ("Calendar").
+
+### 1a. Custody runs, dark
+
+**What ships.** `sealedCustodyMode` `dark`. Every GCP gateway instance
+runs the custody manager: it fetches the custody list, exchanges hand-off
+messages through the drop in the batch bucket, makes the first epoch when
+nobody holds one, and serves `GET /sealing-key`. Nothing uses the key.
+
+**Before.**
+
+- The custody list's own workflow issues the list at each release and once
+  a day, and its confirm step passes on both trust hosts.
+- The image's sidecar accepts the list's signer.
+- The guards of the `off` state run against a build of the same tree with
+  the switch at `off`, so that the way back stays tested.
+
+**The owner.** The two access grants that every new image needs before it
+is admitted, as for any release. Nothing else.
+
+**What to watch**, in the instances' logs:
+
+| Line | Expected |
+| --- | --- |
+| `custody.started` | once for each instance |
+| `custody.list_accepted` | at each new list |
+| `custody.epoch_created` | once in the first release, by one instance (two if two started cold at the same moment; both epochs then spread and one is preferred everywhere); then once at each rotation |
+| `custody.merged` | on each instance that takes an epoch from another |
+| `custody.handoff_refused`, `custody.list_refused` (counts, once a minute) | none in steady state. A few while a release is in progress and the new image is not on every holder's list yet |
+| `custody.error` (counts by operation, once a minute) | none |
+| `custody.epoch_conflict`, `custody.capacity` | never |
+
+And from outside: `GET /sealing-key` on every instance, checked by the
+reference check (`tools/sealing_key_check.py monitor`): each answer
+verifies, and all instances name the same epochs.
+
+**What this stage is for.** "Ways the key is lost" in `sealed-batches.md`
+lists six. Dark mode exists to meet them before a job depends on the key.
+The stage has done its work when the key has been carried across two
+releases and one rotation without help.
+
+**It has to stop** (back to `off`) if serving is affected in any way:
+slower attestation answers than the one extra mint the design allows, any
+effect on request latency or errors, growth of memory or of storage
+operations beyond the budgets. Custody that merely does not work (refused
+hand-offs, epochs that do not spread) is not a reason to go back: it is
+what the stage is there to find, and it is fixed forward.
+
+**The way back.** The literal at `off`, one release.
+
+**What it costs.** Each instance lists one storage prefix every five
+seconds and writes a few small objects an hour. One more attestation
+token every 30 minutes on each instance.
+
+**Public text.** Nothing changes. No claim is made about a key that no job
+uses.
+
+### 1b. The deploy reports custody
+
+A job of its own in the release workflow, beside the rollout and not part
+of it (the rollout's own time is fully spoken for), that runs the
+reference check's monitor against every instance before the first region
+rolls and after each region, and prints each instance's image digest, its
+epochs and its list's issue time. It reports and cannot fail the release.
+
+It is the record that stage 1a's end condition is read from: after each
+region, every instance that is not being replaced holds every epoch.
+
+### 1c. Proof of possession, the drain state, the deploy gate
+
+`sealed-batches.md`, "Operations". Three pieces, each off until the next:
+
+1. `GET /sealing-key/proof` and the drain attribute, in the image. The
+   proof answers; draining stops an instance from making epochs.
+2. The gate in the release workflow, reporting only: before each action
+   that replaces instances it drains the cohort, collects the proofs, and
+   prints whether two instances outside the cohort hold every epoch the
+   cohort holds.
+3. The gate blocking: a release does not delete a cohort whose epochs are
+   not held twice elsewhere.
+
+The third has to be in force before `held`: from there on, a rollout that
+loses the epochs loses jobs. It is rehearsed first: a release in which the
+gate is made to refuse (a cohort drained while the others are held back
+from the hand-off in a test project, or a dry run against recorded
+answers) shows that it stops the deletion.
+
+**The way back.** Each piece is a workflow change or a switch; the gate
+can be put back to reporting by a reviewed change.
+
+### 2a. Format 3 code, storage switch off
+
+Merged piece by piece, each reviewed against step 2's design and each
+doing nothing in production: the byte formats, the held key's interface
+and the format 3 protector, the store's times with the permission and the
+holder marks, the loss rule with the marker and the two tasks, the looks
+for a marker (reads and work), then the adapter to the keyring, the
+service's paths for managed and Pool jobs, the side fields of `shadow`,
+and the switch.
+
+It ends with **image 1**: the first image that carries all of it. From
+image 1 on, every image handles a format 3 job that it finds, whatever its
+own switch says. No job gets the format yet.
+
+Before the next stage, once: **the store's acceptance test** against the
+real bucket (the time of a write, the times in a listing, a listing that
+follows a write, the conditions of a mark's rewrite, a listing that begins
+behind a name). It runs with the deploy's identity in a prefix of its own
+and leaves nothing behind.
+
+### 2b. `shadow`
+
+**What ships.** `sealedStorageMode` `shadow`. A job is stored as today,
+and beside it what format 3 would have had: the manifest, the epoch's wrap
+of each data key, the record's MAC. Instances that hold the epoch check
+what they find beside each job. Nothing fails that would not fail today.
+The holder marks, the permission and the three tasks run as they will in
+`held`, and nothing is stopped and nothing is given up.
+
+**What to watch.** One line a minute, `batch.custody`:
+
+| Count | Has to be |
+| --- | --- |
+| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero over the whole stage |
+| `side_ok` | counted for each operation (create, read, claim, rewrite, finishing, recovery after a stop), for managed and for Pool jobs, on every image that ran |
+| `no_epoch_at_create` and `no_manifest_at_create` together | under one in a thousand creates |
+| `side_none` with `not_usable` | only in the first minutes of an instance |
+
+**It ends** when all of this is true at once: 14 days since the last image
+without this code stopped running anywhere; two releases and one rotation
+inside those days; the counts as above; the tests of step 2 pass; the
+acceptance test has passed.
+
+A count that is not zero restarts the 14 days once its cause is fixed. The
+days are there to see the fix hold.
+
+**The way back.** `off`. A job created in `shadow` is a job of today's
+format; an image without this code reads it and drops the fields beside
+it.
+
+**Public text.** Nothing changes.
+
+### 2c. `held`
+
+**What ships.** `sealedStorageMode` `held`. A new job is stored in format
+3: under a key that only the custody epoch can unwrap, with a sealed
+manifest and an authenticated record. No cloud key service can release
+its data keys.
+
+**Before**, all of it (`sealed-batches.md`, "Shadow"):
+
+- 2b has ended, and no image older than image 1 runs anywhere.
+- The deploy gate of 1c blocks.
+- **The owner:** the bucket's deletion age is 45 days, not 30.
+- **The owner:** two things are confirmed at the control plane: it ends an
+  authorization that nobody settled, and it refuses to cancel an order for
+  a key hash that does not own it.
+
+**What changes for customers.** A create while no instance holds a usable
+epoch is answered `503 sealing_key_unavailable` with a time to come back,
+where today it would have been accepted. If an epoch is lost, the jobs
+under it fail once the loss is established (`410 sealing_key_lost`) and
+have to be submitted again. Both are rare by design and both are new, so
+they go into the public documentation of batches with this release.
+
+**What to watch.** The lines of step 2: `batch.custody_invalid` (a failed
+check; should not occur), `batch.key_lost` and `batch.key_lost_retry`
+(should not occur while the key is held), the rate of
+`503 sealing_key_unavailable` on creates and reads, and the custody lines
+of 1a. An alert on any `batch.key_lost` and on any `custody.epoch_*`
+line that is not a planned rotation.
+
+**It has to stop** if epochs are lost in ordinary releases, or if
+`sealing_key_unavailable` is answered outside the first minutes of an
+instance. Going back means `shadow`: new jobs are stored as before, and
+the format 3 jobs that exist keep being served by every image from image
+1 on.
+
+**The way back has a floor from here.** No image older than image 1 may
+run, as a rollback target either: it could not read the format 3 jobs
+that exist, and if it replaced every holder the epochs would be lost.
+
+**Public text.** From this release: batches are stored under a key that
+no cloud key service can release, and their records are authenticated.
+Still not: sealed. An unsealed batch is protected at rest, and an enclave
+that holds the key can read it.
+
+### 2d. The end of the cloud key
+
+When no job of the old format is left (none under either active prefix,
+and the last object of a finished one is older than the bucket's deletion
+age), a release removes the code that reads the old formats and calls the
+cloud key service, and **the owner** withdraws the key's grant from the
+gateway. The test is the empty prefixes, not a number of days.
+
+From here on no image that can call the cloud key service may run, as a
+rollback target either.
+
+### 3a. Step 3's reader
+
+**What ships.** An image that reads schema 2, serves the finished-answers
+branch and the delete route, and runs the deletion task.
+`sealedCreateMode` stays `off`. From this image on, the answers of an
+ended job are deleted 7 days after its end, and a customer can delete
+them earlier.
+
+**Public text.** The 7 days and the delete route, in the documentation of
+batches, with the release that starts them.
+
+**The way back.** The image before it. The deletion task stops with it;
+nothing it deleted comes back.
+
+### 3b. `accept`: sealed creates
+
+**What ships.** `sealedCreateMode` `accept`. A create with a `sealed`
+block is opened, run and answered sealed.
+
+**Before.**
+
+- 3a runs everywhere.
+- The vectors of step 3 pass in the gateway and in the reference client.
+- The rotation constant of step 1 is at 72 hours (step 3, "Epochs"), in
+  an image that has rolled out.
+
+**The first sealed batches are ours.** With the owner's yes for each paid
+run, on a workspace kept for probes: one managed batch and one Pool batch
+from the reference client; then one from each SDK, each read by another
+SDK from its job file. For each: the receipt verifies, every answer
+verifies and opens, a second read from a build of the gateway that holds
+no epoch returns the same answers, a delete removes them, and nothing of
+the requests or the answers is in any log line of the run.
+
+**What to watch.** `batch.sealed_created`, `batch.sealed_refused` by
+reason (a rise in `sealing_key_unknown` means epochs are not spreading;
+a rise in `sealing_key_expired` means clients hold old key documents),
+`batch.final`, `batch.hard_end` (should be rare; each line is a request
+that was paid for and not stored), `batch.deleted`.
+
+**It has to stop** (back to `off`: sealed creates are refused again, and
+the sealed jobs that exist run to their end and stay readable) if a
+sealed job's content appears anywhere it must not, if receipts or answers
+fail to verify in the field, or if `batch.hard_end` is not rare.
+
+**Public text.** From this release the claim of `sealed-batches.md` is
+made, for sealed batches only and in its words: nobody, the operator
+included, can read a sealed batch without first publishing a gateway
+release that does it. Beside it, every time: the model provider sees the
+request unless the customer asks for confidential routes; what stays
+visible; what happens when a key is lost.
+
+### 4. SDK batch clients and the tool
+
+1. The vectors and the reference client, with 3a.
+2. The three SDKs with a batch client, as a preview, before 3b. `create`
+   refuses clearly while the gateway does not take sealed batches.
+3. With 3b: the runs above. Then the preview label comes off, the three
+   together.
+4. The other SDKs from the same vectors.
+
+An SDK release is not a gateway release and needs no soak of its own; its
+gate is the vectors and the run across SDKs.
+
+### 5. Media
+
+`sealed-batches-step-5.md`, "Order of releases": the reader with
+`sealedMediaMode` `off`; then `images`; then `images+videos`. Before the
+reader: the six open points of that document are settled, the storage
+hold among them, which is the owner's to decide.
+
+## Calendar
+
+No dates. What cannot be shortened:
+
+| From | To | At least |
+| --- | --- | --- |
+| `dark` rolls out | the end of 1a | one rotation of the epoch, which is 7 days with step 1's constants, and two releases |
+| the end of 1a, image 1, the acceptance test | `shadow` rolls out | one release |
+| `shadow` rolls out | `held` may roll out | 14 days with two releases and one rotation |
+| `held` | step 3's reader | one release; the code can be reviewed and merged during `shadow` |
+| the reader | `accept` | one release |
+
+So the first sealed batch in production is at least **four weeks** after
+`dark` rolls out, if every soak is clean the first time and all the code
+is ready when its stage opens. The building that has to be finished in
+those weeks: the rest of step 2 (2a), 1b and 1c, step 3, the vectors and
+three SDK clients. A soak that has to restart adds its length again.
+
+The work is ordered so that the soaks start as early as they can: `dark`
+first, because everything waits for it; then whatever `shadow` needs;
+then the paths of `held`, which `shadow`'s 14 days leave time for.
+
+## The owner's part
+
+Everything else is a reviewed change and a release.
+
+| When | What |
+| --- | --- |
+| Every release | the two access grants for the new image, as today |
+| Before `held` | the bucket's deletion age from 30 to 45 days |
+| Before `held` | the two confirmations at the control plane |
+| Before the first sealed batches (3b) | a yes for each paid run on the probe workspace |
+| At 2d | withdrawing the cloud key's grant from the gateway |
+| Before step 5 | the storage hold: its unit, its quota, its price if any |
+| Any time | the decisions that the step documents list at their ends; each can be changed until its step is built |
+
+## When something goes wrong
+
+| What | In `dark` | In `shadow` | In `held` and after |
+| --- | --- | --- | --- |
+| Every holder stops at once; the epoch is gone | Nothing depends on it. New instances make a new epoch. The stage's count of clean releases starts again | The same, and `would_give_up` shows what `held` would have lost | Jobs under that epoch are given up once the loss is established. Customers submit them again. Finished answers of sealed jobs stay fetchable. Find out why two holders outside the cohort were not enough, before the next release |
+| Hand-off is refused everywhere (a list the holders do not accept, a token rule that production does not meet) | Fix forward; each instance keeps what it has | Fix forward | The deploy gate refuses to replace holders. Do not go around it: fix the cause and release again |
+| The custody list expires | Holders keep their keys and hand out none. Issue a list (its workflow, by hand if the schedule failed) | The same | The same, and no new sealed batch can be submitted until a list is issued, because clients cannot verify a key |
+| An instance holds an epoch and cannot write its mark | Not applicable | It counts `self_stopped` | It stops itself after 30 minutes; if every holder is in that state for two hours, their jobs are given up. A failing storage prefix shows as jobs that stand still: look at the marks first |
+| A release has to be taken back | The image before it | The image before it | Not further back than image 1; after 2d not to any image that can call the cloud key service |
+| A check beside a job fails | Not applicable | `side_failed`: a defect or a changed object. The stage does not end until it is explained | `batch.custody_invalid`: the job is passed over and never given up for it. A person looks at it |
+
+A release that failed is followed by a new one from a fix. It is not run
+again as it was.
+
+## Status
+
+As of 2026-12-09. This section is the one part of the plan that goes
+stale; the pull requests and the release log are the record.
+
+| Stage | State |
+| --- | --- |
+| Designs | Steps 1 and 2 in full, reviewed and merged. Steps 3, 4, 5 and this plan: these documents |
+| 1a | Every piece of step 1 is merged and deployed with the switch at `off`: the core, the token verifier, the list's verification in the sidecar, the manager, the wiring, the custody list's workflow, the reference check. The first custody list is issued. The change that turns the switch to `dark` is in review |
+| 1b, 1c | Not started |
+| 2a | Merged: the byte formats (deployed), the held key's interface and the format 3 protector, the store's times with the permission and the holder marks. In review: the loss rule with the marker and the two tasks. Written: the looks for a marker. Not started: the adapter, the service's paths, the side fields, the switch |
+| 2b and later | Not started |
