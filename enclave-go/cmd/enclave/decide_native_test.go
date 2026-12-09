@@ -629,6 +629,24 @@ func TestGooglePinnedDecision(t *testing.T) {
 	testHostedPin(t, "google/gemini-decision-1", "google-ai-studio", "gemini-decision-1")
 }
 
+func TestManagedDecisionPins(t *testing.T) {
+	for _, tc := range []struct{ model, host, native string }{
+		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max"},
+		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance"},
+		{"upstage/solar-decide", "upstage", "solar-decide"},
+		{"upstage/solar-decide-flash", "upstage", "solar-decide-flash"},
+		{"jaredpalmer/kev-4b", "siliconflow", "Kev-4B"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			testHostedPin(t, tc.model, tc.host, tc.native)
+			body := strings.Replace(decideBody, "typesafe-ai/jev", tc.model, 1)
+			if status, _ := runDecide(t, &fakeDecider{}, body); status != 503 {
+				t.Errorf("unauthorized managed decision returned %d", status)
+			}
+		})
+	}
+}
+
 func testHostedPin(t *testing.T, model, host, upstream string) {
 	t.Helper()
 	prefs := fmt.Sprintf(`"provider":{"only":[%q],"allow_fallbacks":false,"usage":"credits"}`, host)
