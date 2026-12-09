@@ -11,14 +11,21 @@ embedded in the verifier fork, and they keep verifying: a signing certificate
 is checked at the transparency log's integrated time, not at the time of the
 test.
 
+- `custody_list.json`: the first custody list, `custody-accepted.json` of the
+  branch `custody-list-gcp` as issued on 2026-12-09, signed by
+  `custody-list-gcp.yml` on main with a protobuf bundle. The custody list
+  check accepts this signer and this bundle format.
 - `gcp_signed_blob.json`: `trust-page/gcp/stage-d-accepted.json` as of
   2026-12-08, signed by `publish-trust-gcp.yml` on main with a protobuf
-  bundle. The custody list check accepts this signer and this bundle format,
-  so the pair stands in for a signed custody list.
+  bundle. That workflow signs files of main whatever they hold, and it was
+  the accepted signer before the custody list had a signer of its own: a
+  sound signature by a signer that is refused now.
 - `azure_rollout_signed_blob.json`: one file of
   `trust-page/trust/azure-builds/`, signed by `rollout-azure-gateway.yml` on
   main with a protobuf bundle. A sound signature by another workflow of this
   repository.
 - `gcp_legacy_bundle_blob.json`: `trust-page/gcp-release.json` as of
   2026-12-08, signed by `publish-trust-gcp.yml` on main with a legacy cosign
-  bundle. The accepted signer in a bundle format that is refused.
+  bundle: a bundle format that is refused, whoever signed. (The custody
+  list's own workflow writes protobuf bundles only, so there is no real
+  bundle of this format by the accepted signer.)

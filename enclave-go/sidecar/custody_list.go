@@ -56,7 +56,7 @@ const (
 
 	// The custody list is signed by the GCP trust publisher workflow on the
 	// main branch. Both values are compared as whole strings, not as patterns.
-	custodyListSignerIdentity = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main"
+	custodyListSignerIdentity = "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main"
 	custodyListSignerIssuer   = "https://token.actions.githubusercontent.com"
 
 	// The list and the bundle as decoded bytes, and the whole request with
