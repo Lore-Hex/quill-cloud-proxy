@@ -1490,8 +1490,8 @@ func TestAuctionInstantFallbackToOrdinaryHandling(t *testing.T) {
 			} else {
 				orderStatus.Store(tc.registerStatus)
 			}
-			var filled atomic.Int32
-			var openQty atomic.Int32
+			var filled atomic.Int64
+			var openQty atomic.Int64
 			openQty.Store(2)
 
 			h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
@@ -1569,8 +1569,8 @@ func TestAuctionInstantFallbackToOrdinaryHandling(t *testing.T) {
 				}, nil
 			}
 			h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-				filled.Store(int32(req.DeliveredQuantity))
-				openQty.Store(int32(2 - req.DeliveredQuantity))
+				filled.Store(int64(req.DeliveredQuantity))
+				openQty.Store(int64(2 - req.DeliveredQuantity))
 				return &trustedrouter.AuctionGrantSettleResult{
 					GrantID:             req.GrantID,
 					Status:              "settled",
@@ -1851,8 +1851,8 @@ func TestAuctionInstantFallbackAfterClaimLoopOrderOpen(t *testing.T) {
 	var statusCalls atomic.Int32
 	var postClaimStatus atomic.Value
 	postClaimStatus.Store("partially_filled")
-	var filled atomic.Int32
-	var openQty atomic.Int32
+	var filled atomic.Int64
+	var openQty atomic.Int64
 	openQty.Store(0)
 
 	h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
@@ -1911,7 +1911,7 @@ func TestAuctionInstantFallbackAfterClaimLoopOrderOpen(t *testing.T) {
 		return &trustedrouter.AuctionGrantsClaimResult{}, nil
 	}
 	h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-		newFilled := filled.Add(int32(req.DeliveredQuantity))
+		newFilled := filled.Add(int64(req.DeliveredQuantity))
 		openQty.Store(3 - newFilled)
 		return &trustedrouter.AuctionGrantSettleResult{
 			GrantID:             req.GrantID,
@@ -2581,6 +2581,7 @@ func TestAuctionInstantGuardedLines(t *testing.T) {
 
 		// Direct nil-context guard in tryStartAuctionBatch.
 		var ran atomic.Bool
+		//nolint:staticcheck // Explicitly verify the nil-context guard.
 		if st := h.service.tryStartAuctionBatch(nil, "batch_pool_0123456789abcdef0123456789abcdef", func(context.Context) {
 			ran.Store(true)
 		}); st != auctionStartContextDone || ran.Load() {
