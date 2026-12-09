@@ -76,6 +76,20 @@ func IsTinfoilModel(model string) bool {
 	return strings.HasPrefix(model, "tinfoil/") && HostedModels[model]
 }
 
+// ManagedDecision binds each prepaid, text-only route to its exact wire ID.
+// Catalog publication and metering remain separate control-plane gates.
+func ManagedDecision(model string) (host, native string) {
+	switch model {
+	case "nace-ai/drex-max", "nace-ai/drex-max-finance":
+		return "deepinfra", model
+	case "upstage/solar-decide", "upstage/solar-decide-flash":
+		return "upstage", strings.TrimPrefix(model, "upstage/")
+	case "jaredpalmer/kev-4b":
+		return "siliconflow", "Kev-4B"
+	}
+	return "", ""
+}
+
 // System1 models are discovered from a priced, canaried catalog. Recognizing
 // their namespace does not authorize them: the control plane must still issue
 // an exact model/provider endpoint before any paid inference can happen.
@@ -85,7 +99,8 @@ func IsSystem1Model(model string) bool {
 }
 
 func IsHostedModel(model string) bool {
-	return HostedModels[model] || IsSystem1Model(model)
+	host, _ := ManagedDecision(model)
+	return HostedModels[model] || IsSystem1Model(model) || host != ""
 }
 
 // TrustedRouter's named decision models: one short, stable name per tuned
