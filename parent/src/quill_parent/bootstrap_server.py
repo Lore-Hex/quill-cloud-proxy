@@ -151,6 +151,7 @@ _PROVIDER_KEYS: Final[tuple[tuple[str, str], ...]] = (
 # Consumed only by the offline sealed-bundle builder, never by a parent fetch loop.
 _SEALED_ONLY_PROVIDER_KEYS: Final[tuple[tuple[str, str], ...]] = (
     ("databricks_unity_token", "trustedrouter-databricks-unity-token"),
+    ("nimbleway_api_key", "trustedrouter-nimbleway-api-key"),
 )
 
 # Simple provider-owned OpenAI-compatible endpoints share one bounded map in

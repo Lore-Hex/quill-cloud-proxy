@@ -9,6 +9,10 @@ The GCP multi-provider image selects `trustedrouter-nimbleway-api-key` via
 `QUILL_NIMBLEWAY_SECRET` (operator source: `NIMBLEWAY_API_KEY`). Grant access
 only at that secret to the existing gateway workload. No key in request bodies,
 workflow inputs, VM metadata or logs. Other clouds are not activated here.
+Azure leaves the selector empty until a sealed bundle carries the key.
+The AWS offline builder requires the key or an explicit omission. Never
+provision it through the parent. The measured AWS client uses CID 3 port
+8144 for TLS to the exact Nimbleway API host.
 
 [Search Lite](https://docs.nimbleway.com/nimble-sdk/web-tools/search) gets
 the generated query, optional domain filters (50 per list), result count and
