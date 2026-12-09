@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -75,6 +76,22 @@ func TestLiveTinfoilExpandedModels(t *testing.T) {
 			}
 		})
 	}
+	t.Run("qwen-embed-text", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		response, err := client.InvokeEmbedding(ctx, &qtypes.EmbeddingRequest{Model: "qwen/qwen3-embedding-0.6b-tinfoil", Input: "synthetic model availability check"}, InvokeOptions{Provider: "tinfoil", UpstreamModel: "qwen-embed-text"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Data) != 1 || response.Usage.PromptTokens <= 0 {
+			t.Fatal("invalid embedding or missing usage")
+		}
+		// Embedding is raw JSON: decode it, Qwen3-Embedding-0.6B returns 1024 floats.
+		var vector []float64
+		if err := json.Unmarshal(response.Data[0].Embedding, &vector); err != nil || len(vector) != 1024 {
+			t.Fatalf("embedding is not a 1024-float vector: len=%d err=%v", len(vector), err)
+		}
+	})
 	t.Run("nomic-embed-text", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()

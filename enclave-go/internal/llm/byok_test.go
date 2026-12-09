@@ -649,6 +649,7 @@ func TestPerProviderNativeMaps(t *testing.T) {
 		{"tinfoil", "meta-llama/llama-3.3-70b-instruct", "llama3-3-70b"},
 		{"tinfoil", "openai/gpt-oss-120b", "gpt-oss-120b"},
 		{"tinfoil", "nomic-ai/nomic-embed-text", "nomic-embed-text"},
+		{"tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil", "qwen-embed-text"},
 		// together — newly backfilled
 		{"together", "meta-llama/llama-3.1-70b-instruct", "meta-llama/Llama-3.1-70B-Instruct-Turbo"},
 		{"together", "mistralai/mixtral-8x7b-instruct", "mistralai/Mixtral-8x7B-Instruct-v0.1"},
