@@ -20,8 +20,9 @@ condition, the design is right and this plan has to be corrected.
   switch has tests that pin what the earlier position does, and those
   tests stay when the switch moves, so that the way back is always a
   tested state.
-- **Readers before writers.** Whatever writes a new format ships one
-  release after everything that has to read it.
+- **Readers before writers.** Whatever writes a new format, or a marker
+  that has to be kept, ships one release after everything that has to
+  read it.
 - **Soaks are counted in events, not only in days.** A stage has to see
   the things that can break it: releases, a rotation of the epoch, real
   traffic. Days alone do not end a stage.
@@ -36,41 +37,65 @@ condition, the design is right and this plan has to be corrected.
 | Constant | Positions | Step |
 | --- | --- | --- |
 | `sealedCustodyMode` | `off`, `dark` | 1 |
-| `sealedStorageMode` | `off`, `shadow`, `held` | 2 |
+| `sealedStorageMode` | `off`, `shadow`, `held`; from stage 2d on `held`, `closed` | 2 |
 | `sealedCreateMode` | `off`, `accept` | 3 |
+| `sealedDeleteMode` | `off`, `on` | 3 |
 | `sealedMediaMode` | `off`, `images`, `images+videos` | 5 |
 
 Allowed together, and pinned by a test that refuses every other
 combination:
 
-| Custody | Storage | Create | Media |
-| --- | --- | --- | --- |
-| `off` | `off` | `off` | `off` |
-| `dark` | `off`, `shadow` or `held` | `off` | `off` |
-| `dark` | `held` | `accept` | any |
+| Custody | Storage | Create | Delete | Media |
+| --- | --- | --- | --- | --- |
+| `off` | `off` | `off` | `off` | `off` |
+| `dark` | `off`, `shadow` or `held` | `off` | `off` | `off` |
+| `dark` | `shadow` or `held` | `off` | `on` | `off` |
+| `dark` | `held` | `accept` | `on` or `off` | any |
+
+Two of these exist only as ways back, and no stage goes forward into
+them: `shadow` with deleting `on` (storage taken back while deleting
+stays), and `accept` with deleting `off` (deleting taken back while
+sealed creates stay).
+
+**The storage switch after the cloud key.** `off` and `shadow` store a
+new job under the cloud key service. The release of stage 2d removes the
+code that can do that, and with it those two positions. It adds one,
+`closed`: every `POST /api/beta/batches` is answered
+`503 batch_creates_closed` with `Retry-After: 3600`, before anything is
+opened, written or registered, and everything else is as under `held`.
+The jobs that exist are run, read, finished and deleted, and the parts
+and the commit of a media job that was created before are still taken.
+From 2d on, `closed` may stand wherever the table above says `held`. The
+change that makes that release also corrects the switch's table in
+`sealed-batches.md`.
 
 ## How far back
 
-An image that cannot read what is already stored must not run, as a
-rollback target either. Every stage that starts writing something new
-raises that floor, and the strongest floor that applies is the one that
-counts:
+An image that cannot read what is already stored, or that does not keep
+a decision that was already answered, must not run, as a rollback target
+either. Every stage that starts writing something new raises that floor.
+The rows below are capabilities, not dates: a target has to meet every
+row whose stage has been on in production, in whatever order the stages
+were reached (2d may come before or after 3a to 3c).
 
 | Once this has been on in production | No image may run that |
 | --- | --- |
 | `held` (2c) | is older than image 1, the first that handles format 3; or does not run custody; or is not on the custody list in force (it could not receive the epochs, and if it replaced every holder they would be lost) |
-| the end of the cloud key (2d) | can call the cloud key service |
-| `accept` (3b) | is older than step 3's reader: it would pass every schema 2 job over, sealed jobs would stop, and nothing would serve their finished answers |
+| the end of the cloud key (2d) | can call the cloud key service. So none with storage at `off` or `shadow` |
+| deleting (3b) | does not honour a deletion marker and remove what it names: none older than step 3's reader. An older image would serve again a job whose deletion was answered, and would stop the removal |
+| `accept` (3c) | is older than step 3's reader: it would pass every schema 2 job over, sealed jobs would stop, and nothing would serve their finished answers |
 | `images` (5b) | is older than step 5's reader, for the same reason with schema 3 |
 
 Taking a stage back therefore means building the current image again with
 one switch moved, through the allowed positions:
 
-| To stop | Build the current image with |
-| --- | --- |
-| new format 3 jobs | storage `shadow` (only while create is `off`: turn that back first) |
-| new sealed creates | create `off`, which needs media `off` |
-| new media batches | media `off` |
+| To stop | Build the current image with | Allowed |
+| --- | --- | --- |
+| new format 3 jobs | storage `shadow` | before 2d only, and only while create is `off` (turn that back first) |
+| every new batch | storage `closed` | from 2d on, when the position exists. Before 2d, `shadow` stops new format 3 jobs, and the plan needs no more |
+| new sealed creates | create `off`, which needs media `off` | always |
+| deleting | delete `off` | always. Markers that exist are still honoured, and what they name is still removed |
+| new media batches | media `off` | always |
 
 The jobs that exist keep being read and run by that image. Nothing in
 this plan takes custody back to `off` once `held` has been on.
@@ -87,9 +112,10 @@ this plan takes custody back to `off` once `held` has been on.
 | 2c | `held` | 2b has ended; 1c has ended; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
 | 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
 | 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
-| 3b | `accept`: sealed creates | 3a has ended; the reference client's vectors pass | does not end |
+| 3b | Deleting: the delete route and the 7 days | 3a has ended | deletions by owners and by age have run in production, and one release has passed with them |
+| 3c | `accept`: sealed creates | 3b has ended; the reference client's vectors pass | does not end |
 | 4 | SDK batch clients and the tool | the vectors exist (with 3a) | the three SDKs are released without the preview label |
-| 5a | Media reader | 3b, 4 | an image with it runs everywhere |
+| 5a | Media reader | 3c, 4 | an image with it runs everywhere |
 | 5b | `images`, then `images+videos` | 5a has ended; the open points of step 5 are settled | does not end |
 
 Stages 2a and 4 are building, and run beside the soaks. The soaks are what
@@ -274,7 +300,8 @@ line that is not a planned rotation.
 `sealing_key_unavailable` is answered outside the first minutes of an
 instance. Going back means the current image with storage at `shadow`:
 new jobs are stored as before, and the format 3 jobs that exist keep
-being served.
+being served. That way exists until 2d and not after it ("How far
+back").
 
 **The floor rises here** ("How far back"): from now on no image older
 than image 1, none without custody, and none that the custody list in
@@ -298,30 +325,64 @@ cloud key service, and **the owner** withdraws the key's grant from the
 gateway. The test is the empty prefixes, not a number of days.
 
 From here on no image that can call the cloud key service may run, as a
-rollback target either.
+rollback target either. That takes away the storage positions `off` and
+`shadow`: the same release removes them and adds `closed` ("The
+switches"), which from here on is the way to stop new batches. `closed`
+is pinned like every position: with it no create opens, writes or
+registers anything, and every job that exists goes on.
 
 ### 3a. Step 3's reader
 
 **What ships.** An image that reads schema 2, serves the finished-answers
-branch and the delete route, and runs the deletion task.
-`sealedCreateMode` stays `off`. From this image on, the answers of an
-ended job are deleted 7 days after its end, and a customer can delete
-them earlier.
+branch, and honours a deletion marker that it finds: a read of that job
+is refused, no worker writes for it, and the deletion task removes what
+the marker names. `sealedCreateMode` and `sealedDeleteMode` stay `off`,
+so no schema 2 job and no marker exists yet, and nothing an owner sees
+changes.
+
+**The way back.** The image before it. The reader has written nothing
+that an older image does not know.
+
+### 3b. Deleting
+
+**What ships.** `sealedDeleteMode` `on`. The delete route is open, a read
+of an ended job is refused 7 days after its end, and the deletion task
+marks ended jobs by age and removes their objects (step 3, "Deleting",
+"The seven days"). This is for jobs of format 3. A job from before
+`held` is not touched: the bucket's age removes it, as today.
+
+**Before.** 3a runs everywhere: no image that does not honour a marker
+is left.
+
+**What to watch.** `batch.deleted` by `owner` and by `age`; reads
+answered `410 batch_expired` and `410 batch_deleted`; the time a round of
+the deletion task takes; and that the objects of a deleted job are gone
+after the task has passed it.
+
+**It has to stop** if anything is removed that was not 7 days past its
+end or deleted by its owner, or if a read is refused for age too early.
+The way back is the current image with `sealedDeleteMode` `off`: the
+route answers as an unknown route again, nothing is marked and no read
+is refused for age, and the markers that exist are still honoured and
+what they name is still removed. No deletion that was answered is taken
+back.
+
+**The floor rises here** ("How far back"): no image older than step 3's
+reader.
 
 **Public text.** The 7 days and the delete route, in the documentation of
-batches, with the release that starts them.
+batches, with the release that starts them, and for batches created
+under `held`. If deleting is taken back for longer than one release, the
+text says so until it is on again.
 
-**The way back.** The image before it, while create has never been
-`accept`. The deletion task stops with it; nothing it deleted comes back.
+### 3c. `accept`: sealed creates
 
-### 3b. `accept`: sealed creates
-
-**What ships.** `sealedCreateMode` `accept`. A create with a `sealed`
+**What ships.** `sealedCreateMode` `accept`. A create with a `seal`
 block is opened, run and answered sealed.
 
 **Before.**
 
-- 3a runs everywhere.
+- 3b has ended.
 - The vectors of step 3 pass in the gateway and in the reference client.
 - The rotation constant of step 1 is at 72 hours (step 3, "Epochs"), in
   an image that has rolled out.
@@ -334,11 +395,13 @@ verifies and opens, a second read from a build of the gateway that holds
 no epoch returns the same answers, a delete removes them, and nothing of
 the requests or the answers is in any log line of the run.
 
-**What to watch.** `batch.sealed_created`, `batch.sealed_refused` by
-reason (a rise in `sealing_key_unknown` means epochs are not spreading;
-a rise in `sealing_key_expired` means clients hold old key documents),
-`batch.final`, `batch.hard_end` (should be rare; each line is a request
-that was paid for and not stored), `batch.deleted`.
+**What to watch.** `batch.sealed_created`; `batch.sealed_refused` by
+stage (a rise in `sealing_key_unknown` means epochs are not spreading; a
+rise in `sealing_key_expired` means clients hold old key documents);
+`batch.receipt_repaired` (one that says `wrong` means that somebody
+wrote the bucket); `batch.final`; `batch.hard_end` (should be rare: each
+line is a request that was paid for and not delivered, and a person
+gives its charge back); `batch.deleted`.
 
 **It has to stop** (the current image with create at `off`: sealed
 creates are refused again, and the sealed jobs that exist run to their
@@ -346,7 +409,8 @@ end and stay readable) if a sealed job's content appears anywhere it must
 not, if receipts or answers fail to verify in the field, or if
 `batch.hard_end` is not rare.
 
-**The floor rises here**: no image older than step 3's reader.
+**The floor** is the one that 3b set, now for a second reason: an image
+older than step 3's reader passes every schema 2 job over.
 
 **Public text.** From this release the claim of `sealed-batches.md` is
 made, for sealed batches only and in its words: nobody, the operator
@@ -358,9 +422,9 @@ visible; what happens when a key is lost.
 ### 4. SDK batch clients and the tool
 
 1. The vectors and the reference client, with 3a.
-2. The three SDKs with a batch client, as a preview, before 3b. `create`
+2. The three SDKs with a batch client, as a preview, before 3c. `create`
    refuses clearly while the gateway does not take sealed batches.
-3. With 3b: the runs above. Then the preview label comes off, the three
+3. With 3c: the runs above. Then the preview label comes off, the three
    together.
 4. The other SDKs from the same vectors.
 
@@ -385,11 +449,11 @@ on whether a soak is clean. What can be said:
 | The end of 1a | one rotation of the epoch and two releases after `dark` rolls out. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | about a week |
 | `shadow` rolls out | the end of 1a, image 1, the acceptance test | one release later |
 | `held` may roll out | 14 days of `shadow` with two releases and one rotation, counts at zero | two weeks, more if a count restarts them |
-| Step 3's reader, then `accept` | one release each; the code can be reviewed and merged during `shadow` | a few days |
+| Step 3's reader, deleting, then `accept` | one release each, and deletions seen in production between the second and the third; the code can be reviewed and merged during `shadow` | about a week |
 
 As an estimate, then: the first sealed batch in production comes about
-**four weeks** after `dark` rolls out, if every soak is clean the first
-time and all the code is ready when its stage opens. It can be a few days
+**four to five weeks** after `dark` rolls out, if every soak is clean the
+first time and all the code is ready when its stage opens. It can be a few days
 less with quick releases, and it is more by the length of any soak that
 has to start again. The building that has to be finished in those weeks:
 the rest of step 2 (2a), 1b and 1c, step 3, the vectors and three SDK
@@ -408,7 +472,8 @@ Everything else is a reviewed change and a release.
 | Every release | the two access grants for the new image, as today |
 | Before `held` | the bucket's deletion age from 30 to 45 days |
 | Before `held` | the two confirmations at the control plane |
-| Before the first sealed batches (3b) | a yes for each paid run on the probe workspace |
+| Before the first sealed batches (3c) | a yes for each paid run on the probe workspace |
+| From 3c on, when a `batch.hard_end` line says so | giving back the charge of a request that was paid for and not delivered at a job's hard end (step 3, "The hard end"). It should be rare |
 | At 2d | withdrawing the cloud key's grant from the gateway |
 | Before step 5 | the storage hold: its unit, its quota, its price if any |
 | Any time | the decisions that the step documents list at their ends; each can be changed until its step is built |
@@ -423,6 +488,8 @@ Everything else is a reviewed change and a release.
 | An instance holds an epoch and cannot write its mark | Not applicable | It counts `self_stopped` | It stops itself after 30 minutes; if every holder is in that state for two hours, their jobs are given up. A failing storage prefix shows as jobs that stand still: look at the marks first |
 | A release has to be taken back | The image before it | The image before it | The current image with one switch moved; never below the floor of "How far back" |
 | A check beside a job fails | Not applicable | `side_failed`: a defect or a changed object. The stage does not end until it is explained | `batch.custody_invalid`: the job is passed over and never given up for it. A person looks at it |
+| Deleting removes or refuses what it should not (from 3b) | Not applicable | Not applicable | The current image with delete `off`. Markers that exist are still honoured; what was removed does not come back |
+| Format 3 storage misbehaves, and new jobs must not use it | Not applicable | Not applicable: no job is in format 3 | Before 2d: the current image with storage `shadow`, create `off` first. From 2d: storage `closed`, which stops every new batch until a fix is released |
 
 A release that failed is followed by a new one from a fix. It is not run
 again as it was.

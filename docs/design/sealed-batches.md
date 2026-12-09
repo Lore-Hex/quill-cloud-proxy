@@ -119,7 +119,7 @@ image digest. Environment variables and bootstrap data never change one.
 | --- | --- | --- |
 | 1 | **Key custody.** Enclaves create the key, pass it on during releases, and publish the public half with attestation. No batch uses it. The point is to prove the key survives real releases. | `sealedCustodyMode`: `off`, then `dark` |
 | 2 | **Storage.** Batches are stored under that key instead of the cloud key service. First both keys side by side, then only the held one. Job records become authenticated. | `sealedStorageMode`: `off`, `shadow`, `held` |
-| 3 | **Sealed requests and answers** for the text endpoints: the sealed create format, answers sealed to the customer, a reference client. | `sealedCreateMode`: `off`, `accept` |
+| 3 | **Sealed requests and answers** for the text endpoints: the sealed create format, answers sealed to the customer, a reference client. | `sealedCreateMode`: `off`, `accept`; `sealedDeleteMode`: `off`, `on` |
 | 4 | **SDK batch clients** (Go, Python, JavaScript first) and a command-line tool. | per SDK |
 | 5 | **Image and video batches.** Unsealed text batches stay accepted. | `sealedMediaMode`: `off`, `images`, `images+videos` |
 

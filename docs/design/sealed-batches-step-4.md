@@ -44,13 +44,14 @@ the gateway changes in this step.
    and open the answers is in it, and nothing on our side can replace it.
    The SDK writes it, and the sealed body beside it, before it sends the
    create, and tells the caller where they are.
-5. **Never seal twice to find out what happened.** A create whose outcome
-   is not known is sent again byte for byte, from the stored body. An
-   answer over TLS is not evidence: whoever has the gateway's TLS key can
-   make any status code. The SDK seals the same requests again by itself
-   only when it holds the epoch's **signed refusal** for the first batch
-   (step 3, "What an answer proves"). Without one it does so only on the
-   caller's explicit word, and says that there may then be two batches.
+5. **Never seal twice by itself.** A create whose outcome is not known is
+   sent again byte for byte, from the stored body. An answer over TLS is
+   not evidence: whoever has the gateway's TLS key can make any status
+   code. And no answer, the epoch's signed refusal included, tells a
+   client that a batch does not exist (step 3, "What an answer proves").
+   So the SDK never seals the same requests a second time on its own. It
+   does so on the caller's explicit word only, and says that there may
+   then be two batches.
 6. **Everything that comes back is checked before it is shown.** The
    receipt, the summary, every answer. An answer that does not verify is
    an error, never a result.
@@ -83,7 +84,7 @@ calls in their own style (`client.Batches.Create(ctx, ...)`,
 | --- | --- |
 | `create` | Gets and checks the sealing key, makes the result key, builds the header, seals, **writes the job file and the sealed body**, sends the create, checks the receipt, marks the job file as accepted and removes the stored body. Returns the job |
 | `open` | Loads a job file. No network |
-| `refresh` | Reads the job with the two headers of step 3. For a job that is running it returns the status and counts. For one that has ended it checks the summary |
+| `refresh` | Reads the job with the two headers of step 3. For a job that is running it returns the status and counts, and checks the receipt in the answer if the job file holds none yet. For one that has ended it checks the summary |
 | `wait` | `refresh` until the job has ended, with the pauses the server suggests |
 | `results` | Reads the finished job, checks the summary and every answer as step 3 says under "What the client checks", opens each answer and yields it. Nothing is yielded before the whole set has passed checks 1 to 3; an answer that then fails to open ends the iteration with an error |
 | `partial_results` | For a job that was given up before it ended: the answers that exist, each verified, and clearly not the whole job |
@@ -115,6 +116,7 @@ One JSON file, written with permissions that let only its owner read it.
      "state":"sealed" | "accepted" | "refused",
      "body":"orders-2026-12.sealed.body",
      "receipt":"<base64>", "refusal":"<base64>",
+     "replaces":{"batch_id":"batch_..","header":"<base64>","enc":"<base64>"},
      "custom_ids":["a","b"]}
 
 - `header`, `enc` and the result key are what step 3 calls the sealed job
@@ -126,19 +128,29 @@ One JSON file, written with permissions that let only its owner read it.
 - `custom_ids` lets the caller match answers to requests without opening
   them. It is the one piece of request content in the file, and the caller
   can leave it out.
-- `state` is `sealed` from the moment the file is written, `accepted`
-  once the receipt has verified, and `refused` once a signed refusal has.
+- `state` is `sealed` from the moment the file is written. It becomes
+  `accepted` once something that the epoch signed for this batch has
+  verified: the receipt, a final summary or an answer. It becomes
+  `refused` once a signed refusal has verified and a read of the batch by
+  its id has found none of those. `refused` means that an instance that
+  holds the key refused the body. It is not the last word: a later
+  `refresh` that finds the batch makes the job `accepted`.
+- `replaces` is in a job file that was made by sealing the requests of
+  another job again ("What the client does when the gateway says no"):
+  the id, the header and the `enc` of the job it replaces, which is all
+  that a read of that job needs.
 - `body` names a second file beside the job file: **the exact bytes of the
   create's body**, as sealed. The sealing cannot be repeated (the sender's
   side of the HPKE context is gone when sealing ends, by design), so
   sending the same body again means sending these bytes. The SDK writes
   the body file and then the job file, each to a temporary name that it
   renames, before the first byte goes to the gateway. It removes the body
-  file when the state becomes `accepted` or `refused`. A job file that
-  says `sealed` is safe to pass to `create` again in any later process:
-  the SDK sends the stored body. If the body file is gone while the state
-  is `sealed`, the SDK cannot send again and says so; it reads the batch
-  by its id instead, which tells whether it was accepted.
+  file when the state becomes `accepted`. A job file that says `sealed`
+  is safe to pass to `create` again in any later process: the SDK sends
+  the stored body. If the body file is gone while the state is `sealed`,
+  the SDK cannot send again and says so; it reads the batch by its id
+  instead. A read that finds the batch tells that it was accepted. A read
+  that finds nothing tells nothing.
 - The body file holds ciphertext only, up to 32 MiB of it. It needs no
   more care than the network gets.
 - The file does not hold the requests, the API key, or anything of an
@@ -243,41 +255,62 @@ back to an older list. One that keeps none still makes every check above.
 
 ## What the client does when the gateway says no
 
-A create has three outcomes for the client, and only two of them are
-ever certain:
+A create has three outcomes for the client, and only the first is
+certain:
 
-- **accepted**: the client holds a receipt that verifies;
-- **refused**: the client holds a signed refusal that verifies;
+- **accepted**: the client holds something that the epoch signed for
+  this batch and that verifies: the receipt, a final summary or an
+  answer;
+- **refused by a holder of the key**: the client holds a signed refusal
+  that verifies. One instance refused the body. Whether the batch exists
+  all the same is not known from that (step 3, "What an answer proves");
 - **uncertain**: anything else. The batch may exist and may be running.
 
 | Answer to a create | The client |
 | --- | --- |
-| `202` with a receipt that verifies, or the batch with its stored receipt | **accepted** |
-| `409 sealing_key_expired` with a signed refusal that verifies | **refused**. It gets and checks the key again, seals again (a new `enc`, so a new batch id, a new job file and a new body file) and sends that |
-| `409 sealing_key_expired` without a refusal that verifies | uncertain. The refusal could not be checked, so it proves nothing |
+| `202` or `200` with a receipt that verifies, from the instance's own check or handed on from storage | **accepted** |
+| `409 sealing_key_expired` with a signed refusal that verifies | **refused by a holder of the key**. It reads the batch by its id once: a receipt, a summary or an answer that verifies makes the job accepted after all. If the read finds none, it stops sending, marks the job file `refused`, and reports the reason, and that the batch may exist all the same if an earlier attempt got through. It does not seal again by itself |
+| `409 sealing_key_expired` without a refusal that verifies | uncertain. The refusal could not be checked, so it says nothing |
 | No answer, a `5xx`, a broken connection | uncertain. It sends the same body again, with pauses, for up to the time the caller allows. The batch id is the same, so this is safe |
-| `409 sealing_key_unknown` | uncertain. It sends the same body again: another instance may hold the key, and any instance answers with the stored receipt if the batch was accepted |
+| `409 sealing_key_unknown` | uncertain. It sends the same body again: another instance may hold the key |
 | `503 sealing_key_unavailable` | uncertain. It waits as `Retry-After` says and sends the same body again |
-| `202` without a receipt that verifies | uncertain. It sends the same body again; a gateway that accepted it answers with the receipt |
-| `400 sealed_request_invalid`, `400 sealed_request_rejected`, any other `400` | uncertain in principle, since the answer is not signed. In practice the caller's own requests are wrong: the SDK opens the sealed detail, reports it, and stops. It does not seal again by itself |
+| `202` or `200` without a receipt that verifies | uncertain. It sends the same body again; an instance that holds the key answers with the receipt |
+| `400 sealed_request_rejected` | It checks the detail's signature and opens it. If both hold, it reports the request's position, the rule and the text, and stops: the caller's own requests are wrong. If not, it reports that the gateway's answer could not be checked. Either way it does not seal again by itself |
+| `400 sealed_request_invalid`, any other `400` | uncertain in principle, since the answer is not signed. It reports the answer and stops. It does not seal again by itself |
 | `410 batch_deleted`, `410 sealing_key_lost` | reports it. For a lost key it offers `partial_results` |
 
-**A create that stays uncertain** when the caller's time is up is
-returned as that: the job file says `sealed`, the body file is kept, and
-the SDK says in plain words that the batch may exist. From there the
-caller can run `create` on the job file again (the same bytes), `refresh`
-it, or, knowing that a second batch may run and be charged beside the
-first, ask for the requests to be sealed again (`reseal=True`, `--reseal`
-in the tool). After the epoch's `seal_not_after` has passed by more than
-two minutes, an uncertain create can no longer be accepted for the first
-time; it may still have been accepted before, and only a read of its id
-or a stored receipt tells.
+**A create that stays uncertain** when the caller's time is up, or that
+was refused, is returned as that: the job file says `sealed` or
+`refused`, the body file is kept, and the SDK says in plain words that
+the batch may exist. From there the caller can run `create` on the job
+file again (the same bytes), `refresh` it, or ask for the requests to be
+sealed again (`reseal=True`, `--reseal` in the tool), knowing that a
+second batch may then run and be charged beside the first. After the
+epoch's `seal_not_after` has passed by more than two minutes, a create
+can no longer be accepted for the first time by an instance that keeps
+to step 3; it may still have been accepted before, and only something
+that the epoch signed for the batch tells.
 
-| Answer to a read | The client |
+**Sealing again** is a new create in every respect: the key document is
+got and checked again, and there is a new `enc`, so a new batch id, a
+new job file and a new body file. The new job file names the job it
+replaces (`replaces`). From then on `refresh` and `wait` of the new job
+also read the replaced batch by its id, with its header and `enc`. If
+something that the epoch signed for it verifies, the first batch exists
+after all: the SDK says that both batches exist and names both job
+files. It does nothing more by itself: which of the two the caller
+keeps, and whether they delete the other's answers, is theirs to
+decide. The first job's file stays as it is, under its own name: it
+alone opens that batch's answers.
+
+| Answer to a read or a delete | The client |
 | --- | --- |
 | `503 batch_format_newer`, `503 sealing_key_unavailable` | waits and reads again; another instance answers better |
 | `410 batch_expired` | reports that the answers' 7 days are over |
-| `404` for a job file in state `accepted` | reports it as it is: the client holds a receipt, and the gateway says it has no such batch |
+| `404` to a read, for a job file in state `accepted` | reports it as it is: the client holds proof that the batch was accepted, and the gateway says it has no such batch |
+| `404` to a read, for a job file in state `sealed` or `refused` | uncertain still. A `404` is not signed and proves nothing |
+| `404` to a delete | reports that nothing was deleted: the gateway does not delete batches at this time (step 3, `sealedDeleteMode`), or says it has no such batch |
+| `409 batch_format_old` to a delete | reports that this batch is older than deleting and is removed by age |
 
 Every wait is bounded by what the caller allows, and every give-up says
 which answer it gave up on.
@@ -291,7 +324,7 @@ same; the vectors include the tool's file formats.
     trustedrouter batch create requests.jsonl \
         --endpoint /v1/chat/completions --model ... \
         [--pool-max-price 50% --pool-finish-within 2d ...] \
-        [--job orders.sealed.json] [--unsealed]
+        [--job orders.sealed.json] [--reseal] [--unsealed]
     trustedrouter batch status  orders.sealed.json
     trustedrouter batch wait    orders.sealed.json
     trustedrouter batch results orders.sealed.json [--out answers.jsonl] [--partial]
@@ -326,10 +359,10 @@ script that fails when the copy is stale.
 | --- | --- |
 | Header and id | inputs and the exact header bytes, header hash and batch id, for managed and Pool, both suites |
 | Sealing | a fixed recipient key pair and fixed sender randomness, the requests, `enc` and every ciphertext |
-| Receipt | an epoch's signing key pair, a receipt that verifies, and ones that must not (another id, another header, another key) |
+| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on; a signed refusal that verifies, and ones that must not; a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
 | Answers | a result key pair, stored answers, the summary; and for each rule of "What the client checks" one set that breaks only that rule |
 | Key document | a document, a token signed by a test issuer, a custody list with a bundle made against a test trust root; and one case for each check of "Getting and checking the sealing key" that breaks only that check |
-| Job file | for each suite: a job file in each state with its seed, the key pair derived from it, an answer that opens under it, and a file with `external`; a file whose seed does not give its public key, which must be refused; and what each tool command prints for each |
+| Job file | for each suite: a job file in each state with its seed, the key pair derived from it, an answer that opens under it, a file with `external` and one with `replaces`; a file whose seed does not give its public key, which must be refused; and what each tool command prints for each |
 | Tool | input and output files for `create --dry-run`, `results` and `verify` |
 
 Sealing is random by nature. The vectors fix the randomness, so an SDK
@@ -374,11 +407,20 @@ and nothing else changes.
 - **Sending again**: at each point where a create can be interrupted, the
   process stopped and a new one started on the same job file, the bytes
   that go to the gateway are the stored body's; with the body file gone
-  the SDK reads the id and does not seal. It seals anew by itself only
-  after a signed refusal that verifies, and never after an unsigned
+  the SDK reads the id and does not seal. It never seals anew by itself:
+  not after a signed refusal that verifies, and not after an unsigned
   `sealing_key_expired`, an unknown key, a `400` or a forged `202`, each of
   which a stand-in gateway with the TLS key and without the epoch
-  produces in the test.
+  produces in the test. With a stand-in that accepts a body on one
+  instance and signs a refusal for it on another, the SDK ends with one
+  batch, found by its id. A receipt handed on from storage that does not
+  verify leaves the create uncertain. After a reseal on the caller's
+  word, a first batch that turns out to exist is reported by `refresh`
+  of the new job.
+- **A validation error**: the detail is shown only when its signature
+  verifies and it opens; a detail of another batch, a changed byte and a
+  detail without one of its three members are each reported as an answer
+  that could not be checked.
 - **Kept checks**: a kept verification is not used past the token's
   expiry, the list's expiry or a newer accepted list, each tested with
   the clock moved between two seals.
@@ -395,7 +437,7 @@ and nothing else changes.
 | --- | --- | --- |
 | Sealed by default | `create` seals; unsealed is a call of its own | One call with a flag; then one wrong default sends plaintext |
 | The job file | a plain file that only its owner can read, written with the sealed body before the create is sent | Keep it in memory and return it; then a stopped process loses the answers of a batch that was accepted |
-| Sealing again | only after the epoch's signed refusal, or on the caller's explicit word | After any `409`; then whoever has the gateway's TLS key can make a client run and pay for a batch twice |
+| Sealing again | only on the caller's explicit word; the new job names the one it replaces and keeps looking for it | By itself after the epoch's signed refusal; a refusal is one instance's word, and whoever holds back an acceptance and passes a refusal on would make a client run and pay for a batch twice |
 | The private half's form | a 32-byte seed for the suite's `DeriveKeyPair` | Each library's own key encoding; then a file written by one SDK does not open in another |
 | Where the private half is | in the job file, or with the caller if they bring their own key | Wrap it under a passphrase by default; adds a prompt to every automated use |
 | The verifier | an extra, a peer dependency, a module of its own | Part of the core; every user of the SDK then carries Sigstore |

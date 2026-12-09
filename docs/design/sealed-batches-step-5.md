@@ -66,7 +66,9 @@ Rules 1 to 6 of step 3 hold unchanged. In addition:
   through the route's ordinary path, with its authorization, pricing and
   provider choice. There is no Pool for media in this step and no
   provider-native path.
-- A media batch has a 24-hour deadline and step 3's hard end.
+- A media batch has a 24-hour deadline and a hard end one hour after it,
+  as a managed job of step 3 has. With files, the 24 hours begin at the
+  commit ("The upload window and the job's times").
 - The job record's `kind` stays `managed`. The manifest (`v` 3, record
   `schema` 3) says which route the batch is for and that it has parts.
 
@@ -115,51 +117,89 @@ position as the nonce and its place as additional data (Appendix D):
     <the sealed part: at most 4 MiB and 16 bytes>
 
 The instance checks the caller as step 3's reads do (the two headers hash
-to the id, the header's owner is the caller), opens the part, and stores
-it under the held key, create-only, at a name that follows from the id,
-`i`, `k` and `p`, with the SHA-256 of the sealed part as it arrived beside
-it. Parts can be sent in any order and several at once.
+to the id, the header's owner is the caller) and opens the part with the
+file's key, to see that it is the part of this place. Then it stores
+**the sealed part as it arrived**, the bytes of the request's body, as a
+format 3 artifact under the held key, create-only, at the part's name
+(Appendix D). Nothing else is stored for a part. Parts can be sent in any
+order and several at once.
 
 **A part is sent once, and sent again only as the same bytes.** When a
-part's place already has one, the instance compares the SHA-256 of what
-arrived with the one it stored. The same: `200`, as stored. Another:
-`409 batch_part_conflict`, and nothing changes. The stored part is never
-replaced.
+part's place already has one, the instance opens the stored artifact,
+which shows that an enclave holding the epoch stored it under this name,
+and compares the bytes it holds with the bytes that arrived. The same:
+`200`, as stored. Others: `409 batch_part_conflict`, and nothing changes.
+The stored part is never replaced. An object at a part's name that does
+not open is step 2's failed check (`500 batch_state_invalid`) and is not
+replaced either: such a job cannot be committed, and is made again.
 
 **The commit.**
 
     POST /api/beta/batches/{id}/commit
 
 The instance checks that every declared part of every file is stored, and
-that each file's parts together have the declared length and SHA-256. Then
+that each file's parts together have the declared length and SHA-256; for
+that it opens each stored artifact and then the part in it, one at a
+time. Then
 it rewrites the record from `uploading` to `validating`, and the job runs.
 A commit of a job that is already committed is answered as the first one
 was. A file that does not match its declared length or hash is `400`
 naming the item and the file, and **the job cannot be repaired**: the
 right bytes would have to be sealed for places that already had parts
-(rule 4). The record goes to `failed`, nothing is run and nothing is
-charged, the parts are deleted, and the client makes the batch again: a
-new create, so a new encapsulation, a new parts secret and a new batch
-id. The SDKs make this case all but impossible on their side ("SDKs and
-the tool").
+(rule 4). The job ends as `failed` without having been committed ("A job
+that ends without a commit", below), and the client makes the batch
+again: a new create, so a new encapsulation, a new parts secret and a
+new batch id. The SDKs make this case all but impossible on their side
+("SDKs and the tool").
 
 **The upload window and the job's times.** A job that is `uploading` has
-24 hours from its create to be committed. After that the first worker
-that meets it ends it as `expired` with nothing run and nothing charged,
-and its parts are deleted.
+24 hours from its create to be committed.
+
+**A job that ends without a commit.** There are two ways: the window runs
+out, and the first worker that meets the job after that ends it as
+`expired`; or a commit finds a file that does not match, and the job ends
+as `failed`. Nothing was run and nothing is charged. The job is then
+finished as every sealed job is (step 3, "Finishing a sealed job"): every
+item gets the error answer `batch_item_not_run`, the summary says
+`expired` or `failed`, and the parts are deleted with the input. So its
+owner can check how it ended, like any other job's.
 
 The manifest is written at the create and never changes, so it holds
-bounds, and the record holds what actually happened:
+bounds, and the record holds what actually happened. For a job **with
+files**:
 
-| | In the manifest (`v` 3), fixed at the create | In the record (under the MAC) |
-| --- | --- | --- |
-| The commit | | `committed_at`, written by the commit; not later than the create plus 24 hours |
-| The deadline | `deadline_bound`: the create plus 48 hours for a job with parts (24 to upload, 24 to run); the create plus 24 hours for one without | the deadline: `committed_at` plus 24 hours for a job with parts. It is **not later than** `deadline_bound`, as a Pool job's is; for a job without parts it is equal, as in step 2 |
-| The hard end | `end_bound`: `deadline_bound` plus 1 hour | the hard end that is acted on: the record's deadline plus 1 hour, which is not later than `end_bound` |
+| The record | `committed_at` | The record's deadline | The hard end that is acted on |
+| --- | --- | --- | --- |
+| `uploading` | absent | the create plus 24 hours: the end of the upload window | none: nothing runs |
+| ended without a commit (`expired` or `failed`) | absent | as while `uploading` | the record's deadline plus 1 hour |
+| committed (`validating` and every status after it) | present: not before the create, and not later than the create plus 24 hours | `committed_at` plus 24 hours | the record's deadline plus 1 hour |
 
-The epoch's rule of step 3 is checked once, at the create, against
-`end_bound`. Check four of step 2 compares the record with the manifest
-by this table for a `v` 3 manifest.
+In the manifest (`v` 3) of such a job, `deadline_bound` is the create
+plus 48 hours (24 to upload, 24 to run) and `end_bound` is
+`deadline_bound` plus 1 hour. A job **without files** has no upload and
+no commit: its record never has `committed_at`, and its deadline is
+`deadline_bound`, the create plus 24 hours, as in step 2.
+
+Check four of step 2 compares the record with the manifest. For a `v` 3
+manifest it is, exactly:
+
+- a manifest without files: `committed_at` is absent, and the record's
+  deadline equals `deadline_bound`;
+- a manifest with files and a record without `committed_at`: the status
+  is `uploading`, `expired` or `failed`, and the record's deadline equals
+  `created_at` plus 86400;
+- a manifest with files and a record with `committed_at`: the status is
+  not `uploading`, `committed_at` is from `created_at` to `created_at`
+  plus 86400, and the record's deadline equals `committed_at` plus 86400.
+
+In each case the record's deadline is not later than `deadline_bound`, so
+the hard end that is acted on is not later than `end_bound`. The epoch's
+rule of step 3 is checked once, at the create, against `end_bound`.
+
+The `ended_at` of step 3's summary is the time of finishing, or the hard
+end that is acted on if that is earlier. For a job with files that hard
+end is before `end_bound`, so a job that was committed early does not
+keep its answers longer for the upload time it did not use.
 
 What an observer of storage or of the network sees more than for a text
 batch: how many files each item has, and each file's size.
@@ -169,7 +209,9 @@ batch: how many files each item has, and each file's size.
 The worker runs item `i` through the route's ordinary path, as a text
 item is run through `serveOne` today. Where the body says `{"$file":k}`,
 the path is given a reader over the stored parts of that file, opened one
-part at a time.
+part at a time: the stored artifact under the held key, and then the
+sealed part in it under the file's key, which the worker derives from the
+manifest's parts secret.
 
 **Images** are one call to the provider. Its answer, JSON and image
 bytes, is sealed as below when the call returns.
@@ -308,6 +350,7 @@ its price today.
 | A part for a job that is not `uploading` | `409 batch_not_uploading` |
 | A part that does not open | `400 sealed_part_invalid` |
 | A part for a place that already has another part | `409 batch_part_conflict` |
+| A part for a place whose stored object does not open | `500 batch_state_invalid`; the stored object stays |
 | A part beyond the declared count or length | `400` |
 | A commit with parts missing | `409 batch_parts_missing`, with how many |
 | A commit whose file does not match its declared length or hash | `400`, naming the item and the file; the job is `failed` and has to be made again |
@@ -362,7 +405,10 @@ switch of this design.
 ## Tests for step 5
 
 - **Byte formats**: vectors for the parts secret, a part's key, nonce and
-  additional data, an output file's `info`, its parts and its digest.
+  additional data, a stored input part (the artifact, its name and the
+  key that opens it), an output file's `info`, its parts, their names and
+  its digest, and a record of a job with files for each case of check
+  four, the two ways of ending without a commit among them.
 - **A part is bound to its place**: a part sent as another part, another
   file, another item or another batch does not open; a file cut short,
   extended by a part, or with its last part not marked last is refused at
@@ -376,15 +422,26 @@ switch of this design.
   that does not match at the commit fails the job for good, and no way
   leads from there to a second part under the same key and nonce; the
   SDK's spool gives the same parts in a later process, also when the
-  file on disk has changed since.
+  file on disk has changed since. What is stored for a part is the sealed
+  part as it arrived and nothing beside it; a part sent again is compared
+  with what the stored artifact holds after that has been opened, on
+  another instance than the one that stored it; an object at a part's
+  name that does not open is not replaced, and the part is refused.
 - **Attempts**: two instances produce the same item's files at once, one
   of them stalled before its answer write; whichever answer lands, every
   part it names opens and the digest matches; the other attempt's parts
   are removed.
 - **The job's times**: a commit at once, after 20 hours and at the last
   moment, each with the record's deadline and hard end by the table and
-  inside the manifest's bounds; a record whose deadline is beyond the
-  bound fails check four.
+  inside the manifest's bounds. Check four, for each of its three cases:
+  a record of that case passes, also on another instance than the one
+  that wrote it (a part sent to a second instance while the job is
+  `uploading` is taken), and a record that breaks one condition of its
+  case fails: `committed_at` on a job without files, `uploading` with
+  `committed_at`, a running status without it, a commit time outside the
+  window, a deadline that is not the case's. A job that ends without a
+  commit, in each of the two ways, gets an error answer for every item
+  and a summary, and its `ended_at` is by the table.
 - **Uploading**: a job that is `uploading` is never run; a commit with a
   part missing or a wrong file runs nothing; the window ends the job with
   nothing charged and its parts deleted; the storage hold is taken before
@@ -393,7 +450,9 @@ switch of this design.
   submit is never repeated for a job whose `submitted` state is stored;
   the hard end ends polling.
 - **Outputs**: a provider's URL never reaches the customer; an answer
-  whose parts are incomplete does not exist; a rerun replaces parts.
+  whose parts are incomplete does not exist; a rerun writes under a new
+  attempt and never over another attempt's parts, and only the parts of
+  attempts that the item's answer does not name are removed.
 - **Fetching**: with a keyring that holds no epoch, a finished job's files
   are served; a broken download goes on from a part; a changed, missing or
   reordered part is refused by the client and nothing is renamed into
@@ -409,6 +468,7 @@ switch of this design.
 | Unsealed media batches | none | Accept them as text batches are accepted; then media sits under a key an enclave can use, for no existing customer's sake |
 | How large inputs travel | sealed parts after the create, any order, any instance | One streamed upload; cannot be resumed and ties the upload to one instance |
 | A wrong part | never corrected; the batch is made again | Replace it; sealing other bytes for the same place repeats a nonce under a key |
+| What is stored for an input part | the sealed part as it arrived, under the held key | The opened part; then a part sent again cannot be compared without a second stored value, which would need a format and a binding of its own |
 | The SDK's spool | every file is read once, sealed into a spool, then sent | Seal while sending; then a file that changes between hashing and sending makes a job that has to be made again, and a resumed upload would need the secret on disk |
 | An output's parts | under a file key exported from the file's HPKE context, as inputs are | Messages of the HPKE context; then parts open only in order and a broken download starts over |
 | The key of the parts | exported from the create's HPKE context, kept in the manifest | A second HPKE message per part; then every part needs the epoch's private key and its seal window |
@@ -483,8 +543,8 @@ sealed items, which the header's context covers.
 | --- | --- | --- |
 | item plaintext of a media create | part of the create | `custom_id`, `body`, and when it has files `files` [{`bytes` integer of at least 1, `sha256` hex 64, `media_type`}] |
 | manifest, `v` 3 | 16 KiB | the fields of `v` 2, and after `seal`: `media` {`route`, `parts_secret` base64 of 32 bytes, `files` integer, `bytes` integer}. `deadline_bound` is `created_at` plus 172800 when `files` is at least 1 and plus 86400 otherwise; `end_bound` is `deadline_bound` plus 3600 |
-| record of a media job, inside the envelope (`schema` 3) | as step 2 | today's fields and step 3's, and `committed_at` integer (absent while `uploading`) |
+| record of a media job, inside the envelope (`schema` 3) | as step 2 | today's fields and step 3's, and `committed_at`, an integer of at least 1, present exactly when the job was committed. What it and the record's deadline have to be beside the manifest is check four, under "The upload window and the job's times" |
 | stored answer of a media item | as step 3 | step 3's fields, and after `ciphertext`: `attempt` hex 32 and `files` [{`bytes`, `media_type`, `parts` integer of at least 1, `enc` base64, `digest` hex 64}]. The signature input of step 3 gains, after the ciphertext's hash, the attempt as an id16 and the SHA-256 of the `files` array's stored bytes, as a hash |
 | answer of a media item as returned | | `index`, `run`, `enc`, `ciphertext`, `attempt`, `files`, `sig` as stored; `files` in the exact bytes that are stored, since their hash is under the signature |
-| stored input part | 4 MiB and the format's overhead | a format 3 artifact under the held key, and beside it the SHA-256 of the sealed part as it arrived |
-| stored output part | 4 MiB and 16 bytes | the sealed bytes as they are returned |
+| stored input part | a plaintext of at most 4 MiB and 16 bytes, and the format's overhead | a format 3 artifact (Appendix B) under the held key, and nothing beside it. Its plaintext is the sealed part exactly as it arrived: the part's ciphertext followed by its 16-byte tag. Its name is `artifacts/<batch id>/parts/<i as 8 digits>/<k as 2 digits>/<p as 4 digits>.enc`, which the artifact's additional data binds, as for every format 3 artifact |
+| stored output part | 4 MiB and 16 bytes | the sealed bytes as they are returned, and nothing else, at `artifacts/<batch id>/files/<i as 8 digits>/<attempt as 32 hex>/<k as 2 digits>/<p as 4 digits>.bin` |
