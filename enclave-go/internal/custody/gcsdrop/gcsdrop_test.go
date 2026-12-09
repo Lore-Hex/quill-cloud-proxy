@@ -334,11 +334,13 @@ func TestReadRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("negative limit refuses before request", func(t *testing.T) {
+	t.Run("negative or excessive limit refuses before request", func(t *testing.T) {
 		fake := newFakeGCS(t, nil)
 		store := newTestStore(t, fake, nil)
-		if _, err := store.Read(context.Background(), name, 1, -1); err == nil {
-			t.Fatal("Read(limit=-1) succeeded, want error")
+		for _, limit := range []int64{-1, maxReadLimit + 1} {
+			if _, err := store.Read(context.Background(), name, 1, limit); err == nil {
+				t.Fatalf("Read(limit=%d) succeeded, want error", limit)
+			}
 		}
 		if fake.count() != 0 {
 			t.Fatalf("sent %d requests, want 0", fake.count())
@@ -718,6 +720,24 @@ func TestListOneBadEntryFailsWholeListing(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("entry precedes startAfter fails whole listing", func(t *testing.T) {
+		body := `{"items":[` +
+			fmt.Sprintf(`{"name":%q,"size":"10","generation":"1","timeCreated":"2026-12-01T00:00:00Z"},`, prefix+"a.json") +
+			fmt.Sprintf(`{"name":%q,"size":"20","generation":"2","timeCreated":"2026-12-01T00:00:00Z"}`, prefix+"c.json") +
+			`]}`
+		fake := newFakeGCS(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, body)
+		})
+		store := newTestStore(t, fake, nil)
+		items, err := store.List(context.Background(), prefix, prefix+"b.json", 10)
+		if err == nil {
+			t.Fatalf("List accepted entry preceding startAfter: got %+v", items)
+		}
+		if items != nil {
+			t.Fatalf("List returned partial items %+v alongside error %v", items, err)
+		}
+	})
 }
 
 func TestRedirectsRefused(t *testing.T) {

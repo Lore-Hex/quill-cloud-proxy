@@ -66,9 +66,13 @@ func serveSealingKey(conn io.Writer) bool {
 		})
 		return false
 	}
-	fmt.Fprintf(conn,
+	if _, err := fmt.Fprintf(conn,
 		"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: %s\r\n\r\n",
-		len(body), responseConnection(conn))
-	_, _ = conn.Write(body)
+		len(body), responseConnection(conn)); err != nil {
+		return false
+	}
+	if _, err := io.WriteString(conn, body); err != nil {
+		return false
+	}
 	return true
 }

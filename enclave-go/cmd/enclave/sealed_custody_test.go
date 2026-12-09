@@ -224,6 +224,25 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		checkCallArg("confidential_host.go", "validatePrivacyHostRequest", "validatePrivacyHostRequestWithCustodyMode", 5)
 		checkCallArg("catalog.go", "isPublicCORSRoute", "isPublicCORSRouteWithCustodyMode", 1)
 		checkCallArg("catalog.go", "maybeServePublicPreflight", "maybeServePublicPreflightWithCustodyMode", 3)
+
+		// Pin that the mode-parameterized helpers have no other non-test callers
+		// anywhere in the module.
+		requireAuctionGrantReferences(t, []auctionGrantReference{
+			{name: "isPublicCORSRouteWithCustodyMode", file: "cmd/enclave/catalog.go", function: "isPublicCORSRoute"},
+			{name: "isPublicCORSRouteWithCustodyMode", file: "cmd/enclave/catalog.go", function: "isPublicCORSRouteWithCustodyMode"},
+			{name: "isPublicCORSRouteWithCustodyMode", file: "cmd/enclave/catalog.go", function: "maybeServePublicPreflightWithCustodyMode"},
+			{name: "maybeServePublicPreflightWithCustodyMode", file: "cmd/enclave/catalog.go", function: "maybeServePublicPreflight"},
+			{name: "maybeServePublicPreflightWithCustodyMode", file: "cmd/enclave/catalog.go", function: "maybeServePublicPreflightWithCustodyMode"},
+			{name: "maybeServeSealingKey", file: "cmd/enclave/main.go", function: "serveOneRequest"},
+			{name: "maybeServeSealingKey", file: "cmd/enclave/sealed_custody.go", function: "maybeServeSealingKey"},
+			{name: "validatePrivacyHostRequestWithCustodyMode", file: "cmd/enclave/confidential_host.go", function: "validatePrivacyHostRequest"},
+			{name: "validatePrivacyHostRequestWithCustodyMode", file: "cmd/enclave/confidential_host.go", function: "validatePrivacyHostRequestWithCustodyMode"},
+		},
+			"isPublicCORSRouteWithCustodyMode",
+			"maybeServePublicPreflightWithCustodyMode",
+			"maybeServeSealingKey",
+			"validatePrivacyHostRequestWithCustodyMode",
+		)
 	})
 
 	t.Run("startSealedCustody called once in main after batch block and before serving", func(t *testing.T) {
@@ -336,20 +355,10 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 	})
 
 	t.Run("manager and gcsdrop constructed only inside startSealedCustody", func(t *testing.T) {
-		entries, err := os.ReadDir(".")
-		if err != nil {
-			t.Fatal(err)
-		}
-		fset := token.NewFileSet()
 		var managerSites, gcsdropSites []string
-		for _, entry := range entries {
-			name := entry.Name()
-			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			parsed, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
-			if err != nil {
-				t.Fatalf("parse %s: %v", name, err)
+		forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
+			if strings.HasPrefix(relative, "internal/custody/manager/") || strings.HasPrefix(relative, "internal/custody/gcsdrop/") {
+				return
 			}
 			managerAliases := map[string]bool{}
 			gcsdropAliases := map[string]bool{}
@@ -380,10 +389,10 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 						if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
 							if pkg, ok := sel.X.(*ast.Ident); ok && sel.Sel.Name == "New" {
 								if managerAliases[pkg.Name] {
-									managerSites = append(managerSites, name+" ("+fnName+")")
+									managerSites = append(managerSites, relative+" ("+fnName+")")
 								}
 								if gcsdropAliases[pkg.Name] {
-									gcsdropSites = append(gcsdropSites, name+" ("+fnName+")")
+									gcsdropSites = append(gcsdropSites, relative+" ("+fnName+")")
 								}
 							}
 						}
@@ -391,10 +400,10 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 							if sel, ok := v.Args[0].(*ast.SelectorExpr); ok {
 								if pkg, ok := sel.X.(*ast.Ident); ok {
 									if managerAliases[pkg.Name] && sel.Sel.Name == "Manager" {
-										managerSites = append(managerSites, name+" ("+fnName+")")
+										managerSites = append(managerSites, relative+" ("+fnName+")")
 									}
 									if gcsdropAliases[pkg.Name] && sel.Sel.Name == "Store" {
-										gcsdropSites = append(gcsdropSites, name+" ("+fnName+")")
+										gcsdropSites = append(gcsdropSites, relative+" ("+fnName+")")
 									}
 								}
 							}
@@ -403,10 +412,10 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 						if sel, ok := v.Type.(*ast.SelectorExpr); ok {
 							if pkg, ok := sel.X.(*ast.Ident); ok {
 								if managerAliases[pkg.Name] && sel.Sel.Name == "Manager" {
-									managerSites = append(managerSites, name+" ("+fnName+")")
+									managerSites = append(managerSites, relative+" ("+fnName+")")
 								}
 								if gcsdropAliases[pkg.Name] && sel.Sel.Name == "Store" {
-									gcsdropSites = append(gcsdropSites, name+" ("+fnName+")")
+									gcsdropSites = append(gcsdropSites, relative+" ("+fnName+")")
 								}
 							}
 						}
@@ -414,10 +423,10 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 					return true
 				})
 			}
-		}
+		})
 		sort.Strings(managerSites)
 		sort.Strings(gcsdropSites)
-		want := []string{"sealed_custody_gcp.go (startSealedCustody)"}
+		want := []string{"cmd/enclave/sealed_custody_gcp.go (startSealedCustody)"}
 		if !slices.Equal(managerSites, want) {
 			t.Fatalf("manager construction sites = %v, want %v", managerSites, want)
 		}
@@ -546,8 +555,8 @@ func TestSealedCustodyDarkBehaviour(t *testing.T) {
 			time.Sleep(20 * time.Second)
 			synctest.Wait()
 
-			wantBytes, ok := mgr.SealingKey()
-			if !ok || len(wantBytes) == 0 {
+			wantBody, ok := mgr.SealingKey()
+			if !ok || len(wantBody) == 0 {
 				t.Fatal("manager did not publish a sealing key answer")
 			}
 
@@ -572,8 +581,8 @@ func TestSealedCustodyDarkBehaviour(t *testing.T) {
 			if got := afterResp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
 				t.Fatalf("Access-Control-Allow-Origin = %q, want *", got)
 			}
-			if !bytes.Equal(afterBody, wantBytes) {
-				t.Fatalf("body mismatch:\n got %s\nwant %s", afterBody, wantBytes)
+			if string(afterBody) != wantBody {
+				t.Fatalf("body mismatch:\n got %s\nwant %s", afterBody, wantBody)
 			}
 		})
 	})
@@ -589,12 +598,14 @@ func TestSealedCustodyDarkBehaviour(t *testing.T) {
 		if err := validatePrivacyHostRequestWithCustodyMode(trustedCtx, "GET", "/sealing-key", nil, nil, "dark"); err != nil {
 			t.Fatalf("trusted GET /sealing-key under dark: %v", err)
 		}
-		// Refused for POST even under dark.
-		if err := validatePrivacyHostRequestWithCustodyMode(confCtx, "POST", "/sealing-key", []byte(`{}`), nil, "dark"); err == nil {
-			t.Fatal("confidential POST /sealing-key accepted under dark")
-		}
-		if err := validatePrivacyHostRequestWithCustodyMode(trustedCtx, "POST", "/sealing-key", []byte(`{}`), nil, "dark"); err == nil {
-			t.Fatal("trusted POST /sealing-key accepted under dark")
+		// Refused for POST and HEAD even under dark.
+		for _, method := range []string{"POST", "HEAD"} {
+			if err := validatePrivacyHostRequestWithCustodyMode(confCtx, method, "/sealing-key", []byte(`{}`), nil, "dark"); err == nil {
+				t.Fatalf("confidential %s /sealing-key accepted under dark", method)
+			}
+			if err := validatePrivacyHostRequestWithCustodyMode(trustedCtx, method, "/sealing-key", []byte(`{}`), nil, "dark"); err == nil {
+				t.Fatalf("trusted %s /sealing-key accepted under dark", method)
+			}
 		}
 		// Refused for GET under off.
 		if err := validatePrivacyHostRequestWithCustodyMode(confCtx, "GET", "/sealing-key", nil, nil, "off"); err == nil {

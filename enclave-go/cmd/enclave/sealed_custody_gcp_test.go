@@ -28,7 +28,10 @@ type staticKeySource struct {
 	pub *rsa.PublicKey
 }
 
-func (s staticKeySource) Key(_ context.Context, kid string) (*rsa.PublicKey, error) {
+func (s staticKeySource) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if kid != s.kid {
 		return nil, errors.New("unknown kid")
 	}
@@ -132,6 +135,14 @@ func TestSealedCustodyTokenAdapterMapsEveryFieldAndPassesErrorUnchanged(t *testi
 	if !errors.As(err, &refusal) || refusal.Reason != cstoken.ReasonAudience {
 		t.Fatalf("err = %v (%T), want *cstoken.Refusal with reason=%q", err, err, cstoken.ReasonAudience)
 	}
+
+	// Context cancellation propagates so manager verification deadlines take effect.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = adapter.VerifyToken(cancelCtx, token, custody.AudiencePeer)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ctx err = %v, want context.Canceled", err)
+	}
 }
 
 func TestSealedCustodyListAdapterPassesBytesAndTimeThrough(t *testing.T) {
@@ -158,11 +169,19 @@ func TestSealedCustodyListAdapterPassesBytesAndTimeThrough(t *testing.T) {
 	}
 
 	wantErr := errors.New("sidecar refused")
-	errAdapter := custodyListVerifierFunc(func(context.Context, []byte, []byte) (time.Time, error) {
+	errAdapter := custodyListVerifierFunc(func(ctx context.Context, _ []byte, _ []byte) (time.Time, error) {
+		if err := ctx.Err(); err != nil {
+			return time.Time{}, err
+		}
 		return time.Time{}, wantErr
 	})
 	if _, err := errAdapter.VerifyCustodyList(context.Background(), wantDoc, wantBundle); !errors.Is(err, wantErr) {
 		t.Fatalf("err = %v, want %v", err, wantErr)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := errAdapter.VerifyCustodyList(cancelCtx, wantDoc, wantBundle); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ctx err = %v, want context.Canceled", err)
 	}
 
 	// Verify wiring directly to llm.VerifyCustodyListWithSidecar satisfies
@@ -179,7 +198,10 @@ type fakeCustodyListFetcher struct {
 	err      error
 }
 
-func (f fakeCustodyListFetcher) FetchAll(context.Context) ([]trustfetch.Result, []error, error) {
+func (f fakeCustodyListFetcher) FetchAll(ctx context.Context) ([]trustfetch.Result, []error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, []error{err}, err
+	}
 	return f.results, f.failures, f.err
 }
 
@@ -226,6 +248,17 @@ func TestSealedCustodyFetchListsAdapter(t *testing.T) {
 		fn := adaptCustodyListFetcher(fakeCustodyListFetcher{})
 		if _, err := fn(context.Background()); err == nil {
 			t.Fatal("expected error when no pair came back")
+		}
+	})
+
+	t.Run("propagates context cancellation", func(t *testing.T) {
+		fn := adaptCustodyListFetcher(fakeCustodyListFetcher{
+			results: []trustfetch.Result{{Document: []byte("doc"), Bundle: []byte("bun")}},
+		})
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := fn(cancelCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled ctx err = %v, want context.Canceled", err)
 		}
 	})
 }
