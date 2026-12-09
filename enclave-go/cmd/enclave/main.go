@@ -301,6 +301,7 @@ func main() {
 	imageProviderGateway = imagegen.NewRegistry(imageProviderKeys(boot), llm.NewProviderHTTPClient())
 	webFetchProviderGateway = webfetch.New(llm.NewProviderHTTPClient(), boot.DeepSeekAPIKey)
 	speechProviderGateway = speech.New(llm.NewProviderHTTPClient(), map[string]string{
+		"minimax":   boot.MiniMaxAPIKey,
 		"deepinfra": boot.DeepInfraAPIKey,
 		"grok":      boot.GrokAPIKey, "mistral": boot.MistralAPIKey,
 		"google-ai-studio": boot.GeminiAPIKey,
@@ -308,6 +309,7 @@ func main() {
 		"tinfoil": boot.TinfoilAPIKey,
 	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient)
 	transcriptionProviderGateway = transcription.New(llm.NewProviderHTTPClient(), map[string]string{
+		"together": boot.TogetherAPIKey, "elevenlabs": boot.ProviderAPIKeys["elevenlabs"],
 		"deepinfra": boot.DeepInfraAPIKey,
 		"openai":    boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
 		"privatemode": boot.ProviderAPIKeys["privatemode"],
@@ -739,6 +741,9 @@ func serveOne(
 		if requestReader.Buffered() > maxHTTPBufferedCarryoverBytes {
 			break
 		}
+	}
+	if statsConn.drainCatalogOnClose {
+		drainCatalogClose(statsConn.Conn, 30*time.Second)
 	}
 }
 

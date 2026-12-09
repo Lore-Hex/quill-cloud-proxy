@@ -120,8 +120,10 @@ type ListVerifier interface {
 // that each runs as one step at one reading of the clock. Lock order across
 // the package is always: custody lock first, then the keyring's own lock
 // (Keyring.mu). Nothing takes the custody lock while holding Keyring.mu.
-// Slow or outside calls (token verification, list verification, RefreshList,
-// HPKE sealing or opening, and signing) never run under the custody lock.
+// The one outside thing read under the custody lock is the clock the caller
+// supplied (one reading per step), which must behave as a clock and must
+// not call back into this package; the randomness source, the verifiers,
+// RefreshList, HPKE sealing or opening, and signing never run under it.
 type ListState struct {
 	self     string
 	verifier ListVerifier

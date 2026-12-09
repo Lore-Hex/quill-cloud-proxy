@@ -66,6 +66,8 @@ type responseStatsConn struct {
 	browserCORS   bool
 	keepAlive     bool
 	reusable      bool
+	// Set and consumed synchronously by the connection's serving goroutine.
+	drainCatalogOnClose bool
 	// ignoredParameters is the header-safe list a lenient request dropped. It
 	// is injected into the first response head, like the request ID.
 	ignoredParameters string

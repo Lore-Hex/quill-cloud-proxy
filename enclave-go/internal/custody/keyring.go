@@ -132,6 +132,21 @@ func NewKeyring(options KeyringOptions) (*Keyring, error) {
 // (self_not_listed), while the instance is draining (draining), and when
 // the keyring is at capacity (capacity).
 func (k *Keyring) Create() (EpochRecord, error) {
+	// Draw the epoch id and seed before taking the custody lock so the
+	// caller's randomness source never runs under it. Destroy the seed on
+	// every refusal or error before it is stored in the keyring.
+	var id EpochID
+	seed, err := k.freshEpoch(&id)
+	if err != nil {
+		return EpochRecord{}, err
+	}
+	stored := false
+	defer func() {
+		if !stored {
+			seed.destroy()
+		}
+	}()
+
 	// Read the clock, judge the accepted list and create the epoch in one
 	// step under the custody lock. Lock order: custody lock first, then
 	// k.mu.
@@ -146,11 +161,6 @@ func (k *Keyring) Create() (EpochRecord, error) {
 		return EpochRecord{}, refuse(ReasonSelfNotListed)
 	}
 
-	var id EpochID
-	seed, err := k.freshEpoch(&id)
-	if err != nil {
-		return EpochRecord{}, err
-	}
 	record := EpochRecord{
 		Version:             epochVersion,
 		EpochID:             id,
@@ -162,12 +172,10 @@ func (k *Keyring) Create() (EpochRecord, error) {
 		GenesisListIssuedAt: list.IssuedAt(),
 	}
 	if err := record.validate(); err != nil {
-		seed.destroy()
 		return EpochRecord{}, err
 	}
 	keys, err := deriveEpochKeys(seed, record)
 	if err != nil {
-		seed.destroy()
 		return EpochRecord{}, err
 	}
 
@@ -177,21 +185,19 @@ func (k *Keyring) Create() (EpochRecord, error) {
 	if k.draining {
 		// Checked under the lock that guards the keyring, so that no epoch
 		// is added once the drain state is set.
-		seed.destroy()
 		keys.wipe()
 		return EpochRecord{}, refuse(ReasonDraining)
 	}
 	if len(k.epochs) >= maxEpochs {
-		seed.destroy()
 		keys.wipe()
 		return EpochRecord{}, refuse(ReasonCapacity)
 	}
 	if _, taken := k.epochs[id]; taken {
-		seed.destroy()
 		keys.wipe()
 		return EpochRecord{}, errors.New("custody: the new epoch id is already in use")
 	}
 	k.epochs[id] = &heldEpoch{record: record, seed: seed, keys: keys, heldSince: now, regions: map[string]struct{}{}}
+	stored = true
 	return record, nil
 }
 

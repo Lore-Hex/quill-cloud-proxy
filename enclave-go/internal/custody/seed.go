@@ -53,10 +53,13 @@ func boxed(box *seedBox) Seed {
 	return Seed{box: func() *seedBox { return box }}
 }
 
-// newSeed reads a fresh seed from random.
+// newSeed reads a fresh seed from random. If reading fails after writing
+// some bytes, it clears the seed array before returning the error.
 func newSeed(random io.Reader) (Seed, error) {
 	box := &seedBox{}
 	if _, err := io.ReadFull(random, box.material[:]); err != nil {
+		clear(box.material[:])
+		box.gone = true
 		return Seed{}, fmt.Errorf("custody: read seed randomness: %w", err)
 	}
 	return boxed(box), nil

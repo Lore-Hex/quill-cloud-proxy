@@ -73,3 +73,28 @@ func TestOpenAIImageUsageRejectsAmbiguousBilling(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAI26Qualification(t *testing.T) {
+	for _, name := range []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"model":"openai/` + name + `","prompt":"square"`
+			resolved, err := Parse([]byte(raw + "}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			url, body, err := nativeRequest(resolved)
+			if err != nil || url != "https://api.openai.com/v1/images/generations" || body["model"] != name ||
+				body["size"] != "1024x1024" || body["quality"] != "low" || body["output_format"] != "png" || body["response_format"] != nil {
+				t.Fatalf("incorrect native request: %v %v", body, err)
+			}
+			if resolved.MaxOutputTokens() < 824 {
+				t.Fatal("hold below observed native output usage")
+			}
+			for _, extra := range []string{`,"quality":"max"`, `,"size":"1536x1024"`, `,"n":2`, `,"output_format":"jpeg"`, `,"input_references":[{"type":"image_url","image_url":{"url":"https://example.com/a"}}]`} {
+				if _, err := Parse([]byte(raw + extra + "}")); err == nil {
+					t.Fatal("unqualified option accepted", extra)
+				}
+			}
+		})
+	}
+}
