@@ -467,14 +467,24 @@ the phase's end. When phase one ends without a good look (at 180 seconds),
 `confirm` starts `publish-trust-page.yml` on `main` exactly once (its command
 has a 30-second limit plus up to 4 seconds ending; a failure or timeout of
 that command fails `confirm` by 214 seconds; never a second start). Phase two
-lasts 480 seconds from the moment the command that starts the publisher has
+lasts 600 seconds from the moment the command that starts the publisher has
 returned (not from the moment a publisher job begins to run), applying the
 same per-child clipping and 4-second ending reservation, and fails `confirm`
-if it ends without a good look. Pauses between looks (20 seconds in phase one,
+if it ends without a good look. A publisher run that `confirm` starts is not
+followed by the mirror publisher: on the first real run, on 2026-12-09, the
+trust page was published and no mirror run began, so the second host never
+had the list. So in phase two, at the first look that finds the expected
+list verified on the first host and not on the second, `confirm` starts
+`publish-trust-s3.yml` on `main` itself, exactly once (a child like any
+other: the same 30-second limit, clipped to the phase's end; a failure or
+timeout of that command fails `confirm` at once; never a second start). It
+does not start it before the first host has the list: the mirror publisher
+takes the list by the same rule as the trust page publisher, and the two
+hosts change in that order. Pauses between looks (20 seconds in phase one,
 30 seconds in phase two) never run past the phase's end. The worst-case wait
 of `confirm` is 180 seconds for phase one, plus 30 seconds and up to 4
-seconds ending for starting the publisher, plus 480 seconds for phase two —
-694 seconds plus local work (within the 16-minute job limit enforced by the
+seconds ending for starting the publisher, plus 600 seconds for phase two —
+814 seconds plus local work (within the 16-minute job limit enforced by the
 runner). Before each `issue` run, a
 `health` check verifies that the branch's pair (when the branch exists) is a
 verified pair, is unexpired, at most 3 days old, names at most 16 digests,
@@ -501,8 +511,11 @@ the run; keeping a single open issue is by convention and best effort.
   good look, the custody workflow starts one extra run of the trust page
   publisher. That run takes the publisher's concurrency group like any run,
   can replace a waiting run of that publisher (the run that remains
-  publishes `main`'s current content), and costs a full ordinary publication
-  (whose completion triggers the mirror publisher as usual).
+  publishes `main`'s current content), and costs a full ordinary publication.
+  Its completion does not start the mirror publisher, as a publication that
+  a push started does; `confirm` starts one run of the mirror publisher
+  itself when the first host has the list, which takes that publisher's
+  concurrency group like any run and costs one ordinary mirror publication.
 - Custody jobs use hosted runners like every other job of the repository,
   sharing runner capacity.
 - The custody test suites run in a dedicated 10-minute step inside the CI

@@ -279,7 +279,8 @@ FAKE_GH = textwrap.dedent(
                 fh.write(str(cur) + "\\n")
         hook = os.environ.get("GH_DISPATCH_HOOK")
         if hook:
-            subprocess.run([sys.executable, hook], check=True)
+            # The hook is told which workflow was started.
+            subprocess.run([sys.executable, hook, *args[2:3]], check=True)
         sys.exit(0)
     if args[:2] == ["issue", "list"]:
         issues_file = os.environ.get("GH_ISSUES_FILE")
@@ -2362,7 +2363,9 @@ class ConfirmTests(StepHarness):
         bad_log_l, bad_log_b = signed_pair_bytes([D1], issued_at=now - 100, integrated_time=now - 500)
         expected = hashlib.sha256(good_l).hexdigest()
 
-        def run_confirm_subproc(exp_sha: str, *, extra_env: dict[str, str] | None = None) -> tuple[bool, str]:
+        def run_confirm_subproc(
+            exp_sha: str, *, extra_env: dict[str, str] | None = None, phase2_sleep: float = 30.0
+        ) -> tuple[bool, str]:
             env = self.make_env(extra_env)
             old_env = os.environ.copy()
             os.environ.clear()
@@ -2377,7 +2380,7 @@ class ConfirmTests(StepHarness):
                     phase1_seconds=25.0,
                     phase2_seconds=30.0,
                     phase1_sleep=25.0,
-                    phase2_sleep=30.0,
+                    phase2_sleep=phase2_sleep,
                 )
                 return True, ""
             except ValueError as exc:
@@ -2411,15 +2414,53 @@ class ConfirmTests(StepHarness):
         self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
         self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
 
-        # 2. Failure modes: each fails after exactly one dispatch and names the failing host.
+        page_start = ["workflow", "run", "publish-trust-page.yml", "--ref", "main"]
+        mirror_start = ["workflow", "run", "publish-trust-s3.yml", "--ref", "main"]
+
+        # 1b. What the first real run met: the trust page publisher that confirm
+        # starts publishes the first host only, and the mirror publisher does not
+        # follow it. Confirm starts the mirror publisher itself, once the first
+        # host has the list, and then finds the list on both hosts.
+        hook = self.root / "publish_each_host_by_its_own_publisher.py"
+        hook.write_text(
+            textwrap.dedent(
+                f"""\
+                import pathlib, sys
+                host = {{"publish-trust-page.yml": "trust.trustedrouter.com", "publish-trust-s3.yml": "trust.quill.lorehex.co"}}[sys.argv[1]]
+                d = pathlib.Path({str(self.served_dir)!r}) / host / "gcp"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "custody-accepted.json").write_bytes({good_l!r})
+                (d / "custody-accepted.json.bundle").write_bytes({good_b!r})
+                """
+            ),
+            encoding="utf-8",
+        )
+        self.serve_pair("trust.trustedrouter.com", None, None)
+        self.serve_pair("trust.quill.lorehex.co", None, None)
+        self.gh_log.write_text("", encoding="utf-8")
+        self.curl_log.write_text("", encoding="utf-8")
+        ok, err = run_confirm_subproc(expected, extra_env={"GH_DISPATCH_HOOK": str(hook)}, phase2_sleep=10.0)
+        self.assertTrue(ok, err)
+        gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(gh_calls, [page_start, mirror_start])
+        self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
+
+        # 2. Failure modes: each names the failing host. The trust page publisher
+        # is started exactly once in each. The mirror publisher is started once
+        # where the first host has the expected list and the second has not, and
+        # never where the first host has not.
         cases = {
-            "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co"),
-            "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co"),
-            "pair fails verification": (expected, (bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com"),
-            "expired pair": (hashlib.sha256(expired_l).hexdigest(), (expired_l, expired_b), (expired_l, expired_b), "trust.trustedrouter.com"),
-            "bad log time": (hashlib.sha256(bad_log_l).hexdigest(), (bad_log_l, bad_log_b), (bad_log_l, bad_log_b), "trust.trustedrouter.com"),
+            "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co", [page_start, mirror_start]),
+            "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co", [page_start, mirror_start]),
+            "pair fails verification": (expected, (bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com", [page_start]),
+            # The first host serves bytes with the expected hash whose signature
+            # does not verify, and the second host has nothing: the first host
+            # does not have the list, so the mirror publisher is not started.
+            "pair fails verification, second host empty": (expected, (bad_sig_l, bad_sig_b), (None, None), "trust.trustedrouter.com", [page_start]),
+            "expired pair": (hashlib.sha256(expired_l).hexdigest(), (expired_l, expired_b), (expired_l, expired_b), "trust.trustedrouter.com", [page_start]),
+            "bad log time": (hashlib.sha256(bad_log_l).hexdigest(), (bad_log_l, bad_log_b), (bad_log_l, bad_log_b), "trust.trustedrouter.com", [page_start]),
         }
-        for label, (exp_sha, h1, h2, expect_host) in cases.items():
+        for label, (exp_sha, h1, h2, expect_host, expect_starts) in cases.items():
             with self.subTest(case=label):
                 self.gh_log.write_text("", encoding="utf-8")
                 self.curl_log.write_text("", encoding="utf-8")
@@ -2429,7 +2470,7 @@ class ConfirmTests(StepHarness):
                 self.assertFalse(ok)
                 self.assertIn(expect_host, err)
                 gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
-                self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
+                self.assertEqual(gh_calls, expect_starts)
                 self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
 
 

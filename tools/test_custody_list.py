@@ -2666,7 +2666,7 @@ class ConfirmTimingTests(unittest.TestCase):
         self.assertEqual(dispatches, [180.0])
         self.assertEqual(now_m[0], 205.0)
 
-        # 3. Never served in phase 1 or phase 2, dispatch takes 25s -> phase 2 ends at 180 + 25 + 480 = 685,
+        # 3. Never served in phase 1 or phase 2, dispatch takes 25s -> phase 2 ends at 180 + 25 + 600 = 805,
         #    never a second dispatch.
         now_m = [0.0]
         dispatches = []
@@ -2693,8 +2693,8 @@ class ConfirmTimingTests(unittest.TestCase):
             )
         self.assertEqual(dispatches, [180.0])
         self.assertEqual(min(p2_times), 205.0)
-        self.assertLess(max(p2_times), 205.0 + 480.0)
-        self.assertEqual(now_m[0], 180.0 + 25.0 + 480.0)
+        self.assertLess(max(p2_times), 205.0 + 600.0)
+        self.assertEqual(now_m[0], 180.0 + 25.0 + 600.0)
 
         # 4. Dispatch failure fails confirm immediately without phase 2 or retry.
         now_m = [0.0]
@@ -2745,7 +2745,7 @@ class ConfirmTimingTests(unittest.TestCase):
                         dispatches.append(t_start)
                         p2_start[0] = now_m[0]
                         return 0
-                    phase_end = 180.0 if "-p1-" in cmd[-1] else p2_start[0] + 480.0
+                    phase_end = 180.0 if "-p1-" in cmd[-1] else p2_start[0] + 600.0
                     remaining = phase_end - t_start
                     expected_limit = min(cl.CONFIRM_CURL_MAX_SECONDS, remaining - cl.STOP_OVERHEAD_SECONDS)
                     self.assertGreaterEqual(limit, 1.0)
@@ -2773,7 +2773,7 @@ class ConfirmTimingTests(unittest.TestCase):
                 self.assertGreaterEqual(dispatches[0], 180.0)
                 self.assertLessEqual(dispatches[0], 180.0)
                 self.assertTrue(child_records)
-                self.assertLessEqual(now_m[0], 180.0 + 480.0)
+                self.assertLessEqual(now_m[0], 180.0 + 600.0)
 
     def test_openssl_and_cosign_share_one_phase_deadline(self) -> None:
         list_raw, bundle_raw, expected = self._pair_bytes()
@@ -2914,7 +2914,7 @@ class ConfirmTimingTests(unittest.TestCase):
             if cmd[0] == "cosign":
                 p2_cosign_calls += 1
                 if p2_cosign_calls == 2:
-                    now_m[0] = dispatches[0] + 480.05
+                    now_m[0] = dispatches[0] + 600.05
                 return 0
             if cmd[0] == "gh":
                 dispatches.append(now_m[0])
@@ -2960,7 +2960,7 @@ class ConfirmTimingTests(unittest.TestCase):
                         run_cmd=runner,
                     )
                 self.assertEqual(dispatches, [180.0])
-                self.assertEqual(now_m[0], 180.0 + 480.0)
+                self.assertEqual(now_m[0], 180.0 + 600.0)
 
         # Wall clock IS used for list expiry: an expired list is rejected.
         expired_list, expired_bundle, exp_sha = self._pair_bytes(issued_at=NOW - cl.VALIDITY_SECONDS - 10)
@@ -2985,6 +2985,134 @@ class ConfirmTimingTests(unittest.TestCase):
         self.assertIn("expired", str(ctx.exception))
         self.assertEqual(dispatches, [180.0])
 
+    def test_mirror_publisher_is_started_once_when_the_first_host_has_the_list(self) -> None:
+        # The first real run's case (2026-12-09). The trust page publisher that
+        # confirm starts is not followed by the mirror publisher, so the second
+        # host never had the list. In phase two, at the first look that finds the
+        # list on the first host and not on the second, confirm starts the mirror
+        # publisher itself: once, however many looks follow before the mirror
+        # serves the list.
+        list_raw, bundle_raw, expected = self._pair_bytes()
+        first, second = "trust.trustedrouter.com", "trust.quill.lorehex.co"
+        page = ["gh", "workflow", "run", "publish-trust-page.yml", "--ref", "main"]
+        mirror = ["gh", "workflow", "run", "publish-trust-s3.yml", "--ref", "main"]
+
+        def scenario(
+            *,
+            first_after_page: float | None,
+            second_after_mirror: float | None,
+            second_from_start: bool = False,
+            mirror_rc: int = 0,
+            second_curl_seconds: float = 0.0,
+            phase2_seconds: float = cl.CONFIRM_PHASE2_SECONDS,
+        ) -> tuple[object, list[tuple[float, float, list[str]]], float, list[float]]:
+            now_m = [0.0]
+            started: list[tuple[float, float, list[str]]] = []
+            looks_after_mirror: list[float] = []
+            served: dict[str, tuple[bytes | None, bytes | None]] = {}
+            if second_from_start:
+                served[second] = (list_raw, bundle_raw)
+
+            def at(cmd: list[str]) -> float | None:
+                for when, _limit, begun in started:
+                    if begun == cmd:
+                        return when
+                return None
+
+            def runner(limit: float, cmd: list[str]) -> int:
+                if cmd[0] == "curl":
+                    page_at, mirror_at = at(page), at(mirror)
+                    if first_after_page is not None and page_at is not None and now_m[0] >= page_at + first_after_page:
+                        served[first] = (list_raw, bundle_raw)
+                    if second_after_mirror is not None and mirror_at is not None and now_m[0] >= mirror_at + second_after_mirror:
+                        served[second] = (list_raw, bundle_raw)
+                    if mirror_at is not None and "-list" in cmd[-1] and first in cmd[-1]:
+                        looks_after_mirror.append(now_m[0])
+                    if second in cmd[-1] and served.get(second) is None:
+                        now_m[0] += min(second_curl_seconds, limit)
+                    return self._write_curl_target(cmd, served)
+                if cmd[0] in ("openssl", "cosign"):
+                    return 0
+                if cmd[0] == "gh":
+                    started.append((now_m[0], limit, cmd))
+                    now_m[0] += 5.0
+                    return mirror_rc if cmd == mirror else 0
+                raise AssertionError(cmd)
+
+            try:
+                result: object = cl.confirm_publication(
+                    expected,
+                    mono_clock=lambda: now_m[0],
+                    wall_clock=lambda: NOW,
+                    sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                    run_cmd=runner,
+                    phase2_seconds=phase2_seconds,
+                )
+            except ValueError as exc:
+                result = exc
+            return result, started, now_m[0], looks_after_mirror
+
+        # The page is published 200 seconds after its start, the mirror 70
+        # seconds after its own: one start of each, in that order, and the
+        # mirror's only once the first host has the list. Several looks pass
+        # between the mirror's start and its publication.
+        result, started, _, looks = scenario(first_after_page=200.0, second_after_mirror=70.0)
+        self.assertEqual([cmd for _, _, cmd in started], [page, mirror])
+        self.assertEqual(started[0][0], 180.0)
+        self.assertGreaterEqual(started[1][0], 180.0 + 200.0)
+        self.assertLess(started[1][0], 180.0 + 200.0 + cl.CONFIRM_PHASE2_SLEEP_SECONDS + 5.0)
+        self.assertEqual(started[1][1], cl.CONFIRM_DISPATCH_MAX_SECONDS)
+        self.assertGreaterEqual(len(looks), 3)
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(result[0], 2)  # type: ignore[index]
+
+        # The first host never has the list: the mirror publisher is not
+        # started, and confirm fails at the end of phase two.
+        result, started, ended, _ = scenario(first_after_page=None, second_after_mirror=1.0)
+        self.assertEqual([cmd for _, _, cmd in started], [page])
+        self.assertIsInstance(result, ValueError)
+        self.assertEqual(ended, 180.0 + 5.0 + cl.CONFIRM_PHASE2_SECONDS)
+
+        # Only the second host has the list: the hosts are to change in their
+        # order, so the mirror publisher is not started for that either.
+        result, started, _, _ = scenario(first_after_page=None, second_after_mirror=None, second_from_start=True)
+        self.assertEqual([cmd for _, _, cmd in started], [page])
+        self.assertIsInstance(result, ValueError)
+
+        # The mirror never has the list although its publisher was started:
+        # never a second start, and confirm fails at the end of phase two.
+        result, started, ended, looks = scenario(first_after_page=200.0, second_after_mirror=None)
+        self.assertEqual([cmd for _, _, cmd in started], [page, mirror])
+        self.assertIsInstance(result, ValueError)
+        self.assertGreaterEqual(len(looks), 5)
+        self.assertEqual(ended, 180.0 + 5.0 + cl.CONFIRM_PHASE2_SECONDS)
+
+        # The mirror publisher cannot be started: confirm fails at once, and
+        # says which publisher.
+        result, started, ended, looks = scenario(first_after_page=200.0, second_after_mirror=None, mirror_rc=1)
+        self.assertEqual([cmd for _, _, cmd in started], [page, mirror])
+        self.assertIsInstance(result, ValueError)
+        self.assertIn("publish-trust-s3.yml", str(result))
+        self.assertEqual(looks, [])
+        self.assertEqual(ended, started[1][0] + 5.0)
+
+        # The start is a child like any other: it gets no more time than the
+        # phase has left less the ending it can take, and with less than a
+        # second of that it is not started. Here the first host has the list
+        # from the beginning of phase two and the second host's download runs
+        # into its 15 seconds.
+        result, started, _, _ = scenario(
+            first_after_page=0.0, second_after_mirror=None, second_curl_seconds=15.0, phase2_seconds=40.0
+        )
+        self.assertEqual([cmd for _, _, cmd in started], [page, mirror])
+        self.assertEqual(started[1][0], 185.0 + 15.0)
+        self.assertEqual(started[1][1], 40.0 - 15.0 - cl.STOP_OVERHEAD_SECONDS)
+        result, started, _, _ = scenario(
+            first_after_page=0.0, second_after_mirror=None, second_curl_seconds=15.0, phase2_seconds=19.0
+        )
+        self.assertEqual([cmd for _, _, cmd in started], [page])
+        self.assertIsInstance(result, ValueError)
+
     def test_worst_case_total_duration_matches_stated_bound(self) -> None:
         list_raw, bundle_raw, expected = self._pair_bytes()
         served = {
@@ -2992,14 +3120,14 @@ class ConfirmTimingTests(unittest.TestCase):
             "trust.quill.lorehex.co": (list_raw, bundle_raw),
         }
         # Stated worst-case wait with per-child clipping and one ending pass:
-        # 180 (phase 1) + 30 + STOP_OVERHEAD_SECONDS (dispatch) + 480 (phase 2) = 694s.
+        # 180 (phase 1) + 30 + STOP_OVERHEAD_SECONDS (dispatch) + 600 (phase 2) = 814s.
         stated_worst = (
             cl.CONFIRM_PHASE1_SECONDS
             + cl.CONFIRM_DISPATCH_MAX_SECONDS
             + cl.STOP_OVERHEAD_SECONDS
             + cl.CONFIRM_PHASE2_SECONDS
         )
-        self.assertEqual(stated_worst, 694.0)
+        self.assertEqual(stated_worst, 814.0)
 
         now_m = [0.0]
         dispatches: list[float] = []

@@ -9,7 +9,10 @@ name: Publish custody list (gcp)
 # (publish-trust-gcp.yml) do not run, wait for or read anything of the custody
 # list, and `main` receives no custody commits. When phase one (180 seconds on
 # Python's monotonic clock) ends without both trust hosts serving the new list,
-# `confirm` starts one ordinary run of publish-trust-page.yml.
+# `confirm` starts one ordinary run of publish-trust-page.yml. That run is not
+# followed by the mirror publisher, so in phase two, once the first host serves
+# the list and the second does not, `confirm` starts one ordinary run of
+# publish-trust-s3.yml as well.
 
 on:
   push:

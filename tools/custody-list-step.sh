@@ -36,8 +36,11 @@
 #                                write-custody-list.py confirm on Python's
 #                                monotonic clock (180s phase 1, then dispatch
 #                                publish-trust-page.yml at most once with a 30s
-#                                limit, then 480s phase 2 from when dispatch
-#                                returns).
+#                                limit, then 600s phase 2 from when dispatch
+#                                returns; in phase 2, dispatch
+#                                publish-trust-s3.yml at most once when the
+#                                first host has the list and the second has
+#                                not).
 #   health                       verify custody-list-gcp (when present) is
 #                                valid, fresh, <= 16 digests, and served
 #                                byte-for-byte by both trust hosts.
