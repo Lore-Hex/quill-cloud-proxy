@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,6 +148,8 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 	var hits atomic.Int64
 	entered := make(chan struct{}, 4)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFetch := func() { releaseOnce.Do(func() { close(release) }) }
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		entered <- struct{}{}
@@ -154,6 +157,9 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
+	// Deferred after Close, so it runs first: the handler is let go on every
+	// way out of the test, and Close never waits for it.
+	defer releaseFetch()
 	client := newChutesE2EE("operator-key")
 	client.apiBase = server.URL
 	client.modelsBase = server.URL
@@ -164,21 +170,37 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 		var out bytes.Buffer
 		return client.InvokeStreaming(ctx, req, body, &out)
 	}
+	within := func(what string, ch <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not return within five seconds", what)
+			return nil
+		}
+	}
 	first := make(chan error, 1)
 	go func() { first <- invoke(t.Context()) }()
-	<-entered // the first invocation's fetch is at the provider
+	select {
+	case <-entered: // the first invocation's fetch is at the provider
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first invocation's fetch never reached the provider")
+	}
 
 	ctx, watch := upstreamtrace.WithConnectionWatch(t.Context())
-	// The second invocation's own requests, if it made any, would mark it
-	// through the hook too; whether it made one is told by hits below.
 	second := make(chan error, 1)
-	go func() { second <- invoke(ctx) }()
-	waitForSingleflightWaiter(t)
-	close(release)
-	if err := <-first; err == nil {
+	secondID := make(chan string, 1)
+	go func() {
+		secondID <- currentGoroutineID()
+		second <- invoke(ctx)
+	}()
+	waitForSingleflightWaiter(t, <-secondID)
+	releaseFetch()
+	if err := within("the first invocation", first); err == nil {
 		t.Fatal("control: the shared fetch must fail")
 	}
-	if err := <-second; err == nil {
+	if err := within("the waiting invocation", second); err == nil {
 		t.Fatal("control: the waiting invocation must fail with the shared fetch")
 	}
 	if got := hits.Load(); got != 1 {
@@ -189,18 +211,29 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 	}
 }
 
-// waitForSingleflightWaiter returns once some goroutine is waiting inside
+// currentGoroutineID is the number in the calling goroutine's stack header
+// ("goroutine 17 [running]:").
+func currentGoroutineID() string {
+	buf := make([]byte, 64)
+	header := string(buf[:runtime.Stack(buf, false)])
+	header = strings.TrimPrefix(header, "goroutine ")
+	id, _, _ := strings.Cut(header, " ")
+	return id
+}
+
+// waitForSingleflightWaiter returns once goroutine id is waiting inside
 // singleflight.Group.Do for a call another goroutine is making: its stack
 // holds Do with a wait on the call's WaitGroup, and not doCall, which is the
 // caller doing the work. It fails the test after five seconds.
-func waitForSingleflightWaiter(t *testing.T) {
+func waitForSingleflightWaiter(t *testing.T, id string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	buf := make([]byte, 1<<20)
 	for time.Now().Before(deadline) {
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-			if strings.Contains(stack, "singleflight.(*Group).Do(") &&
+			if strings.HasPrefix(stack, "goroutine "+id+" ") &&
+				strings.Contains(stack, "singleflight.(*Group).Do(") &&
 				strings.Contains(stack, "sync.(*WaitGroup).Wait(") &&
 				!strings.Contains(stack, "singleflight.(*Group).doCall(") {
 				return
@@ -208,12 +241,12 @@ func waitForSingleflightWaiter(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("no goroutine joined the fetch in flight within five seconds")
+	t.Fatalf("goroutine %s did not join the fetch in flight within five seconds", id)
 }
 
 // Maple's helper process reaches the provider over its own connection: the
-// invocation is marked once the request is handed to the helper, and not
-// when Maple refuses before that.
+// invocation is marked just before the helper is started, and not when Maple
+// refuses before that.
 func TestConnectionWatchMaple(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

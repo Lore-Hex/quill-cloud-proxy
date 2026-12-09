@@ -22,11 +22,12 @@ import (
 // for a connection (connectionAsked false): the adapter refused before
 // anything was sent, for instance a model it does not map or a client it does
 // not have. connectionAsked comes from a upstreamtrace.Watch on the
-// invocation's context. One exception keeps an adapter's own refusal of the
-// request as it was: an error carrying a status the worker reads as a refusal
-// of the request's content (400, 413, 415, 422; batch.AuctionRequestRefusalStatus)
-// is counted whether or not a connection was asked, so that the item gets its
-// final error and nothing is reported against the provider. Every other
+// invocation's context. One exception, kept for compatibility, goes by the
+// status alone: an error carrying 400, 413, 415 or 422
+// (batch.AuctionRequestRefusalStatus) is counted whether or not a connection
+// was asked, so the worker reads it as it reads a provider's refusal with
+// that status, as it did before connections were watched. Adapters raise
+// these before sending for a parameter their route does not support. Every other
 // invocation is counted, since the provider was called. An invocation that
 // returned no error is classified the same whatever connectionAsked says.
 //
@@ -76,11 +77,12 @@ func auctionProviderAttempt(err error, outputBytes int, cancelled, writeRefused,
 }
 
 // adapterRefusedTheRequest reports whether err carries a status that the Pool
-// worker reads as a refusal of the request's own content. Adapters raise such
-// refusals before sending, for a parameter their route does not support (a
-// reasoning setting, a service tier), in the form of a provider's 400; the
-// worker makes the item's final result of it and reports nothing against
-// the provider, as it does for the provider's own 400.
+// worker reads as a refusal of the request's own content when a provider
+// answers with it. Adapters raise such statuses before sending, for a
+// parameter their route does not support (a reasoning setting, a service
+// tier), in the form of a provider's 400. It goes by the status alone: a
+// refusal with such a status that comes from the grant rather than the
+// request (ScaleDown's unknown task) is read the same, as it was before.
 func adapterRefusedTheRequest(err error) bool {
 	status, ok := upstreamerror.Status(err)
 	return ok && batchapi.AuctionRequestRefusalStatus(status)

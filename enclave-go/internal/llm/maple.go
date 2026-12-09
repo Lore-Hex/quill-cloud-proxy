@@ -53,8 +53,9 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 	}
 	defer clear(prepared.Bytes)
 	// The helper process reaches Maple over its own connection, not one on
-	// ctx, so the invocation is marked here: from now on a failure, the
-	// helper's attestation and start included, is the provider's.
+	// ctx, so the invocation is marked here: from now on a failure counts as
+	// the provider's, the helper's attestation included, and so do
+	// maple.Start's own local checks (size, capacity, process setup).
 	upstreamtrace.MarkAsked(ctx)
 	status, response, err := start(ctx, key, option.ProviderCacheScope, prepared.Bytes)
 	if err != nil {

@@ -51,9 +51,9 @@ type AuctionGrantOutcome struct {
 	// network for no connection (an adapter that refused before sending
 	// anything). The provider loop in cmd/enclave tells the last from a
 	// failed send with an upstreamtrace.Watch on the invocation's context.
-	// An adapter's own refusal of the request, with a status the worker reads
-	// as such (400, 413, 415, 422), is counted with that status, so that the
-	// item gets its final error.
+	// For compatibility, an error raised before sending with 400, 413, 415 or
+	// 422 is counted with that status, so the worker reads it as it reads a
+	// provider's refusal with that status.
 	ProviderAttempts int
 	// The four fields below describe the last counted invocation only, and
 	// are kept apart from ErrorStatus, which is what the buyer was answered.

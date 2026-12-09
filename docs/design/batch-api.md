@@ -621,12 +621,16 @@ Under the lease:
      invocation's context, `internal/upstreamtrace`; HTTP/2 calls it for a
      reused connection too). An invocation that ended in an error without
      asking for one is the gateway's own refusal and is not counted in
-     `ProviderAttempts`, whatever its error says, with one exception: an
-     adapter's own refusal of the request, raised before sending with a
-     status the worker reads as such (`400`, `413`, `415`, `422`, for a
-     parameter the route does not support), is counted as before, so that
-     the item ends with that error and nothing is reported against the
-     provider. Nor, connection or not, is an invocation counted whose error
+     `ProviderAttempts`, whatever its error says, with one exception kept
+     for compatibility: an error raised before sending that carries `400`,
+     `413`, `415` or `422` is counted as before, so the worker reads it as it
+     reads a provider's refusal with that status (the item's final error,
+     with nothing reported, under the worker's rules above). That rule goes
+     by the status alone. Adapters raise these statuses for parameters their
+     route does not support, which are about the request; one that comes
+     from the grant instead, such as ScaleDown's unknown task (taken from the
+     grant's model), also ends the item with that error, as it did before.
+     Nor, connection or not, is an invocation counted whose error
      is marked local, a fault in the request's own input, or an
      `adapter.AdapterError` (the gateway's own refusals: request translation
      and validation, and its own features). Every other invocation is
@@ -634,8 +638,10 @@ Under the lease:
      adapters reach their provider other than through a connection on the
      invocation's context, and mark the invocation themselves: Tinfoil, when
      building its attested client (once, on a context of its own) fails, on
-     the managed and the BYOK route; Maple, once it hands the request to its
-     helper process, which reaches Maple over its own connection; and
+     the managed and the BYOK route; Maple, just before it calls
+     `maple.Start`, whose helper process reaches Maple over its own
+     connection (`maple.Start`'s own local checks, such as size, capacity and
+     process setup, then count too); and
      Chutes, from the point where it starts working from the provider's
      published model map, instances and attestation, which may come from a
      cache or from a fetch another invocation started. Ordinary requests get
@@ -644,7 +650,8 @@ Under the lease:
      such as a third-party image fetch, the gateway's own attestation
      sidecar on its Unix socket, or Privatemode's local proxy, and so does
      one that the egress guard refuses when dialing; a failure of Chutes' or
-     Maple's own steps after their mark counts too.
+     Maple's own steps after their mark counts too, `maple.Start`'s local
+     checks included.
 3. Pending items run up to `Concurrency` at a time through `ExecuteGranted` with
    zero per-item control-plane authorize, settle, or refund calls. Each item
    gets a 9-minute per-item time limit.
