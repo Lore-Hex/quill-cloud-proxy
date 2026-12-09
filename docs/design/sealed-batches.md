@@ -458,7 +458,7 @@ within 80 seconds, and ignores its exit status.
   verifier refuses such a pair, so the mirror then serves no usable list
   while the trust page still does.
 
-After `issue` pushes, the `confirm` job (`timeout-minutes: 16`, which is the
+After `issue` pushes, the `confirm` job (`timeout-minutes: 51`, which is the
 outer bound enforced by the runner) checks both trust hosts
 (`https://trust.trustedrouter.com` and `https://trust.quill.lorehex.co`)
 inside `tools/write-custody-list.py confirm` using Python's monotonic clock
@@ -475,10 +475,28 @@ the phase's end. When phase one ends without a good look (at 180 seconds),
 `confirm` starts `publish-trust-page.yml` on `main` exactly once (its command
 has a 30-second limit plus up to 4 seconds ending; a failure or timeout of
 that command fails `confirm` by 214 seconds; never a second start). Phase two
-lasts 600 seconds from the moment the command that starts the publisher has
+lasts 2700 seconds from the moment the command that starts the publisher has
 returned (not from the moment a publisher job begins to run), applying the
 same per-child clipping and 4-second ending reservation, and fails `confirm`
-if it ends without a good look. `confirm` does not rely on the mirror
+if it ends without a good look. It is that long because it has to outlast
+publisher runs that first wait for a hosted runner, and `confirm` controls
+neither the wait nor the run. It was 600 seconds at first. On 2026-12-09, in
+the first runs after `confirm` began to start the mirror publisher itself,
+runs waited 15 to 25 minutes for a runner, and the list was on the second
+host 27 minutes after phase two began: `confirm` had given up 17 minutes
+earlier, and a list that was published was reported as needing attention.
+2700 seconds is 45 minutes. That does not cover the worst that day could
+have produced: the trust page run that `confirm` started took 28 minutes and
+the mirror run that it started 42, which one after the other is about 70;
+the list was earlier only because other runs carried it: a trust page run
+begins when a release run or a trust record run ends, and a mirror run
+begins when a trust page run has ended in success. Phase two is not made
+long enough for that too, for this reason: a `confirm` that is still
+looking keeps the next run of this workflow waiting (the whole workflow is
+one concurrency group), that run is the one that issues the next list, and
+the report of a run that needs attention waits for `confirm` as well.
+Phase two ends at the first good look, so its length costs time only when
+the list is late. `confirm` does not rely on the mirror
 publisher following that publisher run by itself. On the first real run, on
 2026-12-09, the publisher run that `confirm` had started published the trust
 page and no mirror run was seen to begin, so the second host never had the
@@ -509,8 +527,8 @@ that takes place publishes the `main` it checks out and the custody pair it
 selects itself. Pauses between looks (20 seconds in phase one,
 30 seconds in phase two) never run past the phase's end. The worst-case wait
 of `confirm` is 180 seconds for phase one, plus 30 seconds and up to 4
-seconds ending for starting the publisher, plus 600 seconds for phase two —
-814 seconds plus local work. The job's limit of 16 minutes, which the runner
+seconds ending for starting the publisher, plus 2700 seconds for phase two —
+2914 seconds plus local work. The job's limit of 51 minutes, which the runner
 enforces, leaves 146 seconds beyond that for the job's own setup (checkout,
 installing `cosign`) and the local work; a job that needs more is ended by
 the runner before phase two is over. Before each `issue` run, a

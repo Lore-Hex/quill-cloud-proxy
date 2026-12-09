@@ -2666,7 +2666,7 @@ class ConfirmTimingTests(unittest.TestCase):
         self.assertEqual(dispatches, [180.0])
         self.assertEqual(now_m[0], 205.0)
 
-        # 3. Never served in phase 1 or phase 2, dispatch takes 25s -> phase 2 ends at 180 + 25 + 600 = 805,
+        # 3. Never served in phase 1 or phase 2, dispatch takes 25s -> phase 2 ends at 180 + 25 + 2700 = 2905,
         #    never a second dispatch.
         now_m = [0.0]
         dispatches = []
@@ -2693,8 +2693,8 @@ class ConfirmTimingTests(unittest.TestCase):
             )
         self.assertEqual(dispatches, [180.0])
         self.assertEqual(min(p2_times), 205.0)
-        self.assertLess(max(p2_times), 205.0 + 600.0)
-        self.assertEqual(now_m[0], 180.0 + 25.0 + 600.0)
+        self.assertLess(max(p2_times), 205.0 + 2700.0)
+        self.assertEqual(now_m[0], 180.0 + 25.0 + 2700.0)
 
         # 4. Dispatch failure fails confirm immediately without phase 2 or retry.
         now_m = [0.0]
@@ -2745,7 +2745,7 @@ class ConfirmTimingTests(unittest.TestCase):
                         dispatches.append(t_start)
                         p2_start[0] = now_m[0]
                         return 0
-                    phase_end = 180.0 if "-p1-" in cmd[-1] else p2_start[0] + 600.0
+                    phase_end = 180.0 if "-p1-" in cmd[-1] else p2_start[0] + 2700.0
                     remaining = phase_end - t_start
                     expected_limit = min(cl.CONFIRM_CURL_MAX_SECONDS, remaining - cl.STOP_OVERHEAD_SECONDS)
                     self.assertGreaterEqual(limit, 1.0)
@@ -2773,7 +2773,7 @@ class ConfirmTimingTests(unittest.TestCase):
                 self.assertGreaterEqual(dispatches[0], 180.0)
                 self.assertLessEqual(dispatches[0], 180.0)
                 self.assertTrue(child_records)
-                self.assertLessEqual(now_m[0], 180.0 + 600.0)
+                self.assertLessEqual(now_m[0], 180.0 + 2700.0)
 
     def test_openssl_and_cosign_share_one_phase_deadline(self) -> None:
         list_raw, bundle_raw, expected = self._pair_bytes()
@@ -2914,7 +2914,7 @@ class ConfirmTimingTests(unittest.TestCase):
             if cmd[0] == "cosign":
                 p2_cosign_calls += 1
                 if p2_cosign_calls == 2:
-                    now_m[0] = dispatches[0] + 600.05
+                    now_m[0] = dispatches[0] + 2700.05
                 return 0
             if cmd[0] == "gh":
                 dispatches.append(now_m[0])
@@ -2960,7 +2960,7 @@ class ConfirmTimingTests(unittest.TestCase):
                         run_cmd=runner,
                     )
                 self.assertEqual(dispatches, [180.0])
-                self.assertEqual(now_m[0], 180.0 + 600.0)
+                self.assertEqual(now_m[0], 180.0 + 2700.0)
 
         # Wall clock IS used for list expiry: an expired list is rejected.
         expired_list, expired_bundle, exp_sha = self._pair_bytes(issued_at=NOW - cl.VALIDITY_SECONDS - 10)
@@ -3130,14 +3130,14 @@ class ConfirmTimingTests(unittest.TestCase):
             "trust.quill.lorehex.co": (list_raw, bundle_raw),
         }
         # Stated worst-case wait with per-child clipping and one ending pass:
-        # 180 (phase 1) + 30 + STOP_OVERHEAD_SECONDS (dispatch) + 600 (phase 2) = 814s.
+        # 180 (phase 1) + 30 + STOP_OVERHEAD_SECONDS (dispatch) + 2700 (phase 2) = 2914s.
         stated_worst = (
             cl.CONFIRM_PHASE1_SECONDS
             + cl.CONFIRM_DISPATCH_MAX_SECONDS
             + cl.STOP_OVERHEAD_SECONDS
             + cl.CONFIRM_PHASE2_SECONDS
         )
-        self.assertEqual(stated_worst, 814.0)
+        self.assertEqual(stated_worst, 2914.0)
 
         now_m = [0.0]
         dispatches: list[float] = []
@@ -3168,7 +3168,7 @@ class ConfirmTimingTests(unittest.TestCase):
             )
         self.assertEqual(dispatches, [cl.CONFIRM_PHASE1_SECONDS])
         self.assertAlmostEqual(now_m[0], stated_worst, places=6)
-        self.assertLess(now_m[0], 16 * 60)  # strictly inside the 16-minute job limit
+        self.assertLess(now_m[0], 51 * 60)  # strictly inside the 51-minute job limit
 
         # Dispatch timeout/failure finishes by 180 + 30 + STOP_OVERHEAD_SECONDS = 214s.
         now_m = [0.0]

@@ -102,7 +102,13 @@ STOP_SETTLE_SECONDS = 2.0
 STOP_OVERHEAD_SECONDS = STOP_GRACE_SECONDS + STOP_SETTLE_SECONDS
 CONFIRM_PHASE1_SECONDS = 180.0
 CONFIRM_PHASE1_SLEEP_SECONDS = 20.0
-CONFIRM_PHASE2_SECONDS = 600.0
+# Phase two has to outlast publisher runs that first wait for a hosted
+# runner. With 600 seconds the first runs after the mirror start was added
+# still failed: on 2026-12-09 the list was on the second host 27 minutes
+# after phase two began. It is not longer than this because a confirm that is
+# still looking keeps the workflow's next run, which issues the next list,
+# waiting. docs/design/sealed-batches.md has the numbers.
+CONFIRM_PHASE2_SECONDS = 2700.0
 CONFIRM_PHASE2_SLEEP_SECONDS = 30.0
 CONFIRM_CURL_CONNECT_SECONDS = 5
 CONFIRM_CURL_MAX_SECONDS = 15.0
