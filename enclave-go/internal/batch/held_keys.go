@@ -7,16 +7,38 @@ import (
 )
 
 // This file and the other held_*.go files are the format 3 half of the batch
-// service (docs/design/sealed-batches.md, "Step 2: storage"). They reach the
-// held key through heldKeys and never through the cloud key service: no
-// held_*.go file names today's protector or its key service, and a test pins
-// that.
+// service (docs/design/sealed-batches.md, "Step 2: storage"). They use the
+// held key through heldKeys. What they refer to is pinned by a test
+// (held_source_test.go): of this package's declarations outside these files,
+// only the ones on its list, none of which is today's protector or its key
+// service or leads to them; and of other packages, only the ones on its
+// list. The test is about what these files refer to. What is handed to them
+// from outside (the keys behind heldKeys, a function that reads the store)
+// is the caller's, and the test says nothing about it.
 
 // heldKeys is the held key (step 1) as the format 3 code uses it. Nothing in
 // this package imports a custody package: the gateway's main package supplies
-// the keyring behind this interface, and this package adds the permission to
-// it. An implementation is safe for use by many goroutines at once, and each
-// of its key operations fails for an epoch the instance does not hold.
+// the keyring, and this package puts the permission in front of it.
+//
+// What an implementation has to keep to:
+//
+//   - It is safe for use by many goroutines at once.
+//   - MayUse answers from memory. It does not wait for anything and does not
+//     call back into its caller, which may hold a lock of its own while it
+//     asks.
+//   - Each key operation asks for itself, at the moment it is made, whether
+//     the instance may use the epoch (its keyring holds the epoch and it has
+//     a permission for it). If not, it does nothing and returns an error for
+//     which errors.Is(err, errHeldKeyUnavailable) holds. The caller goes by
+//     that error and by no later answer of MayUse: a permission that comes
+//     back afterwards does not change what the operation said.
+//   - Any other error of UnwrapDEK means that the operation was made and the
+//     wrapped bytes are not a data key wrapped under that epoch with that
+//     additional data. Any other error of WrapDEK or MAC means that the
+//     operation itself failed (no randomness, for one) and says nothing
+//     about the epoch or about anything stored.
+//   - It keeps none of the slices it is given and changes none. What it
+//     returns belongs to the caller alone: the caller may zero it at once.
 type heldKeys interface {
 	// MayUse reports whether this instance may use the epoch at this moment:
 	// its keyring holds the epoch and the instance has a permission for it
@@ -27,9 +49,10 @@ type heldKeys interface {
 	// data. The result is 60 bytes.
 	WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error)
 	// UnwrapDEK opens what WrapDEK made under the same epoch with the same
-	// additional data.
+	// additional data. The result is the 32-byte data key.
 	UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error)
-	// MAC returns the HMAC-SHA-256 of message under the epoch's record key.
+	// MAC returns the HMAC-SHA-256 of message under the epoch's record key:
+	// 32 bytes.
 	MAC(epoch format3.EpochID, message []byte) ([]byte, error)
 }
 
@@ -52,6 +75,12 @@ var (
 	// artifact of that job's epoch, or does not open under the job's keys,
 	// its batch id and its own name.
 	errHeldArtifact = errors.New("batch: an object of a format 3 job does not open")
+
+	// errHeldKeyOperation: an operation with the held key failed for a
+	// reason that is neither "not usable now" nor anything stored: it could
+	// not be made, or its answer does not have the size the interface
+	// promises. Nothing is concluded about the job from it.
+	errHeldKeyOperation = errors.New("batch: an operation with the job's sealing key failed")
 )
 
 // manifestObjectName and auctionManifestObjectName are where a format 3
@@ -105,9 +134,11 @@ type heldJob struct {
 // forCaller returns the context for a read by the caller whose API key has
 // the given hash, and whether that caller is the job's owner (check 5). The
 // context it returns is bound to the caller's own hash either way, so even
-// a use that ignored the answer could open nothing for another caller.
+// a use that ignored the answer could open nothing for another caller. It
+// shares nothing with the context it was made from.
 func (j *heldJob) forCaller(callerHash string) (*heldJob, bool) {
 	read := *j
+	read.manifest = copyManifest(j.manifest)
 	read.owner = callerHash
 	return &read, callerHash == j.manifest.Owner
 }

@@ -1,6 +1,7 @@
 package batch
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -18,6 +19,11 @@ const (
 	// heldManifestCacheEntries: at most this many opened manifests are kept
 	// in memory.
 	heldManifestCacheEntries = 4096
+	// heldDEKCacheTTL and heldDEKCacheEntries bound the kept content keys:
+	// the same hour and the same 256 as for today's protector, which a test
+	// pins.
+	heldDEKCacheTTL     = time.Hour
+	heldDEKCacheEntries = 256
 )
 
 // heldProtector writes and opens the objects of format 3 jobs: the manifest,
@@ -32,8 +38,15 @@ const (
 // its wrapped bytes, so a key unwrapped for one caller is never found for
 // another, and never beside another manifest.
 //
-// Every operation first asks whether the instance may use the epoch now,
-// also when everything it needs is already in memory.
+// The permission is asked for at the moment of each act and never carried
+// over a wait (design, "A holder stops itself"). Every operation asks first,
+// also when everything it needs is already in memory. It asks again after
+// whatever it may have waited for: after the wait for the cache's lock, with
+// the lock held, immediately before a kept key or a kept manifest is taken;
+// after the store has answered; after the source of randomness has, before
+// anything is encrypted; and before anything is decrypted. The held key asks
+// for itself at each of its own operations. An answer from before a wait
+// counts for nothing.
 type heldProtector struct {
 	keys heldKeys
 	// rand is the randomness source for data keys and nonces: crypto/rand
@@ -42,7 +55,7 @@ type heldProtector struct {
 	// now is the clock of the caches' lifetimes: time.Now when nil.
 	now func() time.Time
 	// cacheTTL and cacheEntries bound the kept content keys: an hour and 256
-	// when zero, as for today's protector.
+	// when zero.
 	cacheTTL     time.Duration
 	cacheEntries int
 
@@ -95,8 +108,12 @@ type heldManifestEntry struct {
 // under a data key of its own. It returns the stored bytes and the context
 // of the new job, whose content keys are the owner's.
 func (p *heldProtector) sealManifest(manifest format3.Manifest, name string) ([]byte, *heldJob, error) {
-	if !p.keys.MayUse(manifest.Epoch) {
-		return nil, nil, errHeldKeyUnavailable
+	// The job's context keeps a copy of its own, taken before anything else:
+	// what the caller does with its manifest afterwards changes nothing of
+	// what was sealed and hashed here.
+	manifest = copyManifest(manifest)
+	if err := p.usable(manifest.Epoch); err != nil {
+		return nil, nil, err
 	}
 	plaintext, err := manifest.Encode()
 	if err != nil {
@@ -136,15 +153,34 @@ func (p *heldProtector) sealUnder(epoch format3.EpochID, dek, aad []byte, batchI
 	return p.encrypt(epoch, dek, wrapped, batchID, name, plaintext)
 }
 
+// usable returns errHeldKeyUnavailable unless the instance may use the epoch
+// at this moment.
+func (p *heldProtector) usable(epoch format3.EpochID) error {
+	if !p.keys.MayUse(epoch) {
+		return errHeldKeyUnavailable
+	}
+	return nil
+}
+
+// keyOperationError says what the error of a wrap or of a MAC means. The
+// held key said itself whether the instance might use the epoch at that
+// moment; nothing is asked afterwards to find out.
+func keyOperationError(err error) error {
+	if errors.Is(err, errHeldKeyUnavailable) {
+		return errHeldKeyUnavailable
+	}
+	return errHeldKeyOperation
+}
+
 // wrap asks the held key to wrap a data key and checks the answer's size.
 func (p *heldProtector) wrap(epoch format3.EpochID, dek, aad []byte) ([format3.WrappedDEKSize]byte, error) {
 	var wrapped [format3.WrappedDEKSize]byte
 	out, err := p.keys.WrapDEK(epoch, dek, aad)
 	if err != nil {
-		return wrapped, errHeldKeyUnavailable
+		return wrapped, keyOperationError(err)
 	}
 	if len(out) != len(wrapped) {
-		return wrapped, errors.New("batch: the held key returned a wrapped data key of the wrong size")
+		return wrapped, errHeldKeyOperation
 	}
 	copy(wrapped[:], out)
 	return wrapped, nil
@@ -156,11 +192,26 @@ func (p *heldProtector) encrypt(epoch format3.EpochID, dek []byte, wrapped [form
 	if err := p.readRandom(nonce[:]); err != nil {
 		return nil, fmt.Errorf("batch artifact nonce: %w", err)
 	}
+	// The source of randomness may have been waited for, and so may whatever
+	// came before: asked here, immediately before the key is used.
+	if err := p.usable(epoch); err != nil {
+		return nil, err
+	}
 	ciphertext, err := format3.EncryptContent(dek, nonce, batchID, name, plaintext)
 	if err != nil {
 		return nil, err
 	}
 	return format3.Artifact{Epoch: epoch, WrappedDEK: wrapped, Nonce: nonce, Ciphertext: ciphertext}.Encode()
+}
+
+// decrypt opens an artifact's content under its data key. It asks first: the
+// key was unwrapped, or taken from the cache, before whatever came between.
+// Its error is errHeldKeyUnavailable, or the content does not open.
+func (p *heldProtector) decrypt(epoch format3.EpochID, dek []byte, artifact format3.Artifact, batchID, name string) ([]byte, error) {
+	if err := p.usable(epoch); err != nil {
+		return nil, err
+	}
+	return format3.DecryptContent(dek, artifact.Nonce, batchID, name, artifact.Ciphertext)
 }
 
 // manifestFor returns the manifest of the job that a format 3 record names:
@@ -177,18 +228,23 @@ func (p *heldProtector) manifestFor(
 	hash [format3.HashSize]byte,
 	fetch func(context.Context) ([]byte, error),
 ) (format3.Manifest, error) {
-	if !p.keys.MayUse(epoch) {
-		return format3.Manifest{}, errHeldKeyUnavailable
+	if err := p.usable(epoch); err != nil {
+		return format3.Manifest{}, err
 	}
-	if manifest, ok := p.keptManifest(heldManifestName{batchID: batchID, epoch: epoch, hash: hash}); ok {
-		return manifest, nil
+	kept, ok, err := p.keptManifest(heldManifestName{batchID: batchID, epoch: epoch, hash: hash})
+	if err != nil {
+		return format3.Manifest{}, err
+	}
+	if ok {
+		return kept, nil
 	}
 	stored, err := fetch(ctx)
 	if err != nil {
 		return format3.Manifest{}, err
 	}
-	if !p.keys.MayUse(epoch) {
-		return format3.Manifest{}, errHeldKeyUnavailable
+	// The store was waited for.
+	if err := p.usable(epoch); err != nil {
+		return format3.Manifest{}, err
 	}
 	failed := &heldCheckError{check: 2}
 	artifact, err := format3.ParseArtifact(stored)
@@ -201,13 +257,22 @@ func (p *heldProtector) manifestFor(
 	}
 	dek, err := p.keys.UnwrapDEK(epoch, artifact.WrappedDEK[:], aad)
 	if err != nil {
-		if !p.keys.MayUse(epoch) {
+		// The held key says itself whether it refused because the instance
+		// might not use the epoch at that moment. Anything else: the wrapped
+		// bytes are not this manifest's key.
+		if errors.Is(err, errHeldKeyUnavailable) {
 			return format3.Manifest{}, errHeldKeyUnavailable
 		}
 		return format3.Manifest{}, failed
 	}
 	defer clear(dek)
-	plaintext, err := format3.DecryptContent(dek, artifact.Nonce, batchID, name, artifact.Ciphertext)
+	if len(dek) != format3.DEKSize {
+		return format3.Manifest{}, errHeldKeyOperation
+	}
+	plaintext, err := p.decrypt(epoch, dek, artifact, batchID, name)
+	if errors.Is(err, errHeldKeyUnavailable) {
+		return format3.Manifest{}, errHeldKeyUnavailable
+	}
 	if err != nil || format3.ManifestHash(plaintext) != hash {
 		return format3.Manifest{}, failed
 	}
@@ -227,7 +292,9 @@ func (p *heldProtector) manifestFor(
 //   - errFormatNewer: an envelope whose schema this image does not know;
 //   - errHeldKeyUnavailable: the instance may not use the epoch now;
 //   - a storage error from fetchManifest, as it is;
-//   - *heldCheckError for a failed check.
+//   - *heldCheckError for a failed check;
+//   - errHeldKeyOperation: an operation with the held key failed for a
+//     reason of its own, which says nothing about the job.
 //
 // On success it returns the job's context, whose content keys are the
 // manifest's owner's, and the record's JSON exactly as it was stored. The
@@ -268,8 +335,8 @@ func (p *heldProtector) openJob(
 // checkRecordMAC is check 3: the envelope's MAC is the epoch's over the name
 // the record was read under and every other field of the envelope.
 func (p *heldProtector) checkRecordMAC(name string, envelope format3.Envelope) error {
-	if !p.keys.MayUse(envelope.Epoch) {
-		return errHeldKeyUnavailable
+	if err := p.usable(envelope.Epoch); err != nil {
+		return err
 	}
 	input, err := envelope.MACInput(name)
 	if err != nil {
@@ -277,7 +344,11 @@ func (p *heldProtector) checkRecordMAC(name string, envelope format3.Envelope) e
 	}
 	mac, err := p.keys.MAC(envelope.Epoch, input)
 	if err != nil {
-		return errHeldKeyUnavailable
+		return keyOperationError(err)
+	}
+	if len(mac) != len(envelope.MAC) {
+		// Not a MAC at all: the record is not judged by it.
+		return errHeldKeyOperation
 	}
 	if !hmac.Equal(mac, envelope.MAC[:]) {
 		return &heldCheckError{check: 3}
@@ -289,8 +360,8 @@ func (p *heldProtector) checkRecordMAC(name string, envelope format3.Envelope) e
 // under name, with the MAC for exactly that name. A record moved to another
 // name needs a new envelope.
 func (p *heldProtector) sealRecord(job *heldJob, name string, record []byte) ([]byte, error) {
-	if !p.keys.MayUse(job.epoch) {
-		return nil, errHeldKeyUnavailable
+	if err := p.usable(job.epoch); err != nil {
+		return nil, err
 	}
 	envelope := format3.Envelope{
 		Schema:   format3.RecordSchema,
@@ -304,10 +375,10 @@ func (p *heldProtector) sealRecord(job *heldJob, name string, record []byte) ([]
 	}
 	mac, err := p.keys.MAC(job.epoch, input)
 	if err != nil {
-		return nil, errHeldKeyUnavailable
+		return nil, keyOperationError(err)
 	}
 	if len(mac) != len(envelope.MAC) {
-		return nil, errors.New("batch: the held key returned a MAC of the wrong size")
+		return nil, errHeldKeyOperation
 	}
 	copy(envelope.MAC[:], mac)
 	return envelope.Encode()
@@ -316,8 +387,8 @@ func (p *heldProtector) sealRecord(job *heldJob, name string, record []byte) ([]
 // seal encrypts one object of a job, stored under name, under one of the
 // job's content keys.
 func (p *heldProtector) seal(job *heldJob, name string, plaintext []byte) ([]byte, error) {
-	if !p.keys.MayUse(job.epoch) {
-		return nil, errHeldKeyUnavailable
+	if err := p.usable(job.epoch); err != nil {
+		return nil, err
 	}
 	aad, err := format3.ContentKeyAAD(job.batchID, job.owner, job.manifestHash)
 	if err != nil {
@@ -338,8 +409,8 @@ func (p *heldProtector) seal(job *heldJob, name string, plaintext []byte) ([]byt
 // an older version, or with a field of the cloud key, is not a format 3
 // artifact and is refused here: nothing hands it to another reader.
 func (p *heldProtector) open(job *heldJob, name string, stored []byte) ([]byte, error) {
-	if !p.keys.MayUse(job.epoch) {
-		return nil, errHeldKeyUnavailable
+	if err := p.usable(job.epoch); err != nil {
+		return nil, err
 	}
 	artifact, err := format3.ParseArtifact(stored)
 	if err != nil || artifact.Epoch != job.epoch {
@@ -354,7 +425,10 @@ func (p *heldProtector) open(job *heldJob, name string, stored []byte) ([]byte, 
 		return nil, err
 	}
 	defer clear(dek)
-	plaintext, err := format3.DecryptContent(dek, artifact.Nonce, job.batchID, name, artifact.Ciphertext)
+	plaintext, err := p.decrypt(job.epoch, dek, artifact, job.batchID, name)
+	if errors.Is(err, errHeldKeyUnavailable) {
+		return nil, errHeldKeyUnavailable
+	}
 	if err != nil {
 		return nil, errHeldArtifact
 	}
@@ -367,11 +441,17 @@ func (p *heldProtector) open(job *heldJob, name string, stored []byte) ([]byte, 
 func (p *heldProtector) sealingKey(epoch format3.EpochID, aad []byte) ([]byte, [format3.WrappedDEKSize]byte, error) {
 	seal := heldSealName{epoch: epoch, aad: string(aad)}
 	p.mu.Lock()
+	// Asked with the lock held: however long this call waited for the lock,
+	// the answer is the one of the moment a kept key is taken.
+	if err := p.usable(epoch); err != nil {
+		p.mu.Unlock()
+		return nil, [format3.WrappedDEKSize]byte{}, err
+	}
 	p.pruneLocked(p.timeNow())
 	if name, ok := p.sealing[seal]; ok {
 		if entry := p.deks[name]; entry != nil {
 			p.touchLocked(&entry.lastUsed)
-			dek, wrapped := cloneBytes(entry.dek), entry.wrapped
+			dek, wrapped := bytes.Clone(entry.dek), entry.wrapped
 			p.mu.Unlock()
 			return dek, wrapped, nil
 		}
@@ -403,10 +483,16 @@ func (p *heldProtector) sealingKey(epoch format3.EpochID, aad []byte) ([]byte, [
 func (p *heldProtector) openingKey(epoch format3.EpochID, aad []byte, wrapped [format3.WrappedDEKSize]byte) ([]byte, error) {
 	name := heldDEKName{epoch: epoch, aad: string(aad), wrapped: sha256.Sum256(wrapped[:])}
 	p.mu.Lock()
+	// Asked with the lock held: however long this call waited for the lock,
+	// the answer is the one of the moment a kept key is taken.
+	if err := p.usable(epoch); err != nil {
+		p.mu.Unlock()
+		return nil, err
+	}
 	p.pruneLocked(p.timeNow())
 	if entry := p.deks[name]; entry != nil {
 		p.touchLocked(&entry.lastUsed)
-		dek := cloneBytes(entry.dek)
+		dek := bytes.Clone(entry.dek)
 		p.mu.Unlock()
 		return dek, nil
 	}
@@ -414,14 +500,17 @@ func (p *heldProtector) openingKey(epoch format3.EpochID, aad []byte, wrapped [f
 
 	dek, err := p.keys.UnwrapDEK(epoch, wrapped[:], aad)
 	if err != nil {
-		if !p.keys.MayUse(epoch) {
+		// The held key says itself whether it refused because the instance
+		// might not use the epoch at that moment. Anything else: the wrapped
+		// bytes are not a key of this job for this owner.
+		if errors.Is(err, errHeldKeyUnavailable) {
 			return nil, errHeldKeyUnavailable
 		}
 		return nil, errHeldArtifact
 	}
 	if len(dek) != format3.DEKSize {
 		clear(dek)
-		return nil, errHeldArtifact
+		return nil, errHeldKeyOperation
 	}
 	p.keep(epoch, aad, wrapped, dek)
 	return dek, nil
@@ -442,7 +531,7 @@ func (p *heldProtector) keep(epoch format3.EpochID, aad []byte, wrapped [format3
 	if old := p.deks[name]; old != nil {
 		clear(old.dek)
 	}
-	entry := &heldDEKEntry{dek: cloneBytes(dek), wrapped: wrapped, expiresAt: now.Add(p.ttl())}
+	entry := &heldDEKEntry{dek: bytes.Clone(dek), wrapped: wrapped, expiresAt: now.Add(p.ttl())}
 	p.touchLocked(&entry.lastUsed)
 	p.deks[name] = entry
 	for len(p.deks) > p.entries() {
@@ -519,16 +608,22 @@ func (p *heldProtector) keepManifest(job *heldJob) {
 	}
 }
 
-// keptManifest finds a remembered manifest.
-func (p *heldProtector) keptManifest(name heldManifestName) (format3.Manifest, bool) {
+// keptManifest finds a remembered manifest. It asks with the lock held,
+// before it looks: however long the call waited for the lock, nothing is
+// taken from memory, and nothing is read from the store afterwards, on an
+// answer from before the wait.
+func (p *heldProtector) keptManifest(name heldManifestName) (format3.Manifest, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.usable(name.epoch); err != nil {
+		return format3.Manifest{}, false, err
+	}
 	entry := p.manifests[name]
 	if entry == nil {
-		return format3.Manifest{}, false
+		return format3.Manifest{}, false, nil
 	}
 	p.touchLocked(&entry.lastUsed)
-	return copyManifest(entry.manifest), true
+	return copyManifest(entry.manifest), true, nil
 }
 
 // copyManifest returns a manifest that shares nothing with the one given.
@@ -567,12 +662,12 @@ func (p *heldProtector) ttl() time.Duration {
 	if p.cacheTTL > 0 {
 		return p.cacheTTL
 	}
-	return defaultBatchDEKCacheTTL
+	return heldDEKCacheTTL
 }
 
 func (p *heldProtector) entries() int {
 	if p.cacheEntries > 0 {
 		return p.cacheEntries
 	}
-	return defaultBatchDEKCacheEntries
+	return heldDEKCacheEntries
 }

@@ -20,7 +20,11 @@ import (
 )
 
 // fakeHeldKeys is a held key for tests: per epoch a wrapping key and a record
-// key, a switch for "may use now", and a count of every call.
+// key, a switch for "may use now", and a count of every call. It keeps to
+// what heldKeys asks of an implementation: each key operation looks at the
+// switch itself, at the moment it is made, and refuses with
+// errHeldKeyUnavailable; an unwrap that was made and did not open returns
+// another error.
 type fakeHeldKeys struct {
 	mu      sync.Mutex
 	epochs  map[format3.EpochID]bool // held; true = may use now
@@ -29,8 +33,29 @@ type fakeHeldKeys struct {
 	wraps   int
 	unwraps int
 	macs    int
-	// onUnwrap, when set, runs at the start of every UnwrapDEK.
-	onUnwrap func()
+	// onAsk, when set, runs after every MayUse, when its answer is made.
+	onAsk func()
+	// onWrap, onUnwrap and onMAC, when set, run at the start of every such
+	// operation, before it looks at the switch.
+	onWrap, onUnwrap, onMAC func()
+	// afterOp, when set, runs when a key operation has made its answer.
+	afterOp func()
+	// wrapErr and macErr, when set, are what a wrap or a MAC of a usable
+	// epoch returns: the operation itself fails.
+	wrapErr, macErr error
+	// short, when set, makes the answers of usable operations one byte
+	// shorter than the interface promises.
+	short bool
+}
+
+// errFakeNotUsable is what the fake's key operations return for an epoch
+// that is not usable at that moment.
+var errFakeNotUsable = fmt.Errorf("fake: not usable at this moment: %w", errHeldKeyUnavailable)
+
+func (k *fakeHeldKeys) hook(hook func()) {
+	if hook != nil {
+		hook()
+	}
 }
 
 func newFakeHeldKeys(epochs ...format3.EpochID) *fakeHeldKeys {
@@ -54,6 +79,7 @@ func (k *fakeHeldKeys) counts() (asked, wraps, unwraps, macs int) {
 }
 
 func (k *fakeHeldKeys) MayUse(epoch format3.EpochID) bool {
+	defer k.hook(k.onAsk)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.asked++
@@ -78,44 +104,65 @@ func fakeWrapAEAD(epoch format3.EpochID) cipher.AEAD {
 }
 
 func (k *fakeHeldKeys) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error) {
+	k.hook(k.onWrap)
+	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.wraps++
 	if !k.epochs[epoch] {
-		return nil, errors.New("fake: the epoch is not held")
+		return nil, errFakeNotUsable
+	}
+	if k.wrapErr != nil {
+		return nil, k.wrapErr
 	}
 	k.counter++
 	nonce := make([]byte, 12)
 	binary.BigEndian.PutUint64(nonce[4:], k.counter)
-	return fakeWrapAEAD(epoch).Seal(nonce, nonce, dek, aad), nil
+	wrapped := fakeWrapAEAD(epoch).Seal(nonce, nonce, dek, aad)
+	if k.short {
+		wrapped = wrapped[:len(wrapped)-1]
+	}
+	return wrapped, nil
 }
 
 func (k *fakeHeldKeys) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error) {
-	if hook := k.onUnwrap; hook != nil {
-		hook()
-	}
+	k.hook(k.onUnwrap)
+	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.unwraps++
 	if !k.epochs[epoch] {
-		return nil, errors.New("fake: the epoch is not held")
+		return nil, errFakeNotUsable
 	}
 	if len(wrapped) != format3.WrappedDEKSize {
 		return nil, errors.New("fake: wrong size")
 	}
-	return fakeWrapAEAD(epoch).Open(nil, wrapped[:12], wrapped[12:], aad)
+	dek, err := fakeWrapAEAD(epoch).Open(nil, wrapped[:12], wrapped[12:], aad)
+	if err == nil && k.short {
+		dek = dek[:len(dek)-1]
+	}
+	return dek, err
 }
 
 func (k *fakeHeldKeys) MAC(epoch format3.EpochID, message []byte) ([]byte, error) {
+	k.hook(k.onMAC)
+	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.macs++
 	if !k.epochs[epoch] {
-		return nil, errors.New("fake: the epoch is not held")
+		return nil, errFakeNotUsable
+	}
+	if k.macErr != nil {
+		return nil, k.macErr
 	}
 	mac := hmac.New(sha256.New, fakeEpochKey(epoch, "mac"))
 	mac.Write(message)
-	return mac.Sum(nil), nil
+	sum := mac.Sum(nil)
+	if k.short {
+		sum = sum[:len(sum)-1]
+	}
+	return sum, nil
 }
 
 var (
@@ -844,8 +891,8 @@ func TestHeldManifestsInMemory(t *testing.T) {
 		"another batch id": {batchID: heldOtherID, epoch: heldTestEpoch, hash: f.job.manifestHash},
 		"another epoch":    {batchID: heldTestID, epoch: heldOtherEpoch, hash: f.job.manifestHash},
 	} {
-		if _, ok := protector.keptManifest(name); ok {
-			t.Errorf("a kept manifest was found under %s", label)
+		if _, ok, err := protector.keptManifest(name); ok || err != nil {
+			t.Errorf("a kept manifest was found under %s: %v", label, err)
 		}
 	}
 
@@ -866,12 +913,12 @@ func TestHeldManifestsInMemory(t *testing.T) {
 	poolJob.manifest.Pool.MinPrivacy = "open"
 	pool.Pool.MinPrivacy = "open"
 	name := heldManifestName{batchID: pool.BatchID, epoch: heldTestEpoch, hash: poolJob.manifestHash}
-	first, ok := protector.keptManifest(name)
-	if !ok || first.Pool.MinPrivacy != "confidential" {
-		t.Fatalf("the kept manifest changed with the caller's copy: %+v", first.Pool)
+	first, ok, err := protector.keptManifest(name)
+	if err != nil || !ok || first.Pool.MinPrivacy != "confidential" {
+		t.Fatalf("the kept manifest changed with the caller's copy: %+v, %v", first.Pool, err)
 	}
 	first.Pool.MinPrivacy = "open"
-	if second, _ := protector.keptManifest(name); second.Pool.MinPrivacy != "confidential" {
+	if second, _, _ := protector.keptManifest(name); second.Pool.MinPrivacy != "confidential" {
 		t.Error("the kept manifest changed with what a lookup returned")
 	}
 
@@ -890,11 +937,11 @@ func TestHeldManifestsInMemory(t *testing.T) {
 	oldest = heldManifestName{batchID: heldTestID, epoch: heldTestEpoch}
 	newest = oldest
 	binary.BigEndian.PutUint32(newest.hash[:], manifestsKept-1)
-	if _, ok := bounded.keptManifest(oldest); ok {
-		t.Error("the least recently used manifest was kept past the bound")
+	if _, ok, err := bounded.keptManifest(oldest); ok || err != nil {
+		t.Errorf("the least recently used manifest was kept past the bound: %v", err)
 	}
-	if _, ok := bounded.keptManifest(newest); !ok {
-		t.Error("the newest manifest was not kept")
+	if _, ok, err := bounded.keptManifest(newest); !ok || err != nil {
+		t.Errorf("the newest manifest was not kept: %v", err)
 	}
 }
 
