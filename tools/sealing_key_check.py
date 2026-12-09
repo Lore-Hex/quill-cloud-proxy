@@ -784,23 +784,39 @@ def _validate_resolved_ips(raw_ips: Any, *, host: str) -> list[str]:
     return addresses
 
 
-def _stop_and_reap_process(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is None:
+_RESOLVER_REAP_ATTEMPTS = 5
+_RESOLVER_REAP_WAIT_SECONDS = 0.5
+
+
+def _end_helper_process(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "posix":
+        try:
+            proc.send_signal(9)
+        except OSError:
+            pass
+    else:
         try:
             proc.terminate()
         except OSError:
             pass
+
+
+def _stop_and_reap_process(proc: subprocess.Popen[bytes]) -> None:
+    pending: BaseException | None = None
+    for _ in range(_RESOLVER_REAP_ATTEMPTS):
         try:
-            proc.wait(timeout=1.0)
+            if proc.poll() is not None:
+                break
+            _end_helper_process(proc)
+            proc.wait(timeout=_RESOLVER_REAP_WAIT_SECONDS)
+            break
         except subprocess.TimeoutExpired:
-            if os.name == "posix":
-                try:
-                    proc.send_signal(9)
-                except OSError:
-                    pass
-            proc.wait()
-    else:
-        proc.wait()
+            continue
+        except BaseException as exc:
+            if pending is None:
+                pending = exc
+    if pending is not None:
+        raise pending
 
 
 def _resolve_host_with_deadline(
@@ -813,9 +829,15 @@ def _resolve_host_with_deadline(
     """Resolve host:port in an isolated helper subprocess bounded by deadline.
 
     Runs ``sys.executable -I`` on fixed lines of code with host and port passed
-    as argv arguments (never interpolated into code), reads at most 64 KiB of
-    JSON output, terminates and reaps the helper if the deadline expires, and
-    accepts only strings that parse as IP addresses (at most 16).
+    as argv arguments (never interpolated into code). Accepts at most 64 KiB of
+    JSON output, reading up to one extra byte (64 KiB + 1) to notice too much
+    output, and accepts only strings that parse as IP addresses (at most 16).
+    The deadline bounds helper waits and pipe reads and refuses completion past
+    the deadline at those points; final JSON validation, helper teardown, and
+    the last instants before returning are not covered (callers check the
+    deadline again after resolution returns). On teardown the helper is ended
+    at once (signal 9 on POSIX, ``terminate()`` elsewhere) and reaped with
+    bounded retries if teardown is interrupted.
     """
     if not isinstance(host, str) or not host:
         raise OSError("host must be a non-empty string")
@@ -879,9 +901,11 @@ def _resolve_host_with_deadline(
         if returncode != 0:
             raise OSError(f"DNS resolution failed for {host!r}")
     finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
-        _stop_and_reap_process(proc)
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        finally:
+            _stop_and_reap_process(proc)
 
     raw_output = b"".join(chunks)
     try:
@@ -895,12 +919,12 @@ def _resolve_host_with_deadline(
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection enforcing one monotonic deadline across a request.
 
-    Covers hostname lookup (in a bounded helper subprocess for non-IP hosts;
-    IP literals use AI_NUMERICHOST directly and run no helper), TCP connect
-    attempts, TLS handshake, request writes, and response reads. OS process
-    scheduling delays, in-process parsing, and subprocess teardown cannot be
-    interrupted mid-instruction; any step that finishes after the deadline is
-    refused with TimeoutError before a result is returned.
+    Bounds every wait and refuses a hostname lookup (in a helper subprocess for
+    non-IP hosts; IP literals use AI_NUMERICHOST directly and run no helper),
+    TCP connect, TLS handshake, request send, or response read that completes
+    after the deadline, raising TimeoutError at those checked points. Building
+    results, closing the connection, helper teardown, and scheduling pauses in
+    the last instants before returning are not covered.
     """
 
     def __init__(
@@ -1039,12 +1063,14 @@ def _https_get_no_redirects(
 ) -> FetchResponse:
     """HTTPS GET to a googleapis.com URL without following redirects.
 
-    Enforces one monotonic deadline across helper-process name lookup (when host
-    is a name), TCP connect, TLS handshake, request write, response head parsing
-    (including non-200 and 3xx statuses), and all bounded body reads including
-    EOF. Any step that finishes after the deadline raises TimeoutError rather
-    than returning. Does not claim to pre-empt CPU work or OS scheduling pauses
-    mid-call, only to detect and refuse late completion.
+    Uses one monotonic deadline to bound every wait and refuse a helper-process
+    name lookup (when host is a name), TCP connect, TLS handshake, request
+    send, response head (including non-200 and 3xx statuses), or bounded body
+    read (including EOF) that completes after the deadline, raising
+    TimeoutError at those checked points. Building the return value, closing
+    the response and connection, helper teardown, and the last instants before
+    returning are not covered, and CPU work or OS scheduling pauses cannot be
+    pre-empted mid-call.
     """
     host, port, path = _validate_googleapis_url(url)
     effective_deadline = (
@@ -1103,11 +1129,15 @@ class GoogleKeys:
     Enforces:
     - both OpenID configuration and jwks_uri are https on googleapis.com
     - redirects refused
-    - bounded response sizes and one shared monotonic deadline across both
-      fetches, covering helper-process name lookup, TCP connect, TLS handshake,
-      request send, response head, and all body reads including EOF (late
-      completions are refused with TimeoutError; CPU/scheduling pauses cannot be
-      pre-empted mid-call)
+    - bounded response sizes and, on the built-in HTTPS transport, one shared
+      monotonic deadline across both fetches that bounds every wait and refuses
+      a helper-process name lookup, TCP connect, TLS handshake, request send,
+      response head, or body read (including EOF) that completes after it, at
+      those checked points; a time-out of this transport becomes CheckError
+      with reason ``key_fetch_failed``. Building the return value, closing the
+      connection, post-read JSON/JWKS parsing, helper teardown, and the last
+      instants before returning are not covered, and a ``fetcher`` passed in by
+      the caller is outside this deadline.
     - 1-hour cache lifetime (measured on the monotonic clock)
     - at most one discovery attempt per minute, including after failed attempts
     - RSA keys under 2048 bits refused
@@ -2012,13 +2042,14 @@ def fetch_sealing_key(
 ) -> FetchResponse:
     """GET /sealing-key from ip:443 with TLS SNI and HTTP Host set to host.
 
-    Connects directly to the validated numeric IP (no DNS helper runs) and
-    enforces one monotonic deadline across TCP connect, TLS handshake, request
-    write, response head parsing (including non-200 and 3xx statuses), and all
-    bounded body reads including EOF. Any step that finishes after the deadline
-    raises TimeoutError rather than returning. Does not claim to pre-empt CPU
-    work or OS scheduling pauses mid-call, only to detect and refuse late
-    completion.
+    Connects directly to the validated numeric IP (no DNS helper runs) and uses
+    one monotonic deadline to bound every wait and refuse a TCP connect, TLS
+    handshake, request send, response head (including non-200 and 3xx
+    statuses), or bounded body read (including EOF) that completes after the
+    deadline, raising TimeoutError at those checked points. Building the return
+    value, closing the response and connection, and the last instants before
+    returning are not covered, and CPU work or OS scheduling pauses cannot be
+    pre-empted mid-call.
     """
     try:
         ipaddress.ip_address(ip)

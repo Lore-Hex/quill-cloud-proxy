@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import random
+import signal
 import socket
 import ssl
 import stat
@@ -3341,6 +3342,171 @@ class HTTPDeadlineTests(unittest.TestCase):
         self.assertLess(elapsed, 0.6)
         self.assertEqual(len(captured), 1)
         self.assertIsNotNone(captured[0].poll())
+
+    def test_resolver_helper_teardown_ends_and_reaps_with_ignored_sigterm_and_interruption(
+        self,
+    ) -> None:
+        sleeping_code = (
+            "import time\n"
+            'print(" ", flush=True)\n'
+            "time.sleep(5)\n"
+        )
+        real_popen = subprocess.Popen
+
+        def run_case(interrupt_kind: str | None) -> None:
+            captured: list[subprocess.Popen[bytes]] = []
+            wait_calls = [0]
+
+            def tracking_popen(*args: Any, **kwargs: Any) -> Any:
+                proc = real_popen(*args, **kwargs)
+                captured.append(proc)
+                if interrupt_kind is not None:
+                    original_wait = proc.wait
+
+                    def interrupting_wait(timeout: float | None = None) -> int:
+                        wait_calls[0] += 1
+                        if wait_calls[0] == 1:
+                            if interrupt_kind == "sigint":
+                                if hasattr(signal, "SIGINT"):
+                                    signal.raise_signal(signal.SIGINT)
+                                else:
+                                    raise KeyboardInterrupt
+                            else:
+                                raise RuntimeError("simulated teardown error")
+                        return original_wait(timeout=timeout)
+
+                    proc.wait = interrupting_wait  # type: ignore[method-assign]
+                return proc
+
+            old_term = (
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                if hasattr(signal, "SIGTERM")
+                else None
+            )
+            try:
+                start = time.monotonic()
+                with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
+                    if interrupt_kind == "sigint":
+                        with self.assertRaises(KeyboardInterrupt):
+                            skc._resolve_host_with_deadline(
+                                "example.test",
+                                443,
+                                start + 0.15,
+                                _helper_code=sleeping_code,
+                            )
+                    elif interrupt_kind == "runtime":
+                        with self.assertRaisesRegex(
+                            RuntimeError, "simulated teardown error"
+                        ):
+                            skc._resolve_host_with_deadline(
+                                "example.test",
+                                443,
+                                start + 0.15,
+                                _helper_code=sleeping_code,
+                            )
+                    else:
+                        with self.assertRaises(TimeoutError):
+                            skc._resolve_host_with_deadline(
+                                "example.test",
+                                443,
+                                start + 0.15,
+                                _helper_code=sleeping_code,
+                            )
+                elapsed = time.monotonic() - start
+                self.assertEqual(len(captured), 1)
+                proc = captured[0]
+                assert proc.stdout is not None
+                self.assertTrue(proc.stdout.closed)
+                # Inspect returncode directly before any test poll/wait.
+                self.assertIsNotNone(proc.returncode)
+                if os.name == "posix":
+                    self.assertEqual(proc.returncode, -9)
+                self.assertLess(elapsed, 0.8)
+            finally:
+                for proc in captured:
+                    if proc.returncode is None:
+                        if os.name == "posix":
+                            try:
+                                proc.send_signal(9)
+                            except OSError:
+                                pass
+                        else:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                        real_popen.wait(proc, timeout=2.0)
+                if old_term is not None and hasattr(signal, "SIGTERM"):
+                    signal.signal(signal.SIGTERM, old_term)
+
+        for kind in (None, "sigint", "runtime"):
+            with self.subTest(interrupt_kind=kind):
+                run_case(kind)
+
+    def test_resolver_helper_pipe_close_error_still_ends_and_reaps_process(
+        self,
+    ) -> None:
+        sleeping_code = (
+            "import time\n"
+            'print(" ", flush=True)\n'
+            "time.sleep(5)\n"
+        )
+        captured: list[subprocess.Popen[bytes]] = []
+        close_called = [False]
+        real_popen = subprocess.Popen
+
+        class RaisingClosePipe:
+            def __init__(self, real_pipe: Any) -> None:
+                self._real = real_pipe
+
+            def fileno(self) -> int:
+                return self._real.fileno()
+
+            def close(self) -> None:
+                close_called[0] = True
+                self._real.close()
+                raise OSError("simulated pipe close error")
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._real, name)
+
+        def tracking_popen(*args: Any, **kwargs: Any) -> Any:
+            proc = real_popen(*args, **kwargs)
+            proc.stdout = RaisingClosePipe(proc.stdout)  # type: ignore[assignment]
+            captured.append(proc)
+            return proc
+
+        try:
+            start = time.monotonic()
+            with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
+                with self.assertRaisesRegex(OSError, "simulated pipe close error"):
+                    skc._resolve_host_with_deadline(
+                        "example.test",
+                        443,
+                        start + 0.15,
+                        _helper_code=sleeping_code,
+                    )
+            self.assertTrue(close_called[0])
+            self.assertEqual(len(captured), 1)
+            proc = captured[0]
+            # Inspect returncode directly before any test poll/wait.
+            self.assertIsNotNone(proc.returncode)
+            if os.name == "posix":
+                self.assertEqual(proc.returncode, -9)
+        finally:
+            for proc in captured:
+                if proc.returncode is None:
+                    if os.name == "posix":
+                        try:
+                            proc.send_signal(9)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    proc.wait(timeout=2.0)
 
     def test_resolver_helper_bounds_output_validates_ips_and_caps_count(self) -> None:
         # Output exceeding 64 KiB is refused and the helper process is reaped.
