@@ -151,6 +151,9 @@ func serveTranscription(ctx context.Context, conn io.Writer, raw []byte, gateway
 		return
 	}
 	result["usage"] = map[string]any{"type": "duration", "cost": settled.Cost, "seconds": float64(req.DurationMS) / 1000}
+	if spec.UsesProviderSeconds() {
+		result["usage"] = map[string]any{"type": "duration", "cost": settled.Cost, "seconds": req.WholeSeconds()}
+	}
 	if spec.TokenBilled() {
 		result["usage"] = map[string]any{"type": "tokens", "cost": settled.Cost, "input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens, "total_tokens": usage.InputTokens + usage.OutputTokens}
 	}
