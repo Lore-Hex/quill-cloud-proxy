@@ -45,6 +45,53 @@ diff -ru --exclude=PATCH.md \
   enclave-go/third_party/tinfoil-verifier
 ```
 
+## Blob signature verification for the custody list
+
+Three additions let the embedding sidecar verify a Sigstore signature over a
+blob, the gateway's custody list, with this module's pinned sigstore-go. All
+are new files. No upstream file and no existing function was changed.
+
+1. `sigstore/blob.go` adds `(*Client).VerifyBlob(artifact, bundleJSON,
+   identity, issuer)`. It accepts only a protobuf bundle in JSON whose media
+   type is exactly `application/vnd.dev.sigstore.bundle.v0.3+json` and which
+   holds a message signature. A legacy cosign bundle, a bundle of another
+   version and a DSSE envelope are refused before any verification. The
+   certificate's subject alternative name and OIDC issuer are given to
+   sigstore-go as exact values with empty patterns, unlike `VerifyBundle`,
+   whose identity is a pattern for release tags. The verifier options are
+   `WithSignedCertificateTimestamps(1)`, `WithTransparencyLog(1)` and
+   `WithIntegratedTimestamps(1)`: the time must be the transparency log's
+   integrated time, which the log's signed entry timestamp covers. An RFC 3161
+   timestamp is not consulted and cannot stand in for it. The function returns
+   those integrated times as sigstore-go's verification result reports them.
+   The bundle must therefore carry a Rekor v1 entry with a signed entry
+   timestamp; one logged only in a log without integrated times cannot verify.
+2. `client/trusted_root.go` adds `EmbeddedTrustedRoot()`, which returns a copy
+   of the embedded `trusted_root.json`. The sidecar starts from that root and
+   replaces it in memory with the one it fetches through TUF. The embedded
+   root is a static fallback, not evidence of the current root.
+3. `sigstore/context.go` adds `TUFState`, `TUFStateFromRoot(root)` (for tests
+   using a non-default TUF root), and `NewClientWithState(ctx, previous)`.
+   `NewClientWithState` is `NewClient` with the same single attempt per file
+   and the same process-wide HTTP client, except that every request of the
+   fetch is sent with `ctx` and TUF metadata is carried between refreshes.
+   Each call creates a private temporary directory as the TUF client's cache
+   path (never reading or writing the default cache under the user's home
+   directory) and removes it before returning. When `previous` is non-nil, it
+   seeds that directory with the previous fetch's `timestamp.json`,
+   `snapshot.json`, and `targets.json` and passes the previous `root.json` via
+   `WithRoot`; when `previous` is nil, it starts from the TUF root compiled
+   into sigstore-go. After a full online refresh and target verification
+   succeed, it reads back all four regular metadata files (each bounded to
+   8 MiB) and returns them in a new immutable `TUFState` alongside the client.
+   On any failure it returns `nil, nil, err`. `NewClient` puts no time limit on
+   the fetch; with a deadline on `ctx` the fetch returns an error once the
+   deadline has passed.
+
+None of the additions changes `NewClient`, `VerifyBundle`,
+`VerifyAttestation`, the Tinfoil verification path, a trust root, or this
+module's `go.mod` and `go.sum`.
+
 ## Dependency security updates
 
 `go.mod` and `go.sum` also differ from upstream. The October 2026 security

@@ -17,7 +17,7 @@ func TestSpeechLive(t *testing.T) {
 	if os.Getenv("TR_SPEECH_LIVE_TEST") != "1" {
 		t.Skip("set TR_SPEECH_LIVE_TEST=1 with provider keys to run paid smoke")
 	}
-	client := speech.New(http.DefaultClient, map[string]string{"deepinfra": os.Getenv("DEEPINFRA_API_KEY"), "grok": os.Getenv("GROK_API_KEY"), "mistral": os.Getenv("MISTRAL_API_KEY"), "google-ai-studio": os.Getenv("GEMINI_API_KEY"), "azure": os.Getenv("AZURE_FOUNDRY_API_KEY"), "elevenlabs": os.Getenv("ELEVEN_LABS_API_KEY")})
+	client := speech.New(http.DefaultClient, map[string]string{"minimax": os.Getenv("MINIMAX_API_KEY"), "deepinfra": os.Getenv("DEEPINFRA_API_KEY"), "grok": os.Getenv("GROK_API_KEY"), "mistral": os.Getenv("MISTRAL_API_KEY"), "google-ai-studio": os.Getenv("GEMINI_API_KEY"), "azure": os.Getenv("AZURE_FOUNDRY_API_KEY"), "elevenlabs": os.Getenv("ELEVEN_LABS_API_KEY")})
 	for id, spec := range speech.Models {
 		if spec.Provider == "tinfoil" {
 			continue

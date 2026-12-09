@@ -29,6 +29,25 @@ func invokeGoogleDecision(ctx context.Context, httpc *http.Client, apiKey string
 	for id, q := range req.Questions {
 		if q.Type == decide.TypeBoolean {
 			q.Type = typeSafeBoolean
+			// Google's boolean rubric uses true_description/false_description;
+			// the public API uses true/false. Keep omitted sides omitted.
+			if len(q.Criteria) != 0 {
+				var sides map[string]string
+				if json.Unmarshal(q.Criteria, &sides) != nil {
+					return nil, &DecideError{Provider: googleDecisionHost, Class: DecideErrConfig}
+				}
+				rubric := make(map[string]string, len(sides))
+				for side, description := range sides {
+					if side != "true" && side != "false" {
+						return nil, &DecideError{Provider: googleDecisionHost, Class: DecideErrConfig}
+					}
+					rubric[side+"_description"] = description
+				}
+				q.Criteria = nil
+				if len(rubric) > 0 {
+					q.Criteria, _ = json.Marshal(rubric)
+				}
+			}
 		}
 		questions[id] = q
 	}
