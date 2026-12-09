@@ -3379,8 +3379,8 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 	})
 
 	// (c) Partly matched: register answers "expired"; granted items run under
-	// grants and the rest runs at spot (on_deadline=spot) or stays unrun
-	// (on_deadline=cancel).
+	// grants and the rest runs at spot (an Instant batch may only choose
+	// on_deadline=spot).
 	for _, tc := range []struct {
 		name          string
 		onDeadline    string
@@ -3390,7 +3390,6 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		wantResultLen int
 	}{
 		{"partly_matched_spot", "spot", StatusCompleted, 2, 3, 3},
-		{"partly_matched_cancel", "cancel", StatusExpired, 0, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -3473,7 +3472,7 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		})
 	}
 
-	// (d) Nothing matched: all at spot, or nothing run with "cancel".
+	// (d) Nothing matched: all at spot.
 	for _, tc := range []struct {
 		name          string
 		onDeadline    string
@@ -3483,7 +3482,6 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		wantUsageNil  bool
 	}{
 		{"nothing_matched_spot", "spot", StatusCompleted, 2, 2, false},
-		{"nothing_matched_cancel", "cancel", StatusExpired, 0, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

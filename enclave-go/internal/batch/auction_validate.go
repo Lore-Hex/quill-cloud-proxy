@@ -276,6 +276,18 @@ func parseAuctionPoolBlock(raw json.RawMessage) (*auctionPoolConfig, *APIError) 
 		}
 		cfg.OnDeadline = onDeadline
 	}
+	// Pool Instant needs the work now, so what its solo match leaves falls back
+	// to spot, under the same order and grant checks as any Pool batch's
+	// deadline. With "cancel", a missed solo match would end without running
+	// and charge nothing, so a buyer could learn the book's prices for free. The control plane refuses the pair too (422
+	// pool_rule_refused); refusing it here answers before anything is stored.
+	if cfg.Instant && cfg.OnDeadline != auctionOnDeadlineSpot {
+		return nil, badRequest(
+			`pool.on_deadline must be "spot" when pool.finish_within is "instant": what an Instant batch does not match falls back to spot`,
+			"pool.on_deadline",
+			"bad_request",
+		)
+	}
 	if !seen["min_privacy"] {
 		cfg.MinPrivacy = auctionMinPrivacyConfidential
 	} else {
