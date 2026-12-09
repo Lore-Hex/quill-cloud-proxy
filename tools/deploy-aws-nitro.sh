@@ -834,6 +834,7 @@ systemctl enable --now nitro-enclaves-allocator.service
 cat > /etc/nitro_enclaves/vsock-proxy.yaml <<'YAML'
 allowlist:
   - {address: api.context.dev,               port: 443}
+  - {address: api.nimbleway.com,             port: 443}
   # LLM provider direct-API endpoints (port assignments match
   # http_client_aws.go::awsProviderTunnels)
   - {address: api.anthropic.com,             port: 443}
@@ -1039,6 +1040,7 @@ systemctl daemon-reload
 # Adding a provider = 1 line here + 1 line in awsProviderTunnels.
 write_vsock_unit 8003 api.anthropic.com
 write_vsock_unit 8138 api.context.dev
+write_vsock_unit 8144 api.nimbleway.com
 write_vsock_unit 8004 api.openai.com
 write_vsock_unit 8005 api.cerebras.ai
 write_vsock_unit 8006 api.deepseek.com

@@ -20,6 +20,7 @@ class PayloadTests(unittest.TestCase):
             self.values[name] = "synthetic-test-only"
         self.values[self.lease_name] = '{"version":1}'
         self.values["trustedrouter-databricks-unity-token"] = "synthetic-unity"
+        self.values["trustedrouter-nimbleway-api-key"] = "synthetic-nimbleway"
 
     def build(self, omitted=None):
         return payload.build(self.values, region="eu-west-3", service_account=self.sa, omitted=omitted or [])
@@ -52,6 +53,15 @@ class PayloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.build()
         self.assertNotIn("databricks_unity_token", self.build([name]))
+
+    def test_nimbleway_is_sealed_only_and_requires_explicit_omission(self):
+        name = "trustedrouter-nimbleway-api-key"
+        self.assertNotIn(name, dict(self.catalog["_PROVIDER_KEYS"]).values())
+        self.assertEqual(self.build()["nimbleway_api_key"], "synthetic-nimbleway")
+        del self.values[name]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.build()
+        self.assertNotIn("nimbleway_api_key", self.build([name]))
 
     def test_unknown_and_contradictory_omissions_are_rejected(self):
         for omitted in (["wrong-name"], [self.token_name], [self.token_name, self.token_name]):

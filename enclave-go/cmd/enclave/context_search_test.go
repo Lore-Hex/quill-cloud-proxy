@@ -20,16 +20,24 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 	for _, route := range []string{"responses", "chat/completions"} {
 		for _, tc := range []struct {
 			stream  bool
-			credits int
-		}{{false, 1}, {true, 1}, {false, 2}, {true, 2}} {
+			credits int // Zero selects the flat-priced Nimbleway engine.
+		}{{false, 1}, {true, 1}, {false, 2}, {true, 2}, {false, 0}, {true, 0}} {
 			stream := tc.stream
-			charge := tc.credits * websearch.ContextCreditMicrodollars
-			t.Run(fmt.Sprintf("%s/stream=%t/credits=%d", route, stream, tc.credits), func(t *testing.T) {
-				previousExa, previousContext := enclaveWebSearchClient, enclaveContextSearchClient
+			engine, searchClient := "context.dev", &enclaveContextSearchClient
+			reservation, cost := 12000, tc.credits*websearch.ContextCreditMicrodollars
+			charge := cost
+			expectedFields := []string{`"web_search_credit_microdollars":6000`, fmt.Sprintf(`"web_search_credits":%d`, tc.credits), `"conservative_credit_tariff"`}
+			if tc.credits == 0 {
+				engine, searchClient = "nimbleway", &enclaveNimblewaySearchClient
+				reservation, cost, charge = 1161, 1100, 1161
+				expectedFields = []string{`"lite_list_price_plus_markup"`}
+			}
+			t.Run(fmt.Sprintf("%s/%s/stream=%t/credits=%d", engine, route, stream, tc.credits), func(t *testing.T) {
+				previousExa, previousClient := enclaveWebSearchClient, *searchClient
 				enclaveWebSearchClient = nil
-				searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: charge, Sources: []websearch.Source{{Title: "Release", URL: "https://example.com/release", Snippet: "Evidence"}}}}}
-				enclaveContextSearchClient = searcher
-				t.Cleanup(func() { enclaveWebSearchClient, enclaveContextSearchClient = previousExa, previousContext })
+				searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: cost, Sources: []websearch.Source{{Title: "Release", URL: "https://example.com/release", Snippet: "Evidence"}}}}}
+				*searchClient = searcher
+				t.Cleanup(func() { enclaveWebSearchClient, *searchClient = previousExa, previousClient })
 				gateway, recorder, closeGateway := newFusionGatewayRecorder(t)
 				defer closeGateway()
 				server, client := net.Pipe()
@@ -39,7 +47,7 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 				if route == "chat/completions" {
 					input = `"messages":[{"role":"user","content":"What changed?"}],"stream_options":{"include_usage":true}`
 				}
-				request := fmt.Sprintf(`{"model":"test/model",%s,"tools":[{"type":"web_search","engine":"context.dev"}],"tool_choice":"required","max_tool_calls":1,"stream":%t}`, input, stream)
+				request := fmt.Sprintf(`{"model":"test/model",%s,"tools":[{"type":"web_search","engine":%q}],"tool_choice":"required","max_tool_calls":1,"stream":%t}`, input, engine, stream)
 				if _, err := fmt.Fprintf(client, "POST /v1/%s HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", route, len(request), request); err != nil {
 					t.Fatal(err)
 				}
@@ -52,7 +60,7 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 				if response.StatusCode != 200 {
 					t.Fatalf("status=%d body=%s", response.StatusCode, body)
 				}
-				for _, expected := range []string{`"web_search_engine":"context.dev"`, `"web_search_credit_microdollars":6000`, fmt.Sprintf(`"web_search_credits":%d`, tc.credits), fmt.Sprintf(`"web_search_cost_microdollars":%d`, charge), `"conservative_credit_tariff"`, "https://example.com/release"} {
+				for _, expected := range append(expectedFields, fmt.Sprintf(`"web_search_engine":%q`, engine), fmt.Sprintf(`"web_search_cost_microdollars":%d`, charge), "https://example.com/release") {
 					if !bytes.Contains(body, []byte(expected)) {
 						t.Fatalf("missing %s: %s", expected, body)
 					}
@@ -68,8 +76,8 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 				if len(recorder.authorize) != 2 || len(recorder.settle) != 2 || len(recorder.refund) != 0 {
 					t.Fatal("unexpected billing operations")
 				}
-				if recorder.authorize[0]["additional_cost_reservation_microdollars"] != float64(12000) || recorder.settle[0]["additional_cost_microdollars"] != float64(charge) {
-					t.Fatal("wrong context reserve/settle")
+				if recorder.authorize[0]["additional_cost_reservation_microdollars"] != float64(reservation) || recorder.settle[0]["additional_cost_microdollars"] != float64(charge) {
+					t.Fatal("wrong search reserve/settle")
 				}
 			})
 		}

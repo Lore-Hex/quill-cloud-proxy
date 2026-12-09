@@ -2738,7 +2738,7 @@ func parseResponsesWebSearchTool(tool map[string]any) (*types.ResponseWebSearchC
 		config.UserRegion = truncateString(stringValue(location["region"]), 256)
 		config.UserTimezone = truncateString(stringValue(location["timezone"]), 128)
 	}
-	return config, nil
+	return validateSearchDomains(config)
 }
 
 func validatedDomains(value any) ([]string, error) {

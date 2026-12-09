@@ -83,6 +83,7 @@ class GcpLaunchPolicyTests(unittest.TestCase):
             ("QUILL_JUICE_SECRET", "trustedrouter-juice-api-key"),
             ("QUILL_PERCEPTRON_INC_SECRET", "trustedrouter-perceptron-inc-api-key"),
             ("QUILL_DOUBLEWORD_SECRET", "trustedrouter-doubleword-api-key"),
+            ("QUILL_NIMBLEWAY_SECRET", "trustedrouter-nimbleway-api-key"),
         ):
             with self.subTest(resource=resource):
                 self.assertEqual(re.findall(rf"^ENV {name}=(.*)$", primary.read_text(), re.MULTILINE), [resource])
