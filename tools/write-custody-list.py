@@ -1049,7 +1049,7 @@ def _signals_to_hold() -> frozenset[int]:
 
 
 def _held_signal_that_came(held: frozenset[int]) -> int | None:
-    """The first of TERM, INT and HUP that is held and has come, if any."""
+    """The first of TERM, INT and HUP that is held and pending, if any."""
     if not held:
         return None
     pending = {int(sig) for sig in signal.sigpending()}
@@ -1132,27 +1132,35 @@ def _supervise(
     the one place that ends its process group. It returns what happened:
     `("exit", return code)`; `("limit", 0)` when `limit` seconds passed;
     `("oversized", 0)` when `too_big()` said so; or `("signal", number)` when
-    TERM, INT or HUP came during the call. `OSError` is raised when the
-    command cannot be started.
+    one of the call's looks found TERM, INT or HUP pending. `OSError` is
+    raised when the command cannot be started.
 
     TERM, INT and HUP are held for the length of the call: the system keeps
     such a signal pending instead of delivering it. So no handler runs and
     nothing is raised by one of them while the child is being started, while
     it is waited for, or while its group is being ended. The wait looks for a
-    held signal every 50 milliseconds, and one that has come ends the wait. On
-    every way out of the call after a child exists, its group is ended exactly
-    once (TERM, then signal 9 after `STOP_GRACE_SECONDS`, then up to
+    held signal every 50 milliseconds, and one that is pending ends the wait.
+    On every way out of the call after a child exists, its group is ended
+    exactly once (TERM, then signal 9 after `STOP_GRACE_SECONDS`, then up to
     `STOP_SETTLE_SECONDS` for it to disappear). After that the call looks one
-    last time: if a held signal has come by then, the outcome is
-    `("signal", number)`, whatever else happened, an error included.
+    last time: if a held signal is pending then, the outcome is
+    `("signal", number)`, whatever else happened, an error included. A look
+    does not tell when a pending signal came. One that the program had
+    blocked before the call may have been pending when the call began: it is
+    found at the call's first look and reported like any other.
 
-    Then the signals are released, and one that came during the call takes
-    effect, as it would have at any other moment: by default TERM and HUP end
-    this program and INT raises KeyboardInterrupt; a handler the program
-    installed is called. The call takes no signal away from the program and
-    installs no handler of its own, so there is none to put back. A signal
-    that comes after the last look is not in the outcome and takes effect at
-    the release all the same.
+    Then comes the release: the signal mask that the program had when the
+    call began is put back. A pending signal that this mask does not block
+    takes effect at that moment, as it would have at any other: by default
+    TERM and HUP end this program and INT raises KeyboardInterrupt; a handler
+    the program installed is called, and what it raises is raised from this
+    call in place of what the call would have returned or raised. A signal
+    that the program had blocked before the call stays blocked, and pending
+    once it has come: no handler is called for it, and the call returns its
+    outcome, which is `("signal", number)` when a look found that signal. The
+    call takes no signal away from the program and installs no handler of its
+    own, so there is none to put back. A signal that comes after the last
+    look is not in the outcome; the release treats it in the same way.
 
     The child does not inherit the hold: it is started with the signal mask
     this program had before the call, less the held signals. What is said
@@ -1194,7 +1202,8 @@ def _supervise(
             raise RuntimeError("supervised command ended without an outcome")
         return outcome
     finally:
-        # Release: a signal that came during the call takes effect here.
+        # Release: the mask the program had when the call began. A pending
+        # signal that it does not block takes effect here.
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
@@ -1208,18 +1217,24 @@ def _gh_api_bytes(
     """Call `gh api <endpoint>` with file-backed output, a time limit and retries.
 
     Each try runs through `_supervise`: its process group is ended exactly
-    once, whatever happens. When `_supervise` reports a signal (TERM, INT or
-    HUP came during the try and was seen at one of its looks), no further try
-    is made and this raises SystemExit with status 128 plus the signal's
-    number. That is reached only in a program whose handler for the signal
-    returns. This tool installs none: with it TERM and HUP end the program,
-    and INT raises KeyboardInterrupt, when `_supervise` releases the signal,
-    which is before any further try.
+    once, whatever happens. When `_supervise` returns a signal as the outcome
+    (one of its looks found TERM, INT or HUP pending), no further try is made
+    and this raises SystemExit with status 128 plus the signal's number.
+
+    `_supervise` returns an outcome only if its release neither ends the
+    program nor raises. For a signal that it reports this means: the
+    program's handler for it returns, or the program had blocked it before
+    the call, so that it stays blocked and pending. This tool installs no
+    handler, and apart from the hold itself it blocks no signal. Unless it
+    was started with the signal blocked, TERM and HUP end it, and INT raises
+    KeyboardInterrupt, when `_supervise` releases the signal, which is before
+    any further try.
 
     What `_supervise` does not report is not known here. A signal that came
-    after its last look takes its normal effect at the release and the try's
-    own outcome stands. What a handler of the program raises at the release
-    is treated like any other error of a try: an OSError is retried.
+    after its last look is treated by the release as `_supervise` says, and
+    the try's own outcome stands unless that ends the program or raises. What
+    a handler of the program raises at the release is treated like any other
+    error of a try: an OSError is retried.
     """
     last_error = "unknown error"
     for attempt in range(1, retries + 1):
@@ -1286,14 +1301,23 @@ def _run_bounded(
     ends the command's process group exactly once on every way out. Returns
     the command's own status, 124 when the limit was reached, 127 when it
     could not be started, and 128 plus the signal's number when `_supervise`
-    reports a signal (TERM, INT or HUP came during the call, also while the
-    command was being started, and was seen at one of its looks).
+    returns a signal as the outcome (one of its looks found TERM, INT or HUP
+    pending).
 
-    That last status is reached only in a program whose handler for the
-    signal returns. This tool installs none: with it TERM and HUP end the
-    program, and INT raises KeyboardInterrupt, when `_supervise` releases the
-    signal. A signal that came after the last look is not reported: this
-    returns the command's own status and the signal takes its normal effect.
+    `_supervise` returns an outcome only if its release neither ends the
+    program nor raises. For a signal that it reports this means: the
+    program's handler for it returns, or the program had blocked it before
+    the call, so that it stays blocked and pending. This tool installs no
+    handler, and apart from the hold itself it blocks no signal. Unless it
+    was started with the signal blocked, TERM and HUP end it, and INT raises
+    KeyboardInterrupt, when `_supervise` releases the signal.
+
+    A signal that came after the last look is not reported. This then
+    returns what it would have returned without that signal, unless what the
+    release does with the signal ends the program or raises. An OSError that
+    a handler of the program raises at the release is returned as 127, like a
+    command that could not be started; anything else a handler raises there
+    is not caught here.
     """
     if not command:
         raise ValueError("run-bounded requires a command")

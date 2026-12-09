@@ -2080,6 +2080,74 @@ class CliSmokeTests(unittest.TestCase):
         self.assertEqual(self._mask(), mask_before)
         self.assertEqual(self._pending() & {int(sig) for sig in self.HELD}, set())
 
+    def test_signal_the_program_had_blocked_is_reported_and_stays_blocked_and_pending(self) -> None:
+        # The ninth review's first case. A signal that the program itself had
+        # blocked before the call is found by the call's looks like any held
+        # signal: the wait ends, the command's group is ended and the signal is
+        # the outcome. The release puts back the mask of before the call, so the
+        # signal stays blocked and pending and no handler is called. A look does
+        # not tell when the signal came: one that was pending before the call
+        # began is reported in the same way, and so is the same pending signal
+        # by the next call and by the API helper, each after starting and ending
+        # a command of its own. The signal reaches the program's handler once,
+        # when the program itself unblocks it.
+        real_popen = subprocess.Popen
+        term = int(signal.SIGTERM)
+        sleeper = [sys.executable, "-S", "-c", "import time\ntime.sleep(60)\n"]
+        sender = [
+            sys.executable,
+            "-S",
+            "-c",
+            "import os, signal, time\nos.kill(os.getppid(), signal.SIGTERM)\ntime.sleep(60)\n",
+        ]
+        for came in ("before the call", "during the wait"):
+            with self.subTest(came=came):
+                started: list[subprocess.Popen[bytes]] = []
+                log: list[object] = []
+
+                def recording_popen(command: list[str], **kwargs: object) -> object:
+                    # The API helper's `gh` is replaced by a command that waits.
+                    proc = real_popen(sleeper if command[0] == "gh" else command, **kwargs)  # type: ignore[call-overload]
+                    started.append(proc)
+                    return proc
+
+                self._own_handlers(log)
+                mask_before = self._mask()
+                self.assertNotIn(term, mask_before)
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+                try:
+                    blocked = self._mask()
+                    if came == "before the call":
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        self.assertIn(term, self._pending())
+                    with mock.patch.object(cl.subprocess, "Popen", side_effect=recording_popen):
+                        begun = time.monotonic()
+                        first = cl._run_bounded(
+                            15.0, sleeper if came == "before the call" else sender, suppress_output=True
+                        )
+                        again = cl._run_bounded(15.0, sleeper, suppress_output=True)
+                        with self.assertRaises(SystemExit) as raised:
+                            cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=15.0)
+                        elapsed = time.monotonic() - begun
+                    self.assertEqual((first, again, raised.exception.code), (128 + term,) * 3)
+                    self.assertLess(elapsed, 14.0)
+                    self.assertEqual(log, [])
+                    self.assertEqual(self._mask(), blocked)
+                    self.assertIn(term, self._pending())
+                    self.assertEqual(len(started), 3)
+                    for proc in started:
+                        self.assertIsNotNone(proc.poll())
+                        with self.assertRaises(ProcessLookupError):
+                            os.killpg(proc.pid, 0)
+                finally:
+                    for proc in started:
+                        self._end_group(proc)
+                    # The program unblocks the signal.
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask_before)
+                self.assertEqual(log, [("handler", term)])
+                self.assertEqual(self._mask(), mask_before)
+                self.assertEqual(self._pending() & {int(sig) for sig in self.HELD}, set())
+
     def test_signal_wins_over_an_error_of_the_size_check_or_of_the_ending(self) -> None:
         # The seventh review's second case. When a signal has come and the size
         # check or the ending of the group then fails, the outcome is the

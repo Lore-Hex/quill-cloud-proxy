@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1952,10 +1953,10 @@ class StageTests(StepHarness):
             for path in (dst_l, dst_b):
                 if os.path.lexists(path):
                     path.unlink()
-            if private.is_symlink() or private.is_file():
-                private.unlink()
-            elif private.is_dir():
+            if private.is_dir() and not private.is_symlink():
                 shutil.rmtree(private)
+            elif os.path.lexists(private):
+                private.unlink()
 
         # A directory at each of the old temporary names for many process ids, and
         # many files matching the old patterns: untouched, and the pair is staged.
@@ -2007,43 +2008,85 @@ class StageTests(StepHarness):
                 self.assertFalse(os.path.lexists(private))
                 self.assertEqual(outside.read_bytes(), b"outside stays\n")
 
-        # The private directory's name is taken and cannot be cleared (the removal is
-        # made to skip it): mkdir fails, nothing is staged, and what was there keeps
-        # its content and its mode.
-        clear()
-        (private / "kept").mkdir(parents=True)
-        (private / "kept/file.txt").write_bytes(b"not ours\n")
-        before_mode = private.stat().st_mode & 0o777
+        # The private directory's name is taken and stage's first removal leaves it
+        # there: mkdir fails, nothing is staged, and what was there is left as it
+        # was. Only that first removal (the one call that names both destinations)
+        # is changed: every later `rm`, the exit handler's among them, is the real
+        # one. So what is still at the name afterwards was left there by stage
+        # itself: it did not take it for this run's directory, and its exit
+        # handler did not remove it either.
         real_rm = shutil.which("rm")
         assert real_rm is not None
-        rm_double = self.bin_dir / "rm"
-        rm_double.write_text(
-            "\n".join(
-                [
-                    f"#!{sys.executable} -S",
-                    "import subprocess, sys",
-                    'args = [arg for arg in sys.argv[1:] if not arg.endswith("/.custody-stage")]',
-                    'if any(not arg.startswith("-") for arg in args):',
-                    f"    sys.exit(subprocess.call([{real_rm!r}, *args]))",
-                    "sys.exit(0)",
-                    "",
-                ]
-            ),
-            encoding="utf-8",
-        )
-        rm_double.chmod(0o755)
-        fresh_candidate()
-        try:
-            res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
-        finally:
-            rm_double.unlink(missing_ok=True)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("nothing staged (private staging directory could not be created)", res.stdout)
-        self.assertFalse(os.path.lexists(dst_l))
-        self.assertFalse(os.path.lexists(dst_b))
-        self.assertEqual(private.stat().st_mode & 0o777, before_mode)
-        self.assertEqual((private / "kept/file.txt").read_bytes(), b"not ours\n")
-        self.assertEqual(sorted(child.name for child in private.iterdir()), ["kept"])
+        outside = self.root / "outside-target.txt"
+        outside_dir = self.root / "outside-directory"
+        outside_dir.mkdir()
+        (outside_dir / "inside.txt").write_bytes(b"outside stays too\n")
+        for kind in (
+            "directory with content",
+            "file",
+            "link to a file",
+            "link to a directory",
+            "dangling link",
+            "named pipe",
+        ):
+            with self.subTest(first_removal_leaves=kind):
+                clear()
+                outside.write_bytes(b"outside stays\n")
+                if kind == "directory with content":
+                    (private / "kept").mkdir(parents=True)
+                    (private / "kept/file.txt").write_bytes(b"not ours\n")
+                elif kind == "file":
+                    private.write_bytes(b"not ours\n")
+                elif kind == "link to a file":
+                    private.symlink_to(outside)
+                elif kind == "link to a directory":
+                    private.symlink_to(outside_dir, target_is_directory=True)
+                elif kind == "dangling link":
+                    private.symlink_to(self.root / "does-not-exist")
+                else:
+                    os.mkfifo(private)
+                before_mode = private.lstat().st_mode
+                rm_double = self.bin_dir / "rm"
+                rm_double.write_text(
+                    "\n".join(
+                        [
+                            f"#!{sys.executable} -S",
+                            "import subprocess, sys",
+                            "args = sys.argv[1:]",
+                            f"names_both = all(any(arg.endswith('/gcp/' + name) for arg in args) for name in ({dst_l.name!r}, {dst_b.name!r}))",
+                            "if names_both:",
+                            f"    args = [arg for arg in args if not arg.endswith({'/gcp/' + private.name!r})]",
+                            f"sys.exit(subprocess.call([{real_rm!r}, *args]))",
+                            "",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                rm_double.chmod(0o755)
+                fresh_candidate()
+                try:
+                    res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                finally:
+                    rm_double.unlink(missing_ok=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("nothing staged (private staging directory could not be created)", res.stdout)
+                self.assertNotIn("stage: staged", res.stdout)
+                self.assertFalse(os.path.lexists(dst_l))
+                self.assertFalse(os.path.lexists(dst_b))
+                self.assertTrue(os.path.lexists(private))
+                self.assertEqual(private.lstat().st_mode, before_mode)
+                if kind == "directory with content":
+                    self.assertEqual((private / "kept/file.txt").read_bytes(), b"not ours\n")
+                    self.assertEqual(sorted(child.name for child in private.iterdir()), ["kept"])
+                elif kind == "file":
+                    self.assertEqual(private.read_bytes(), b"not ours\n")
+                elif kind == "named pipe":
+                    self.assertTrue(stat.S_ISFIFO(private.lstat().st_mode))
+                else:
+                    self.assertTrue(private.is_symlink())
+                self.assertEqual(outside.read_bytes(), b"outside stays\n")
+                self.assertEqual(sorted(child.name for child in outside_dir.iterdir()), ["inside.txt"])
+                self.assertEqual((outside_dir / "inside.txt").read_bytes(), b"outside stays too\n")
         clear()
 
     def test_stage_ended_by_force_at_each_step_then_mandatory_step_leaves_pair_or_nothing(self) -> None:

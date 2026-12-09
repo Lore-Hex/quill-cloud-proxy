@@ -354,13 +354,19 @@ such a call lasts, TERM, INT and HUP are held: the system keeps them
 pending instead of delivering them, so there is no moment, the starting of
 the child included, at which a signal takes control away before the group
 has been ended. The wait looks for a held signal every 50 milliseconds, and
-one that has come ends it. When the group has been ended the signals are
-released, and one that came takes effect then as at any other moment: by
+one that is pending ends it. When the group has been ended, the signal mask
+that the tool had when the call began is put back, and a pending signal that
+this mask does not block takes effect then as at any other moment: by
 default TERM and HUP end the tool and INT interrupts it. The tool installs
-no handler of its own and takes no signal away from itself, the command is
-started without the hold, and a signal the tool ignores stays ignored. This
-is said of a program with one thread, which the tool is. These limits end
-commands
+no handler of its own, blocks no signal apart from this hold and takes no
+signal away from itself. If it was started with one of the three signals
+blocked, that signal stays blocked throughout, and pending once it has come:
+each such call that finds it pending stops waiting for its command, ends
+the command's group and reports the signal, and no call tells whether the
+signal came during that call or earlier. The command is started with none
+of the held signals blocked, and a signal the tool ignores stays ignored.
+This is said of a program with one thread, which the tool is. These limits
+end commands
 that stay in their process group while the supervising process lives; a
 program that leaves its group, or a supervisor that is itself ended from
 outside by a signal that cannot be held, is not covered. The tools involved (`git`, `curl`, `openssl`,
