@@ -19,32 +19,69 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
-// generatedResultID matches the two ids in a result that are made of random
-// hex: the result's own id and the request id of its answer.
-var generatedResultID = regexp.MustCompile(`batch_req_[0-9a-f]{24}|rlog_[0-9a-f]{32}`)
-
-// resultLeaksGrantPrice reports whether the digits of the test grant's
-// price, 4321, are anywhere in a result but inside one of those two ids. An
-// id can hold them by chance; anywhere else they are the price.
-func resultLeaksGrantPrice(rawResult []byte) bool {
-	return bytes.Contains(generatedResultID.ReplaceAll(rawResult, []byte("#")), []byte("4321"))
+// generatedResultIDs are the three values of a result that the gateway makes
+// itself and that hold hex digits it does not choose: the result's own id
+// (a digest), the request id of its answer, and the id of the completion in
+// the answer's body (both random). Each is named by where it stands in the
+// result and by its whole form.
+var generatedResultIDs = []struct {
+	path []string
+	form *regexp.Regexp
+}{
+	{[]string{"id"}, regexp.MustCompile(`^batch_req_[0-9a-f]{24}$`)},
+	{[]string{"response", "request_id"}, regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)},
+	{[]string{"response", "body", "id"}, regexp.MustCompile(`^chatcmpl-[0-9a-f]{32}$`)},
 }
 
-func TestTheGrantPriceCheckSeesThePriceEverywhereButInsideAGeneratedID(t *testing.T) {
+// resultLeaksGrantPrice reports whether the digits of the test grant's
+// price, 4321, are anywhere in a result but in one of those three values.
+// Such a value can hold them by chance. Anywhere else they are the price:
+// in a number, in a text, and in something that only looks like an id.
+func resultLeaksGrantPrice(t *testing.T, rawResult []byte) bool {
+	t.Helper()
+	var result map[string]any
+	if err := json.Unmarshal(rawResult, &result); err != nil {
+		t.Fatalf("a result that is no JSON object: %v", err)
+	}
+	for _, id := range generatedResultIDs {
+		at := result
+		for _, name := range id.path[:len(id.path)-1] {
+			at, _ = at[name].(map[string]any)
+		}
+		last := id.path[len(id.path)-1]
+		if value, ok := at[last].(string); ok && id.form.MatchString(value) {
+			at[last] = ""
+		}
+	}
+	rest, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.Contains(rest, []byte("4321"))
+}
+
+func TestTheGrantPriceCheckSeesThePriceEverywhereButInTheThreeGeneratedIDs(t *testing.T) {
+	const ids = `"id":"batch_req_5de94321638a3380b9da3f53","custom_id":"item-1","response":{"status_code":200,"request_id":"rlog_b66d06cbc6a589e0bb87b44321330de0","body":{"id":"chatcmpl-0f4321aa06cbc6a589e0bb87b4a3300d"`
 	for raw, leaks := range map[string]bool{
-		`{"id":"batch_req_5de94321638a3380b9da3f53","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b44321330de0"}}`: false,
-		`{"price":4321}`:            true,
-		`{"n":"4321"}`:              true,
-		`{"text":"costs 4321 USD"}`: true,
-		`{"text":"price4321"}`:      true,
-		`{"text":"4321credits"}`:    true,
-		// Not one of the two ids: too short, or under another name.
-		`{"request_id":"rlog_4321"}`:                   true,
-		`{"id":"batch_4321a5de941638a3380b9da3f5308"}`: true,
-		// What stands around an id does not join when the id is left out.
-		`{"t":"43rlog_b66d06cbc6a589e0bb87b4a321330de021"}`: false,
+		// The three ids as the gateway makes them, each holding the digits.
+		`{` + ids + `,"choices":[{"message":{"content":"Hello"}}]}}}`: false,
+		// The price as a number, as a string, and against a text.
+		`{` + ids + `,"usage":{"cost":4321}}}}`:                             true,
+		`{` + ids + `,"usage":{"cost":"4321"}}}}`:                           true,
+		`{` + ids + `,"choices":[{"message":{"content":"price4321"}}]}}}`:   true,
+		`{` + ids + `,"choices":[{"message":{"content":"4321credits"}}]}}}`: true,
+		// Something in a text that only looks like one of the ids.
+		`{` + ids + `,"choices":[{"message":{"content":"cost rlog_43210000000000000000000000000000"}}]}}}`: true,
+		`{` + ids + `,"choices":[{"message":{"content":"batch_req_432100000000000000000000"}}]}}}`:         true,
+		// A value where an id stands that does not have the id's form.
+		`{"id":"batch_req_4321","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b4a321330de0","body":{"id":"chatcmpl-0f0321aa06cbc6a589e0bb87b4a3300d"}}}`:                       true,
+		`{"id":"batch_req_5de90321638a3380b9da3f53","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b44321330de0ff","body":{"id":"chatcmpl-0f0321aa06cbc6a589e0bb87b4a3300d"}}}`: true,
+		`{"id":"batch_req_5de90321638a3380b9da3f53","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b4a321330de0","body":{"id":"cmpl-4321"}}}`:                                   true,
+		// A result without a body to look into.
+		`{"id":"batch_req_5de94321638a3380b9da3f53","error":{"code":"x"}}`:    false,
+		`{"id":"batch_req_5de90321638a3380b9da3f53","error":{"code":"4321"}}`: true,
 	} {
-		if got := resultLeaksGrantPrice([]byte(raw)); got != leaks {
+		if got := resultLeaksGrantPrice(t, []byte(raw)); got != leaks {
 			t.Errorf("%s: the price is found %v, want %v", raw, got, leaks)
 		}
 	}
@@ -425,9 +462,9 @@ func TestAuctionWorkerT20EndToEndWithRealBatchEnclaveExecutor(t *testing.T) {
 			}
 		}
 		// The grant's price must be nowhere in a result. Its digits are
-		// looked for everywhere but inside the result's two ids of random
-		// hex, which can hold them by chance.
-		if resultLeaksGrantPrice(rawResult) {
+		// looked for everywhere but in the three ids that the gateway makes
+		// itself, which can hold them by chance.
+		if resultLeaksGrantPrice(t, rawResult) {
 			t.Fatalf("result[%d] leaked the grant's price: %s", i, string(rawResult))
 		}
 	}

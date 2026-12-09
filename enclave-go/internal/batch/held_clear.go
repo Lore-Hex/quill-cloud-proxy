@@ -29,10 +29,10 @@ import (
 //
 // A marker that this instance has seen is remembered apart from the other
 // looks, for as long as the instance runs and for the 100,000 jobs whose
-// marker it saw most recently. Such a job is given up on this instance
-// whatever a later look finds and whatever other jobs are looked for
-// meanwhile: its reads are refused, and it is not clear for any worker,
-// also one that was clear when another look saw the marker.
+// marker it saw or was asked about most recently. Such a job is given up
+// on this instance whatever a later look finds and whatever other jobs are
+// looked for meanwhile: its reads are refused, and it is not clear for any
+// worker, also one that was clear when another look saw the marker.
 
 const (
 	// heldReadLookFor: a read may start on a look for the marker that began
@@ -45,7 +45,7 @@ const (
 	// the jobs looked for most recently.
 	heldLooksKept = 10000
 	// heldMarkersSeenKept: the markers of at most this many jobs are
-	// remembered, the ones seen most recently.
+	// remembered, the ones seen or asked about most recently.
 	heldMarkersSeenKept = 100000
 )
 
@@ -77,6 +77,21 @@ type heldLooks struct {
 	kept *heldRemembered[heldKeptLook]
 	// turns counts the looks of this instance in the order they began.
 	turns uint64
+	// flying: for each job that a look is on its way for, how many are, and
+	// the look that began last among those that were answered meanwhile.
+	// It is what tells an answer that arrives late that a later look has
+	// counted already, whatever kept still holds. A job is in it only while
+	// a look for it is on its way.
+	flying map[string]*heldFlying
+}
+
+// heldFlying is the looks that are on their way for one job.
+type heldFlying struct {
+	outstanding int
+	// latest: of the looks that saw no marker and were answered while a
+	// look for the job was on its way, the one that began last. Its turn is
+	// zero while there is none.
+	latest heldKeptLook
 }
 
 // heldKeptLook is a look, the moment it began, and its turn: its place among
@@ -94,6 +109,7 @@ func newHeldLooks(store ObjectStore, running func() time.Duration) *heldLooks {
 		running: running,
 		seen:    newHeldRemembered[heldMarkerLook](heldMarkersSeenKept),
 		kept:    newHeldRemembered[heldKeptLook](heldLooksKept),
+		flying:  map[string]*heldFlying{},
 	}
 }
 
@@ -145,14 +161,23 @@ func (l *heldLooks) look(ctx context.Context, batchID string) (heldKeptLook, err
 	l.mu.Lock()
 	l.turns++
 	mine := heldKeptLook{began: l.running(), turn: l.turns}
+	flying := l.flying[batchID]
+	if flying == nil {
+		flying = &heldFlying{}
+		l.flying[batchID] = flying
+	}
+	flying.outstanding++
 	l.mu.Unlock()
 	look, err := lookForMarker(ctx, l.store, batchID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if flying.outstanding--; flying.outstanding == 0 {
+		delete(l.flying, batchID)
+	}
 	if err != nil {
 		return heldKeptLook{}, err
 	}
 	mine.look = look
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	seen, wasSeen := l.seen.get(batchID, 0)
 	if look.givenUp() {
 		if wasSeen && seen.state == markerClosed {
@@ -166,9 +191,12 @@ func (l *heldLooks) look(ctx context.Context, batchID string) (heldKeptLook, err
 		mine.look = seen
 		return mine, nil
 	}
-	if kept, ok := l.kept.get(batchID, 0); ok && kept.turn > mine.turn {
-		return kept, nil
+	if flying.latest.turn > mine.turn {
+		// A look that began later was answered while this one was on its
+		// way. It counts, also when it is no longer among the kept looks.
+		return flying.latest, nil
 	}
+	flying.latest = mine
 	l.kept.put(batchID, 0, mine)
 	return mine, nil
 }
@@ -229,14 +257,19 @@ func (c *heldClearance) look(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return c.count(counts)
+}
+
+// count takes a look into the job's state and reports whether the job is
+// clear after it. Looks reach it one at a time, and not always in the order
+// they began: of two looks that are answered one after the other, the
+// second can get here first.
+func (c *heldClearance) count(counts heldKeptLook) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case counts.look.givenUp():
-		// The marker is in the instance's memory now: clearLocked ends this
-		// job's clearance, as it does when another look saw the marker.
 	case c.givenUp:
-		// The job's own knowledge, which outlasts the instance's memory.
+		// The job's own knowledge: no look makes it clear again.
 	case c.turn > counts.turn:
 		// A look that began later has counted already.
 	default:
@@ -245,15 +278,17 @@ func (c *heldClearance) look(ctx context.Context) error {
 			c.until = counts.began + heldClearFor
 		}
 	}
-	return c.clearLocked()
+	return c.clearLocked(counts.look.givenUp())
 }
 
 // clearLocked returns nil when the job is clear at this moment, and
-// errHeldNotClear when it is not. A marker that any look of this instance
-// saw ends the job here too: a read's look, or that of another worker on
-// the job.
-func (c *heldClearance) clearLocked() error {
-	if !c.givenUp && c.looks.markerSeen(c.batchID) {
+// errHeldNotClear when it is not. The job's marker ends its clearance for
+// good, from two sources: sawMarker, the look that the caller has just
+// counted, and the instance's memory, for a marker that another look saw (a
+// read's, or that of another worker on the job). The job keeps the
+// knowledge by itself from then on, whatever the instance still remembers.
+func (c *heldClearance) clearLocked(sawMarker bool) error {
+	if !c.givenUp && (sawMarker || c.looks.markerSeen(c.batchID)) {
 		c.givenUp, c.until = true, 0
 	}
 	if c.looks.running() >= c.until {
@@ -268,5 +303,5 @@ func (c *heldClearance) clearLocked() error {
 func (c *heldClearance) maySend() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.clearLocked()
+	return c.clearLocked(false)
 }
