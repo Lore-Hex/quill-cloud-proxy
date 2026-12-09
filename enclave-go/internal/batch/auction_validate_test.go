@@ -48,29 +48,31 @@ func TestAuctionPoolBlockValidForms(t *testing.T) {
 
 	durationCases := []struct {
 		raw         string
+		onDeadline  string
 		wantSecs    int
 		wantInstant bool
 	}{
-		{"60s", 60, false},
-		{"1m", 60, false},
-		{"4h", 14400, false},
-		{"28d", 2_419_200, false},
-		{"2419200s", 2_419_200, false},
-		{"instant", 60, true},
+		{"60s", "cancel", 60, false},
+		{"1m", "cancel", 60, false},
+		{"4h", "cancel", 14400, false},
+		{"28d", "cancel", 2_419_200, false},
+		{"2419200s", "cancel", 2_419_200, false},
+		// An Instant batch may only fall back to spot (refusals below).
+		{"instant", "spot", 60, true},
 	}
 	for _, tc := range durationCases {
 		t.Run("duration_"+tc.raw, func(t *testing.T) {
 			t.Parallel()
 			body := fmt.Sprintf(
-				`{"endpoint":"/v1/responses","model":"advanced","pool":{"max_price":"90%%","finish_within":%q,"on_deadline":"cancel"},"requests":[{"custom_id":"r1","body":{"input":"hi"}}]}`,
-				tc.raw,
+				`{"endpoint":"/v1/responses","model":"advanced","pool":{"max_price":"90%%","finish_within":%q,"on_deadline":%q},"requests":[{"custom_id":"r1","body":{"input":"hi"}}]}`,
+				tc.raw, tc.onDeadline,
 			)
 			req, apiErr := parseCreate([]byte(body), true)
 			if apiErr != nil {
 				t.Fatalf("parseCreate(%q): %#v", tc.raw, apiErr)
 			}
-			if req.pool == nil || req.pool.LifetimeSeconds != tc.wantSecs || req.pool.Instant != tc.wantInstant || req.pool.FinishWithin != tc.raw || req.pool.OnDeadline != "cancel" {
-				t.Fatalf("pool = %#v, want LifetimeSeconds=%d Instant=%t FinishWithin=%q OnDeadline=cancel", req.pool, tc.wantSecs, tc.wantInstant, tc.raw)
+			if req.pool == nil || req.pool.LifetimeSeconds != tc.wantSecs || req.pool.Instant != tc.wantInstant || req.pool.FinishWithin != tc.raw || req.pool.OnDeadline != tc.onDeadline {
+				t.Fatalf("pool = %#v, want LifetimeSeconds=%d Instant=%t FinishWithin=%q OnDeadline=%s", req.pool, tc.wantSecs, tc.wantInstant, tc.raw, tc.onDeadline)
 			}
 		})
 	}
@@ -169,6 +171,8 @@ func TestAuctionPoolBlockInvalidForms(t *testing.T) {
 		{"on_deadline empty", wrapPool(`{"max_price":"85%","finish_within":"1h","on_deadline":""}`), "pool.on_deadline", ""},
 		{"on_deadline null", wrapPool(`{"max_price":"85%","finish_within":"1h","on_deadline":null}`), "pool.on_deadline", ""},
 		{"on_deadline number", wrapPool(`{"max_price":"85%","finish_within":"1h","on_deadline":1}`), "pool.on_deadline", ""},
+		{"instant with cancel", wrapPool(`{"max_price":"85%","finish_within":"instant","on_deadline":"cancel"}`), "pool.on_deadline", `must be "spot" when pool.finish_within is "instant"`},
+		{"instant with cancel named first", wrapPool(`{"on_deadline":"cancel","min_privacy":"open","max_price":"85%","finish_within":"instant"}`), "pool.on_deadline", `must be "spot"`},
 		{"repeated key", wrapPool(`{"max_price":"85%","max_price":"90%","finish_within":"1h"}`), "pool.max_price", ""},
 		{"unknown key", wrapPool(`{"max_price":"85%","finish_within":"1h","extra":"x"}`), "pool.extra", ""},
 		{"pool null", wrapPool(`null`), "pool", ""},
