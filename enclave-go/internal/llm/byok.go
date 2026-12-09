@@ -1849,6 +1849,7 @@ var tinfoilModelMap = map[string]string{
 	"openai/whisper-large-v3-turbo":     "whisper-large-v3-turbo",
 	"qwen/qwen3-tts":                    "qwen3-tts",
 	"nomic-ai/nomic-embed-text":         "nomic-embed-text",
+	"qwen/qwen3-embedding-0.6b-tinfoil": "qwen-embed-text",
 }
 
 // veniceModelMap maps OR-canonical → Venice native ids. Venice's API uses

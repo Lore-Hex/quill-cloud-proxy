@@ -15,9 +15,13 @@ import (
 
 func TestConfidentialEmbeddingsDispatchUsesVerifiedTransport(t *testing.T) {
 	defer ConfigurePrivatemode(nil)
-	for _, provider := range []string{"tinfoil", "privatemode"} {
-		t.Run(provider, func(t *testing.T) {
+	for _, route := range []string{"tinfoil", "tinfoil-qwen", "privatemode"} {
+		provider := strings.TrimSuffix(route, "-qwen")
+		t.Run(route, func(t *testing.T) {
 			model, native, url := "nomic-ai/nomic-embed-text", "nomic-embed-text", "https://inference.tinfoil.sh/v1/embeddings"
+			if route == "tinfoil-qwen" {
+				model, native = "qwen/qwen3-embedding-0.6b-tinfoil", "qwen-embed-text"
+			}
 			if provider == "privatemode" {
 				model, native, url = "qwen/qwen3-embedding-4b", "qwen3-embedding-4b", "https://privatemode.internal:18489/v1/embeddings"
 			}

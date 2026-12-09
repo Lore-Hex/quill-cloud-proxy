@@ -125,3 +125,41 @@ func TestTinfoilInklingSmallManagedIdentity(t *testing.T) {
 		}
 	}
 }
+
+// Tinfoil's qwen-embed-text (Qwen3-Embedding-0.6B) has its own model ID so a
+// Confidential embedding is never answered by the non-confidential hosts that
+// serve qwen/qwen3-embedding-0.6b; vectors from different hosts must not mix.
+func TestTinfoilQwenEmbedTextIdentity(t *testing.T) {
+	const model, native = "qwen/qwen3-embedding-0.6b-tinfoil", "qwen-embed-text"
+	noFallback := false
+	for _, floor := range []string{"trusted", "confidential"} {
+		ctx := WithRequestPrivacy(t.Context(), model, nil, &qtypes.ProviderRouting{
+			Only: qtypes.StringList{"tinfoil"}, MinPrivacy: floor, AllowFallbacks: &noFallback,
+		})
+		for _, tc := range []struct {
+			provider, model, native, usage string
+			want                           bool
+		}{
+			{"tinfoil", model, native, "Credits", true},
+			{"tinfoil", model, native, "BYOK", true},
+			{"tinfoil", model, "nomic-embed-text", "Credits", false},
+			{"tinfoil", "qwen/qwen3-embedding-0.6b", native, "Credits", false},
+			{"deepinfra", "qwen/qwen3-embedding-0.6b", "Qwen/Qwen3-Embedding-0.6B", "Credits", false},
+			{"deepinfra", model, native, "Credits", false},
+		} {
+			a := &Authorization{Provider: tc.provider, Model: tc.model, UpstreamModel: tc.native, UsageType: tc.usage}
+			if tc.usage == "BYOK" {
+				a.BYOKProvider, a.BYOKSecretRef = tc.provider, "test-ref"
+			}
+			if got := validateConfidentialAuthorization(ctx, a) == nil; got != tc.want {
+				t.Errorf("%s authorization %+v: got %v", floor, tc, got)
+			}
+			if got := PrivateDispatchAllowed(ctx, tc.provider, tc.model, tc.native, tc.usage, tc.usage == "BYOK"); got != tc.want {
+				t.Errorf("%s dispatch %+v: got %v", floor, tc, got)
+			}
+		}
+	}
+	if got, ok := ConfidentialAuctionRoute("tinfoil", model); !ok || got != native {
+		t.Fatalf("ConfidentialAuctionRoute = (%q, %v), want (%q, true)", got, ok, native)
+	}
+}
