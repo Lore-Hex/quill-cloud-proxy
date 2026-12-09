@@ -836,11 +836,11 @@ func TestPerRequestTimeLimit(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 
-	fake := newFakeGCS(t, func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
+	fake := newFakeGCS(t, func(_ http.ResponseWriter, _ *http.Request) {
+		// Wait only for the test to finish, not for r.Context().Done().
+		// Returning when the client closes TLS at the deadline lets the
+		// server send a complete empty 200 before the socket closes.
+		<-release
 	})
 	store := newTestStore(t, fake, nil)
 	store.timeout = 80 * time.Millisecond
@@ -1126,17 +1126,17 @@ func TestBodyReadErrorsHideBearerToken(t *testing.T) {
 	t.Run("body read deadline preserves context.DeadlineExceeded and hides token", func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
-		fake := newFakeGCS(t, func(w http.ResponseWriter, r *http.Request) {
+		fake := newFakeGCS(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("partial"))
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
-			select {
-			case <-release:
-			case <-r.Context().Done():
-			}
+			// Wait only for the test to finish, not for r.Context().Done().
+			// Returning when the client closes TLS at the deadline lets the
+			// server write the final chunk before the socket closes.
+			<-release
 		})
 		store := newTestStore(t, fake, nil)
 		store.timeout = 80 * time.Millisecond
