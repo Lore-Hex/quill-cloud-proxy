@@ -162,46 +162,6 @@ func (r *lockedReader) Read(p []byte) (int, error) {
 	return r.inner.Read(p)
 }
 
-// steadySafeClock wraps Options.Now with a shared non-decreasing wall-clock
-// ceiling. Manager loops call now (where panics propagate to runLoop recovery),
-// while the custody core receives coreNow so a clock panic inside a core
-// critical section that does not defer its custody unlock cannot permanently
-// deadlock the custody mutex.
-type steadySafeClock struct {
-	mu      sync.Mutex
-	base    func() time.Time
-	latest  time.Time
-	onPanic func()
-}
-
-func newSteadySafeClock(base func() time.Time, onPanic func()) *steadySafeClock {
-	return &steadySafeClock{base: base, onPanic: onPanic}
-}
-
-func (c *steadySafeClock) now() time.Time {
-	t := c.base().Round(0)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if t.After(c.latest) {
-		c.latest = t
-	}
-	return c.latest
-}
-
-func (c *steadySafeClock) coreNow() (out time.Time) {
-	defer func() {
-		if recover() != nil {
-			if c.onPanic != nil {
-				c.onPanic()
-			}
-			c.mu.Lock()
-			out = c.latest
-			c.mu.Unlock()
-		}
-	}()
-	return c.now()
-}
-
 // waitTimer waits for duration d or until ctx ends. It returns true if the
 // timer fired while ctx was still active.
 func waitTimer(ctx context.Context, d time.Duration) bool {

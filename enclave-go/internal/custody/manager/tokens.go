@@ -10,6 +10,16 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 )
 
+// pendingMintResult holds a mint worker's result from the moment it is taken
+// off resCh until it has been applied completely, surviving loop panic
+// restarts.
+type pendingMintResult struct {
+	active *activeMint
+	res    mintResult
+	endAt  time.Time
+	logged bool
+}
+
 // tokensLoopState is owned exclusively by tokensLoop.
 type tokensLoopState struct {
 	peerNextDue    time.Time
@@ -20,6 +30,27 @@ type tokensLoopState struct {
 	docRetryAfter  time.Time
 	docBackoff     time.Duration
 	docCheckDue    time.Time
+
+	// Lasting mint attempt state across tokensLoop panic restarts.
+	// No second worker may start while either field is non-nil.
+	inFlight      *activeMint
+	pendingResult *pendingMintResult
+}
+
+// stopWorker cancels any running mint worker and waits for its done channel to
+// close. It is called only when Run's context has ended.
+func (s *tokensLoopState) stopWorker() {
+	if s.inFlight != nil {
+		active := s.inFlight
+		active.cancel()
+		<-active.done
+		s.inFlight = nil
+	}
+	if s.pendingResult != nil {
+		active := s.pendingResult.active
+		<-active.done
+		s.pendingResult = nil
+	}
 }
 
 type mintKind int
@@ -110,27 +141,21 @@ func (m *Manager) nextEpochDeadline(now time.Time) time.Time {
 
 func (m *Manager) tokensLoop(ctx context.Context) {
 	s := &m.tokensState
-	var (
-		inFlight *activeMint
-		lastDone <-chan struct{}
-	)
 	defer func() {
+		// Clear any published answer first on every loop exit (panic or
+		// context end) using a plain store that cannot fail, so no stale
+		// answer remains published during a restart pause.
+		m.published.Store(nil)
+		// Only the end of Run's context cancels and joins an active worker;
+		// on a panic while ctx is still live, the worker keeps running so
+		// the restarted loop adopts it.
 		if ctx.Err() != nil {
-			m.published.Store(nil)
-		}
-		if inFlight != nil {
-			inFlight.cancel()
-			<-inFlight.done
-			inFlight = nil
-		}
-		if lastDone != nil {
-			<-lastDone
-			lastDone = nil
+			s.stopWorker()
 		}
 	}()
 
 	startMint := func(kind mintKind, audience string, binding [32]byte, docBytes, contentKey []byte) {
-		// Perform every fallible setup step before marking a mint in flight.
+		// Perform every fallible setup step before storing s.inFlight.
 		mintStart := m.now()
 		mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
 		resCh := make(chan mintResult, 1)
@@ -147,62 +172,99 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		mintFn := m.opts.Mint
 		exitGate := m.testMintExitGate
 
-		// Mark in-flight and start the worker adjacent with nothing between
+		// Store s.inFlight and start the worker adjacent with nothing between
 		// them that can panic.
-		inFlight = active
+		s.inFlight = active
 		go runMintWorker(mintFn, mintCtx, cancel, audience, binding, resCh, done, exitGate)
 	}
 
-	handleMintResult := func(active *activeMint, res mintResult) {
-		// Clear the in-flight mark first, before any other call, and wait for
-		// the worker's done channel so the worker has exited before any
-		// fallible work (including reading the clock).
-		inFlight = nil
-		lastDone = active.done
-		<-active.done
-		lastDone = nil
+	takeMintResult := func(res mintResult) {
+		active := s.inFlight
+		// Store the result in lasting state before calling anything that can
+		// block, fail or panic, so a panic during application never loses it.
+		s.pendingResult = &pendingMintResult{active: active, res: res}
+		s.inFlight = nil
+	}
 
-		if ctx.Err() != nil {
+	applyPendingResult := func() {
+		pending := s.pendingResult
+		if pending == nil {
 			return
 		}
-		mintEnd := m.now()
+		// Wait for the worker's done channel before any fallible work
+		// (including reading the clock). Re-waiting on a closed channel is
+		// harmless if a restart re-applies this result.
+		<-pending.active.done
+
+		if ctx.Err() != nil {
+			s.pendingResult = nil
+			return
+		}
+
+		// Record the first clock reading obtained while applying this result
+		// so a re-apply after a later panic is idempotent.
+		if pending.endAt.IsZero() {
+			pending.endAt = m.now()
+		}
+		mintEnd := pending.endAt
+		active := pending.active
+		res := pending.res
 
 		switch active.kind {
 		case mintPeer:
 			if res.panicked {
-				m.logf("custody.error op=mint_panic")
-				s.peerBackoff = nextBackoff(s.peerBackoff)
-				s.peerNextDue = mintEnd.Add(s.peerBackoff)
+				if !pending.logged {
+					pending.logged = true
+					m.logf("custody.error op=mint_panic")
+					s.peerBackoff = nextBackoff(s.peerBackoff)
+					s.peerNextDue = mintEnd.Add(s.peerBackoff)
+				}
+				s.pendingResult = nil
 				return
 			}
 			if res.err != nil {
-				m.counts.addOpError("mint_peer")
-				s.peerBackoff = nextBackoff(s.peerBackoff)
-				s.peerNextDue = mintEnd.Add(s.peerBackoff)
+				if !pending.logged {
+					pending.logged = true
+					m.counts.addOpError("mint_peer")
+					s.peerBackoff = nextBackoff(s.peerBackoff)
+					s.peerNextDue = mintEnd.Add(s.peerBackoff)
+				}
+				s.pendingResult = nil
 				return
 			}
 			m.setPeerToken(res.token)
 			s.peerBackoff = 0
 			s.peerNextDue = active.start.Add(peerTokenRefreshInterval)
+			s.pendingResult = nil
 
 		case mintDoc:
 			if res.panicked {
-				m.logf("custody.error op=mint_panic")
-				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = mintEnd.Add(s.docBackoff)
+				if !pending.logged {
+					pending.logged = true
+					m.logf("custody.error op=mint_panic")
+					s.docBackoff = nextBackoff(s.docBackoff)
+					s.docRetryAfter = mintEnd.Add(s.docBackoff)
+				}
+				s.pendingResult = nil
 				return
 			}
 			if res.err != nil {
-				m.counts.addOpError("mint_document")
-				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = mintEnd.Add(s.docBackoff)
+				if !pending.logged {
+					pending.logged = true
+					m.counts.addOpError("mint_document")
+					s.docBackoff = nextBackoff(s.docBackoff)
+					s.docRetryAfter = mintEnd.Add(s.docBackoff)
+				}
+				s.pendingResult = nil
 				return
 			}
 
 			// Every document mint that Mint completed without error counts
-			// against the five-minute launcher budget, whether its result is
-			// installed or dropped.
+			// against the five-minute launcher budget and resets failed-mint
+			// backoff, whether its result is installed or dropped.
 			s.docLastMintEnd = mintEnd
+			s.docBackoff = 0
+			s.docRetryAfter = time.Time{}
 
 			// Compare the keyring and accepted list once at installation time;
 			// content may change afterwards and is then replaced within the
@@ -211,52 +273,57 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if errors.Is(freshErr, custody.ErrNothingToPublish) {
 				m.published.Store(nil)
 				s.docLastContent = nil
-				s.docBackoff = 0
-				s.docRetryAfter = time.Time{}
+				s.pendingResult = nil
 				return
 			}
 			if freshErr != nil {
-				m.counts.addOpError("build_document")
-				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = mintEnd.Add(s.docBackoff)
+				if !pending.logged {
+					pending.logged = true
+					m.counts.addOpError("build_document")
+				}
+				s.pendingResult = nil
 				return
 			}
 			freshContentKey, keyErr := documentContentKey(freshDocBytes)
 			if keyErr != nil {
-				m.counts.addOpError("document_content")
-				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = mintEnd.Add(s.docBackoff)
+				if !pending.logged {
+					pending.logged = true
+					m.counts.addOpError("document_content")
+				}
+				s.pendingResult = nil
 				return
 			}
 			if !bytes.Equal(freshContentKey, active.contentKey) {
 				// Content changed while mint was in flight: drop without
 				// installing. docLastMintEnd was already recorded above, so
 				// the next document mint waits out the five-minute budget.
-				s.docBackoff = 0
-				s.docRetryAfter = time.Time{}
+				s.pendingResult = nil
 				return
 			}
-			if mintEnd.Sub(active.start) >= docTokenWithdrawAge {
-				s.docBackoff = 0
-				s.docRetryAfter = time.Time{}
+			// Check token age against the current clock in case time elapsed
+			// across a restart pause since pending.endAt was captured.
+			if m.now().Sub(active.start) >= docTokenWithdrawAge {
+				s.pendingResult = nil
 				return
 			}
 
 			envelopeBytes, envErr := custody.SealingKeyEnvelope(active.documentBytes, res.token)
 			if envErr != nil {
-				m.counts.addOpError("sealing_key_envelope")
-				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = mintEnd.Add(s.docBackoff)
+				if !pending.logged {
+					pending.logged = true
+					m.counts.addOpError("sealing_key_envelope")
+				}
+				s.pendingResult = nil
 				return
 			}
 			if ctx.Err() != nil {
+				s.pendingResult = nil
 				return
 			}
 			m.published.Store(&publishedAnswer{body: string(envelopeBytes)})
 			s.docIssuedAt = active.start
 			s.docLastContent = active.contentKey
-			s.docBackoff = 0
-			s.docRetryAfter = time.Time{}
+			s.pendingResult = nil
 		}
 	}
 
@@ -264,10 +331,17 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if inFlight != nil {
+		if s.pendingResult != nil {
+			applyPendingResult()
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		if s.inFlight != nil {
 			select {
-			case res := <-inFlight.resCh:
-				handleMintResult(inFlight, res)
+			case res := <-s.inFlight.resCh:
+				takeMintResult(res)
+				applyPendingResult()
 				if ctx.Err() != nil {
 					return
 				}
@@ -285,13 +359,13 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 
 		// Rebuild the document snapshot so expiry of the last epoch clears the
 		// pointer at once, even while waiting out the five-minute budget or
-		// while a mint is in flight.
+		// while a mint is in flight. An empty keyring preserves failed-mint
+		// backoff and its retry deadline; only a completed non-error Mint
+		// resets them.
 		documentBytes, docErr := custody.BuildDocument(m.keyringRef, m.lists)
 		if errors.Is(docErr, custody.ErrNothingToPublish) {
 			m.published.Store(nil)
 			s.docLastContent = nil
-			s.docBackoff = 0
-			s.docRetryAfter = time.Time{}
 		}
 
 		var nextWake time.Time
@@ -304,7 +378,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			}
 		}
 
-		if inFlight == nil {
+		if s.inFlight == nil && s.pendingResult == nil {
 			// Peer token goes first when both are due.
 			if !s.peerNextDue.IsZero() && !now.Before(s.peerNextDue) {
 				binding := m.identity.Binding()
@@ -391,14 +465,15 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			continue
 		}
 		timer := time.NewTimer(delay)
-		if inFlight != nil {
+		if s.inFlight != nil {
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return
-			case res := <-inFlight.resCh:
+			case res := <-s.inFlight.resCh:
 				timer.Stop()
-				handleMintResult(inFlight, res)
+				takeMintResult(res)
+				applyPendingResult()
 			case <-m.docWakeCh:
 				timer.Stop()
 			case <-timer.C:

@@ -159,15 +159,26 @@ func (h *Handoff) BuildRequest(ownToken []byte) (message []byte, id RequestID, e
 	// Take the clock reading, accepted list and held epoch ids in one step
 	// under the custody lock. Lock order: custody lock first, then the
 	// keyring's lock (inside heldIDs).
-	h.lists.lockCustody()
-	now := h.now()
-	list, listBundle, err := h.lists.acceptedWithBundleLocked(now.Unix())
-	if err != nil {
-		h.lists.unlockCustody()
+	var (
+		now        time.Time
+		list       *CustodyList
+		listBundle []byte
+		have       []EpochID
+	)
+	if err := func() error {
+		h.lists.lockCustody()
+		defer h.lists.unlockCustody()
+		now = h.now()
+		var acceptErr error
+		list, listBundle, acceptErr = h.lists.acceptedWithBundleLocked(now.Unix())
+		if acceptErr != nil {
+			return acceptErr
+		}
+		have = h.keyring.heldIDs(now.Unix())
+		return nil
+	}(); err != nil {
 		return nil, RequestID{}, err
 	}
-	have := h.keyring.heldIDs(now.Unix())
-	h.lists.unlockCustody()
 
 	h.mu.Lock()
 	_, err = io.ReadFull(h.rand, id[:])
@@ -376,66 +387,69 @@ func (h *Handoff) Answer(ctx context.Context, request, ownToken []byte) (respons
 	for refreshed := false; ; refreshed = true {
 		// Lock order: custody lock first, then the keyring's lock (inside
 		// heardRequest and exportable).
-		h.lists.lockCustody()
-		exportTime = h.now()
-		exportNow := exportTime.Unix()
-		list, listBundle, err := h.lists.acceptedWithBundleLocked(exportNow)
-		if err != nil {
-			h.lists.unlockCustody()
-			return nil, evidence, err
-		}
-		if !list.Contains(evidence.ImageDigest) {
-			h.lists.unlockCustody()
-			if !refreshed && h.refresh != nil {
-				h.refresh(ctx)
-				continue
+		needRefresh, stepErr := func() (bool, error) {
+			h.lists.lockCustody()
+			defer h.lists.unlockCustody()
+			exportTime = h.now()
+			exportNow := exportTime.Unix()
+			list, listBundle, err := h.lists.acceptedWithBundleLocked(exportNow)
+			if err != nil {
+				return false, err
 			}
-			return nil, evidence, refuse(ReasonDigestNotListed)
-		}
+			if !list.Contains(evidence.ImageDigest) {
+				if !refreshed && h.refresh != nil {
+					return true, nil
+				}
+				return false, refuse(ReasonDigestNotListed)
+			}
 
-		// The request has passed 1 to 6: its sender's region was heard from,
-		// and holds what the request lists.
-		h.keyring.heardRequest(regionOf(evidence.Zone), req.have, exportNow)
+			// The request has passed 1 to 6: its sender's region was heard from,
+			// and holds what the request lists.
+			h.keyring.heardRequest(regionOf(evidence.Zone), req.have, exportNow)
 
-		// 7.
-		var outgoing []epochHandle
-		unknown, denied, news := 0, 0, 0
-		for _, epoch := range h.keyring.exportable(exportNow) {
-			rule, implemented := h.rules(epoch.record.Rule)
-			if !implemented {
-				unknown++
-				continue
+			// 7.
+			var outgoing []epochHandle
+			unknown, denied, news := 0, 0, 0
+			for _, epoch := range h.keyring.exportable(exportNow) {
+				rule, implemented := h.rules(epoch.record.Rule)
+				if !implemented {
+					unknown++
+					continue
+				}
+				if rule.Allow(evidence, list) != nil {
+					denied++
+					continue
+				}
+				outgoing = append(outgoing, epoch)
+				if _, has := slices.BinarySearchFunc(req.have, epoch.record.EpochID, compareIDs); !has {
+					news++
+				}
 			}
-			if rule.Allow(evidence, list) != nil {
-				denied++
-				continue
+			if len(outgoing) == 0 && denied > 0 {
+				return false, refuse(ReasonRuleDenied)
 			}
-			outgoing = append(outgoing, epoch)
-			if _, has := slices.BinarySearchFunc(req.have, epoch.record.EpochID, compareIDs); !has {
-				news++
+			if len(outgoing) == 0 && unknown > 0 {
+				return false, refuse(ReasonRuleUnknown)
 			}
+			if news == 0 {
+				return false, ErrNothingNew
+			}
+			info, err = responseInfo(req.hash, h.identity.binding)
+			if err != nil {
+				return false, refuseOwn(ReasonSealFailed, err)
+			}
+			plaintext, err = encodeBundle(outgoing, list.document, listBundle)
+			if err != nil {
+				return false, refuseOwn(ReasonSealFailed, err)
+			}
+			return false, nil
+		}()
+		if needRefresh {
+			h.refresh(ctx)
+			continue
 		}
-		if len(outgoing) == 0 && denied > 0 {
-			h.lists.unlockCustody()
-			return nil, evidence, refuse(ReasonRuleDenied)
-		}
-		if len(outgoing) == 0 && unknown > 0 {
-			h.lists.unlockCustody()
-			return nil, evidence, refuse(ReasonRuleUnknown)
-		}
-		if news == 0 {
-			h.lists.unlockCustody()
-			return nil, evidence, ErrNothingNew
-		}
-		info, err = responseInfo(req.hash, h.identity.binding)
-		if err != nil {
-			h.lists.unlockCustody()
-			return nil, evidence, refuseOwn(ReasonSealFailed, err)
-		}
-		plaintext, err = encodeBundle(outgoing, list.document, listBundle)
-		h.lists.unlockCustody()
-		if err != nil {
-			return nil, evidence, refuseOwn(ReasonSealFailed, err)
+		if stepErr != nil {
+			return nil, evidence, stepErr
 		}
 		break
 	}
@@ -704,35 +718,41 @@ func (h *Handoff) Accept(ctx context.Context, response []byte) (MergeResult, err
 	// bundled list if newer, and merge the epochs. If the list check or
 	// adoption refuses, nothing changes.
 	// Lock order: custody lock first, then the keyring's lock (inside merge).
-	h.lists.lockCustody()
-	commitNow := h.now().Unix()
-	current, err := h.lists.acceptedLocked(commitNow)
-	if err != nil {
-		h.lists.unlockCustody()
+	var (
+		verdict listVerdict
+		outcome importOutcome
+	)
+	if err := func() error {
+		h.lists.lockCustody()
+		defer h.lists.unlockCustody()
+		commitNow := h.now().Unix()
+		current, err := h.lists.acceptedLocked(commitNow)
+		if err != nil {
+			return err
+		}
+		if !current.Contains(evidence.ImageDigest) {
+			return refuse(ReasonDigestNotListed)
+		}
+		var commitListErr error
+		verdict, commitListErr = h.lists.commitListLocked(verified, commitNow)
+		switch verdict.relation {
+		case listOlder, listSame:
+			// This instance keeps its own list.
+		case listConflicting:
+			return refuse(ReasonListConflict)
+		case listFirst, listNewer:
+			if !verdict.adopted {
+				return refuseForeign(ReasonListNotAdopted, commitListErr)
+			}
+		}
+
+		// 7. The sender holds every epoch of its bundle: its region is recorded
+		// for each one this instance holds afterwards.
+		outcome = h.keyring.merge(incoming.epochs, regionOf(evidence.Zone), commitNow)
+		return nil
+	}(); err != nil {
 		return none, err
 	}
-	if !current.Contains(evidence.ImageDigest) {
-		h.lists.unlockCustody()
-		return none, refuse(ReasonDigestNotListed)
-	}
-	verdict, listErr := h.lists.commitListLocked(verified, commitNow)
-	switch verdict.relation {
-	case listOlder, listSame:
-		// This instance keeps its own list.
-	case listConflicting:
-		h.lists.unlockCustody()
-		return none, refuse(ReasonListConflict)
-	case listFirst, listNewer:
-		if !verdict.adopted {
-			h.lists.unlockCustody()
-			return none, refuseForeign(ReasonListNotAdopted, listErr)
-		}
-	}
-
-	// 7. The sender holds every epoch of its bundle: its region is recorded
-	// for each one this instance holds afterwards.
-	outcome := h.keyring.merge(incoming.epochs, regionOf(evidence.Zone), commitNow)
-	h.lists.unlockCustody()
 
 	imported = make(map[EpochID]struct{}, len(outcome.added))
 	for _, id := range outcome.added {

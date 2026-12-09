@@ -43,7 +43,10 @@ type Options struct {
 	// FetchLists fetches signed custody list pairs. It must return promptly
 	// when ctx ends.
 	FetchLists func(ctx context.Context) ([]ListPair, error)
-	// Now returns the current platform time. It must be a quick local call.
+	// Now returns the current platform time. It must be a quick local call and
+	// must not panic. If it does panic, the operation in progress is abandoned
+	// without effect, no lock stays held, nothing is published or handed over
+	// on an old reading, and the loop that called is restarted.
 	Now func() time.Time
 	// Rand supplies randomness (crypto/rand.Reader in production). Read must be
 	// a quick local call.
@@ -306,11 +309,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		}
 	}()
 
-	clk := newSteadySafeClock(m.opts.Now, func() {
-		m.counts.addOpError("clock_panic")
-	})
-	now := clk.now
-	coreNow := clk.coreNow
+	now := custody.NonDecreasing(m.opts.Now)
 	randReader := &lockedReader{inner: m.opts.Rand}
 	wrappedTokens := newSerializedTokens(m.opts.Tokens)
 	wrappedLists := newSerializedLists(m.opts.Lists)
@@ -351,14 +350,14 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	}
 
 	// 4 & 5. Construct ListState, Keyring and Handoff with one non-decreasing clock.
-	lists, err := custody.NewListState(digest, wrappedLists, coreNow)
+	lists, err := custody.NewListState(digest, wrappedLists, now)
 	if err != nil {
 		m.logf("custody.error op=new_list_state")
 		return startRetry
 	}
 
 	keyring, err := custody.NewKeyring(custody.KeyringOptions{
-		Now:        coreNow,
+		Now:        now,
 		Rand:       randReader,
 		SelfDigest: digest,
 		SelfZone:   zone,
@@ -374,7 +373,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		Keyring:     keyring,
 		Lists:       lists,
 		Tokens:      wrappedTokens,
-		Now:         coreNow,
+		Now:         now,
 		Rand:        randReader,
 		RefreshList: m.refreshListOnDemand,
 	})
@@ -419,6 +418,12 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 
 func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Context)) {
 	defer m.wg.Done()
+	if name == "tokens" {
+		defer func() {
+			m.published.Store(nil)
+			m.tokensState.stopWorker()
+		}()
+	}
 	for {
 		panicked := false
 		func() {

@@ -924,6 +924,151 @@ func TestDocumentMintEarliestStartByReason(t *testing.T) {
 				})
 			},
 		},
+		{
+			name: "failed attempt (first backoff step), then last epoch expires, then new epoch arrives",
+			run: func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					v := &virtualClock{}
+					l := newTestLauncher()
+					l.nowFn = v.Now
+					ls := newTestListPublisher()
+					ls.nowFn = v.Now
+					ls.publish(testDigest("v1"))
+					m := newFix3Manager(t, newMemStore(), l, ls, "reason-empty-backoff-1")
+					m.opts.Now = v.Now
+					if outcome := m.runStartAttempt(context.Background()); outcome != startDone {
+						t.Fatalf("runStartAttempt = %v, want startDone", outcome)
+					}
+					m.fetchAndOfferLists(context.Background())
+
+					rec, err := m.Keyring().Create()
+					if err != nil {
+						t.Fatal(err)
+					}
+					v.Jump(time.Unix(rec.OpenNotAfter, 0).Sub(v.Now()) - time.Second)
+					ls.publish(testDigest("v1"))
+					m.fetchAndOfferLists(context.Background())
+
+					var docCalls atomic.Int32
+					base := m.opts.Mint
+					m.opts.Mint = func(ctx context.Context, aud string, b [32]byte) ([]byte, error) {
+						if aud == custody.AudienceSealingKey && docCalls.Add(1) == 1 {
+							return nil, errors.New("first launcher failure")
+						}
+						return base(ctx, aud, b)
+					}
+					ctx, cancel := context.WithCancel(context.Background())
+					m.wg.Add(1)
+					go m.runLoop(ctx, "tokens", m.tokensLoop)
+					defer func() { cancel(); m.wg.Wait() }()
+
+					synctest.Wait()
+					if docCalls.Load() != 1 {
+						t.Fatalf("setup: docCalls=%d, want 1", docCalls.Load())
+					}
+
+					// Epoch expires at +1s; new epoch arrives at +2s.
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					if _, err := m.Keyring().Create(); err != nil {
+						t.Fatal(err)
+					}
+					m.wakeDoc()
+					synctest.Wait()
+
+					// 4s after failure (+2s more): still waiting on 5s backoff.
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					if docCalls.Load() != 1 {
+						t.Fatalf("retry started at 4s after empty-keyring transition: calls=%d, want 1", docCalls.Load())
+					}
+					// At 5s after failure: retry starts.
+					time.Sleep(time.Second)
+					synctest.Wait()
+					if docCalls.Load() != 2 {
+						t.Fatalf("retry did not start at 5s after empty-keyring transition: calls=%d, want 2", docCalls.Load())
+					}
+				})
+			},
+		},
+		{
+			name: "failed attempt (later backoff step), then last epoch expires, then new epoch arrives",
+			run: func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					v := &virtualClock{}
+					l := newTestLauncher()
+					l.nowFn = v.Now
+					ls := newTestListPublisher()
+					ls.nowFn = v.Now
+					ls.publish(testDigest("v1"))
+					m := newFix3Manager(t, newMemStore(), l, ls, "reason-empty-backoff-2")
+					m.opts.Now = v.Now
+					if outcome := m.runStartAttempt(context.Background()); outcome != startDone {
+						t.Fatalf("runStartAttempt = %v, want startDone", outcome)
+					}
+					m.fetchAndOfferLists(context.Background())
+
+					rec, err := m.Keyring().Create()
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Position clock 6s before open_not_after so failure #1 occurs at -6s
+					// (5s backoff), failure #2 occurs at -1s (10s backoff), and the last
+					// epoch expires 1s after failure #2.
+					v.Jump(time.Unix(rec.OpenNotAfter, 0).Sub(v.Now()) - 6*time.Second)
+					ls.publish(testDigest("v1"))
+					m.fetchAndOfferLists(context.Background())
+
+					var docCalls atomic.Int32
+					base := m.opts.Mint
+					m.opts.Mint = func(ctx context.Context, aud string, b [32]byte) ([]byte, error) {
+						if aud == custody.AudienceSealingKey && docCalls.Add(1) <= 2 {
+							return nil, errors.New("repeated launcher failure")
+						}
+						return base(ctx, aud, b)
+					}
+					ctx, cancel := context.WithCancel(context.Background())
+					m.wg.Add(1)
+					go m.runLoop(ctx, "tokens", m.tokensLoop)
+					defer func() { cancel(); m.wg.Wait() }()
+
+					// Failure #1 at t=0 -> 5s backoff.
+					synctest.Wait()
+					if docCalls.Load() != 1 {
+						t.Fatalf("setup failure #1: docCalls=%d, want 1", docCalls.Load())
+					}
+
+					// Failure #2 at t=5s -> 10s backoff (to t=15s).
+					time.Sleep(5 * time.Second)
+					synctest.Wait()
+					if docCalls.Load() != 2 {
+						t.Fatalf("setup failure #2: docCalls=%d, want 2", docCalls.Load())
+					}
+
+					// Last epoch expires at t=6s; new epoch arrives at t=7s (2s after failure #2).
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					if _, err := m.Keyring().Create(); err != nil {
+						t.Fatal(err)
+					}
+					m.wakeDoc()
+					synctest.Wait()
+
+					// 9s after failure #2 (t=14s): still waiting on the 10s backoff.
+					time.Sleep(7 * time.Second)
+					synctest.Wait()
+					if docCalls.Load() != 2 {
+						t.Fatalf("later-step retry started at 9s after empty-keyring transition: calls=%d, want 2", docCalls.Load())
+					}
+					// At 10s after failure #2 (t=15s): retry starts.
+					time.Sleep(time.Second)
+					synctest.Wait()
+					if docCalls.Load() != 3 {
+						t.Fatalf("later-step retry did not start at 10s after empty-keyring transition: calls=%d, want 3", docCalls.Load())
+					}
+				})
+			},
+		},
 	}
 
 	for _, tc := range cases {
