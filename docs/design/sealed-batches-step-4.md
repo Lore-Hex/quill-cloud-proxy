@@ -305,13 +305,15 @@ also read the replaced batch by its id, with its header and `enc`, and
 check what comes back with the replaced job's `result_signing_key` from
 `replaces`: a receipt, a final summary or an answer. No key and no
 statement is taken from the answer itself. If one of the three verifies,
-the first batch exists after all: the SDK says that both batches exist
-and names both job files, the first by the name in `replaces`. It does
+the first batch was accepted after all. The SDK reports that, names both
+job files (the first by the name in `replaces`), and reports the new job
+by its own state, which only its own evidence changes: it says that both
+batches were accepted only when it holds evidence for both. It does
 nothing more by itself: which of the two the caller keeps, and whether
 they delete the other's answers, is theirs to decide. The first job's
 file stays as it is, under its own name: it alone opens that batch's
 answers. If it has been moved or lost since, the SDK still reports that
-the first batch exists, and says that it cannot find the file.
+the first batch was accepted, and says that it cannot find the file.
 
 | Answer to a read or a delete | The client |
 | --- | --- |
@@ -430,6 +432,9 @@ and nothing else changes.
   process that was given the new job file alone, checked with the first
   job's signing key from `replaces`. An answer that says the first batch
   exists and holds nothing that verifies under that key is not believed.
+  When the first batch is found and the new one has no evidence of its
+  own, the report says that the first was accepted and that the new one
+  is uncertain, and the new job file's state does not change.
 - **A validation error**: the detail is shown only when its signature
   verifies and it opens; a detail of another batch, a changed byte and a
   detail without one of its three members are each reported as an answer

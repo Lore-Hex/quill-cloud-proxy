@@ -241,19 +241,25 @@ that lost to a commit does nothing more for the upload: the job is an
 ordinary job now, and the worker writes no error answer and no summary
 for it and deletes nothing of it.
 
-**A job without `committed_at` is never claimed the way a running job
-is.** Step 2's claim writes `in_progress` with the worker's lease, and for
-a job with files that status belongs to committed jobs (check four). A
-worker that works on a job without `committed_at`, to end its window or
-to finish it afterwards, writes its lease into the record and leaves the
-status as it is: `uploading` until one of the rewrites above, then
-`expired` or `failed` through all of finishing, in the active record and
-in the finished one. So a stop at any point leaves a record that passes
-check four, and the next worker goes on from it. The error answers, the
-summary and the deletions of a job that ended without a commit are
-written only after the rewrite to `expired` or `failed` has succeeded.
-Nothing is sent to a provider for a job whose record has no
-`committed_at`.
+**A job with files that has no `committed_at` is never claimed the way
+a running job is.** Step 2's claim writes `in_progress` with the worker's
+lease, and for a job with files that status belongs to committed jobs
+(check four). A worker that works on a job whose manifest has files and
+whose record has no `committed_at`, to end its window or to finish it
+afterwards, writes its lease into the record and leaves the status as it
+is: `uploading` until one of the rewrites above, then `expired` or
+`failed` through all of finishing, in the active record and in the
+finished one. So a stop at any point leaves a record that passes check
+four, and the next worker goes on from it. The error answers, the summary
+and the deletions of a job that ended without a commit are written only
+after the rewrite to `expired` or `failed` has succeeded. Nothing is sent
+to a provider for such a job.
+
+All of this is about jobs whose manifest has files. A job without files
+has no upload and no commit: it never has `committed_at`, and it is
+claimed, run and finished as steps 2 and 3 say, with `in_progress` and
+with calls to a provider. What tells the two apart is the manifest's
+count of files, never the absence of `committed_at` alone.
 
 What an observer of storage or of the network sees more than for a text
 batch: how many files each item has, each file's size, which parts have
@@ -517,11 +523,13 @@ switch of this design.
   on an `uploading` job, after the rewrite to `expired` or `failed`, and
   after each step of the finishing is taken up by the next worker, and
   the record passes check four at each of those points on another
-  instance. No record without `committed_at` ever has another status
-  than `uploading`, `expired` or `failed`, and nothing is sent to a
-  provider for it. A commit that began inside the window and whose
-  rewrite lands after it has a `committed_at` inside the window, or has
-  lost to the window's end.
+  instance. No record of a job with files that has no `committed_at`
+  ever has another status than `uploading`, `expired` or `failed`, and
+  nothing is sent to a provider for it. A media job without files, which
+  has no `committed_at` either, is claimed with `in_progress`, calls its
+  provider and finishes as a text job does. A commit that began inside
+  the window and whose rewrite lands after it has a `committed_at`
+  inside the window, or has lost to the window's end.
 - **Sealed stays sealed, for media**: for each refusal of a create that
   comes from an item (media inline, a file over a limit, too many files)
   and for a commit whose file does not match, the clear part of the

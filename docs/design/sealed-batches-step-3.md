@@ -582,7 +582,7 @@ request headers. What an instance does with `GET /api/beta/batches/{id}`:
 | --- | --- | --- |
 | 1 | The caller is authenticated as today | as today |
 | 2 | With the two headers: the batch id that they hash to is the id asked for, and the header's owner is the hash of the caller's API key | `404`, as for an unknown batch |
-| 3 | The job's deletion marker, with a look at most five minutes old | if there is one: `410 batch_deleted` to the owner, `404` to anyone else ("Deleting" says how the owner is known then) |
+| 3 | The job's deletion marker, with a look at most five minutes old | if there is one: `410 batch_deleted` to the owner, `404` to anyone else. The owner is known by step 2 when the two headers were sent, and by the marker's `owner` when they were not ("Deleting") |
 | 4 | With the two headers: the final summary | if it exists, the **finished-answers branch** below; with `sealedDeleteMode` `on`, `410 batch_expired` instead once the job's 7 days are over |
 | 5 | The job's lost marker, as in step 2 | `410 sealing_key_lost` to the owner, `404` to others; with the two headers see "A lost key and a sealed job" |
 | 6 | The record, by the table of step 2, "Which path a job takes", with the six checks | as in step 2 |
@@ -642,14 +642,26 @@ unnoticed, or pass off another batch's or another run's answer.
 `DELETE /api/beta/batches/{id}`, with the two headers for a sealed job.
 The route is open where `sealedDeleteMode` is `on`.
 
-**A job that is already deleted.** The instance looks for the job's
-deletion marker first. If there is one, the deletion has happened, and
-all that is left to check is whether the caller is the one to be told:
-for a sealed job by the two headers, as step 2 of "Reading" does it; for
-an unsealed job by the marker's `owner`, which has to be the hash of the
-caller's API key. The owner is answered `200` with
-`{"id":"..","deleted":true}`, and anyone else `404`. Nothing else of the
-job has to be there for this, and no epoch. If there is no marker:
+**A job that is already deleted.** The instance authenticates the caller
+and looks for the job's deletion marker first. If there is one, the
+deletion has happened, and all that is left to check is whether the
+caller is the one to be told. Which check is made follows from the
+request, not from the kind of job, which nothing may be left to tell:
+
+- The request has one of the two headers: it has to have both, and they
+  have to hash to the id and name the caller as the owner, as step 2 of
+  "Reading" says.
+- The request has neither: the marker's `owner` has to be the hash of
+  the caller's API key. This holds whatever kind of job the marker was
+  written for. A marker says only that a job is gone, and telling its
+  owner so gives nothing of the job.
+
+The owner is answered `200` with `{"id":"..","deleted":true}`, and
+anyone else `404`. Nothing else of the job has to be there for this, and
+no epoch. A read that finds a marker is decided in the same way, with
+`410 batch_deleted` for the owner; it is not asked for the two headers
+first, so the `400 sealed_header_required` of a sealed job's read never
+comes before a marker. If there is no marker:
 
 1. The caller is authenticated, and is the owner: for a sealed job by step
    2 of "Reading", which needs no epoch; for an unsealed job by the five
@@ -1133,7 +1145,11 @@ know schema 2 does nothing with it.
   delete on another instance, with every object of the job gone and with
   a keyring that holds no epoch, is `200` for the owner of an unsealed
   job and of a sealed one, and `404` for another key; so is a read, with
-  `410`. A marker under another name than its `batch_id`'s names nothing.
+  `410`. For the marker of a sealed job and for that of an unsealed one
+  alike: without the two headers the marker's `owner` decides and no
+  header is asked for; with one header and not the other, or with two
+  that do not hash to the id or name another owner, `404`. A marker
+  under another name than its `batch_id`'s names nothing.
   With
   `sealedDeleteMode` `off`: the route is today's `404` byte for byte, no
   read is refused for age, the task marks nothing and removes nothing by
