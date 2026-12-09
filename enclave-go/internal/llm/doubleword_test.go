@@ -83,6 +83,19 @@ func TestDoublewordManagedRealtime(t *testing.T) {
 	}
 }
 
+func TestDoublewordImplicitCacheOnly(t *testing.T) {
+	req := &qtypes.OpenAIChatRequest{Model: "amazon/ergo"}
+	block := map[string]any{"type": "text", "text": "cache_control is plain text"}
+	messages := []ChatMessage{{Role: "user", Content: []any{block}}}
+	if _, err := PrepareChatRequest("doubleword", "Amazon-FMR/Ergo", req, nil, messages, ChatPreparationOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	block["cache_control"] = map[string]any{"type": "ephemeral", "ttl": "1h"}
+	if _, err := PrepareChatRequest("doubleword", "Amazon-FMR/Ergo", req, nil, messages, ChatPreparationOptions{}); err == nil {
+		t.Fatal("explicit write tariff allowed")
+	}
+}
+
 func TestDoublewordManagedEmbeddings(t *testing.T) {
 	clients := newBootstrapDirectClients(map[string]string{"doubleword": "fixture-org"})
 	m := &multiClient{direct: clients}

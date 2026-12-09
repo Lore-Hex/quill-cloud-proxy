@@ -151,7 +151,34 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	if err != nil {
 		return PreparedChatRequest{}, fmt.Errorf("llm/%s: marshal body: %w", provider, err)
 	}
+	if provider == "doubleword" {
+		// Cache markers on nested blocks or automatic placement opt the entire
+		// request into a different write tariff. Inspect the actual wire shape,
+		// not user text or just the top-level cache options.
+		var wire any
+		if json.Unmarshal(bodyBytes, &wire) != nil || hasDoublewordCacheMarker(wire) {
+			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Doubleword explicit cache writes are not enabled"}
+		}
+	}
 	return PreparedChatRequest{bodyBytes, path, decisionCompletion, nativeResponses}, nil
+}
+
+func hasDoublewordCacheMarker(value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, child := range v {
+			if key == "cache_control" || hasDoublewordCacheMarker(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if hasDoublewordCacheMarker(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hixtubeCacheEnabled(provider, model string) bool {
