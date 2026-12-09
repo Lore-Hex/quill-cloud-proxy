@@ -1,0 +1,226 @@
+package batch
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+)
+
+// When an epoch counts as lost (design, "The rule"). An instance whose
+// keyring does not hold an epoch judges it in one pass, with no memory of
+// earlier passes, and from the store's times only:
+//
+//  1. it writes its clock mark and takes that write's time from the store's
+//     answer;
+//  2. it lists the epoch's holder marks to the end;
+//  3. no mark at all: the epoch is unknown, and nothing is concluded;
+//  4. a mark less than two hours older than the time of step 1, or newer
+//     than it: the epoch is held somewhere;
+//  5. otherwise the epoch is lost: marks exist, and for two hours no holder
+//     has written one.
+//
+// A clock write without an answer and a listing that fails or does not end
+// conclude nothing.
+
+// heldVerdict is what a judgement says of an epoch.
+type heldVerdict int
+
+const (
+	// heldNothing: the judgement concluded nothing. The zero value, so that
+	// a verdict nobody set concludes nothing either.
+	heldNothing heldVerdict = iota
+	// heldUnknown: the store shows no mark of the epoch at all. That is not
+	// a loss: the id of a forged record has no marks, and neither has an
+	// epoch whose marks were removed.
+	heldUnknown
+	// heldSomewhere: a holder wrote a mark in the last two hours by the
+	// store's times, or this instance's own keyring holds the epoch.
+	heldSomewhere
+	// heldLost: marks exist and none is younger than two hours.
+	heldLost
+)
+
+func (v heldVerdict) String() string {
+	switch v {
+	case heldUnknown:
+		return "unknown"
+	case heldSomewhere:
+		return "held"
+	case heldLost:
+		return "lost"
+	default:
+		return "nothing"
+	}
+}
+
+const (
+	// heldLostAfter: an epoch is lost when its newest mark is this old or
+	// older by the store's times.
+	heldLostAfter = 2 * time.Hour
+	// heldJudgementFor: a judgement is kept this long.
+	heldJudgementFor = 5 * time.Minute
+	// heldNothingFor: a pass that concluded nothing is not a judgement and
+	// is remembered only this long, so that a store that does not answer is
+	// not asked again by every caller.
+	heldNothingFor = 30 * time.Second
+	// heldJudgementsKept: at most this many judgements are kept.
+	heldJudgementsKept = 1024
+)
+
+// heldJudge makes judgements and keeps each for five minutes, at most 1024
+// of them. One that was forgotten is made again. Judgements of one epoch
+// that are asked for at the same time are made once.
+type heldJudge struct {
+	marks   *heldMarks
+	keyring HeldKeyring
+	// running is the clock the five minutes are counted on: the one that
+	// keeps running while the instance is suspended.
+	running func() time.Duration
+
+	mu      sync.Mutex
+	kept    map[format3.EpochID]heldJudgement
+	making  map[format3.EpochID]*heldJudgementInFlight
+	counter uint64
+}
+
+type heldJudgement struct {
+	verdict heldVerdict
+	until   time.Duration
+	order   uint64
+}
+
+type heldJudgementInFlight struct {
+	done    chan struct{}
+	verdict heldVerdict
+}
+
+func newHeldJudge(marks *heldMarks, keyring HeldKeyring, running func() time.Duration) *heldJudge {
+	return &heldJudge{
+		marks:   marks,
+		keyring: keyring,
+		running: running,
+		kept:    map[format3.EpochID]heldJudgement{},
+		making:  map[format3.EpochID]*heldJudgementInFlight{},
+	}
+}
+
+// keptVerdict returns the epoch's judgement if one was made in the last
+// five minutes.
+func (j *heldJudge) keptVerdict(epoch format3.EpochID) (heldVerdict, bool) {
+	now := j.running()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	judgement, ok := j.kept[epoch]
+	if !ok || now >= judgement.until {
+		delete(j.kept, epoch)
+		return heldNothing, false
+	}
+	return judgement.verdict, true
+}
+
+// verdict returns the epoch's judgement: one made in the last five minutes,
+// or a new one. made reports that this call started a new one. A judgement
+// that is being made is made once: every caller who asks meanwhile waits for
+// it. It is not tied to the caller who started it, so a caller who goes away
+// does not end it for the others; a caller whose ctx ends before the
+// judgement is there gets heldNothing.
+func (j *heldJudge) verdict(ctx context.Context, epoch format3.EpochID) (verdict heldVerdict, made bool) {
+	now := j.running()
+	j.mu.Lock()
+	// What is kept and what is being made are looked at under one lock: a
+	// judgement that is finished between the two looks would otherwise be
+	// found in neither place, and be made a second time.
+	if judgement, ok := j.kept[epoch]; ok {
+		if now < judgement.until {
+			j.mu.Unlock()
+			return judgement.verdict, false
+		}
+		delete(j.kept, epoch)
+	}
+	flight, waiting := j.making[epoch]
+	if !waiting {
+		flight = &heldJudgementInFlight{done: make(chan struct{})}
+		j.making[epoch] = flight
+		go j.make(context.WithoutCancel(ctx), epoch, flight)
+	}
+	j.mu.Unlock()
+	select {
+	case <-flight.done:
+		return flight.verdict, !waiting
+	case <-ctx.Done():
+		return heldNothing, !waiting
+	}
+}
+
+// make makes one judgement, keeps it and lets the callers who wait for it
+// go on.
+func (j *heldJudge) make(ctx context.Context, epoch format3.EpochID, flight *heldJudgementInFlight) {
+	verdict := j.judge(ctx, epoch)
+	j.mu.Lock()
+	j.keepLocked(epoch, verdict)
+	delete(j.making, epoch)
+	flight.verdict = verdict
+	j.mu.Unlock()
+	close(flight.done)
+}
+
+// keepLocked keeps a judgement that was just made: five minutes, or half a
+// minute for a pass that concluded nothing, and at most 1024 of them.
+func (j *heldJudge) keepLocked(epoch format3.EpochID, verdict heldVerdict) {
+	keep := heldJudgementFor
+	if verdict == heldNothing {
+		keep = heldNothingFor
+	}
+	j.counter++
+	j.kept[epoch] = heldJudgement{verdict: verdict, until: j.running() + keep, order: j.counter}
+	for len(j.kept) > heldJudgementsKept {
+		var oldest format3.EpochID
+		var least uint64
+		found := false
+		for candidate, judgement := range j.kept {
+			if !found || judgement.order < least {
+				oldest, least, found = candidate, judgement.order, true
+			}
+		}
+		delete(j.kept, oldest)
+	}
+}
+
+// again judges the epoch once more, now, whatever judgement is kept, and
+// keeps the new one. This is the judgement that comes immediately before a
+// marker is written: a marker never rests on a kept judgement alone.
+func (j *heldJudge) again(ctx context.Context, epoch format3.EpochID) heldVerdict {
+	verdict := j.judge(ctx, epoch)
+	j.mu.Lock()
+	j.keepLocked(epoch, verdict)
+	j.mu.Unlock()
+	return verdict
+}
+
+// judge is one judgement, from the store's times alone.
+func (j *heldJudge) judge(ctx context.Context, epoch format3.EpochID) heldVerdict {
+	if j.keyring.Has(epoch) {
+		// The rule is for an instance that does not hold the epoch. One
+		// that holds it has nothing to judge: the epoch is here.
+		return heldSomewhere
+	}
+	clock, _, err := j.marks.writeMark(ctx, clockMarkName(j.marks.workerID))
+	if err != nil {
+		return heldNothing
+	}
+	entries, ok := j.marks.listMarks(ctx, epochMarksPrefix(epoch))
+	if !ok {
+		return heldNothing
+	}
+	if len(entries) == 0 {
+		return heldUnknown
+	}
+	for _, entry := range entries {
+		if clock.Stored.Sub(entry.Stored) < heldLostAfter {
+			return heldSomewhere
+		}
+	}
+	return heldLost
+}
