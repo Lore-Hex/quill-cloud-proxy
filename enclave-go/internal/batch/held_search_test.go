@@ -19,8 +19,18 @@ func putObject(t *testing.T, store *fakeTimedStore, name string, data []byte) {
 	}
 }
 
+// walkContext is the context of a walk in a test. It ends after ten seconds,
+// so that a walk that never comes to an end fails its test and does not hold
+// it up.
+func walkContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 func TestWalkGoesOnFromWhereItStopped(t *testing.T) {
-	ctx := context.Background()
+	ctx := walkContext(t)
 	store := newFakeTimedStore()
 	var all []string
 	for _, prefix := range []string{"p/", "q/"} {
@@ -194,7 +204,7 @@ func TestWalkTakesNothingFromAListingThatDoesNotKeepToItsOrder(t *testing.T) {
 	// A listing that gives a name again that is finished, or a name before
 	// it, is not one the walk can go on from: it visits nothing more in that
 	// run, visits nothing twice, and does not move.
-	ctx := context.Background()
+	ctx := walkContext(t)
 	var visited []string
 	visit := func(_ context.Context, _ string, object ObjectMeta) bool {
 		visited = append(visited, object.Name)
