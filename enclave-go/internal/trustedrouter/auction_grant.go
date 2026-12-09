@@ -45,10 +45,12 @@ type AuctionGrantOutcome struct {
 	ErrorType   string
 	// ProviderAttempts counts the invocations of the provider's adapter made
 	// for this item, whatever became of the item afterwards. An invocation
-	// that ended in an error the gateway raised itself (marked local, or a
-	// fault in the request's own input) is not counted. An adapter that
-	// refuses a request before sending it without marking the error so is
-	// counted: the gateway cannot tell that from a failed send.
+	// that ended in an error the gateway raised itself is not counted: an
+	// error marked local, a fault in the request's own input, a translation
+	// failure of the request, or any error from an invocation that asked the
+	// network for no connection (an adapter that refused before sending
+	// anything). The provider loop in cmd/enclave tells the last from a
+	// failed send with an upstreamtrace.Watch on the invocation's context.
 	ProviderAttempts int
 	// The four fields below describe the last counted invocation only, and
 	// are kept apart from ErrorStatus, which is what the buyer was answered.

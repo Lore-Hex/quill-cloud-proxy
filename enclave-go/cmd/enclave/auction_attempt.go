@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
@@ -12,10 +13,16 @@ import (
 // the invocation counts as an attempt on the provider, and what to note of
 // it.
 //
-// An error the gateway raised itself, marked local or a fault in the
-// request's own input, is not an attempt on the provider and carries no
-// provider status, whatever its text looks like. Every other invocation is
-// counted, since the provider was called.
+// An error the gateway raised itself is not an attempt on the provider and
+// carries no provider status, whatever its text looks like. That is an error
+// marked local, a fault in the request's own input, a translation failure of
+// the request (adapter.AdapterError), and any error from an invocation that
+// never asked the network for a connection (connectionAsked false): the
+// adapter refused before anything was sent, for instance a model it does not
+// map or a client it does not have. connectionAsked comes from a
+// upstreamtrace.Watch on the invocation's context. Every other invocation is
+// counted, since the provider was called. An invocation that returned no
+// error is classified the same whatever connectionAsked says.
 //
 // A cancelled invocation was cut short, by the end of the request or by the
 // gateway cancelling it once it needed nothing more, so however it then
@@ -35,9 +42,12 @@ import (
 //
 // The HTTP status the error carried is noted in every counted case: being
 // cut short changes whose failure it was, not what the provider answered.
-func auctionProviderAttempt(err error, outputBytes int, cancelled, writeRefused bool) (bool, trustedrouter.AuctionProviderAttempt) {
-	if err != nil && (upstreamerror.IsLocal(err) || isClientInputError(err)) {
-		return false, trustedrouter.AuctionProviderAttempt{}
+func auctionProviderAttempt(err error, outputBytes int, cancelled, writeRefused, connectionAsked bool) (bool, trustedrouter.AuctionProviderAttempt) {
+	if err != nil {
+		var translation *adapter.AdapterError
+		if !connectionAsked || upstreamerror.IsLocal(err) || isClientInputError(err) || asAdapterErr(err, &translation) {
+			return false, trustedrouter.AuctionProviderAttempt{}
+		}
 	}
 	attempt := trustedrouter.AuctionProviderAttempt{
 		Answered:  outputBytes > 0,

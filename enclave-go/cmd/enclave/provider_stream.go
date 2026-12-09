@@ -23,6 +23,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 )
 
 type providerInvocationContextKey struct{}
@@ -257,7 +258,16 @@ func invokeProviderStream(
 			candidateWriter.invocation = phases.InvokeStart()
 			redactedCtx, redactError := upstreamerror.WithCredentialRedaction(attemptCtx, option.ProviderAPIKey)
 			authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
-			err = redactError(br.InvokeStreaming(redactedCtx, req, anthropicReq, candidateWriter, option))
+			// A granted request notes whether this invocation asked the
+			// network for a connection, so that a refusal the adapter made
+			// before sending anything is not held against the provider.
+			// Other requests get exactly the context they had.
+			var connections *upstreamtrace.Watch
+			invokeCtx := redactedCtx
+			if authorization.AuctionGranted() {
+				invokeCtx, connections = upstreamtrace.WithConnectionWatch(redactedCtx)
+			}
+			err = redactError(br.InvokeStreaming(invokeCtx, req, anthropicReq, candidateWriter, option))
 			if authorization.AuctionGranted() {
 				// ctx and not attemptCtx: the wait for the first output ends
 				// attemptCtx alone, and a provider that sent nothing in that
@@ -266,7 +276,7 @@ func invokeProviderStream(
 				// write is read from the writer, since an adapter may reword
 				// the error it got.
 				cancelled, refused := ctx.Err() != nil, candidateWriter.WriteRefused()
-				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused); counted {
+				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused, connections.Asked()); counted {
 					authorization.RecordAuctionProviderAttempt(attempt)
 				}
 			}

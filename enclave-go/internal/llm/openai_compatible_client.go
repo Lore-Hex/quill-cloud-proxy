@@ -9,6 +9,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/orderedkey"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 )
 
 type openAICompatibleClient struct {
@@ -67,12 +68,21 @@ func tinfoilHTTPClientGetter() (*http.Client, error) {
 	return tinfoilAttestedHTTPClient(defaultStreamingHTTPTimeout)
 }
 
-func (c *openAICompatibleClient) resolveHTTPClient() (*http.Client, error) {
+// resolveHTTPClient returns the client for ctx's invocation. A lazily built
+// client (Tinfoil's attested one) is built on a context of its own and may
+// fetch the provider's attestation while it is built, so a failure to build
+// it marks ctx as having reached the provider: it is the provider's failure,
+// not a refusal of the gateway's own.
+func (c *openAICompatibleClient) resolveHTTPClient(ctx context.Context) (*http.Client, error) {
 	if c.provider == "maple" {
 		return nil, fmt.Errorf("llm/maple: ordinary HTTP transport is forbidden")
 	}
 	if c.httpcGetter != nil {
-		return c.httpcGetter()
+		httpc, err := c.httpcGetter()
+		if err != nil {
+			upstreamtrace.MarkAsked(ctx)
+		}
+		return httpc, err
 	}
 	return c.httpc, nil
 }
@@ -121,7 +131,7 @@ func (c *openAICompatibleClient) InvokeStreaming(
 	if c.provider == "openai" && provider == "openai" {
 		safetyIdentifier = option.OpenAISafetyIdentifier
 	}
-	httpc, err := c.resolveHTTPClient()
+	httpc, err := c.resolveHTTPClient(ctx)
 	if err != nil {
 		return fmt.Errorf("llm/%s: http client unavailable: %w", c.provider, err)
 	}
