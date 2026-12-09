@@ -467,7 +467,7 @@ func serveNativeImageAuthorized(
 		writeSpentError(conn, 500, "image response encoding failed")
 		return
 	}
-	writeJSONResponse(conn, 200, payload)
+	writeJSONResponseWithHeaders(conn, 200, payload, map[string]string{"X-Generation-Id": settlement.GenerationID})
 }
 
 func nativeImageRequestForRoute(
