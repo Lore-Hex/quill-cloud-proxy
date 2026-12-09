@@ -69,7 +69,7 @@ func (r *Registry) generateAlibaba(ctx context.Context, resolved *ResolvedReques
 	}
 	usage := reply.Usage
 	count, width, height := usage.OutputCount, usage.OutputWidth, usage.OutputHeight
-	if spec.UpstreamID == "qwen-image-2.1-pro" {
+	if spec.UpstreamID == "qwen-image-2.1-pro" || spec.UpstreamID == "qwen-image-2.1-turbo" {
 		count, width, height = usage.ImageCount, usage.Width, usage.Height
 	} else if usage.InputCount == nil {
 		return nil, errors.New("missing Alibaba input image count")

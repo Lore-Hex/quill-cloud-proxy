@@ -11,6 +11,13 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
+func TestNanoBananaUsesNativeStudio(t *testing.T) {
+	req := &qtypes.OpenAIChatRequest{Model: "google/gemini-nano-banana-3", ImageGeneration: true}
+	if !googleAIStudioNeedsNativeImage(req, InvokeOptions{UpstreamModel: "gemini-nano-banana-3"}) || vertexGeminiImageModel("gemini-nano-banana-3-other") {
+		t.Fatal("unexpected native image classification")
+	}
+}
+
 func TestVertexGeminiImageGenerationUsesImageOnlyResponseFormat(t *testing.T) {
 	maxTokens := 2520
 	req := &qtypes.OpenAIChatRequest{

@@ -333,6 +333,11 @@ func system1Tier(provider string) string {
 	return ""
 }
 
+func azureDecisionPair(id, deployment string) bool {
+	return (id == "microsoft/microsoft-decision-1" && deployment == "tr-decision-1") ||
+		(id == "microsoft/microsoft-decision-1.1" && deployment == "tr-decision-1-1")
+}
+
 func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL, apiKey, model string, req *DecideRequest) (*DecideResponse, error) {
 	questions := make(map[string]decide.Question, len(req.Questions))
 	for name, question := range req.Questions {
@@ -386,7 +391,7 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	}
 	// Azure returns the underlying model identity rather than its deployment
 	// name. Output tokens are counted, but the published tariff is input-only.
-	if provider == "azure" && (parsed.Model != "microsoft-decision-1" || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
+	if provider == "azure" && (!azureDecisionPair(req.Model, model) || "microsoft/"+parsed.Model != req.Model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
 	// Translate NAMES only, and carry every answer field across. Whether the
