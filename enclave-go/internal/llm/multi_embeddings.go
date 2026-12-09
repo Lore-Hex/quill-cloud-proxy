@@ -28,6 +28,11 @@ func (m *multiClient) InvokeEmbedding(
 		return nil, fmt.Errorf("llm: private embedding dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	if provider == "doubleword" && (req == nil || option.UsageType != "Credits" || option.ProviderAPIKey != "" ||
+		option.Model != "qwen/qwen3-embedding-8b" || option.EndpointID != option.Model+"@doubleword/prepaid" ||
+		option.UpstreamModel != "Qwen/Qwen3-Embedding-8B") {
+		return nil, fmt.Errorf("llm/doubleword: managed realtime embedding route required")
+	}
 	if client := m.direct[provider]; client != nil {
 		return client.InvokeEmbedding(ctx, req, options...)
 	}
