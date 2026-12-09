@@ -90,15 +90,18 @@ func (e Envelope) encode(limit int) ([]byte, error) {
 // MaxRecordBytes is the largest record that fits an envelope beside the
 // given schema: the store's limit for one object, less what stands around
 // the record, at three bytes for every four of base64. For a schema of one
-// to four digits it is 201,326,433. It is zero for a schema that no envelope
-// can carry (a negative one, or one over 2^53): no record fits beside it.
+// to four digits it is 201,326,433, and three bytes fewer for each further
+// group of up to four digits: 201,326,424 for one of sixteen. It is zero for
+// a schema that no envelope can carry (a negative one, or one over 2^53): no
+// record fits beside it.
 func MaxRecordBytes(schema int64) int {
 	return maxRecordBytes(schema, MaxObjectBytes)
 }
 
 // maxRecordBytes is MaxRecordBytes for any limit. Zero means that no record
-// fits: the schema has no form, or the limit does not even cover what stands
-// around a record.
+// fits: the schema has no form, or the limit does not cover what stands
+// around a record and the four characters that the base64 of the smallest
+// record takes.
 func maxRecordBytes(schema int64, limit int) int {
 	if !validInteger(schema) {
 		return 0

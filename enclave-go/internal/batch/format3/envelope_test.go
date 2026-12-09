@@ -198,8 +198,15 @@ func TestEnvelopeSizeAndValues(t *testing.T) {
 	if MaxRecordBytes(maxInteger) >= MaxRecordBytes(1) || maxRecordBytes(1, 10) != 0 {
 		t.Error("MaxRecordBytes: more digits leave less room, and no room is no record")
 	}
-	// The digits of a schema cost room four at a time: one base64 group.
-	for schema, want := range map[int64]int{0: 201326433, 9999: 201326433, 10000: 201326430, 99999999: 201326430, 100000000: 201326427, maxInteger: 201326424} {
+	// The digits of a schema cost room four at a time: one base64 group,
+	// three bytes of record. Both sides of every such step, and the longest
+	// schema there is, which has sixteen digits.
+	for schema, want := range map[int64]int{
+		0: 201326433, 9: 201326433, 10: 201326433, 9999: 201326433,
+		10000: 201326430, 99999999: 201326430,
+		100000000: 201326427, 999999999999: 201326427,
+		1000000000000: 201326424, 999999999999999: 201326424, 1000000000000000: 201326424, maxInteger: 201326424,
+	} {
 		if got := MaxRecordBytes(schema); got != want {
 			t.Errorf("MaxRecordBytes(%d) = %d, want %d", schema, got, want)
 		}
