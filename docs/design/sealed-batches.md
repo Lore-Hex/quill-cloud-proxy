@@ -1048,15 +1048,20 @@ every encrypted object of the job: the input, each item's result and
 state, a Pool job's grant records and run checkpoints, and the
 provider-native state, authorizations and ledger entries.
 
-    {"version":3, "epoch":"<32 hex>", "wrapped_dek":"<base64>",
-     "nonce":"<base64>", "ciphertext":"<base64>"}
+    {"version":3,"epoch":"<32 hex>","wrapped_dek":"<base64>",
+     "nonce":"<base64>","ciphertext":"<base64>"}
+
+(on one line as stored; here and below a line is broken only for the page)
 
 - `epoch` is the job's epoch, in every artifact of the job.
 - `wrapped_dek` is the data key wrapped by the keyring under that epoch
   (step 1's wrap operation).
-- The object is parsed strictly, by step 1's rules for JSON (no duplicate
-  key, nothing after the value, size checked before parsing). Any other
-  field, and a field of the cloud key among them, is refused.
+- The object has one spelling (Appendix B): these fields in this order with
+  no white space, `wrapped_dek` in 80 characters and `nonce` in 16. A reader
+  accepts those bytes and nothing else, and checks the size before it looks
+  at a byte. That is stricter than step 1's rules for JSON and excludes what
+  they exclude: a duplicate key, anything after the value, any other field,
+  and a field of the cloud key among them.
 
 **Two kinds of data key, never mixed.** The manifest is encrypted under a
 data key of its own, which is used for nothing else. Every other object is
@@ -1094,19 +1099,20 @@ refused there; it is never handed to today's reader.
 
 `manifest.enc` beside the job's other artifacts: written first at create,
 create-only, never rewritten, itself a format 3 artifact. Its plaintext is
-JSON of at most 16 KiB with exactly these fields in this order, parsed
-strictly:
+JSON of at most 16 KiB with exactly these fields in this order, in its one
+spelling (Appendix B):
 
-    {"v":1, "batch_id":"..", "kind":"managed", "sealed":false,
-     "owner":"<key hash>", "endpoint":"..", "model":"..", "count":2,
-     "created_at":<unix>, "deadline_bound":<unix>, "epoch":"<32 hex>",
+    {"v":1,"batch_id":"..","kind":"managed","sealed":false,
+     "owner":"<key hash>","endpoint":"..","model":"..","count":2,
+     "created_at":<unix>,"deadline_bound":<unix>,"epoch":"<32 hex>",
      "pool":{..}}
 
 - `kind` is `managed` or `pool`. `sealed` is false in this step.
 - `pool` is present exactly for a Pool job and holds the order's terms as
   the customer asked for them: the order id, the grade, the price limit,
   the lifetime, what to do at the deadline, the least privacy accepted, the
-  highest price and the finish time.
+  highest price, the finish time, and whether the finish time asked for
+  was "instant".
 - `deadline_bound` is the latest time the job's deadline can be. For a
   managed job it is the deadline itself, 24 hours after the create. For a
   Pool job it is the create time plus the lifetime asked for plus one hour;
@@ -1114,8 +1120,11 @@ strictly:
   value lives in the record. A registration that names a later end than
   the bound is not accepted: the order is cancelled and the create is
   answered as a registration whose outcome is unknown is today.
-- `model` is at most 1024 bytes and `endpoint` at most 256. In `held` a
-  create with a longer one is refused (`400`).
+- `model` is at most 1024 bytes, `endpoint` at most 256, and each text
+  among a Pool order's terms at most 128. Every text of a manifest is made
+  of printable ASCII characters other than the quotation mark and the
+  backslash, so a manifest never holds an escape. In `held` a create with a
+  longer text, or with another character in one, is refused (`400`).
 
 The manifest is the only source for: the owner, the endpoint, the model,
 the count, the epoch, and a Pool order's terms. The record keeps copies of
@@ -1135,13 +1144,14 @@ instance that may use the epoch now uses such an entry.
 For a job of format 3 the stored object is an envelope around today's
 record:
 
-    {"format":3, "schema":1, "epoch":"<32 hex>", "manifest":"<64 hex>",
-     "record":"<base64 of the record's JSON>", "mac":"<base64>"}
+    {"format":3,"schema":1,"epoch":"<32 hex>","manifest":"<64 hex>",
+     "record":"<base64 of the record's JSON>","mac":"<base64>"}
 
-- An object is a format 3 record only if it parses strictly as this
-  envelope, with exactly these fields. Anything else goes to today's
-  decoder, which accepts it as a format 2 record or refuses it; a record of
-  today's shape with a `format` field added is not format 3.
+- An object is a format 3 record only if it is this envelope in its one
+  spelling (Appendix B): exactly these fields in this order, no white
+  space. Anything else goes to today's decoder, which accepts it as a
+  format 2 record or refuses it; a record of today's shape with a `format`
+  field added is not format 3.
 - `schema` numbers the layout of the record inside. A change to the record
   that an older image would lose by rewriting it, or must not ignore,
   raises the number.
@@ -1204,7 +1214,7 @@ an instance does with a job's record:
 
 | The record | The instance | What happens |
 | --- | --- | --- |
-| parses strictly as a format 3 envelope, `schema` known | may use the epoch now | the five checks below; then the job is read or worked on |
+| is a format 3 envelope, `schema` known | may use the epoch now | the five checks below; then the job is read or worked on |
 | the same | may not use the epoch now | "Without the epoch": retry, or the loss rule. Nothing is opened |
 | a format 3 envelope with a `schema` it does not know | any | passed over; a read answers `503 batch_format_newer` |
 | accepted by today's decoder | any | format 2, today's code, the cloud key service (until "The end of the cloud key") |
@@ -1220,7 +1230,7 @@ workers and is never given up for it. The fifth failing is an ordinary
 `404`. A storage error while reading the manifest is a storage error, as
 today, not a failed check.
 
-1. The envelope parses strictly.
+1. The object is a format 3 envelope (its one spelling).
 2. The manifest opens under the epoch, its SHA-256 is the envelope's
    `manifest`, its `batch_id` is the id asked for, and its `epoch` is the
    envelope's and the one its own artifact names.
@@ -1770,7 +1780,7 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 
 | Thing | Limit |
 | --- | --- |
-| Manifest plaintext | 16 KiB; `model` 1024 bytes, `endpoint` 256 |
+| Manifest plaintext | 16 KiB; `model` 1024 bytes, `endpoint` 256, each text among a Pool order's terms 128 |
 | Record inside an envelope | as today's record |
 | Marker of a job given up | 4 KiB |
 | Opened manifests kept in memory | 4096 |
@@ -1788,7 +1798,7 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | Case | Answer |
 | --- | --- |
 | Create in `held`, no usable epoch | `503 sealing_key_unavailable`, `Retry-After: 5` |
-| Create in `held`, `model` or `endpoint` too long | `400` |
+| Create in `held`, a text of the manifest too long or with a character a manifest cannot hold | `400` |
 | Create, the record's write cannot be confirmed | `503` with the batch id in the message |
 | Read or worker, the instance may not use the epoch now, epoch not judged lost | `503 sealing_key_unavailable`, `Retry-After: 30`; the worker passes over |
 | Read, the instance has seen the job's marker (a look at most 5 minutes old) | `410 sealing_key_lost` to the owner the marker names, `404` to others |
@@ -1805,7 +1815,8 @@ release failed and will be tried again; at most one per job an hour).
 
 ## Code layout
 
-    enclave-go/internal/batch/            format 3 artifacts, the manifest, the record envelope, the side fields, holder marks, the loss rule, giving a job up; an interface for the held key
+    enclave-go/internal/batch/format3/    the byte formats alone: the structures of Appendix B, and the artifact, the manifest, the record envelope, the marker and the holder mark, each with its writer and its reader. It imports the standard library only
+    enclave-go/internal/batch/            everything that uses them: the side fields, holder marks, the loss rule, giving a job up; an interface for the held key
     enclave-go/cmd/enclave/               sealedStorageMode; the adapter from that interface to the keyring and the manager, in a sealed_custody*.go file
 
 The store adapter gains what "the rule needs from the store" lists.
@@ -1815,7 +1826,9 @@ Nothing is added to `internal/custody`.
 
 - **Byte formats**: fixed vectors for a format 3 artifact, a manifest, a
   record envelope, a marker, the side fields, and each structure of
-  Appendix B.
+  Appendix B, first written by a second implementation made from the
+  appendix alone. For each stored object: whatever bytes its reader
+  accepts are the bytes its writer writes for what was read.
 - **Off is today.** With the switch off, a job the image creates is stored
   byte for byte as today's code stores it; the existing fixtures of stored
   records and object names stay as they are.
@@ -2106,19 +2119,33 @@ hash, each as the ASCII bytes stored.
 | record MAC input, format 3 (used as is) | `trustedrouter-sealed-v1/batch-record` | object name text, `format` u64, `schema` u64, `epoch` id16, the manifest hash as a hash, the bytes of `record` as bytes |
 | side MAC input, `shadow` (used as is) | `trustedrouter-sealed-v1/batch-record-side` | object name text, `schema` u64, `epoch` id16, the manifest hash as a hash, the SHA-256 of the record's stored bytes without the `side` field, as a hash |
 
+A batch id is `batch_` and 32 lowercase hex digits for a managed job and
+`batch_pool_` and 32 lowercase hex digits for a Pool job; an owner's key
+hash is 64 lowercase hex digits; an object's name is at most 1024 bytes of
+the characters a text may hold. A structure is built for values of these
+forms only. In a manifest, `deadline_bound` is `created_at` plus 86400 for
+a managed job and `created_at` plus `lifetime_seconds` plus 3600 for a Pool
+job; a manifest that says otherwise is not read.
+
 The wrap is step 1's operation (AES-256-GCM under the epoch's wrapping
 key, random 12-byte nonce) with the additional data above. A `side` wrap in
 `shadow` is the same operation with the same additional data, over the
 data key that the cloud key service also wraps as today.
 
-JSON objects, parsed strictly by step 1's rules, fields in the order shown
-in the text:
+JSON objects. Each has one spelling: the fields in the order shown and no
+others, no white space, integers in decimal with no sign and no leading
+zero, hex in lower case, base64 in the standard alphabet with padding, and
+every text made of printable ASCII characters other than the quotation
+mark and the backslash, so that no escape occurs. A reader accepts that
+spelling and nothing else, and checks the size before it looks at a byte.
+What step 1's rules for JSON exclude (a duplicate key, an unknown or
+missing field, anything after the value) is excluded by that.
 
 | Object | Limit | Fields |
 | --- | --- | --- |
-| artifact, format 3 | as today | `version` 3, `epoch` hex 32, `wrapped_dek` base64, `nonce` base64 of 12 bytes, `ciphertext` base64 |
-| manifest (plaintext) | 16 KiB | `v` 1, `batch_id`, `kind` `managed` or `pool`, `sealed` false, `owner`, `endpoint` (at most 256 bytes), `model` (at most 1024 bytes), `count` integer, `created_at` integer, `deadline_bound` integer, `epoch` hex 32, and for a Pool job `pool` {`order_id`, `grade`, `limit_bps` integer, `lifetime_seconds` integer, `on_deadline`, `min_privacy`, `max_price`, `finish_within`} |
-| record envelope, format 3 | as today's record, after base64 | `format` 3, `schema` integer, `epoch` hex 32, `manifest` hex 64, `record` base64, `mac` base64 of 32 bytes |
+| artifact, format 3 | as today | `version` 3, `epoch` hex 32, `wrapped_dek` base64 of 60 bytes, `nonce` base64 of 12 bytes, `ciphertext` base64 of at least 16 bytes |
+| manifest (plaintext) | 16 KiB | `v` 1, `batch_id`, `kind` `managed` or `pool`, `sealed` false, `owner`, `endpoint` (at most 256 bytes), `model` (at most 1024 bytes), `count` integer of at least 1, `created_at` integer, `deadline_bound` integer, `epoch` hex 32, and for a Pool job `pool` {`order_id`, `grade`, `limit_bps` integer, `lifetime_seconds` integer, `on_deadline`, `min_privacy`, `max_price`, `finish_within`, `instant` true or false; each text at most 128 bytes} |
+| record envelope, format 3 | as today's record, after base64 | `format` 3, `schema` integer, `epoch` hex 32, `manifest` hex 64, `record` base64 of at least one byte, `mac` base64 of 32 bytes |
 | marker of a job given up | 4 KiB | `v` 1, `batch_id`, `epoch` hex 32, `owner`, `phase` `marked` or `closed`, `at` integer, and when closed `released` (`all`, `part` or `none`; `all` when there was nothing to release) |
 | holder mark, clock mark | 64 bytes | `v` 1 |
 
