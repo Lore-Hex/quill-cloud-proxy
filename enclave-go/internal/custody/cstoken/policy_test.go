@@ -84,13 +84,14 @@ func TestTheRuleConstantsAreTheDesignedOnes(t *testing.T) {
 	if googleAPIHost != "googleapis.com" {
 		t.Errorf("keys are fetched from hosts under %q", googleAPIHost)
 	}
-	wantHardware := map[string]bool{"GCP_AMD_SEV": true, "GCP_AMD_SEV_ES": true, "GCP_INTEL_TDX": true}
-	if len(confidentialHardware) != len(wantHardware) {
-		t.Errorf("confidential hardware models = %v, want %v", confidentialHardware, wantHardware)
-	}
-	for model := range wantHardware {
-		if !confidentialHardware[model] {
+	for _, model := range []string{"GCP_AMD_SEV", "GCP_AMD_SEV_ES", "GCP_INTEL_TDX"} {
+		if !isConfidentialHardware(model) {
 			t.Errorf("hardware model %s is not accepted", model)
+		}
+	}
+	for _, model := range []string{"GCP_SHIELDED_VM", "GCP_AMD_SEV_SNP", "GCP_OTHER", ""} {
+		if isConfidentialHardware(model) {
+			t.Errorf("hardware model %q was accepted, want refused", model)
 		}
 	}
 }

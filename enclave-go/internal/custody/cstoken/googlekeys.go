@@ -74,8 +74,6 @@ type keyFetch struct {
 	err  error
 }
 
-var _ KeySource = (*GoogleKeys)(nil)
-
 // NewGoogleKeys returns a key source for the production issuer. Production
 // code passes nil and gets a dedicated client: system roots, no proxy from
 // the environment, no connection reuse.
