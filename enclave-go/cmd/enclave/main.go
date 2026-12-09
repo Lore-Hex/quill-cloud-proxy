@@ -397,6 +397,9 @@ func main() {
 			fmt.Fprintln(os.Stderr, "batch.service_disabled")
 		}
 	}
+	sealedCustodyManager.Store(startSealedCustody(ctx, func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+	}))
 
 	// 3. Listen on vsock/TCP. When QUILL_ENCLAVE_TLS=true, wrap the listener
 	// with an enclave-owned cert so TLS is terminated INSIDE the attested
@@ -1125,6 +1128,17 @@ func serveOneRequest(
 			return false
 		}
 		return keepAlive
+	}
+	if handled, keep := maybeServeSealingKey(
+		sealedCustodyMode,
+		conn,
+		method,
+		routePath,
+		keepAliveConfig.mode != keepAliveOff && requestAllowsPersistence &&
+			(keepAliveConfig.mode != keepAliveOn || *requestCount < keepAliveConfig.maxRequests),
+		statsConn.SetResponseKeepAlive,
+	); handled {
+		return keep
 	}
 
 	// Public SDK discovery belongs on the documented API origin. The enclave

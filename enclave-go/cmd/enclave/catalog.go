@@ -238,9 +238,15 @@ func writePublicError(w io.Writer, status int, message string) {
 
 // isPublicCORSRoute lists the anonymous GET routes that answer browsers.
 func isPublicCORSRoute(routePath string) bool {
+	return isPublicCORSRouteWithCustodyMode(routePath, sealedCustodyMode)
+}
+
+func isPublicCORSRouteWithCustodyMode(routePath, custodyMode string) bool {
 	switch routePath {
 	case "/attestation", "/v1/models", "/v1/images/models", "/v1/videos/models":
 		return true
+	case "/sealing-key":
+		return custodyMode != "off"
 	}
 	_, image := publicEndpointsModelID(routePath, "/v1/images/models/")
 	_, model := publicEndpointsModelID(routePath, "/v1/models/")
@@ -259,7 +265,11 @@ func isPublicCORSRoute(routePath string) bool {
 // capability; only GET is allowed. Inference preflights use their separate
 // bearer-token policy.
 func maybeServePublicPreflight(w io.Writer, method, routePath string) bool {
-	if method != "OPTIONS" || !isPublicCORSRoute(routePath) {
+	return maybeServePublicPreflightWithCustodyMode(w, method, routePath, sealedCustodyMode)
+}
+
+func maybeServePublicPreflightWithCustodyMode(w io.Writer, method, routePath, custodyMode string) bool {
+	if method != "OPTIONS" || !isPublicCORSRouteWithCustodyMode(routePath, custodyMode) {
 		return false
 	}
 	// RFC 9110 forbids Content-Length on a 204; the status alone frames the

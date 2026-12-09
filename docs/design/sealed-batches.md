@@ -877,7 +877,9 @@ Dark mode exists to find these before any job depends on the key.
 
 ## Code layout
 
-    enclave-go/internal/custody/            epochs, keyring, messages, hand-off rules, manager
+    enclave-go/internal/custody/            epochs, keyring, messages, hand-off rules
+    enclave-go/internal/custody/manager/    custody manager loops, budgets, published document
+    enclave-go/internal/custody/gcsdrop/    Cloud Storage drop adapter for manager.Store
     enclave-go/internal/custody/cstoken/    Confidential Space token verifier
     enclave-go/internal/custody/trustfetch/ fetch of the list and bundle
     enclave-go/internal/attestation/        MintBoundToken and its lane
