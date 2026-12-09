@@ -269,7 +269,10 @@ again, so that a normal key rotation at Sigstore does not block hand-off
 for half a day. Until a refresh has succeeded, the root embedded in the
 image is used. That root is a fixed, authenticated fallback; it is not
 evidence that the trust root is current, and it does not apply later
-revocations.
+revocations. Between refreshes the sidecar keeps the TUF metadata it last
+accepted, and a refresh that offers older metadata is refused and changes
+nothing. This state is held in memory only, so a newly started instance
+begins again from the roots embedded in the image.
 
 **Fetching.** The main binary fetches the list and its bundle from the two
 live trust hosts with a dedicated client: fixed hosts and paths, `GET` only,
