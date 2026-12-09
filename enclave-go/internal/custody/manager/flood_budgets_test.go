@@ -1154,7 +1154,7 @@ func TestRetireOutRequestBoundedTo64Deletes(t *testing.T) {
 		})
 	})
 
-	t.Run("retireOutRequest enforces 64-delete limit directly", func(t *testing.T) {
+	t.Run("retireOutRequest queues at most 64 deletes without deleting inline", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			store := newMemStore()
 			launcher := newTestLauncher()
@@ -1184,13 +1184,14 @@ func TestRetireOutRequestBoundedTo64Deletes(t *testing.T) {
 				generation:    reqGen,
 				listedAnswers: listed,
 			})
+			synctest.Wait()
 
 			store.mu.Lock()
 			dels := append([]ObjectInfo(nil), store.deleteCalls...)
 			store.mu.Unlock()
 
 			if len(dels) != retireMaxDeletes {
-				t.Fatalf("direct retireOutRequest delete count = %d, want %d", len(dels), retireMaxDeletes)
+				t.Fatalf("queued retireOutRequest delete count = %d, want %d", len(dels), retireMaxDeletes)
 			}
 			if dels[0].Name != reqName {
 				t.Fatalf("first delete = %s, want %s", dels[0].Name, reqName)

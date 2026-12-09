@@ -13,12 +13,15 @@ import (
 // minute by summaryLoop. All methods hold the mutex only while updating small
 // maps and never call Logf under the lock.
 type summaryCounters struct {
-	mu                sync.Mutex
-	handoffRefusals   map[string]int
-	listRefusals      map[string]int
-	opErrors          map[string]int
-	requestsPublished int
-	createRefusalAt   map[string]time.Time
+	mu                  sync.Mutex
+	handoffRefusals     map[string]int
+	listRefusals        map[string]int
+	opErrors            map[string]int
+	requestsPublished   int
+	mergeCapacityCount  int
+	epochConflictCount  int
+	epochConflictSample []string
+	createRefusalAt     map[string]time.Time
 }
 
 func newSummaryCounters() *summaryCounters {
@@ -63,6 +66,33 @@ func (c *summaryCounters) addRequestPublished() {
 	c.mu.Unlock()
 }
 
+func (c *summaryCounters) addMergeCapacity(n int) {
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.mergeCapacityCount += n
+	c.mu.Unlock()
+}
+
+func (c *summaryCounters) addEpochConflict(epochID string) {
+	c.mu.Lock()
+	c.epochConflictCount++
+	if epochID != "" && len(c.epochConflictSample) < maxConflictLogSamples {
+		dup := false
+		for _, existing := range c.epochConflictSample {
+			if existing == epochID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			c.epochConflictSample = append(c.epochConflictSample, epochID)
+		}
+	}
+	c.mu.Unlock()
+}
+
 // shouldLogCreateRefusal reports whether a Keyring.Create refusal for reason
 // may be logged at now (at most once per reason per 10 minutes).
 func (c *summaryCounters) shouldLogCreateRefusal(reason string, now time.Time) bool {
@@ -76,19 +106,28 @@ func (c *summaryCounters) shouldLogCreateRefusal(reason string, now time.Time) b
 }
 
 type summarySnapshot struct {
-	handoffRefusals   map[string]int
-	listRefusals      map[string]int
-	opErrors          map[string]int
-	requestsPublished int
+	handoffRefusals     map[string]int
+	listRefusals        map[string]int
+	opErrors            map[string]int
+	requestsPublished   int
+	mergeCapacityCount  int
+	epochConflictCount  int
+	epochConflictSample []string
 }
 
 func (c *summaryCounters) drain() summarySnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	snap := summarySnapshot{
-		requestsPublished: c.requestsPublished,
+		requestsPublished:   c.requestsPublished,
+		mergeCapacityCount:  c.mergeCapacityCount,
+		epochConflictCount:  c.epochConflictCount,
+		epochConflictSample: c.epochConflictSample,
 	}
 	c.requestsPublished = 0
+	c.mergeCapacityCount = 0
+	c.epochConflictCount = 0
+	c.epochConflictSample = nil
 	if len(c.handoffRefusals) > 0 {
 		snap.handoffRefusals = c.handoffRefusals
 		c.handoffRefusals = map[string]int{}
@@ -131,6 +170,17 @@ func (m *Manager) flushSummary() {
 	}
 	if len(snap.listRefusals) > 0 {
 		m.logf("%s", formatCountsLine("custody.list_refused", snap.listRefusals))
+	}
+	if snap.mergeCapacityCount > 0 {
+		m.logf("custody.capacity op=merge count=%d", snap.mergeCapacityCount)
+	}
+	if snap.epochConflictCount > 0 {
+		if len(snap.epochConflictSample) > 0 {
+			m.logf("custody.epoch_conflict count=%d samples=%s",
+				snap.epochConflictCount, strings.Join(snap.epochConflictSample, ","))
+		} else {
+			m.logf("custody.epoch_conflict count=%d", snap.epochConflictCount)
+		}
 	}
 	if len(snap.opErrors) > 0 {
 		ops := make([]string, 0, len(snap.opErrors))

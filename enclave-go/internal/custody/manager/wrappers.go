@@ -13,8 +13,10 @@ import (
 )
 
 var (
-	errRequestIDTooLarge = errors.New("manager: request exceeds size limit")
-	errRequestIDInvalid  = errors.New("manager: request id could not be decoded")
+	errRequestIDTooLarge  = errors.New("manager: request exceeds size limit")
+	errRequestIDInvalid   = errors.New("manager: request id could not be decoded")
+	errResponseIDTooLarge = errors.New("manager: response exceeds size limit")
+	errResponseIDInvalid  = errors.New("manager: response request id could not be decoded")
 )
 
 // timeoutStore wraps a Store so every call runs in its own context bounded by
@@ -65,16 +67,18 @@ func (s *serializedTokens) VerifyToken(ctx context.Context, token []byte, audien
 	if err := ctx.Err(); err != nil {
 		return custody.PeerEvidence{}, err
 	}
+	callCtx, cancel := context.WithTimeout(ctx, verifyAttemptTimeout)
+	defer cancel()
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
-	case <-ctx.Done():
-		return custody.PeerEvidence{}, ctx.Err()
+	case <-callCtx.Done():
+		return custody.PeerEvidence{}, callCtx.Err()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := callCtx.Err(); err != nil {
 		return custody.PeerEvidence{}, err
 	}
-	return s.inner.VerifyToken(ctx, token, audience)
+	return s.inner.VerifyToken(callCtx, token, audience)
 }
 
 // serializedLists wraps a ListVerifier so that at most one verification runs
@@ -95,16 +99,18 @@ func (s *serializedLists) VerifyCustodyList(ctx context.Context, listDocument, l
 	if err := ctx.Err(); err != nil {
 		return time.Time{}, err
 	}
+	callCtx, cancel := context.WithTimeout(ctx, verifyAttemptTimeout)
+	defer cancel()
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
-	case <-ctx.Done():
-		return time.Time{}, ctx.Err()
+	case <-callCtx.Done():
+		return time.Time{}, callCtx.Err()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := callCtx.Err(); err != nil {
 		return time.Time{}, err
 	}
-	return s.inner.VerifyCustodyList(ctx, listDocument, listBundle)
+	return s.inner.VerifyCustodyList(callCtx, listDocument, listBundle)
 }
 
 // lockedReader serializes reads from Options.Rand so concurrent goroutines
@@ -164,6 +170,60 @@ type acceptedRequestEnvelope struct {
 	Sig       json.RawMessage   `json:"sig"`
 }
 
+// responseRequestIDEnvelope is the strict top-level shape of a hand-off
+// response used to verify request_id before passing bytes to Handoff.Accept.
+type responseRequestIDEnvelope struct {
+	V          json.RawMessage   `json:"v"`
+	RequestID  custody.RequestID `json:"request_id"`
+	CreatedAt  json.RawMessage   `json:"created_at"`
+	Card       json.RawMessage   `json:"card"`
+	Enc        json.RawMessage   `json:"enc"`
+	Ciphertext json.RawMessage   `json:"ciphertext"`
+	Sig        json.RawMessage   `json:"sig"`
+}
+
+func checkStrictTopLevelObject(raw []byte, requiredKey string, keyHint int, errInvalid error) error {
+	tokDec := json.NewDecoder(bytes.NewReader(raw))
+	first, err := tokDec.Token()
+	if err != nil || first != json.Delim('{') {
+		return errInvalid
+	}
+	seenKeys := make(map[string]struct{}, keyHint)
+	hasRequired := false
+	for tokDec.More() {
+		kTok, err := tokDec.Token()
+		if err != nil {
+			return errInvalid
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return errInvalid
+		}
+		if _, dup := seenKeys[key]; dup {
+			return errInvalid
+		}
+		seenKeys[key] = struct{}{}
+		if key == requiredKey {
+			hasRequired = true
+		}
+		var skip json.RawMessage
+		if err := tokDec.Decode(&skip); err != nil {
+			return errInvalid
+		}
+	}
+	end, err := tokDec.Token()
+	if err != nil || end != json.Delim('}') {
+		return errInvalid
+	}
+	if _, err := tokDec.Token(); err != io.EOF {
+		return errInvalid
+	}
+	if !hasRequired {
+		return errInvalid
+	}
+	return nil
+}
+
 // decodeRequestID extracts request_id from a hand-off request that
 // Handoff.Answer just accepted. It enforces the request size limit before
 // parsing and rejects unknown fields, duplicate top-level keys and trailing
@@ -172,47 +232,9 @@ func decodeRequestID(requestBytes []byte) (custody.RequestID, error) {
 	if int64(len(requestBytes)) > maxRequestObjectBytes {
 		return custody.RequestID{}, errRequestIDTooLarge
 	}
-	// First pass: check no duplicate top-level keys and no trailing data.
-	tokDec := json.NewDecoder(bytes.NewReader(requestBytes))
-	first, err := tokDec.Token()
-	if err != nil || first != json.Delim('{') {
-		return custody.RequestID{}, errRequestIDInvalid
+	if err := checkStrictTopLevelObject(requestBytes, "request_id", 7, errRequestIDInvalid); err != nil {
+		return custody.RequestID{}, err
 	}
-	seenKeys := make(map[string]struct{}, 7)
-	hasReqID := false
-	for tokDec.More() {
-		kTok, err := tokDec.Token()
-		if err != nil {
-			return custody.RequestID{}, errRequestIDInvalid
-		}
-		key, ok := kTok.(string)
-		if !ok {
-			return custody.RequestID{}, errRequestIDInvalid
-		}
-		if _, dup := seenKeys[key]; dup {
-			return custody.RequestID{}, errRequestIDInvalid
-		}
-		seenKeys[key] = struct{}{}
-		if key == "request_id" {
-			hasReqID = true
-		}
-		var skip json.RawMessage
-		if err := tokDec.Decode(&skip); err != nil {
-			return custody.RequestID{}, errRequestIDInvalid
-		}
-	}
-	end, err := tokDec.Token()
-	if err != nil || end != json.Delim('}') {
-		return custody.RequestID{}, errRequestIDInvalid
-	}
-	if _, err := tokDec.Token(); err != io.EOF {
-		return custody.RequestID{}, errRequestIDInvalid
-	}
-	if !hasReqID {
-		return custody.RequestID{}, errRequestIDInvalid
-	}
-
-	// Second pass: decode with DisallowUnknownFields.
 	dec := json.NewDecoder(bytes.NewReader(requestBytes))
 	dec.DisallowUnknownFields()
 	var env acceptedRequestEnvelope
@@ -221,6 +243,29 @@ func decodeRequestID(requestBytes []byte) (custody.RequestID, error) {
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return custody.RequestID{}, errRequestIDInvalid
+	}
+	return env.RequestID, nil
+}
+
+// decodeResponseRequestID extracts request_id from a hand-off response before
+// passing it to Handoff.Accept. It enforces the response size limit before
+// parsing and rejects unknown fields, duplicate top-level keys and trailing
+// data.
+func decodeResponseRequestID(responseBytes []byte) (custody.RequestID, error) {
+	if int64(len(responseBytes)) > maxResponseObjectBytes {
+		return custody.RequestID{}, errResponseIDTooLarge
+	}
+	if err := checkStrictTopLevelObject(responseBytes, "request_id", 7, errResponseIDInvalid); err != nil {
+		return custody.RequestID{}, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(responseBytes))
+	dec.DisallowUnknownFields()
+	var env responseRequestIDEnvelope
+	if err := dec.Decode(&env); err != nil {
+		return custody.RequestID{}, errResponseIDInvalid
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return custody.RequestID{}, errResponseIDInvalid
 	}
 	return env.RequestID, nil
 }

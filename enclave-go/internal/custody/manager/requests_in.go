@@ -107,10 +107,11 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 
 	s := &m.reqInState
 	objects, err := m.store.List(ctx, prefixRequests, s.cursor, requestPollListLimit)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
-		if ctx.Err() == nil {
-			m.counts.addOpError("list_requests")
-		}
+		m.counts.addOpError("list_requests")
 		return
 	}
 	if len(objects) == 0 {
@@ -140,12 +141,13 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 		}
 
 		requestBytes, readErr := m.store.Read(ctx, obj.Name, obj.Generation, maxRequestObjectBytes)
+		if ctx.Err() != nil {
+			return
+		}
 		examined++
 		stoppedIndex = i
 		if readErr != nil {
-			if ctx.Err() == nil {
-				m.counts.addOpError("read_request")
-			}
+			m.counts.addOpError("read_request")
 			continue
 		}
 		s.seen.add(key, m.now())
@@ -182,16 +184,22 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 			return
 		}
 		respName := prefixResponses + reqID.String() + "/" + m.identity.BootID().String() + ".json"
-		if _, createErr := m.store.Create(ctx, respName, responseBytes); createErr != nil {
+		_, createErr := m.store.Create(ctx, respName, responseBytes)
+		if ctx.Err() != nil {
+			return
+		}
+		if createErr != nil {
 			if errors.Is(createErr, ErrExists) {
 				continue
 			}
-			if ctx.Err() == nil {
-				m.counts.addOpError("create_response")
-			}
+			m.counts.addOpError("create_response")
 			continue
 		}
 		m.logf("custody.response_sent digest=%s zone=%s request_id=%s", to.ImageDigest, to.Zone, reqID.String())
+	}
+
+	if ctx.Err() != nil {
+		return
 	}
 
 	// Advance cursor past the last name examined (or end of full page),

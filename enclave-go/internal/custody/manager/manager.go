@@ -20,21 +20,51 @@ type ListPair struct {
 }
 
 // Options configures a Manager. Every field is required.
+//
+// Store, Mint, Tokens, Lists and FetchLists must return promptly when their
+// context ends. SelfClaims, Now, Rand and Logf have no context and must be
+// quick local calls that do not block on network I/O.
 type Options struct {
-	Store      Store
-	Mint       func(ctx context.Context, audience string, binding [32]byte) ([]byte, error)
+	// Store is the untrusted drop store. Every method must return promptly
+	// when its context ends.
+	Store Store
+	// Mint requests an attestation token for audience and binding. It must
+	// return promptly when ctx ends.
+	Mint func(ctx context.Context, audience string, binding [32]byte) ([]byte, error)
+	// SelfClaims extracts this instance's own digest, zone and instance id from
+	// a token it just minted. It must be a quick local call.
 	SelfClaims func(token []byte) (digest, zone, instanceID string, err error)
-	Tokens     custody.TokenVerifier
-	Lists      custody.ListVerifier
+	// Tokens verifies peer attestation tokens. VerifyToken must return promptly
+	// when its context ends.
+	Tokens custody.TokenVerifier
+	// Lists verifies custody list signatures. VerifyCustodyList must return
+	// promptly when its context ends.
+	Lists custody.ListVerifier
+	// FetchLists fetches signed custody list pairs. It must return promptly
+	// when ctx ends.
 	FetchLists func(ctx context.Context) ([]ListPair, error)
-	Now        func() time.Time
-	Rand       io.Reader
-	Logf       func(format string, args ...any)
+	// Now returns the current platform time. It must be a quick local call.
+	Now func() time.Time
+	// Rand supplies randomness (crypto/rand.Reader in production). Read must be
+	// a quick local call.
+	Rand io.Reader
+	// Logf records one structured custody log line. It must be a quick local
+	// call.
+	Logf func(format string, args ...any)
 }
 
 type publishedAnswer struct {
-	body []byte
+	body string
 }
+
+type startOutcome int
+
+const (
+	startDone startOutcome = iota
+	startCanceled
+	startRetry
+	startPanicked
+)
 
 // Manager drives the custody core with background goroutines, timers, the drop
 // storage protocol, token and list schedules, and the published /sealing-key
@@ -78,9 +108,17 @@ type Manager struct {
 	listFetchTimes []time.Time
 
 	// Names of this instance's own published request objects so requestsInLoop
-	// skips them without reading from the store.
+	// skips them without reading from the store. Bounded to maxOwnRequestNames
+	// and pruned by age (ownRequestMemory).
 	ownReqMu sync.RWMutex
 	ownReqs  map[string]time.Time
+
+	// Bounded retirement deletion queue and manager-wide 100/minute deletion
+	// rate limiter shared by cleanupLoop and stale create-lock deletion.
+	deleteMu       sync.Mutex
+	pendingDeletes []pendingDelete
+	deleteTimes    []time.Time
+	deleteWakeCh   chan struct{}
 
 	// Wake channels between loops (buffered cap 1, non-blocking sends).
 	docWakeCh      chan struct{}
@@ -131,6 +169,7 @@ func New(options Options) (*Manager, error) {
 		opts:           options,
 		store:          timeoutStore{inner: options.Store},
 		askPeersCh:     make(chan struct{}, 1),
+		deleteWakeCh:   make(chan struct{}, 1),
 		docWakeCh:      make(chan struct{}, 1),
 		listAcceptedCh: make(chan struct{}, 1),
 		ownReqs:        map[string]time.Time{},
@@ -139,13 +178,13 @@ func New(options Options) (*Manager, error) {
 	}, nil
 }
 
-// SealingKey returns the current /sealing-key JSON envelope bytes, or false
-// when no attested answer is ready. It is safe for the request path and
-// performs one atomic pointer load.
-func (m *Manager) SealingKey() ([]byte, bool) {
+// SealingKey returns the current /sealing-key JSON envelope, or false when no
+// attested answer is ready. It is safe for the request path and performs one
+// atomic pointer load with no lock and no copy.
+func (m *Manager) SealingKey() (string, bool) {
 	p := m.published.Load()
 	if p == nil {
-		return nil, false
+		return "", false
 	}
 	return p.body, true
 }
@@ -178,135 +217,56 @@ func (m *Manager) Keyring() *custody.Keyring {
 
 // Run initializes the instance identity, peer token, custody core and starts
 // all manager loops. It blocks until ctx ends and every goroutine it started
-// has returned.
+// has returned. No panic may escape Run, and the published answer is always
+// cleared before Run returns.
 func (m *Manager) Run(ctx context.Context) {
 	if !m.started.CompareAndSwap(false, true) {
 		return
 	}
+	defer m.published.Store(nil)
+	defer func() {
+		if recover() != nil {
+			m.published.Store(nil)
+			m.logf("custody.error op=run_panic")
+		}
+	}()
 	if ctx.Err() != nil {
 		return
 	}
 
-	m.now = custody.NonDecreasing(m.opts.Now)
-	m.rand = &lockedReader{inner: m.opts.Rand}
-	m.wrappedTokens = newSerializedTokens(m.opts.Tokens)
-	m.wrappedLists = newSerializedLists(m.opts.Lists)
-
-	// 1. Instance identity.
-	identity, err := custody.NewIdentity(m.rand)
-	if err != nil {
-		m.logf("custody.error op=new_identity")
-		return
-	}
-	m.identity = identity
-
-	// 2 & 3. Mint the first peer token and extract own claims; retry with
-	// Launcher backoff (5s doubling to 1m) until both succeed or ctx ends.
-	var (
-		peerToken []byte
-		mintStart time.Time
-		digest    string
-		zone      string
-		lists     *custody.ListState
-		backoff   time.Duration
-	)
+	var backoff time.Duration
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		mintStart = m.now()
-		mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
-		peerToken, err = m.opts.Mint(mintCtx, custody.AudiencePeer, identity.Binding())
-		cancel()
-		if ctx.Err() != nil {
+		outcome := m.runStartAttempt(ctx)
+		switch outcome {
+		case startDone:
+			goto started
+		case startCanceled:
 			return
-		}
-		if err != nil {
-			m.logf("custody.error op=mint_peer")
+		case startPanicked:
+			m.published.Store(nil)
+			m.logf("custody.error op=start_panic")
 			backoff = nextBackoff(backoff)
 			if !waitTimer(ctx, backoff) {
 				return
 			}
-			continue
-		}
-
-		digest, zone, _, err = m.opts.SelfClaims(peerToken)
-		if err != nil {
-			m.logf("custody.error op=self_claims")
+		case startRetry:
 			backoff = nextBackoff(backoff)
 			if !waitTimer(ctx, backoff) {
 				return
 			}
-			continue
 		}
-
-		// 4 & 5a. Construct ListState with the single non-decreasing clock.
-		lists, err = custody.NewListState(digest, m.wrappedLists, m.now)
-		if err != nil {
-			m.logf("custody.error op=new_list_state")
-			backoff = nextBackoff(backoff)
-			if !waitTimer(ctx, backoff) {
-				return
-			}
-			continue
-		}
-		break
 	}
 
-	// 5b. Construct Keyring and Handoff using the same clock and list state.
-	keyring, err := custody.NewKeyring(custody.KeyringOptions{
-		Now:        m.now,
-		Rand:       m.rand,
-		SelfDigest: digest,
-		SelfZone:   zone,
-		Lists:      lists,
-	})
-	if err != nil {
-		m.logf("custody.error op=new_keyring")
-		return
-	}
-
-	m.selfDigest = digest
-	m.selfZone = zone
-	m.lists = lists
-	m.setPeerToken(peerToken)
-	m.tokensState.peerNextDue = mintStart.Add(peerTokenRefreshInterval)
-
-	handoff, err := custody.NewHandoff(custody.HandoffOptions{
-		Identity:    identity,
-		Keyring:     keyring,
-		Lists:       lists,
-		Tokens:      m.wrappedTokens,
-		Now:         m.now,
-		Rand:        m.rand,
-		RefreshList: m.refreshListOnDemand,
-	})
-	if err != nil {
-		m.logf("custody.error op=new_handoff")
-		return
-	}
-	m.handoff = handoff
-
-	// Apply any draining state set before startup and publish the keyring.
-	m.drainMu.Lock()
-	keyring.SetDraining(m.draining)
-	m.keyringRef = keyring
-	m.keyring.Store(keyring)
-	m.drainMu.Unlock()
-
-	// 6. Verify own peer token once to warm the issuer key cache.
-	if _, err := m.wrappedTokens.VerifyToken(ctx, peerToken, custody.AudiencePeer); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		m.logf("custody.error op=verify_self_token")
-	}
+started:
 	if ctx.Err() != nil {
 		return
 	}
 
 	// 7. Log startup and launch all loops.
-	m.logf("custody.started boot_id=%s digest=%s zone=%s", identity.BootID().String(), digest, zone)
+	m.logf("custody.started boot_id=%s digest=%s zone=%s", m.identity.BootID().String(), m.selfDigest, m.selfZone)
 
 	loops := []struct {
 		name string
@@ -324,6 +284,121 @@ func (m *Manager) Run(ctx context.Context) {
 		go m.runLoop(ctx, loop.name, loop.fn)
 	}
 	m.wg.Wait()
+}
+
+// runStartAttempt executes steps 1-6 of startup under panic recovery. Nothing
+// is published to m.keyring until warm-up verification completes so that
+// restarting from step 1 on a failure or panic loses nothing.
+func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
+	defer func() {
+		if recover() != nil {
+			outcome = startPanicked
+		}
+	}()
+
+	now := custody.NonDecreasing(m.opts.Now)
+	randReader := &lockedReader{inner: m.opts.Rand}
+	wrappedTokens := newSerializedTokens(m.opts.Tokens)
+	wrappedLists := newSerializedLists(m.opts.Lists)
+
+	// 1. Instance identity.
+	identity, err := custody.NewIdentity(randReader)
+	if err != nil {
+		m.logf("custody.error op=new_identity")
+		return startRetry
+	}
+	if ctx.Err() != nil {
+		return startCanceled
+	}
+
+	// 2. Mint the first peer token.
+	mintStart := now()
+	mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
+	peerToken, err := m.opts.Mint(mintCtx, custody.AudiencePeer, identity.Binding())
+	cancel()
+	if ctx.Err() != nil {
+		return startCanceled
+	}
+	if err != nil {
+		m.logf("custody.error op=mint_peer")
+		return startRetry
+	}
+
+	// 3. Extract own image digest and zone.
+	digest, zone, _, err := m.opts.SelfClaims(peerToken)
+	if ctx.Err() != nil {
+		return startCanceled
+	}
+	if err != nil {
+		m.logf("custody.error op=self_claims")
+		return startRetry
+	}
+
+	// 4 & 5. Construct ListState, Keyring and Handoff with one non-decreasing clock.
+	lists, err := custody.NewListState(digest, wrappedLists, now)
+	if err != nil {
+		m.logf("custody.error op=new_list_state")
+		return startRetry
+	}
+
+	keyring, err := custody.NewKeyring(custody.KeyringOptions{
+		Now:        now,
+		Rand:       randReader,
+		SelfDigest: digest,
+		SelfZone:   zone,
+		Lists:      lists,
+	})
+	if err != nil {
+		m.logf("custody.error op=new_keyring")
+		return startRetry
+	}
+
+	handoff, err := custody.NewHandoff(custody.HandoffOptions{
+		Identity:    identity,
+		Keyring:     keyring,
+		Lists:       lists,
+		Tokens:      wrappedTokens,
+		Now:         now,
+		Rand:        randReader,
+		RefreshList: m.refreshListOnDemand,
+	})
+	if err != nil {
+		m.logf("custody.error op=new_handoff")
+		return startRetry
+	}
+
+	// 6. Verify own peer token once to warm the issuer key cache before
+	// publishing the keyring or launching loops.
+	if _, err := wrappedTokens.VerifyToken(ctx, peerToken, custody.AudiencePeer); err != nil {
+		if ctx.Err() != nil {
+			return startCanceled
+		}
+		m.logf("custody.error op=verify_self_token")
+	}
+	if ctx.Err() != nil {
+		return startCanceled
+	}
+
+	m.now = now
+	m.rand = randReader
+	m.wrappedTokens = wrappedTokens
+	m.wrappedLists = wrappedLists
+	m.identity = identity
+	m.selfDigest = digest
+	m.selfZone = zone
+	m.lists = lists
+	m.handoff = handoff
+	m.setPeerToken(peerToken)
+	m.tokensState.peerNextDue = mintStart.Add(peerTokenRefreshInterval)
+
+	// Apply any draining state set before startup and publish the keyring.
+	m.drainMu.Lock()
+	keyring.SetDraining(m.draining)
+	m.keyringRef = keyring
+	m.keyring.Store(keyring)
+	m.drainMu.Unlock()
+
+	return startDone
 }
 
 func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Context)) {
@@ -349,6 +424,9 @@ func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Cont
 }
 
 func (m *Manager) logf(format string, args ...any) {
+	defer func() {
+		_ = recover()
+	}()
 	m.opts.Logf(format, args...)
 }
 
@@ -380,9 +458,44 @@ func (m *Manager) wakeListAccepted() {
 	}
 }
 
+func (m *Manager) pruneOwnRequestsLocked(olderThan time.Time) {
+	for name, at := range m.ownReqs {
+		if !at.After(olderThan) {
+			delete(m.ownReqs, name)
+		}
+	}
+}
+
+func (m *Manager) evictOldestOwnRequestLocked() {
+	var oldestName string
+	var oldestAt time.Time
+	first := true
+	for name, at := range m.ownReqs {
+		if first || at.Before(oldestAt) || (at.Equal(oldestAt) && name < oldestName) {
+			oldestName, oldestAt, first = name, at, false
+		}
+	}
+	if !first {
+		delete(m.ownReqs, oldestName)
+	}
+}
+
 func (m *Manager) recordOwnRequest(name string, at time.Time) {
+	cutoff := at.Add(-ownRequestMemory)
 	m.ownReqMu.Lock()
+	m.pruneOwnRequestsLocked(cutoff)
+	if _, exists := m.ownReqs[name]; !exists {
+		for len(m.ownReqs) >= maxOwnRequestNames {
+			m.evictOldestOwnRequestLocked()
+		}
+	}
 	m.ownReqs[name] = at
+	m.ownReqMu.Unlock()
+}
+
+func (m *Manager) removeOwnRequest(name string) {
+	m.ownReqMu.Lock()
+	delete(m.ownReqs, name)
 	m.ownReqMu.Unlock()
 }
 
@@ -395,10 +508,9 @@ func (m *Manager) isOwnRequest(name string) bool {
 
 func (m *Manager) pruneOwnRequests(olderThan time.Time) {
 	m.ownReqMu.Lock()
-	for name, at := range m.ownReqs {
-		if at.Before(olderThan) {
-			delete(m.ownReqs, name)
-		}
+	m.pruneOwnRequestsLocked(olderThan)
+	for len(m.ownReqs) > maxOwnRequestNames {
+		m.evictOldestOwnRequestLocked()
 	}
 	m.ownReqMu.Unlock()
 }
