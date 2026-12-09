@@ -1479,9 +1479,7 @@ func TestAuctionInstantFallbackToOrdinaryHandling(t *testing.T) {
 		wantResults    int
 	}{
 		{"new_spot", "new", "", "spot", StatusCompleted, 1, 2, 2},
-		{"new_cancel", "new", "", "cancel", StatusExpired, 0, 1, 1},
 		{"pending_new_then_new_spot", "pending_new", "new", "spot", StatusCompleted, 1, 2, 2},
-		{"pending_new_then_partially_filled_cancel", "pending_new", "partially_filled", "cancel", StatusExpired, 0, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1802,6 +1800,79 @@ func TestAuctionInstantFallbackToOrdinaryHandling(t *testing.T) {
 			t.Fatalf("GET after stripped completion = (%#v, %#v), want completed 60s", got, getErr)
 		}
 	})
+
+	// A new Instant batch may not choose on_deadline "cancel" (parseCreate
+	// refuses it), but an earlier image accepted the pair. Such a job, stored
+	// by that image and taken over by this one, still decodes and ends at its
+	// deadline the way it was asked to: nothing runs at spot.
+	t.Run("instant_cancel_job_stored_by_an_earlier_image_ends_without_spot", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		startParkedAuctionWorker(t, h)
+		var orderStatus atomic.Value
+		orderStatus.Store("new")
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "new",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 10000,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         orderStatus.Load().(string),
+				Quantity:       1,
+				FilledQuantity: 0,
+				OpenQuantity:   1,
+			}, nil
+		}
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+		h.service.waitAuctionWorkerIdle()
+
+		storedObj, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(storedObj.Data, &rawMap); err != nil {
+			t.Fatal(err)
+		}
+		pool, ok := rawMap["pool"].(map[string]any)
+		if !ok || rawMap["instant"] != true || rawMap["on_deadline"] != "spot" || pool["on_deadline"] != "spot" {
+			t.Fatalf("stored instant job = %s", storedObj.Data)
+		}
+		rawMap["on_deadline"] = "cancel"
+		pool["on_deadline"] = "cancel"
+		earlier, err := json.Marshal(rawMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decoded, err := decodeAuctionJob(earlier); err != nil || !decoded.Instant || decoded.OnDeadline != "cancel" {
+			t.Fatalf("decodeAuctionJob(instant with cancel) = (%#v, %v)", decoded, err)
+		}
+		if _, err := h.store.inner.Put(t.Context(), auctionActiveJobName(created.ID), earlier, PutCondition{Generation: storedObj.Generation}); err != nil {
+			t.Fatal(err)
+		}
+
+		orderStatus.Store("expired")
+		h.clock.Advance(61 * time.Second)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+
+		if len(h.ordExec.calls) != 0 || len(h.grantExec.calls) != 0 {
+			t.Fatalf("instant job with cancel ran spot=%d grant=%d, want 0/0", len(h.ordExec.calls), len(h.grantExec.calls))
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusExpired ||
+			got.RequestCounts != (RequestCounts{Total: 1, Completed: 0, Failed: 0}) || len(got.Results) != 0 {
+			t.Fatalf("GET after the deadline = (%#v, %#v), want expired with nothing run", got, getErr)
+		}
+	})
 }
 
 // A stored object that does not decode as a job is left as it is, with one
@@ -1991,6 +2062,55 @@ func TestAuctionInstantFallbackAfterClaimLoopOrderOpen(t *testing.T) {
 		got.CompletionWindow != "instant" || got.Pool == nil || got.Pool.FinishWithin != "instant" {
 		t.Fatalf("final GET = (%#v, %#v), want completed 3/3 instant", got, getErr)
 	}
+}
+
+// takeOverInstantCancelJobFromAnEarlierImage stands in for an Instant job with
+// on_deadline "cancel" that an earlier image stored (parseCreate now refuses
+// the pair) and that this image takes over before any deadline pass ran. It
+// creates the batch with "spot" while h's worker is not running, so Create
+// starts no pass, and rewrites both stored on_deadline fields to "cancel".
+// Then it starts the worker parked: the worker's first scan takes the job
+// over, since an Instant job that has not fallen back is due at once (the
+// scan run after it is a backstop and finds nothing left to start). It
+// returns once the worker is idle. h's register and status answers must be
+// set before the call.
+func takeOverInstantCancelJobFromAnEarlierImage(t *testing.T, h *workerHarness, count int) *Batch {
+	t.Helper()
+	created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", count))
+	storedObj, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := decodeAuctionJob(storedObj.Data)
+	if err != nil || !stored.Instant || stored.InstantFallback || !auctionStateIsRegistered(stored.State) ||
+		len(h.grants.claimReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+		t.Fatalf("job before the takeover = (%#v, %v), claims=%d grant=%d spot=%d; want a registered Instant job no pass has touched",
+			stored, err, len(h.grants.claimReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(storedObj.Data, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	pool, ok := rawMap["pool"].(map[string]any)
+	if !ok || rawMap["on_deadline"] != "spot" || pool["on_deadline"] != "spot" {
+		t.Fatalf("stored instant job = %s", storedObj.Data)
+	}
+	rawMap["on_deadline"] = "cancel"
+	pool["on_deadline"] = "cancel"
+	earlier, err := json.Marshal(rawMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded, err := decodeAuctionJob(earlier); err != nil || !decoded.Instant || decoded.OnDeadline != "cancel" {
+		t.Fatalf("decodeAuctionJob(instant with cancel) = (%#v, %v)", decoded, err)
+	}
+	if _, err := h.store.inner.Put(t.Context(), auctionActiveJobName(created.ID), earlier, PutCondition{Generation: storedObj.Generation}); err != nil {
+		t.Fatal(err)
+	}
+	startParkedAuctionWorker(t, h)
+	h.service.runAuctionScan(t.Context())
+	h.service.waitAuctionWorkerIdle()
+	return created
 }
 
 func TestAuctionInstantExpiredMatchedDeadlinePass(t *testing.T) {
@@ -2195,8 +2315,10 @@ func TestAuctionInstantExpiredMatchedDeadlinePass(t *testing.T) {
 		}
 	})
 
-	// (c) Same provider failure with on_deadline "cancel": undelivered items are
-	// not run at spot and the batch ends expired with only delivered results.
+	// (c) Same provider failure in a job an earlier image stored with
+	// on_deadline "cancel" (a new Instant batch cannot choose it): undelivered
+	// items are not run at spot and the batch ends expired with only delivered
+	// results.
 	for _, tc := range []struct {
 		name          string
 		deliverItem0  bool
@@ -2212,7 +2334,6 @@ func TestAuctionInstantExpiredMatchedDeadlinePass(t *testing.T) {
 			h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
 				opts.Concurrency = 1
 			})
-			startParkedAuctionWorker(t, h)
 
 			var mu sync.Mutex
 			filled := 0
@@ -2277,8 +2398,7 @@ func TestAuctionInstantExpiredMatchedDeadlinePass(t *testing.T) {
 				}, nil
 			}
 
-			created := h.createPoolBatch(t, instantPoolCreateBody("cancel", "", 3))
-			h.service.waitAuctionWorkerIdle()
+			created := takeOverInstantCancelJobFromAnEarlierImage(t, h, 3)
 
 			if len(h.ordExec.calls) != 0 {
 				t.Fatalf("spot calls = %d, want 0 for on_deadline=cancel", len(h.ordExec.calls))
@@ -2312,12 +2432,15 @@ func TestAuctionInstantExpiredMatchedDeadlinePass(t *testing.T) {
 		wantUsageNil  bool
 	}{
 		{"paused_or_unmatched_spot", "spot", StatusCompleted, 2, 2, false},
+		// Stored by an earlier image: a new Instant batch cannot choose "cancel".
 		{"paused_or_unmatched_cancel", "cancel", StatusExpired, 0, 0, true},
 	} {
 		t.Run("d_"+tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newWorkerHarness(t)
-			startParkedAuctionWorker(t, h)
+			if tc.onDeadline == auctionOnDeadlineSpot {
+				startParkedAuctionWorker(t, h)
+			}
 
 			h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
 				return &trustedrouter.AuctionOrderRegisterResult{
@@ -2340,8 +2463,13 @@ func TestAuctionInstantExpiredMatchedDeadlinePass(t *testing.T) {
 				}, nil
 			}
 
-			created := h.createPoolBatch(t, instantPoolCreateBody(tc.onDeadline, "", 2))
-			h.service.waitAuctionWorkerIdle()
+			var created *Batch
+			if tc.onDeadline == auctionOnDeadlineSpot {
+				created = h.createPoolBatch(t, instantPoolCreateBody(tc.onDeadline, "", 2))
+				h.service.waitAuctionWorkerIdle()
+			} else {
+				created = takeOverInstantCancelJobFromAnEarlierImage(t, h, 2)
+			}
 
 			if len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != tc.wantSpotCalls {
 				t.Fatalf("grantExec=%d spot=%d, want 0/%d", len(h.grantExec.calls), len(h.ordExec.calls), tc.wantSpotCalls)
