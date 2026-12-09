@@ -1380,10 +1380,17 @@ part of an answer is sent; before a job is claimed; before any object of
 the job is written, the writes of recovery and of finishing included;
 before a data key is unwrapped or taken from the cache and before a MAC is
 made or checked; and before each request for the job is sent to a provider
-or to the control plane. Work that was prepared before a pause asks again
-when it goes on. Without a permission the instance behaves as one without
-the epoch. It goes on trying to write the mark, and one acknowledged write
-gives it a permission again.
+or to the control plane, each attempt of a retry and each other endpoint
+tried included. Work that was prepared before a pause asks again when it
+goes on. One kind of request is outside this rule and outside the marker's:
+a settlement or refund of a request that has already run is completed from
+its retry queue, after a restart too, whatever has happened to the job
+since. It finishes the accounting of work that was done; it uses no key
+and writes nothing of the job.
+
+Without a permission the instance behaves as one without the epoch. It
+goes on trying to write the mark, and one acknowledged write gives it a
+permission again.
 
 One thing cannot be taken back: a request that has already gone to a
 provider runs on there. If the permission is gone when its answer comes,
@@ -1504,24 +1511,34 @@ job is given up for good, whatever happens afterwards:
   hash is the marker's, and `404` to anyone else, before it looks at any
   record. Nothing from the record is returned, because nothing in it can
   be checked any more;
-- no instance works on the job. A worker looks for the job's marker each
-  time it claims a format 3 job, then with every renewal of its lease on
-  it (every 40 seconds today), and again before it sends anything out
-  after a pause. A look that fails stops the job from sending anything
-  until one succeeds. So work stops within about a minute of the marker,
-  whatever else the instance is doing;
+- no instance works on the job. A job that is being worked on is **clear**
+  for 90 seconds from the moment the instance began a look that found no
+  marker, on the clock that keeps running while the instance is
+  suspended. A worker looks when it claims a format 3 job and then with
+  every renewal of its lease on it (every 40 seconds today), which
+  normally keeps the job clear. Every act that sends something out for
+  the job asks whether it is clear at that moment, the same acts and in
+  the same places as for the permission: each item, each request to a
+  provider or the control plane, retries inside helpers, the renewal of a
+  Pool grant, each write. A job that is not clear sends nothing, also
+  while a new look is still on its way. So no new send for the job starts
+  later than 90 seconds after the last look that began before the marker
+  was written, whatever else the instance is doing. What a provider has
+  already accepted runs on there;
 - a read looks for the marker before it starts, with a look that is at
-  most five minutes old. A read that is already sending answers when the
-  marker appears goes on to its end: the answers are real, and the next
-  read is refused;
+  most five minutes old. So reads can still start for up to five minutes
+  after a marker is written, and a read that has started runs to its end:
+  the answers are real. From the first look that sees the marker, reads
+  are refused;
 - the records and artifacts are left where they are, for the bucket's
   deletion age.
 
 That includes a holder that comes back. If an instance that holds the
 epoch returns after the judgement began and before the marker, it can
-claim the job and work on it for about a minute; the marker still wins,
-and that work, and what it charged, is wasted. A finished record that
-lands after the marker changes nothing either.
+claim the job and start sends for it for up to 90 seconds after the
+marker; the marker still wins, and that work, and what it charged, is
+wasted. A finished record that lands after the marker changes nothing
+either.
 
 The steps, each of which any instance can take or repeat. An instance
 that takes a marker up takes the batch id from the marker's name, which
@@ -1756,8 +1773,8 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | One judgement | 20 pages of 1000 marks, 2 minutes |
 | Judgements | kept 5 minutes, 1024 remembered, 16 new ones per run of the task that looks for jobs |
 | Looking for jobs, taking up markers | each run at most 4 minutes, in name order from where the last one stopped; 10,000 records and 10,000 closed markers remembered |
-| A running job looks for its marker | at each claim, each lease renewal, and before sending after a pause |
-| A read looks for the marker | a look at most 5 minutes old, before it starts |
+| A running job is clear to send | for 90 seconds from the start of a look that found no marker; looks at each claim and each lease renewal |
+| A read looks for the marker | a look at most 5 minutes old, before it starts; reads can start for up to 5 minutes after a marker |
 | Releases for one marker | tried for 24 hours |
 
 | Case | Answer |
@@ -1766,7 +1783,7 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | Create in `held`, `model` or `endpoint` too long | `400` |
 | Create, the record's write cannot be confirmed | `503` with the batch id in the message |
 | Read or worker, the instance may not use the epoch now, epoch not judged lost | `503 sealing_key_unavailable`, `Retry-After: 30`; the worker passes over |
-| Read, the job has a marker | `410 sealing_key_lost` to the owner the marker names, `404` to others |
+| Read, the instance has seen the job's marker (a look at most 5 minutes old) | `410 sealing_key_lost` to the owner the marker names, `404` to others |
 | Read, a schema this image does not know | `503 batch_format_newer`, `Retry-After: 30` |
 | Read, one of the first four checks fails, or the job's marker does not parse | `500 batch_state_invalid` |
 | Read, caller is not the owner | `404`, as for an unknown batch |
@@ -1864,11 +1881,15 @@ Nothing is added to `internal/custody`.
   instances at once, end with the same stored state; nothing is deleted; a
   read answers `410` from the marker before any record is looked at; a
   holder that returns after the marker does not work on the job, and one
-  that returned just before stops at its next lease renewal, also while
-  the task that takes up markers is far behind; a job whose look for its
-  marker fails sends nothing; a read that had started goes on; a finished
-  record landing after the marker changes nothing; a marker that does not
-  parse releases nothing; a forged record under one
+  that returned just before starts no send later than 90 seconds after
+  its last look that found nothing, also when the next look or the lease
+  renewal is slow and while the task that takes up markers is far behind;
+  a job whose look for its marker fails, or has not come back, sends
+  nothing once it is no longer clear; a settlement already queued for a
+  request that ran is still sent; reads start for at most five minutes
+  after a marker and one that had started goes on; a finished record
+  landing after the marker changes nothing; a marker that does not parse
+  releases nothing; a forged record under one
   job's name cannot cancel another job's order or touch another job's
   provider files; nothing is opened (the test's keyring holds no epoch at
   all) and the control plane is asked for nothing but the cancel.
