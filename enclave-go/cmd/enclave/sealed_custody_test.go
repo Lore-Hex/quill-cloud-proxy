@@ -144,6 +144,10 @@ func TestSealedCustodyOffIsOff(t *testing.T) {
 		t.Skipf("sealedCustodyMode = %q: the off state is tested in a build of this tree whose switch reads \"off\" (TestSealedCustodyOffBuild)", sealedCustodyMode)
 	}
 
+	// TestSealedCustodyOffBuild reads this line: the off state is served
+	// under the race detector exactly when that test is run under it.
+	t.Log(sealedCustodyRaceLine(sealedCustodyRaceBuild))
+
 	prevMgr := sealedCustodyManager
 	sealedCustodyManager = nil
 	t.Cleanup(func() { sealedCustodyManager = prevMgr })

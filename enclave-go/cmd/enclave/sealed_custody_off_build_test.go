@@ -63,7 +63,10 @@ func sealedCustodyOffOverlay(t *testing.T) string {
 // literal reads "off". It builds that gateway twice for the CI build tag set
 // this test binary was compiled with (never executing either) and inspects
 // both binaries with `go tool nm`; and it runs TestSealedCustodyOffIsOff built
-// the same way, where that test has the "off" switch it is about.
+// the same way, where that test has the "off" switch it is about. When this
+// test binary was built with the race detector, so is that one: the off
+// state's requests are served under the detector exactly when this package's
+// tests are.
 func TestSealedCustodyOffBuild(t *testing.T) {
 	if sealedCustodyMode != "dark" {
 		t.Fatalf("sealedCustodyMode = %q, want \"dark\": with the switch at \"off\" this tree is checked as it is, not with a file replaced", sealedCustodyMode)
@@ -88,7 +91,11 @@ func TestSealedCustodyOffBuild(t *testing.T) {
 
 	t.Run("the route is an unknown route", func(t *testing.T) {
 		const name = "TestSealedCustodyOffIsOff"
-		args := []string{"test", "-overlay", overlay, "-vet=off", "-count=1", "-tags", tagSet, "-run", "^" + name + "$", "-v", "./cmd/enclave"}
+		args := []string{"test", "-overlay", overlay, "-vet=off", "-count=1", "-tags", tagSet, "-run", "^" + name + "$", "-v"}
+		if sealedCustodyRaceBuild {
+			args = append(args, "-race")
+		}
+		args = append(args, "./cmd/enclave")
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, goBin, args...) // #nosec G204 -- test invokes the local go toolchain on its own module with a pinned tag set
@@ -103,10 +110,13 @@ func TestSealedCustodyOffBuild(t *testing.T) {
 		// The run has to have run the test, with every one of its subtests,
 		// and none of it may have been skipped: a test that skipped would
 		// have passed too.
-		passed, subtestsPassed := 0, 0
+		passed, subtestsPassed, sameDetector := 0, 0, 0
+		detector := sealedCustodyRaceLine(sealedCustodyRaceBuild)
 		for _, line := range strings.Split(string(out), "\n") {
 			line = strings.TrimSpace(line)
 			switch {
+			case strings.HasSuffix(line, ": "+detector):
+				sameDetector++
 			case strings.HasPrefix(line, "--- PASS: "+name+" ("):
 				passed++
 			case strings.HasPrefix(line, "--- PASS: "+name+"/"):
@@ -119,5 +129,20 @@ func TestSealedCustodyOffBuild(t *testing.T) {
 			t.Fatalf("with the switch at \"off\" %s passed %d time(s) with %d subtest(s), want 1 with %d\nlast output lines:\n%s",
 				name, passed, subtestsPassed, sealedCustodyOffIsOffSubtests, lastOutputLines(string(out), 60))
 		}
+		// The off test says how it was built, and that has to be how this
+		// test was built.
+		if sameDetector != 1 {
+			t.Fatalf("with the switch at \"off\" %s did not say %q exactly once (%d times)\nlast output lines:\n%s",
+				name, detector, sameDetector, lastOutputLines(string(out), 60))
+		}
 	})
+}
+
+// sealedCustodyRaceLine is the line in which TestSealedCustodyOffIsOff says
+// whether it runs under the race detector.
+func sealedCustodyRaceLine(race bool) string {
+	if race {
+		return "the off test runs with the race detector"
+	}
+	return "the off test runs without the race detector"
 }
