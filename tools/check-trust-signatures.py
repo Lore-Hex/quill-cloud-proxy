@@ -31,12 +31,6 @@ tools/wait-stage-d-policy.sh, and deploy-enclave-gcp.yml before it builds the
 transitional Stage D set, run this on the Stage D policy and bundle they fetch
 from the trust page, laid out at the path the page serves them from.
 
-The custody list (gcp/custody-accepted.json, the images that may be handed a
-sealing key) is the GCP signer's too and is held to the Stage D policy's rules:
-a protobuf bundle, never a legacy one. tools/custody-list-step.sh runs this on
-the list and bundle main holds before it builds on that list, and
-tools/wait-stage-d-policy.sh on the pair the trust page serves.
-
 Run: python3 tools/check-trust-signatures.py [trust-page]
 """
 
@@ -59,7 +53,7 @@ IDENTITY = (
 # The documents each plane's signer signs, as paths under trust-page/, in the
 # signers' own bash glob syntax. The AWS and Azure signers also copy each
 # trust/ bundle beside the root copy of its document; the GCP signer copies the
-# Stage D policy's bundle, and the custody list's, to trust/gcp/.
+# Stage D policy's bundle to trust/gcp/.
 SIGNED_BY = {
     "gcp": (
         "trust/gcp-release.json",
@@ -69,8 +63,6 @@ SIGNED_BY = {
         "trust/accepted-image-references-gcp.txt",
         "gcp/stage-d-accepted.json",
         "trust/gcp/stage-d-accepted.json",
-        "gcp/custody-accepted.json",
-        "trust/gcp/custody-accepted.json",
         "gcp-release.json",
         "image-digest-gcp.txt",
         "image-reference-gcp.txt",
@@ -97,16 +89,10 @@ SIGNED_BY = {
     ),
 }
 # The documents whose signer writes a protobuf bundle (--new-bundle-format): the
-# GCP signer's Stage D policy and custody list, and their copies. Every other
-# bundle is a legacy bundle. The path decides the format, so a bundle cannot
-# choose how it is verified: a legacy bundle beside the custody list is refused
-# before cosign sees it.
-PROTOBUF = (
-    "gcp/stage-d-accepted.json",
-    "trust/gcp/stage-d-accepted.json",
-    "gcp/custody-accepted.json",
-    "trust/gcp/custody-accepted.json",
-)
+# GCP signer's Stage D policy and its copy. Every other bundle is a legacy
+# bundle. The path decides the format, so a bundle cannot choose how it is
+# verified.
+PROTOBUF = ("gcp/stage-d-accepted.json", "trust/gcp/stage-d-accepted.json")
 EIF_PATH = re.compile(r"(?:trust/)?eif/[0-9a-f]{40}/[0-9a-f]{64}/manifest\.json\Z")
 AZURE_BUILD_PATH = re.compile(r"trust/azure-builds/[0-9a-f]{64}\.json\Z")
 AZURE_BUILD_IDENTITY = (

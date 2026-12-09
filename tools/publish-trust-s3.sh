@@ -17,6 +17,9 @@ do
 done
 python3 "$(dirname "$0")/check-trust-copies.py" "${source_dir}"
 python3 "$(dirname "$0")/check-trust-signatures.py" "${source_dir}"
+# The custody list is an optional surface; staging can neither fail this
+# script nor hold it past its limit, and the checks above never see custody files.
+timeout 75 bash "$(dirname "$0")/custody-list-step.sh" stage "${source_dir}" https://trust.quill.lorehex.co || true
 
 # Let the AWS CLI infer each MIME type. The legacy deploy forced every object
 # to text/html, including JSON and measurement files. --delete makes the mirror

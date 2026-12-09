@@ -81,8 +81,6 @@ NOT_CERTIFICATES = {
 }
 RETRACTION = "trust/retractions/2026-08-15-aws-pcr0.json"
 STAGE_D = ("gcp/stage-d-accepted.json", "trust/gcp/stage-d-accepted.json")
-# The custody list: the GCP signer's too, and a protobuf bundle like the policy's.
-CUSTODY = ("gcp/custody-accepted.json", "trust/gcp/custody-accepted.json")
 
 FAKE_COSIGN = r"""#!/usr/bin/env python3
 import hashlib, json, os, sys
@@ -119,7 +117,7 @@ def sign(document: Path, plane: str, key: str = CERTIFICATE) -> None:
     }
     if plane == "azure-build":
         bundle["fake_identity"] = AZURE_BUILDER
-    if document.name in ("stage-d-accepted.json", "custody-accepted.json") or plane == "azure-build":
+    if document.name == "stage-d-accepted.json" or plane == "azure-build":
         bundle["mediaType"] = "application/vnd.dev.sigstore.bundle.v0.3+json"
         if key == CERTIFICATE:
             bundle["verificationMaterial"] = {"certificate": {"rawBytes": CERTIFICATE_DER}}
@@ -226,7 +224,7 @@ class CheckTrustSignatures(unittest.TestCase):
         expected = {
             (RETRACTION if "*" in pattern else pattern): (
                 IDENTITY.format(plane=plane),
-                (RETRACTION if "*" in pattern else pattern) in STAGE_D + CUSTODY,
+                (RETRACTION if "*" in pattern else pattern) in STAGE_D,
             )
             for plane, patterns in check.SIGNED_BY.items()
             for pattern in patterns
@@ -361,28 +359,6 @@ class CheckTrustSignatures(unittest.TestCase):
         self.assertIn("azure-release.json is not signed by", result.stderr)
         self.assertIn("publish-trust-azure.yml", result.stderr)
 
-    def test_the_custody_list_is_the_gcp_signers_alone(self) -> None:
-        # Each of these is a well-formed protobuf bundle for the current bytes;
-        # only the workflow that signed it is wrong.
-        for document in CUSTODY:
-            self.assertEqual(check.plane_of(document), "gcp")
-            self.assertTrue(check.protobuf_bundle(document))
-            for plane in ("aws", "azure", "aws-eif", "azure-build"):
-                with self.subTest(document=document, signed_by=plane):
-                    sign(self.site / document, plane)
-
-                    result = self.check()
-
-                    self.assertEqual(result.returncode, 1)
-                    self.assertIn(f"{document} is not signed by", result.stderr)
-                    self.assertIn("publish-trust-gcp.yml@refs/heads/main", result.stderr)
-                    self.assertEqual(self.verifications()[document], (IDENTITY.format(plane="gcp"), True))
-                    sign(self.site / document, "gcp")
-                    self.assertEqual(self.check().returncode, 0)
-        # The list at any other path is nobody's.
-        for elsewhere in ("custody-accepted.json", "trust/custody-accepted.json", "aws/custody-accepted.json"):
-            self.assertIsNone(check.plane_of(elsewhere))
-
     def test_a_bundle_beside_a_document_no_signer_signs_is_refused(self) -> None:
         extra = self.site / "trust/extra.txt"
         extra.write_text("extra\n")
@@ -403,7 +379,7 @@ class CheckTrustSignatures(unittest.TestCase):
 
     def test_a_signed_document_without_its_bundle_is_refused(self) -> None:
         # Nothing would be verified for it, so it must not pass either.
-        for document in ("trust/pcr0-aws.txt", "gcp/stage-d-accepted.json", *CUSTODY, RETRACTION):
+        for document in ("trust/pcr0-aws.txt", "gcp/stage-d-accepted.json", RETRACTION):
             with self.subTest(document=document):
                 path = self.site / document
                 path.with_name(path.name + ".bundle").unlink()
@@ -427,8 +403,7 @@ class CheckTrustSignatures(unittest.TestCase):
         # cosign up to 2.6.4 accepted a legacy bundle holding a public key without
         # checking the identity (GHSA-fx35-mq7g-6g98); the fake cosign would
         # accept each of these too.
-        cases = [("gcp/stage-d-accepted.json", "a public key", PUBLIC_KEY),
-                 ("gcp/custody-accepted.json", "a public key", PUBLIC_KEY)] + [
+        cases = [("gcp/stage-d-accepted.json", "a public key", PUBLIC_KEY)] + [
             ("trust/pcr0-aws.txt", form, key) for form, key in NOT_CERTIFICATES.items()
         ]
         for document, form, key in cases:
@@ -455,8 +430,6 @@ class CheckTrustSignatures(unittest.TestCase):
         for document, form, fields in (
             ("gcp/stage-d-accepted.json", "protobuf", {"cert": CERTIFICATE}),
             ("trust/gcp/stage-d-accepted.json", "protobuf", {"cert": CERTIFICATE}),
-            ("gcp/custody-accepted.json", "protobuf", {"cert": CERTIFICATE}),
-            ("trust/gcp/custody-accepted.json", "protobuf", {"cert": CERTIFICATE}),
             ("trust/pcr0-aws.txt", "legacy", protobuf),
         ):
             with self.subTest(document=document):

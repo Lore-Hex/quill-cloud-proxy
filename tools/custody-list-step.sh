@@ -1,72 +1,60 @@
 #!/usr/bin/env bash
-# The custody list steps of the release pipeline.
+# Custody list workflow and publisher steps for the GCP plane.
 #
-# The custody list (trust-page/gcp/custody-accepted.json) names the gateway
-# images that may be handed a sealing key; docs/design/sealed-batches.md, "The
-# custody list". tools/write-custody-list.py builds and checks lists and
-# proposal statements. This script handles everything around it: reading the
-# accepted list from a fresh clone of main, proposing a new list, and
-# verifying, signing and promoting a proposal in publish-trust-gcp.yml.
+# The custody list names the gateway images that may be handed a sealing key
+# (docs/design/sealed-batches.md, "The custody list"). It lives on its own
+# branch (`custody-list-gcp`, whose tree is exactly `custody-accepted.json`
+# and `custody-accepted.json.bundle`) and is signed only by
+# `.github/workflows/custody-list-gcp.yml` on `main`.
 #
-# PRODUCERS PROPOSE; ONE JOB CHECKS, SIGNS AND PROMOTES.
-# Releases, the daily re-issue and the manual prune never commit custody files
-# to main. Each builds a proposed list and a signed proposal statement in a
-# private temporary directory and hands them to publish-trust-gcp.yml as
-# workflow_dispatch inputs. Only that workflow's custody-promote job signs a
-# custody list, checks its log time and bundle bounds before committing, and
-# commits all four served files (list, mirror and both bundles) together in
-# one commit on main. main never holds a custody list without its bundle.
-#
-# THE ACCEPTED LIST COMES FROM A FRESH CLONE OF MAIN, never from the job's
-# checkout and never from the trust hosts. Nothing observed in the cloud
-# project is read here at all: no instance group, no template, no metadata, no
-# Stage D policy.
-#
-# A LIST IS WRITTEN ONLY BY A RIGHT CLOCK. Every producer and the promotion
-# job compare the runner's clock with an outside clock (api.github.com Date
-# header) and stop when they differ by more than 60 seconds or when the
-# outside clock cannot be read.
-#
-#   propose transitional DIGEST  build a transitional proposal from main's
-#                                accepted list (or --first when main holds
-#                                none), sign the statement, dispatch
-#                                publish-trust-gcp.yml.
-#   propose final DIGEST         build a final proposal (DIGEST alone) from
-#                                main's accepted list, sign and dispatch.
-#   propose reissue              build a re-issue proposal from main's
-#                                accepted list, sign and dispatch (clean
-#                                notice when main holds no list yet).
-#   propose prune                build a prune proposal keeping the digests in
-#                                CUSTODY_PRUNE_KEEP, sign and dispatch.
-#   promote                      run inside publish-trust-gcp.yml on main:
-#                                decode inputs, verify statement signature and
-#                                GitHub claims, check against fresh main,
-#                                re-check rule for kind, check clocks, sign,
-#                                verify signature and log time, and commit all
-#                                four files together without force.
-#   wait-published SHA256        wait until the trust page serves the signed
-#                                list with that SHA-256 and a valid log time.
-#   freshness                    the newest signed list on the trust hosts
-#                                that a gateway would accept is younger than
-#                                three days, unexpired and not too long; clean
-#                                skip on 404 only when fresh main holds none.
+#   issue                        read P from custody-list-gcp (or none) and S
+#                                from a fresh fetch of main, decide the next
+#                                digest set via write-custody-list.py, check
+#                                the clock, sign, verify, check log time, and
+#                                push one commit to custody-list-gcp without
+#                                force.
+#   stage SITE_DIR BASE_URL      stage the newer valid, unexpired candidate
+#                                between custody-list-gcp and BASE_URL into
+#                                SITE_DIR/gcp/custody-accepted.json{,.bundle}
+#                                (or ensure neither exists). Always prints
+#                                one line and exits 0 unless stopped by a
+#                                signal.
+#   confirm SHA256               verify both trust hosts serve SHA256 (3 min
+#                                phase 1, then dispatch publish-trust-page.yml
+#                                at most once, then 8 min phase 2).
+#   health                       verify custody-list-gcp (when present) is
+#                                valid, fresh, <= 16 digests, and served
+#                                byte-for-byte by both trust hosts.
+#   report                       comment on (or open) the single open issue
+#                                titled "Custody list (gcp) needs attention"
+#                                with sanitized reasons and exit 1.
 #
 # Written for the bash of the runners and for bash 3.2.
 set -euo pipefail
 
-LIST_PATH=trust-page/gcp/custody-accepted.json
-MIRROR_PATH=trust-page/trust/gcp/custody-accepted.json
-LIST_BUNDLE_PATH=trust-page/gcp/custody-accepted.json.bundle
-MIRROR_BUNDLE_PATH=trust-page/trust/gcp/custody-accepted.json.bundle
-TOOL=(python3 tools/write-custody-list.py)
-TRUST_HOSTS=(https://trust.trustedrouter.com https://trust.quill.lorehex.co)
+CUSTODY_BRANCH=custody-list-gcp
+CUSTODY_REF="refs/heads/${CUSTODY_BRANCH}"
+LIST_NAME=custody-accepted.json
+BUNDLE_NAME=custody-accepted.json.bundle
+STAGE_D_PATH=trust-page/gcp/stage-d-accepted.json
 REPO_SLUG=Lore-Hex/quill-cloud-proxy
 OIDC_ISSUER=https://token.actions.githubusercontent.com
-SIGNER_IDENTITY="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main"
-DEPLOY_IDENTITY="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/deploy-enclave-gcp.yml@refs/heads/main"
-REISSUE_IDENTITY="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/reissue-custody-list.yml@refs/heads/main"
-PRUNE_IDENTITY="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/prune-custody-list.yml@refs/heads/main"
+SIGNER_IDENTITY="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main"
+TRUST_HOSTS=(https://trust.trustedrouter.com https://trust.quill.lorehex.co)
+REPORT_ISSUE_TITLE="Custody list (gcp) needs attention"
+MAX_LIST_BYTES=16384
+MAX_POLICY_BYTES=16384
+MAX_BUNDLE_BYTES=65536
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL=(python3 "${SCRIPT_DIR}/write-custody-list.py")
+
 WORK_DIR=""
+STAGING_IN_PROGRESS=0
+STAGE_TMP_LIST=""
+STAGE_TMP_BUNDLE=""
+STAGE_DST_LIST=""
+STAGE_DST_BUNDLE=""
 
 note() {
   echo "custody list: $*"
@@ -78,8 +66,29 @@ die() {
 }
 
 leave() {
+  trap '' TERM INT HUP
+  if [ -n "${STAGE_TMP_LIST}" ]; then
+    rm -f "${STAGE_TMP_LIST}" 2>/dev/null || true
+  fi
+  if [ -n "${STAGE_TMP_BUNDLE}" ]; then
+    rm -f "${STAGE_TMP_BUNDLE}" 2>/dev/null || true
+  fi
+  if [ "${STAGING_IN_PROGRESS}" = "1" ]; then
+    if [ -n "${STAGE_DST_LIST}" ]; then
+      rm -f "${STAGE_DST_LIST}" 2>/dev/null || true
+    fi
+    if [ -n "${STAGE_DST_BUNDLE}" ]; then
+      rm -f "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    fi
+  elif [ -n "${STAGE_DST_LIST}" ] && [ -n "${STAGE_DST_BUNDLE}" ]; then
+    if [ -e "${STAGE_DST_LIST}" ] && [ ! -e "${STAGE_DST_BUNDLE}" ]; then
+      rm -f "${STAGE_DST_LIST}" 2>/dev/null || true
+    elif [ ! -e "${STAGE_DST_LIST}" ] && [ -e "${STAGE_DST_BUNDLE}" ]; then
+      rm -f "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    fi
+  fi
   if [ -n "${WORK_DIR}" ]; then
-    rm -rf "${WORK_DIR}"
+    rm -rf "${WORK_DIR}" 2>/dev/null || true
   fi
 }
 trap leave EXIT
@@ -98,26 +107,8 @@ sha256_file() {
   python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
 }
 
-b64_file() {
-  python3 -c 'import base64, sys; print(base64.b64encode(open(sys.argv[1], "rb").read()).decode("ascii"))' "$1"
-}
-
-# The SHA-256 of the file at PATH in commit REV of REPO_DIR, or "absent".
-# A REV that is not a commit, or a PATH that is not a regular file there, is
-# an error: only a tree that was read and does not hold the path says "absent".
-blob_sha() {
-  local repo="$1" rev="$2" path="$3" entry
-  entry="$(git -C "${repo}" ls-tree "${rev}^{commit}" -- "${path}")" || die "could not read ${path} at ${rev}"
-  if [ -z "${entry}" ]; then
-    echo absent
-    return 0
-  fi
-  case "${entry}" in
-    "100644 blob "*) ;;
-    *) die "${path} at ${rev} is not a regular file" ;;
-  esac
-  git -C "${repo}" cat-file blob "${rev}:${path}" |
-    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+file_size_ok() {
+  python3 -c 'import os, sys; p, lim = sys.argv[1], int(sys.argv[2]); s = os.path.getsize(p); sys.exit(0 if 1 <= s <= lim else 1)' "$1" "$2"
 }
 
 output() {
@@ -128,44 +119,26 @@ output() {
   fi
 }
 
-# This runner's clock in Unix seconds, once it agrees with an outside clock:
-# the Date header of an HTTPS response from api.github.com, a host every one
-# of these jobs already depends on. tools/write-custody-list.py parses the
-# header and compares. An outside clock that cannot be read is a refusal, not
-# a pass. Every list is stamped with a time printed here and nothing else.
-checked_now() {
-  local headers="$1/outside-clock.headers" now
-  curl -sS --head --connect-timeout 5 --max-time 15 -o "${headers}" https://api.github.com/ ||
-    die "could not read an outside clock from api.github.com; no list is written"
-  now="$(date -u +%s)"
-  "${TOOL[@]}" check-clock --now "${now}" --headers "${headers}" >&2 ||
-    die "this runner's clock does not agree with the outside clock; no list is written"
-  echo "${now}"
-}
-
-require_digest() {
-  [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]] || die "not an image digest: '$1'"
-}
-
 require_sha256() {
   [[ "$1" =~ ^[0-9a-f]{64}$ ]] || die "$2"
 }
 
-require_commit_sha() {
-  [[ "$1" =~ ^[0-9a-f]{40}$ ]] || die "$2"
-}
-
-require_run_id() {
-  [[ "$1" =~ ^[0-9]{1,32}$ ]] || die "$2"
+run_cmd() {
+  local limit="$1"
+  shift
+  if [ "${limit}" = "0" ]; then
+    "$@"
+  else
+    "${TOOL[@]}" run-bounded --timeout "${limit}" -- "$@"
+  fi
 }
 
 # Copy any http.*.extraheader credentials from the checkout's local git config
-# into CLONE_DIR/.git/config without putting header values on any command line.
-# actions/checkout stores the checkout's token (such as TRUST_PUSH_TOKEN in
-# publish-trust-gcp.yml) in http.<url>.extraheader.
+# (including included config files) into REPO_DIR/.git/config without putting
+# header values on any command line.
 copy_checkout_git_auth() {
-  local clone_dir="$1"
-  (git config --local --null --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true) |
+  local repo_dir="$1"
+  (git config --local --includes --null --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true) |
     python3 -c '
 import os, sys
 cfg = sys.argv[1]
@@ -192,458 +165,630 @@ if blocks:
     os.chmod(cfg, 0o600)
     with open(cfg, "a", encoding="utf-8") as handle:
         handle.writelines(blocks)
-' "${clone_dir}/.git/config"
+' "${repo_dir}/.git/config"
 }
 
-# Build a fresh clone of origin's main branch in CLONE_DIR (never reusing the
-# job's checkout tree or object store). MODE is "shallow" (depth 1, for reading
-# main's tip) or "full" (complete main history and detached HEAD on main's tip,
-# for ancestry verification and non-forced pushes). Sets MAIN_HEAD.
-clone_main() {
-  local clone_dir="$1" mode="$2" origin_url
+init_private_repo() {
+  local repo_dir="$1" origin_url
   origin_url="$(git remote get-url origin)" || return 1
-  rm -rf "${clone_dir}"
-  mkdir -p "${clone_dir}"
-  chmod 700 "${clone_dir}"
-  git init --quiet "${clone_dir}" || return 1
-  git -C "${clone_dir}" remote add origin "${origin_url}" || return 1
-  copy_checkout_git_auth "${clone_dir}" || return 1
-  if [ "${mode}" = shallow ]; then
-    git -C "${clone_dir}" fetch --quiet --no-tags --depth 1 origin refs/heads/main:refs/remotes/origin/main || return 1
-  else
-    git -C "${clone_dir}" fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main || return 1
-  fi
-  MAIN_HEAD="$(git -C "${clone_dir}" rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}')" || return 1
-  if [ "${mode}" = full ]; then
-    git -C "${clone_dir}" checkout --quiet --detach "${MAIN_HEAD}" || return 1
-  fi
+  rm -rf "${repo_dir}"
+  mkdir -p "${repo_dir}"
+  chmod 700 "${repo_dir}"
+  git init --quiet "${repo_dir}" || return 1
+  git -C "${repo_dir}" remote add origin "${origin_url}" || return 1
+  copy_checkout_git_auth "${repo_dir}" || return 1
 }
 
-# Read the accepted custody list from MAIN_HEAD in CLONE_DIR and verify its
-# bundle under publish-trust-gcp.yml's identity, plus identical root and
-# mirror copies for both list and bundle. Sets PRIOR_SHA ("none" when main
-# holds no list and no companion files) and PRIOR_FILE.
-read_accepted_list() {
-  local clone_dir="$1" site_dir="$2" list_sha mirror_sha bundle_sha mirror_bundle_sha path
-  command -v cosign >/dev/null 2>&1 || die "cosign is not installed; the bundle on main cannot be verified"
-  list_sha="$(blob_sha "${clone_dir}" "${MAIN_HEAD}" "${LIST_PATH}")"
-  PRIOR_FILE=""
-  if [ "${list_sha}" = absent ]; then
-    for path in "${MIRROR_PATH}" "${LIST_BUNDLE_PATH}" "${MIRROR_BUNDLE_PATH}"; do
-      [ "$(blob_sha "${clone_dir}" "${MAIN_HEAD}" "${path}")" = absent ] ||
-        die "origin/main holds ${path} but not ${LIST_PATH}; refusing to treat this as no list yet"
-    done
-    PRIOR_SHA=none
-    return 0
+# Verify that commit REV in REPO_DIR has a tree holding exactly the two regular
+# custody files within size limits, and write them out using git show.
+extract_branch_pair() {
+  local repo_dir="$1" rev="$2" out_list="$3" out_bundle="$4"
+  local tree_listing list_size bundle_size
+  tree_listing="$(git -C "${repo_dir}" ls-tree "${rev}^{commit}")" || return 1
+  printf '%s\n' "${tree_listing}" | python3 -c '
+import re, sys
+lines = [line for line in sys.stdin.read().splitlines() if line != ""]
+want = [
+    re.compile(r"^100644 blob [0-9a-f]{40}\tcustody-accepted\.json$"),
+    re.compile(r"^100644 blob [0-9a-f]{40}\tcustody-accepted\.json\.bundle$"),
+]
+ordered = sorted(lines, key=lambda line: line.split("\t", 1)[-1])
+if len(ordered) != 2 or not all(p.fullmatch(line) for p, line in zip(want, ordered)):
+    sys.exit(1)
+' || return 1
+  list_size="$(git -C "${repo_dir}" cat-file -s "${rev}:${LIST_NAME}")" || return 1
+  bundle_size="$(git -C "${repo_dir}" cat-file -s "${rev}:${BUNDLE_NAME}")" || return 1
+  if ! [[ "${list_size}" =~ ^[0-9]+$ ]] || [ "${list_size}" -lt 1 ] || [ "${list_size}" -gt "${MAX_LIST_BYTES}" ]; then
+    return 1
   fi
-  mirror_sha="$(blob_sha "${clone_dir}" "${MAIN_HEAD}" "${MIRROR_PATH}")"
-  [ "${mirror_sha}" = "${list_sha}" ] ||
-    die "origin/main copy at ${MIRROR_PATH} is missing or differs from ${LIST_PATH}"
-  bundle_sha="$(blob_sha "${clone_dir}" "${MAIN_HEAD}" "${LIST_BUNDLE_PATH}")"
-  [ "${bundle_sha}" != absent ] ||
-    die "origin/main holds ${LIST_PATH} without its bundle"
-  mirror_bundle_sha="$(blob_sha "${clone_dir}" "${MAIN_HEAD}" "${MIRROR_BUNDLE_PATH}")"
-  [ "${mirror_bundle_sha}" = "${bundle_sha}" ] ||
-    die "origin/main bundle copy at ${MIRROR_BUNDLE_PATH} is missing or differs from ${LIST_BUNDLE_PATH}"
-  rm -rf "${site_dir}"
-  mkdir -p "${site_dir}/gcp"
-  PRIOR_FILE="${site_dir}/gcp/custody-accepted.json"
-  git -C "${clone_dir}" cat-file blob "${MAIN_HEAD}:${LIST_PATH}" > "${PRIOR_FILE}"
-  git -C "${clone_dir}" cat-file blob "${MAIN_HEAD}:${LIST_BUNDLE_PATH}" > "${PRIOR_FILE}.bundle"
-  "${TOOL[@]}" validate "${PRIOR_FILE}" ||
-    die "the custody list on origin/main (${MAIN_HEAD}) is not a valid custody list"
-  "${TOOL[@]}" check-bundle --bundle "${PRIOR_FILE}.bundle" ||
-    die "the custody list bundle on origin/main (${MAIN_HEAD}) is not a valid protobuf bundle"
-  python3 tools/check-trust-signatures.py "${site_dir}" > "${site_dir}.check" 2>&1 ||
-    die "the custody list on origin/main (${MAIN_HEAD}) does not verify ($(head -n 1 "${site_dir}.check"))"
-  PRIOR_SHA="${list_sha}"
+  if ! [[ "${bundle_size}" =~ ^[0-9]+$ ]] || [ "${bundle_size}" -lt 1 ] || [ "${bundle_size}" -gt "${MAX_BUNDLE_BYTES}" ]; then
+    return 1
+  fi
+  git -C "${repo_dir}" show "${rev}:${LIST_NAME}" > "${out_list}" || return 1
+  git -C "${repo_dir}" show "${rev}:${BUNDLE_NAME}" > "${out_bundle}" || return 1
 }
 
-# Verify a proposal statement's Sigstore bundle under the exact workflow
-# identity for its kind, OIDC issuer and GitHub workflow claims.
-verify_statement_bundle() {
-  local statement_file="$1" bundle_file="$2" kind="$3" source_commit="$4" cert_der="$5" identity
-  command -v cosign >/dev/null 2>&1 || die "cosign is not installed; the proposal statement cannot be verified"
-  command -v openssl >/dev/null 2>&1 || die "openssl is not installed; the proposal certificate cannot be checked"
-  case "${kind}" in
-    transitional|final) identity="${DEPLOY_IDENTITY}" ;;
-    reissue) identity="${REISSUE_IDENTITY}" ;;
-    prune) identity="${PRUNE_IDENTITY}" ;;
-    *) die "unknown proposal kind '${kind}'" ;;
-  esac
-  "${TOOL[@]}" check-bundle --bundle "${bundle_file}" --cert-out "${cert_der}" ||
-    die "the proposal statement bundle is not a valid protobuf bundle with a signing certificate"
-  openssl x509 -inform DER -noout -in "${cert_der}" >/dev/null 2>&1 ||
-    die "the proposal statement bundle carries no valid X.509 signing certificate"
-  cosign verify-blob --new-bundle-format \
+# Verify a (list, bundle) pair against all checks of P: size limits, strict
+# parse, bundle form, X.509 certificate parse, and cosign verify-blob under
+# custody-list-gcp.yml's exact identity and OIDC issuer.
+verify_pair() {
+  local list_file="$1" bundle_file="$2" cert_der="$3" limit="$4"
+  "${TOOL[@]}" check-pair --bundle "${bundle_file}" --cert-out "${cert_der}" "${list_file}" >/dev/null 2>&1 || return 1
+  run_cmd "${limit}" openssl x509 -inform DER -noout -in "${cert_der}" >/dev/null 2>&1 || return 1
+  run_cmd "${limit}" cosign verify-blob --new-bundle-format \
     --bundle "${bundle_file}" \
-    --certificate-identity "${identity}" \
+    --certificate-identity "${SIGNER_IDENTITY}" \
     --certificate-oidc-issuer "${OIDC_ISSUER}" \
-    --certificate-github-workflow-repository "${REPO_SLUG}" \
-    --certificate-github-workflow-ref "refs/heads/main" \
-    --certificate-github-workflow-sha "${source_commit}" \
-    "${statement_file}" >/dev/null ||
-    die "the proposal statement bundle did not verify under ${identity} for commit ${source_commit}"
+    "${list_file}" >/dev/null 2>&1 || return 1
 }
 
-propose() {
-  local kind="${1:-}" digest="" wanted="" now proposal_dir list_file statement_file statement_bundle
-  local list_b64 statement_b64 statement_bundle_b64 proposed_sha
-  local -a keep stmt_args
-  keep=()
-  stmt_args=()
-  case "${kind}" in
-    transitional|final)
-      [ "$#" -eq 2 ] || die "propose ${kind} takes exactly one image digest"
-      digest="$2"
-      require_digest "${digest}"
-      ;;
-    reissue)
-      [ "$#" -eq 1 ] || die "propose reissue takes no extra arguments"
-      ;;
-    prune)
-      [ "$#" -eq 1 ] || die "propose prune takes no extra arguments"
-      wanted="${CUSTODY_PRUNE_KEEP:-}"
-      set -f
-      for digest in ${wanted//,/ }; do
-        require_digest "${digest}"
-        keep+=(--keep "${digest}")
-      done
-      set +f
-      [ "${#keep[@]}" -gt 0 ] || die "prune needs at least one digest to keep (CUSTODY_PRUNE_KEEP)"
-      digest=""
-      ;;
-    *) die "propose takes transitional, final, reissue or prune" ;;
-  esac
-  require_commit_sha "${GITHUB_SHA:-}" "GITHUB_SHA must be a 40-hex commit sha"
-  require_run_id "${GITHUB_RUN_ID:-}" "GITHUB_RUN_ID must be decimal digits"
+# Runner's clock in Unix seconds, once it agrees with api.github.com's Date header.
+checked_now() {
+  local headers="$1/outside-clock.headers" now
+  curl -sS --head --connect-timeout 5 --max-time 15 -o "${headers}" https://api.github.com/ ||
+    die "could not read an outside clock from api.github.com; no list is written"
+  now="$(date -u +%s)"
+  "${TOOL[@]}" check-clock --now "${now}" --headers "${headers}" >&2 ||
+    die "this runner's clock does not agree with the outside clock; no list is written"
+  echo "${now}"
+}
+
+# Check whether refs/heads/custody-list-gcp exists on origin.
+# Returns 0 if present, 2 if absent, 1 on any read/network error.
+branch_exists_on_origin() {
+  local repo_dir="$1" limit="$2" rc=0
+  if run_cmd "${limit}" git -C "${repo_dir}" ls-remote --exit-code --heads origin "${CUSTODY_REF}" >/dev/null 2>&1; then
+    return 0
+  else
+    rc=$?
+    if [ "${rc}" -eq 2 ]; then
+      return 2
+    fi
+    return 1
+  fi
+}
+
+issue() {
+  local main_repo custody_repo stage_d_file stage_d_entry stage_d_size
+  local has_prior=0 prior_commit="" prior_list prior_bundle plan_file
+  local new_dir new_list new_bundle now list_blob bundle_blob tree commit
+  local count degraded new_sha retry_sleep rc=0
+
+  command -v git >/dev/null 2>&1 || die "git is not installed"
   command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
+  command -v openssl >/dev/null 2>&1 || die "openssl is not installed"
+  command -v curl >/dev/null 2>&1 || die "curl is not installed"
   command -v gh >/dev/null 2>&1 || die "gh is not installed"
 
   WORK_DIR="$(temporary_directory)"
-  proposal_dir="${WORK_DIR}/proposal"
-  mkdir -p "${proposal_dir}"
-  list_file="${proposal_dir}/list.json"
-  statement_file="${proposal_dir}/statement.json"
-  statement_bundle="${proposal_dir}/statement.json.bundle"
+  main_repo="${WORK_DIR}/main-repo"
+  custody_repo="${WORK_DIR}/custody-repo"
+  stage_d_file="${WORK_DIR}/stage-d-accepted.json"
+  prior_list="${WORK_DIR}/prior/${LIST_NAME}"
+  prior_bundle="${WORK_DIR}/prior/${BUNDLE_NAME}"
+  plan_file="${WORK_DIR}/plan.json"
+  new_dir="${WORK_DIR}/new"
+  new_list="${new_dir}/${LIST_NAME}"
+  new_bundle="${new_dir}/${BUNDLE_NAME}"
+  mkdir -p "${WORK_DIR}/prior" "${new_dir}"
 
-  clone_main "${WORK_DIR}/main-clone" shallow ||
-    die "could not fetch origin/main; a fetch that failed never means there is no list yet"
-  read_accepted_list "${WORK_DIR}/main-clone" "${WORK_DIR}/prior-site"
-  if [ "${PRIOR_SHA}" = none ]; then
-    if [ "${kind}" = reissue ]; then
-      echo "::notice::custody list: origin/main holds no custody list yet; nothing to re-issue"
-      return 0
-    fi
-    if [ "${kind}" != transitional ]; then
-      die "origin/main holds no custody list; only transitional may propose the first list"
-    fi
-    note "origin/main (${MAIN_HEAD}) holds no custody list: proposing the first"
+  # Read Stage D policy S from a fresh fetch of origin main.
+  init_private_repo "${main_repo}" || die "could not prepare private repository for main"
+  git -C "${main_repo}" fetch --quiet --no-tags origin main ||
+    die "could not fetch origin main"
+  stage_d_entry="$(git -C "${main_repo}" ls-tree FETCH_HEAD -- "${STAGE_D_PATH}")" ||
+    die "could not inspect ${STAGE_D_PATH} on origin main"
+  case "${stage_d_entry}" in
+    "100644 blob "*) ;;
+    *) die "${STAGE_D_PATH} on origin main is missing or not a regular file" ;;
+  esac
+  stage_d_size="$(git -C "${main_repo}" cat-file -s "FETCH_HEAD:${STAGE_D_PATH}")" ||
+    die "could not read size of ${STAGE_D_PATH}"
+  if ! [[ "${stage_d_size}" =~ ^[0-9]+$ ]] || [ "${stage_d_size}" -lt 1 ] || [ "${stage_d_size}" -gt "${MAX_POLICY_BYTES}" ]; then
+    die "${STAGE_D_PATH} size ${stage_d_size} is outside 1..${MAX_POLICY_BYTES}"
   fi
+  git -C "${main_repo}" show "FETCH_HEAD:${STAGE_D_PATH}" > "${stage_d_file}" ||
+    die "could not read ${STAGE_D_PATH} from origin main"
 
-  now="$(checked_now "${WORK_DIR}")"
-  if [ "${kind}" = transitional ]; then
-    if [ "${PRIOR_SHA}" = none ]; then
-      "${TOOL[@]}" transitional --incoming "${digest}" --first --out "${list_file}" --now "${now}"
-      stmt_args=(--kind transitional --incoming "${digest}" --first)
-    else
-      "${TOOL[@]}" transitional --incoming "${digest}" --prior "${PRIOR_FILE}" --out "${list_file}" --now "${now}"
-      stmt_args=(--kind transitional --incoming "${digest}" --prior "${PRIOR_FILE}")
-    fi
-  elif [ "${kind}" = final ]; then
-    "${TOOL[@]}" final --incoming "${digest}" --prior "${PRIOR_FILE}" --out "${list_file}" --now "${now}"
-    stmt_args=(--kind final --incoming "${digest}" --prior "${PRIOR_FILE}")
-  elif [ "${kind}" = reissue ]; then
-    "${TOOL[@]}" reissue --prior "${PRIOR_FILE}" --out "${list_file}" --now "${now}"
-    stmt_args=(--kind reissue --prior "${PRIOR_FILE}")
+  # Read prior accepted pair P from custody-list-gcp (or confirm branch is absent).
+  init_private_repo "${custody_repo}" || die "could not prepare private repository for ${CUSTODY_BRANCH}"
+  rc=0
+  branch_exists_on_origin "${custody_repo}" 0 || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    has_prior=1
+    git -C "${custody_repo}" fetch --quiet --no-tags origin "${CUSTODY_REF}:refs/remotes/origin/${CUSTODY_BRANCH}" ||
+      die "could not fetch ${CUSTODY_BRANCH}; refusing to treat as no prior"
+    prior_commit="$(git -C "${custody_repo}" rev-parse --verify --quiet "refs/remotes/origin/${CUSTODY_BRANCH}^{commit}")" ||
+      die "could not resolve ${CUSTODY_BRANCH} head commit"
+    extract_branch_pair "${custody_repo}" "${prior_commit}" "${prior_list}" "${prior_bundle}" ||
+      die "${CUSTODY_BRANCH} tree is not the exact two regular custody files within size limits"
+    verify_pair "${prior_list}" "${prior_bundle}" "${WORK_DIR}/prior.der" 0 ||
+      die "prior custody list on ${CUSTODY_BRANCH} (${prior_commit}) failed verification"
+  elif [ "${rc}" -eq 2 ]; then
+    has_prior=0
+    note "${CUSTODY_BRANCH} branch does not exist yet; building the first list"
   else
-    "${TOOL[@]}" prune --prior "${PRIOR_FILE}" "${keep[@]}" --out "${list_file}" --now "${now}"
-    stmt_args=(--kind prune --prior "${PRIOR_FILE}")
+    die "could not read ${CUSTODY_BRANCH} from origin; an unreadable prior is never treated as no prior"
   fi
 
-  "${TOOL[@]}" statement "${stmt_args[@]}" \
-    --list "${list_file}" \
-    --source-commit "${GITHUB_SHA}" \
-    --run-id "${GITHUB_RUN_ID}" \
-    --now "${now}" \
-    --out "${statement_file}"
+  # Decide the next digest set (Steps A and B).
+  retry_sleep="${CUSTODY_API_RETRY_SLEEP_SECONDS:-5}"
+  if [ "${has_prior}" -eq 1 ]; then
+    "${TOOL[@]}" decide \
+      --stage-d "${stage_d_file}" \
+      --prior "${prior_list}" \
+      --main-repo "${main_repo}" \
+      --out "${plan_file}" \
+      --retry-sleep "${retry_sleep}"
+  else
+    "${TOOL[@]}" decide \
+      --stage-d "${stage_d_file}" \
+      --main-repo "${main_repo}" \
+      --out "${plan_file}" \
+      --retry-sleep "${retry_sleep}"
+  fi
 
+  # Check clock against outside time source and build the new list.
+  now="$(checked_now "${WORK_DIR}")"
+  if [ "${has_prior}" -eq 1 ]; then
+    "${TOOL[@]}" write --plan "${plan_file}" --prior "${prior_list}" --now "${now}" --out "${new_list}"
+  else
+    "${TOOL[@]}" write --plan "${plan_file}" --now "${now}" --out "${new_list}"
+  fi
+
+  # Sign, verify under our exact identity, and check bundle form + log time.
   COSIGN_YES=true cosign sign-blob --new-bundle-format \
-    --bundle "${statement_bundle}" "${statement_file}"
-  "${TOOL[@]}" check-bundle --bundle "${statement_bundle}" ||
-    die "cosign wrote a statement bundle that does not satisfy the bundle rules"
+    --bundle "${new_bundle}" "${new_list}"
+  verify_pair "${new_list}" "${new_bundle}" "${WORK_DIR}/new.der" 0 ||
+    die "newly signed custody list failed verification under ${SIGNER_IDENTITY}"
+  "${TOOL[@]}" check-log-time --bundle "${new_bundle}" "${new_list}" ||
+    die "newly signed custody list failed log-time check"
 
-  list_b64="$(b64_file "${list_file}")"
-  statement_b64="$(b64_file "${statement_file}")"
-  statement_bundle_b64="$(b64_file "${statement_bundle}")"
+  # Build one commit whose tree is exactly the two custody files, and push without force.
+  list_blob="$(git -C "${custody_repo}" hash-object -w "${new_list}")"
+  bundle_blob="$(git -C "${custody_repo}" hash-object -w "${new_bundle}")"
+  tree="$(printf '100644 blob %s\t%s\n100644 blob %s\t%s\n' \
+    "${list_blob}" "${LIST_NAME}" "${bundle_blob}" "${BUNDLE_NAME}" |
+    git -C "${custody_repo}" mktree)"
+  count="$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["image_digests"]))' "${new_list}")"
+  degraded="$(python3 -c 'import json, sys; print("true" if json.load(open(sys.argv[1]))["degraded"] else "false")' "${plan_file}")"
+  if [ "${has_prior}" -eq 1 ]; then
+    commit="$(
+      GIT_AUTHOR_NAME="github-actions[bot]" \
+      GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+      GIT_COMMITTER_NAME="github-actions[bot]" \
+      GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+      git -C "${custody_repo}" commit-tree "${tree}" -p "${prior_commit}" \
+        -m "[bot] custody list (${count} digests)"
+    )"
+  else
+    commit="$(
+      GIT_AUTHOR_NAME="github-actions[bot]" \
+      GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+      GIT_COMMITTER_NAME="github-actions[bot]" \
+      GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+      git -C "${custody_repo}" commit-tree "${tree}" \
+        -m "[bot] custody list (${count} digests)"
+    )"
+  fi
+  git -C "${custody_repo}" update-ref --no-deref HEAD "${commit}"
+  git -C "${custody_repo}" push origin "HEAD:${CUSTODY_REF}" ||
+    die "push to ${CUSTODY_BRANCH} was refused; not forcing or retrying"
 
-  gh workflow run publish-trust-gcp.yml --ref main \
-    -f only=custody \
-    -f "list_b64=${list_b64}" \
-    -f "statement_b64=${statement_b64}" \
-    -f "statement_bundle_b64=${statement_bundle_b64}"
-
-  proposed_sha="$(sha256_file "${list_file}")"
-  note "proposed ${kind} custody list ${proposed_sha} (prior ${PRIOR_SHA})"
-  output "list_sha256=${proposed_sha}"
+  # Write outputs only after the push succeeded.
+  new_sha="$(sha256_file "${new_list}")"
+  output "list_sha256=${new_sha}"
+  output "degraded=${degraded}"
+  note "issued custody list ${new_sha} (digests=${count}, degraded=${degraded})"
 }
 
-promote() {
-  local in_dir list_file statement_file statement_bundle
-  local kind statement_prior_sha statement_list_sha source_commit actual_list_sha
-  local attempt clone_dir prior_site sign_site now count
-  [ "${GITHUB_REF:-}" = "refs/heads/main" ] ||
-    die "promote runs only on refs/heads/main (got '${GITHUB_REF:-}')"
-  [ "${GITHUB_REPOSITORY:-}" = "${REPO_SLUG}" ] ||
-    die "promote runs only in ${REPO_SLUG} (got '${GITHUB_REPOSITORY:-}')"
-  command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
-  command -v openssl >/dev/null 2>&1 || die "openssl is not installed"
+stage() {
+  local site_dir="${1:-}" base_url="${2:-}"
+  local cmd_timeout="${CUSTODY_STAGE_CMD_TIMEOUT:-20}"
+  local now cache_key
+  local branch_repo branch_list branch_bundle branch_commit branch_ok=0 branch_issued=0 branch_reason="unavailable"
+  local live_list live_bundle live_ok=0 live_issued=0 live_reason="unavailable"
+  local winner="" win_list="" win_bundle="" win_issued=0 win_sha=""
+
+  if ! [[ "${cmd_timeout}" =~ ^[1-9][0-9]*$ ]] || [ "${cmd_timeout}" -gt 20 ]; then
+    cmd_timeout=20
+  fi
+  if [ -z "${site_dir}" ] || [ -z "${base_url}" ] || [ ! -d "${site_dir}" ]; then
+    note "stage: nothing staged (invalid site directory or base URL)"
+    return 0
+  fi
+  base_url="${base_url%/}"
+  STAGE_DST_LIST="${site_dir}/gcp/${LIST_NAME}"
+  STAGE_DST_BUNDLE="${site_dir}/gcp/${BUNDLE_NAME}"
+
+  if ! command -v cosign >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+    rm -f "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    note "stage: nothing staged (cosign or openssl not available)"
+    return 0
+  fi
 
   WORK_DIR="$(temporary_directory)"
-  in_dir="${WORK_DIR}/in"
-  mkdir -p "${in_dir}"
-  list_file="${in_dir}/list.json"
-  statement_file="${in_dir}/statement.json"
-  statement_bundle="${in_dir}/statement.json.bundle"
-
-  # Step 1: decode the three inputs (strict single-line base64, exact limits).
-  printf '%s' "${CUSTODY_LIST_B64:-}" |
-    "${TOOL[@]}" decode-b64 --limit 16384 --name list_b64 --out "${list_file}"
-  printf '%s' "${CUSTODY_STATEMENT_B64:-}" |
-    "${TOOL[@]}" decode-b64 --limit 4096 --name statement_b64 --out "${statement_file}"
-  printf '%s' "${CUSTODY_STATEMENT_BUNDLE_B64:-}" |
-    "${TOOL[@]}" decode-b64 --limit 65536 --name statement_bundle_b64 --out "${statement_bundle}"
-
-  # Step 2: parse the statement strictly.
-  "${TOOL[@]}" validate-statement "${statement_file}"
-  kind="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["kind"])' "${statement_file}")"
-  statement_prior_sha="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["prior_sha256"])' "${statement_file}")"
-  statement_list_sha="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["list_sha256"])' "${statement_file}")"
-  source_commit="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["source_commit"])' "${statement_file}")"
-
-  # Step 3: verify the statement's bundle under its producer's identity and claims.
-  verify_statement_bundle "${statement_file}" "${statement_bundle}" "${kind}" "${source_commit}" "${in_dir}/stmt.der"
-
-  # Step 4: list_sha256 matches the decoded list bytes, and the list validates strictly.
-  actual_list_sha="$(sha256_file "${list_file}")"
-  [ "${actual_list_sha}" = "${statement_list_sha}" ] ||
-    die "proposed list sha256 ${actual_list_sha} does not match statement ${statement_list_sha}"
-  "${TOOL[@]}" validate "${list_file}"
-
-  for attempt in 1 2 3; do
-    clone_dir="${WORK_DIR}/clone-${attempt}"
-    prior_site="${WORK_DIR}/prior-${attempt}"
-    sign_site="${WORK_DIR}/signed-${attempt}"
-
-    # Step 5: fresh clone of main; source_commit is an ancestor; accepted list verifies.
-    clone_main "${clone_dir}" full ||
-      die "could not clone origin/main"
-    git -C "${clone_dir}" merge-base --is-ancestor "${source_commit}^{commit}" HEAD ||
-      die "statement source_commit ${source_commit} is not an ancestor of origin/main (${MAIN_HEAD})"
-    read_accepted_list "${clone_dir}" "${prior_site}"
-
-    # Step 6: prior_sha256 matches main's accepted list (or out of date: notice, exit 0).
-    if [ "${statement_prior_sha}" != "${PRIOR_SHA}" ]; then
-      echo "::notice::custody list: proposal (${kind}) is out of date (computed from ${statement_prior_sha}, main holds ${PRIOR_SHA}); nothing changed"
-      return 0
-    fi
-
-    # Step 7: check the rule for the kind against the prior list and statement.
-    if [ "${PRIOR_SHA}" = none ]; then
-      "${TOOL[@]}" check-proposal --statement "${statement_file}" --list "${list_file}" --first
-    else
-      "${TOOL[@]}" check-proposal --statement "${statement_file}" --list "${list_file}" --prior "${PRIOR_FILE}"
-    fi
-
-    # Step 8: outside clock check, statement freshness and list time bounds.
-    now="$(checked_now "${WORK_DIR}")"
-    "${TOOL[@]}" check-proposal-time --statement "${statement_file}" --list "${list_file}" --now "${now}"
-
-    # Step 9: sign the list, verify under this workflow's own identity, check log time and bundle bounds.
-    rm -rf "${sign_site}"
-    mkdir -p "${sign_site}/gcp"
-    cp "${list_file}" "${sign_site}/gcp/custody-accepted.json"
-    COSIGN_YES=true cosign sign-blob --new-bundle-format \
-      --bundle "${sign_site}/gcp/custody-accepted.json.bundle" \
-      "${sign_site}/gcp/custody-accepted.json"
-    python3 tools/check-trust-signatures.py "${sign_site}" > "${sign_site}.check" 2>&1 ||
-      die "the newly signed custody list did not verify under ${SIGNER_IDENTITY} ($(head -n 1 "${sign_site}.check"))"
-    "${TOOL[@]}" check-log-time --bundle "${sign_site}/gcp/custody-accepted.json.bundle" \
-      "${sign_site}/gcp/custody-accepted.json"
-
-    # Step 10: commit all four served files together on the cloned head and push without force.
-    mkdir -p "${clone_dir}/trust-page/gcp" "${clone_dir}/trust-page/trust/gcp"
-    cp "${list_file}" "${clone_dir}/${LIST_PATH}"
-    cp "${list_file}" "${clone_dir}/${MIRROR_PATH}"
-    cp "${sign_site}/gcp/custody-accepted.json.bundle" "${clone_dir}/${LIST_BUNDLE_PATH}"
-    cp "${sign_site}/gcp/custody-accepted.json.bundle" "${clone_dir}/${MIRROR_BUNDLE_PATH}"
-    cmp -s "${list_file}" "${clone_dir}/${LIST_PATH}"
-    cmp -s "${list_file}" "${clone_dir}/${MIRROR_PATH}"
-    cmp -s "${sign_site}/gcp/custody-accepted.json.bundle" "${clone_dir}/${LIST_BUNDLE_PATH}"
-    cmp -s "${sign_site}/gcp/custody-accepted.json.bundle" "${clone_dir}/${MIRROR_BUNDLE_PATH}"
-    git -C "${clone_dir}" add -- "${LIST_PATH}" "${LIST_BUNDLE_PATH}" "${MIRROR_PATH}" "${MIRROR_BUNDLE_PATH}"
-    count="$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["image_digests"]))' "${list_file}")"
-    git -C "${clone_dir}" \
-      -c user.name="github-actions[bot]" \
-      -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-      commit --quiet -m "[bot] custody list: ${kind} (${count} digests)"
-    if git -C "${clone_dir}" push origin HEAD:main; then
-      note "promoted ${kind} custody list ${actual_list_sha} on top of ${MAIN_HEAD}"
-      return 0
-    fi
-    note "the push was refused (attempt ${attempt}): main moved; re-reading main from step 5"
-  done
-  die "could not promote the custody list after 3 attempts"
-}
-
-wait_published() {
-  local expected="${1:-}" attempts pause base_url cache_key site payload bundle attempt
-  require_sha256 "${expected}" "wait-published needs the SHA-256 of the list this run proposed"
-  attempts="${CUSTODY_PUBLISHED_WAIT_ATTEMPTS:-60}"
-  pause="${CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS:-15}"
-  base_url="${TR_TRUST_PAGE_BASE_URL:-https://trust.trustedrouter.com}"
+  now="$(date -u +%s)"
   cache_key="${GITHUB_RUN_ID:-local}-$$"
-  command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
-  WORK_DIR="$(temporary_directory)"
-  site="${WORK_DIR}/site"
-  payload="${site}/gcp/custody-accepted.json"
-  bundle="${payload}.bundle"
-  mkdir -p "${site}/gcp"
 
-  for ((attempt = 1; attempt <= attempts; attempt++)); do
-    rm -f "${payload}" "${bundle}"
-    if curl -fsS --connect-timeout 5 --max-time 15 -o "${payload}" \
-         "${base_url}/gcp/custody-accepted.json?nocache=${cache_key}-${attempt}" &&
-       curl -fsS --connect-timeout 5 --max-time 15 -o "${bundle}" \
-         "${base_url}/gcp/custody-accepted.json.bundle?nocache=${cache_key}-${attempt}" &&
-       [ "$(sha256_file "${payload}")" = "${expected}" ] &&
-       "${TOOL[@]}" validate "${payload}" >/dev/null 2>&1 &&
-       python3 tools/check-trust-signatures.py "${site}" >/dev/null 2>&1; then
-      "${TOOL[@]}" check-log-time --bundle "${bundle}" "${payload}"
-      note "the signed custody list ${expected} is public"
-      output "published_sha256=${expected}"
-      return 0
+  # Candidate 1: custody-list-gcp branch (one shallow fetch, read with git show).
+  branch_repo="${WORK_DIR}/branch-repo"
+  branch_list="${WORK_DIR}/branch/${LIST_NAME}"
+  branch_bundle="${WORK_DIR}/branch/${BUNDLE_NAME}"
+  mkdir -p "${WORK_DIR}/branch"
+  if command -v git >/dev/null 2>&1 && init_private_repo "${branch_repo}" 2>/dev/null; then
+    if run_cmd "${cmd_timeout}" git -C "${branch_repo}" fetch --quiet --no-tags --depth 1 \
+         origin "${CUSTODY_REF}:refs/remotes/origin/${CUSTODY_BRANCH}" >/dev/null 2>&1; then
+      if branch_commit="$(git -C "${branch_repo}" rev-parse --verify --quiet "refs/remotes/origin/${CUSTODY_BRANCH}^{commit}" 2>/dev/null)" &&
+         extract_branch_pair "${branch_repo}" "${branch_commit}" "${branch_list}" "${branch_bundle}" 2>/dev/null; then
+        if verify_pair "${branch_list}" "${branch_bundle}" "${WORK_DIR}/branch.der" "${cmd_timeout}" &&
+           branch_issued="$("${TOOL[@]}" check-candidate --bundle "${branch_bundle}" --now "${now}" "${branch_list}" 2>/dev/null)"; then
+          branch_ok=1
+        else
+          branch_reason="verification or expiry check failed"
+        fi
+      else
+        branch_reason="invalid branch tree or file size"
+      fi
+    else
+      branch_reason="branch absent or fetch failed"
     fi
-    note "attempt ${attempt}/${attempts}: exact signed custody list ${expected} has not converged"
-    if (( attempt < attempts )); then
-      sleep "${pause}"
+  else
+    branch_reason="git or origin unavailable"
+  fi
+
+  # Candidate 2: what this host currently serves.
+  live_list="${WORK_DIR}/live/${LIST_NAME}"
+  live_bundle="${WORK_DIR}/live/${BUNDLE_NAME}"
+  mkdir -p "${WORK_DIR}/live"
+  if command -v curl >/dev/null 2>&1; then
+    if run_cmd "${cmd_timeout}" curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_LIST_BYTES}" \
+         -o "${live_list}" "${base_url}/gcp/${LIST_NAME}?nocache=${cache_key}-list" >/dev/null 2>&1 &&
+       run_cmd "${cmd_timeout}" curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_BUNDLE_BYTES}" \
+         -o "${live_bundle}" "${base_url}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-bundle" >/dev/null 2>&1; then
+      if verify_pair "${live_list}" "${live_bundle}" "${WORK_DIR}/live.der" "${cmd_timeout}" &&
+         live_issued="$("${TOOL[@]}" check-candidate --bundle "${live_bundle}" --now "${now}" "${live_list}" 2>/dev/null)"; then
+        live_ok=1
+      else
+        live_reason="verification or expiry check failed"
+      fi
+    else
+      live_reason="fetch failed"
     fi
-  done
-  die "public custody list ${expected} or its bundle did not converge"
+  else
+    live_reason="curl unavailable"
+  fi
+
+  # Select winner: greater issued_at wins; branch wins on a tie.
+  if [ "${branch_ok}" -eq 1 ] && [ "${live_ok}" -eq 1 ]; then
+    if [ "${branch_issued}" -ge "${live_issued}" ]; then
+      winner=branch
+    else
+      winner=live
+    fi
+  elif [ "${branch_ok}" -eq 1 ]; then
+    winner=branch
+  elif [ "${live_ok}" -eq 1 ]; then
+    winner=live
+  fi
+
+  if [ -z "${winner}" ]; then
+    rm -f "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    note "stage: nothing staged (branch: ${branch_reason}; live: ${live_reason})"
+    return 0
+  fi
+
+  if [ "${winner}" = "branch" ]; then
+    win_list="${branch_list}"
+    win_bundle="${branch_bundle}"
+    win_issued="${branch_issued}"
+  else
+    win_list="${live_list}"
+    win_bundle="${live_bundle}"
+    win_issued="${live_issued}"
+  fi
+
+  if ! mkdir -p "${site_dir}/gcp" 2>/dev/null; then
+    rm -f "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    note "stage: nothing staged (could not create destination directory)"
+    return 0
+  fi
+  STAGE_TMP_LIST="${site_dir}/gcp/.${LIST_NAME}.stage.$$"
+  STAGE_TMP_BUNDLE="${site_dir}/gcp/.${BUNDLE_NAME}.stage.$$"
+  if ! cp "${win_list}" "${STAGE_TMP_LIST}" 2>/dev/null ||
+     ! cp "${win_bundle}" "${STAGE_TMP_BUNDLE}" 2>/dev/null ||
+     ! chmod 644 "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" 2>/dev/null; then
+    rm -f "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    STAGE_TMP_LIST=""
+    STAGE_TMP_BUNDLE=""
+    note "stage: nothing staged (could not write temporary staging files)"
+    return 0
+  fi
+
+  STAGING_IN_PROGRESS=1
+  if ! mv -f "${STAGE_TMP_LIST}" "${STAGE_DST_LIST}" 2>/dev/null ||
+     ! mv -f "${STAGE_TMP_BUNDLE}" "${STAGE_DST_BUNDLE}" 2>/dev/null; then
+    rm -f "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
+    STAGING_IN_PROGRESS=0
+    STAGE_TMP_LIST=""
+    STAGE_TMP_BUNDLE=""
+    note "stage: nothing staged (move into site directory failed)"
+    return 0
+  fi
+  STAGING_IN_PROGRESS=0
+  STAGE_TMP_LIST=""
+  STAGE_TMP_BUNDLE=""
+
+  win_sha="$(sha256_file "${STAGE_DST_LIST}")"
+  note "stage: staged ${winner} custody list ${win_sha} (issued_at=${win_issued})"
+  return 0
 }
 
-# One look at the trust hosts, for `freshness` below.
-freshness_look() {
-  local host index=0 absent=0 newest="" newest_issued=-1 site payload_code bundle_code issued verdict path
-  # A look is a process of its own, so no two looks of a run ask a cache for
-  # the same URL.
+# One look across both trust hosts for confirm. Sets CONFIRM_FAILURES.
+confirm_look() {
+  local expected="$1" tag="$2" now host index=0 host_dir list_file bundle_file actual_sha
   local cache_key="${GITHUB_RUN_ID:-local}-$$"
-  command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
-  WORK_DIR="$(temporary_directory)"
+  CONFIRM_FAILURES=""
+  now="$(date -u +%s)"
   for host in "${TRUST_HOSTS[@]}"; do
     index=$((index + 1))
-    site="${WORK_DIR}/site-${index}"
-    mkdir -p "${site}/gcp"
-    payload_code="$(curl -sS --connect-timeout 5 --max-time 20 -o "${site}/gcp/custody-accepted.json" \
-      -w '%{http_code}' "${host}/gcp/custody-accepted.json?nocache=${cache_key}-payload" || true)"
-    bundle_code="$(curl -sS --connect-timeout 5 --max-time 20 -o "${site}/gcp/custody-accepted.json.bundle" \
-      -w '%{http_code}' "${host}/gcp/custody-accepted.json.bundle?nocache=${cache_key}-bundle" || true)"
-    if [ "${payload_code}" = 404 ] && [ "${bundle_code}" = 404 ]; then
-      absent=$((absent + 1))
-      note "${host} serves no custody list"
+    host_dir="${WORK_DIR}/confirm-${tag}-${index}"
+    list_file="${host_dir}/${LIST_NAME}"
+    bundle_file="${host_dir}/${BUNDLE_NAME}"
+    mkdir -p "${host_dir}"
+    if ! curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_LIST_BYTES}" \
+         -o "${list_file}" "${host}/gcp/${LIST_NAME}?nocache=${cache_key}-${tag}-list" >/dev/null 2>&1; then
+      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: failed to fetch /gcp/${LIST_NAME}"$'\n'
       continue
     fi
-    if [ "${payload_code}" != 200 ] || [ "${bundle_code}" != 200 ]; then
-      echo "::warning::custody list: ${host} did not serve the list and its bundle (HTTP ${payload_code}/${bundle_code})"
+    if ! curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_BUNDLE_BYTES}" \
+         -o "${bundle_file}" "${host}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-${tag}-bundle" >/dev/null 2>&1; then
+      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: failed to fetch /gcp/${BUNDLE_NAME}"$'\n'
       continue
     fi
-    if ! python3 tools/check-trust-signatures.py "${site}" > "${site}.check" 2>&1; then
-      echo "::warning::custody list: ${host} serves a custody list that does not verify ($(head -n 1 "${site}.check"))"
+    if ! file_size_ok "${list_file}" "${MAX_LIST_BYTES}" || ! file_size_ok "${bundle_file}" "${MAX_BUNDLE_BYTES}"; then
+      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served file size outside limits"$'\n'
       continue
     fi
-    if ! "${TOOL[@]}" validate "${site}/gcp/custody-accepted.json" 2> "${site}.check"; then
-      echo "::warning::custody list: ${host} serves a signed document that is not a valid custody list ($(head -n 1 "${site}.check"))"
+    actual_sha="$(sha256_file "${list_file}")"
+    if [ "${actual_sha}" != "${expected}" ]; then
+      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served list sha256 ${actual_sha} does not match expected ${expected}"$'\n'
       continue
     fi
-    # What a gateway refuses although the signature is good does not count
-    # either: a bundle above its size limit or not in the one form it reads,
-    # or a list issued more than 300 seconds ahead of its signature's
-    # transparency log time.
-    if ! "${TOOL[@]}" check-log-time --bundle "${site}/gcp/custody-accepted.json.bundle" \
-      "${site}/gcp/custody-accepted.json" > /dev/null 2> "${site}.check"; then
-      echo "::warning::custody list: ${host} serves a signed custody list that a gateway would refuse ($(head -n 1 "${site}.check"))"
+    if ! verify_pair "${list_file}" "${bundle_file}" "${host_dir}/cert.der" 0; then
+      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served pair failed signature or schema verification"$'\n'
       continue
     fi
-    issued="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["issued_at"])' "${site}/gcp/custody-accepted.json")"
-    note "${host} serves a signed custody list issued at ${issued}"
-    if [ "${issued}" -gt "${newest_issued}" ]; then
-      newest_issued="${issued}"
-      newest="${site}/gcp/custody-accepted.json"
+    if ! "${TOOL[@]}" check-candidate --bundle "${bundle_file}" --now "${now}" "${list_file}" >/dev/null 2>&1; then
+      CONFIRM_FAILURES="${CONFIRM_FAILURES}${host}: served pair failed log-time or expiry check"$'\n'
+      continue
     fi
   done
-  if [ -z "${newest}" ]; then
-    if [ "${absent}" -eq "${#TRUST_HOSTS[@]}" ]; then
-      if ! clone_main "${WORK_DIR}/freshness-main" shallow; then
-        echo "::error::custody list: no trust host serves a custody list and origin/main could not be read"
-        exit 1
-      fi
-      for path in "${LIST_PATH}" "${MIRROR_PATH}" "${LIST_BUNDLE_PATH}" "${MIRROR_BUNDLE_PATH}"; do
-        if [ "$(blob_sha "${WORK_DIR}/freshness-main" "${MAIN_HEAD}" "${path}")" != absent ]; then
-          echo "::error::custody list: origin/main holds ${path}, but no trust host serves a custody list"
-          exit 1
-        fi
-      done
-      echo "::notice::custody list: no trust host serves a custody list and origin/main holds none; nothing to check"
-      return 0
-    fi
-    echo "::error::custody list: no trust host serves a custody list that verifies"
-    exit 1
-  fi
-  if ! verdict="$("${TOOL[@]}" check-fresh "${newest}" --now "$(date -u +%s)" 2>&1)"; then
-    echo "::error::custody list: ${verdict}"
-    exit 1
-  fi
-  note "${verdict}"
+  [ -z "${CONFIRM_FAILURES}" ]
 }
 
-# The freshness check. A red run of the freshness workflow notifies the
-# operator, so a failure has to be one that lasted. A publication under way (a
-# host does not change a list and its bundle at one instant), a network fault
-# on the runner, or minutes in which the signature checker cannot reach what
-# it needs are over soon, and none of them says anything about the list. So
-# this looks up to four times, ten minutes apart, and fails only when every
-# look failed. A list that is stale stays stale. Only the last look's
-# annotations are printed as such.
-freshness() {
-  local looks="${CUSTODY_FRESHNESS_LOOKS:-4}" pause="${CUSTODY_FRESHNESS_SLEEP_SECONDS:-600}" look=1 log
-  [[ "${looks}" =~ ^[1-9]$ ]] || die "CUSTODY_FRESHNESS_LOOKS must be 1 to 9"
+confirm() {
+  local expected="${1:-}"
+  local phase1_looks="${CUSTODY_CONFIRM_PHASE1_LOOKS:-10}"
+  local phase1_sleep="${CUSTODY_CONFIRM_PHASE1_SLEEP_SECONDS:-20}"
+  local phase2_looks="${CUSTODY_CONFIRM_PHASE2_LOOKS:-17}"
+  local phase2_sleep="${CUSTODY_CONFIRM_PHASE2_SLEEP_SECONDS:-30}"
+  local look
+  require_sha256 "${expected}" "confirm needs the 64-hex SHA-256 of the expected custody list"
   command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
+  command -v openssl >/dev/null 2>&1 || die "openssl is not installed"
+  command -v curl >/dev/null 2>&1 || die "curl is not installed"
+  command -v gh >/dev/null 2>&1 || die "gh is not installed"
+
   WORK_DIR="$(temporary_directory)"
-  log="${WORK_DIR}/look.log"
-  while :; do
-    if bash "${BASH_SOURCE[0]}" freshness-look > "${log}" 2>&1; then
-      cat "${log}"
-      [ "${look}" -eq 1 ] ||
-        echo "::warning::custody list: the check passed only on look ${look}; the earlier looks in this log did not"
+  CONFIRM_FAILURES=""
+
+  # Phase 1: look every 20 seconds for 3 minutes (9 intervals across 10 looks).
+  for ((look = 1; look <= phase1_looks; look++)); do
+    if confirm_look "${expected}" "p1-${look}"; then
+      note "confirmed ${expected} on both trust hosts (phase 1 look ${look})"
       return 0
     fi
-    if [ "${look}" -ge "${looks}" ]; then
-      cat "${log}"
-      exit 1
+    if (( look < phase1_looks )); then
+      sleep "${phase1_sleep}"
     fi
-    sed -E "s/^::(error|warning|notice)::/look ${look} of ${looks}, not the last: /" "${log}"
-    look=$((look + 1))
-    sleep "${pause}"
   done
+
+  # Start the trust page publisher at most once, only after phase 1.
+  note "expected list ${expected} not yet served on both hosts after phase 1; starting publish-trust-page.yml"
+  gh workflow run publish-trust-page.yml --ref main ||
+    die "could not start publish-trust-page.yml"
+
+  # Phase 2: look every 30 seconds for 8 minutes (16 intervals across 17 looks).
+  for ((look = 1; look <= phase2_looks; look++)); do
+    if confirm_look "${expected}" "p2-${look}"; then
+      note "confirmed ${expected} on both trust hosts (phase 2 look ${look})"
+      return 0
+    fi
+    if (( look < phase2_looks )); then
+      sleep "${phase2_sleep}"
+    fi
+  done
+
+  printf '%s' "${CONFIRM_FAILURES}" >&2
+  die "expected custody list ${expected} was not confirmed on both trust hosts"
+}
+
+health() {
+  local health_repo branch_commit branch_list branch_bundle branch_sha now
+  local host index=0 host_dir host_list host_bundle cache_key fresh_out rc=0
+  local -a problems
+  problems=()
+
+  command -v git >/dev/null 2>&1 || die "git is not installed"
+  command -v cosign >/dev/null 2>&1 || die "cosign is not installed"
+  command -v openssl >/dev/null 2>&1 || die "openssl is not installed"
+  command -v curl >/dev/null 2>&1 || die "curl is not installed"
+
+  WORK_DIR="$(temporary_directory)"
+  health_repo="${WORK_DIR}/health-repo"
+  branch_list="${WORK_DIR}/branch/${LIST_NAME}"
+  branch_bundle="${WORK_DIR}/branch/${BUNDLE_NAME}"
+  mkdir -p "${WORK_DIR}/branch"
+
+  init_private_repo "${health_repo}" || die "could not prepare private repository for health check"
+  rc=0
+  branch_exists_on_origin "${health_repo}" 0 || rc=$?
+  if [ "${rc}" -eq 2 ]; then
+    note "health: no ${CUSTODY_BRANCH} branch; nothing to check"
+    return 0
+  elif [ "${rc}" -ne 0 ]; then
+    die "health: could not check ${CUSTODY_BRANCH} on origin"
+  fi
+
+  git -C "${health_repo}" fetch --quiet --no-tags --depth 1 \
+    origin "${CUSTODY_REF}:refs/remotes/origin/${CUSTODY_BRANCH}" ||
+    die "health: could not fetch ${CUSTODY_BRANCH}"
+  branch_commit="$(git -C "${health_repo}" rev-parse --verify --quiet "refs/remotes/origin/${CUSTODY_BRANCH}^{commit}")" ||
+    die "health: could not resolve ${CUSTODY_BRANCH} head commit"
+  extract_branch_pair "${health_repo}" "${branch_commit}" "${branch_list}" "${branch_bundle}" ||
+    die "health: ${CUSTODY_BRANCH} tree is not the exact two regular custody files within size limits"
+  verify_pair "${branch_list}" "${branch_bundle}" "${WORK_DIR}/branch.der" 0 ||
+    die "health: ${CUSTODY_BRANCH} pair failed verification"
+  "${TOOL[@]}" check-log-time --bundle "${branch_bundle}" "${branch_list}" >/dev/null ||
+    die "health: ${CUSTODY_BRANCH} pair failed log-time check"
+
+  now="$(date -u +%s)"
+  if ! fresh_out="$("${TOOL[@]}" check-fresh --now "${now}" "${branch_list}" 2>&1)"; then
+    problems+=("branch list: ${fresh_out}")
+  fi
+
+  cache_key="${GITHUB_RUN_ID:-local}-$$"
+  for host in "${TRUST_HOSTS[@]}"; do
+    index=$((index + 1))
+    host_dir="${WORK_DIR}/host-${index}"
+    host_list="${host_dir}/${LIST_NAME}"
+    host_bundle="${host_dir}/${BUNDLE_NAME}"
+    mkdir -p "${host_dir}"
+    if ! curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_LIST_BYTES}" \
+         -o "${host_list}" "${host}/gcp/${LIST_NAME}?nocache=${cache_key}-list" >/dev/null 2>&1; then
+      problems+=("${host}: could not fetch /gcp/${LIST_NAME}")
+    elif ! cmp -s "${branch_list}" "${host_list}"; then
+      problems+=("${host}: /gcp/${LIST_NAME} differs from ${CUSTODY_BRANCH}")
+    fi
+    if ! curl -fsS --connect-timeout 5 --max-time 15 --max-filesize "${MAX_BUNDLE_BYTES}" \
+         -o "${host_bundle}" "${host}/gcp/${BUNDLE_NAME}?nocache=${cache_key}-bundle" >/dev/null 2>&1; then
+      problems+=("${host}: could not fetch /gcp/${BUNDLE_NAME}")
+    elif ! cmp -s "${branch_bundle}" "${host_bundle}"; then
+      problems+=("${host}: /gcp/${BUNDLE_NAME} differs from ${CUSTODY_BRANCH}")
+    fi
+  done
+
+  if [ "${#problems[@]}" -gt 0 ]; then
+    local reason
+    for reason in "${problems[@]}"; do
+      echo "custody list health: ${reason}" >&2
+    done
+    exit 1
+  fi
+
+  branch_sha="$(sha256_file "${branch_list}")"
+  note "health: ok (${branch_sha}) on ${CUSTODY_BRANCH} and both trust hosts"
+}
+
+report() {
+  local issue_result="${ISSUE_RESULT:-unknown}"
+  local confirm_result="${CONFIRM_RESULT:-unknown}"
+  local degraded="${CUSTODY_DEGRADED:-false}"
+  local unhealthy="${CUSTODY_UNHEALTHY:-false}"
+  local list_sha="${CUSTODY_LIST_SHA256:-}"
+  local run_id="${GITHUB_RUN_ID:-}"
+  local server_url="${GITHUB_SERVER_URL:-https://github.com}"
+  local body_file existing issues_json
+  local -a reasons
+  reasons=()
+
+  command -v gh >/dev/null 2>&1 || die "gh is not installed"
+
+  # Sanitize every value so nothing unvalidated reaches the issue comment.
+  case "${issue_result}" in
+    success|failure|cancelled|skipped) ;;
+    *) issue_result="unknown" ;;
+  esac
+  case "${confirm_result}" in
+    success|failure|cancelled|skipped) ;;
+    *) confirm_result="unknown" ;;
+  esac
+  if ! [[ "${list_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+    list_sha=""
+  fi
+  if ! [[ "${run_id}" =~ ^[0-9]{1,32}$ ]]; then
+    run_id="unknown"
+  fi
+  if ! [[ "${server_url}" =~ ^https://[A-Za-z0-9._-]+$ ]]; then
+    server_url="https://github.com"
+  fi
+
+  if [ "${issue_result}" != "success" ]; then
+    reasons+=("issue job did not succeed (${issue_result})")
+  fi
+  if [ "${unhealthy}" = "true" ]; then
+    reasons+=("pre-issue health check failed")
+  fi
+  if [ "${degraded}" = "true" ]; then
+    if [ -n "${list_sha}" ]; then
+      reasons+=("build record check failed; re-issued prior digests unchanged (list_sha256=${list_sha})")
+    else
+      reasons+=("build record check failed; re-issued prior digests unchanged")
+    fi
+  fi
+  if [ "${issue_result}" = "success" ] && [ "${confirm_result}" != "success" ]; then
+    if [ -n "${list_sha}" ]; then
+      reasons+=("confirm job did not succeed (${confirm_result}) for list_sha256=${list_sha}")
+    else
+      reasons+=("confirm job did not succeed (${confirm_result})")
+    fi
+  fi
+  if [ "${#reasons[@]}" -eq 0 ]; then
+    reasons+=("custody list workflow reported an attention condition")
+  fi
+
+  WORK_DIR="$(temporary_directory)"
+  body_file="${WORK_DIR}/issue-comment.md"
+  {
+    echo "Custody list (gcp) workflow run needs attention:"
+    echo
+    local reason
+    for reason in "${reasons[@]}"; do
+      echo "- ${reason}"
+    done
+    echo
+    echo "Run: ${server_url}/${REPO_SLUG}/actions/runs/${run_id}"
+  } > "${body_file}"
+
+  issues_json="$(gh issue list --repo "${REPO_SLUG}" --state open \
+    --search "\"${REPORT_ISSUE_TITLE}\" in:title" --limit 100 --json number,title)" ||
+    die "could not list open issues for report"
+  existing="$(printf '%s' "${issues_json}" | python3 -c '
+import json, sys
+title = sys.argv[1]
+items = json.load(sys.stdin)
+matches = [str(item["number"]) for item in items if isinstance(item, dict) and item.get("title") == title and isinstance(item.get("number"), int)]
+print(matches[0] if matches else "")
+' "${REPORT_ISSUE_TITLE}")"
+
+  if [ -n "${existing}" ]; then
+    gh issue comment "${existing}" --repo "${REPO_SLUG}" --body-file "${body_file}" ||
+      die "could not comment on issue #${existing}"
+  else
+    gh issue create --repo "${REPO_SLUG}" --title "${REPORT_ISSUE_TITLE}" --body-file "${body_file}" ||
+      die "could not create attention issue"
+  fi
+  die "custody list run needs attention; see the issue comment and run log"
 }
 
 command="${1:-}"
 [ "$#" -gt 0 ] && shift
 case "${command}" in
-  propose) propose "$@" ;;
-  promote) promote "$@" ;;
-  wait-published) wait_published "$@" ;;
-  freshness) freshness ;;
-  freshness-look) freshness_look ;;
+  issue) issue "$@" ;;
+  stage) stage "$@" ;;
+  confirm) confirm "$@" ;;
+  health) health "$@" ;;
+  report) report "$@" ;;
   *) die "unknown command '${command}'" ;;
 esac

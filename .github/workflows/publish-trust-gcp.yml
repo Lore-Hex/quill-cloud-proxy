@@ -27,24 +27,7 @@ on:
       - "trust-page/gcp/stage-d-accepted.json"
       - "trust-page/trust/gcp/stage-d-accepted.json"
       - ".github/workflows/publish-trust-gcp.yml"
-  workflow_dispatch:
-    inputs:
-      only:
-        description: Optional scope ('custody' promotes a signed custody list proposal)
-        required: false
-        type: string
-      list_b64:
-        description: Standard base64 of the proposed custody list JSON (no line breaks)
-        required: false
-        type: string
-      statement_b64:
-        description: Standard base64 of the proposal statement JSON (no line breaks)
-        required: false
-        type: string
-      statement_bundle_b64:
-        description: Standard base64 of the proposal statement Sigstore bundle (no line breaks)
-        required: false
-        type: string
+  workflow_dispatch: {}
 
 permissions:
   contents: write   # commit the signed bundles
@@ -179,50 +162,3 @@ jobs:
           done
           echo "could not push signed bundles" >&2
           exit 1
-
-  # Promote a custody list proposal dispatched by a producer workflow
-  # (deploy-enclave-gcp.yml, reissue-custody-list.yml, or
-  # prune-custody-list.yml). The `sign` job above is left unchanged and runs
-  # on every dispatch, including custody dispatches: this workflow's runs share
-  # one concurrency group in which a newer pending run replaces an older
-  # pending one, which is safe only while every run signs the trust files of
-  # the main it sees. A custody run that skipped `sign` could replace a pending
-  # run that a release is waiting for. The price is one more ordinary signing
-  # commit per custody proposal.
-  #
-  # Because this job runs in the same workflow file, its signature carries the
-  # identity the gateway pins (publish-trust-gcp.yml@refs/heads/main). Because
-  # it runs after `sign` and signs, checks log time, and commits list and
-  # bundle together, no custody failure can affect `sign` or any release.
-  custody-promote:
-    needs: sign
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only == 'custody' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Match the signing job above: protected-main push credentials.
-          token: ${{ secrets.TRUST_PUSH_TOKEN }}
-      # The installer downloads cosign from GitHub Releases once, with no
-      # retry; on 2026-11-09 that download failed in three runs within 16
-      # minutes and stranded a deploy. A failed first install is retried once
-      # after a pause. The retry has no continue-on-error, so a second failure
-      # still fails the job (tools/test_check_trust_signatures.py checks this).
-      - id: cosign-install
-        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
-        continue-on-error: true
-        with:
-          cosign-release: v2.6.5
-      - if: steps.cosign-install.outcome == 'failure'
-        run: sleep 30
-      - if: steps.cosign-install.outcome == 'failure'
-        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
-        with:
-          cosign-release: v2.6.5
-      - name: Verify, sign and promote the proposed custody list
-        env:
-          CUSTODY_LIST_B64: ${{ inputs.list_b64 }}
-          CUSTODY_STATEMENT_B64: ${{ inputs.statement_b64 }}
-          CUSTODY_STATEMENT_BUNDLE_B64: ${{ inputs.statement_bundle_b64 }}
-        run: bash tools/custody-list-step.sh promote

@@ -186,6 +186,13 @@ jobs:
       # run that stops here on such a commit is expected.
       - name: Verify each bundle signs its document
         run: python3 tools/check-trust-signatures.py trust-page
+      # The custody list is an optional surface; this step can neither fail
+      # this job nor hold it for more than its limit, and the checks above it
+      # never see the custody files.
+      - name: Stage the custody list
+        continue-on-error: true
+        timeout-minutes: 2
+        run: timeout 75 bash tools/custody-list-step.sh stage trust-page https://trust.trustedrouter.com
       # NOT signed here. Each plane's record is signed by its own workflow, and
       # those bundles are committed to the repo, so this job publishes them
       # unchanged. Signing here as well is what broke the property: the page
@@ -252,17 +259,10 @@ jobs:
           # both exist, bundles. The live check still requires all four URLs.
           # Compare all four live files to those bytes so neither URL can silently
           # disappear or serve a different policy or detached signature.
-          # The custody list is held to the same once the repository has one
-          # (the first release that writes it): all four of its URLs, or none.
-          custody_files=""
-          if [ -f trust-page/gcp/custody-accepted.json ]; then
-            custody_files="gcp/custody-accepted.json trust/gcp/custody-accepted.json gcp/custody-accepted.json.bundle trust/gcp/custody-accepted.json.bundle"
-          fi
           for f in trust/gcp-release.json trust/aws-release.json trust/azure-release.json \
                    trust/pcr0-aws.txt trust/hostdata-azure.txt pcr0.txt \
                    gcp/stage-d-accepted.json trust/gcp/stage-d-accepted.json \
-                   gcp/stage-d-accepted.json.bundle trust/gcp/stage-d-accepted.json.bundle \
-                   ${custody_files}; do
+                   gcp/stage-d-accepted.json.bundle trust/gcp/stage-d-accepted.json.bundle; do
             for attempt in $(seq 1 20); do
               code="$(curl -s -o /tmp/body -w '%{http_code}' "${base}/${f}?nocache=${GITHUB_RUN_ID}-${attempt}")"
               [ "$code" = "200" ] && break

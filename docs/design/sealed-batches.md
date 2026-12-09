@@ -172,77 +172,150 @@ publisher writes lists that are valid for 14 days (`expires_at -
 issued_at`); a reader accepts up to 15. Lists are ordered by `issued_at`;
 there is no other sequence number. A list is at most 16 KiB.
 
-**Who can add a digest.** Only the release pipeline, and only the image it
-built from the commit it runs on:
+**One workflow, one identity, one branch.** The custody list is built,
+signed and watched by its own workflow on `main`,
+`.github/workflows/custody-list-gcp.yml` (`Publish custody list (gcp)`),
+under the certificate identity
 
-- before a rollout: the incoming digest and the digests of the current
-  custody list;
-- after a rollout succeeded: the incoming digest alone;
-- once a day, on a schedule: the current digests, issued again;
-- the first list ever: the incoming digest alone.
+    https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main
 
-Nothing observed in the cloud project is an input.
+with issuer `https://token.actions.githubusercontent.com`. Nothing else is
+ever signed under that identity. The list and its signature live on a
+dedicated branch of this repository, `custody-list-gcp`, whose tree holds
+exactly two regular files: `custody-accepted.json` and
+`custody-accepted.json.bundle`. `main` never holds a custody file. The
+workflow triggers on pushes to `main` touching
+`trust-page/gcp/stage-d-accepted.json`, once a day on a schedule, and on
+manual dispatch without inputs. It uses its own concurrency group
+(`custody-list-gcp`, not cancelling in-progress runs) and the workflow's own
+token with no repository secrets.
 
-**Producers propose; the trust signer checks and promotes.** A release, the
-daily re-issue and the manual prune never commit custody files to `main`.
-Each reads the accepted list from a fresh shallow clone of `main` together
-with its signature (never from the trust hosts, which could serve an older
-signed list, and never from the checkout a job started with), compares its
-clock with an outside time source, and builds a proposal in a private
-temporary directory: the proposed list and a proposal statement holding the
-kind (`transitional`, `final`, `reissue` or `prune`), the incoming digest
-when applicable, the SHA-256 of the accepted list it was computed from (or
-`none` when `main` holds no list yet), the SHA-256 of the proposed list,
-the commit the producing job runs on, the run identifier and the creation
-time. The producing job signs that statement keyless with its own pipeline
-identity and dispatches the trust signer with the proposed list, the
-statement and the statement's signature.
+**Which digests enter a list.** Each run reads two inputs: `P`, the prior
+accepted pair fetched fresh from `custody-list-gcp` (verified to have the
+exact two-file regular tree, bounded sizes, strict schema, valid bundle form,
+and a `cosign verify-blob --new-bundle-format` signature under the identity
+and issuer above), and `S`, the Stage D policy read from a fresh fetch of
+`main` and validated with `tools/write-stage-d-policy.py`. An expired `P` is
+still accepted as `P` so a list can be renewed after a lapse. Only an absent
+`custody-list-gcp` branch means there is no `P`; if the branch exists and
+fails any check or cannot be read, the workflow stops and signs nothing.
 
-Only the trust signer promotes a proposal onto `main`. Before signing
-anything, it verifies the statement's signature under the pipeline identity
-and commit claims that belong to its kind, checks that the commit is on
-`main` and that the statement is recent against an outside clock, reads the
-accepted list and its signature from a fresh clone of `main`, checks that
-the proposal was computed from that exact accepted list, and checks the
-digest, issue-time and validity rules for its kind itself. If `main`'s
-accepted list has moved since the proposal was computed, the proposal is out
-of date and is dropped with a notice and no change. Otherwise the trust
-signer signs the list under its own identity, verifies that signature,
-checks that the list's issue time is at most 5 minutes ahead of the
-signature's transparency log time and that the bundle is within size and
-format limits, and commits the list and its signature together in one
-non-forced push on the cloned head (retrying from the fresh read of `main`
-if `main` moved).
+`S` is used only for its `kind`, its `sequence` and a consistency check on
+its digest set. `S`'s digest set is never copied into the custody list,
+because a transitional Stage D policy also includes digests observed running
+in the cloud project, and nothing observed there may add a recipient of the
+key.
 
-Because only that one job writes custody files and always commits list and
-signature together, `main` never holds a custody list without its
-signature, a plain commit to `main` cannot obtain a custody signature, an
-out-of-date proposal is dropped, and every new list has an `issued_at`
-strictly later than the one before and is public before a rollout that
-requires it starts. This rests on the signer's and producers' workflows
-being code on `main`, so any change to them is a public change to the
-repository.
+When `P` exists and `S` asks for no change (`S.kind` is `transitional` and
+every digest of `S` is already in `P`, or `S.kind` is `final` and `S`'s
+digests equal `P`'s), the workflow re-issues `P`'s digests unchanged without
+calling the GitHub API. Otherwise, it checks the release build record:
 
-**Failed releases and pruning.** A failed rollout leaves its list in place,
+1. Compute the release run number `N = S.sequence // 2`, refusing a parity
+   that does not match `S.kind` (`2 * N` for `transitional`, `2 * N + 1` for
+   `final`).
+2. Find run `N` of `.github/workflows/deploy-enclave-gcp.yml` on branch
+   `main` through the GitHub API (at most three pages of 100 runs, newest
+   first, stopping once `run_number` drops below `N`). Verify the run's
+   workflow path, `head_branch` (`main`), event (`push` or
+   `workflow_dispatch`), repository and head repository
+   (`Lore-Hex/quill-cloud-proxy`), and that its 40-hex `head_sha` is an
+   ancestor of the fetched `main`. Status and conclusion are not checked,
+   because the list is needed while a release is still running.
+3. Read that run's artifacts (one page of 100) and inspect every artifact
+   named `oci-record-gcp-1` or `oci-record-gcp-2`. Require at least one of
+   each, none expired, each at most 16 KiB (declared and downloaded), and
+   each belonging to that run (`workflow_run.id` and
+   `workflow_run.head_sha`). Each zip archive must hold exactly one member,
+   `record.json` (at most 1 KiB, read directly from the zip without
+   extracting paths), containing strict JSON with exactly the keys `digest`,
+   `plane` (`gcp`) and `source` (equal to `head_sha`). All records of the
+   run must agree on one digest `D`.
+4. Confirm `D` is one of `S`'s digests.
+
+If all of this holds, a `transitional` policy yields `P`'s digests plus `D`
+(or `D` alone when there is no `P`), and a `final` policy yields `D` alone.
+If any check or API call (after three tries five seconds apart) fails: with
+a `P`, the workflow re-issues `P`'s digests unchanged and marks the run
+degraded so the list stays alive without naming anything new; without a `P`,
+it stops and signs nothing.
+
+Before signing, the workflow compares its clock with an outside clock,
+checks that the set holds 1 to 64 digests and that `issued_at` is strictly
+later than `P.issued_at`, sets `expires_at` to exactly 14 days later, signs
+in a private temporary directory, verifies the new pair under its own
+identity, checks bundle form and the 5-minute log-time rule, and pushes one
+non-forced commit on top of `custody-list-gcp` (failing without retrying if
+the push is refused).
+
+**Trust boundary.** A digest enters a custody list only when GitHub's own
+record of a release run on `main`, at a commit of `main`, shows that the
+release workflow rebuilt that commit twice with equal results and got this
+digest. A commit that only changes data on `main` cannot add a digest; it
+can at most point at another genuine release (and so re-list an old release's
+image, or collapse the list to it). What runs in the cloud project cannot
+add a digest either. The digest can be reproduced by anyone from the public
+source with `tools/build-release-oci.sh gcp <commit>`. This rests on the
+workflow code on `main` (any change to it is a public change to the
+repository) and on GitHub's record of workflow runs and their artifacts.
+
+**Failed releases.** A failed rollout leaves its transitional list in place,
 so the images of the release before it and the candidate both stay listed,
-and the daily re-issue keeps them listed, until a later release succeeds.
-A manually started job can propose a prune: it keeps only the digests it is
-given, each of which must already be listed, and the trust signer checks
-that the proposed set is a non-empty subset of the accepted list before
-signing and committing it. Pruning an image that still runs means it keeps
-the keys it holds and can pass them on, but can no longer be given any. A
-check warns when the list passes 16 digests, long before the limit of 64
-could stop a release from adding its own.
+and the daily re-issue keeps them listed, until a later release succeeds and
+writes a `final` Stage D policy. A digest that only ever ran through a
+manual change to an instance group is never listed, and instances of it
+cannot receive a key.
 
-A digest that only ever ran through a manual change to an instance group is
-never listed, and instances of it cannot receive a key.
+**Publishing, confirming and watching.** Both trust publishers
+(`.github/workflows/publish-trust-page.yml` and `tools/publish-trust-s3.sh`)
+stage the custody list after their existing copy and signature checks have
+passed (those checks never see custody files) and before uploading or
+syncing. The staging step runs under a 75-second limit and its failure is
+ignored. It compares two candidates: a shallow fetch of `custody-list-gcp`
+(read with `git show`, nothing checked out) and the pair currently served by
+that host. A candidate counts only if it passes every check of `P`, the
+log-time check, and has not expired by the runner's clock. Of the candidates
+that count, the one with the greater `issued_at` (the branch's on a tie) is
+written beside its destination and moved into
+`/gcp/custody-accepted.json` and `/gcp/custody-accepted.json.bundle`; if
+neither counts, neither destination path exists afterwards, and one file
+without the other is never left behind even when ended by a signal.
+
+After `issue` pushes, the `confirm` job checks both trust hosts
+(`https://trust.trustedrouter.com` and `https://trust.quill.lorehex.co`)
+every 20 seconds for 3 minutes. If both serve the expected verified pair, it
+succeeds. Otherwise it starts `publish-trust-page.yml` on `main` once (the
+S3 mirror follows it) and checks every 30 seconds for 8 minutes. Before each
+`issue` run, a `health` check verifies that the branch's pair (when the
+branch exists) passes the checks of `P`, is unexpired, at most 3 days old,
+names at most 16 digests, and matches both trust hosts byte-for-byte. When
+`issue` or `confirm` does not succeed, or `degraded` or `unhealthy` is true,
+a `report` job comments on (or creates, with no label) the single open issue
+titled `Custody list (gcp) needs attention` with the run link and sanitized
+one-line reasons, and fails the run.
+
+**What can still touch a release.**
+
+- The release workflow and the signing workflow are not changed and do not
+  run, wait for or read anything of the custody list. `main` gets no custody
+  commits.
+- The publishers gain one step each, limited to 75 seconds, whose failure is
+  ignored.
+- When nothing else has published a new list within three minutes, the
+  custody workflow starts one ordinary run of the trust page publisher. It
+  publishes `main`'s current content like any other run of it, and another
+  publisher run can queue behind it as behind any run today.
+- Custody jobs use hosted runners like every other job of the repository.
+
+A later change ("required mode") will make a release wait for a list that
+names its image before it rolls out. Nothing of that is wired here.
 
 **Verification.** The sidecar gets one endpoint, `POST
 /verify-custody-list`, taking a list's exact bytes and its bundle. It
 verifies the Sigstore bundle over those bytes with:
 
 - certificate identity exactly
-  `https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main`;
+  `https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main`;
 - OIDC issuer exactly `https://token.actions.githubusercontent.com`;
 - one signed certificate timestamp, one transparency log entry, and the
   log's signed integrated time (not a timestamp authority, not the current
@@ -314,7 +387,7 @@ already used.
   list names. Because lists expire, the last such export happens at most 15
   days and 5 minutes after the last list naming the image was issued. (A
   daily re-issue is a new list: a failed candidate stays listed until a
-  release succeeds or it is pruned.) What was exported just before can
+  later release succeeds.) What was exported just before can
   still arrive just after.
 - A later list removes an image only at holders that learn of the later
   list. A holder kept from newer lists keeps handing out under its last

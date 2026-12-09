@@ -1,0 +1,123 @@
+name: Publish custody list (gcp)
+
+# Signs and maintains the GCP custody list on its own branch (`custody-list-gcp`)
+# under an OIDC identity that signs nothing else:
+#
+#   https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main
+#
+# The release workflow (deploy-enclave-gcp.yml) and the GCP trust signer
+# (publish-trust-gcp.yml) do not run, wait for or read anything of the custody
+# list, and `main` receives no custody commits. When nothing else has published
+# a new list within three minutes, `confirm` starts one ordinary run of
+# publish-trust-page.yml.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "trust-page/gcp/stage-d-accepted.json"
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: custody-list-gcp
+  cancel-in-progress: false
+
+jobs:
+  issue:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
+    outputs:
+      list_sha256: ${{ steps.issue.outputs.list_sha256 }}
+      degraded: ${{ steps.issue.outputs.degraded }}
+      unhealthy: ${{ steps.health.outputs.unhealthy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - id: health
+        name: Check custody list health
+        run: |
+          if bash tools/custody-list-step.sh health; then
+            echo "unhealthy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "unhealthy=true" >> "$GITHUB_OUTPUT"
+          fi
+      - id: issue
+        name: Issue and push custody list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/custody-list-step.sh issue
+
+  confirm:
+    needs: issue
+    if: github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.issue.outputs.list_sha256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cosign-install
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        continue-on-error: true
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Confirm custody list on both trust hosts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA256: ${{ needs.issue.outputs.list_sha256 }}
+        run: bash tools/custody-list-step.sh confirm "${EXPECTED_SHA256}"
+
+  report:
+    needs: [issue, confirm]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'Lore-Hex/quill-cloud-proxy' &&
+      (needs.issue.result != 'success' ||
+       needs.confirm.result != 'success' ||
+       needs.issue.outputs.degraded == 'true' ||
+       needs.issue.outputs.unhealthy == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Report custody list problem
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_RESULT: ${{ needs.issue.result }}
+          CONFIRM_RESULT: ${{ needs.confirm.result }}
+          CUSTODY_DEGRADED: ${{ needs.issue.outputs.degraded }}
+          CUSTODY_UNHEALTHY: ${{ needs.issue.outputs.unhealthy }}
+          CUSTODY_LIST_SHA256: ${{ needs.issue.outputs.list_sha256 }}
+        run: bash tools/custody-list-step.sh report

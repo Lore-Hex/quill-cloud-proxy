@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""The custody list in the workflows: propose-and-promote isolation, byte
-identity of existing deploy and signing jobs against origin/main, permissions
-and concurrency boundaries, full lifecycle through the real workflow steps,
-and live publication checks.
+"""Workflow, publisher, and untouched-file invariants for the GCP custody list.
 
-The steps are run as written, the way Actions runs a step that names no shell
-(bash -e), with real git against a local origin and the stand-in programs of
-tools/test_custody_list_step.py. No network, no cloud CLI, no real signing.
+Does not read origin/main or any Git metadata of the repository that holds the
+code, so it passes identically in a detached copy without a .git directory and
+after merge to main.
 
 Run: python3 tools/test_custody_list_workflows.py
 """
+
 from __future__ import annotations
 
-import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -20,730 +18,421 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
 import yaml
 
-from test_check_trust_signatures import CERTIFICATE, CERTIFICATE_DER
-from test_custody_list_step import (
-    DEPLOY_IDENTITY, DIGEST_A, DIGEST_B, DIGEST_C, FAKE_COSIGN, FAKE_CURL, Harness, IDENTITY,
-    LIST, LIST_BUNDLE, MEDIA_TYPE, MIRROR, MIRROR_BUNDLE, PRIMARY, PRUNE_IDENTITY, REISSUE_IDENTITY,
-    REPO_SLUG, STRAY, a_bundle, a_list, a_statement, b64, sha256,
-)
-
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
-DEPLOY = "deploy-enclave-gcp.yml"
-SIGNER = "publish-trust-gcp.yml"
-REISSUE = "reissue-custody-list.yml"
-PRUNE = "prune-custody-list.yml"
-MODE_IF = "env.CUSTODY_LIST_MODE == 'report' || env.CUSTODY_LIST_MODE == 'required'"
-NEW_DEPLOY_JOBS = ("custody-propose-transition", "custody-propose-final")
-PRODUCER_PERMISSIONS = {"contents": "read", "id-token": "write", "actions": "write"}
-MAINTENANCE_LOCK = {"group": "custody-list-maintenance", "cancel-in-progress": False, "queue": "max"}
-CLOUD_OBSERVED = (
-    "running", "RUNNING_DIGESTS", "RUNNING_REFERENCES", "instance-groups", "list-instances", "instance-templates",
-    "GCP_ENCLAVE_MIGS_ACTUAL", "gcloud", "stage-d", "stage_d", "tee-image-reference", "metadata",
-    "gcp-auth", "setup-gcloud", "workload_identity",
+TOOLS = ROOT / "tools"
+
+UNTOUCHED_FILES = (
+    ".github/workflows/deploy-enclave-gcp.yml",
+    ".github/workflows/publish-trust-gcp.yml",
+    ".github/workflows/verify-trust-freshness.yml",
+    "tools/wait-stage-d-policy.sh",
+    "tools/check-trust-signatures.py",
+    "tools/test_check_trust_signatures.py",
+    "tools/check-trust-copies.py",
 )
 
+DELETED_FILES = (
+    ".github/workflows/reissue-custody-list.yml",
+    ".github/workflows/prune-custody-list.yml",
+    "tools/testdata/custody-accepted.json",
+)
 
-def text(name: str) -> str:
-    return (WORKFLOWS / name).read_text()
+SIGNER_IDENTITY = (
+    "https://github.com/Lore-Hex/quill-cloud-proxy/"
+    ".github/workflows/custody-list-gcp.yml@refs/heads/main"
+)
+OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 
-
-def workflow(name: str) -> dict:
-    return yaml.safe_load(text(name))
-
-
-def origin_text(name: str) -> str:
-    return subprocess.check_output(
-        ["git", "-C", str(ROOT), "show", f"origin/main:.github/workflows/{name}"],
-        text=True,
-    )
-
-
-def origin_workflow(name: str) -> dict:
-    return yaml.safe_load(origin_text(name))
-
-
-def steps(name: str, job: str) -> list[dict]:
-    return workflow(name)["jobs"][job]["steps"]
-
-
-def step(name: str, job: str, key: str) -> dict:
-    (found,) = [item for item in steps(name, job) if key in (item.get("id"), item.get("name"))]
-    return found
+CERTIFICATE_PEM = b"""-----BEGIN CERTIFICATE-----
+MIIBozCCAUmgAwIBAgIUeaC2wIdrZLC1as9lQoRi1gixThYwCgYIKoZIzj0EAwIw
+JjEkMCIGA1UEAwwbY2hlY2stdHJ1c3Qtc2lnbmF0dXJlcyB0ZXN0MCAXDTI2MDky
+NzExMjUxMVoYDzIxMjYwOTAzMTEyNTExWjAmMSQwIgYDVQQDDBtjaGVjay10cnVz
+dC1zaWduYXR1cmVzIHRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAT4qWXg
+VybmAlFzzPg2fEt+/R8L+Z4KOr7I7SmAGrB08K8GDzM9K5oLLWtGzRFfTx1ZwyIe
+PUguoLA5UN8fyZ32o1MwUTAdBgNVHQ4EFgQUQHbn1kAAIO+HK0P/61YnET6qLQww
+HwYDVR0jBBgwFoAUQHbn1kAAIO+HK0P/61YnET6qLQwwDwYDVR0TAQH/BAUwAwEB
+/zAKBggqhkjOPQQDAgNIADBFAiA/wn+FfBskIgkGF+aP/0ltO0NK+93ZOczXOcmv
+yKYEBgIhANdT2V/lJuuVRe3qR1WPqbqZCX9r0vSLI2nqQm9++i6j
+-----END CERTIFICATE-----
+"""
+CERTIFICATE_DER_B64 = "".join(CERTIFICATE_PEM.decode("ascii").splitlines()[1:-1])
 
 
-def code(script: str) -> str:
-    return "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+def _load_yaml(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def without_a_custody_list(site: Path) -> None:
-    for name in ("gcp/custody-accepted.json", "trust/gcp/custody-accepted.json"):
-        for path in (site / name, site / f"{name}.bundle"):
-            path.unlink(missing_ok=True)
+class CustodyWorkflowContractTests(unittest.TestCase):
+    def test_workflow_triggers_permissions_concurrency_jobs_and_pins(self) -> None:
+        wf_path = WORKFLOWS / "custody-list-gcp.yml"
+        raw = wf_path.read_text(encoding="utf-8")
+        doc = _load_yaml(wf_path)
 
+        self.assertEqual(doc["name"], "Publish custody list (gcp)")
+        self.assertNotIn("secrets.", raw)
+        self.assertNotIn("sign-blob", raw)
 
-class DeployWorkflowIsolation(unittest.TestCase):
-    """F1 and permissions: existing deploy jobs and steps are byte-identical to
-    origin/main; the two new jobs are isolated and carry no push credentials."""
+        # Exact triggers: push on stage-d-accepted.json, daily schedule, workflow_dispatch without inputs.
+        triggers = doc.get("on", doc.get(True))
+        self.assertEqual(set(triggers.keys()), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(triggers["push"], {"branches": ["main"], "paths": ["trust-page/gcp/stage-d-accepted.json"]})
+        self.assertEqual(len(triggers["schedule"]), 1)
+        cron_fields = triggers["schedule"][0]["cron"].split()
+        self.assertEqual(len(cron_fields), 5)
+        self.assertEqual(cron_fields[2:], ["*", "*", "*"])  # once a day
+        self.assertRegex(cron_fields[0], r"^[0-5]?[0-9]$")
+        self.assertRegex(cron_fields[1], r"^(?:[01]?[0-9]|2[0-3])$")
+        self.assertIn(triggers["workflow_dispatch"], ({}, None))
 
-    def test_existing_deploy_jobs_and_steps_are_identical_to_origin_main(self) -> None:
-        orig = origin_workflow(DEPLOY)
-        curr = workflow(DEPLOY)
-        self.assertEqual(set(curr["jobs"]) - set(orig["jobs"]), set(NEW_DEPLOY_JOBS))
-        self.assertEqual(set(orig["jobs"]) - set(curr["jobs"]), set())
-        for job_name, orig_job in orig["jobs"].items():
-            with self.subTest(job=job_name):
-                self.assertEqual(curr["jobs"][job_name], orig_job)
-                needs = orig_job.get("needs", [])
-                if isinstance(needs, str):
-                    needs = [needs]
-                for custody_job in NEW_DEPLOY_JOBS:
-                    self.assertNotIn(custody_job, needs)
-        # Only CUSTODY_LIST_MODE added to env; concurrency and permissions unchanged.
-        self.assertEqual(set(curr["env"]) - set(orig["env"]), {"CUSTODY_LIST_MODE"})
-        for key, value in orig["env"].items():
-            self.assertEqual(curr["env"][key], value)
-        self.assertEqual(curr["concurrency"], orig["concurrency"])
-        self.assertEqual(curr["permissions"], orig["permissions"])
-        # Only the two custody tool paths added to push triggers.
-        orig_paths = orig[True]["push"]["paths"]
-        curr_paths = curr[True]["push"]["paths"]
-        self.assertEqual(set(curr_paths) - set(orig_paths),
-                         {"tools/write-custody-list.py", "tools/custody-list-step.sh"})
-        self.assertEqual(set(orig_paths) - set(curr_paths), set())
+        # Top-level permissions empty; single workflow concurrency group.
+        self.assertEqual(doc["permissions"], {})
+        self.assertEqual(doc["concurrency"], {"group": "custody-list-gcp", "cancel-in-progress": False})
 
-    def test_the_mode_is_one_workflow_level_variable_set_to_report(self) -> None:
-        document = workflow(DEPLOY)
-        self.assertEqual(document["env"]["CUSTODY_LIST_MODE"], "report")
-        self.assertEqual(len(re.findall(r"^\s*CUSTODY_LIST_MODE:", text(DEPLOY), re.MULTILINE)), 1)
-        for name, job in document["jobs"].items():
-            self.assertNotIn("CUSTODY_LIST_MODE", job.get("env", {}), name)
-            for item in job.get("steps", []):
-                self.assertNotIn("CUSTODY_LIST_MODE", item.get("env", {}), item.get("name"))
-        # Comment explains how required mode will wire rollout later.
-        self.assertIn("rollout", text(DEPLOY).split("custody-propose-transition:", 1)[0].split("CUSTODY_LIST_MODE", 1)[1])
+        jobs = doc["jobs"]
+        self.assertEqual(set(jobs.keys()), {"issue", "confirm", "report"})
 
-    def test_the_two_new_deploy_jobs_have_exact_permissions_isolation_and_no_cloud_input(self) -> None:
-        jobs = workflow(DEPLOY)["jobs"]
-        trans = jobs["custody-propose-transition"]
-        final = jobs["custody-propose-final"]
-        self.assertEqual(trans["needs"], "build-and-release")
-        self.assertEqual(final["needs"], ["build-and-release", "finalize-trust-artifacts", "custody-propose-transition"])
-        self.assertIn("needs.custody-propose-transition.outputs.list_sha256 != ''", final["if"])
-        for name, job in (("custody-propose-transition", trans), ("custody-propose-final", final)):
+        # No job defines its own concurrency group.
+        for name, job in jobs.items():
             with self.subTest(job=name):
-                self.assertIs(job["continue-on-error"], True)
-                self.assertEqual(job["permissions"], PRODUCER_PERMISSIONS)
-                self.assertGreater(job["timeout-minutes"], 0)
-                self.assertLessEqual(job["timeout-minutes"], 30)
-                self.assertIn("github.ref == 'refs/heads/main'", job["if"])
-                self.assertIn(f"github.repository == '{REPO_SLUG}'", job["if"])
-                blob = json.dumps(job)
-                self.assertNotIn("TRUST_PUSH_TOKEN", blob)
-                self.assertNotIn("TR_TRUST_PUSH_DEPLOY_KEY", blob)
-                checkout = job["steps"][0]
-                self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
-                self.assertNotIn("token", checkout.get("with", {}))
-                propose = step(DEPLOY, name, "propose")
-                wait = step(DEPLOY, name, "wait")
-                self.assertEqual(propose["if"], f"${{{{ {MODE_IF} }}}}")
-                self.assertEqual(wait["if"], f"${{{{ ({MODE_IF}) && steps.propose.outputs.list_sha256 != '' }}}}")
-                self.assertEqual(propose["env"]["GH_TOKEN"], "${{ github.token }}")
-                self.assertEqual(propose["env"]["IMAGE_DIGEST"], "${{ needs.build-and-release.outputs.image_digest }}")
-                self.assertNotIn("${{", propose["run"])
-                self.assertNotIn("${{", wait["run"])
-                for word in CLOUD_OBSERVED:
-                    self.assertNotIn(word.lower(), (code(propose["run"]) + code(wait["run"]) + json.dumps(propose["env"])).lower())
+                self.assertNotIn("concurrency", job)
+                self.assertIn("timeout-minutes", job)
+                cond = str(job.get("if", ""))
+                self.assertIn("github.ref == 'refs/heads/main'", cond)
+                self.assertIn("github.repository == 'Lore-Hex/quill-cloud-proxy'", cond)
 
-    def test_the_custody_paths_never_start_a_rollout(self) -> None:
-        paths = workflow(DEPLOY)[True]["push"]["paths"]
-        for path in paths:
-            self.assertNotIn("trust-page", path)
-            self.assertNotIn("custody-accepted", path)
+        # Exact per-job permissions and id-token: write on issue only.
+        self.assertEqual(jobs["issue"]["permissions"], {"contents": "write", "id-token": "write", "actions": "read"})
+        self.assertEqual(jobs["confirm"]["permissions"], {"contents": "read", "actions": "write"})
+        self.assertEqual(jobs["report"]["permissions"], {"issues": "write", "contents": "read"})
+        for name in ("confirm", "report"):
+            self.assertNotIn("id-token", jobs[name]["permissions"])
 
-    def test_failing_propose_or_wait_step_warns_in_report_and_errors_in_required(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "tools").mkdir()
-            (root / "bin").mkdir()
-            (root / "bin" / "timeout").write_text(
-                '#!/usr/bin/env bash\nif [ "$1" = "-k" ]; then shift 2; fi\nshift\nexec "$@"\n'
-            )
-            (root / "bin" / "timeout").chmod(0o755)
-            for job_name in NEW_DEPLOY_JOBS:
-                for step_id in ("propose", "wait"):
-                    script = root / "tools" / "custody-list-step.sh"
-                    script.write_text("#!/usr/bin/env bash\nexit 7\n")
-                    step_sh = root / "step.sh"
-                    step_sh.write_text(step(DEPLOY, job_name, step_id)["run"])
-                    env_base = {
-                        "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
-                        "IMAGE_DIGEST": DIGEST_A,
-                        "EXPECTED_LIST_SHA256": "1" * 64,
-                    }
-                    with self.subTest(job=job_name, step=step_id):
-                        rep = subprocess.run(["bash", "-e", str(step_sh)], cwd=root,
-                                             env={**env_base, "CUSTODY_LIST_MODE": "report"},
-                                             capture_output=True, text=True)
-                        self.assertEqual(rep.returncode, 1)
-                        self.assertIn("::warning::custody list (report mode):", rep.stdout)
-                        self.assertNotIn("::error::", rep.stdout)
-                        req = subprocess.run(["bash", "-e", str(step_sh)], cwd=root,
-                                             env={**env_base, "CUSTODY_LIST_MODE": "required"},
-                                             capture_output=True, text=True)
-                        self.assertEqual(req.returncode, 1)
-                        self.assertIn("::error::custody list:", req.stdout)
-                        self.assertNotIn("::warning::", req.stdout)
-
-
-class PublishTrustGcpIsolation(unittest.TestCase):
-    """F1 and F2 in publish-trust-gcp.yml: sign job, concurrency, permissions
-    and push triggers are identical to origin/main; custody-promote is pinned
-    and isolated; plain custody data commits are never signed by sign."""
-
-    def test_sign_job_concurrency_permissions_and_push_triggers_are_identical_to_origin_main(self) -> None:
-        orig = origin_workflow(SIGNER)
-        curr = workflow(SIGNER)
-        self.assertEqual(set(curr["jobs"]) - set(orig["jobs"]), {"custody-promote"})
-        self.assertEqual(set(orig["jobs"]) - set(curr["jobs"]), set())
-        self.assertEqual(curr["jobs"]["sign"], orig["jobs"]["sign"])
-        self.assertEqual(curr["concurrency"], orig["concurrency"])
-        self.assertEqual(curr["permissions"], orig["permissions"])
-        self.assertEqual(curr[True]["push"], orig[True]["push"])
-        # Custody paths are NOT push triggers of publish-trust-gcp.yml.
-        for path in curr[True]["push"]["paths"]:
-            self.assertNotIn("custody-accepted", path)
-        # Exactly the four optional dispatch inputs.
-        inputs = curr[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(sorted(inputs), ["list_b64", "only", "statement_b64", "statement_bundle_b64"])
-        for name, spec in inputs.items():
-            self.assertIs(spec.get("required"), False, name)
-        # custody-promote condition, needs, timeout, permissions and checkout pinned.
-        promote_job = curr["jobs"]["custody-promote"]
-        self.assertEqual(promote_job["needs"], "sign")
-        self.assertEqual(
-            promote_job["if"],
-            "${{ github.event_name == 'workflow_dispatch' && inputs.only == 'custody' }}",
-        )
-        self.assertEqual(promote_job["timeout-minutes"], 10)
-        self.assertNotIn("permissions", promote_job)
-        self.assertEqual(promote_job["steps"][0], curr["jobs"]["sign"]["steps"][0])
-        # Comment explains why sign runs on every dispatch.
-        self.assertIn("concurrency group", text(SIGNER))
-        self.assertIn("one more ordinary signing", text(SIGNER))
-
-    def test_dispatch_inputs_reach_promote_only_through_env_never_run(self) -> None:
-        promote_step = step(SIGNER, "custody-promote", "Verify, sign and promote the proposed custody list")
-        self.assertEqual(promote_step["env"], {
-            "CUSTODY_LIST_B64": "${{ inputs.list_b64 }}",
-            "CUSTODY_STATEMENT_B64": "${{ inputs.statement_b64 }}",
-            "CUSTODY_STATEMENT_BUNDLE_B64": "${{ inputs.statement_bundle_b64 }}",
-        })
-        self.assertEqual(promote_step["run"].strip(), "bash tools/custody-list-step.sh promote")
-        for item in steps(SIGNER, "custody-promote"):
-            self.assertNotIn("${{", item.get("run", ""))
-            self.assertNotIn("inputs.", item.get("run", ""))
-
-    def _setup_signer_repo(self, root: Path) -> tuple[Harness, Path]:
-        h = Harness(root)
-        # Populate the existing GCP trust files in origin/main so the real `sign` job can sign them.
-        files: dict[str, bytes | None] = {}
-        trust_src = ROOT / "trust-page"
-        for rel in (
-            "trust/gcp-release.json", "gcp-release.json",
-            "trust/image-digest-gcp.txt", "image-digest-gcp.txt",
-            "trust/image-reference-gcp.txt", "image-reference-gcp.txt",
-            "trust/accepted-image-digests-gcp.txt", "accepted-image-digests-gcp.txt",
-            "trust/accepted-image-references-gcp.txt", "accepted-image-references-gcp.txt",
-            "gcp/stage-d-accepted.json", "trust/gcp/stage-d-accepted.json",
+        # Timeouts, dependencies, outputs and conditions.
+        self.assertEqual(jobs["issue"]["timeout-minutes"], 15)
+        self.assertEqual(jobs["confirm"]["timeout-minutes"], 12)
+        self.assertEqual(jobs["report"]["timeout-minutes"], 5)
+        self.assertEqual(set(jobs["issue"]["outputs"].keys()), {"list_sha256", "degraded", "unhealthy"})
+        self.assertEqual(jobs["confirm"]["needs"], "issue")
+        self.assertEqual(jobs["report"]["needs"], ["issue", "confirm"])
+        report_if = str(jobs["report"]["if"])
+        for token in (
+            "always()",
+            "needs.issue.result != 'success'",
+            "needs.confirm.result != 'success'",
+            "needs.issue.outputs.degraded == 'true'",
+            "needs.issue.outputs.unhealthy == 'true'",
         ):
-            files[f"trust-page/{rel}"] = (trust_src / rel).read_bytes()
-        h.push_to_main(files, "seed gcp trust files")
-        h.update_checkout()
-        return h, h.work
+            self.assertIn(token, report_if)
 
-    def _run_sign_job(self, h: Harness, **env: str) -> None:
-        merged = {
-            **h.env,
-            "FAKE_COSIGN_SIGN_IDENTITY": IDENTITY.format(plane="gcp"),
-            **env,
-        }
-        for name in (
-            "Sign the GCP Confidential Space record",
-            "Verify each signature under THIS workflow's identity",
-            "Commit bundles",
-        ):
-            script = h.root / "sign-step.sh"
-            script.write_text(step(SIGNER, "sign", name)["run"])
-            res = subprocess.run(["bash", "-e", str(script)], cwd=h.work, env=merged,
-                                 capture_output=True, text=True, timeout=60)
-            self.assertEqual(res.returncode, 0, f"{name}: {res.stdout}\n{res.stderr}")
+        # issue checks out with full history (fetch-depth: 0).
+        checkout_steps = [s for s in jobs["issue"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual(len(checkout_steps), 1)
+        self.assertEqual(checkout_steps[0].get("with", {}).get("fetch-depth"), 0)
 
-    def test_f1_custody_failure_at_each_of_ten_steps_never_blocks_sign_of_stage_d(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            h, _ = self._setup_signer_repo(Path(tmp).resolve())
-            now = int(time.time())
-            prior = a_list([DIGEST_B], now - 3600)
-            h.publish_list(prior)
-            h.update_checkout()
-
-            # Build a valid proposal, then force failure at each of the 10 steps in turn.
-            doc = a_list([DIGEST_A, DIGEST_B], now)
-            stmt = a_statement("transitional", doc, prior=prior, incoming=DIGEST_A,
-                               source_commit=h.main_head(), created_at=now)
-            bundle = a_bundle(stmt, identity=DEPLOY_IDENTITY, sha=h.main_head())
-            valid = {"list_b64": b64(doc), "statement_b64": b64(stmt), "statement_bundle_b64": b64(bundle)}
-
-            # First verify the real `sign` job signs and commits Stage D policy cleanly.
-            self._run_sign_job(h)
-            self.assertIsNotNone(h.on_main("trust-page/gcp/stage-d-accepted.json.bundle"))
-            self.assertIsNotNone(h.on_main("trust-page/trust/gcp/stage-d-accepted.json.bundle"))
-            custody_before = (h.on_main(LIST), h.on_main(MIRROR), h.on_main(LIST_BUNDLE), h.on_main(MIRROR_BUNDLE))
-
-            promote_script = step(SIGNER, "custody-promote", "Verify, sign and promote the proposed custody list")["run"]
-            off_stmt = a_statement("transitional", doc, prior=prior, incoming=DIGEST_A,
-                                   source_commit="0" * 40, created_at=now)
-            off_bundle = a_bundle(off_stmt, identity=DEPLOY_IDENTITY, sha="0" * 40)
-            bad_doc = a_list([DIGEST_A, DIGEST_B, STRAY], now)
-            bad_stmt = a_statement("transitional", bad_doc, prior=prior, incoming=DIGEST_A,
-                                   source_commit=h.main_head(), created_at=now)
-            bad_bundle = a_bundle(bad_stmt, identity=DEPLOY_IDENTITY, sha=h.main_head())
-            stale_prior = a_list([DIGEST_C], now - 7200)
-            ood_doc = a_list([DIGEST_A, DIGEST_C], now)
-            ood_stmt = a_statement("transitional", ood_doc, prior=stale_prior, incoming=DIGEST_A,
-                                   source_commit=h.main_head(), created_at=now)
-            ood_bundle = a_bundle(ood_stmt, identity=DEPLOY_IDENTITY, sha=h.main_head())
-
-            cases: list[tuple[int, dict[str, str], dict[str, str], int]] = [
-                (1, {**valid, "list_b64": "not-base64!"}, {}, 1),
-                (2, {**valid, "statement_b64": b64(b"{}\n")}, {}, 1),
-                (3, valid, {"FAKE_COSIGN_FAIL_VERIFY": "1"}, 1),
-                (4, {**valid, "list_b64": b64(a_list([DIGEST_C], now))}, {}, 1),
-                (5, {"list_b64": b64(doc), "statement_b64": b64(off_stmt), "statement_bundle_b64": b64(off_bundle)}, {}, 1),
-                (6, {"list_b64": b64(ood_doc), "statement_b64": b64(ood_stmt), "statement_bundle_b64": b64(ood_bundle)}, {}, 0),
-                (7, {"list_b64": b64(bad_doc), "statement_b64": b64(bad_stmt), "statement_bundle_b64": b64(bad_bundle)}, {}, 1),
-                (8, valid, {"FAKE_OUTSIDE_CLOCK": "unreachable"}, 1),
-                (9, valid, {"FAKE_COSIGN_FAIL_SIGN": "1"}, 42),
-            ]
-            for step_num, fields, extra_env, expected_rc in cases:
-                with self.subTest(step=step_num):
-                    res = subprocess.run(
-                        ["bash", "-e", "-c", promote_script],
-                        cwd=h.work,
-                        env={
-                            **h.env,
-                            "FAKE_COSIGN_SIGN_IDENTITY": IDENTITY.format(plane="gcp"),
-                            "CUSTODY_LIST_B64": fields["list_b64"],
-                            "CUSTODY_STATEMENT_B64": fields["statement_b64"],
-                            "CUSTODY_STATEMENT_BUNDLE_B64": fields["statement_bundle_b64"],
-                            **extra_env,
-                        },
-                        capture_output=True, text=True, timeout=60,
+        # All actions pinned by 40-hex commit SHA.
+        for name, job in jobs.items():
+            for step in job["steps"]:
+                uses = step.get("uses")
+                if uses:
+                    self.assertRegex(
+                        uses,
+                        r"^(?:actions/[A-Za-z0-9._-]+|Lore-Hex/quill-cloud-proxy/\.github/actions/[a-z0-9-]+)@[0-9a-f]{40}$",
+                        f"unpinned action in {name}: {uses}",
                     )
-                    self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
-                    # Stage D policy bundle still intact and custody files untouched.
-                    self.assertEqual((h.on_main(LIST), h.on_main(MIRROR),
-                                      h.on_main(LIST_BUNDLE), h.on_main(MIRROR_BUNDLE)), custody_before)
-            # Step 10: push refused on custody-promote; sign still succeeded beforehand and custody untouched.
-            pre_receive = h.origin / "hooks" / "pre-receive"
-            pre_receive.write_text("#!/usr/bin/env bash\nexit 1\n")
-            pre_receive.chmod(0o755)
-            res10 = subprocess.run(
-                ["bash", "-e", "-c", promote_script],
-                cwd=h.work,
-                env={
-                    **h.env,
-                    "FAKE_COSIGN_SIGN_IDENTITY": IDENTITY.format(plane="gcp"),
-                    "CUSTODY_LIST_B64": valid["list_b64"],
-                    "CUSTODY_STATEMENT_B64": valid["statement_b64"],
-                    "CUSTODY_STATEMENT_BUNDLE_B64": valid["statement_bundle_b64"],
-                },
-                capture_output=True, text=True, timeout=60,
-            )
-            pre_receive.unlink()
-            self.assertNotEqual(res10.returncode, 0)
-            self.assertEqual((h.on_main(LIST), h.on_main(MIRROR),
-                              h.on_main(LIST_BUNDLE), h.on_main(MIRROR_BUNDLE)), custody_before)
-            # Run `sign` again after all custody failures: Stage D policy still signs & commits cleanly.
-            h.update_checkout()
-            self._run_sign_job(h)
-            self.assertIsNotNone(h.on_main("trust-page/gcp/stage-d-accepted.json.bundle"))
 
-    def test_f2_a_plain_data_commit_changing_the_custody_list_is_not_signed_by_sign(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            h, _ = self._setup_signer_repo(Path(tmp).resolve())
-            hand_written = a_list([STRAY], int(time.time()))
-            h.push_to_main({LIST: hand_written, MIRROR: hand_written}, "hand-written data commit")
-            h.update_checkout()
-            (h.root / "cosign.jsonl").write_text("")
-            self._run_sign_job(h)
-            # No custody bundle was produced or committed, and cosign never touched custody-accepted.json.
-            self.assertIsNone(h.on_main(LIST_BUNDLE))
-            self.assertIsNone(h.on_main(MIRROR_BUNDLE))
-            for call in h.cosign_calls():
-                self.assertNotIn("custody-accepted", " ".join(call))
+    def test_sign_blob_occurs_exactly_once_in_the_custody_change_inside_issue(self) -> None:
+        checked_files = (
+            WORKFLOWS / "custody-list-gcp.yml",
+            WORKFLOWS / "publish-trust-page.yml",
+            TOOLS / "publish-trust-s3.sh",
+            TOOLS / "write-custody-list.py",
+            TOOLS / "custody-list-step.sh",
+        )
+        occurrences: list[tuple[str, int, str]] = []
+        for path in checked_files:
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if "sign-blob" in line:
+                    occurrences.append((path.relative_to(ROOT).as_posix(), lineno, line.strip()))
+        self.assertEqual(len(occurrences), 1, occurrences)
+        rel_path, lineno, line = occurrences[0]
+        self.assertEqual(rel_path, "tools/custody-list-step.sh")
+        self.assertIn("cosign sign-blob --new-bundle-format", line)
+
+        # Confirm that line sits inside the issue() function body.
+        script_lines = (TOOLS / "custody-list-step.sh").read_text(encoding="utf-8").splitlines()
+        issue_start = next(i for i, l in enumerate(script_lines, start=1) if l.startswith("issue()"))
+        next_fn = next(
+            i for i, l in enumerate(script_lines[issue_start:], start=issue_start + 1)
+            if l.startswith("stage()")
+        )
+        self.assertTrue(issue_start < lineno < next_fn, f"sign-blob at line {lineno} outside issue()")
 
 
-class AWholeLifeOfTheList(unittest.TestCase):
-    """The first list ever, normal releases, failed releases, a daily re-issue
-    and a prune: the real workflow steps through propose, dispatch and promote."""
+class PublisherIntegrationTests(unittest.TestCase):
+    def test_publish_trust_page_has_only_the_bounded_stage_step_in_exact_position(self) -> None:
+        wf_path = WORKFLOWS / "publish-trust-page.yml"
+        doc = _load_yaml(wf_path)
+        triggers = doc.get("on", doc.get(True))
+        self.assertNotIn("custody", json.dumps(triggers).lower())
 
-    D = {number: "sha256:" + str(number) * 64 for number in range(1, 7)}
+        steps = doc["jobs"]["publish"]["steps"]
+        verify_idx = next(i for i, s in enumerate(steps) if s.get("name") == "Verify each bundle signs its document")
+        configure_idx = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/configure-pages@"))
+        self.assertEqual(configure_idx, verify_idx + 2, "expected exactly one step between verify and configure-pages")
 
-    def setUp(self) -> None:
-        self._directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self._directory.cleanup)
-        self.h = Harness(Path(self._directory.name).resolve())
-        self.history: list[tuple[str, list[str]]] = []
-        self.issued: list[int] = []
-        self.run_id = 200000
-
-    def _run_workflow_step(self, wf: str, job: str, key: str, *, cwd: Path | None = None, **env: str) -> subprocess.CompletedProcess[str]:
-        script = step(wf, job, key)["run"]
-        return subprocess.run(
-            ["bash", "-e", "-c", script],
-            cwd=cwd or self.h.work,
-            env={**self.h.env, "CUSTODY_LIST_MODE": "report", **env},
-            capture_output=True, text=True, timeout=60,
+        stage_step = steps[verify_idx + 1]
+        self.assertEqual(stage_step["name"], "Stage the custody list")
+        self.assertIs(stage_step["continue-on-error"], True)
+        self.assertEqual(stage_step["timeout-minutes"], 2)
+        self.assertEqual(
+            stage_step["run"].strip(),
+            "timeout 75 bash tools/custody-list-step.sh stage trust-page https://trust.trustedrouter.com",
         )
 
-    def _promote_last_dispatch_and_serve(self, label: str) -> bytes:
-        dispatch = self.h.dispatches()[-1]
-        self.assertEqual(dispatch["workflow"], SIGNER)
-        self.assertEqual(dispatch["ref"], "main")
-        self.assertEqual(dispatch["fields"]["only"], "custody")
-        res = self._run_workflow_step(
-            SIGNER, "custody-promote", "Verify, sign and promote the proposed custody list",
-            FAKE_COSIGN_SIGN_IDENTITY=IDENTITY.format(plane="gcp"),
-            CUSTODY_LIST_B64=dispatch["fields"]["list_b64"],
-            CUSTODY_STATEMENT_B64=dispatch["fields"]["statement_b64"],
-            CUSTODY_STATEMENT_BUNDLE_B64=dispatch["fields"]["statement_bundle_b64"],
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        doc = self.h.on_main(LIST)
-        bnd = self.h.on_main(LIST_BUNDLE)
-        assert doc is not None and bnd is not None
-        self.assertEqual(self.h.on_main(MIRROR), doc)
-        self.assertEqual(self.h.on_main(MIRROR_BUNDLE), bnd)
-        self.h.serve_main()
-        self.history.append((label, json.loads(doc)["image_digests"]))
-        self.issued.append(json.loads(doc)["issued_at"])
-        time.sleep(1.1)
-        return doc
+        # No other step (including live checks) mentions custody.
+        for i, step in enumerate(steps):
+            if i == verify_idx + 1:
+                continue
+            self.assertNotIn("custody", json.dumps(step).lower(), f"unexpected custody mention in step {i}: {step.get('name')}")
 
-    def _propose_transition(self, number: int, trigger_commit: str) -> str:
-        self.run_id += 1
-        self.h.reset_outputs()
-        self.h.git(self.h.work, "fetch", "--quiet", "origin", "main")
-        self.h.git(self.h.work, "checkout", "--quiet", "--detach", trigger_commit)
-        res = self._run_workflow_step(
-            DEPLOY, "custody-propose-transition", "propose",
-            IMAGE_DIGEST=self.D[number],
-            GITHUB_SHA=trigger_commit,
-            GITHUB_RUN_ID=str(self.run_id),
-            FAKE_COSIGN_SIGN_IDENTITY=DEPLOY_IDENTITY,
-            FAKE_COSIGN_SIGN_SHA=trigger_commit,
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        proposed_sha = self.h.outputs()["list_sha256"]
-        doc = self._promote_last_dispatch_and_serve(f"release {number}: before the rollout")
-        self.assertEqual(sha256(doc), proposed_sha)
-        self.h.reset_outputs()
-        waited = self._run_workflow_step(
-            DEPLOY, "custody-propose-transition", "wait",
-            EXPECTED_LIST_SHA256=proposed_sha,
-            CUSTODY_PUBLISHED_WAIT_ATTEMPTS="1",
-            CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS="0",
-        )
-        self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
-        self.assertEqual(self.h.outputs()["published_sha256"], proposed_sha)
-        return proposed_sha
+    def test_publish_trust_s3_yml_does_not_mention_custody(self) -> None:
+        self.assertNotIn("custody", (WORKFLOWS / "publish-trust-s3.yml").read_text(encoding="utf-8").lower())
 
-    def _propose_final(self, number: int, trigger_commit: str) -> None:
-        self.h.reset_outputs()
-        res = self._run_workflow_step(
-            DEPLOY, "custody-propose-final", "propose",
-            IMAGE_DIGEST=self.D[number],
-            GITHUB_SHA=trigger_commit,
-            GITHUB_RUN_ID=str(self.run_id),
-            FAKE_COSIGN_SIGN_IDENTITY=DEPLOY_IDENTITY,
-            FAKE_COSIGN_SIGN_SHA=trigger_commit,
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        proposed_sha = self.h.outputs()["list_sha256"]
-        doc = self._promote_last_dispatch_and_serve(f"release {number}: after the rollout")
-        self.assertEqual(sha256(doc), proposed_sha)
-        self.h.reset_outputs()
-        waited = self._run_workflow_step(
-            DEPLOY, "custody-propose-final", "wait",
-            EXPECTED_LIST_SHA256=proposed_sha,
-            CUSTODY_PUBLISHED_WAIT_ATTEMPTS="1",
-            CUSTODY_PUBLISHED_WAIT_SLEEP_SECONDS="0",
-        )
-        self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
-        self.assertEqual(self.h.outputs()["published_sha256"], proposed_sha)
-
-    def test_the_digests_in_each_list_from_the_first_release_to_a_prune(self) -> None:
-        D = self.D
-        c1 = self.h.main_head()
-        self._propose_transition(1, c1)
-        # Release 2 starts from an older commit while release 1 is rolling.
-        c2 = self.h.main_head()
-        self._propose_final(1, c1)
-        self._propose_transition(2, c2)
-        c3 = self.h.main_head()
-        self._propose_final(2, c2)
-        # Release 3 fails rollout: no final proposal.
-        self._propose_transition(3, c3)
-        c4 = self.h.main_head()
-        # Release 4 succeeds.
-        self._propose_transition(4, c4)
-        self._propose_final(4, c4)
-        # Daily re-issue.
-        self.run_id += 1
-        self.h.reset_outputs()
-        reissue_sha = self.h.main_head()
-        res = self._run_workflow_step(
-            REISSUE, "reissue", "propose",
-            GITHUB_SHA=reissue_sha,
-            GITHUB_RUN_ID=str(self.run_id),
-            FAKE_COSIGN_SIGN_IDENTITY=REISSUE_IDENTITY,
-            FAKE_COSIGN_SIGN_SHA=reissue_sha,
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        proposed_sha = self.h.outputs()["list_sha256"]
-        self.assertEqual(sha256(self._promote_last_dispatch_and_serve("daily re-issue")), proposed_sha)
-        # Releases 5 and 6 fail; operator prunes keeping D[4].
-        self._propose_transition(5, self.h.main_head())
-        self._propose_transition(6, self.h.main_head())
-        self.run_id += 1
-        self.h.reset_outputs()
-        prune_sha = self.h.main_head()
-        pruned = self._run_workflow_step(
-            PRUNE, "prune", "propose",
-            CUSTODY_PRUNE_KEEP=D[4],
-            GITHUB_SHA=prune_sha,
-            GITHUB_RUN_ID=str(self.run_id),
-            FAKE_COSIGN_SIGN_IDENTITY=PRUNE_IDENTITY,
-            FAKE_COSIGN_SIGN_SHA=prune_sha,
-        )
-        self.assertEqual(pruned.returncode, 0, pruned.stdout + pruned.stderr)
-        self._promote_last_dispatch_and_serve("prune, keeping the image in production")
-
-        self.assertEqual(self.history, [
-            ("release 1: before the rollout", [D[1]]),
-            ("release 1: after the rollout", [D[1]]),
-            ("release 2: before the rollout", [D[1], D[2]]),
-            ("release 2: after the rollout", [D[2]]),
-            ("release 3: before the rollout", [D[2], D[3]]),
-            ("release 4: before the rollout", [D[2], D[3], D[4]]),
-            ("release 4: after the rollout", [D[4]]),
-            ("daily re-issue", [D[4]]),
-            ("release 5: before the rollout", [D[4], D[5]]),
-            ("release 6: before the rollout", [D[4], D[5], D[6]]),
-            ("prune, keeping the image in production", [D[4]]),
-        ])
-        self.assertEqual(self.issued, sorted(set(self.issued)))
-        # Every commit on main touching the custody list touched all four served files together.
-        commits = self.h.git(self.h.origin, "log", "--format=%H", "refs/heads/main", "--", LIST).splitlines()
-        self.assertEqual(len(commits), 11)
-        for commit in commits:
-            touched = sorted(self.h.git(self.h.origin, "diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines())
-            self.assertEqual(touched, sorted([LIST, MIRROR, LIST_BUNDLE, MIRROR_BUNDLE]))
-            subject = self.h.git(self.h.origin, "show", "-s", "--format=%s", commit)
-            self.assertRegex(subject, r"^\[bot\] custody list: (transitional|final|reissue|prune) ")
-
-
-class Publishing(unittest.TestCase):
-    """publish-trust-page.yml's live check, with and without a custody list."""
-
-    FILES = ("gcp/custody-accepted.json", "trust/gcp/custody-accepted.json",
-             "gcp/custody-accepted.json.bundle", "trust/gcp/custody-accepted.json.bundle")
-
-    def setUp(self) -> None:
-        self._directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self._directory.cleanup)
-        self.root = Path(self._directory.name)
-        shutil.copytree(ROOT / "trust-page", self.root / "trust-page")
-        without_a_custody_list(self.root / "trust-page")
-        (self.root / "bin").mkdir()
-        (self.root / "bin" / "curl").write_text(FAKE_CURL)
-        (self.root / "bin" / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
-        for name in ("curl", "sleep"):
-            (self.root / "bin" / name).chmod(0o755)
-        self.log = self.root / "curl.log"
-        self.log.touch()
-        self.env = {**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "GITHUB_RUN_ID": "offline",
-                    "FAKE_CURL_LOG": str(self.log), "FAKE_SERVED": str(self.root / "served")}
-
-    def add_list(self) -> None:
-        document = a_list([DIGEST_A], 1788471000)
-        for name in self.FILES:
-            path = self.root / "trust-page" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(a_bundle(document) if name.endswith(".bundle") else document)
-
-    def serve(self) -> Path:
-        served = self.root / "served" / PRIMARY
-        shutil.rmtree(served, ignore_errors=True)
-        shutil.copytree(self.root / "trust-page", served)
-        return served
-
-    def check(self) -> subprocess.CompletedProcess[str]:
-        script = step("publish-trust-page.yml", "publish", "Verify every plane's record and bundle actually published")["run"]
-        script = script.replace("/tmp/body", str(self.root / "body"))
-        self.log.write_text("")
-        return subprocess.run(["bash", "-e", "-c", script], cwd=self.root, env=self.env, capture_output=True, text=True)
-
-    def fetched(self) -> list[str]:
-        return [url.split("?")[0].removeprefix(f"https://{PRIMARY}/") for url in self.log.read_text().splitlines()]
-
-    def test_without_a_custody_list_none_of_its_urls_is_asked_for(self) -> None:
-        self.serve()
-        result = self.check()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse([name for name in self.fetched() if "custody" in name])
-        self.assertIn("gcp/stage-d-accepted.json", self.fetched())
-
-    def test_with_a_custody_list_all_four_urls_must_serve_the_repository_bytes(self) -> None:
-        self.add_list()
-        served = self.serve()
-        result = self.check()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for name in self.FILES:
-            self.assertIn(name, self.fetched())
-        for name in self.FILES:
-            original = (served / name).read_bytes()
-            for failure in ("missing", "different bytes"):
-                with self.subTest(name=name, failure=failure):
-                    if failure == "missing":
-                        (served / name).unlink()
-                    else:
-                        (served / name).write_bytes(original + b"\n")
-                    result = self.check()
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"https://{PRIMARY}/{name}", result.stdout)
-                    self.assertIn("is not published (HTTP 404)" if failure == "missing"
-                                  else "differs from the repo copy", result.stdout)
-                    (served / name).write_bytes(original)
-
-    def test_a_list_in_the_repository_without_its_copy_is_reported(self) -> None:
-        self.add_list()
-        self.serve()
-        (self.root / "trust-page" / "trust/gcp/custody-accepted.json").unlink()
-        result = self.check()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("trust/gcp/custody-accepted.json differs from the repo copy", result.stdout)
-
-
-class TheOtherWorkflows(unittest.TestCase):
-    def test_reissue_and_prune_share_their_own_queued_concurrency_group_and_permissions(self) -> None:
-        for name, job in ((REISSUE, "reissue"), (PRUNE, "prune")):
-            with self.subTest(workflow=name):
-                doc = workflow(name)
-                self.assertEqual(doc["concurrency"], MAINTENANCE_LOCK)
-                self.assertNotEqual(doc["concurrency"]["group"], workflow(DEPLOY)["concurrency"]["group"])
-                self.assertEqual(doc["permissions"], PRODUCER_PERMISSIONS)
-                self.assertNotIn("permissions", doc["jobs"][job])
-                self.assertEqual(list(doc["jobs"]), [job])
-                self.assertEqual(doc["jobs"][job]["if"],
-                                 f"${{{{ github.ref == 'refs/heads/main' && github.repository == '{REPO_SLUG}' }}}}")
-                self.assertGreater(doc["jobs"][job]["timeout-minutes"], 0)
-                self.assertLessEqual(doc["jobs"][job]["timeout-minutes"], 30)
-                checkout = steps(name, job)[0]
-                self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
-                self.assertEqual(checkout["with"], {"ref": "main"})
-                blob = text(name)
-                for forbidden in ("TRUST_PUSH_TOKEN", "TR_TRUST_PUSH_DEPLOY_KEY", "gcp-auth",
-                                  "setup-gcloud", "aws-credentials", "gcloud ", "workload_identity"):
-                    self.assertNotIn(forbidden, blob)
-                propose = step(name, job, "propose")
-                self.assertEqual(propose["env"]["GH_TOKEN"], "${{ github.token }}")
-                self.assertEqual(propose["run"], f"bash tools/custody-list-step.sh propose {job}")
-                wait = steps(name, job)[-1]
-                self.assertEqual(wait["run"], 'bash tools/custody-list-step.sh wait-published "${LIST_SHA256}"')
-                self.assertEqual(wait["env"]["LIST_SHA256"], "${{ steps.propose.outputs.list_sha256 }}")
-
-        # Reissue triggers daily and manually; skips wait when no list exists.
-        r_triggers = workflow(REISSUE)[True]
-        self.assertEqual(sorted(r_triggers), ["schedule", "workflow_dispatch"])
-        (schedule,) = r_triggers["schedule"]
-        self.assertRegex(schedule["cron"], r"^\d+ \d+ \* \* \*$")
-        self.assertEqual(steps(REISSUE, "reissue")[-1]["if"], "${{ steps.propose.outputs.list_sha256 != '' }}")
-
-        # Prune triggers manually with required `keep` input passed via env, never run.
-        p_triggers = workflow(PRUNE)[True]
-        self.assertEqual(list(p_triggers), ["workflow_dispatch"])
-        self.assertEqual(list(p_triggers["workflow_dispatch"]["inputs"]), ["keep"])
-        self.assertIs(p_triggers["workflow_dispatch"]["inputs"]["keep"]["required"], True)
-        self.assertEqual(step(PRUNE, "prune", "propose")["env"]["CUSTODY_PRUNE_KEEP"], "${{ inputs.keep }}")
-        self.assertNotIn("inputs.keep", "".join(item.get("run", "") for item in steps(PRUNE, "prune")))
-        self.assertNotIn("if", steps(PRUNE, "prune")[-1])
-
-    def test_the_prune_workflow_says_what_pruning_means_for_a_running_image(self) -> None:
-        header = text(PRUNE).split("\nname: ", 1)[0]
-        self.assertTrue(all(line.startswith("#") for line in header.splitlines()))
-        flat = " ".join(line.lstrip("# ") for line in header.splitlines())
-        for sentence in (
-            "WHAT IT MEANS FOR AN IMAGE THAT IS STILL RUNNING.",
-            "keeps the keys it already holds and can still pass them on",
-            "It cannot be GIVEN keys any more",
-            "Nothing in the cloud project is looked at",
-        ):
-            self.assertIn(sentence, flat)
-
-    def test_the_step_script_never_forces_amends_rebases_or_reads_cloud_state(self) -> None:
-        script = code((ROOT / "tools" / "custody-list-step.sh").read_text())
-        for forbidden in ("--force", "push -f", "+HEAD", "--amend", "git rebase", "git merge", "git pull"):
-            self.assertNotIn(forbidden, script)
-        for word in CLOUD_OBSERVED:
-            self.assertNotIn(word.lower(), script.lower())
-        self.assertNotIn("cosign", code((ROOT / "tools" / "write-custody-list.py").read_text().split('"""', 2)[2]))
-
-    def test_the_freshness_check_is_a_job_of_its_own(self) -> None:
-        document = workflow("verify-trust-freshness.yml")
-        self.assertEqual(sorted(document["jobs"]), ["custody-list", "verify"])
-        job = document["jobs"]["custody-list"]
-        self.assertNotIn("needs", job)
-        self.assertNotIn("if", job)
-        check = step("verify-trust-freshness.yml", "custody-list", "Check the newest signed custody list")
-        self.assertIn("bash tools/custody-list-step.sh freshness", check["run"])
-        self.assertIn("set -o pipefail", check["run"])
-        self.assertNotIn("continue-on-error", check)
-        self.assertNotIn("CUSTODY_FRESHNESS", text("verify-trust-freshness.yml"))
-        self.assertNotIn("env", check)
-        self.assertGreater(job["timeout-minutes"], 30)
-        self.assertLessEqual(job["timeout-minutes"], 60)
-        issue = step("verify-trust-freshness.yml", "custody-list", "Open an issue when the custody list is stale or too long")
-        self.assertEqual(issue["if"], "failure()")
-        self.assertIn("prune-custody-list.yml", issue["run"])
-        self.assertIn("reissue-custody-list.yml", issue["run"])
-
-    def test_the_tests_run_in_ci(self) -> None:
-        listed = step("ci.yml", "trust-page-validation", "Test deploy gate helpers")["run"].splitlines()
-        for name in ("test_custody_list.py", "test_custody_list_step.py", "test_custody_list_workflows.py"):
-            self.assertIn(f"python3 tools/{name}", [line.strip() for line in listed])
-            self.assertTrue((ROOT / "tools" / name).is_file())
-
-    def test_the_checker_requires_the_new_bundle_format_at_the_custody_paths(self) -> None:
-        spec = importlib.util.spec_from_file_location("check_trust_signatures", ROOT / "tools/check-trust-signatures.py")
+    def test_publish_trust_s3_script_stages_safely_and_always_syncs_on_stage_failure_or_timeout(self) -> None:
+        # Load check-trust-signatures.py to build a valid signed trust-page tree.
+        spec = importlib.util.spec_from_file_location("check_sigs", TOOLS / "check-trust-signatures.py")
         assert spec is not None and spec.loader is not None
         check = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(check)
-        for path in ("gcp/custody-accepted.json", "trust/gcp/custody-accepted.json"):
-            self.assertEqual(check.plane_of(path), "gcp")
-            self.assertTrue(check.protobuf_bundle(path))
-        for path in ("custody-accepted.json", "trust/custody-accepted.json", "aws/custody-accepted.json",
-                     "gcp/custody-accepted.json.sig", "gcp/custody-accepted-old.json"):
-            self.assertIsNone(check.plane_of(path))
-        self.assertEqual(MEDIA_TYPE, "application/vnd.dev.sigstore.bundle.v0.3+json")
+
+        script_text = (TOOLS / "publish-trust-s3.sh").read_text(encoding="utf-8")
+        self.assertIn("https://trust.quill.lorehex.co", script_text)
+        self.assertIn("timeout 75", script_text)
+        # Constant URL, not derived from $bucket.
+        stage_line = next(l for l in script_text.splitlines() if "custody-list-step.sh" in l and not l.lstrip().startswith("#"))
+        self.assertIn("https://trust.quill.lorehex.co", stage_line)
+        self.assertNotIn("bucket", stage_line)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin.git"
+            repo = root / "repo"
+            site = repo / "trust-page"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            aws_log = root / "aws.jsonl"
+            synced_files_log = root / "synced-files.json"
+
+            subprocess.check_call(["git", "init", "--bare", "--initial-branch=main", str(origin)], stdout=subprocess.DEVNULL)
+            subprocess.check_call(["git", "clone", "--quiet", str(origin), str(repo)])
+            subprocess.check_call(["git", "-C", str(repo), "config", "user.name", "Test"])
+            subprocess.check_call(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"])
+
+            tools_copy = repo / "tools"
+            tools_copy.mkdir()
+            for name in (
+                "publish-trust-s3.sh",
+                "check-trust-copies.py",
+                "check-trust-signatures.py",
+                "custody-list-step.sh",
+                "write-custody-list.py",
+                "write-stage-d-policy.py",
+            ):
+                shutil.copy2(TOOLS / name, tools_copy / name)
+
+            # Build a fully signed trust-page tree matching check-trust-copies & check-trust-signatures.
+            cert_b64 = __import__("base64").b64encode(CERTIFICATE_PEM).decode("ascii")
+            for plane, patterns in check.SIGNED_BY.items():
+                for pattern in patterns:
+                    rel = "trust/retractions/2026-08-15-aws-pcr0.json" if "*" in pattern else pattern
+                    doc_path = site / rel
+                    doc_path.parent.mkdir(parents=True, exist_ok=True)
+                    doc_path.write_text(f"{doc_path.name}\n", encoding="utf-8")
+                    bundle: dict = {
+                        "fake_sha256": hashlib.sha256(doc_path.read_bytes()).hexdigest(),
+                        "fake_identity": check.IDENTITY.format(plane=plane),
+                        "fake_issuer": OIDC_ISSUER,
+                    }
+                    if doc_path.name == "stage-d-accepted.json":
+                        bundle["mediaType"] = "application/vnd.dev.sigstore.bundle.v0.3+json"
+                        bundle["verificationMaterial"] = {"certificate": {"rawBytes": CERTIFICATE_DER_B64}}
+                    else:
+                        bundle["cert"] = cert_b64
+                    doc_path.with_name(doc_path.name + ".bundle").write_text(json.dumps(bundle), encoding="utf-8")
+            (site / "index.html").write_text("<html></html>\n", encoding="utf-8")
+            subprocess.check_call(["git", "-C", str(repo), "add", "."])
+            subprocess.check_call(["git", "-C", str(repo), "commit", "-qm", "init"])
+            subprocess.check_call(["git", "-C", str(repo), "push", "-q", "origin", "main"])
+
+            # Doubles: cosign, aws, curl (404), timeout (configurable mode), python3 wrapper.
+            (bin_dir / "python3").write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+            (bin_dir / "python3").chmod(0o755)
+            (bin_dir / "cosign").write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!{sys.executable}
+                    import hashlib, json, sys
+                    args = sys.argv[1:]
+                    def val(f): return args[args.index(f) + 1]
+                    b = json.load(open(val("--bundle"), encoding="utf-8"))
+                    d = hashlib.sha256(open(args[-1], "rb").read()).hexdigest()
+                    ok = (
+                        args[0] == "verify-blob"
+                        and b.get("fake_sha256") == d
+                        and b.get("fake_identity") == val("--certificate-identity")
+                        and val("--certificate-oidc-issuer") == {OIDC_ISSUER!r}
+                    )
+                    sys.exit(0 if ok else 1)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (bin_dir / "cosign").chmod(0o755)
+            (bin_dir / "aws").write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!{sys.executable}
+                    import json, os, pathlib, sys
+                    with open(os.environ["AWS_LOG"], "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(sys.argv[1:]) + "\\n")
+                    src = pathlib.Path(sys.argv[3])
+                    files = sorted(p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file())
+                    pathlib.Path(os.environ["SYNCED_FILES_LOG"]).write_text(json.dumps(files))
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (bin_dir / "aws").chmod(0o755)
+            (bin_dir / "curl").write_text("#!/bin/sh\nexit 22\n", encoding="utf-8")
+            (bin_dir / "curl").chmod(0o755)
+            (bin_dir / "timeout").write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!{sys.executable}
+                    import os, subprocess, sys
+                    mode = os.environ.get("TIMEOUT_MODE", "run")
+                    if mode == "fail":
+                        sys.exit(1)
+                    if mode == "timeout":
+                        sys.exit(124)
+                    # Pass through to the wrapped command (drop duration arg).
+                    sys.exit(subprocess.run(sys.argv[2:], check=False).returncode)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (bin_dir / "timeout").chmod(0o755)
+
+            base_env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "AWS_LOG": str(aws_log),
+                "SYNCED_FILES_LOG": str(synced_files_log),
+            }
+
+            # Case 1, 2, 3: stage fails, stage hits timeout, or custody branch does not exist ->
+            # mirror script STILL syncs, and synced tree holds NO custody files.
+            for label, mode in (
+                ("stage fails", "fail"),
+                ("stage ended by time limit", "timeout"),
+                ("custody branch absent", "run"),
+            ):
+                with self.subTest(case=label):
+                    aws_log.write_text("", encoding="utf-8")
+                    synced_files_log.unlink(missing_ok=True)
+                    res = subprocess.run(
+                        ["bash", "tools/publish-trust-s3.sh", str(site)],
+                        cwd=repo,
+                        env={**base_env, "TIMEOUT_MODE": mode},
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertEqual(len(aws_log.read_text(encoding="utf-8").splitlines()), 1)
+                    synced = json.loads(synced_files_log.read_text(encoding="utf-8"))
+                    self.assertFalse(any("custody" in f for f in synced), synced)
+
+            # Case 4: valid custody branch exists -> stages both custody files and syncs them.
+            now = int(time.time())
+            c_list = (
+                json.dumps(
+                    {
+                        "schema": "tr.custody-accepted/1",
+                        "plane": "gcp",
+                        "issued_at": now - 60,
+                        "expires_at": now - 60 + 14 * 24 * 3600,
+                        "image_digests": ["sha256:" + "1" * 64],
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8")
+            c_bundle = (
+                json.dumps(
+                    {
+                        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        "verificationMaterial": {
+                            "certificate": {"rawBytes": CERTIFICATE_DER_B64},
+                            "tlogEntries": [{"integratedTime": str(now - 60)}],
+                        },
+                        "messageSignature": {"signature": "c2ln"},
+                        "fake_sha256": hashlib.sha256(c_list).hexdigest(),
+                        "fake_identity": SIGNER_IDENTITY,
+                        "fake_issuer": OIDC_ISSUER,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            lb = subprocess.check_output(["git", "hash-object", "-w", "--stdin"], cwd=origin, input=c_list).decode().strip()
+            bb = subprocess.check_output(["git", "hash-object", "-w", "--stdin"], cwd=origin, input=c_bundle).decode().strip()
+            tree = subprocess.check_output(
+                ["git", "mktree"],
+                cwd=origin,
+                input=f"100644 blob {lb}\tcustody-accepted.json\n100644 blob {bb}\tcustody-accepted.json.bundle\n".encode(),
+            ).decode().strip()
+            env_git = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
+            commit = subprocess.check_output(
+                ["git", "commit-tree", tree, "-m", "custody"], cwd=origin, env=env_git, text=True
+            ).strip()
+            subprocess.check_call(["git", "-C", str(origin), "update-ref", "refs/heads/custody-list-gcp", commit])
+
+            aws_log.write_text("", encoding="utf-8")
+            res = subprocess.run(
+                ["bash", "tools/publish-trust-s3.sh", str(site)],
+                cwd=repo,
+                env={**base_env, "TIMEOUT_MODE": "run"},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            synced = json.loads(synced_files_log.read_text(encoding="utf-8"))
+            self.assertIn("gcp/custody-accepted.json", synced)
+            self.assertIn("gcp/custody-accepted.json.bundle", synced)
+
+
+class UntouchedAndDeletedFilesTests(unittest.TestCase):
+    def test_untouched_files_do_not_contain_custody(self) -> None:
+        for rel in UNTOUCHED_FILES:
+            with self.subTest(path=rel):
+                text = (ROOT / rel).read_text(encoding="utf-8")
+                self.assertNotIn("custody", text.lower(), f"{rel} must not mention custody")
+
+    def test_deleted_files_are_absent(self) -> None:
+        for rel in DELETED_FILES:
+            with self.subTest(path=rel):
+                self.assertFalse((ROOT / rel).exists(), f"{rel} should be deleted")
 
 
 if __name__ == "__main__":
