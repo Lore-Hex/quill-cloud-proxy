@@ -548,85 +548,125 @@ func parseAuctionExpiresAt(raw string) (time.Time, bool) {
 }
 
 // auctionCleanupTimeout bounds the removal of a refused pool batch's stored
-// objects. auctionAbandonTimeout bounds ending an unanswered registered job.
+// objects. auctionAbandonTimeout and auctionAbandonMaxRounds bound ending an
+// unanswered registered job or fencing a registering one.
 const (
-	auctionCleanupTimeout = 10 * time.Second
-	auctionAbandonTimeout = 10 * time.Second
+	auctionCleanupTimeout   = 10 * time.Second
+	auctionAbandonTimeout   = 10 * time.Second
+	auctionAbandonMaxRounds = 3
 )
 
 const auctionAbandonReasonCreateUnanswered = "create_unanswered"
 
-// abandonUnansweredAuctionJob makes one bounded attempt, independent of the
-// request's context, to end a registered job whose create returned an error
-// before any worker runs it. A job that is absent, still "registering",
+// abandonUnansweredAuctionJob makes a bounded attempt (at most
+// auctionAbandonMaxRounds read-and-write rounds within auctionAbandonTimeout),
+// independent of the request's context, to prevent an unanswered create from
+// running later. If the stored job still reads "registering" and is unleased,
+// it writes the same bytes back conditional on the read generation so any
+// in-flight registered write under the old generation is refused and the sweep
+// removes the record; on ErrPrecondition it reads again and continues. If the
+// job reads registered without a lease or worker progress, it ends it with
+// status "expired" and error code "create_unanswered". A job that is absent,
 // already terminal, held by a worker's lease, or already carrying worker
-// progress is left untouched, and a worker that takes the job between the read
-// and the conditional write wins via ErrPrecondition.
+// progress is left untouched.
 func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID string) {
 	abandonCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auctionAbandonTimeout)
 	defer cancel()
 
-	stored, err := s.store.Get(abandonCtx, auctionActiveJobName(id))
-	if errors.Is(err, ErrNotFound) {
-		return
-	}
-	if err != nil {
-		s.logf("batch.auction_instant_abandon_failed batch=%q order=%q reason=%q", id, orderID, "read_failed")
-		return
-	}
-	decoded, err := decodeAuctionJob(stored.Data)
-	if err != nil {
-		s.logf("batch.auction_instant_abandon_failed batch=%q order=%q reason=%q", id, orderID, "decode_failed")
-		return
-	}
-	if !auctionStateIsRegistered(decoded.State) || decoded.terminal() {
-		return
-	}
-	now := s.now()
-	if decoded.LeaseOwner != "" || decoded.LeaseUntil > now.Unix() ||
-		len(decoded.Grants) > 0 || len(decoded.KeptResults) > 0 ||
-		decoded.SpotStarted || decoded.GrantsSettled || decoded.GrantCostMicrodollars > 0 {
-		return
-	}
+	name := auctionActiveJobName(id)
+	for range auctionAbandonMaxRounds {
+		stored, err := s.store.Get(abandonCtx, name)
+		if errors.Is(err, ErrNotFound) {
+			return
+		}
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "read_failed")
+			return
+		}
+		decoded, err := decodeAuctionJob(stored.Data)
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "decode_failed")
+			return
+		}
+		now := s.now()
+		if decoded.State == auctionStateRegistering {
+			if decoded.LeaseOwner != "" || decoded.LeaseUntil > now.Unix() {
+				return
+			}
+			_, err := s.store.Put(abandonCtx, name, stored.Data, PutCondition{Generation: stored.Generation})
+			if err == nil {
+				return
+			}
+			if errors.Is(err, ErrPrecondition) {
+				continue
+			}
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "write_failed")
+			return
+		}
+		if !auctionStateIsRegistered(decoded.State) || decoded.terminal() {
+			return
+		}
+		if decoded.LeaseOwner != "" || decoded.LeaseUntil > now.Unix() ||
+			len(decoded.Grants) > 0 || len(decoded.KeptResults) > 0 ||
+			decoded.SpotStarted || decoded.GrantsSettled || decoded.GrantCostMicrodollars > 0 {
+			return
+		}
 
-	finalized := now.Unix()
-	decoded.Status = StatusExpired
-	decoded.FinalizedAt = &finalized
-	decoded.RequestCounts = RequestCounts{Total: decoded.RequestCounts.Total}
-	decoded.KeptResults = nil
-	decoded.Usage = nil
-	decoded.Error = map[string]any{
-		"message": "pool batch registration could not be confirmed",
-		"type":    "server_error",
-		"code":    auctionAbandonReasonCreateUnanswered,
-	}
-	decoded.Pool = decoded.storedPoolInfo()
-	decoded.LeaseOwner = ""
-	decoded.LeaseUntil = 0
-	decoded.NextAttemptAt = 0
-	decoded.Results = nil
+		finalized := now.Unix()
+		decoded.Status = StatusExpired
+		decoded.FinalizedAt = &finalized
+		decoded.RequestCounts = RequestCounts{Total: decoded.RequestCounts.Total}
+		decoded.KeptResults = nil
+		decoded.Usage = nil
+		decoded.Error = map[string]any{
+			"message": "pool batch registration could not be confirmed",
+			"type":    "server_error",
+			"code":    auctionAbandonReasonCreateUnanswered,
+		}
+		decoded.Pool = decoded.storedPoolInfo()
+		decoded.LeaseOwner = ""
+		decoded.LeaseUntil = 0
+		decoded.NextAttemptAt = 0
+		decoded.Results = nil
 
-	encoded, err := json.Marshal(decoded)
-	if err != nil {
-		s.logf("batch.auction_instant_abandon_failed batch=%q order=%q reason=%q", id, orderID, "encode_failed")
+		encoded, err := json.Marshal(decoded)
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "encode_failed")
+			return
+		}
+		updated, err := s.store.Put(abandonCtx, name, encoded, PutCondition{Generation: stored.Generation})
+		if errors.Is(err, ErrPrecondition) {
+			return
+		}
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "write_failed")
+			return
+		}
+		_ = s.moveFinishedAuctionJob(abandonCtx, decoded.ID, encoded, updated.Generation)
+		s.logf(
+			"batch.auction_abandoned id=%q order_id=%q reason=%q total=%d",
+			decoded.ID,
+			decoded.OrderID,
+			auctionAbandonReasonCreateUnanswered,
+			decoded.RequestCounts.Total,
+		)
 		return
 	}
-	updated, err := s.store.Put(abandonCtx, auctionActiveJobName(id), encoded, PutCondition{Generation: stored.Generation})
-	if errors.Is(err, ErrPrecondition) {
-		return
+	s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "rounds_exhausted")
+}
+
+// auctionOrderCancelEnded reports whether an orders/cancel answer confirms
+// that orderID has ended in the control plane's book.
+func auctionOrderCancelEnded(orderID string, res *trustedrouter.AuctionOrderCancelResult, err error) bool {
+	if err != nil || res == nil || (res.OrderID != "" && res.OrderID != orderID) {
+		return false
 	}
-	if err != nil {
-		s.logf("batch.auction_instant_abandon_failed batch=%q order=%q reason=%q", id, orderID, "write_failed")
-		return
+	switch res.Status {
+	case "canceled", "expired", "rejected":
+		return true
+	default:
+		return false
 	}
-	_ = s.moveFinishedAuctionJob(abandonCtx, decoded.ID, encoded, updated.Generation)
-	s.logf(
-		"batch.auction_abandoned id=%q order_id=%q reason=%q total=%d",
-		decoded.ID,
-		decoded.OrderID,
-		auctionAbandonReasonCreateUnanswered,
-		decoded.RequestCounts.Total,
-	)
 }
 
 // removeAuctionObjects deletes the stored objects of a pool batch that was
@@ -696,14 +736,14 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 	cleanup := func() {
 		s.removeAuctionObjects(ctx, activeObject, inputObject)
 	}
-	cancelOrder := func() {
-		_, _ = s.auction.Orders.AuctionOrderCancel(context.WithoutCancel(ctx), trustedrouter.AuctionOrderCancelRequest{
+	cancelOrder := func() (*trustedrouter.AuctionOrderCancelResult, error) {
+		return s.auction.Orders.AuctionOrderCancel(context.WithoutCancel(ctx), trustedrouter.AuctionOrderCancelRequest{
 			OrderID:          orderID,
 			APIKeyLookupHash: ownerLookupHash,
 		})
 	}
 	unknownOutcomeMessage := func(reason, message string) (*Batch, *APIError) {
-		cancelOrder()
+		_, _ = cancelOrder()
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), reason)
 		return nil, &APIError{
 			Status:  http.StatusServiceUnavailable,
@@ -789,8 +829,8 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 				registeredObj, confirmedAJ, confirmed = s.confirmAuctionRegistered(ctx, id, aj, updatedData, activeObject.Generation)
 			}
 			if !confirmed {
-				cancelOrder()
-				if aj.Instant || outcome.Status == "filled" {
+				cancelRes, cancelErr := cancelOrder()
+				if aj.Instant || auctionOrderCancelEnded(orderID, cancelRes, cancelErr) {
 					s.abandonUnansweredAuctionJob(ctx, id, orderID)
 				}
 				s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "update_registered_failed")

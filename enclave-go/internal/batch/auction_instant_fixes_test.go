@@ -1,6 +1,7 @@
 package batch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -159,7 +160,7 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 		if cancelIdx < 0 || abandonIdx < 0 || abandonIdx < cancelIdx {
 			t.Fatalf("event order = %v, want abandon.get after orders.cancel", evCopy)
 		}
-		if countLogLines(h, "batch.auction_instant_abandon_failed ") != 0 {
+		if countLogLines(h, "batch.auction_abandon_failed ") != 0 {
 			t.Fatalf("unexpected abandon_failed log: %v", h.logLines())
 		}
 
@@ -328,7 +329,7 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 			if !workerTook.Load() || capturedLease == nil {
 				t.Fatal("control: worker did not take job")
 			}
-			if countLogLines(h, "batch.auction_instant_abandon_failed ") != 0 {
+			if countLogLines(h, "batch.auction_abandon_failed ") != 0 {
 				t.Fatalf("worker takeover logged abandon_failed: %v", h.logLines())
 			}
 
@@ -402,7 +403,7 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 		}
 		batchID := h.orders.registerReqs[0].BatchID
 		orderID := h.orders.registerReqs[0].OrderID
-		wantPrefix := fmt.Sprintf("batch.auction_instant_abandon_failed batch=%q order=%q", batchID, orderID)
+		wantPrefix := fmt.Sprintf("batch.auction_abandon_failed id=%q order_id=%q", batchID, orderID)
 		if got := countLogLines(h, wantPrefix); got != 1 {
 			t.Fatalf("abandon_failed log lines = %d, want 1 with prefix %q; logs = %v", got, wantPrefix, h.logLines())
 		}
@@ -459,7 +460,7 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 		}
 		batchID := h.orders.registerReqs[0].BatchID
 		orderID := h.orders.registerReqs[0].OrderID
-		wantPrefix := fmt.Sprintf("batch.auction_instant_abandon_failed batch=%q order=%q", batchID, orderID)
+		wantPrefix := fmt.Sprintf("batch.auction_abandon_failed id=%q order_id=%q", batchID, orderID)
 		if got := countLogLines(h, wantPrefix); got != 1 {
 			t.Fatalf("abandon_failed log lines = %d, want 1 with prefix %q; logs = %v", got, wantPrefix, h.logLines())
 		}
@@ -473,14 +474,19 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 	t.Run("still_registering_instant_job_is_swept_when_order_reads_expired", func(t *testing.T) {
 		t.Parallel()
 		recording := newRecordingObjectStore(nil)
+		var regPuts atomic.Int32
 		store := &hookPutObjectStore{
 			ObjectStore: recording,
 			onPut: func(putCtx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
 				if cond.Generation == 0 || !strings.HasPrefix(name, auctionActivePrefix) {
 					return recording.Put(putCtx, name, data, cond)
 				}
-				// Registered write never lands.
-				return StoredObject{}, errors.New("storage down")
+				// Registered write (initial + repeats) never lands; abandon's
+				// registering rewrite then lands and advances the generation.
+				if regPuts.Add(1) <= int32(1+auctionWriteRepeats) {
+					return StoredObject{}, errors.New("storage down")
+				}
+				return recording.Put(putCtx, name, data, cond)
 			},
 		}
 
@@ -498,7 +504,7 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 		if created != nil || apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
 			t.Fatalf("Create = (%#v, %#v), want 503", created, apiErr)
 		}
-		if countLogLines(h, "batch.auction_instant_abandon_failed ") != 0 || countLogLines(h, "batch.auction_abandoned ") != 0 {
+		if countLogLines(h, "batch.auction_abandon_failed ") != 0 || countLogLines(h, "batch.auction_abandoned ") != 0 {
 			t.Fatalf("abandon acted on registering job: %v", h.logLines())
 		}
 		batchID := h.orders.registerReqs[0].BatchID
@@ -565,7 +571,7 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 		if created != nil || apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
 			t.Fatalf("Create = (%#v, %#v), want 503", created, apiErr)
 		}
-		if countLogLines(h, "batch.auction_instant_abandon_failed ") != 0 || countLogLines(h, "batch.auction_abandoned ") != 0 {
+		if countLogLines(h, "batch.auction_abandon_failed ") != 0 || countLogLines(h, "batch.auction_abandoned ") != 0 {
 			t.Fatalf("absent job logged abandon: %v", h.logLines())
 		}
 	})
@@ -624,6 +630,788 @@ func TestAuctionInstantAbandonOnUnansweredCreate(t *testing.T) {
 		h.service.store = recording
 		assertAbandoned(t, h, batchID, orderID, "4h")
 	})
+}
+
+func TestAuctionAbandonRegisteringRace(t *testing.T) {
+	t.Parallel()
+
+	expiredRegister := func(h *workerHarness) func(context.Context, trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+		return func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "expired",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 0,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+	}
+	expiredStatus := func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+		return &trustedrouter.AuctionOrderStatusResult{
+			OrderID:        req.OrderID,
+			Status:         "expired",
+			Quantity:       2,
+			FilledQuantity: 0,
+			OpenQuantity:   2,
+		}, nil
+	}
+
+	// (a) Job reads "registering", abandon rewrites the same bytes back under
+	// its generation, a late registered write under the old generation is
+	// refused with ErrPrecondition, and the sweep then removes the record.
+	t.Run("a_registering_rewrite_blocks_late_registered_write_and_sweep_removes", func(t *testing.T) {
+		t.Parallel()
+		recording := newRecordingObjectStore(nil)
+		var (
+			regPuts      atomic.Int32
+			origGen      int64
+			savedRegData []byte
+			savedRegCond PutCondition
+		)
+		store := &hookPutObjectStore{
+			ObjectStore: recording,
+			onPut: func(putCtx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+				if !strings.HasPrefix(name, auctionActivePrefix) {
+					return recording.Put(putCtx, name, data, cond)
+				}
+				if cond.Generation == 0 {
+					obj, err := recording.Put(putCtx, name, data, cond)
+					if err == nil {
+						origGen = obj.Generation
+					}
+					return obj, err
+				}
+				// Initial registered write and confirmAuctionRegistered repeats stay in flight.
+				if n := regPuts.Add(1); n <= int32(1+auctionWriteRepeats) {
+					if n == 1 {
+						savedRegData = append([]byte(nil), data...)
+						savedRegCond = cond
+					}
+					return StoredObject{}, errors.New("registered write still in flight")
+				}
+				return recording.Put(putCtx, name, data, cond)
+			},
+		}
+
+		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.Store = store
+		})
+		h.store = recording
+		h.orders.registerFn = expiredRegister(h)
+		h.orders.statusFn = expiredStatus
+		h.orders.cancelFn = func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+			return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "expired"}, nil
+		}
+
+		created, apiErr := h.service.Create(t.Context(), "sk-tr-owner", instantPoolCreateBody("spot", "", 2))
+		if created != nil || apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("Create = (%#v, %#v), want 503", created, apiErr)
+		}
+		batchID := h.orders.registerReqs[0].BatchID
+		orderID := h.orders.registerReqs[0].OrderID
+		if countLogLines(h, "batch.auction_abandon_failed ") != 0 || countLogLines(h, "batch.auction_abandoned ") != 0 {
+			t.Fatalf("unexpected abandon logs: %v", h.logLines())
+		}
+
+		// The rewrite landed: active object is still "registering" with a newer generation.
+		activeObj, err := recording.Get(t.Context(), auctionActiveJobName(batchID))
+		if err != nil {
+			t.Fatalf("get active job after rewrite: %v", err)
+		}
+		if activeObj.Generation <= origGen {
+			t.Fatalf("active job generation = %d, want > original %d", activeObj.Generation, origGen)
+		}
+		aj, err := decodeAuctionJob(activeObj.Data)
+		if err != nil || aj.State != auctionStateRegistering || aj.CreatedAt != h.clock.Now().Unix() {
+			t.Fatalf("rewritten job = (%#v, %v), want registering with original CreatedAt", aj, err)
+		}
+
+		// The delayed registered write under the old generation must now be refused.
+		if _, err := recording.Put(t.Context(), auctionActiveJobName(batchID), savedRegData, savedRegCond); !errors.Is(err, ErrPrecondition) {
+			t.Fatalf("late registered write under old generation %d = %v, want ErrPrecondition", savedRegCond.Generation, err)
+		}
+
+		// Sweep removes the registering job and its input after sweep grace.
+		h.service.store = recording
+		h.clock.Advance(defaultAuctionSweepGrace + time.Second)
+		h.service.auctionWorker.lastScan = time.Time{}
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if objs := recording.snapshotObjects(); len(objs) != 0 {
+			t.Fatalf("objects left after sweep: %v", objectNames(objs))
+		}
+		wantEnded := fmt.Sprintf("batch.auction_registering_ended id=%q order_id=%q reason=%q", batchID, orderID, "order_expired")
+		if got := countLogLines(h, wantEnded); got != 1 {
+			t.Fatalf("expected log %q, got %v", wantEnded, h.logLines())
+		}
+		if len(h.grants.claimReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+			t.Fatalf("work ran after rewrite/sweep: claims=%d grant=%d spot=%d",
+				len(h.grants.claimReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+		}
+	})
+
+	// (b) The registered write lands between abandon's read of "registering"
+	// and its rewrite: the rewrite is refused with ErrPrecondition, and the
+	// second round reads the job as registered and ends it without a run.
+	t.Run("b_registered_write_lands_between_read_and_rewrite_second_round_ends_job", func(t *testing.T) {
+		t.Parallel()
+		recording := newRecordingObjectStore(nil)
+		var (
+			regPuts      atomic.Int32
+			rewriteTried atomic.Bool
+			savedRegData []byte
+			savedRegCond PutCondition
+		)
+		store := &hookPutObjectStore{
+			ObjectStore: recording,
+			onPut: func(putCtx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+				if cond.Generation == 0 || !strings.HasPrefix(name, auctionActivePrefix) {
+					return recording.Put(putCtx, name, data, cond)
+				}
+				n := regPuts.Add(1)
+				if n <= int32(1+auctionWriteRepeats) {
+					if n == 1 {
+						savedRegData = append([]byte(nil), data...)
+						savedRegCond = cond
+					}
+					return StoredObject{}, errors.New("registered write still in flight")
+				}
+				if rewriteTried.CompareAndSwap(false, true) {
+					// Registered write lands right between abandon's first Get and its registering rewrite Put.
+					if _, err := recording.Put(context.Background(), name, savedRegData, savedRegCond); err != nil {
+						t.Errorf("seed delayed registered write: %v", err)
+					}
+				}
+				return recording.Put(putCtx, name, data, cond)
+			},
+		}
+
+		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.Store = store
+		})
+		h.store = recording
+		h.orders.registerFn = expiredRegister(h)
+		h.orders.statusFn = expiredStatus
+
+		created, apiErr := h.service.Create(t.Context(), "sk-tr-owner", instantPoolCreateBody("spot", "", 2))
+		if created != nil || apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("Create = (%#v, %#v), want 503", created, apiErr)
+		}
+		if !rewriteTried.Load() {
+			t.Fatal("control: abandon never attempted registering rewrite")
+		}
+		batchID := h.orders.registerReqs[0].BatchID
+		orderID := h.orders.registerReqs[0].OrderID
+		if countLogLines(h, "batch.auction_abandon_failed ") != 0 || countLogLines(h, "batch.auction_abandoned ") != 1 {
+			t.Fatalf("abandon logs = %v, want 1 abandoned and 0 failed", h.logLines())
+		}
+
+		h.service.store = recording
+		objs := recording.snapshotObjects()
+		if _, active := objs[auctionActiveJobName(batchID)]; active {
+			t.Fatalf("active job still present after second-round abandon")
+		}
+		if _, term := objs[auctionTerminalJobName(batchID)]; !term {
+			t.Fatalf("terminal job missing after second-round abandon")
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", batchID)
+		if getErr != nil || got.Status != StatusExpired || got.RequestCounts != (RequestCounts{Total: 2}) || got.Usage != nil {
+			t.Fatalf("GET after second-round abandon = (%#v, %#v)", got, getErr)
+		}
+		errMap, _ := got.Error.(map[string]any)
+		if errMap["code"] != auctionAbandonReasonCreateUnanswered {
+			t.Fatalf("GET error = %#v, want code=%q", got.Error, auctionAbandonReasonCreateUnanswered)
+		}
+
+		// Later scan and ready tick run nothing.
+		h.grants.readyFn = readyOrderFn(orderID, batchID, nil)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		runAuctionTickAndWait(t.Context(), h.service)
+		if len(h.grants.claimReqs) != 0 || len(h.grants.settleReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+			t.Fatalf("work ran after second-round abandon: claims=%d settles=%d grant=%d spot=%d",
+				len(h.grants.claimReqs), len(h.grants.settleReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+		}
+	})
+
+	// (c) In that gap (between abandon's read of "registering" and its rewrite),
+	// the registered write lands and a worker claims the job: abandon leaves it alone.
+	t.Run("c_worker_takes_job_in_registering_gap_left_alone", func(t *testing.T) {
+		t.Parallel()
+		recording := newRecordingObjectStore(nil)
+		var (
+			h             *workerHarness
+			regPuts       atomic.Int32
+			workerTook    atomic.Bool
+			capturedLease *auctionJobLease
+			savedRegData  []byte
+			savedRegCond  PutCondition
+		)
+		store := &hookPutObjectStore{
+			ObjectStore: recording,
+			onPut: func(putCtx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+				if cond.Generation == 0 || !strings.HasPrefix(name, auctionActivePrefix) {
+					return recording.Put(putCtx, name, data, cond)
+				}
+				n := regPuts.Add(1)
+				if n <= int32(1+auctionWriteRepeats) {
+					if n == 1 {
+						savedRegData = append([]byte(nil), data...)
+						savedRegCond = cond
+					}
+					return StoredObject{}, errors.New("registered write still in flight")
+				}
+				if workerTook.CompareAndSwap(false, true) {
+					storedReg, err := recording.Put(context.Background(), name, savedRegData, savedRegCond)
+					if err != nil {
+						t.Errorf("seed delayed registered write: %v", err)
+					} else {
+						aj, decErr := decodeAuctionJob(storedReg.Data)
+						if decErr != nil {
+							t.Errorf("decode registered job: %v", decErr)
+						} else {
+							lease, ok, claimErr := h.service.claimAuctionJob(context.Background(), storedReg, aj)
+							if claimErr != nil || !ok {
+								t.Errorf("worker claimAuctionJob: ok=%t err=%v", ok, claimErr)
+							}
+							capturedLease = lease
+						}
+					}
+				}
+				return recording.Put(putCtx, name, data, cond)
+			},
+		}
+
+		h = newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.Store = store
+		})
+		h.store = recording
+		h.orders.registerFn = expiredRegister(h)
+		h.orders.statusFn = expiredStatus
+
+		created, apiErr := h.service.Create(t.Context(), "sk-tr-owner", instantPoolCreateBody("spot", "", 2))
+		if created != nil || apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("Create = (%#v, %#v), want 503", created, apiErr)
+		}
+		if !workerTook.Load() || capturedLease == nil {
+			t.Fatal("control: worker did not take job in registering gap")
+		}
+		if countLogLines(h, "batch.auction_abandon_failed ") != 0 || countLogLines(h, "batch.auction_abandoned ") != 0 {
+			t.Fatalf("worker takeover in registering gap logged abandon: %v", h.logLines())
+		}
+		batchID := h.orders.registerReqs[0].BatchID
+		activeObj, err := recording.Get(t.Context(), auctionActiveJobName(batchID))
+		if err != nil {
+			t.Fatalf("active job missing: %v", err)
+		}
+		aj, err := decodeAuctionJob(activeObj.Data)
+		if err != nil || aj.terminal() || aj.LeaseOwner != "pool-worker-1" {
+			t.Fatalf("active job = (%#v, %v), want non-terminal held by worker", aj, err)
+		}
+
+		// Releasing the synthetic lease lets the job run and complete normally.
+		h.service.store = recording
+		if err := capturedLease.releaseAt(t.Context(), 0); err != nil {
+			t.Fatalf("release synthetic lease: %v", err)
+		}
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if len(h.ordExec.calls) != 2 {
+			t.Fatalf("spot calls = %d, want 2", len(h.ordExec.calls))
+		}
+	})
+
+	// (d) Storage keeps failing: the failure line is logged once, no panic,
+	// and storage calls are strictly bounded.
+	for _, tc := range []struct {
+		name       string
+		getErr     error
+		putErr     error
+		wantGets   int32
+		wantPuts   int32
+		wantReason string
+	}{
+		{
+			name:       "d_get_keeps_failing",
+			getErr:     errors.New("storage read outage"),
+			wantGets:   1,
+			wantPuts:   0,
+			wantReason: `reason="read_failed"`,
+		},
+		{
+			name:       "d_put_registering_keeps_failing",
+			putErr:     errors.New("storage write outage"),
+			wantGets:   1,
+			wantPuts:   1,
+			wantReason: `reason="write_failed"`,
+		},
+		{
+			name:       "d_put_registering_keeps_precondition",
+			putErr:     ErrPrecondition,
+			wantGets:   auctionAbandonMaxRounds,
+			wantPuts:   auctionAbandonMaxRounds,
+			wantReason: `reason="rounds_exhausted"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			id := "batch_pool_0123456789abcdef0123456789abcdef"
+			orderID := auctionOrderIDForBatch(id)
+			req, apiErr := parseCreate(instantPoolCreateBody("spot", "", 2), true)
+			if apiErr != nil {
+				t.Fatalf("parseCreate: %#v", apiErr)
+			}
+			aj := newAuctionJob(id, orderID, trustedrouter.LookupHash("sk-tr-owner"), req, h.clock.Now())
+			raw, err := json.Marshal(aj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.store.Put(t.Context(), auctionActiveJobName(id), raw, PutCondition{Generation: 0}); err != nil {
+				t.Fatal(err)
+			}
+
+			var gets, puts atomic.Int32
+			reading := &getHookObjectStore{
+				ObjectStore: h.store,
+				onGet: func(ctx context.Context, name string) (StoredObject, error) {
+					gets.Add(1)
+					if tc.getErr != nil {
+						return StoredObject{}, tc.getErr
+					}
+					return h.store.Get(ctx, name)
+				},
+			}
+			h.service.store = &hookPutObjectStore{
+				ObjectStore: reading,
+				onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+					puts.Add(1)
+					if tc.putErr != nil {
+						return StoredObject{}, tc.putErr
+					}
+					return h.store.Put(ctx, name, data, cond)
+				},
+			}
+
+			h.service.abandonUnansweredAuctionJob(t.Context(), id, orderID)
+
+			if gets.Load() != tc.wantGets || puts.Load() != tc.wantPuts {
+				t.Fatalf("calls = (gets=%d, puts=%d), want (%d, %d)", gets.Load(), puts.Load(), tc.wantGets, tc.wantPuts)
+			}
+			if got := countLogLines(h, "batch.auction_abandon_failed "); got != 1 {
+				t.Fatalf("abandon_failed logs = %d, want 1: %v", got, h.logLines())
+			}
+			wantLine := fmt.Sprintf("batch.auction_abandon_failed id=%q order_id=%q %s", id, orderID, tc.wantReason)
+			if got := countLogLines(h, wantLine); got != 1 {
+				t.Fatalf("missing %q in logs: %v", wantLine, h.logLines())
+			}
+		})
+	}
+}
+
+func TestAuctionAbandonConditionOnCancelOutcome(t *testing.T) {
+	t.Parallel()
+
+	newLandedUnconfirmedHarness := func(
+		t *testing.T,
+		instant bool,
+		regStatus string,
+		cancelFn func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error),
+	) (*workerHarness, *recordingObjectStore, string, string) {
+		t.Helper()
+		recording := newRecordingObjectStore(nil)
+		var regPuts, activeGets atomic.Int32
+		reading := &getHookObjectStore{
+			ObjectStore: recording,
+			onGet: func(getCtx context.Context, name string) (StoredObject, error) {
+				if strings.HasPrefix(name, auctionActivePrefix) && activeGets.Add(1) <= auctionWriteRepeats {
+					return StoredObject{}, errors.New("confirm read timeout")
+				}
+				return recording.Get(getCtx, name)
+			},
+		}
+		store := &hookPutObjectStore{
+			ObjectStore: reading,
+			onPut: func(putCtx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+				if cond.Generation == 0 || !strings.HasPrefix(name, auctionActivePrefix) {
+					return recording.Put(putCtx, name, data, cond)
+				}
+				if regPuts.Add(1) == 1 {
+					if _, err := recording.Put(context.Background(), name, data, cond); err != nil {
+						t.Errorf("seed registered write: %v", err)
+					}
+					return StoredObject{}, errors.New("connection reset after write")
+				}
+				return recording.Put(putCtx, name, data, cond)
+			},
+		}
+		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.Store = store
+		})
+		h.store = recording
+		lifetime := 4 * time.Hour
+		body := validPoolCreateBody()
+		if instant {
+			lifetime = 60 * time.Second
+			body = instantPoolCreateBody("spot", "", 2)
+		}
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           regStatus,
+				CeilingPrice:     4200,
+				HoldMicrodollars: 20000,
+				ExpiresAt:        h.clock.Now().Add(lifetime).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.cancelFn = cancelFn
+
+		created, apiErr := h.service.Create(t.Context(), "sk-tr-owner", body)
+		if created != nil || apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("Create = (%#v, %#v), want 503", created, apiErr)
+		}
+		batchID := h.orders.registerReqs[0].BatchID
+		orderID := h.orders.registerReqs[0].OrderID
+		if !strings.Contains(apiErr.Message, batchID) {
+			t.Fatalf("503 message %q does not name batch %s", apiErr.Message, batchID)
+		}
+		h.service.store = recording
+		return h, recording, batchID, orderID
+	}
+
+	assertEndedWithoutRun := func(t *testing.T, h *workerHarness, recording *recordingObjectStore, batchID, orderID, wantWindow string) {
+		t.Helper()
+		objs := recording.snapshotObjects()
+		if _, active := objs[auctionActiveJobName(batchID)]; active {
+			t.Fatalf("active job still present after abandon")
+		}
+		if _, term := objs[auctionTerminalJobName(batchID)]; !term {
+			t.Fatalf("terminal job missing after abandon")
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", batchID)
+		if getErr != nil || got.Status != StatusExpired || got.FinalizedAt == nil ||
+			got.RequestCounts != (RequestCounts{Total: 2}) || got.Usage != nil || len(got.Results) != 0 ||
+			got.CompletionWindow != wantWindow {
+			t.Fatalf("GET after abandon = (%#v, %#v)", got, getErr)
+		}
+		errMap, _ := got.Error.(map[string]any)
+		if errMap["code"] != auctionAbandonReasonCreateUnanswered || errMap["type"] != "server_error" {
+			t.Fatalf("GET error = %#v, want create_unanswered", got.Error)
+		}
+		h.grants.readyFn = readyOrderFn(orderID, batchID, nil)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		runAuctionTickAndWait(t.Context(), h.service)
+		if len(h.grants.claimReqs) != 0 || len(h.grants.settleReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+			t.Fatalf("post-abandon work ran: claims=%d settles=%d grant=%d spot=%d",
+				len(h.grants.claimReqs), len(h.grants.settleReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+		}
+	}
+
+	// Non-instant, "partially_filled", cancel answered "canceled": ended without a run,
+	// later scan and ready tick run nothing.
+	t.Run("non_instant_partially_filled_cancel_canceled_abandoned", func(t *testing.T) {
+		t.Parallel()
+		h, recording, batchID, orderID := newLandedUnconfirmedHarness(t, false, "partially_filled",
+			func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "canceled"}, nil
+			},
+		)
+		assertEndedWithoutRun(t, h, recording, batchID, orderID, "4h")
+	})
+
+	// Non-instant, "new", cancel answered "canceled": ended at once with
+	// create_unanswered instead of waiting for deadline.
+	t.Run("non_instant_new_cancel_canceled_abandoned", func(t *testing.T) {
+		t.Parallel()
+		h, recording, batchID, orderID := newLandedUnconfirmedHarness(t, false, "new",
+			func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "canceled"}, nil
+			},
+		)
+		assertEndedWithoutRun(t, h, recording, batchID, orderID, "4h")
+	})
+
+	// Non-instant, cancel answered "expired" or "rejected": also abandoned.
+	for _, cancelStatus := range []string{"expired", "rejected"} {
+		t.Run("non_instant_cancel_"+cancelStatus+"_abandoned", func(t *testing.T) {
+			t.Parallel()
+			h, recording, batchID, orderID := newLandedUnconfirmedHarness(t, false, "filled",
+				func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+					return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: cancelStatus}, nil
+				},
+			)
+			assertEndedWithoutRun(t, h, recording, batchID, orderID, "4h")
+		})
+	}
+
+	// Non-instant, "filled", cancel call fails: left registered and runs its grants as before.
+	t.Run("non_instant_filled_cancel_fails_left_registered_and_runs_grants", func(t *testing.T) {
+		t.Parallel()
+		h, recording, batchID, orderID := newLandedUnconfirmedHarness(t, false, "filled",
+			func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return nil, errors.New("control plane unreachable")
+			},
+		)
+		if countLogLines(h, "batch.auction_abandoned ") != 0 || countLogLines(h, "batch.auction_abandon_failed ") != 0 {
+			t.Fatalf("unexpected abandon logs when cancel failed: %v", h.logLines())
+		}
+		aj := readActiveAuctionJob(t, h, batchID)
+		if !auctionStateIsRegistered(aj.State) || aj.terminal() {
+			t.Fatalf("active job = %#v, want registered non-terminal", aj)
+		}
+		objs := recording.snapshotObjects()
+		if _, term := objs[auctionTerminalJobName(batchID)]; term {
+			t.Fatalf("terminal job should not exist when cancel failed")
+		}
+
+		// Later ready tick claims and runs its grants and completes the batch as before.
+		h.grants.readyFn = readyOrderFn(orderID, batchID, nil)
+		h.grants.claimFn = claimOnceFn(routableClaimedGrant("grant_filled_kept", orderID, 2), nil)
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 2 || len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
+			t.Fatalf("grantExec=%d settles=%#v, want 2 calls and 1 settle(2)", len(h.grantExec.calls), h.grants.settleReqs)
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", batchID)
+		if getErr != nil || got.Status != StatusCompleted || got.RequestCounts.Completed != 2 {
+			t.Fatalf("GET after grant run = (%#v, %#v)", got, getErr)
+		}
+	})
+
+	// Non-instant, "new", cancel call fails (and cancel answered non-ended status): left registered.
+	for _, tc := range []struct {
+		name     string
+		cancelFn func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error)
+	}{
+		{
+			name: "non_instant_new_cancel_fails_left_registered",
+			cancelFn: func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return nil, errors.New("cancel timeout")
+			},
+		},
+		{
+			name: "non_instant_new_cancel_non_ended_status_left_registered",
+			cancelFn: func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "new"}, nil
+			},
+		},
+		{
+			name: "non_instant_new_cancel_wrong_order_id_left_registered",
+			cancelFn: func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return &trustedrouter.AuctionOrderCancelResult{OrderID: "pool_other_order", Status: "canceled"}, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, recording, batchID, _ := newLandedUnconfirmedHarness(t, false, "new", tc.cancelFn)
+			if countLogLines(h, "batch.auction_abandoned ") != 0 || countLogLines(h, "batch.auction_abandon_failed ") != 0 {
+				t.Fatalf("unexpected abandon logs: %v", h.logLines())
+			}
+			aj := readActiveAuctionJob(t, h, batchID)
+			if !auctionStateIsRegistered(aj.State) || aj.terminal() || aj.Status != StatusInProgress {
+				t.Fatalf("active job = %#v, want registered in_progress", aj)
+			}
+			if _, term := recording.snapshotObjects()[auctionTerminalJobName(batchID)]; term {
+				t.Fatalf("terminal job should not exist")
+			}
+			got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", batchID)
+			if getErr != nil || got.Status != StatusInProgress {
+				t.Fatalf("GET = (%#v, %#v), want in_progress", got, getErr)
+			}
+		})
+	}
+
+	// Instant, cancel call fails: still ended without a run (order lives 60s at most).
+	t.Run("instant_cancel_fails_still_abandoned", func(t *testing.T) {
+		t.Parallel()
+		h, recording, batchID, orderID := newLandedUnconfirmedHarness(t, true, "expired",
+			func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				return nil, errors.New("cancel unreachable")
+			},
+		)
+		assertEndedWithoutRun(t, h, recording, batchID, orderID, "instant")
+	})
+}
+
+func TestAuctionAbandonGuardsLeaveJobByteForByteUnchanged(t *testing.T) {
+	t.Parallel()
+
+	baseRegisteredJob := func(t *testing.T, now time.Time) auctionJob {
+		t.Helper()
+		const id = "batch_pool_fedcba9876543210fedcba9876543210"
+		orderID := auctionOrderIDForBatch(id)
+		req, apiErr := parseCreate(validPoolCreateBody(), true)
+		if apiErr != nil {
+			t.Fatalf("parseCreate: %#v", apiErr)
+		}
+		aj := newAuctionJob(id, orderID, trustedrouter.LookupHash("sk-tr-owner"), req, now)
+		aj.State = auctionStateRegistered
+		aj.Status = StatusInProgress
+		aj.WorkspaceID = "ws_buyer_1"
+		return aj
+	}
+
+	// Control: the unguarded base job is valid and IS abandoned.
+	t.Run("control_unguarded_job_is_abandoned", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		aj := baseRegisteredJob(t, h.clock.Now())
+		raw, err := json.Marshal(aj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decodeAuctionJob(raw); err != nil {
+			t.Fatalf("control job failed decodeAuctionJob: %v", err)
+		}
+		if _, err := h.store.Put(t.Context(), auctionActiveJobName(aj.ID), raw, PutCondition{Generation: 0}); err != nil {
+			t.Fatal(err)
+		}
+
+		h.service.abandonUnansweredAuctionJob(t.Context(), aj.ID, aj.OrderID)
+
+		if countLogLines(h, "batch.auction_abandoned ") != 1 || countLogLines(h, "batch.auction_abandon_failed ") != 0 {
+			t.Fatalf("control abandon logs = %v, want 1 abandoned and 0 failed", h.logLines())
+		}
+		objs := h.store.snapshotObjects()
+		if _, active := objs[auctionActiveJobName(aj.ID)]; active {
+			t.Fatalf("control active job still present")
+		}
+		if _, term := objs[auctionTerminalJobName(aj.ID)]; !term {
+			t.Fatalf("control terminal job missing")
+		}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(aj *auctionJob, now time.Time)
+	}{
+		{
+			name: "terminal_completed",
+			mutate: func(aj *auctionJob, now time.Time) {
+				fin := now.Unix()
+				aj.Status = StatusCompleted
+				aj.FinalizedAt = &fin
+			},
+		},
+		{
+			name: "terminal_expired",
+			mutate: func(aj *auctionJob, now time.Time) {
+				fin := now.Unix()
+				aj.Status = StatusExpired
+				aj.FinalizedAt = &fin
+			},
+		},
+		{
+			name: "terminal_failed",
+			mutate: func(aj *auctionJob, now time.Time) {
+				fin := now.Unix()
+				aj.Status = StatusFailed
+				aj.FinalizedAt = &fin
+			},
+		},
+		{
+			name: "terminal_cancelled",
+			mutate: func(aj *auctionJob, now time.Time) {
+				fin := now.Unix()
+				aj.Status = StatusCancelled
+				aj.FinalizedAt = &fin
+			},
+		},
+		{
+			name: "lease_owner_set",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.LeaseOwner = "other-worker"
+			},
+		},
+		{
+			name: "lease_until_in_future",
+			mutate: func(aj *auctionJob, now time.Time) {
+				aj.LeaseUntil = now.Add(time.Minute).Unix()
+			},
+		},
+		{
+			name: "grants_non_empty",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.Grants = []auctionJobGrant{{ID: "grant_guard_1", State: auctionGrantStateOpen}}
+			},
+		},
+		{
+			name: "kept_results_non_empty",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.KeptResults = []auctionKeptResults{{Run: "2-1", Items: "0"}}
+			},
+		},
+		{
+			name: "spot_started",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.SpotStarted = true
+			},
+		},
+		{
+			name: "grants_settled",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.GrantsSettled = true
+			},
+		},
+		{
+			name: "grant_cost_microdollars_positive",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.GrantCostMicrodollars = 1
+			},
+		},
+		{
+			name: "registered_old_format",
+			mutate: func(aj *auctionJob, _ time.Time) {
+				aj.State = auctionStateRegisteredOld
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			aj := baseRegisteredJob(t, h.clock.Now())
+			tc.mutate(&aj, h.clock.Now())
+
+			beforeBytes, err := json.Marshal(aj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeAuctionJob(beforeBytes); err != nil {
+				t.Fatalf("seeded job failed decodeAuctionJob: %v", err)
+			}
+			beforeObj, err := h.store.Put(t.Context(), auctionActiveJobName(aj.ID), beforeBytes, PutCondition{Generation: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h.service.abandonUnansweredAuctionJob(t.Context(), aj.ID, aj.OrderID)
+
+			if countLogLines(h, "batch.auction_abandoned ") != 0 || countLogLines(h, "batch.auction_abandon_failed ") != 0 {
+				t.Fatalf("guarded job %s logged abandon: %v", tc.name, h.logLines())
+			}
+			afterObj, err := h.store.inner.Get(t.Context(), auctionActiveJobName(aj.ID))
+			if err != nil {
+				t.Fatalf("active job missing after guarded abandon: %v", err)
+			}
+			if afterObj.Generation != beforeObj.Generation {
+				t.Fatalf("active job generation changed from %d to %d", beforeObj.Generation, afterObj.Generation)
+			}
+			if !bytes.Equal(afterObj.Data, beforeBytes) {
+				t.Fatalf("active job bytes modified:\n got %s\nwant %s", afterObj.Data, beforeBytes)
+			}
+			if _, term := h.store.snapshotObjects()[auctionTerminalJobName(aj.ID)]; term {
+				t.Fatalf("terminal job was created for guarded job %s", tc.name)
+			}
+		})
+	}
 }
 
 func TestAuctionInstantFallbackToOrdinaryHandling(t *testing.T) {
@@ -963,6 +1751,162 @@ func TestAuctionInstantFallbackToOrdinaryHandling(t *testing.T) {
 			t.Fatalf("GET after stripped completion = (%#v, %#v), want completed 60s", got, getErr)
 		}
 	})
+}
+
+func hasLogLineContaining(h *workerHarness, prefix, substr string) bool {
+	for _, line := range h.logLines() {
+		if strings.HasPrefix(line, prefix) && strings.Contains(line, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAuctionInstantFallbackAfterClaimLoopOrderOpen(t *testing.T) {
+	t.Parallel()
+
+	h := newWorkerHarness(t)
+	startParkedAuctionWorker(t, h)
+
+	var statusCalls atomic.Int32
+	var postClaimStatus atomic.Value
+	postClaimStatus.Store("partially_filled")
+	var filled atomic.Int32
+	var openQty atomic.Int32
+	openQty.Store(0)
+
+	h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+		return &trustedrouter.AuctionOrderRegisterResult{
+			OrderID:          req.OrderID,
+			Status:           "filled",
+			CeilingPrice:     4200,
+			HoldMicrodollars: 30000,
+			ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+			Created:          true,
+			WorkspaceID:      "ws_buyer_1",
+		}, nil
+	}
+	h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+		if statusCalls.Add(1) == 1 {
+			// First status check passes as "filled", so the worker runs claimAndRunAuctionGrants.
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:          req.OrderID,
+				Status:           "filled",
+				Quantity:         3,
+				FilledQuantity:   0,
+				OpenQuantity:     0,
+				HoldMicrodollars: 30000,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		// Second status check (after claim loop, with items still pending) sees the order open.
+		return &trustedrouter.AuctionOrderStatusResult{
+			OrderID:          req.OrderID,
+			Status:           postClaimStatus.Load().(string),
+			Quantity:         3,
+			FilledQuantity:   int(filled.Load()),
+			OpenQuantity:     int(openQty.Load()),
+			HoldMicrodollars: 30000,
+			ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+			WorkspaceID:      "ws_buyer_1",
+		}, nil
+	}
+	var claims atomic.Int32
+	h.grants.claimFn = func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+		if claims.Add(1) == 1 {
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:  "grant_before_open_recheck",
+						OrderID:  req.OrderID,
+						Quantity: 1,
+						Price:    2500,
+						Model:    "moonshotai/kimi-k3",
+						Provider: "chutes",
+					},
+				},
+			}, nil
+		}
+		return &trustedrouter.AuctionGrantsClaimResult{}, nil
+	}
+	h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+		newFilled := filled.Add(int32(req.DeliveredQuantity))
+		openQty.Store(3 - newFilled)
+		return &trustedrouter.AuctionGrantSettleResult{
+			GrantID:             req.GrantID,
+			Status:              "settled",
+			ChargedMicrodollars: 2000,
+		}, nil
+	}
+
+	created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 3))
+	h.service.waitAuctionWorkerIdle()
+
+	// Both status checks ran: first passed as "filled", claim loop delivered 1 item,
+	// second status check saw "partially_filled" (reason == "order_open") and recorded fallback.
+	if statusCalls.Load() != 2 {
+		t.Fatalf("orders/status calls = %d, want 2", statusCalls.Load())
+	}
+	if len(h.grantExec.calls) != 1 || len(h.grants.settleReqs) != 1 || len(h.ordExec.calls) != 0 {
+		t.Fatalf("after immediate pass: grantExec=%d settles=%d spot=%d, want 1/1/0",
+			len(h.grantExec.calls), len(h.grants.settleReqs), len(h.ordExec.calls))
+	}
+	if !hasLogLineContaining(h, "batch.auction_deadline_waiting ", `reason="order_open"`) {
+		t.Fatalf("missing order_open deadline_waiting log: %v", h.logLines())
+	}
+	aj := readActiveAuctionJob(t, h, created.ID)
+	if !aj.Instant || !aj.InstantFallback || aj.NextAttemptAt != 0 || aj.LeaseOwner != "" || len(aj.KeptResults) != 1 {
+		t.Fatalf("fallen-back active job = %#v, want Instant=true InstantFallback=true NextAttemptAt=0 LeaseOwner=\"\" KeptResults=1", aj)
+	}
+	activeGet, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+	if getErr != nil || activeGet.Status != StatusInProgress || activeGet.CompletionWindow != "instant" ||
+		activeGet.Pool == nil || activeGet.Pool.FinishWithin != "instant" {
+		t.Fatalf("active GET = (%#v, %#v), want in_progress instant", activeGet, getErr)
+	}
+
+	// Ready tick before ExpiresAt now handles the fallen-back job like a 60s batch.
+	h.clock.Advance(15 * time.Second)
+	var readyClaims atomic.Int32
+	h.grants.readyFn = readyOrderFn(created.Pool.OrderID, created.ID, nil)
+	h.grants.claimFn = func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+		if readyClaims.Add(1) > 1 {
+			return &trustedrouter.AuctionGrantsClaimResult{}, nil
+		}
+		return &trustedrouter.AuctionGrantsClaimResult{
+			Grants: []trustedrouter.AuctionClaimedGrant{
+				{
+					GrantID:  "grant_after_fallback_ready_tick",
+					OrderID:  req.OrderID,
+					Quantity: 1,
+					Price:    2500,
+					Model:    "moonshotai/kimi-k3",
+					Provider: "chutes",
+				},
+			},
+		}, nil
+	}
+	h.service.auctionWorker.lastScan = h.clock.Now()
+	runAuctionTickAndWait(t.Context(), h.service)
+	if len(h.grantExec.calls) != 2 || len(h.grants.settleReqs) != 2 || len(h.ordExec.calls) != 0 {
+		t.Fatalf("after ready tick: grantExec=%d settles=%d spot=%d, want 2/2/0",
+			len(h.grantExec.calls), len(h.grants.settleReqs), len(h.ordExec.calls))
+	}
+
+	// At ExpiresAt, order ends expired and spot completes the last pending item.
+	postClaimStatus.Store("expired")
+	h.clock.Advance(45 * time.Second)
+	h.service.runAuctionScan(t.Context())
+	h.service.waitAuctionWorkerIdle()
+
+	if len(h.ordExec.calls) != 1 {
+		t.Fatalf("spot calls at ExpiresAt = %d, want 1", len(h.ordExec.calls))
+	}
+	got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+	if getErr != nil || got.Status != StatusCompleted || got.RequestCounts != (RequestCounts{Total: 3, Completed: 3}) ||
+		got.CompletionWindow != "instant" || got.Pool == nil || got.Pool.FinishWithin != "instant" {
+		t.Fatalf("final GET = (%#v, %#v), want completed 3/3 instant", got, getErr)
+	}
 }
 
 func TestAuctionInstantExpiredMatchedDeadlinePass(t *testing.T) {

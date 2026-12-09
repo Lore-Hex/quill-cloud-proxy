@@ -1271,8 +1271,11 @@ func TestAuctionCreateUnknownOutcomesCancelOnceAndLeaveRegistering(t *testing.T)
 		if len(orders.cancelReqs) != 1 {
 			t.Fatalf("cancel calls = %d, want 1", len(orders.cancelReqs))
 		}
-		if tries != 1+auctionWriteRepeats || withoutLimit != 1 {
-			t.Fatalf("conditional job Puts = %d, %d of them without a time limit, want the first and %d more with a limit", tries, withoutLimit, auctionWriteRepeats)
+		// Initial write (no deadline), auctionWriteRepeats confirm writes, and
+		// abandon's registering-state rewrite after cancel answered "canceled"
+		// (all with a time limit).
+		if tries != 1+auctionWriteRepeats+1 || withoutLimit != 1 {
+			t.Fatalf("conditional job Puts = %d, %d of them without a time limit, want the first and %d more with a limit", tries, withoutLimit, auctionWriteRepeats+1)
 		}
 		objs := store.snapshotObjects()
 		if len(objs) != 2 {

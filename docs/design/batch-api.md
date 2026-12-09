@@ -300,18 +300,27 @@ If it lands now, or is refused and the stored job reads `registered_2` or
 created. Only when neither comes back is the outcome unknown, and the `503`
 then names the batch's id, so that the buyer can look it up. For a caller
 that has gone nothing is confirmed, because no one would get the id: the
-order is canceled. For an instant batch (and for a non-instant batch whose
-register answer was `filled`), canceling does not stop an order that has
-already ended. After `orders/cancel`, creation makes one bounded attempt,
-apart from the request's context, to read the active job and end it with
-status `expired`, zero completed, `usage: null`, and error code
-`create_unanswered`, conditional on its generation. Nothing is claimed or
-run, and any grants on offer are left to lapse. If the job is absent, still
-`registering`, already terminal, or held by a worker's lease (or a worker
-takes it before the conditional write), creation leaves it alone. If storage
-cannot be reached for that read or write, creation logs
-`batch.auction_instant_abandon_failed` and returns `503`; the stored job may
-then still run.
+order is canceled. After `orders/cancel`, creation runs the abandon step when
+the batch is instant (its order lives 60 seconds at most), or when
+`orders/cancel` answered that the order has ended (`canceled`, `expired`, or
+`rejected`). For a non-instant batch whose cancel call failed or returned
+another status, creation skips the abandon step; the stored job is left to run
+and can be read by its id. The abandon step runs apart from the request's
+context inside a 10-second limit and takes up to three read-and-write rounds.
+If the active job reads `registering` and is not leased, creation rewrites the
+same bytes conditional on the read generation. When that write lands, the
+object's generation moves ahead so any late registered write is refused, and
+the sweep later cancels the order and deletes the record. When that write is
+refused with a precondition error, the next round reads again and continues.
+If the job reads registered, creation ends it with status `expired`, zero
+completed, `usage: null`, and error code `create_unanswered`, conditional on
+its generation. Nothing is claimed or run, and any grants on offer are left to
+lapse. If the job is absent, already terminal, held by a worker's lease,
+already carrying worker progress (grants, kept results, spot started, grants
+settled, or grant cost), or taken by a worker before the conditional write,
+creation leaves it alone. If storage fails or all three rounds hit a
+precondition conflict, creation logs `batch.auction_abandon_failed` (with `id`,
+`order_id`, and `reason`) and returns `503`; the stored job may then still run.
 
 ### Statuses and reads
 
@@ -475,15 +484,20 @@ fallen back as due for its deadline pass right away, regardless of
 `ExpiresAt`.
 
 When the solo round could not run and the deadline pass finds the order still
-open (`"pending_new"`, `"new"`, or `"partially_filled"`) before `ExpiresAt`,
-it records `"instant_fallback": true` in the stored job and lets the job go
-cleanly without claiming grants or setting a retry delay. From then on the job
-is handled as an ordinary 60-second batch: `auctionJobDeadlineDue` waits for
-`ExpiresAt`, ready ticks claim and run grants on offer before `ExpiresAt`
-(stopping the claim loop once `ExpiresAt` is reached), scans before
-`ExpiresAt` leave a cleanly released job alone, and the deadline pass runs at
-`ExpiresAt`. The buyer still sees `"instant"` in `GET`. The give-up rule (one
-day after the deadline) keeps using `ExpiresAt`.
+open (`"pending_new"`, `"new"`, or `"partially_filled"`) before `ExpiresAt` on
+the first `orders/status` check, it records `"instant_fallback": true` in the
+stored job and lets the job go cleanly without claiming grants or setting a
+retry delay. If the first `orders/status` check passed as ended, grants were
+claimed and settled, requests are still pending, and the second
+`orders/status` check before `ExpiresAt` finds the order open again, the
+worker keeps the settled grant results, records `"instant_fallback": true`,
+and lets the job go cleanly without setting a retry delay or running spot.
+From then on the job is handled as an ordinary 60-second batch:
+`auctionJobDeadlineDue` waits for `ExpiresAt`, ready ticks claim and run
+grants on offer before `ExpiresAt` (stopping the claim loop once `ExpiresAt`
+is reached), scans before `ExpiresAt` leave a cleanly released job alone, and
+the deadline pass runs at `ExpiresAt`. The buyer still sees `"instant"` in
+`GET`. The give-up rule (one day after the deadline) keeps using `ExpiresAt`.
 
 ### Worker execution
 
@@ -563,12 +577,30 @@ Under the lease:
    (`ConfidentialAuctionRoute`), it runs on that route with the confidential
    privacy floor, whatever `min_privacy` is. Otherwise, only when the stored
    job is in state `registered_open` with `min_privacy` `"open"`, the
-   claimed grant carries a non-empty `upstream_model`, and this image can
-   dispatch a prepaid request to the grant's provider, it runs as an open grant
-   on that upstream model with the exact provider pin and no confidential
-   floor. Confidential batches, and `"open"` batches still in `registered_2`,
-   never run outside the compiled list. Unroutable grants run nothing and
-   settle with zero delivered.
+   claimed grant carries a non-empty `upstream_model`, and `CanDispatchPrepaid`
+   reports that this image has the grant provider's compiled adapter,
+   configuration, and prepaid key, it runs as an open grant on that upstream
+   model with the exact provider pin and no confidential floor. Confidential
+   batches, and `"open"` batches still in `registered_2`, never run outside
+   the compiled list. A grant that is unroutable or handed back as not
+   dispatchable runs nothing, settles with zero delivered, sends no
+   `grants/overload` report, and logs `batch.auction_grant_unroutable` with
+   the batch, order and grant ids and the model. Like every line of the Pool
+   worker, it does not name the provider; the control plane's book has the
+   provider of a grant id.
+   - Known limit: `CanDispatchPrepaid` checks only that the provider's adapter,
+     configuration, and prepaid key are present in this image. It does not
+     check per-model allowlists or prefixes enforced inside individual
+     adapters. Before sending anything upstream, adapters in `internal/llm`
+     refuse models outside their allowlists in `multi.go` (`doubleword`,
+     `perceptron-inc`, `openrouter`, `openrouter-exclusive`),
+     `bedrock_runtime.go` (`amazon-bedrock` `us.anthropic.*` profiles),
+     `maple.go` (`maple`), `privatemode.go` (`privatemode`), `cohere.go`
+     (`cohere` `command-` prefix), `near_ai.go` (`near-ai` pinned direct
+     domains), and `aws.go` (single-backend `llm_bedrock` model map). A grant
+     refused by one of those model checks is still counted as the provider's
+     failure and reported through `grants/overload`. (`scaledown.go` also
+     refuses unknown task names before sending, returning a local 400 error.)
 3. Pending items run up to `Concurrency` at a time through `ExecuteGranted` with
    zero per-item control-plane authorize, settle, or refund calls. Each item
    gets a 9-minute per-item time limit.
@@ -700,10 +732,13 @@ the first page next time and forgets its place inside the page:
   deleted, finished or run at the spot price on it.
 - Registered jobs at or past `ExpiresAt` (and instant jobs that have not
   fallen back; see "Pool Instant") settle/resume existing grants, check
-  `orders/status` (deferring with retry delay if the order is still
-  `pending_new`, `new`, or `partially_filled`), claim what is on offer and
-  run it (claim rounds until one returns nothing), and then, if requests are
-  still open, ask `orders/status` again. The status word alone does not end
+  `orders/status`, claim what is on offer and run it (claim rounds until one
+  returns nothing), and then, if requests are still open, ask `orders/status`
+  again. If the first `orders/status` check finds the order still
+  `pending_new`, `new`, or `partially_filled`, an instant job before
+  `ExpiresAt` records `instant_fallback: true` and lets the job go cleanly
+  without claiming grants or setting a retry delay; a job at or past
+  `ExpiresAt` defers with a retry delay. The status word alone does not end
   an order: an order that expired or was canceled can still have a grant on
   offer (until the control plane lets it lapse) or claimed (until its lease
   ends), and such a grant is settled with a charge like any other. The
@@ -719,9 +754,11 @@ the first page next time and forgets its place inside the page:
   when the second answer says `expired` or `canceled` with that difference
   at zero, or `rejected` (an order that never rested). An answer without
   usable numbers does not end the order, and neither does `filled` while
-  requests are open here. Until then the job is let go with the retry delay
-  and the pass is repeated: what is on offer is claimed by a later pass or
-  lapses. What ends the wait is the control plane: a grant on offer ages out after its lapse age
+  requests are open here. Until then, if an instant job before `ExpiresAt`
+  reads `order_open` here, it records `instant_fallback: true` and lets the
+  job go cleanly without a retry delay; otherwise the job is let go with the
+  retry delay and the pass is repeated so what is on offer is claimed by a
+  later pass or lapses. What ends the wait is the control plane: a grant on offer ages out after its lapse age
   (180 seconds by default) and a claimed grant ends with its lease, after
   which the difference is zero. Every pass that waits, here or on the first
   answer, logs one line, `batch.auction_deadline_waiting`, with the status,

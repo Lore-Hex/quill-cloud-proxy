@@ -43,10 +43,11 @@ func TestAuctionCreateFindsOutWhetherTheBatchIsRegistered(t *testing.T) {
 		// first answers the first try of the write.
 		first func(t *testing.T, e *env, name string, data []byte, cond PutCondition) error
 		// get, when set, answers a read; nil reads what is stored.
-		get        func(e *env) error
-		wantBatch  bool
-		wantCancel int
-		wantTries  int
+		get         func(e *env) error
+		wantBatch   bool
+		wantCancel  int
+		wantTries   int
+		wantMaxGets int
 	}{
 		{
 			name: "the write landed and its answer was lost",
@@ -106,9 +107,10 @@ func TestAuctionCreateFindsOutWhetherTheBatchIsRegistered(t *testing.T) {
 				land(t, e, name, data, cond)
 				return lost
 			},
-			get:        func(*env) error { return lost },
-			wantCancel: 1,
-			wantTries:  2,
+			get:         func(*env) error { return lost },
+			wantCancel:  1,
+			wantTries:   2,
+			wantMaxGets: auctionWriteRepeats + 1, // confirm reads + abandon read after cancel answered "canceled"
 		},
 		{
 			name: "the job is stored as registering under a later write",
@@ -117,7 +119,7 @@ func TestAuctionCreateFindsOutWhetherTheBatchIsRegistered(t *testing.T) {
 				return lost
 			},
 			wantCancel: 1,
-			wantTries:  2,
+			wantTries:  3, // initial + confirm repeat + abandon registering rewrite after cancel answered "canceled"
 		},
 		{
 			name: "the job is gone",
@@ -137,7 +139,7 @@ func TestAuctionCreateFindsOutWhetherTheBatchIsRegistered(t *testing.T) {
 				return context.Canceled
 			},
 			wantCancel: 1,
-			wantTries:  1,
+			wantTries:  2, // initial + abandon registering rewrite after cancel answered "canceled"
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,8 +186,12 @@ func TestAuctionCreateFindsOutWhetherTheBatchIsRegistered(t *testing.T) {
 			if len(orders.cancelReqs) != tc.wantCancel || tries != tc.wantTries {
 				t.Fatalf("cancel calls = %d, writes of the registered job = %d, want %d and %d", len(orders.cancelReqs), tries, tc.wantCancel, tc.wantTries)
 			}
-			if e.gets > auctionWriteRepeats {
-				t.Fatalf("reads of the job = %d, want at most %d", e.gets, auctionWriteRepeats)
+			maxGets := tc.wantMaxGets
+			if maxGets == 0 {
+				maxGets = auctionWriteRepeats
+			}
+			if e.gets > maxGets {
+				t.Fatalf("reads of the job = %d, want at most %d", e.gets, maxGets)
 			}
 		})
 	}
