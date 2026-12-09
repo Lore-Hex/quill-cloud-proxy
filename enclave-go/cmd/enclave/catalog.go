@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -207,12 +209,34 @@ func writePublicModelsResponse(w io.Writer, body []byte, acceptGzip bool) {
 			fmt.Fprintf(os.Stderr, "enclave.public_models_gzip_failed reason=%q\n", err.Error())
 		}
 	}
-	fmt.Fprintf(
+	connection := responseConnection(w)
+	if _, err := fmt.Fprintf(
 		w,
 		"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nCache-Control: public, max-age=60, stale-if-error=300\r\nVary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nConnection: %s\r\n\r\n",
-		contentEncoding, len(body), responseConnection(w),
-	)
-	_, _ = w.Write(body)
+		contentEncoding, len(body), connection,
+	); err != nil {
+		return
+	}
+	n, err := w.Write(body)
+	if c, ok := w.(*responseStatsConn); ok && connection == "close" && err == nil && n == len(body) {
+		c.drainCatalogOnClose = true
+	}
+}
+
+// A proxy can still have a complete TLS response queued for the caller when
+// the gateway's Write returns. Send close_notify, but keep the underlying TCP
+// connection open until the caller closes or the grace period expires. A
+// closing HTTP client must not send another request; never parse one here.
+func drainCatalogClose(conn net.Conn, grace time.Duration) {
+	writer, ok := conn.(interface{ CloseWrite() error })
+	if !ok || writer.CloseWrite() != nil {
+		return
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(grace)); err != nil {
+		return
+	}
+	var one [1]byte
+	_, _ = conn.Read(one[:])
 }
 
 // Public catalog and attestation responses are readable from any web origin.

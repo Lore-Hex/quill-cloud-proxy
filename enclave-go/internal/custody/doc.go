@@ -22,7 +22,11 @@
 //     document building each run as one step under the custody lock owned by
 //     the list state. Lock order is always custody lock first, then the
 //     keyring's lock; nothing takes the custody lock while holding the
-//     keyring's lock, and no slow or outside call runs under it.
+//     keyring's lock. The one outside thing read under the custody lock is
+//     the clock the caller supplied (one reading per step), which must
+//     behave as a clock and must not call back into this package; the
+//     randomness source, the verifiers, RefreshList, HPKE and signing never
+//     run under it.
 //   - A deadline is checked where a key is used, not only by a sweep.
 //   - Nothing prints, encodes or returns a seed or a private key, and no
 //     error holds anything read from a message. Errors carry fixed text.
