@@ -502,8 +502,10 @@ selects itself. Pauses between looks (20 seconds in phase one,
 30 seconds in phase two) never run past the phase's end. The worst-case wait
 of `confirm` is 180 seconds for phase one, plus 30 seconds and up to 4
 seconds ending for starting the publisher, plus 600 seconds for phase two —
-814 seconds plus local work (within the 16-minute job limit enforced by the
-runner). Before each `issue` run, a
+814 seconds plus local work. The job's limit of 16 minutes, which the runner
+enforces, leaves 146 seconds beyond that for the job's own setup (checkout,
+installing `cosign`) and the local work; a job that needs more is ended by
+the runner before phase two is over. Before each `issue` run, a
 `health` check verifies that the branch's pair (when the branch exists) is a
 verified pair, is unexpired, at most 3 days old, names at most 16 digests,
 and matches both trust hosts byte-for-byte. When `issue` or `confirm` does
