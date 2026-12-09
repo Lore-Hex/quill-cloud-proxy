@@ -298,14 +298,16 @@ func TestSourceRulesAreTheCompiledSet(t *testing.T) {
 }
 
 // The package depends on the standard library only, and on none of it that
-// reads the environment, the file system, the network or the process.
+// reads the environment, the file system, the network or the process. It also
+// does not import log/slog: the gateway links what the core imports, and the
+// gateway itself does not link log/slog.
 func TestSourceImports(t *testing.T) {
 	allowed := []string{
 		"bytes", "context",
 		"crypto/aes", "crypto/cipher", "crypto/ecdh", "crypto/ed25519", "crypto/hkdf", "crypto/hmac",
 		"crypto/hpke", "crypto/sha256", "crypto/subtle",
 		"encoding/base64", "encoding/binary", "encoding/hex", "encoding/json",
-		"errors", "fmt", "io", "log/slog", "math", "reflect", "slices", "strconv", "strings", "sync", "time", "unicode/utf8",
+		"errors", "fmt", "io", "math", "reflect", "slices", "strconv", "strings", "sync", "time", "unicode/utf8",
 	}
 	seen := map[string]bool{}
 	for fileName, file := range packageSource(t) {
@@ -334,6 +336,19 @@ func TestSourceImports(t *testing.T) {
 // package-level state but its fixed errors, and never prints or logs.
 func TestSourceIsPureLogic(t *testing.T) {
 	for fileName, file := range packageSource(t) {
+		// Refuse log/slog (and log) imports altogether in non-test files:
+		// the gateway links what the core imports, so importing log/slog here
+		// would pull log/slog, its internal packages, and its startup init
+		// into the gateway binary.
+		for _, spec := range file.Imports {
+			path, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path == "log/slog" || strings.HasPrefix(path, "log/slog/") || path == "log" {
+				t.Errorf("%s imports %q: the package does not log and the gateway links what the core imports", fileName, path)
+			}
+		}
 		for _, decl := range file.Decls {
 			if function, ok := decl.(*ast.FuncDecl); ok && function.Recv == nil && function.Name.Name == "init" {
 				t.Errorf("%s has an init function", fileName)
@@ -372,8 +387,8 @@ func TestSourceIsPureLogic(t *testing.T) {
 				switch {
 				case pkg.Name == "fmt" && (strings.HasPrefix(n.Sel.Name, "Print") || strings.HasPrefix(n.Sel.Name, "Fprint")):
 					t.Errorf("%s prints with fmt.%s", fileName, n.Sel.Name)
-				case pkg.Name == "slog" && n.Sel.Name != "Value" && n.Sel.Name != "StringValue":
-					t.Errorf("%s uses slog.%s: the package does not log", fileName, n.Sel.Name)
+				case pkg.Name == "slog" || pkg.Name == "log":
+					t.Errorf("%s uses %s.%s: the package does not log", fileName, pkg.Name, n.Sel.Name)
 				}
 			}
 			return true

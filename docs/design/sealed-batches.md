@@ -901,8 +901,10 @@ as interfaces.
   the deadline second without a sweep; an expired or ill-formed epoch is
   not imported.
 - **A seed cannot be printed or encoded** by `fmt`, `encoding/json` or
-  `log/slog`; a source test pins the one exporting function and its one
-  caller.
+  `log/slog` (`custody` does not import `log/slog`; logging a seed prints an
+  encoding error from its marshalers or the placeholder via `fmt`, never its
+  bytes); a source test pins the one exporting function, its one caller, and
+  the package's imports.
 - **The list**: each acceptance rule; an expired accepted list authorizes
   nothing; a list dated ahead of the clock or of its log time; two lists
   with one issue time; a clock that steps back.
