@@ -1077,10 +1077,14 @@ hour, at most 256). A format 3 entry is found only under all of: the epoch,
 the kind of key, the wrap's additional data and the SHA-256 of the wrapped
 bytes. So a key unwrapped for one caller is never found for another. Every
 use of an entry first asks whether the instance may use the epoch now (the
-keyring still holds it, and the instance's own holder mark is fresh; see
+keyring still holds it, and the instance has a permission for it; see
 "When an epoch counts as lost"), so nothing is opened from the cache after
 the epoch's `open_not_after`. Format 2 keeps today's cache, apart from
 this one.
+
+Inside a format 3 job every artifact is read by the format 3 reader only.
+An artifact in an older version, or with a field of the cloud key, is
+refused there; it is never handed to today's reader.
 
 ## The manifest
 
@@ -1191,8 +1195,8 @@ part of this design.
 ## Which path a job takes
 
 An instance **may use an epoch now** when its keyring holds the epoch and
-its own holder mark for it is fresh (under "When an epoch counts as
-lost"). What an instance does with a job's record:
+it has a permission for it (under "When an epoch counts as lost"). What
+an instance does with a job's record:
 
 | The record | The instance | What happens |
 | --- | --- | --- |
@@ -1240,32 +1244,46 @@ Managed, format 3:
    has happened.**
 5. Provider-native work starts, as today, only after step 4.
 
-A step that fails with a definite answer before step 4 has happened: what
-was written is deleted by generation and the caller gets today's storage
-error. Step 4 with no answer is not a failure: the instance reads the
-active name. If it holds the bytes it sent, the job exists and the create
-succeeds. If it is empty, the job does not exist and the clean-up follows.
-If that read fails too, nothing is deleted and the caller is answered `503`
-with the batch id in the message, as a Pool create is today when its last
-write cannot be confirmed; the job may exist and run. Objects of a create
-that never got its record are left to the bucket's deletion age, the
-manifest included, as today's orphaned inputs are.
+Before step 4 is attempted, a step that fails ends the create: what is
+known to be written is deleted by generation, the caller gets today's
+storage error, and step 4 is not attempted. Objects of a create that never
+got its record are left to the bucket's deletion age, the manifest
+included, as today's orphaned inputs are.
+
+Once step 4 has been attempted, nothing of the job is deleted unless the
+store refused the write in a way that says the object was not written (a
+client error other than "already exists"). With any other outcome the
+write may have landed or may still land:
+
+- the instance looks under the active name and under the finished name. A
+  record of this job under either, the one it sent or a later one that
+  verifies, means the job exists, and the create succeeds;
+- otherwise the caller is answered `503` with the batch id in the message.
+  The job may exist and run; its objects stay.
+
+An empty name is not proof that the write will not land.
 
 Pool, format 3: steps 1 to 3, then the active record in its registering
 state (create-only), then the registration at the control plane, which
-takes the hold, then the record's rewrite to registered. The epoch is
+takes the hold, then the record's rewrite to registered. The rule above
+holds for that first record too: if its write has no clear outcome, the
+order is not registered, the caller is answered `503` with the batch id,
+and a record that did land is taken up by the sweep that settles
+unregistered Pool records today. The epoch is
 picked before anything is registered, and it has to be usable only then:
-later rewrites need the epoch to be held, not to be inside its seal
-window. From the registration call on, today's rules stay as they are: an
-outcome that is not known cancels the order and answers `503
-pool_unavailable`; a last write that cannot be confirmed answers with the
-batch id; the objects stay for the sweep that settles such a job.
+later rewrites need the instance to be allowed to use the epoch now, not
+the epoch to be inside its seal window. From the registration call on,
+today's rules stay as they are: an outcome that is not known cancels the
+order and answers `503 pool_unavailable`; a last write that cannot be
+confirmed answers with the batch id; the objects stay for the sweep that
+settles such a job.
 
 ## Choosing the epoch
 
 An epoch is **usable** for a create when all of this holds:
 
-- the instance may use it now, and it is inside its seal window;
+- the instance may use it now (so it has written its mark), and the epoch
+  is inside its seal window;
 - the job's `deadline_bound` is no later than its `open_not_after` minus 7
   days;
 - the instance advertises it, or its last look at the epoch's holder marks
@@ -1298,29 +1316,29 @@ epoch expires at most 42 days after a create under it, so before `held` is
 turned on the bucket's deletion age is raised from 30 to 45 days (the
 owner's change). A manifest in memory does not replace a stored one.
 
-What the customer can rely on in this step is an upper bound and one
-promise:
-
-- Answers cannot be read after the epoch's `open_not_after`, and that is
-  at least 7 days after the job's deadline.
-- So a job that ends by its deadline has its answers for at least 7 days.
-- Work that goes on after the deadline, as it does today (a Pool order's
-  grants are settled and what is left is run at the spot price, a
-  provider-native job is reconciled), comes out of those 7 days: a job
-  that ends 6 days late has its answers for one day. A job that has not
-  ended when its epoch expires is given up like any job whose epoch is
-  lost.
+What the customer can rely on in this step, as long as the epoch is not
+lost and the objects are kept: answers that have been stored can be read
+until the epoch's `open_not_after`, which is at least 7 days after the
+job's deadline. A job that ends by its deadline therefore has its answers
+for at least 7 days. A job that ends later has them for what is left
+until `open_not_after`: work goes on after the deadline today (a Pool
+order's grants are settled and what is left is run at the spot price, a
+provider-native job is reconciled), and a job that ends 6 days late into
+a margin of exactly 7 days has its answers for one day. A job that has
+not ended when its epoch expires is given up like any job whose epoch is
+lost. Public text for this step says exactly that, and no more.
 
 Step 2 adds no hard end to that work and deletes no answer early. The
 rule "kept for 7 days after the job ends, and the customer can delete
 earlier" is step 3's: it needs a hard end for work after the deadline,
-which step 3 has to define, and a deletion that step 3 adds. Public text
-for this step says: readable for at least 7 days after the deadline.
+which step 3 has to define, and a deletion that step 3 adds.
 
-At `open_not_after` the keyring refuses the epoch at once. Its holders
-stop writing marks, so reads are answered `503` for two hours and `410`
-after that; a read that is being streamed when the epoch expires ends as a
-storage failure does today.
+At `open_not_after` the keyring refuses the epoch at once, so reads become
+unavailable at once (`503`), and a read that is being streamed ends as a
+storage failure does today. They become `410` only when the ordinary rule
+establishes the loss and a marker is written: not before two hours after
+the holders' last marks, and not at all in the cases where that rule
+concludes nothing.
 
 ## Without the epoch
 
@@ -1347,14 +1365,36 @@ write as the store recorded it. A mark has no content that matters and is
 not authenticated.
 
 **A holder stops itself.** An instance may use an epoch for format 3 jobs
-only while its own last mark for that epoch was acknowledged by the store
-less than 30 minutes ago, by the instance's own clock that cannot be set.
-Past that it behaves as an instance without the epoch: no read, no claim,
-no write under that epoch, and work in progress stops at its next write.
-It goes on trying to write the mark, and may use the epoch again as soon
-as one write succeeds. So an instance that is working on format 3 jobs of
-an epoch has a mark for it that is less than about 35 minutes old in the
-store, whatever else is wrong with it.
+only while it has a **permission** for that epoch. A permission comes from
+a mark write that the store acknowledged, and it lasts 30 minutes from the
+moment the instance **sent** that write, not from the moment the answer
+came. An answer that arrives later than that grants nothing; a write
+without an answer grants nothing; a process starts with none. The 30
+minutes are measured on two clocks, and the earlier end counts: a clock
+that keeps running while the instance is suspended and that cannot be set,
+and step 1's clock.
+
+The permission is asked for at the moment of each act, never carried over
+from an earlier check: before a read is answered and before each further
+part of an answer is sent; before a job is claimed; before any object of
+the job is written, the writes of recovery and of finishing included;
+before a data key is unwrapped or taken from the cache and before a MAC is
+made or checked; and before each request for the job is sent to a provider
+or to the control plane. Work that was prepared before a pause asks again
+when it goes on. Without a permission the instance behaves as one without
+the epoch. It goes on trying to write the mark, and one acknowledged write
+gives it a permission again.
+
+One thing cannot be taken back: a request that has already gone to a
+provider runs on there. If the permission is gone when its answer comes,
+the answer is not stored ("Money", the item charged and not stored).
+
+What follows: no instance starts anything under an epoch later than 30
+minutes after it sent its last acknowledged mark write, and the store
+recorded that write no earlier than it was sent. So when the store shows
+no mark of an epoch under two hours old, every permission for it ran out
+at least an hour and a half ago, less whatever an instance's clock and the
+store's differ by over two hours, which is seconds.
 
 **The rule.** An instance whose keyring does not hold epoch E judges it in
 one pass, with no memory of earlier passes:
@@ -1368,11 +1408,12 @@ one pass, with no memory of earlier passes:
 4. If any mark is less than two hours older than the time of step 1, or
    newer than it, E is **held somewhere**.
 5. Otherwise E is **lost**: marks exist, and for two hours no holder has
-   written one, so for at least an hour and a half no instance has been
-   working under E.
+   written one, so for about an hour and a half no instance has had a
+   permission for E.
 
 The two hours are a threshold, not a time by which things happen: a job
-is given up when a pass that has judged its epoch lost reaches it.
+is given up when the task that looks for jobs reaches it with a judgement
+that its epoch is lost.
 
 What the rule needs from the store, and what the adapter has to provide
 (today's has none of it): for a write, the time the store recorded for
@@ -1395,8 +1436,9 @@ What it does not exclude:
   memory. A failure to write to one prefix, or a defect in the task that
   writes marks, has this effect; it shows after 30 minutes as jobs that
   stand still.
-- **A holder that returns** in the moment between another instance's
-  judgement and its marker: see "Giving a job up"; the marker wins.
+- **A holder that returns** between the start of another instance's
+  judgement (its clock mark) and its marker: see "Giving a job up"; the
+  marker wins.
 - **Whoever controls the bucket** making an epoch look lost by removing
   fresh marks. They can as well delete its jobs. By writing marks they can
   make a lost epoch look held, which keeps its jobs waiting.
@@ -1408,32 +1450,43 @@ reached the bucket's deletion age, 45 days after the loss); an epoch with
 more marks than one judgement reads; an instance whose own writes or
 listings fail.
 
-**The pass.** Every five minutes, by itself and without regard to the
-workers' scans, free workers or the Pool's state, each instance:
+**Three tasks, each on its own.** None waits for another, for the workers'
+scans, for a free worker or for the Pool's state.
 
-1. writes its marks, and removes marks that are more than a day old: of
-   epochs it holds, and clock marks (at most 100 removals, each at the
-   generation listed);
-2. judges epochs it has met in format 3 records and does not hold: at most
-   16 a pass, the longest unjudged first, out of at most 256 it remembers;
-   when that set is full the epoch met longest ago leaves it and is taken
-   in again the next time one of its jobs is met. A judgement is kept for
-   five minutes. An epoch is also judged when a read first meets it, so a
-   reader does not wait for a pass;
-3. looks for jobs: it lists both active prefixes, at most 2000 names each
-   per pass with a cursor that moves on and starts again at the end, reads
-   at most 200 records per pass that it has not seen at their present
-   generation (it remembers the epoch of at most 10,000), and gives up
-   those whose epoch it judges lost;
-4. continues what is open under "Giving a job up": it lists the markers,
-   at most 2000 per pass with a cursor, and takes up those that are not
-   closed.
+*Marks.* Every five minutes the instance writes its marks. The writes come
+first and depend on nothing else, so that slow work elsewhere cannot cost
+an instance its permission. After them it lists the marks of the epochs it
+holds (this is where it sees other instances' marks) and removes marks
+that are more than a day old, of those epochs and clock marks, at most 100
+at a time, each at the generation listed.
 
-A restart starts the cursors again. With many jobs, forged records or
-forged markers in the way, a job's turn comes later; there is no fixed
-time by which a given job is reached. Marks grow with the instances that
-held an epoch in the last day while somebody holds it, and stop growing
-when nobody does.
+*Looking for jobs.* A run lasts at most four minutes and starts again
+five minutes after the last one began. It walks the two active prefixes in
+name order from the record where it stopped, and from the beginning again
+after the end. A record it has not seen at its present generation is read
+(it remembers the epoch and the schema of the 10,000 records it met most
+recently; one it has forgotten is read again). For a format 3 record with
+a schema it knows and an epoch its keyring does not hold, it takes the
+epoch's judgement: one made in the last five minutes, or a new one. If the
+epoch is lost, the job is given up. A run makes at most 16 new judgements;
+when they are used up it stops at that record and goes on from it next
+time. So records are taken strictly in order: an epoch id planted in a
+forged record costs one judgement and delays what comes after it, and
+cannot push another job out of its turn.
+
+*Markers.* The same kind of run over `lost/`: in name order from where it
+stopped, at most four minutes. It takes up markers that are not closed,
+and remembers the 10,000 it most recently saw closed.
+
+A judgement is kept for five minutes, at most 1024 of them; one that was
+forgotten is made again. A read that meets an epoch without a judgement
+makes one, so a reader does not wait for a task.
+
+A restart starts the three from the beginning. With many jobs, or forged
+records and markers in the way, a job's turn comes later; there is no
+fixed time by which a given job is reached. Marks grow with the instances
+that held an epoch in the last day while somebody holds it, and stop
+growing when nobody does.
 
 ## Giving a job up
 
@@ -1451,15 +1504,22 @@ job is given up for good, whatever happens afterwards:
   hash is the marker's, and `404` to anyone else, before it looks at any
   record. Nothing from the record is returned, because nothing in it can
   be checked any more;
-- no instance works on the job. A worker looks for the marker each time it
-  claims a format 3 job, and each instance's pass tells its running jobs
-  about new markers, so work stops within about five minutes;
+- no instance works on the job. A worker looks for the job's marker each
+  time it claims a format 3 job, then with every renewal of its lease on
+  it (every 40 seconds today), and again before it sends anything out
+  after a pause. A look that fails stops the job from sending anything
+  until one succeeds. So work stops within about a minute of the marker,
+  whatever else the instance is doing;
+- a read looks for the marker before it starts, with a look that is at
+  most five minutes old. A read that is already sending answers when the
+  marker appears goes on to its end: the answers are real, and the next
+  read is refused;
 - the records and artifacts are left where they are, for the bucket's
   deletion age.
 
 That includes a holder that comes back. If an instance that holds the
-epoch returns after the judgement and before the marker, it can claim the
-job and work on it for up to about five minutes; the marker still wins,
+epoch returns after the judgement began and before the marker, it can
+claim the job and work on it for about a minute; the marker still wins,
 and that work, and what it charged, is wasted. A finished record that
 lands after the marker changes nothing either.
 
@@ -1470,8 +1530,9 @@ hash:
 
 | State found | Step | Then |
 | --- | --- | --- |
-| an active job, its epoch judged lost, no marker | judge the epoch once more; write the marker with phase `marked` (create-only) | if the write says the marker exists, or gives no answer: read it and go on from what it says |
-| a finished job read by its owner, its epoch judged lost, no marker | write the marker with phase `closed` (create-only) | answer `410` |
+| an active job, its epoch judged lost, no marker | judge the epoch once more; write the marker with phase `marked` (create-only) | if the write says the marker exists: read it and go on from what it says. If it gives no answer: write it again; nothing is released until a write or a read shows the marker |
+| a finished job read by its owner, its epoch judged lost, no marker | write the marker with phase `closed` (create-only) | answer `410` once the marker is known to exist; a marker that was already there stays as it is |
+| a marker that does not parse | nothing: it authorizes no release | a read of that job answers `500 batch_state_invalid` |
 | a marker at `marked` | release what can be released without the key (below); then rewrite the marker to `closed` at the generation read | if that generation is gone, another instance wrote: read again and stop if it is `closed` |
 | a marker at `marked` that is more than 24 hours old | rewrite it to `closed`, saying what was not released | one line at error level |
 | a marker at `closed` | nothing | |
@@ -1495,7 +1556,9 @@ What is released, from the name alone:
 
 The instance whose write closes a marker, or creates it closed, logs one
 line at error level, `batch.key_lost`: the batch id, the epoch, the kind,
-what was released and what was not. Never a record's content.
+what was released and what was not. Never a record's content. The line is
+a help, not the record: an instance can stop between the write and the
+line. What is stored in the marker is what counts.
 
 **Money.** The steps stop and release; none charges, settles or refunds,
 and none uses an amount, a grant or an authorization from the record. What
@@ -1518,57 +1581,74 @@ stored under that name, which they could have deleted.
 
 ## Shadow
 
-`shadow` answers one question: over real traffic and real releases, would
-every operation have worked with the epoch alone? A job created in
-`shadow` is a format 2 job, with this beside it:
+`shadow` answers a narrower question than `held` asks: for the operations
+it sees, did the epoch do what the cloud key did, on every instance and
+through real releases? A job created in `shadow` is a format 2 job. Beside
+it, in this order at create:
 
-- **The manifest**, exactly as format 3 has it, written after the input.
-  If the instance has no usable epoch or the write fails, the job has no
-  manifest and nothing below; the create goes on.
-- **In each artifact, a field today's reader ignores**:
-  `"side":{"epoch":"..","wrapped_dek":".."}`, the same data key wrapped
-  under the epoch with format 3's binding. It is written when the writer
-  may use the epoch.
-- **In each record, a field today's reader ignores**:
-  `"side":{"epoch":"..","schema":1,"manifest":"..","mac":".."}`. The MAC
-  is over the object's name, the manifest hash and the SHA-256 of the
-  record as this image encodes it without the field (Appendix B). A typed
-  rewrite by an image that does not know the field drops it.
+1. The instance picks a usable epoch as `held` would. Without one the job
+   gets no side fields; its record says so (below).
+2. The manifest, exactly as format 3 has it, is written before the input.
+   If that write fails, the job gets no side fields either.
+3. The input and every later artifact carry a field that today's reader
+   ignores, `"side":{"epoch":"..","wrapped_dek":".."}`: the same data key
+   wrapped under the epoch with format 3's binding.
+4. The record carries `"side":{"epoch":"..","schema":1,"manifest":"..",
+   "mac":".."}` as its **last** field. The MAC is over the object's name,
+   the manifest hash and the record's bytes without the field (Appendix B).
+   Because the field is last, "without the field" is the stored bytes up
+   to it plus the closing brace, so no image has to encode a record again
+   to check one. Wherever today's code copies a record to another name, as
+   it does for a finished Pool record, the field is made anew for that
+   name.
+
+An instance that cannot make a side field writes a note in its place,
+`"side":{"none":".."}`, with `no_epoch`, `no_manifest` or `not_usable`.
+So where every image has this code, every record and artifact of a job
+created in `shadow` carries the field, real or a note. A field that is
+simply missing was dropped by an image without this code, or removed.
 
 An instance that may use the epoch checks what it finds beside a job it
 reads or works on: the manifest opens and agrees with the record, the
 epoch's wrap gives the same data key as the cloud's, the MAC verifies. No
 result of these checks changes what the instance does. The marks are
-written, the holder's stop is computed and the pass judges epochs as in
-`held`, and nothing is given up.
+written, permissions are computed and the three tasks run as in `held`,
+and nothing is stopped and nothing is given up.
 
 One line a minute, `batch.custody`, gives these counts since the last
 line:
 
 | Count | Meaning |
 | --- | --- |
-| `created`, `created_with_side` | creates, and those that got a manifest |
-| `no_epoch_at_create` | no usable epoch: `held` would have answered `503` |
-| `side_write_failed` | a manifest or a side field could not be written |
-| `side_ok` | a check beside a job that agreed |
-| `side_absent` | an object without its side field: written by an instance that could not use the epoch, or rewritten by an image that does not know the field |
-| `side_failed` | a side field is there and does not check: a defect, or an object that was changed. A record whose side `schema` this image does not know is not checked and not counted here |
-| `not_usable` | an operation on a job with a side field on an instance that could not use the epoch: `held` would have answered with a retry |
-| `self_stopped` | of those: the keyring held the epoch and the instance's own mark was too old |
-| `would_give_up` | jobs with a side field whose epoch was judged lost, each once per process |
+| `created` | creates in `shadow` |
+| `no_epoch_at_create` | of those: no usable epoch. `held` would have answered `503` |
+| `no_manifest_at_create` | of those: the manifest could not be written |
+| `side_ok`, one count for each of: create, read, claim, rewrite, finishing, recovery after a stop | a check beside a job that agreed, by the operation that made it |
+| `side_none` | a note met or written, by its reason. `not_usable` is what `held` would have answered with a retry |
+| `side_missing` | a record or artifact of a `shadow` job with no field at all |
+| `side_failed` | a field is there and does not check: a defect, or an object that was changed. A field whose `schema` this image does not know is counted apart and not checked |
+| `self_stopped` | an operation on a `shadow` job while the keyring held the epoch and the instance had no permission |
+| `would_give_up` | `shadow` jobs whose epoch was judged lost, each once per process |
 
 `held` is turned on only when all of this is true:
 
-- `shadow` has run for at least 14 days that include two releases and one
-  rotation of the epoch;
-- `side_failed`, `self_stopped` and `would_give_up` are zero over those
-  days;
-- `no_epoch_at_create` and `side_write_failed` together are under one in a
-  thousand creates, and `not_usable` happens only in the first minutes of
-  an instance;
-- the tests have run what 14 days cannot show: a job that lives 28 days,
-  an epoch that expires under a finished job, a lost epoch, and format 3's
-  artifact binding, which `shadow` does not exercise on stored data;
+- `shadow` has run for at least 14 days, counted from the day no image
+  without this code ran anywhere any more, and those days include two
+  releases and one rotation of the epoch;
+- over those days `side_failed`, `side_missing`, `self_stopped` and
+  `would_give_up` are zero;
+- over those days `side_ok` was counted for each of its operations, for
+  managed jobs and for Pool jobs, on every image that ran;
+- `no_epoch_at_create` and `no_manifest_at_create` together are under one
+  in a thousand creates, and `side_none` with `not_usable` happens only in
+  the first minutes of an instance;
+- the tests of this step pass. They, and not `shadow`, show what `shadow`
+  cannot: the strict reading of the envelope and of a format 3 artifact;
+  the manifest as a precondition; rewrites of the envelope and the
+  `schema` rule; a permission running out and stopping an instance; an
+  artifact's binding to its name; markers and giving a job up; that no
+  path leads from format 3 to the cloud key service; a job that lives 28
+  days; an epoch that expires under a finished job; a lost epoch;
 - the store's acceptance test has passed, and the bucket keeps objects for
   45 days;
 - step 1's deploy gate and drain state are in force, since from here on a
@@ -1669,14 +1749,15 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | Record inside an envelope | as today's record |
 | Marker of a job given up | 4 KiB |
 | Opened manifests kept in memory | 4096 |
-| Holder marks and the pass | every 5 minutes |
-| A holder stops itself | own mark not acknowledged for 30 minutes |
+| Holder marks | every 5 minutes |
+| A permission | 30 minutes from sending an acknowledged mark write |
 | A mark counts as another holder at create | under 30 minutes old, store's times |
 | An epoch is lost | marks exist, none under 2 hours old, store's times |
 | One judgement | 20 pages of 1000 marks, 2 minutes |
-| Epochs met and not held | 256 remembered, 16 judged per pass |
-| Looking for jobs | 2000 names per prefix and 200 records read per pass; 10,000 remembered |
-| Markers taken up | 2000 listed per pass |
+| Judgements | kept 5 minutes, 1024 remembered, 16 new ones per run of the task that looks for jobs |
+| Looking for jobs, taking up markers | each run at most 4 minutes, in name order from where the last one stopped; 10,000 records and 10,000 closed markers remembered |
+| A running job looks for its marker | at each claim, each lease renewal, and before sending after a pause |
+| A read looks for the marker | a look at most 5 minutes old, before it starts |
 | Releases for one marker | tried for 24 hours |
 
 | Case | Answer |
@@ -1687,7 +1768,7 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | Read or worker, the instance may not use the epoch now, epoch not judged lost | `503 sealing_key_unavailable`, `Retry-After: 30`; the worker passes over |
 | Read, the job has a marker | `410 sealing_key_lost` to the owner the marker names, `404` to others |
 | Read, a schema this image does not know | `503 batch_format_newer`, `Retry-After: 30` |
-| Read, one of the five checks fails | `500 batch_state_invalid` |
+| Read, one of the first four checks fails, or the job's marker does not parse | `500 batch_state_invalid` |
 | Read, caller is not the owner | `404`, as for an unknown batch |
 | Storage fails | today's answers |
 
@@ -1715,8 +1796,11 @@ Nothing is added to `internal/custody`.
   records and object names stay as they are.
 - **Shadow is today plus fields.** A job created in `shadow` is read,
   worked on and finished by today's code unchanged, by an image from
-  before this step too; removing every side field and the manifest changes
-  no result; no check beside a job changes what an instance does.
+  before this step too, whose rewrites drop the field; removing every side
+  field and the manifest changes no result; no check beside a job changes
+  what an instance does; a record's side MAC written by one image checks
+  in another that encodes the record differently; a record copied to
+  another name gets a new field.
 - **Old formats stay readable**: stored fixtures of version 1 and version
   2 artifacts, of today's records and of old Pool item names are read by
   the new code with today's results.
@@ -1756,33 +1840,44 @@ Nothing is added to `internal/custody`.
   and `held` side by side: a format 3 job created by one is worked on and
   finished by any other that may use its epoch; an image without custody
   passes format 3 over.
-- **Creating**: each step failing with a definite answer; each write
-  without an answer, with the object there, not there, and unreadable; for
-  managed and Pool; nothing is registered before an epoch is picked.
+- **Creating**: each step failing before the record is attempted; the
+  record's write refused, and without a clear outcome while the record is
+  there, is there in a later state, has already been finished, is not
+  there, and lands afterwards; nothing of a job is deleted after its
+  record was attempted unless the store said it was not written; for
+  managed and Pool; nothing is registered before an epoch is picked or
+  after a first record without a clear outcome.
 - **Choosing the epoch**: each condition of "usable", alone.
-- **The holder's stop**: an instance whose mark writes fail uses the epoch
-  for 30 minutes and not after, stops work in progress at its next write,
-  and resumes after one successful write; its clock set far off changes
-  nothing.
+- **The permission**: it runs from the sending of the mark write, also
+  when the answer comes late, and an answer that comes after 30 minutes
+  grants nothing; a lost answer and a restart grant nothing; each act the
+  text lists asks at its own moment, so that a paused instance does not
+  go on from an earlier check; with either clock stopped or set far off,
+  the other still ends it; one acknowledged write restores it.
 - **The loss rule**: an epoch with no mark is unknown; with a fresh mark it
   is held, whatever hand-off says; with only old marks it is lost; a mark
   newer than the clock mark counts as fresh; an entry without a valid time,
   a listing that fails, does not end or takes too long, and a clock write
-  without an answer conclude nothing; planted epoch ids delay the pass and
+  without an answer conclude nothing; planted epoch ids delay the task and
   do not stop it.
 - **Giving up**: each row of the table; a stop after each step, and two
   instances at once, end with the same stored state; nothing is deleted; a
   read answers `410` from the marker before any record is looked at; a
   holder that returns after the marker does not work on the job, and one
-  that returned just before stops within the pass; a finished record
-  landing after the marker changes nothing; a forged record under one
+  that returned just before stops at its next lease renewal, also while
+  the task that takes up markers is far behind; a job whose look for its
+  marker fails sends nothing; a read that had started goes on; a finished
+  record landing after the marker changes nothing; a marker that does not
+  parse releases nothing; a forged record under one
   job's name cannot cancel another job's order or touch another job's
   provider files; nothing is opened (the test's keyring holds no epoch at
   all) and the control plane is asked for nothing but the cancel.
-- **The pass**: with more jobs, epochs and markers than one pass takes,
-  every one of them is reached in turn; a restart starts again and still
-  reaches them.
-- **Shadow counts**: every count is produced by the case it names.
+- **The three tasks**: slow listings and reads in the other two do not
+  delay the marks; with more jobs, epochs and markers than one run takes,
+  and with planted epoch ids in between, every job and every marker is
+  reached in order; a restart starts again and still reaches them.
+- **Shadow counts**: every count is produced by the case it names, and a
+  missing field is told from a note.
 - **`internal/batch` imports no custody package**; step 1's guards pass
   unchanged with `sealedStorageMode` at each value.
 - Every refusing test is shown to fail when its check is removed.
@@ -1979,7 +2074,7 @@ hash, each as the ASCII bytes stored.
 | additional data of the wrap of a content data key | `trustedrouter-sealed-v1/batch-key` | batch id text, owner text, the SHA-256 of the manifest's plaintext as a hash |
 | additional data of a format 3 artifact's encryption | `trustedrouter-sealed-v1/batch-artifact` | batch id text, object name text |
 | record MAC input, format 3 (used as is) | `trustedrouter-sealed-v1/batch-record` | object name text, `format` u64, `schema` u64, `epoch` id16, the manifest hash as a hash, the bytes of `record` as bytes |
-| side MAC input, `shadow` (used as is) | `trustedrouter-sealed-v1/batch-record-side` | object name text, `schema` u64, `epoch` id16, the manifest hash as a hash, the SHA-256 of the record's JSON as the writing image encodes it without the `side` field, as a hash |
+| side MAC input, `shadow` (used as is) | `trustedrouter-sealed-v1/batch-record-side` | object name text, `schema` u64, `epoch` id16, the manifest hash as a hash, the SHA-256 of the record's stored bytes without the `side` field, as a hash |
 
 The wrap is step 1's operation (AES-256-GCM under the epoch's wrapping
 key, random 12-byte nonce) with the additional data above. A `side` wrap in
@@ -1994,11 +2089,14 @@ in the text:
 | artifact, format 3 | as today | `version` 3, `epoch` hex 32, `wrapped_dek` base64, `nonce` base64 of 12 bytes, `ciphertext` base64 |
 | manifest (plaintext) | 16 KiB | `v` 1, `batch_id`, `kind` `managed` or `pool`, `sealed` false, `owner`, `endpoint` (at most 256 bytes), `model` (at most 1024 bytes), `count` integer, `created_at` integer, `deadline_bound` integer, `epoch` hex 32, and for a Pool job `pool` {`order_id`, `grade`, `limit_bps` integer, `lifetime_seconds` integer, `on_deadline`, `min_privacy`, `max_price`, `finish_within`} |
 | record envelope, format 3 | as today's record, after base64 | `format` 3, `schema` integer, `epoch` hex 32, `manifest` hex 64, `record` base64, `mac` base64 of 32 bytes |
-| marker of a job given up | 4 KiB | `v` 1, `batch_id`, `epoch` hex 32, `owner`, `phase` `marked` or `closed`, `at` integer, and once closed `released` (`all`, `part` or `none`) |
+| marker of a job given up | 4 KiB | `v` 1, `batch_id`, `epoch` hex 32, `owner`, `phase` `marked` or `closed`, `at` integer, and when closed `released` (`all`, `part` or `none`; `all` when there was nothing to release) |
 | holder mark, clock mark | 64 bytes | `v` 1 |
 
 The two `side` fields of `shadow` are not parsed strictly by anything that
 decides: today's decoders ignore them, and the checks beside a job count
 what they find. In an artifact: `side` {`epoch` hex 32, `wrapped_dek`
-base64}. In a record: `side` {`epoch` hex 32, `schema` integer, `manifest`
-hex 64, `mac` base64 of 32 bytes}.
+base64}. In a record, as its last field: `side` {`epoch` hex 32, `schema`
+integer, `manifest` hex 64, `mac` base64 of 32 bytes}. In either, in place
+of those: `side` {`none`: `no_epoch`, `no_manifest` or `not_usable`}. The
+record's bytes "without the field" are the stored bytes before `,"side":`
+followed by the closing brace.
