@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -588,7 +591,11 @@ func TestThePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
 	<-ordinary
 	// Each pass once more is a pass of its own, after the one before it.
 	for range 2 {
-		<-gate.started
+		select {
+		case <-gate.started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("a pass once more made no pass of its own")
+		}
 		gate.let()
 	}
 	for range 2 {
@@ -617,4 +624,81 @@ func TestThePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
 		t.Errorf("a pass once more whose caller had gone: %v", got)
 	}
 	gate.let()
+}
+
+func TestVerdictLooksAtWhatIsKeptAndWhatIsBeingMadeUnderOneLock(t *testing.T) {
+	// What is kept and what is being made are looked at under one lock: a
+	// pass that ended between two looks under two locks would be found in
+	// neither place and be made a second time. A test that runs the code
+	// shows that only when a pass ends inside the gap, which would be a few
+	// instructions wide: the test of many askers
+	// (TestAJudgementIsMadeOnceAlsoWhenItIsOverAtOnce) catches such a
+	// change in most runs, and missed it in one. So the shape is pinned
+	// from the source as well, where nothing depends on timing: verdictIf
+	// begins by taking the lock, and from there to the statement that looks
+	// at what is being made, no statement of its own body touches the lock.
+	// (The return inside the look at what is kept unlocks and ends the
+	// call.)
+	file, err := parser.ParseFile(token.NewFileSet(), "held_judgement.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body []ast.Stmt
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "verdictIf" {
+			body = fn.Body.List
+		}
+	}
+	if len(body) == 0 {
+		t.Fatal("verdictIf is not in held_judgement.go")
+	}
+	// onLock names the method that a statement calls on the judge's lock,
+	// if the statement is such a call and nothing else.
+	onLock := func(stmt ast.Stmt) string {
+		expr, ok := stmt.(*ast.ExprStmt)
+		if !ok {
+			return ""
+		}
+		call, ok := expr.X.(*ast.CallExpr)
+		if !ok {
+			return ""
+		}
+		method, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return ""
+		}
+		if lock, ok := method.X.(*ast.SelectorExpr); !ok || lock.Sel.Name != "mu" {
+			return ""
+		}
+		return method.Sel.Name
+	}
+	looksAt := func(stmt ast.Stmt, field string) bool {
+		found := false
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			if index, ok := n.(*ast.IndexExpr); ok {
+				if sel, ok := index.X.(*ast.SelectorExpr); ok && sel.Sel.Name == field {
+					found = true
+				}
+			}
+			return !found
+		})
+		return found
+	}
+	if onLock(body[0]) != "Lock" {
+		t.Fatal("verdictIf does not begin by taking the lock")
+	}
+	kept := false
+	for i, stmt := range body[1:] {
+		if looksAt(stmt, "making") {
+			if !kept {
+				t.Fatal("verdictIf looks at what is being made before it looks at what is kept")
+			}
+			return
+		}
+		kept = kept || looksAt(stmt, "kept")
+		if method := onLock(stmt); method != "" {
+			t.Fatalf("statement %d of verdictIf calls %s on the lock before the look at what is being made", i+2, method)
+		}
+	}
+	t.Fatal("verdictIf never looks at what is being made")
 }
