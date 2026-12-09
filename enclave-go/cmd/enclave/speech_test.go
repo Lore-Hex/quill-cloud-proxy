@@ -106,7 +106,7 @@ func TestSpeechTokenBillingLifecycle(t *testing.T) {
 }
 
 func TestSpeechLifecycle(t *testing.T) {
-	for _, model := range []string{"x-ai/grok-voice-tts-1.0", "qwen/qwen3-tts", "mistralai/voxtral-4b-tts-2603"} {
+	for _, model := range []string{"x-ai/grok-voice-tts-1.0", "qwen/qwen3-tts", "mistralai/voxtral-4b-tts-2603", "minimax/speech-2.8-hd", "minimax/speech-2.8-turbo"} {
 		t.Run(model, func(t *testing.T) { testSpeechLifecycle(t, model) })
 	}
 }
@@ -166,12 +166,16 @@ func testSpeechLifecycle(t *testing.T, model string) {
 			t.Cleanup(func() { speechProviderGateway = old })
 			gateway := trustedrouter.New(server.URL, "internal", server.Client())
 			var out bytes.Buffer
-			request, _ := json.Marshal(map[string]any{"model": model, "input": "秘密é", "voice": spec.Voices[0], "response_format": spec.Formats[0]})
+			input := "秘密é"
+			if spec.Provider == "minimax" {
+				input = "S7Z"
+			}
+			request, _ := json.Marshal(map[string]any{"model": model, "input": input, "voice": spec.Voices[0], "response_format": spec.Formats[0]})
 			serveSpeech(context.Background(), &out, request, gateway, "tr-test-key", "speech-id", requestAttributionHeaders{}, "rlog_123")
 			mu.Lock()
 			defer mu.Unlock()
 			serialized, _ := json.Marshal(authBody)
-			if strings.Contains(string(serialized), "秘密") || strings.Contains(string(serialized), "tr-test-key") {
+			if strings.Contains(string(serialized), input) || strings.Contains(string(serialized), "秘密") || strings.Contains(string(serialized), "tr-test-key") {
 				t.Fatal("text or bearer leaked")
 			}
 			if authBody["speech_input_characters"] != float64(3) || authBody["estimated_input_tokens"] != float64(0) {
