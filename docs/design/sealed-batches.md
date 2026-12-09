@@ -52,13 +52,23 @@ Limits that public text must state:
   or grade, token totals for billing, and which key owns the batch. See "What
   stays visible".
 - **If every enclave that holds the key stops at once, the key is gone.**
-  Waiting jobs then have to be submitted again. Finished answers stay
-  readable, because they are sealed to the customer's key and not to ours.
+  Waiting jobs then fail at once and have to be submitted again. Finished
+  answers of sealed jobs stay readable, because they are sealed to the
+  customer's key and not to ours. Finished answers of unsealed jobs that
+  have not been fetched yet are lost with the key.
+- **An unsealed batch is protected at rest, not sealed.** It arrives over
+  TLS that ends inside the enclave, like any other request, and from step 2
+  it is stored under the held key, which no cloud key service can release.
+  The customer did not encrypt it to an attested key, and its answers are
+  not sealed to the customer: an enclave that holds the key can read them
+  until they are deleted. The claim above is made for sealed jobs only.
 - **A key is as safe as every image that has held it.** An image that
   received a key keeps it until the key expires, even after a later list
   drops that image.
 - **A discounted provider-native batch is not a sealed batch.** Its content
-  is uploaded to the provider as a file.
+  is uploaded to the provider as a file. It is offered as a kind of its own
+  and is labelled as not sealed wherever it is chosen and wherever it is
+  shown.
 
 ## Decisions
 
@@ -71,17 +81,10 @@ Taken:
 | Must the model provider be an enclave | No. Public text says what a provider that is not one can see. |
 | Clouds | GCP only at first. Batches exist only in GCP builds. |
 | Recipient rule | For now the custody list alone: a release that the pipeline publishes may receive the key. The claim is worded accordingly. Stricter rules can follow without a format change (see "Recipient rule"). |
-
-Open, and not needed for step 1:
-
-1. **Refusing unsealed batches** ends drop-in compatibility for batches,
-   because a customer then needs our SDK or tool.
-2. **Provider-native discounted batches** cannot be sealed. Remove them, or
-   keep them as a separate, plainly labelled kind.
-3. **When the key is lost**, do waiting jobs fail at once or at their
-   deadline.
-4. **How long finished answers are kept**, and whether customers can delete
-   them.
+| Unsealed batches | Stay accepted, so a customer needs no SDK or tool to keep using batches. From step 2 they are stored under the held key like sealed ones. Nothing is refused. |
+| Provider-native discounted batches | Kept, as a separate kind that is plainly labelled as not sealed. A sealed job never takes that path. |
+| When the key is lost | Jobs that need it fail at once, not at their deadline. |
+| Finished answers | Kept for 7 days after the job ends. The customer can delete them earlier. |
 
 ## Steps and switches
 
@@ -95,10 +98,11 @@ image digest. Environment variables and bootstrap data never change one.
 | 2 | **Storage.** Batches are stored under that key instead of the cloud key service. First both keys side by side, then only the held one. Job records become authenticated. | `sealedStorageMode`: `off`, `shadow`, `held` |
 | 3 | **Sealed requests and answers** for the text endpoints: the sealed create format, answers sealed to the customer, a reference client. | `sealedCreateMode`: `off`, `accept` |
 | 4 | **SDK batch clients** (Go, Python, JavaScript first) and a command-line tool. | per SDK |
-| 5 | **Refuse unsealed batches**, then image and video batches. | `sealedCreateMode`: `required` |
+| 5 | **Image and video batches.** Unsealed text batches stay accepted. | new batch kinds |
 
-Off always means unavailable. No switch position falls back silently to an
-unsealed path or to the cloud key service.
+Off always means unavailable. A sealed create is never served through an
+unsealed path, and no switch position falls back silently to the cloud key
+service.
 
 ## Terms
 
@@ -960,8 +964,9 @@ as interfaces.
   asked for. The MAC shows that a record is one the enclave wrote; it does
   not show that it is the latest, so putting back an older record can cost
   a repeated run but not a disclosure.
-- The worker does not claim a job whose epoch it does not hold, and a job
-  whose epoch is gone everywhere ends through a path that opens nothing.
+- The worker does not claim a job whose epoch it does not hold. A job
+  whose epoch is gone everywhere fails at once, through a path that opens
+  nothing; it does not wait for its deadline.
 
 ## Step 3: sealed requests and answers
 
@@ -995,8 +1000,13 @@ Same endpoint, `POST /api/beta/batches`, with a `sealed` block before
   nothing that opens a finished answer.
 - A sealed job never takes the provider-native path, and client-supplied
   labels are not forwarded to the control plane for its items.
-- The deadline becomes a per-job value, and stored objects must outlive the
-  longest deadline plus the retention.
+- The deadline becomes a per-job value. Finished answers are kept for 7
+  days after the job ends, and the customer can delete a job's answers
+  earlier; stored objects must outlive the longest deadline plus those 7
+  days.
+- An unsealed create stays accepted beside the sealed one. It is validated
+  as today and stored under the held key; its answers are stored under the
+  held key and are not sealed to the customer.
 
 ## Step 4: SDKs and tool
 
@@ -1004,11 +1014,11 @@ No SDK has a batch client today. Go, Python and JavaScript get one with
 sealing built in, driven by shared test vectors for the header and the
 suites, and a small command-line tool covers plain HTTP users.
 
-## Step 5: refusing unsealed batches, then media
+## Step 5: media
 
-An unsealed create is first answered with a deprecation header, then with
-`400 sealed_batch_required`. Image and video batches need new batch kinds, a
-binary sealed framing for large inputs, and outputs stored sealed in parts.
+Nothing is refused: unsealed text batches stay accepted (see "Decisions").
+Image and video batches need new batch kinds, a binary sealed framing for
+large inputs, and outputs stored sealed in parts.
 
 ## What stays visible
 
