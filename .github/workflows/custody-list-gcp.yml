@@ -75,7 +75,7 @@ jobs:
     needs: issue
     if: github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.issue.outputs.list_sha256 != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 16
+    timeout-minutes: 51
     permissions:
       contents: read
       actions: write

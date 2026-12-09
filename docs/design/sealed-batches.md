@@ -1,9 +1,17 @@
 # Sealed batches: an encrypted Batch API
 
 Status: design. Step 1 (key custody) and step 2 (storage) are specified in
-full; steps 3 to 5 are outlined and each gets its own detailed section
-before it is built. `docs/design/batch-api.md` describes batches as they run
-today.
+full in this document. Steps 3 to 5 each have a document of their own, and
+so has the order in which everything ships. `docs/design/batch-api.md`
+describes batches as they run today.
+
+| Document | Holds |
+| --- | --- |
+| this one | the goal, what can be claimed, the decisions, step 1 (key custody) and step 2 (storage) in full, the byte formats of both (Appendix A and B) |
+| `sealed-batches-step-3.md` | sealed requests and answers: the sealed create, the receipt, sealed and signed answers, fetching finished answers without the key, deleting, the 7 days, the hard end; its byte formats (Appendix C) |
+| `sealed-batches-step-4.md` | the SDK batch clients and the command-line tool: what a client checks and keeps, the calls, the job file, the test vectors |
+| `sealed-batches-step-5.md` | image and video batches: inputs and outputs in sealed parts; its byte formats (Appendix D) |
+| `sealed-batches-rollout.md` | the rollout plan: every switch and stage, what each waits for, the owner's part, what is watched, when to stop and how to go back |
 
 ## Goal
 
@@ -111,9 +119,9 @@ image digest. Environment variables and bootstrap data never change one.
 | --- | --- | --- |
 | 1 | **Key custody.** Enclaves create the key, pass it on during releases, and publish the public half with attestation. No batch uses it. The point is to prove the key survives real releases. | `sealedCustodyMode`: `off`, then `dark` |
 | 2 | **Storage.** Batches are stored under that key instead of the cloud key service. First both keys side by side, then only the held one. Job records become authenticated. | `sealedStorageMode`: `off`, `shadow`, `held` |
-| 3 | **Sealed requests and answers** for the text endpoints: the sealed create format, answers sealed to the customer, a reference client. | `sealedCreateMode`: `off`, `accept` |
+| 3 | **Sealed requests and answers** for the text endpoints: the sealed create format, answers sealed to the customer, a reference client. | `sealedCreateMode`: `off`, `accept`; `sealedDeleteMode`: `off`, `on` |
 | 4 | **SDK batch clients** (Go, Python, JavaScript first) and a command-line tool. | per SDK |
-| 5 | **Image and video batches.** Unsealed text batches stay accepted. | new batch kinds |
+| 5 | **Image and video batches.** Unsealed text batches stay accepted. | `sealedMediaMode`: `off`, `images`, `images+videos` |
 
 Off always means unavailable. A sealed create is never served through an
 unsealed path, and no switch position falls back silently to the cloud key
@@ -450,7 +458,7 @@ within 80 seconds, and ignores its exit status.
   verifier refuses such a pair, so the mirror then serves no usable list
   while the trust page still does.
 
-After `issue` pushes, the `confirm` job (`timeout-minutes: 16`, which is the
+After `issue` pushes, the `confirm` job (`timeout-minutes: 51`, which is the
 outer bound enforced by the runner) checks both trust hosts
 (`https://trust.trustedrouter.com` and `https://trust.quill.lorehex.co`)
 inside `tools/write-custody-list.py confirm` using Python's monotonic clock
@@ -467,10 +475,28 @@ the phase's end. When phase one ends without a good look (at 180 seconds),
 `confirm` starts `publish-trust-page.yml` on `main` exactly once (its command
 has a 30-second limit plus up to 4 seconds ending; a failure or timeout of
 that command fails `confirm` by 214 seconds; never a second start). Phase two
-lasts 600 seconds from the moment the command that starts the publisher has
+lasts 2700 seconds from the moment the command that starts the publisher has
 returned (not from the moment a publisher job begins to run), applying the
 same per-child clipping and 4-second ending reservation, and fails `confirm`
-if it ends without a good look. `confirm` does not rely on the mirror
+if it ends without a good look. It is that long because it has to outlast
+publisher runs that first wait for a hosted runner, and `confirm` controls
+neither the wait nor the run. It was 600 seconds at first. On 2026-12-09, in
+the first runs after `confirm` began to start the mirror publisher itself,
+runs waited 15 to 25 minutes for a runner, and the list was on the second
+host 27 minutes after phase two began: `confirm` had given up 17 minutes
+earlier, and a list that was published was reported as needing attention.
+2700 seconds is 45 minutes. That does not cover the worst that day could
+have produced: the trust page run that `confirm` started took 28 minutes and
+the mirror run that it started 42, which one after the other is about 70;
+the list was earlier only because other runs carried it: a trust page run
+begins when a release run or a trust record run ends, and a mirror run
+begins when a trust page run has ended in success. Phase two is not made
+long enough for that too, for this reason: a `confirm` that is still
+looking keeps the next run of this workflow waiting (the whole workflow is
+one concurrency group), that run is the one that issues the next list, and
+the report of a run that needs attention waits for `confirm` as well.
+Phase two ends at the first good look, so its length costs time only when
+the list is late. `confirm` does not rely on the mirror
 publisher following that publisher run by itself. On the first real run, on
 2026-12-09, the publisher run that `confirm` had started published the trust
 page and no mirror run was seen to begin, so the second host never had the
@@ -501,8 +527,8 @@ that takes place publishes the `main` it checks out and the custody pair it
 selects itself. Pauses between looks (20 seconds in phase one,
 30 seconds in phase two) never run past the phase's end. The worst-case wait
 of `confirm` is 180 seconds for phase one, plus 30 seconds and up to 4
-seconds ending for starting the publisher, plus 600 seconds for phase two —
-814 seconds plus local work. The job's limit of 16 minutes, which the runner
+seconds ending for starting the publisher, plus 2700 seconds for phase two —
+2914 seconds plus local work. The job's limit of 51 minutes, which the runner
 enforces, leaves 146 seconds beyond that for the job's own setup (checkout,
 installing `cosign`) and the local work; a job that needs more is ended by
 the runner before phase two is over. Before each `issue` run, a
@@ -2249,7 +2275,7 @@ Nothing is added to `internal/custody`.
 
 ---
 
-# Later steps (outlines)
+# Later steps
 
 ## Step 2: storage
 
@@ -2257,80 +2283,34 @@ Specified in full above ("Step 2: storage").
 
 ## Step 3: sealed requests and answers
 
-Same endpoint, `POST /api/beta/batches`, with a `sealed` block before
-`requests`, and ciphertext strings as the requests:
-
-    {"endpoint":"/v1/chat/completions", "model":"...",
-     "sealed":{"v":1, "suite":"x25519-hkdf-sha256-aes-256-gcm",
-               "key_id":"..", "enc":"..", "seal_id":"..",
-               "result_key":{"suite":"..", "public_key":".."},
-               "count":2},
-     "requests":["<ciphertext 0>", "<ciphertext 1>"]}
-
-- One HPKE encapsulation per batch. Its `info` is a header that binds the
-  suite, the key id, the endpoint, the model, the count, the owner (the
-  SHA-256 of the API key, which the client can compute), the seal id, the
-  result key and the `pool` block if there is one. Item `i` is sealed in
-  order with its index as additional data. Any reorder, splice, truncation,
-  other owner or other key fails to open.
-- The batch id is derived from the header and the encapsulation, so sending
-  the same sealed body again is the same batch.
-- The enclave opens the items in memory at create, validates them as today,
-  and stores them under the held key. An older gateway refuses a `sealed`
-  block as an unknown field instead of misreading it. An instance that does
-  not hold the named key answers `409 sealing_key_unknown`, which a client
-  retries.
-- The reply carries the epoch's signature over the batch id and the header
-  hash, so the client knows a key holder accepted it.
-- Each answer is sealed to the customer's result key with its own
-  encapsulation, and signed by the epoch's signing key. The signature
-  binds the batch id, the item's index, the declared count and the sealed
-  answer. The enclave keeps nothing that opens a finished answer.
-- A sealed job never takes the provider-native path, and client-supplied
-  labels are not forwarded to the control plane for its items.
-- The deadline becomes a per-job value, checked at create for both kinds
-  of create: the epoch must be inside its seal window (the two minutes of
-  grace for opening a sealed create do not count here), and the deadline
-  must be no later than the epoch's `open_not_after` minus 7 days, so that
-  a job's answers can be kept their 7 days under a key that still works.
-  For that, a job has to end by a hard end that this step still has to
-  define: today work can go on after the deadline (step 2, "How long
-  objects are needed").
-- Finished answers are kept for 7 days after the job ends, and the
-  customer can delete a job's answers earlier. The bucket's lifecycle rule
-  must leave room for the longest deadline plus those 7 days; that is the
-  room the rule has to leave, not a reason to keep any answer longer than
-  its own 7 days.
-- Fetching and deleting the finished answers of a sealed job needs no
-  epoch, so that they outlive a lost key. The answers are stored as they
-  are returned, sealed to the customer and signed by the epoch, with no
-  layer under the held key around them. The request to fetch or to
-  delete them carries the header and the encapsulation of the create,
-  which the client has (the SDKs keep them beside the result key). The
-  batch id is the hash of those two, and the header names the owner: the
-  enclave recomputes the id, compares it with the id asked for, and
-  compares the header's owner with the hash of the caller's API key.
-  Nobody else can be made the owner of that id, and nothing more has to be
-  stored in the clear for it. The client verifies each answer's signature
-  and checks the batch id, the index and the count against its saved
-  create, as it does in any case, so an answer of another batch cannot be
-  passed off as this one's. What needs the epoch is the job's state while
-  it runs.
-- An unsealed create stays accepted beside the sealed one. It is validated
-  as today and stored under the held key; its answers are stored under the
-  held key and are not sealed to the customer.
+Specified in `sealed-batches-step-3.md`. In short: the same endpoint,
+with a `seal` block before `requests` and ciphertext strings as the
+requests. One HPKE encapsulation per batch, whose `info` is a header that
+binds the suite, the key id, the endpoint, the model, the count, the
+owner, a seal id, the customer's result key and the `pool` block; the
+batch id is a hash of the header and the encapsulation. The enclave opens
+the requests in memory at create and stores them under the held key. The
+reply carries the epoch's signature as a receipt. Each answer is sealed to
+the customer's result key and signed by the epoch, and the enclave keeps
+nothing that opens it. Finished answers are fetched and deleted without
+the epoch, so they outlive a lost key. A job has a hard end; its answers
+are kept 7 days after it and can be deleted earlier. A sealed job never
+takes the provider-native path. An unsealed create stays accepted beside
+the sealed one.
 
 ## Step 4: SDKs and tool
 
-No SDK has a batch client today. Go, Python and JavaScript get one with
-sealing built in, driven by shared test vectors for the header and the
-suites, and a small command-line tool covers plain HTTP users.
+Specified in `sealed-batches-step-4.md`. No SDK has a batch client today.
+Go, Python and JavaScript get one that seals by default and makes every
+check of this design, driven by shared test vectors, and the
+`trustedrouter` tool gets a `batch` command for plain HTTP users.
 
 ## Step 5: media
 
-Nothing is refused: unsealed text batches stay accepted (see "Decisions").
-Image and video batches need new batch kinds, a binary sealed framing for
-large inputs, and outputs stored sealed in parts.
+Specified in `sealed-batches-step-5.md`. Nothing is refused: unsealed
+text batches stay accepted (see "Decisions"). Image and video batches are
+new batch kinds, sealed only, with inputs sent and outputs returned in
+sealed parts.
 
 ## What stays visible
 
