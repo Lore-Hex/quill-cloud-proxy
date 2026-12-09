@@ -108,24 +108,30 @@ func readMarkerObject(batchID string, stored StoredObject) heldMarkerLook {
 // there stays as it is. If the write gives no answer it writes again, up to
 // three times in all; nothing is released until a write or a read shows the
 // marker, so when none does the error is returned and nothing follows.
-func writeMarker(ctx context.Context, store ObjectStore, marker format3.Marker) (heldMarkerLook, error) {
+//
+// wrote reports that the store acknowledged a write of this call: this call
+// created the marker. A marker that was read after the store refused the
+// create is not known to be this call's, also when it says the same: it can
+// be an earlier attempt's write whose answer was lost, and it can be another
+// instance's.
+func writeMarker(ctx context.Context, store ObjectStore, marker format3.Marker) (look heldMarkerLook, wrote bool, err error) {
 	data, err := marker.Encode()
 	if err != nil {
-		return heldMarkerLook{}, err
+		return heldMarkerLook{}, false, err
 	}
 	name := lostMarkerName(marker.BatchID)
 	var lastErr error
 	for attempt := 0; attempt < heldMarkerWrites; attempt++ {
 		written, err := store.Put(ctx, name, data, PutCondition{Generation: 0})
 		if err == nil {
-			return readMarkerObject(marker.BatchID, StoredObject{Name: name, Data: data, Generation: written.Generation}), nil
+			return readMarkerObject(marker.BatchID, StoredObject{Name: name, Data: data, Generation: written.Generation}), true, nil
 		}
 		if errors.Is(err, ErrPrecondition) {
 			// Something is at the name: this write of an earlier attempt, or
 			// another instance's marker. What is stored is what counts.
 			look, lookErr := lookForMarker(ctx, store, marker.BatchID)
 			if lookErr != nil {
-				return heldMarkerLook{}, lookErr
+				return heldMarkerLook{}, false, lookErr
 			}
 			if look.state == markerAbsent {
 				// Gone again between the write and the read: nothing shows
@@ -133,14 +139,14 @@ func writeMarker(ctx context.Context, store ObjectStore, marker format3.Marker) 
 				lastErr = err
 				continue
 			}
-			return look, nil
+			return look, false, nil
 		}
 		lastErr = err
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	return heldMarkerLook{}, lastErr
+	return heldMarkerLook{}, false, lastErr
 }
 
 // heldMarkerWrites: a marker write that gets no answer is made this many
@@ -150,9 +156,13 @@ const heldMarkerWrites = 3
 // closeMarker rewrites a marker that is at marked to closed, at the
 // generation the look read, saying what was released. If that generation is
 // gone, another instance wrote: it reads again and returns what is there.
-func closeMarker(ctx context.Context, store ObjectStore, look heldMarkerLook, released string, at int64) (heldMarkerLook, error) {
+//
+// wrote reports that the store acknowledged this call's write: this call
+// closed the marker. A closed marker that was read after the store refused
+// the write was closed by somebody else, also when it says the same.
+func closeMarker(ctx context.Context, store ObjectStore, look heldMarkerLook, released string, at int64) (after heldMarkerLook, wrote bool, err error) {
 	if look.state != markerMarked {
-		return look, nil
+		return look, false, nil
 	}
 	closed := look.marker
 	closed.Phase = format3.PhaseClosed
@@ -160,15 +170,16 @@ func closeMarker(ctx context.Context, store ObjectStore, look heldMarkerLook, re
 	closed.At = at
 	data, err := closed.Encode()
 	if err != nil {
-		return heldMarkerLook{}, err
+		return heldMarkerLook{}, false, err
 	}
 	name := lostMarkerName(closed.BatchID)
 	written, err := store.Put(ctx, name, data, PutCondition{Generation: look.generation})
 	if errors.Is(err, ErrPrecondition) {
-		return lookForMarker(ctx, store, closed.BatchID)
+		after, err = lookForMarker(ctx, store, closed.BatchID)
+		return after, false, err
 	}
 	if err != nil {
-		return heldMarkerLook{}, err
+		return heldMarkerLook{}, false, err
 	}
-	return heldMarkerLook{state: markerClosed, marker: closed, generation: written.Generation}, nil
+	return heldMarkerLook{state: markerClosed, marker: closed, generation: written.Generation}, true, nil
 }

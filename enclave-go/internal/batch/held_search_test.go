@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -109,11 +110,137 @@ type walkListFailingStore struct {
 	fail func() bool
 }
 
-func (s *walkListFailingStore) List(ctx context.Context, prefix string, limit int, pageToken string) ([]ObjectMeta, string, error) {
+func (s *walkListFailingStore) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error) {
 	if s.fail() {
-		return nil, "", errors.New("store: unavailable")
+		return nil, false, errors.New("store: unavailable")
 	}
-	return s.fakeTimedStore.List(ctx, prefix, limit, pageToken)
+	return s.fakeTimedStore.ListAfter(ctx, prefix, after, limit)
+}
+
+// slowLister lists as the store does, and each listing takes a fixed time.
+type slowLister struct {
+	*fakeTimedStore
+	each time.Duration
+}
+
+func (s *slowLister) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error) {
+	select {
+	case <-time.After(s.each):
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	return s.fakeTimedStore.ListAfter(ctx, prefix, after, limit)
+}
+
+func TestWalkReachesEveryObjectWhenAllListingsDoNotFitIntoOneRun(t *testing.T) {
+	// Twenty objects, two a listing, and every listing takes 35 seconds: six
+	// listings fit into a run of four minutes, and the seventh ends with the
+	// run. A run spends nothing on the names that are finished, so the
+	// second run begins behind the twelfth object and reaches the end. A
+	// walk that listed the prefix from its beginning in every run would
+	// stand at the twelfth object for ever.
+	synctest.Test(t, func(t *testing.T) {
+		store := newFakeTimedStore()
+		var all []string
+		for i := range 20 {
+			name := fmt.Sprintf("p/%02d", i)
+			putObject(t, store, name, []byte("x"))
+			all = append(all, name)
+		}
+		walk := &heldWalk{store: &slowLister{fakeTimedStore: store, each: 35 * time.Second}, prefixes: []string{"p/"}, page: 2}
+		var visited []string
+		visit := func(_ context.Context, _ string, object ObjectMeta) bool {
+			visited = append(visited, object.Name)
+			return true
+		}
+		run := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), heldSearchFor)
+			defer cancel()
+			walk.run(ctx, visit)
+		}
+		run()
+		if fmt.Sprint(visited) != fmt.Sprint(all[:12]) {
+			t.Fatalf("the first run visited %v, want the first twelve", visited)
+		}
+		run()
+		if fmt.Sprint(visited) != fmt.Sprint(all) {
+			t.Fatalf("after the second run: %v, want all twenty, each once", visited)
+		}
+		// The round is over: the next run begins at the beginning.
+		visited = nil
+		run()
+		if fmt.Sprint(visited) != fmt.Sprint(all[:12]) {
+			t.Errorf("the run after the end visited %v, want the first twelve again", visited)
+		}
+	})
+}
+
+// fixedLister answers every listing with the same names, whatever name it is
+// asked to begin behind.
+type fixedLister struct {
+	names []string
+	more  bool
+}
+
+func (s *fixedLister) ListAfter(context.Context, string, string, int) ([]ObjectMeta, bool, error) {
+	out := make([]ObjectMeta, 0, len(s.names))
+	for _, name := range s.names {
+		out = append(out, ObjectMeta{Name: name, Generation: 1})
+	}
+	return out, s.more, nil
+}
+
+func TestWalkTakesNothingFromAListingThatDoesNotKeepToItsOrder(t *testing.T) {
+	// A listing that gives a name again that is finished, or a name before
+	// it, is not one the walk can go on from: it visits nothing more in that
+	// run, visits nothing twice, and does not move.
+	ctx := context.Background()
+	var visited []string
+	visit := func(_ context.Context, _ string, object ObjectMeta) bool {
+		visited = append(visited, object.Name)
+		return true
+	}
+	lister := &fixedLister{names: []string{"p/a", "p/b"}, more: true}
+	walk := &heldWalk{store: lister, prefixes: []string{"p/"}, page: 2}
+	walk.run(ctx, visit)
+	if fmt.Sprint(visited) != "[p/a p/b]" || walk.done != "p/b" {
+		t.Fatalf("visited %v and stands behind %q", visited, walk.done)
+	}
+	walk.run(ctx, visit)
+	if fmt.Sprint(visited) != "[p/a p/b]" || walk.done != "p/b" || walk.prefix != 0 {
+		t.Errorf("after a run on the same names again: visited %v, stands behind %q in prefix %d", visited, walk.done, walk.prefix)
+	}
+	// More is promised and nothing is given: the run ends where it stands.
+	lister.names = nil
+	walk.run(ctx, visit)
+	if fmt.Sprint(visited) != "[p/a p/b]" || walk.done != "p/b" || walk.prefix != 0 {
+		t.Errorf("after a listing that gives nothing and promises more: visited %v, stands behind %q in prefix %d", visited, walk.done, walk.prefix)
+	}
+}
+
+// blockedLister never answers a listing before its context ends.
+type blockedLister struct{ *fakeTimedStore }
+
+func (s *blockedLister) ListAfter(ctx context.Context, _, _ string, _ int) ([]ObjectMeta, bool, error) {
+	<-ctx.Done()
+	return nil, false, ctx.Err()
+}
+
+func TestARunOfEitherTaskEndsAfterFourMinutes(t *testing.T) {
+	// The four minutes are a limit that the run itself sets, whatever
+	// context it is given: a listing that never answers is ended by it.
+	synctest.Test(t, func(t *testing.T) {
+		f := newSearchFixture()
+		blocked := &blockedLister{fakeTimedStore: f.store}
+		f.jobs.walk.store, f.markers.walk.store = blocked, blocked
+		for name, run := range map[string]func(context.Context){"Looking for jobs": f.jobs.run, "Markers": f.markers.run} {
+			began := time.Now()
+			run(context.Background())
+			if took := time.Since(began); took != heldSearchFor {
+				t.Errorf("a run of %s with a listing that never answers took %v, want %v", name, took, heldSearchFor)
+			}
+		}
+	})
 }
 
 func TestRememberedKeepsTheMostRecentlyMet(t *testing.T) {
@@ -332,6 +459,114 @@ func TestLookingForJobsMakesSixteenNewJudgementsARunAndKeepsTheOrder(t *testing.
 	}
 }
 
+func TestTheJudgementBeforeAMarkerIsOneOfTheRunsSixteen(t *testing.T) {
+	// Twenty active jobs of one lost epoch. The epoch's judgement is made
+	// once and kept; the judgement that is made once more before each marker
+	// is a new one each time. So a run gives up fifteen jobs (one judgement
+	// for the epoch and fifteen before markers) and stops at the sixteenth,
+	// which the next run begins with.
+	ctx := context.Background()
+	f := newSearchFixture()
+	lost := testEpoch(7)
+	f.lose(lost)
+	const jobs = 20
+	for i := range jobs {
+		id := managedID(i)
+		putObject(t, f.store, activeJobName(id), storedRecord(t, lost, recordInside(id, heldTestOwner)))
+	}
+	judgements := func() int {
+		n := 0
+		for _, name := range f.store.puts {
+			if name == clockMarkName(marksTestWorker) {
+				n++
+			}
+		}
+		return n
+	}
+	givenUp := func() int {
+		n := 0
+		for i := range jobs {
+			if look, _ := lookForMarker(ctx, f.store, managedID(i)); look.state == markerClosed {
+				n++
+			}
+		}
+		return n
+	}
+
+	f.jobs.run(ctx)
+	if judgements() != heldSearchJudgements || givenUp() != heldSearchJudgements-1 {
+		t.Fatalf("the first run made %d judgements and gave up %d jobs, want %d and %d",
+			judgements(), givenUp(), heldSearchJudgements, heldSearchJudgements-1)
+	}
+	// It stopped at the sixteenth job, which is not finished and has no
+	// marker.
+	if f.jobs.walk.done != activeJobName(managedID(heldSearchJudgements-2)) {
+		t.Errorf("the run stopped behind %q", f.jobs.walk.done)
+	}
+	if look, _ := lookForMarker(ctx, f.store, managedID(heldSearchJudgements-1)); look.state != markerAbsent {
+		t.Errorf("the job the run stopped at has a marker in state %d", look.state)
+	}
+
+	// The next run goes on from it. The kept judgement is gone after five
+	// minutes: one for the epoch, and one before each of the five markers
+	// that are left.
+	f.clocks.advance(heldSearchEvery)
+	before := judgements()
+	f.jobs.run(ctx)
+	if got := judgements() - before; got != 1+jobs-(heldSearchJudgements-1) || givenUp() != jobs {
+		t.Errorf("the second run made %d judgements and %d jobs are given up, want %d and %d",
+			got, givenUp(), 1+jobs-(heldSearchJudgements-1), jobs)
+	}
+}
+
+func TestOnlyAMarkerThatIsToBeWrittenCostsAJudgement(t *testing.T) {
+	// Jobs of a lost epoch that need no judgement before a marker: one whose
+	// marker another instance has written already, and one whose record is
+	// not this job's (the id inside is another one), which gets no marker.
+	// Forty of each cost the run nothing beyond the epoch's one judgement,
+	// and the job behind them is reached and given up.
+	ctx := context.Background()
+	f := newSearchFixture()
+	lost := testEpoch(7)
+	f.lose(lost)
+	const each = 40
+	for i := range each {
+		marked := managedID(i)
+		putObject(t, f.store, activeJobName(marked), storedRecord(t, lost, recordInside(marked, heldTestOwner)))
+		if _, _, err := writeMarker(ctx, f.store, format3.Marker{BatchID: marked, Epoch: lost, Owner: heldTestOwner,
+			Phase: format3.PhaseMarked, At: f.clocks.clocks().Custody().Unix()}); err != nil {
+			t.Fatal(err)
+		}
+		other := managedID(1000 + i)
+		putObject(t, f.store, activeJobName(other), storedRecord(t, lost, recordInside(managedID(5000+i), heldTestOwner)))
+	}
+	last := managedID(9000)
+	putObject(t, f.store, activeJobName(last), storedRecord(t, lost, recordInside(last, heldTestOwner)))
+
+	f.jobs.run(ctx)
+	judgements := 0
+	for _, name := range f.store.puts {
+		if name == clockMarkName(marksTestWorker) {
+			judgements++
+		}
+	}
+	// The epoch's, and the one before the last job's marker.
+	if judgements != 2 {
+		t.Errorf("%d judgements, want 2", judgements)
+	}
+	if look, _ := lookForMarker(ctx, f.store, last); look.state != markerClosed {
+		t.Errorf("the job behind them: marker in state %d", look.state)
+	}
+	for i := range each {
+		if look, _ := lookForMarker(ctx, f.store, managedID(i)); look.state != markerClosed {
+			t.Errorf("a job whose marker was written already: state %d", look.state)
+		}
+		if look, _ := lookForMarker(ctx, f.store, managedID(1000+i)); look.state != markerAbsent {
+			t.Errorf("a record that is not this job's got a marker in state %d", look.state)
+		}
+	}
+}
+
 func TestAKeptJudgementCostsARunNoneOfItsNewOnes(t *testing.T) {
 	// Forty jobs of one epoch that nobody has a mark for, and behind them one
 	// job of a lost epoch. The first of the forty costs a judgement; the
@@ -375,7 +610,7 @@ func TestMarkersAreTakenUpUntilTheyAreClosed(t *testing.T) {
 		if phase == format3.PhaseClosed {
 			m.Released = format3.ReleasedAll
 		}
-		if _, err := writeMarker(ctx, f.store, m); err != nil {
+		if _, _, err := writeMarker(ctx, f.store, m); err != nil {
 			t.Fatal(err)
 		}
 	}

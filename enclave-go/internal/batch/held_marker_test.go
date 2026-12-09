@@ -103,9 +103,9 @@ func TestWriteMarkerIsCreateOnlyAndTheStoredOneCounts(t *testing.T) {
 	marked := markedMarkerFor(heldTestID)
 
 	store := newFakeTimedStore()
-	look, err := writeMarker(ctx, store, marked)
-	if err != nil || look.state != markerMarked || look.marker != marked || look.generation == 0 {
-		t.Fatalf("the first write: %+v, %v", look, err)
+	look, wrote, err := writeMarker(ctx, store, marked)
+	if err != nil || !wrote || look.state != markerMarked || look.marker != marked || look.generation == 0 {
+		t.Fatalf("the first write: %+v, wrote %v, %v", look, wrote, err)
 	}
 	if len(store.conditions) != 1 || store.conditions[0] != 0 {
 		t.Errorf("the marker was written with the conditions %v, want create-only", store.conditions)
@@ -118,12 +118,22 @@ func TestWriteMarkerIsCreateOnlyAndTheStoredOneCounts(t *testing.T) {
 	store = newFakeTimedStore()
 	data, _ := closed.Encode()
 	first, _ := store.Put(ctx, lostMarkerName(heldTestID), data, PutCondition{})
-	look, err = writeMarker(ctx, store, marked)
-	if err != nil || look.state != markerClosed || look.marker != closed || look.generation != first.Generation {
-		t.Errorf("a marker that was there: %+v, %v", look, err)
+	look, wrote, err = writeMarker(ctx, store, marked)
+	if err != nil || wrote || look.state != markerClosed || look.marker != closed || look.generation != first.Generation {
+		t.Errorf("a marker that was there: %+v, wrote %v, %v", look, wrote, err)
 	}
 	if object, _ := store.object(lostMarkerName(heldTestID)); object.generation != first.Generation {
 		t.Error("a marker that was there was written over")
+	}
+
+	// A marker that was already there and says exactly what this call would
+	// have written is still not this call's: another instance wrote it.
+	store = newFakeTimedStore()
+	data, _ = marked.Encode()
+	first, _ = store.Put(ctx, lostMarkerName(heldTestID), data, PutCondition{})
+	look, wrote, err = writeMarker(ctx, store, marked)
+	if err != nil || wrote || look.state != markerMarked || look.marker != marked || look.generation != first.Generation {
+		t.Errorf("another instance's marker that says the same: %+v, wrote %v, %v", look, wrote, err)
 	}
 
 	// Something unreadable at the name: it is not written over either.
@@ -131,13 +141,15 @@ func TestWriteMarkerIsCreateOnlyAndTheStoredOneCounts(t *testing.T) {
 	if _, err := store.Put(ctx, lostMarkerName(heldTestID), []byte("x"), PutCondition{}); err != nil {
 		t.Fatal(err)
 	}
-	look, err = writeMarker(ctx, store, marked)
-	if err != nil || look.state != markerUnreadable {
-		t.Errorf("something unreadable at the name: %+v, %v", look, err)
+	look, wrote, err = writeMarker(ctx, store, marked)
+	if err != nil || wrote || look.state != markerUnreadable {
+		t.Errorf("something unreadable at the name: %+v, wrote %v, %v", look, wrote, err)
 	}
 
 	// The write happens and its answer is lost: it is written again, the
-	// second write finds the first, and the marker is known to exist.
+	// second write finds the first, and the marker is known to exist. No
+	// write of this call was acknowledged, so it does not say that it wrote:
+	// the marker it read can as well be another instance's.
 	store = newFakeTimedStore()
 	lost := errors.New("store: no answer")
 	answers := 0
@@ -148,9 +160,9 @@ func TestWriteMarkerIsCreateOnlyAndTheStoredOneCounts(t *testing.T) {
 		}
 		return nil
 	}
-	look, err = writeMarker(ctx, store, marked)
-	if err != nil || look.state != markerMarked || look.marker != marked {
-		t.Errorf("after a lost answer: %+v, %v", look, err)
+	look, wrote, err = writeMarker(ctx, store, marked)
+	if err != nil || wrote || look.state != markerMarked || look.marker != marked {
+		t.Errorf("after a lost answer: %+v, wrote %v, %v", look, wrote, err)
 	}
 	if len(store.puts) != 2 {
 		t.Errorf("%d writes after one lost answer, want 2", len(store.puts))
@@ -160,9 +172,9 @@ func TestWriteMarkerIsCreateOnlyAndTheStoredOneCounts(t *testing.T) {
 	// error comes back, and nothing shows a marker.
 	store = newFakeTimedStore()
 	store.beforePut = func(string) error { return lost }
-	look, err = writeMarker(ctx, store, marked)
-	if !errors.Is(err, lost) || look.givenUp() || len(store.puts) != heldMarkerWrites {
-		t.Errorf("writes that never land: %+v, %v after %d tries", look, err, len(store.puts))
+	look, wrote, err = writeMarker(ctx, store, marked)
+	if !errors.Is(err, lost) || wrote || look.givenUp() || len(store.puts) != heldMarkerWrites {
+		t.Errorf("writes that never land: %+v, wrote %v, %v after %d tries", look, wrote, err, len(store.puts))
 	}
 	if _, ok := store.object(lostMarkerName(heldTestID)); ok {
 		t.Error("a write that was refused left a marker")
@@ -172,8 +184,8 @@ func TestWriteMarkerIsCreateOnlyAndTheStoredOneCounts(t *testing.T) {
 	bad := marked
 	bad.Owner = "nobody"
 	store = newFakeTimedStore()
-	if _, err := writeMarker(ctx, store, bad); err == nil || len(store.puts) != 0 {
-		t.Errorf("a marker with an owner of no form: %v, %d writes", err, len(store.puts))
+	if _, wrote, err := writeMarker(ctx, store, bad); err == nil || wrote || len(store.puts) != 0 {
+		t.Errorf("a marker with an owner of no form: wrote %v, %v, %d writes", wrote, err, len(store.puts))
 	}
 }
 
@@ -182,14 +194,14 @@ func TestCloseMarkerRewritesAtTheGenerationRead(t *testing.T) {
 	marked := markedMarkerFor(markerPoolID)
 
 	store := newFakeTimedStore()
-	look, err := writeMarker(ctx, store, marked)
+	look, _, err := writeMarker(ctx, store, marked)
 	if err != nil {
 		t.Fatal(err)
 	}
-	closed, err := closeMarker(ctx, store, look, format3.ReleasedPart, 1800000500)
-	if err != nil || closed.state != markerClosed || closed.marker.Released != format3.ReleasedPart ||
+	closed, wrote, err := closeMarker(ctx, store, look, format3.ReleasedPart, 1800000500)
+	if err != nil || !wrote || closed.state != markerClosed || closed.marker.Released != format3.ReleasedPart ||
 		closed.marker.At != 1800000500 || closed.marker.Owner != marked.Owner || closed.marker.BatchID != markerPoolID {
-		t.Fatalf("closing: %+v, %v", closed, err)
+		t.Fatalf("closing: %+v, wrote %v, %v", closed, wrote, err)
 	}
 	if store.conditions[len(store.conditions)-1] != look.generation {
 		t.Errorf("the closing write's condition is %d, want the generation read, %d", store.conditions[len(store.conditions)-1], look.generation)
@@ -202,8 +214,8 @@ func TestCloseMarkerRewritesAtTheGenerationRead(t *testing.T) {
 	// Closing what is closed, absent or unreadable does nothing.
 	writes := len(store.puts)
 	for _, state := range []heldMarkerLook{closed, {state: markerAbsent}, {state: markerUnreadable, generation: 5}} {
-		if got, err := closeMarker(ctx, store, state, format3.ReleasedAll, 1800000600); err != nil || got.state != state.state {
-			t.Errorf("closing a marker in state %d: %+v, %v", state.state, got, err)
+		if got, wrote, err := closeMarker(ctx, store, state, format3.ReleasedAll, 1800000600); err != nil || wrote || got.state != state.state {
+			t.Errorf("closing a marker in state %d: %+v, wrote %v, %v", state.state, got, wrote, err)
 		}
 	}
 	if len(store.puts) != writes {
@@ -213,23 +225,30 @@ func TestCloseMarkerRewritesAtTheGenerationRead(t *testing.T) {
 	// Another instance closed it first: the generation read is gone, nothing
 	// is written over, and what is there is returned.
 	store = newFakeTimedStore()
-	look, _ = writeMarker(ctx, store, marked)
-	theirs, err := closeMarker(ctx, store, look, format3.ReleasedAll, 1800000700)
+	look, _, _ = writeMarker(ctx, store, marked)
+	theirs, _, err := closeMarker(ctx, store, look, format3.ReleasedAll, 1800000700)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mine, err := closeMarker(ctx, store, look, format3.ReleasedNone, 1800000800)
-	if err != nil || mine.state != markerClosed || mine.marker != theirs.marker {
-		t.Errorf("closing after another instance closed: %+v, %v", mine, err)
+	mine, wrote, err := closeMarker(ctx, store, look, format3.ReleasedNone, 1800000800)
+	if err != nil || wrote || mine.state != markerClosed || mine.marker != theirs.marker {
+		t.Errorf("closing after another instance closed: %+v, wrote %v, %v", mine, wrote, err)
+	}
+	// The same when this call would have written exactly what the other
+	// instance wrote, in the same second: what is stored says nothing about
+	// who stored it.
+	same, wrote, err := closeMarker(ctx, store, look, format3.ReleasedAll, 1800000700)
+	if err != nil || wrote || same.marker != theirs.marker {
+		t.Errorf("closing with the same values after another instance closed: %+v, wrote %v, %v", same, wrote, err)
 	}
 
 	// A write that fails for another reason is an error, and the marker
 	// stays at marked.
 	store = newFakeTimedStore()
-	look, _ = writeMarker(ctx, store, marked)
+	look, _, _ = writeMarker(ctx, store, marked)
 	store.beforePut = func(string) error { return errors.New("store: unavailable") }
-	if _, err := closeMarker(ctx, store, look, format3.ReleasedAll, 1800000900); err == nil {
-		t.Error("a failed closing write returned no error")
+	if _, wrote, err := closeMarker(ctx, store, look, format3.ReleasedAll, 1800000900); err == nil || wrote {
+		t.Errorf("a failed closing write: wrote %v, %v", wrote, err)
 	}
 	store.beforePut = nil
 	if stored, _ := lookForMarker(ctx, store, markerPoolID); stored.state != markerMarked {

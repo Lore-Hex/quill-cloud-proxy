@@ -35,11 +35,11 @@ const (
 //
 // What it keeps between runs is the prefix it stands in and the last name of
 // that prefix that is finished. Names come in order, so every name up to
-// that one is finished. A run lists the prefix from its beginning and passes
-// over those names: it keeps nothing of the store's paging from one run to
-// the next.
+// that one is finished. Each listing begins behind that name (ListAfter), so
+// a run spends nothing on the names that are finished, however many they
+// are, and nothing of the store's paging is kept from one run to the next.
 type heldWalk struct {
-	store    ObjectStore
+	store    heldLister
 	prefixes []string
 	// page is how many names are listed at a time: heldSearchPage when zero.
 	page int
@@ -59,33 +59,43 @@ func (w *heldWalk) run(ctx context.Context, visit func(ctx context.Context, pref
 	}
 	for w.prefix < len(w.prefixes) {
 		prefix := w.prefixes[w.prefix]
-		token := ""
 		for {
 			if ctx.Err() != nil {
 				return
 			}
-			page, next, err := w.store.List(ctx, prefix, size, token)
+			page, more, err := w.store.ListAfter(ctx, prefix, w.done, size)
 			if err != nil {
 				return
 			}
 			for _, object := range page {
 				if object.Name <= w.done {
-					continue
+					// Not behind the last finished name: the listing did not
+					// keep to its order. Nothing follows from it.
+					return
 				}
 				if ctx.Err() != nil || !visit(ctx, prefix, object) {
 					return
 				}
 				w.done = object.Name
 			}
-			if next == "" {
+			if !more {
 				break
 			}
-			token = next
+			if len(page) == 0 {
+				// More to come and nothing given: no way to go on from here
+				// in this run.
+				return
+			}
 		}
 		w.prefix, w.done = w.prefix+1, ""
 	}
 	// The end: the next run begins at the beginning.
 	w.prefix, w.done = 0, ""
+}
+
+// heldLister is what a walk needs of the store.
+type heldLister interface {
+	ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error)
 }
 
 // heldRemembered remembers what was learnt of the objects met most
@@ -164,18 +174,20 @@ type heldSeenRecord struct {
 
 // heldJobSearch is the task Looking for jobs.
 type heldJobSearch struct {
-	store   ObjectStore
+	store   TimedStore
 	keyring HeldKeyring
 	judge   *heldJudge
 	giving  *heldGivingUp
 
 	walk *heldWalk
 	seen *heldRemembered[heldSeenRecord]
-	// judgements is how many new judgements the present run may still make.
+	// judgements is how many new judgements the present run may still make:
+	// the ones it asks for where none is kept, and the one that is made once
+	// more before each marker it writes.
 	judgements int
 }
 
-func newHeldJobSearch(store ObjectStore, keyring HeldKeyring, judge *heldJudge, giving *heldGivingUp) *heldJobSearch {
+func newHeldJobSearch(store TimedStore, keyring HeldKeyring, judge *heldJudge, giving *heldGivingUp) *heldJobSearch {
 	return &heldJobSearch{
 		store: store, keyring: keyring, judge: judge, giving: giving,
 		walk: &heldWalk{store: store, prefixes: []string{activePrefix, auctionActivePrefix}},
@@ -215,7 +227,7 @@ func (s *heldJobSearch) run(ctx context.Context) {
 
 // visit looks at one active record. It returns false when the run has to
 // stop at this record: the run's judgements are used up, and this record
-// needs one.
+// needs one, for its epoch or before its marker.
 func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectMeta) bool {
 	id, ok := recordIDOfName(prefix, object.Name)
 	if !ok {
@@ -246,7 +258,14 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 		s.judgements--
 		verdict, _ = s.judge.verdict(ctx, seen.epoch)
 	}
-	if verdict == heldLost && s.giveUp(ctx, id, object.Name) {
+	if verdict != heldLost {
+		return true
+	}
+	closed, stop := s.giveUp(ctx, id, object.Name)
+	if stop {
+		return false
+	}
+	if closed {
 		seen.closed = true
 		s.seen.put(object.Name, generation, seen)
 	}
@@ -254,37 +273,47 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 }
 
 // giveUp takes the steps for an active job whose epoch a judgement called
-// lost, and reports whether the job's marker is now known to be closed. The
+// lost. closed reports that the job's marker is now known to be closed. The
 // record is read again, as it is now: the marker's step judges the epoch
-// that this reading names, once more, before it writes.
-func (s *heldJobSearch) giveUp(ctx context.Context, id, name string) bool {
+// that this reading names, once more, before it writes. That judgement is a
+// new one and counts among the run's: when the run has none left, stop is
+// true, nothing was done, and the run has to stop at this record.
+func (s *heldJobSearch) giveUp(ctx context.Context, id, name string) (closed, stop bool) {
 	look, err := lookForMarker(ctx, s.store, id)
 	if err != nil {
-		return false
+		return false, false
 	}
 	if look.state == markerAbsent {
 		stored, err := s.store.Get(ctx, name)
 		if err != nil {
-			return false
+			return false, false
 		}
-		look, err = s.giving.markActive(ctx, id, readRecordFacts(stored.Data))
+		facts := readRecordFacts(stored.Data)
+		if !markable(id, facts) {
+			return false, false
+		}
+		if s.judgements == 0 {
+			return false, true
+		}
+		s.judgements--
+		look, err = s.giving.markActive(ctx, id, facts)
 		if err != nil {
-			return false
+			return false, false
 		}
 	}
 	if look.state == markerMarked {
 		taken, err := s.giving.takeUp(ctx, look)
 		if err != nil {
-			return false
+			return false, false
 		}
 		look = taken
 	}
-	return look.state == markerClosed
+	return look.state == markerClosed, false
 }
 
 // heldMarkerSearch is the task Markers.
 type heldMarkerSearch struct {
-	store  ObjectStore
+	store  TimedStore
 	giving *heldGivingUp
 
 	walk *heldWalk
@@ -292,7 +321,7 @@ type heldMarkerSearch struct {
 	closed *heldRemembered[struct{}]
 }
 
-func newHeldMarkerSearch(store ObjectStore, giving *heldGivingUp) *heldMarkerSearch {
+func newHeldMarkerSearch(store TimedStore, giving *heldGivingUp) *heldMarkerSearch {
 	return &heldMarkerSearch{
 		store: store, giving: giving,
 		walk:   &heldWalk{store: store, prefixes: []string{lostPrefix}},

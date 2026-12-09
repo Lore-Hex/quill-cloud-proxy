@@ -61,10 +61,6 @@ const (
 	heldLostAfter = 2 * time.Hour
 	// heldJudgementFor: a judgement is kept this long.
 	heldJudgementFor = 5 * time.Minute
-	// heldNothingFor: a pass that concluded nothing is not a judgement and
-	// is remembered only this long, so that a store that does not answer is
-	// not asked again by every caller.
-	heldNothingFor = 30 * time.Second
 	// heldJudgementsKept: at most this many judgements are kept.
 	heldJudgementsKept = 1024
 )
@@ -72,6 +68,10 @@ const (
 // heldJudge makes judgements and keeps each for five minutes, at most 1024
 // of them. One that was forgotten is made again. Judgements of one epoch
 // that are asked for at the same time are made once.
+//
+// A pass that concluded nothing is not a judgement and is not kept: the
+// callers who waited for it get its answer, and the next caller has a new
+// one made.
 type heldJudge struct {
 	marks   *heldMarks
 	keyring HeldKeyring
@@ -109,9 +109,11 @@ func newHeldJudge(marks *heldMarks, keyring HeldKeyring, running func() time.Dur
 // keptVerdict returns the epoch's judgement if one was made in the last
 // five minutes.
 func (j *heldJudge) keptVerdict(epoch format3.EpochID) (heldVerdict, bool) {
-	now := j.running()
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// The clock is read with the lock held: a caller that waited for the
+	// lock is answered by the time it has it, not by the time it asked.
+	now := j.running()
 	judgement, ok := j.kept[epoch]
 	if !ok || now >= judgement.until {
 		delete(j.kept, epoch)
@@ -127,11 +129,12 @@ func (j *heldJudge) keptVerdict(epoch format3.EpochID) (heldVerdict, bool) {
 // does not end it for the others; a caller whose ctx ends before the
 // judgement is there gets heldNothing.
 func (j *heldJudge) verdict(ctx context.Context, epoch format3.EpochID) (verdict heldVerdict, made bool) {
-	now := j.running()
 	j.mu.Lock()
 	// What is kept and what is being made are looked at under one lock: a
 	// judgement that is finished between the two looks would otherwise be
-	// found in neither place, and be made a second time.
+	// found in neither place, and be made a second time. The clock is read
+	// with the lock held, as in keptVerdict.
+	now := j.running()
 	if judgement, ok := j.kept[epoch]; ok {
 		if now < judgement.until {
 			j.mu.Unlock()
@@ -166,15 +169,15 @@ func (j *heldJudge) make(ctx context.Context, epoch format3.EpochID, flight *hel
 	close(flight.done)
 }
 
-// keepLocked keeps a judgement that was just made: five minutes, or half a
-// minute for a pass that concluded nothing, and at most 1024 of them.
+// keepLocked keeps a judgement that was just made, for five minutes, and at
+// most 1024 of them. A pass that concluded nothing is no judgement: it is
+// not kept, and what was kept before it stays as it was.
 func (j *heldJudge) keepLocked(epoch format3.EpochID, verdict heldVerdict) {
-	keep := heldJudgementFor
 	if verdict == heldNothing {
-		keep = heldNothingFor
+		return
 	}
 	j.counter++
-	j.kept[epoch] = heldJudgement{verdict: verdict, until: j.running() + keep, order: j.counter}
+	j.kept[epoch] = heldJudgement{verdict: verdict, until: j.running() + heldJudgementFor, order: j.counter}
 	for len(j.kept) > heldJudgementsKept {
 		var oldest format3.EpochID
 		var least uint64
@@ -189,8 +192,9 @@ func (j *heldJudge) keepLocked(epoch format3.EpochID, verdict heldVerdict) {
 }
 
 // again judges the epoch once more, now, whatever judgement is kept, and
-// keeps the new one. This is the judgement that comes immediately before a
-// marker is written: a marker never rests on a kept judgement alone.
+// keeps the new one if it is one. This is the judgement that comes
+// immediately before a marker is written: a marker never rests on a kept
+// judgement alone.
 func (j *heldJudge) again(ctx context.Context, epoch format3.EpochID) heldVerdict {
 	verdict := j.judge(ctx, epoch)
 	j.mu.Lock()

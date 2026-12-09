@@ -1725,7 +1725,10 @@ that its epoch is lost.
 What the rule needs from the store, and what the adapter has to provide
 (today's has none of it): for a write, the time the store recorded for
 exactly the generation written; for a listing, each entry's generation and
-that time. A listing that follows a write sees it (Cloud Storage states
+that time; and, for the two tasks that walk a prefix, a listing in the
+order of the names that begins behind a given name, so that a run goes on
+from where the last one stopped without reading again what lies before. A
+listing that follows a write sees it (Cloud Storage states
 this for writes and listings). An entry whose time is missing or does not
 parse fails the whole listing; a failed or unfinished listing, and a clock
 write without an answer, conclude nothing. A mark is rewritten with the
@@ -1779,7 +1782,11 @@ epoch is lost, the job is given up. A run makes at most 16 new judgements;
 when they are used up it stops at that record and goes on from it next
 time. So records are taken strictly in order: an epoch id planted in a
 forged record costs one judgement and delays what comes after it, and
-cannot push another job out of its turn.
+cannot push another job out of its turn. The judgement that is made once
+more before a job's marker is written ("Giving a job up") is a new one and
+one of the 16, so one instance's run gives up at most 16 jobs. A job whose
+marker another instance has written already costs none, so the instances
+share the work.
 
 *Markers.* The same kind of run over `lost/`: in name order from where it
 stopped, at most four minutes. It takes up markers that are not closed,

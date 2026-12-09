@@ -43,13 +43,11 @@ func TestTheNumbersOfTheRuleAndOfTheTasks(t *testing.T) {
 		"objects a task remembers":                          {heldSearchRemembered, 10000},
 		"new judgements in a run of Looking for jobs":       {heldSearchJudgements, 16},
 		"tries of a marker write":                           {heldMarkerWrites, 3},
+		"a job's retry line is written once in":             {heldRetryLineEvery, time.Hour},
 	} {
 		if pair[0] != pair[1] {
 			t.Errorf("%s: %v, want %v", name, pair[0], pair[1])
 		}
-	}
-	if heldNothingFor >= heldJudgementFor || heldNothingFor <= 0 {
-		t.Errorf("a pass that concluded nothing is remembered %v, a judgement %v", heldNothingFor, heldJudgementFor)
 	}
 }
 
@@ -202,20 +200,105 @@ func TestJudgementsAreKeptFiveMinutes(t *testing.T) {
 		t.Error("the custody clock ended a kept judgement")
 	}
 
-	// A pass that concluded nothing is remembered for 30 seconds only.
-	g := newJudgeFixture()
-	g.store.beforeList = func(context.Context, string) error { return errors.New("store: listing failed") }
-	if got, made := g.judge.verdict(context.Background(), heldTestEpoch); got != heldNothing || !made {
+}
+
+func TestAPassThatConcludedNothingIsNotKept(t *testing.T) {
+	// The listing fails, and the store is well again at once. The pass that
+	// concluded nothing is no judgement: nothing is kept, and the next
+	// caller, without any time having passed, has a new one made.
+	f := newJudgeFixture()
+	f.store.beforeList = func(context.Context, string) error { return errors.New("store: listing failed") }
+	if got, made := f.judge.verdict(context.Background(), heldTestEpoch); got != heldNothing || !made {
 		t.Fatalf("a failed listing: %v, %v", got, made)
 	}
-	g.store.beforeList = nil
-	g.clocks.advanceRunning(heldNothingFor - time.Second)
-	if got, made := g.judge.verdict(context.Background(), heldTestEpoch); got != heldNothing || made {
-		t.Errorf("within 30 seconds of a pass that concluded nothing: %v, made %v", got, made)
+	if got, kept := f.judge.keptVerdict(heldTestEpoch); kept {
+		t.Errorf("a pass that concluded nothing was kept as %v", got)
 	}
-	g.clocks.advanceRunning(time.Second)
-	if got, made := g.judge.verdict(context.Background(), heldTestEpoch); got != heldUnknown || !made {
-		t.Errorf("after 30 seconds: %v, made %v", got, made)
+	f.store.beforeList = nil
+	f.store.puts = nil
+	if got, made := f.judge.verdict(context.Background(), heldTestEpoch); got != heldUnknown || !made {
+		t.Errorf("the next caller after a pass that concluded nothing: %v, made %v", got, made)
+	}
+	if len(f.store.puts) != 1 {
+		t.Errorf("the store was asked %d times by the next caller, want once", len(f.store.puts))
+	}
+
+	// A judgement that is kept stays when a later pass concludes nothing:
+	// the one made once more before a marker, here.
+	g := newJudgeFixture()
+	g.store.plant(holderMarkName(heldTestEpoch, judgeOtherWorker), 9*time.Hour)
+	if got, _ := g.judge.verdict(context.Background(), heldTestEpoch); got != heldLost {
+		t.Fatalf("the judgement to keep: %v", got)
+	}
+	g.store.beforeList = func(context.Context, string) error { return errors.New("store: listing failed") }
+	if got := g.judge.again(context.Background(), heldTestEpoch); got != heldNothing {
+		t.Fatalf("a pass once more with a failed listing: %v", got)
+	}
+	if got, kept := g.judge.keptVerdict(heldTestEpoch); !kept || got != heldLost {
+		t.Errorf("after a pass that concluded nothing the kept judgement is %v, %v; want the earlier one", got, kept)
+	}
+}
+
+func TestAKeptJudgementIsJudgedByTheTimeItIsRead(t *testing.T) {
+	// A caller that has to wait before it can look at what is kept is
+	// answered by the clock at the moment it looks, not at the moment it
+	// asked: here the judgement runs out while the caller waits.
+	for _, ask := range []string{"keptVerdict", "verdict"} {
+		f := newJudgeFixture()
+		f.store.plant(holderMarkName(heldTestEpoch, judgeOtherWorker), 9*time.Hour)
+		if got, _ := f.judge.verdict(context.Background(), heldTestEpoch); got != heldLost {
+			t.Fatalf("%s: the judgement to keep: %v", ask, got)
+		}
+		// A holder comes back, so that a new judgement says something else.
+		f.store.plant(holderMarkName(heldTestEpoch, judgeThirdWorker), 0)
+
+		// read is closed the first time the asking goroutine reads the
+		// clock. A caller that read it before waiting lets the test know at
+		// once; one that reads it with the lock held cannot before the lock
+		// is free, and the test goes on after a short wait.
+		read := make(chan struct{})
+		var once sync.Once
+		running := f.judge.running
+		asking := make(chan struct{})
+		f.judge.running = func() time.Duration {
+			select {
+			case <-asking:
+				once.Do(func() { close(read) })
+			default:
+			}
+			return running()
+		}
+
+		f.judge.mu.Lock()
+		type answer struct {
+			verdict heldVerdict
+			kept    bool
+		}
+		answered := make(chan answer, 1)
+		close(asking)
+		go func() {
+			if ask == "keptVerdict" {
+				verdict, kept := f.judge.keptVerdict(heldTestEpoch)
+				answered <- answer{verdict, kept}
+				return
+			}
+			verdict, made := f.judge.verdict(context.Background(), heldTestEpoch)
+			answered <- answer{verdict, !made}
+		}()
+		select {
+		case <-read:
+		case <-time.After(200 * time.Millisecond):
+		}
+		f.clocks.advanceRunning(heldJudgementFor)
+		f.judge.mu.Unlock()
+
+		got := <-answered
+		if got.kept {
+			t.Errorf("%s: a caller that waited past the judgement's end was answered from it: %v", ask, got.verdict)
+		}
+		if ask == "verdict" && got.verdict != heldSomewhere {
+			t.Errorf("%s: the new judgement says %v, want held", ask, got.verdict)
+		}
 	}
 }
 
