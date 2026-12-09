@@ -88,8 +88,9 @@ func TestAPassesWritesAreOverInAMinuteAndAHalf(t *testing.T) {
 				}
 			}
 			// With more epochs than places, the ones beyond wait for a place
-			// inside the same limit and find none here: they are not written
-			// in this pass, and the others are.
+			// inside the same limit. Here they get one a second before the
+			// limit ends, which is not enough for a write: they are not
+			// written in this pass, and the others are.
 			want := 0
 			if tc.permitted {
 				want = min(tc.epochs, heldMarkWritesAtOnce)
