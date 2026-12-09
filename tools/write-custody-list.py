@@ -32,13 +32,13 @@ import argparse
 import base64
 import binascii
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import re
-import selectors
 import signal
 import subprocess
 import sys
@@ -53,6 +53,9 @@ PLANE = "gcp"
 REPO_SLUG = "Lore-Hex/quill-cloud-proxy"
 DEPLOY_WORKFLOW_FILE = "deploy-enclave-gcp.yml"
 DEPLOY_WORKFLOW_PATH = f".github/workflows/{DEPLOY_WORKFLOW_FILE}"
+QUALIFY_WORKFLOW_FILE = "qualify-release-oci.yml"
+QUALIFY_WORKFLOW_PATH_PREFIX = f"{REPO_SLUG}/.github/workflows/{QUALIFY_WORKFLOW_FILE}@"
+EXPECTED_MAIN_REF = "refs/heads/main"
 SIGNER_IDENTITY = (
     "https://github.com/Lore-Hex/quill-cloud-proxy/"
     ".github/workflows/custody-list-gcp.yml@refs/heads/main"
@@ -61,11 +64,16 @@ OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 # In the order they are written.
 LIST_KEYS = ("schema", "plane", "issued_at", "expires_at", "image_digests")
 RECORD_KEYS = ("digest", "plane", "source")
+STAGE_MARKER_NAME = "stage-ready.json"
+STAGE_MARKER_KEYS = ("list_sha256", "bundle_sha256", "winner", "issued_at")
+STAGE_LIST_NAME = "custody-accepted.json"
+STAGE_BUNDLE_NAME = "custody-accepted.json.bundle"
 RECORD_ARTIFACT_NAMES = ("oci-record-gcp-1", "oci-record-gcp-2")
 RECORD_ZIP_MEMBER = "record.json"
 ALLOWED_RUN_EVENTS = ("push", "workflow_dispatch")
 
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 MAX_DIGESTS = 64
 VALIDITY_SECONDS = 14 * 24 * 3600
@@ -76,6 +84,7 @@ MAX_TIME = 2**53
 MAX_LIST_BYTES = 16 * 1024
 MAX_POLICY_BYTES = 16 * 1024
 MAX_BUNDLE_BYTES = 64 * 1024
+MAX_STAGE_MARKER_BYTES = 1024
 MAX_ARTIFACT_ZIP_BYTES = 16 * 1024
 MAX_RECORD_JSON_BYTES = 1024
 MAX_API_JSON_BYTES = 16 * 1024 * 1024
@@ -84,6 +93,7 @@ RUNS_PER_PAGE = 100
 ARTIFACTS_PER_PAGE = 100
 API_RETRIES = 3
 API_RETRY_SLEEP_SECONDS = 5
+STOP_GRACE_SECONDS = 2.0
 BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 # A list may not claim an issue time further ahead of its signature's log time.
 MAX_ISSUE_LEAD_SECONDS = 300
@@ -374,6 +384,35 @@ def validate_release_run(
     head_sha = run.get("head_sha")
     if type(head_sha) is not str or COMMIT_SHA_RE.fullmatch(head_sha) is None:
         raise ValueError(f"release run head_sha is invalid: {head_sha!r}")
+    ref_workflows = run.get("referenced_workflows")
+    if type(ref_workflows) is not list:
+        raise ValueError("release run referenced_workflows must be a list")
+    expected_qualify_path = f"{QUALIFY_WORKFLOW_PATH_PREFIX}{head_sha}"
+    qualify_entries: list[dict[str, Any]] = []
+    for entry in ref_workflows:
+        if type(entry) is not dict:
+            raise ValueError("release run referenced_workflows holds a non-object entry")
+        entry_path = entry.get("path")
+        if type(entry_path) is str and QUALIFY_WORKFLOW_FILE in entry_path:
+            qualify_entries.append(entry)
+    if len(qualify_entries) != 1:
+        raise ValueError(
+            f"release run must hold exactly one {QUALIFY_WORKFLOW_FILE} entry, "
+            f"found {len(qualify_entries)}"
+        )
+    qualify = qualify_entries[0]
+    if qualify.get("path") != expected_qualify_path:
+        raise ValueError(
+            f"qualification workflow path is {qualify.get('path')!r}, not {expected_qualify_path!r}"
+        )
+    if qualify.get("sha") != head_sha:
+        raise ValueError(
+            f"qualification workflow sha is {qualify.get('sha')!r}, not {head_sha!r}"
+        )
+    if qualify.get("ref") != EXPECTED_MAIN_REF:
+        raise ValueError(
+            f"qualification workflow ref is {qualify.get('ref')!r}, not {EXPECTED_MAIN_REF!r}"
+        )
     if not is_ancestor(head_sha):
         raise ValueError(f"release run head_sha {head_sha} is not an ancestor of fetched main")
     return run_id, head_sha
@@ -389,9 +428,16 @@ def select_record_artifacts(
     artifacts of the run and return their integer IDs."""
     if type(payload) is not dict or type(payload.get("artifacts")) is not list:
         raise ValueError("run artifacts response is not a valid object")
+    artifacts = payload["artifacts"]
+    total_count = payload.get("total_count")
+    if type(total_count) is not int or total_count != len(artifacts):
+        raise ValueError(
+            f"run artifacts listing is incomplete: total_count={total_count!r}, "
+            f"returned={len(artifacts)}"
+        )
     matched: list[dict[str, Any]] = []
     seen_names: set[str] = set()
-    for entry in payload["artifacts"]:
+    for entry in artifacts:
         if type(entry) is not dict:
             raise ValueError("run artifacts response holds a non-object entry")
         name = entry.get("name")
@@ -516,7 +562,7 @@ def resolve_build_digest(
 
 
 def decide_next_digests(
-    policy: dict[str, Any],
+    policy: object,
     prior: dict[str, Any] | None,
     *,
     fetch_runs_page: Callable[[int], object],
@@ -527,19 +573,24 @@ def decide_next_digests(
     """Execute Section 3 (Steps A and B). Returns (digests, degraded, reason).
 
     When Step A says no change is asked for, none of the callbacks are called.
-    When Step B fails:
+    When Stage D policy is invalid or Step B fails:
       - with a prior list P: returns (P's digests, True, reason);
       - without a prior list P: raises ValueError (sign nothing).
     """
-    policy = load_stage_d_validator()(policy)
     if prior is not None:
         prior = validate_list(prior)
-    if not needs_build_record(policy, prior):
+    try:
+        valid_policy = load_stage_d_validator()(policy)
+    except (ValueError, TypeError) as exc:
+        if prior is not None:
+            return list(prior["image_digests"]), True, f"Stage D policy invalid: {exc}"
+        raise ValueError(f"cannot issue first custody list: Stage D policy invalid: {exc}") from exc
+    if not needs_build_record(valid_policy, prior):
         assert prior is not None
         return list(prior["image_digests"]), False, "no change asked for; re-issuing prior digests"
     try:
         digest = resolve_build_digest(
-            policy=policy,
+            policy=valid_policy,
             fetch_runs_page=fetch_runs_page,
             is_ancestor=is_ancestor,
             fetch_artifacts=fetch_artifacts,
@@ -549,12 +600,58 @@ def decide_next_digests(
         if prior is not None:
             return list(prior["image_digests"]), True, f"build record check failed: {exc}"
         raise ValueError(f"cannot issue first custody list: {exc}") from exc
-    if policy["kind"] == "transitional":
+    if valid_policy["kind"] == "transitional":
         new_set = {digest}
         if prior is not None:
             new_set.update(prior["image_digests"])
         return sorted(new_set), False, f"transitional release verified digest {digest}"
     return [digest], False, f"final release verified digest {digest}"
+
+
+def decide_from_stage_d_file(
+    stage_d_path: Path | None,
+    prior: dict[str, Any] | None,
+    *,
+    stage_d_error: str | None = None,
+    fetch_runs_page: Callable[[int], object],
+    is_ancestor: Callable[[str], bool],
+    fetch_artifacts: Callable[[int], object],
+    download_artifact_zip: Callable[[int], bytes],
+) -> tuple[list[str], bool, str]:
+    """Read Stage D policy from `stage_d_path` (or handle `stage_d_error`) and decide.
+
+    A missing, non-regular, oversized or invalid Stage D policy is treated like a
+    missing build record: with a verified prior list P, P's digests are re-issued
+    unchanged and the run is degraded; without P, ValueError is raised.
+    """
+    if prior is not None:
+        prior = validate_list(prior)
+    if stage_d_error:
+        if prior is not None:
+            return list(prior["image_digests"]), True, f"Stage D policy unusable: {stage_d_error}"
+        raise ValueError(
+            f"cannot issue first custody list: Stage D policy unusable: {stage_d_error}"
+        )
+    if stage_d_path is None:
+        if prior is not None:
+            return list(prior["image_digests"]), True, "Stage D policy missing"
+        raise ValueError("cannot issue first custody list: Stage D policy missing")
+    try:
+        policy = read_stage_d_policy(stage_d_path)
+    except (ValueError, OSError) as exc:
+        if prior is not None:
+            return list(prior["image_digests"]), True, f"Stage D policy unusable: {exc}"
+        raise ValueError(
+            f"cannot issue first custody list: Stage D policy unusable: {exc}"
+        ) from exc
+    return decide_next_digests(
+        policy,
+        prior,
+        fetch_runs_page=fetch_runs_page,
+        is_ancestor=is_ancestor,
+        fetch_artifacts=fetch_artifacts,
+        download_artifact_zip=download_artifact_zip,
+    )
 
 
 def bundle_certificate_der(bundle_raw: bytes) -> bytes:
@@ -731,6 +828,145 @@ def check_clock(now: int, outside: int) -> int:
     return skew
 
 
+def write_stage_marker(out_dir: Path, *, winner: str, issued_at: int) -> dict[str, Any]:
+    """Write the staging marker holding SHA-256 hashes of both files in `out_dir`."""
+    if winner not in ("branch", "live"):
+        raise ValueError(f"invalid stage winner: {winner!r}")
+    if not _is_time(issued_at):
+        raise ValueError("stage issued_at must be whole Unix seconds")
+    list_raw = _read_limited(out_dir / STAGE_LIST_NAME, MAX_LIST_BYTES, "staged custody list")
+    bundle_raw = _read_limited(out_dir / STAGE_BUNDLE_NAME, MAX_BUNDLE_BYTES, "staged custody bundle")
+    if not list_raw or not bundle_raw:
+        raise ValueError("staged custody files must be non-empty")
+    marker: dict[str, Any] = {
+        "list_sha256": hashlib.sha256(list_raw).hexdigest(),
+        "bundle_sha256": hashlib.sha256(bundle_raw).hexdigest(),
+        "winner": winner,
+        "issued_at": issued_at,
+    }
+    _write_atomic(
+        out_dir / STAGE_MARKER_NAME,
+        (json.dumps(marker, sort_keys=True, indent=2) + "\n").encode("utf-8"),
+    )
+    return marker
+
+
+def check_stage_marker(out_dir: Path) -> dict[str, Any]:
+    """Verify the staging marker and re-hash both files in `out_dir`."""
+    marker_raw = _read_limited(
+        out_dir / STAGE_MARKER_NAME, MAX_STAGE_MARKER_BYTES, "stage marker"
+    )
+    marker = _strict_json(marker_raw, "stage marker")
+    if type(marker) is not dict:
+        raise ValueError("stage marker must be a JSON object")
+    unknown = set(marker) - set(STAGE_MARKER_KEYS)
+    missing = set(STAGE_MARKER_KEYS) - set(marker)
+    if unknown or missing:
+        raise ValueError("stage marker has unexpected or missing keys")
+    list_sha = marker["list_sha256"]
+    bundle_sha = marker["bundle_sha256"]
+    winner = marker["winner"]
+    issued_at = marker["issued_at"]
+    if type(list_sha) is not str or SHA256_HEX_RE.fullmatch(list_sha) is None:
+        raise ValueError("stage marker list_sha256 is invalid")
+    if type(bundle_sha) is not str or SHA256_HEX_RE.fullmatch(bundle_sha) is None:
+        raise ValueError("stage marker bundle_sha256 is invalid")
+    if winner not in ("branch", "live"):
+        raise ValueError("stage marker winner is invalid")
+    if not _is_time(issued_at):
+        raise ValueError("stage marker issued_at is invalid")
+    list_raw = _read_limited(out_dir / STAGE_LIST_NAME, MAX_LIST_BYTES, "staged custody list")
+    bundle_raw = _read_limited(out_dir / STAGE_BUNDLE_NAME, MAX_BUNDLE_BYTES, "staged custody bundle")
+    if not list_raw or not bundle_raw:
+        raise ValueError("staged custody files must be non-empty")
+    if hashlib.sha256(list_raw).hexdigest() != list_sha:
+        raise ValueError("staged custody list hash does not match marker")
+    if hashlib.sha256(bundle_raw).hexdigest() != bundle_sha:
+        raise ValueError("staged custody bundle hash does not match marker")
+    return marker
+
+
+class _StopSignal(BaseException):
+    """Raised by a signal handler so cleanup runs outside signal-handler context."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _stop_process_group(
+    proc: subprocess.Popen[bytes],
+    pgid: int,
+    *,
+    grace: float = STOP_GRACE_SECONDS,
+) -> None:
+    """Stop every process in `pgid` (TERM, then signal 9 after `grace`) and reap `proc`."""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + grace
+    while True:
+        remaining = deadline - time.monotonic()
+        if proc.poll() is None:
+            if remaining <= 0:
+                break
+            try:
+                proc.wait(timeout=min(0.05, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+        else:
+            if not _group_alive(pgid):
+                return
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    while proc.poll() is None:
+        try:
+            proc.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    settle_deadline = time.monotonic() + 2.0
+    while _group_alive(pgid) and time.monotonic() < settle_deadline:
+        time.sleep(0.02)
+
+
+def _copy_file_snapshot(path: Path, dst: Any) -> None:
+    """Copy up to the file's current byte length so an open writer cannot block EOF."""
+    try:
+        target_size = path.stat().st_size
+    except OSError:
+        return
+    if target_size <= 0:
+        return
+    remaining = target_size
+    with path.open("rb") as src:
+        while remaining > 0:
+            chunk = src.read(min(65536, remaining))
+            if not chunk:
+                break
+            dst.write(chunk)
+            remaining -= len(chunk)
+    dst.flush()
+
+
 def _gh_api_bytes(
     endpoint: str,
     *,
@@ -738,89 +974,57 @@ def _gh_api_bytes(
     retries: int = API_RETRIES,
     cmd_timeout: float = 30.0,
 ) -> bytes:
-    """Call `gh api <endpoint>` with bounded stdout read and retries."""
+    """Call `gh api <endpoint>` with file-backed output, process-group timeout and retries."""
     last_error = "unknown error"
     for attempt in range(1, retries + 1):
         try:
-            proc = subprocess.Popen(
-                ["gh", "api", endpoint],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert proc.stdout is not None and proc.stderr is not None
-            chunks: list[bytes] = []
-            stderr_chunks: list[bytes] = []
-            total = 0
-            stderr_total = 0
-            oversized = False
-            deadline = time.monotonic() + cmd_timeout
-            sel = selectors.DefaultSelector()
-            try:
-                sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
-                sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
-                while sel.get_map():
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        proc.terminate()
+            with tempfile.TemporaryDirectory(prefix="custody-gh-") as tmp_dir:
+                os.chmod(tmp_dir, 0o700)
+                out_path = Path(tmp_dir) / "stdout.bin"
+                err_path = Path(tmp_dir) / "stderr.bin"
+                with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
+                    proc = subprocess.Popen(
+                        ["gh", "api", endpoint],
+                        stdout=out_f,
+                        stderr=err_f,
+                        start_new_session=True,
+                    )
+                    pgid = proc.pid
+                    deadline = time.monotonic() + cmd_timeout
+                    oversized = False
+                    timed_out = False
+                    while proc.poll() is None:
+                        if os.fstat(out_f.fileno()).st_size > max_bytes:
+                            oversized = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
                         try:
-                            proc.wait(timeout=2)
+                            proc.wait(timeout=min(0.05, remaining))
                         except subprocess.TimeoutExpired:
-                            pass
+                            continue
+                    if oversized or timed_out:
+                        _stop_process_group(proc, pgid)
+                        if oversized:
+                            raise ValueError(
+                                f"gh api {endpoint} returned more than {max_bytes} bytes"
+                            )
                         raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
-                    events = sel.select(timeout=remaining)
-                    if not events:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            pass
-                        raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
-                    for key, _ in events:
-                        fd = key.fileobj.fileno()
-                        if key.data == "stdout":
-                            chunk = os.read(fd, min(4096, max_bytes + 1 - total))
-                            if not chunk:
-                                sel.unregister(key.fileobj)
-                                continue
-                            chunks.append(chunk)
-                            total += len(chunk)
-                            if total > max_bytes:
-                                oversized = True
-                                proc.terminate()
-                                sel.unregister(key.fileobj)
-                                break
-                        else:
-                            chunk = os.read(fd, 4096)
-                            if not chunk:
-                                sel.unregister(key.fileobj)
-                                continue
-                            if stderr_total < 4096:
-                                take = chunk[: 4096 - stderr_total]
-                                stderr_chunks.append(take)
-                                stderr_total += len(take)
-                    if oversized:
-                        break
-            finally:
-                sel.close()
-                proc.stdout.close()
-                proc.stderr.close()
-            stderr_bytes = b"".join(stderr_chunks)
-            try:
-                returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
-                raise
-            if oversized:
-                raise ValueError(
-                    f"gh api {endpoint} returned more than {max_bytes} bytes"
-                )
+                    returncode = proc.wait()
+                    if os.fstat(out_f.fileno()).st_size > max_bytes:
+                        raise ValueError(
+                            f"gh api {endpoint} returned more than {max_bytes} bytes"
+                        )
+                data = _read_limited(out_path, max_bytes, f"gh api {endpoint}")
+                with err_path.open("rb") as err_r:
+                    stderr_bytes = err_r.read(4096)
             if returncode == 0:
-                return b"".join(chunks)
-            err_line = (stderr_bytes.decode("utf-8", errors="replace").strip().splitlines() or ["no output"])[-1]
+                return data
+            err_line = (
+                stderr_bytes.decode("utf-8", errors="replace").strip().splitlines() or ["no output"]
+            )[-1]
             last_error = f"exit {returncode}: {err_line}"
         except ValueError:
             raise
@@ -844,33 +1048,67 @@ def _git_is_ancestor(main_repo: Path, commit_sha: str) -> bool:
     return result.returncode == 0
 
 
-def _run_bounded(timeout_seconds: float, command: list[str]) -> int:
-    """Run `command` with a strict wall-clock limit and clean signal forwarding."""
+def _run_bounded(
+    timeout_seconds: float,
+    command: list[str],
+    *,
+    suppress_output: bool = False,
+) -> int:
+    """Run `command` in its own process group with file-backed output and hard cleanup."""
     if not command:
         raise ValueError("run-bounded requires a command")
-    proc: subprocess.Popen[bytes] | None = None
 
-    def _forward_signal(signum: int, _frame: object) -> None:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-        sys.exit(128 + signum)
+    def _handle_signal(signum: int, _frame: object) -> None:
+        raise _StopSignal(signum)
 
-    signal.signal(signal.SIGTERM, _forward_signal)
-    signal.signal(signal.SIGINT, _forward_signal)
+    old_term = signal.signal(signal.SIGTERM, _handle_signal)
+    old_int = signal.signal(signal.SIGINT, _handle_signal)
+    old_hup = signal.signal(signal.SIGHUP, _handle_signal)
     try:
-        proc = subprocess.Popen(command)
-    except OSError as exc:
-        print(f"write-custody-list: could not start {command[0]}: {exc}", file=sys.stderr)
-        return 127
-    try:
-        return proc.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
-        return 124
+        with tempfile.TemporaryDirectory(prefix="custody-run-") as tmp_dir:
+            os.chmod(tmp_dir, 0o700)
+            out_path = Path(tmp_dir) / "stdout.bin"
+            err_path = Path(tmp_dir) / "stderr.bin"
+            proc: subprocess.Popen[bytes] | None = None
+            pgid: int | None = None
+            try:
+                with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
+                    try:
+                        proc = subprocess.Popen(
+                            command,
+                            stdout=out_f,
+                            stderr=err_f,
+                            start_new_session=True,
+                        )
+                    except OSError as exc:
+                        if not suppress_output:
+                            print(
+                                f"write-custody-list: could not start {command[0]}: {exc}",
+                                file=sys.stderr,
+                            )
+                        return 127
+                    pgid = proc.pid
+                    rc = proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    signal.signal(sig, signal.SIG_IGN)
+                if proc is not None and pgid is not None:
+                    _stop_process_group(proc, pgid)
+                return 124
+            except _StopSignal as exc:
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    signal.signal(sig, signal.SIG_IGN)
+                if proc is not None and pgid is not None:
+                    _stop_process_group(proc, pgid)
+                return 128 + exc.signum
+            if not suppress_output:
+                _copy_file_snapshot(out_path, sys.stdout.buffer)
+                _copy_file_snapshot(err_path, sys.stderr.buffer)
+            return rc
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGHUP, old_hup)
 
 
 def _seconds_argument(value: str) -> int:
@@ -902,7 +1140,8 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     decide = commands.add_parser("decide", allow_abbrev=False)
-    decide.add_argument("--stage-d", type=Path, required=True, action=_Once)
+    decide.add_argument("--stage-d", type=Path, action=_Once)
+    decide.add_argument("--stage-d-error", type=str, action=_Once)
     decide.add_argument("--prior", type=Path, action=_Once)
     decide.add_argument("--main-repo", type=Path, required=True, action=_Once)
     decide.add_argument("--out", type=Path, required=True, action=_Once)
@@ -934,6 +1173,8 @@ def _parser() -> argparse.ArgumentParser:
     pair.add_argument("--cert-out", type=Path, required=True, action=_Once)
     pair.add_argument("--log-time", action="store_true")
     pair.add_argument("--now", type=_seconds_argument, action=_Once)
+    pair.add_argument("--verify", action="store_true")
+    pair.add_argument("--timeout", type=_nonneg_float_argument, action=_Once)
     pair.add_argument("file", type=Path)
 
     fresh = commands.add_parser("check-fresh", allow_abbrev=False)
@@ -947,6 +1188,14 @@ def _parser() -> argparse.ArgumentParser:
     bounded = commands.add_parser("run-bounded", allow_abbrev=False)
     bounded.add_argument("--timeout", type=_nonneg_float_argument, required=True, action=_Once)
     bounded.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    wmarker = commands.add_parser("write-stage-marker", allow_abbrev=False)
+    wmarker.add_argument("--winner", choices=("branch", "live"), required=True, action=_Once)
+    wmarker.add_argument("--issued-at", type=_seconds_argument, required=True, action=_Once)
+    wmarker.add_argument("out_dir", type=Path)
+
+    cmarker = commands.add_parser("check-stage-marker", allow_abbrev=False)
+    cmarker.add_argument("out_dir", type=Path)
 
     return parser
 
@@ -976,8 +1225,7 @@ def run(args: argparse.Namespace) -> int:
         payload = read_list(args.file)
         bundle_raw = _read_limited(args.bundle, MAX_BUNDLE_BYTES, "bundle")
         der = bundle_certificate_der(bundle_raw)
-        if args.log_time or args.now is not None:
-            check_log_time(payload, bundle_raw)
+        check_log_time(payload, bundle_raw)
         if args.now is not None:
             if type(args.now) is not int or not 1 <= args.now <= MAX_TIME:
                 raise ValueError("--now must be whole Unix seconds")
@@ -986,6 +1234,36 @@ def run(args: argparse.Namespace) -> int:
                     f"the custody list expired {args.now - payload['expires_at']} seconds ago"
                 )
         _write_atomic(args.cert_out, der)
+        if args.verify:
+            timeout = args.timeout if args.timeout is not None else 0.0
+            openssl_cmd = ["openssl", "x509", "-inform", "DER", "-noout", "-in", str(args.cert_out)]
+            cosign_cmd = [
+                "cosign",
+                "verify-blob",
+                "--new-bundle-format",
+                "--bundle",
+                str(args.bundle),
+                "--certificate-identity",
+                SIGNER_IDENTITY,
+                "--certificate-oidc-issuer",
+                OIDC_ISSUER,
+                str(args.file),
+            ]
+            for cmd in (openssl_cmd, cosign_cmd):
+                if timeout > 0:
+                    rc = _run_bounded(timeout, cmd, suppress_output=True)
+                else:
+                    try:
+                        rc = subprocess.run(
+                            cmd,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        ).returncode
+                    except OSError:
+                        rc = 127
+                if rc != 0:
+                    raise ValueError(f"{cmd[0]} verification failed (exit {rc})")
         print(payload["issued_at"])
         return 0
     if args.command == "check-fresh":
@@ -1010,8 +1288,19 @@ def run(args: argparse.Namespace) -> int:
         if not cmd:
             raise ValueError("run-bounded needs a command after --")
         return _run_bounded(args.timeout, cmd)
+    if args.command == "write-stage-marker":
+        marker = write_stage_marker(args.out_dir, winner=args.winner, issued_at=args.issued_at)
+        print(f"{marker['winner']} {marker['issued_at']} {marker['list_sha256']}")
+        return 0
+    if args.command == "check-stage-marker":
+        marker = check_stage_marker(args.out_dir)
+        print(f"{marker['winner']} {marker['issued_at']} {marker['list_sha256']}")
+        return 0
     if args.command == "decide":
-        policy = read_stage_d_policy(args.stage_d)
+        stage_d_path = getattr(args, "stage_d", None)
+        stage_d_error = getattr(args, "stage_d_error", None)
+        if stage_d_path is None and stage_d_error is None:
+            raise ValueError("decide requires --stage-d or --stage-d-error")
         prior_path = getattr(args, "prior", None)
         prior = read_list(prior_path) if prior_path is not None else None
         def fetch_runs_page(page: int) -> object:
@@ -1034,9 +1323,10 @@ def run(args: argparse.Namespace) -> int:
             endpoint = f"repos/{REPO_SLUG}/actions/artifacts/{artifact_id}/zip"
             return _gh_api_bytes(endpoint, max_bytes=MAX_ARTIFACT_ZIP_BYTES)
 
-        digests, degraded, reason = decide_next_digests(
-            policy,
+        digests, degraded, reason = decide_from_stage_d_file(
+            stage_d_path,
             prior,
+            stage_d_error=stage_d_error,
             fetch_runs_page=fetch_runs_page,
             is_ancestor=lambda sha: _git_is_ancestor(args.main_repo, sha),
             fetch_artifacts=fetch_artifacts,

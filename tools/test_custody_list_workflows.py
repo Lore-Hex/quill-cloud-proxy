@@ -119,7 +119,7 @@ class CustodyWorkflowContractTests(unittest.TestCase):
 
         # Timeouts, dependencies, outputs and conditions.
         self.assertEqual(jobs["issue"]["timeout-minutes"], 15)
-        self.assertEqual(jobs["confirm"]["timeout-minutes"], 12)
+        self.assertEqual(jobs["confirm"]["timeout-minutes"], 16)
         self.assertEqual(jobs["report"]["timeout-minutes"], 5)
         self.assertEqual(set(jobs["issue"]["outputs"].keys()), {"list_sha256", "degraded", "unhealthy"})
         self.assertEqual(jobs["confirm"]["needs"], "issue")
@@ -246,6 +246,28 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         read_names = {a or b for a, b in referenced} - assigned
         self.assertLessEqual(read_names, allowed_shell_env, f"unexpected env vars read: {sorted(read_names - allowed_shell_env)}")
 
+    def test_ci_workflow_runs_custody_tests_in_dedicated_10m_step(self) -> None:
+        ci_doc = _load_yaml(WORKFLOWS / "ci.yml")
+        custody_files = (
+            "tools/test_custody_list.py",
+            "tools/test_custody_list_step.py",
+            "tools/test_custody_list_workflows.py",
+        )
+        matching_steps: list[dict] = []
+        for job in ci_doc["jobs"].values():
+            for step in job.get("steps", []):
+                run_text = str(step.get("run", ""))
+                if any(f in run_text for f in custody_files):
+                    matching_steps.append(step)
+        self.assertEqual(len(matching_steps), 1, f"expected one dedicated custody test step in ci.yml, found {len(matching_steps)}")
+        step = matching_steps[0]
+        self.assertEqual(step.get("timeout-minutes"), 10)
+        lines = [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+        self.assertEqual(
+            lines,
+            [f"python3 {f}" for f in custody_files],
+        )
+
     def test_no_workflow_sets_unexpected_custody_env_var(self) -> None:
         allowed_custody = {"CUSTODY_DEGRADED", "CUSTODY_UNHEALTHY", "CUSTODY_LIST_SHA256"}
 
@@ -307,7 +329,7 @@ class PublisherIntegrationTests(unittest.TestCase):
         self.assertEqual(stage_step["timeout-minutes"], 2)
         self.assertEqual(
             stage_step["run"].strip(),
-            "timeout 75 bash tools/custody-list-step.sh stage trust-page https://trust.trustedrouter.com",
+            "bash tools/custody-list-step.sh stage trust-page https://trust.trustedrouter.com",
         )
 
         # No other step (including live checks) mentions custody.
@@ -319,7 +341,7 @@ class PublisherIntegrationTests(unittest.TestCase):
     def test_publish_trust_s3_yml_does_not_mention_custody(self) -> None:
         self.assertNotIn("custody", (WORKFLOWS / "publish-trust-s3.yml").read_text(encoding="utf-8").lower())
 
-    def test_publish_trust_s3_script_stages_safely_and_always_syncs_on_stage_failure_or_timeout(self) -> None:
+    def test_publish_trust_s3_script_isolates_custody_from_mandatory_sync(self) -> None:
         # Load check-trust-signatures.py to build a valid signed trust-page tree.
         spec = importlib.util.spec_from_file_location("check_sigs", TOOLS / "check-trust-signatures.py")
         assert spec is not None and spec.loader is not None
@@ -328,7 +350,10 @@ class PublisherIntegrationTests(unittest.TestCase):
 
         script_text = (TOOLS / "publish-trust-s3.sh").read_text(encoding="utf-8")
         self.assertIn("https://trust.quill.lorehex.co", script_text)
-        self.assertIn("timeout 75", script_text)
+        self.assertIn("timeout -k 5 75", script_text)
+        self.assertIn("timeout -k 5 60 aws s3 cp", script_text)
+        self.assertIn('--exclude "gcp/custody-accepted.json"', script_text)
+        self.assertIn('--exclude "gcp/custody-accepted.json.bundle"', script_text)
         # Constant URL, not derived from $bucket.
         stage_line = next(l for l in script_text.splitlines() if "custody-list-step.sh" in l and not l.lstrip().startswith("#"))
         self.assertIn("https://trust.quill.lorehex.co", stage_line)
@@ -340,9 +365,13 @@ class PublisherIntegrationTests(unittest.TestCase):
             repo = root / "repo"
             site = repo / "trust-page"
             bin_dir = root / "bin"
+            runner_temp = root / "runner-temp"
             bin_dir.mkdir()
+            runner_temp.mkdir()
             aws_log = root / "aws.jsonl"
             synced_files_log = root / "synced-files.json"
+            timeout_log = root / "timeout.jsonl"
+            hang_pgid_file = root / "aws-hang.pgid"
 
             subprocess.check_call(["git", "init", "--bare", "--initial-branch=main", str(origin)], stdout=subprocess.DEVNULL)
             subprocess.check_call(["git", "clone", "--quiet", str(origin), str(repo)])
@@ -385,7 +414,7 @@ class PublisherIntegrationTests(unittest.TestCase):
             subprocess.check_call(["git", "-C", str(repo), "commit", "-qm", "init"])
             subprocess.check_call(["git", "-C", str(repo), "push", "-q", "origin", "main"])
 
-            # Doubles: cosign, aws, curl (404), timeout (configurable mode), python3 wrapper.
+            # Doubles: cosign, aws, curl (404), process-group timeout, python3 wrapper.
             (bin_dir / "python3").write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
             (bin_dir / "python3").chmod(0o755)
             (bin_dir / "cosign").write_text(
@@ -413,12 +442,34 @@ class PublisherIntegrationTests(unittest.TestCase):
                 textwrap.dedent(
                     f"""\
                     #!{sys.executable}
-                    import json, os, pathlib, sys
+                    import json, os, pathlib, signal, sys, time
+                    args = sys.argv[1:]
                     with open(os.environ["AWS_LOG"], "a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(sys.argv[1:]) + "\\n")
-                    src = pathlib.Path(sys.argv[3])
-                    files = sorted(p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file())
-                    pathlib.Path(os.environ["SYNCED_FILES_LOG"]).write_text(json.dumps(files))
+                        fh.write(json.dumps(args) + "\\n")
+                    if args[:2] == ["s3", "sync"]:
+                        src = pathlib.Path(args[2])
+                        files = sorted(p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file())
+                        pathlib.Path(os.environ["SYNCED_FILES_LOG"]).write_text(json.dumps(files))
+                        if os.environ.get("AWS_SYNC_FAIL") == "1":
+                            print("aws sync failed", file=sys.stderr)
+                            sys.exit(1)
+                        sys.exit(0)
+                    if args[:2] == ["s3", "cp"]:
+                        dst = args[3]
+                        mode = os.environ.get("AWS_CP_MODE", "ok")
+                        if mode == "fail_bundle" and dst.endswith(".bundle"):
+                            print("aws cp bundle failed", file=sys.stderr)
+                            sys.exit(1)
+                        if mode == "fail_list" and dst.endswith("custody-accepted.json"):
+                            print("aws cp list failed", file=sys.stderr)
+                            sys.exit(1)
+                        if mode == "hang_bundle" and dst.endswith(".bundle"):
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                            pathlib.Path(os.environ["AWS_HANG_PGID"]).write_text(str(os.getpgrp()))
+                            time.sleep(60)
+                            sys.exit(1)
+                        sys.exit(0)
+                    sys.exit(2)
                     """
                 ),
                 encoding="utf-8",
@@ -430,42 +481,105 @@ class PublisherIntegrationTests(unittest.TestCase):
                 textwrap.dedent(
                     f"""\
                     #!{sys.executable}
-                    import os, subprocess, sys
+                    import json, os, signal, subprocess, sys, time
+                    args = sys.argv[1:]
+                    with open(os.environ["TIMEOUT_LOG"], "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(args) + "\\n")
+                    grace = 0.0
+                    i = 0
+                    if i < len(args) and args[i] == "-k":
+                        grace = float(args[i + 1])
+                        i += 2
+                    duration = float(args[i])
+                    cmd = args[i + 1:]
                     mode = os.environ.get("TIMEOUT_MODE", "run")
-                    if mode == "fail":
+                    if mode == "fail_stage" and "stage-work" in cmd:
                         sys.exit(1)
-                    if mode == "timeout":
+                    if mode == "timeout_stage" and "stage-work" in cmd:
                         sys.exit(124)
-                    # Pass through to the wrapped command (drop duration arg).
-                    sys.exit(subprocess.run(sys.argv[2:], check=False).returncode)
+                    if os.environ.get("TIMEOUT_FAST_CP") == "1" and cmd[:2] == ["aws", "s3"]:
+                        duration = 0.3
+                        grace = 0.5
+                    proc = subprocess.Popen(cmd, start_new_session=True)
+                    pgid = proc.pid
+                    try:
+                        sys.exit(proc.wait(timeout=duration))
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(pgid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        deadline = time.monotonic() + grace
+                        while proc.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        if proc.poll() is None:
+                            try:
+                                os.killpg(pgid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            proc.wait()
+                            sys.exit(137)
+                        sys.exit(124)
                     """
                 ),
                 encoding="utf-8",
             )
             (bin_dir / "timeout").chmod(0o755)
 
+            expected_sync_args = [
+                "s3",
+                "sync",
+                f"{site}/",
+                "s3://trust.quill.lorehex.co/",
+                "--delete",
+                "--exclude",
+                "gcp/custody-accepted.json",
+                "--exclude",
+                "gcp/custody-accepted.json.bundle",
+                "--cache-control",
+                "max-age=60, public",
+            ]
+
             base_env = {
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "RUNNER_TEMP": str(runner_temp),
                 "AWS_LOG": str(aws_log),
                 "SYNCED_FILES_LOG": str(synced_files_log),
+                "TIMEOUT_LOG": str(timeout_log),
+                "AWS_HANG_PGID": str(hang_pgid_file),
             }
 
-            # Case 1, 2, 3: stage fails, stage hits timeout, or custody branch does not exist ->
-            # mirror script STILL syncs, and synced tree holds NO custody files.
             before_main_origin = subprocess.check_output(
                 ["git", "-C", str(origin), "rev-parse", "refs/heads/main"], text=True
             ).strip()
             before_main_repo = subprocess.check_output(
                 ["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True
             ).strip()
+
+            def read_aws_calls() -> list[list[str]]:
+                return [json.loads(line) for line in aws_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+            def check_main_unchanged() -> None:
+                self.assertEqual(
+                    subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/heads/main"], text=True).strip(),
+                    before_main_origin,
+                )
+                self.assertEqual(
+                    subprocess.check_output(["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True).strip(),
+                    before_main_repo,
+                )
+
+            # Case 1: no verified pair (stage fails, stage times out, or custody branch absent) ->
+            # mandatory sync runs with exact excludes, no cp and no delete is issued, exits 0.
             for label, mode in (
-                ("stage fails", "fail"),
-                ("stage ended by time limit", "timeout"),
+                ("stage fails", "fail_stage"),
+                ("stage ended by time limit", "timeout_stage"),
                 ("custody branch absent", "run"),
             ):
                 with self.subTest(case=label):
                     aws_log.write_text("", encoding="utf-8")
+                    timeout_log.write_text("", encoding="utf-8")
                     synced_files_log.unlink(missing_ok=True)
                     res = subprocess.run(
                         ["bash", "tools/publish-trust-s3.sh", str(site)],
@@ -476,19 +590,14 @@ class PublisherIntegrationTests(unittest.TestCase):
                         timeout=20,
                     )
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                    self.assertEqual(len(aws_log.read_text(encoding="utf-8").splitlines()), 1)
+                    calls = read_aws_calls()
+                    self.assertEqual(calls, [expected_sync_args])
                     synced = json.loads(synced_files_log.read_text(encoding="utf-8"))
                     self.assertFalse(any("custody" in f for f in synced), synced)
-                    self.assertEqual(
-                        subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/heads/main"], text=True).strip(),
-                        before_main_origin,
-                    )
-                    self.assertEqual(
-                        subprocess.check_output(["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True).strip(),
-                        before_main_repo,
-                    )
+                    self.assertEqual(list(runner_temp.glob("custody-s3-*")), [])
+                    check_main_unchanged()
 
-            # Case 4: valid custody branch exists -> stages both custody files and syncs them.
+            # Add a valid custody branch for the remaining cases.
             now = int(time.time())
             c_list = (
                 json.dumps(
@@ -532,7 +641,11 @@ class PublisherIntegrationTests(unittest.TestCase):
             ).strip()
             subprocess.check_call(["git", "-C", str(origin), "update-ref", "refs/heads/custody-list-gcp", commit])
 
+            # Case 2: verified pair succeeds -> mandatory sync first (no custody files in synced tree),
+            # then bundle cp first, list cp second, both under timeout -k 5 60 with cache header,
+            # private dir removed afterwards.
             aws_log.write_text("", encoding="utf-8")
+            timeout_log.write_text("", encoding="utf-8")
             res = subprocess.run(
                 ["bash", "tools/publish-trust-s3.sh", str(site)],
                 cwd=repo,
@@ -543,16 +656,67 @@ class PublisherIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             synced = json.loads(synced_files_log.read_text(encoding="utf-8"))
-            self.assertIn("gcp/custody-accepted.json", synced)
-            self.assertIn("gcp/custody-accepted.json.bundle", synced)
-            self.assertEqual(
-                subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/heads/main"], text=True).strip(),
-                before_main_origin,
+            self.assertFalse(any("custody" in f for f in synced), synced)
+            calls = read_aws_calls()
+            self.assertEqual(len(calls), 3, calls)
+            self.assertEqual(calls[0], expected_sync_args)
+            self.assertEqual(calls[1][:2], ["s3", "cp"])
+            self.assertEqual(calls[1][3:], ["s3://trust.quill.lorehex.co/gcp/custody-accepted.json.bundle", "--cache-control", "max-age=60, public"])
+            self.assertEqual(calls[2][:2], ["s3", "cp"])
+            self.assertEqual(calls[2][3:], ["s3://trust.quill.lorehex.co/gcp/custody-accepted.json", "--cache-control", "max-age=60, public"])
+            t_calls = [json.loads(line) for line in timeout_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(t_calls[0][:3], ["-k", "5", "75"])
+            self.assertEqual(t_calls[1][:3], ["-k", "5", "60"])
+            self.assertEqual(t_calls[2][:3], ["-k", "5", "60"])
+            self.assertEqual(list(runner_temp.glob("custody-s3-*")), [])
+            check_main_unchanged()
+
+            # Case 3, 4, 5: bundle cp fails, list cp fails, or upload never returns ->
+            # mandatory sync ran first with exact args, script exits 0, no hanging process left.
+            for label, extra in (
+                ("custody bundle upload fails", {"AWS_CP_MODE": "fail_bundle"}),
+                ("custody list upload fails", {"AWS_CP_MODE": "fail_list"}),
+                ("custody upload hangs and ignores TERM", {"AWS_CP_MODE": "hang_bundle", "TIMEOUT_FAST_CP": "1"}),
+            ):
+                with self.subTest(case=label):
+                    aws_log.write_text("", encoding="utf-8")
+                    hang_pgid_file.unlink(missing_ok=True)
+                    t0 = time.monotonic()
+                    res = subprocess.run(
+                        ["bash", "tools/publish-trust-s3.sh", str(site)],
+                        cwd=repo,
+                        env={**base_env, "TIMEOUT_MODE": "run", **extra},
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertLess(time.monotonic() - t0, 10.0)
+                    calls = read_aws_calls()
+                    self.assertEqual(calls[0], expected_sync_args)
+                    self.assertEqual(len(calls), 3, calls)
+                    if extra.get("AWS_CP_MODE") == "hang_bundle":
+                        pgid = int(hang_pgid_file.read_text(encoding="utf-8").strip())
+                        with self.assertRaises(ProcessLookupError):
+                            os.killpg(pgid, 0)
+                    self.assertEqual(list(runner_temp.glob("custody-s3-*")), [])
+                    check_main_unchanged()
+
+            # Case 6: mandatory sync failure stops the script before any custody work.
+            aws_log.write_text("", encoding="utf-8")
+            timeout_log.write_text("", encoding="utf-8")
+            res = subprocess.run(
+                ["bash", "tools/publish-trust-s3.sh", str(site)],
+                cwd=repo,
+                env={**base_env, "AWS_SYNC_FAIL": "1"},
+                capture_output=True,
+                text=True,
+                timeout=20,
             )
-            self.assertEqual(
-                subprocess.check_output(["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True).strip(),
-                before_main_repo,
-            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(read_aws_calls(), [expected_sync_args])
+            self.assertEqual(timeout_log.read_text(encoding="utf-8").strip(), "")
+            check_main_unchanged()
 
 
 class UntouchedAndDeletedFilesTests(unittest.TestCase):

@@ -60,14 +60,18 @@ CERTIFICATE_DER_B64 = "".join(CERTIFICATE_PEM.decode("ascii").splitlines()[1:-1]
 
 FAKE_COSIGN = textwrap.dedent(
     f"""\
-    #!{sys.executable}
-    import base64, hashlib, json, os, subprocess, sys, time
+    #!{sys.executable} -S
+    import base64, hashlib, json, os, pathlib, signal, subprocess, sys, time
     args = sys.argv[1:]
     log_path = os.environ.get("COSIGN_LOG")
     if log_path:
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(args) + "\\n")
     if os.environ.get("COSIGN_HANG") == "1":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        pgid_path = os.environ.get("HANG_PGID_FILE")
+        if pgid_path:
+            pathlib.Path(pgid_path).write_text(str(os.getpgrp()), encoding="utf-8")
         time.sleep(60)
         sys.exit(1)
     cmd = args[0] if args else ""
@@ -115,6 +119,15 @@ FAKE_COSIGN = textwrap.dedent(
             fh.write("\\n")
         sys.exit(0)
     if cmd == "verify-blob":
+        vclock = os.environ.get("VIRTUAL_CLOCK_FILE")
+        vlat = int(os.environ.get("COSIGN_LATENCY_SECONDS", "0"))
+        if vclock and vlat > 0:
+            cur = int(pathlib.Path(vclock).read_text(encoding="utf-8").strip())
+            ev = os.environ.get("COSIGN_EVENT_LOG")
+            if ev:
+                with open(ev, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({{"t": cur, "args": args}}) + "\\n")
+            pathlib.Path(vclock).write_text(str(cur + vlat), encoding="utf-8")
         if os.environ.get("COSIGN_VERIFY_FAIL") == "1":
             print("fake cosign: verify-blob failed", file=sys.stderr)
             sys.exit(1)
@@ -149,15 +162,17 @@ FAKE_CURL = textwrap.dedent(
       printf '%s]\\n' "${{line}}" >> "${{CURL_LOG}}"
     fi
     if [ "${{CURL_HANG:-0}}" = "1" ]; then
-      exec {sys.executable} -c 'import sys, time; time.sleep(60); sys.exit(1)'
+      exec {sys.executable} -c 'import os, pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p = os.environ.get("HANG_PGID_FILE"); p and pathlib.Path(p).write_text(str(os.getpgrp())); time.sleep(60); sys.exit(1)'
     fi
     out_path=""
     is_head=0
     url=""
+    max_time="15"
     while [ "$#" -gt 0 ]; do
       case "$1" in
         -o) out_path="$2"; shift 2 ;;
-        --connect-timeout|--max-time|--max-filesize|-w) shift 2 ;;
+        --max-time) max_time="$2"; shift 2 ;;
+        --connect-timeout|--max-filesize|-w) shift 2 ;;
         --head|-I) is_head=1; shift ;;
         http://*|https://*) url="$1"; shift ;;
         *) shift ;;
@@ -188,6 +203,24 @@ FAKE_CURL = textwrap.dedent(
         sys.stdout.buffer.write(body)
     PY
     fi
+    if [ -n "${{VIRTUAL_CLOCK_FILE:-}}" ]; then
+      cur="$(cat "${{VIRTUAL_CLOCK_FILE}}")"
+      lat="${{CURL_LATENCY_SECONDS:-0}}"
+      step=0
+      if [ "${{lat}}" -gt 0 ]; then
+        if [ "${{lat}}" -le "${{max_time}}" ]; then
+          step="${{lat}}"
+        else
+          step="${{max_time}}"
+        fi
+      fi
+      if [ -n "${{CURL_EVENT_LOG:-}}" ]; then
+        printf '{{"t":%s,"max_time":%s,"step":%s,"url":"%s"}}\\n' "${{cur}}" "${{max_time}}" "${{step}}" "${{url}}" >> "${{CURL_EVENT_LOG}}"
+      fi
+      if [ "${{step}}" -gt 0 ]; then
+        printf '%s\\n' $((cur + step)) > "${{VIRTUAL_CLOCK_FILE}}"
+      fi
+    fi
     target="${{SERVED_DIR}}/${{host}}/${{rel}}"
     if [ ! -f "${{target}}" ]; then
       printf '404: %s\\n' "${{url}}" >&2
@@ -203,7 +236,7 @@ FAKE_CURL = textwrap.dedent(
 
 FAKE_GH = textwrap.dedent(
     f"""\
-    #!{sys.executable}
+    #!{sys.executable} -S
     import json, os, pathlib, subprocess, sys
     args = sys.argv[1:]
     log_path = os.environ.get("GH_LOG")
@@ -233,6 +266,12 @@ FAKE_GH = textwrap.dedent(
             sys.stdout.write(json.dumps(entry))
         sys.exit(0)
     if args[:2] == ["workflow", "run"]:
+        dispatch_time_log = os.environ.get("GH_DISPATCH_TIME_LOG")
+        vclock = os.environ.get("VIRTUAL_CLOCK_FILE")
+        if dispatch_time_log and vclock:
+            cur = int(pathlib.Path(vclock).read_text(encoding="utf-8").strip())
+            with open(dispatch_time_log, "a", encoding="utf-8") as fh:
+                fh.write(str(cur) + "\\n")
         hook = os.environ.get("GH_DISPATCH_HOOK")
         if hook:
             subprocess.run([sys.executable, hook], check=True)
@@ -267,7 +306,72 @@ FAKE_SLEEP = textwrap.dedent(
         printf 'bad-args:%s\\n' "$*" >> "${SLEEP_LOG}"
       fi
     fi
+    if [ -n "${VIRTUAL_CLOCK_FILE:-}" ] && [ "$#" -eq 1 ]; then
+      cur="$(cat "${VIRTUAL_CLOCK_FILE}")"
+      printf '%s\\n' $((cur + $1)) > "${VIRTUAL_CLOCK_FILE}"
+    fi
     exit 0
+    """
+)
+
+FAKE_TIMEOUT = textwrap.dedent(
+    f"""\
+    #!{sys.executable} -S
+    import os, signal, subprocess, sys, time
+    args = sys.argv[1:]
+    grace = 0.0
+    i = 0
+    if i < len(args) and args[i] == "-k":
+        grace = float(args[i + 1])
+        i += 2
+    duration = float(args[i])
+    cmd = args[i + 1:]
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    pgid = proc.pid
+    def alive():
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    try:
+        sys.exit(proc.wait(timeout=duration))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + grace
+        while True:
+            rem = deadline - time.monotonic()
+            if proc.poll() is None:
+                if rem <= 0:
+                    break
+                try:
+                    proc.wait(timeout=min(0.05, rem))
+                except subprocess.TimeoutExpired:
+                    continue
+            else:
+                if not alive():
+                    sys.exit(124)
+                if rem <= 0:
+                    break
+                time.sleep(min(0.05, rem))
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        while proc.poll() is None:
+            try:
+                proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        settle = time.monotonic() + 2.0
+        while alive() and time.monotonic() < settle:
+            time.sleep(0.02)
+        sys.exit(137)
     """
 )
 
@@ -350,10 +454,51 @@ class StepHarness(unittest.TestCase):
             path = self.bin_dir / name
             path.write_text(content, encoding="utf-8")
             path.chmod(0o755)
-        # Ensure `python3` resolves to the active interpreter.
+        # Ensure `python3` resolves to the active interpreter (stdlib-only scripts, so -S skips venv site scan).
         py_wrapper = self.bin_dir / "python3"
-        py_wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+        py_wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} -S \"$@\"\n", encoding="utf-8")
         py_wrapper.chmod(0o755)
+        # Provide a faithful process-group `timeout -k` shim when system GNU timeout is absent.
+        if shutil.which("timeout") is None:
+            t_path = self.bin_dir / "timeout"
+            t_path.write_text(FAKE_TIMEOUT, encoding="utf-8")
+            t_path.chmod(0o755)
+        # Virtual-clock-aware `date` wrapper in pure sh (delegates to real date unless VIRTUAL_CLOCK_FILE is set).
+        real_date = shutil.which("date")
+        assert real_date is not None
+        date_wrapper = self.bin_dir / "date"
+        date_wrapper.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/sh
+                if [ -n "${{VIRTUAL_CLOCK_FILE:-}}" ]; then
+                  case "$*" in
+                    *+%s*)
+                      cur="$(cat "${{VIRTUAL_CLOCK_FILE}}")"
+                      if [ -n "${{VIRTUAL_CLOCK_BACKWARD_FILE:-}}" ] && [ -f "${{VIRTUAL_CLOCK_BACKWARD_FILE}}" ]; then
+                        read -r trigger skips jump < "${{VIRTUAL_CLOCK_BACKWARD_FILE}}"
+                        if [ "${{cur}}" -ge "${{trigger}}" ]; then
+                          if [ "${{skips}}" -gt 0 ]; then
+                            printf '%s %s %s\n' "${{trigger}}" $((skips - 1)) "${{jump}}" > "${{VIRTUAL_CLOCK_BACKWARD_FILE}}"
+                            echo "${{cur}}"
+                            exit 0
+                          fi
+                          rm -f "${{VIRTUAL_CLOCK_BACKWARD_FILE}}"
+                          echo $((cur - jump))
+                          exit 0
+                        fi
+                      fi
+                      echo "${{cur}}"
+                      exit 0
+                      ;;
+                  esac
+                fi
+                exec {real_date} "$@"
+                """
+            ),
+            encoding="utf-8",
+        )
+        date_wrapper.chmod(0o755)
 
         self._git(self.root, "init", "--bare", "--initial-branch=main", str(self.origin))
         self._git(self.root, "clone", "--quiet", str(self.origin), str(self.checkout))
@@ -464,10 +609,18 @@ class StepHarness(unittest.TestCase):
                         "head_sha": head_sha,
                         "status": "in_progress",
                         "conclusion": None,
+                        "referenced_workflows": [
+                            {
+                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{head_sha}",
+                                "ref": cl.EXPECTED_MAIN_REF,
+                                "sha": head_sha,
+                            }
+                        ],
                     }
                 ]
             },
             f"repos/{cl.REPO_SLUG}/actions/runs/{run_id}/artifacts?per_page=100": {
+                "total_count": 2,
                 "artifacts": [
                     {
                         "id": 101,
@@ -524,11 +677,13 @@ class StepHarness(unittest.TestCase):
             if line.strip()
         ]
 
-    def run_stage_with_limit(
+    def run_stage_with_limits(
         self,
         site_dir: Path,
         base_url: str,
-        limit: int,
+        work_timeout: int,
+        work_grace: int,
+        cmd_timeout: int,
         *,
         extra_env: dict[str, str] | None = None,
         timeout: int = 15,
@@ -538,11 +693,13 @@ class StepHarness(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                'source tools/custody-list-step.sh && stage_with_limit "$1" "$2" "$3"',
+                'source tools/custody-list-step.sh && stage_with_limits "$1" "$2" "$3" "$4" "$5"',
                 "_",
                 str(site_dir),
                 base_url,
-                str(limit),
+                str(work_timeout),
+                str(work_grace),
+                str(cmd_timeout),
             ],
             cwd=self.checkout,
             env=self.make_env(extra_env),
@@ -742,8 +899,10 @@ class IssueTests(StepHarness):
             issued_at=now - 100,
             identity="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-gcp.yml@refs/heads/main",
         )
+        bad_log_list, bad_log_bundle = signed_pair_bytes([D1], issued_at=now - 100, integrated_time=now - 500)
         cases = {
             "wrong signer identity": (bad_id_list, bad_id_bundle, None, "100644"),
+            "bad log time on prior": (bad_log_list, bad_log_bundle, None, "100644"),
             "extra file in tree": (good_list, good_bundle, {"extra.txt": ("100644", b"x")}, "100644"),
             "executable mode": (good_list, good_bundle, None, "100755"),
             "symlink in tree": (good_list, good_bundle, None, "120000"),
@@ -815,24 +974,134 @@ class IssueTests(StepHarness):
                 self.assertEqual(self.custody_sha(), before)
                 self.assertEqual(self.github_output.read_text(encoding="utf-8"), "")
 
-    def test_included_git_config_extraheader_is_copied(self) -> None:
+    def test_included_git_config_extraheader_is_copied_to_both_private_repos(self) -> None:
+        placeholder = "AUTHORIZATION: basic cGxhY2Vob2xkZXItdG9rZW4="
         extra_cfg = self.root / "included.gitconfig"
-        extra_cfg.write_text('[http "https://example.invalid"]\n\textraheader = "AUTHORIZATION: basic dGVzdA=="\n', encoding="utf-8")
+        extra_cfg.write_text(
+            f'[http "https://example.invalid/"]\n\textraheader = "{placeholder}"\n',
+            encoding="utf-8",
+        )
         self._git(self.checkout, "config", "--local", "include.path", str(extra_cfg))
-        now = int(time.time())
-        p_list, p_bundle = signed_pair_bytes([D1], issued_at=now - 100)
-        self.write_custody_branch(p_list, p_bundle)
-        res = self.run_step("issue")
+
+        # Wrap git to record every command's argv and verify the header never appears there.
+        real_git = shutil.which("git")
+        assert real_git is not None
+        git_argv_log = self.root / "git-argv.jsonl"
+        git_double = self.bin_dir / "git"
+        git_double.write_text(
+            textwrap.dedent(
+                f"""\
+                #!{sys.executable}
+                import json, os, sys
+                with open({str(git_argv_log)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+                os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+                """
+            ),
+            encoding="utf-8",
+        )
+        git_double.chmod(0o755)
+        self.addCleanup(git_double.unlink, missing_ok=True)
+
+        # Call init_private_repo (which calls copy_checkout_git_auth) through the script
+        # for two private repositories (main-repo and custody-repo).
+        repo1 = self.root / "priv-main"
+        repo2 = self.root / "priv-custody"
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source tools/custody-list-step.sh && init_private_repo "$1" && init_private_repo "$2"',
+                "_",
+                str(repo1),
+                str(repo2),
+            ],
+            cwd=self.checkout,
+            env=self.make_env(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn(placeholder, res.stdout)
+        self.assertNotIn(placeholder, res.stderr)
+        logged_argvs = git_argv_log.read_text(encoding="utf-8")
+        self.assertNotIn(placeholder, logged_argvs)
+
+        for repo in (repo1, repo2):
+            cfg = repo / ".git/config"
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600, f"{cfg} mode must be 0600")
+            val = subprocess.check_output(
+                [real_git, "-C", str(repo), "config", "--local", "--no-includes", "--get", "http.https://example.invalid/.extraheader"],
+                text=True,
+            ).strip()
+            self.assertEqual(val, placeholder)
+
+    def test_unusable_stage_d_policy_on_main_degrades_with_p_and_refuses_without_p(self) -> None:
+        now = int(time.time())
+        prior_l, prior_b = signed_pair_bytes([D1], issued_at=now - 500)
+
+        def commit_raw_stage_d(case: str) -> None:
+            target = self.checkout / "trust-page/gcp/stage-d-accepted.json"
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            if case == "missing":
+                self._git(self.checkout, "rm", "-f", "--ignore-unmatch", "trust-page/gcp/stage-d-accepted.json")
+            elif case == "not a regular file":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to("other-target.json")
+                self._git(self.checkout, "add", "trust-page/gcp/stage-d-accepted.json")
+            elif case == "too large":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"{" + b" " * (cl.MAX_POLICY_BYTES + 10) + b"}\n")
+                self._git(self.checkout, "add", "trust-page/gcp/stage-d-accepted.json")
+            elif case == "not valid":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("{invalid json", encoding="utf-8")
+                self._git(self.checkout, "add", "trust-page/gcp/stage-d-accepted.json")
+            else:
+                raise AssertionError(case)
+            self._git(self.checkout, "commit", "-qm", f"stage-d {case}")
+            self._git(self.checkout, "push", "-q", "origin", "main")
+
+        for case in ("missing", "not a regular file", "too large", "not valid"):
+            commit_raw_stage_d(case)
+            # With accepted prior P: re-issues P's digests unchanged and marks degraded.
+            with self.subTest(case=case, has_prior=True):
+                subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+                self.write_custody_branch(prior_l, prior_b)
+                self.github_output.write_text("", encoding="utf-8")
+                res = self.run_step("issue")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                _, new_raw, _ = self.branch_tree_and_files()
+                self.assertEqual(json.loads(new_raw)["image_digests"], [D1])
+                self.assertEqual(self.parse_outputs()["degraded"], "true")
+
+            # Without P: stops and signs nothing.
+            with self.subTest(case=case, has_prior=False):
+                subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+                self.cosign_log.write_text("", encoding="utf-8")
+                self.github_output.write_text("", encoding="utf-8")
+                res = self.run_step("issue")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIsNone(self.custody_sha())
+                self.assertEqual(self.github_output.read_text(encoding="utf-8"), "")
+                signed = [
+                    json.loads(line)
+                    for line in self.cosign_log.read_text(encoding="utf-8").splitlines()
+                    if json.loads(line)[0] == "sign-blob"
+                ]
+                self.assertEqual(signed, [])
 
 
 class StageTests(StepHarness):
-    def _site_snapshot(self, site: Path) -> dict[str, str]:
+    def _site_snapshot(self, site: Path, *, include_custody: bool = False) -> dict[str, str]:
         snap: dict[str, str] = {}
         for path in sorted(site.rglob("*")):
             if path.is_file():
                 rel = path.relative_to(site).as_posix()
-                if rel not in ("gcp/custody-accepted.json", "gcp/custody-accepted.json.bundle"):
+                if include_custody or rel not in ("gcp/custody-accepted.json", "gcp/custody-accepted.json.bundle"):
                     snap[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
         return snap
 
@@ -845,7 +1114,7 @@ class StageTests(StepHarness):
 
         site = self.checkout / "trust-page"
         (site / "index.html").write_text("<html>ok</html>\n", encoding="utf-8")
-        before_snap = self._site_snapshot(site)
+        before_non_custody = self._site_snapshot(site)
 
         cases = [
             # (label, branch_pair, live_pair, expected_list)
@@ -863,7 +1132,11 @@ class StageTests(StepHarness):
         ]
         for label, br_pair, lv_pair, expected in cases:
             with self.subTest(case=label):
-                # Reset branch and live host.
+                # Start each case from a clean site tree (no custody files).
+                (site / "gcp/custody-accepted.json").unlink(missing_ok=True)
+                (site / "gcp/custody-accepted.json.bundle").unlink(missing_ok=True)
+                full_before = self._site_snapshot(site, include_custody=True)
+
                 subprocess.run(
                     ["git", "update-ref", "-d", "refs/heads/custody-list-gcp"],
                     cwd=self.origin,
@@ -876,19 +1149,17 @@ class StageTests(StepHarness):
                     lv_pair[0] if lv_pair else None,
                     lv_pair[1] if lv_pair else None,
                 )
-                # Pre-seed stale destination files to ensure removal when nothing counts.
-                (site / "gcp/custody-accepted.json").write_bytes(b"stale")
-                (site / "gcp/custody-accepted.json.bundle").write_bytes(b"stale")
 
                 res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertEqual(len(res.stdout.strip().splitlines()), 1)
-                self.assertEqual(self._site_snapshot(site), before_snap)
+                self.assertEqual(self._site_snapshot(site), before_non_custody)
                 dst_l = site / "gcp/custody-accepted.json"
                 dst_b = site / "gcp/custody-accepted.json.bundle"
                 if expected is None:
                     self.assertFalse(dst_l.exists())
                     self.assertFalse(dst_b.exists())
+                    self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
                 else:
                     self.assertEqual(dst_l.read_bytes(), expected)
                     self.assertTrue(dst_b.is_file())
@@ -1032,104 +1303,250 @@ class StageTests(StepHarness):
         self.assertEqual(self._site_snapshot(site), before_snap)
         self.assertEqual(self.main_sha(), before_main, "refs/heads/main must never change")
 
-    def test_hanging_git_curl_or_cosign_double_ends_within_limits_and_stages_nothing(self) -> None:
+    def test_worker_ended_at_every_last_step_and_mismatched_marker_installs_nothing(self) -> None:
         now = int(time.time())
         good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
         site = self.checkout / "trust-page"
+        (site / "gcp/custody-accepted.json").unlink(missing_ok=True)
+        (site / "gcp/custody-accepted.json.bundle").unlink(missing_ok=True)
+        full_before = self._site_snapshot(site, include_custody=True)
 
-        # 1. Hanging curl with absent branch (test entry passes small limit argument).
-        subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
-        t0 = time.monotonic()
-        res = self.run_stage_with_limit(
-            site, "https://trust.trustedrouter.com", 1,
-            extra_env={"CURL_HANG": "1"},
-            timeout=10,
+        def run_install(out_dir: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source tools/custody-list-step.sh && install_staged_pair "$1" "$2"',
+                    "_",
+                    str(out_dir),
+                    str(site),
+                ],
+                cwd=self.checkout,
+                env=self.make_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+
+        # Build each incomplete or mismatched private output directory.
+        marker_good = json.dumps(
+            {
+                "list_sha256": hashlib.sha256(good_l).hexdigest(),
+                "bundle_sha256": hashlib.sha256(good_b).hexdigest(),
+                "winner": "branch",
+                "issued_at": now - 100,
+            },
+            sort_keys=True,
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - t0, 6.0)
-        self.assertFalse((site / "gcp/custody-accepted.json").exists())
+        cases = (
+            "after first file only",
+            "after second file without marker",
+            "in the middle of marker",
+            "marker list hash mismatch",
+            "marker bundle hash mismatch",
+        )
+        for label in cases:
+            with self.subTest(state=label):
+                out_dir = self.root / f"stage-state-{label.replace(' ', '-')}"
+                out_dir.mkdir()
+                if label == "after first file only":
+                    (out_dir / "custody-accepted.json").write_bytes(good_l)
+                elif label == "after second file without marker":
+                    (out_dir / "custody-accepted.json").write_bytes(good_l)
+                    (out_dir / "custody-accepted.json.bundle").write_bytes(good_b)
+                elif label == "in the middle of marker":
+                    (out_dir / "custody-accepted.json").write_bytes(good_l)
+                    (out_dir / "custody-accepted.json.bundle").write_bytes(good_b)
+                    (out_dir / cl.STAGE_MARKER_NAME).write_text(marker_good[: len(marker_good) // 2], encoding="utf-8")
+                elif label == "marker list hash mismatch":
+                    (out_dir / "custody-accepted.json").write_bytes(good_l + b"\n")
+                    (out_dir / "custody-accepted.json.bundle").write_bytes(good_b)
+                    (out_dir / cl.STAGE_MARKER_NAME).write_text(marker_good + "\n", encoding="utf-8")
+                elif label == "marker bundle hash mismatch":
+                    (out_dir / "custody-accepted.json").write_bytes(good_l)
+                    (out_dir / "custody-accepted.json.bundle").write_bytes(good_b + b"\n")
+                    (out_dir / cl.STAGE_MARKER_NAME).write_text(marker_good + "\n", encoding="utf-8")
+                res = run_install(out_dir)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
+                self.assertFalse((site / "gcp/custody-accepted.json").exists())
+                self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
 
-        # 2. Hanging cosign with valid branch and live.
+        # Also end stage-work end-to-end right before writing the marker: site stays untouched.
         self.write_custody_branch(good_l, good_b)
-        self.serve_pair("trust.trustedrouter.com", good_l, good_b)
+        self.serve_pair("trust.trustedrouter.com", None, None)
+        real_py = sys.executable
+        py_stop_marker = self.bin_dir / "python3"
+        orig_py_content = py_stop_marker.read_text(encoding="utf-8")
+        py_stop_marker.write_text(
+            f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = write-stage-marker ]; then exit 137; fi; done\nexec {real_py} \"$@\"\n",
+            encoding="utf-8",
+        )
+        py_stop_marker.chmod(0o755)
+        try:
+            res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
+            self.assertFalse((site / "gcp/custody-accepted.json").exists())
+            self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
+        finally:
+            py_stop_marker.write_text(orig_py_content, encoding="utf-8")
+            py_stop_marker.chmod(0o755)
+
+    def test_hanging_term_ignoring_git_curl_or_cosign_ends_within_limits_and_leaves_no_process(self) -> None:
+        now = int(time.time())
+        good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
+        site = self.checkout / "trust-page"
+        (site / "gcp/custody-accepted.json").unlink(missing_ok=True)
+        (site / "gcp/custody-accepted.json.bundle").unlink(missing_ok=True)
+        full_before = self._site_snapshot(site, include_custody=True)
+        pgid_file = self.root / "hang.pgid"
+
+        def assert_group_gone() -> None:
+            pgid = int(pgid_file.read_text(encoding="utf-8").strip())
+            self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived stage")
+
+        # 1. TERM-ignoring curl (inner run-bounded limit).
+        subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
+        pgid_file.unlink(missing_ok=True)
         t0 = time.monotonic()
-        res = self.run_stage_with_limit(
-            site, "https://trust.trustedrouter.com", 1,
-            extra_env={"COSIGN_HANG": "1"},
-            timeout=10,
+        res = self.run_stage_with_limits(
+            site, "https://trust.trustedrouter.com", 8, 3, 1,
+            extra_env={"CURL_HANG": "1", "HANG_PGID_FILE": str(pgid_file)},
+            timeout=15,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertLess(time.monotonic() - t0, 8.0)
-        self.assertFalse((site / "gcp/custody-accepted.json").exists())
+        assert_group_gone()
+        self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
-        # 3. Hanging git fetch with absent live.
+        # 2. TERM-ignoring curl stopped by outer timeout -k while cmd_timeout is larger.
+        pgid_file.unlink(missing_ok=True)
+        t0 = time.monotonic()
+        res = self.run_stage_with_limits(
+            site, "https://trust.trustedrouter.com", 1, 3, 15,
+            extra_env={"CURL_HANG": "1", "HANG_PGID_FILE": str(pgid_file)},
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertLess(time.monotonic() - t0, 8.0)
+        assert_group_gone()
+        self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
+
+        # 3. TERM-ignoring cosign with valid branch and live.
+        self.write_custody_branch(good_l, good_b)
+        self.serve_pair("trust.trustedrouter.com", good_l, good_b)
+        pgid_file.unlink(missing_ok=True)
+        t0 = time.monotonic()
+        res = self.run_stage_with_limits(
+            site, "https://trust.trustedrouter.com", 10, 3, 1,
+            extra_env={"COSIGN_HANG": "1", "HANG_PGID_FILE": str(pgid_file)},
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertLess(time.monotonic() - t0, 10.0)
+        assert_group_gone()
+        self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
+
+        # 4. TERM-ignoring git fetch with absent live.
         self.serve_pair("trust.trustedrouter.com", None, None)
         real_git = shutil.which("git")
         assert real_git is not None
         git_double = self.bin_dir / "git"
         git_double.write_text(
-            f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = fetch ]; then exec {sys.executable} -c 'import time; time.sleep(60)'; fi; done\nexec {real_git} \"$@\"\n",
+            f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = fetch ]; then exec {sys.executable} -c 'import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p = os.environ.get(\"HANG_PGID_FILE\"); p and pathlib.Path(p).write_text(str(os.getpgrp())); time.sleep(60)'; fi; done\nexec {real_git} \"$@\"\n",
             encoding="utf-8",
         )
         git_double.chmod(0o755)
         try:
+            pgid_file.unlink(missing_ok=True)
             t0 = time.monotonic()
-            res = self.run_stage_with_limit(
-                site, "https://trust.trustedrouter.com", 1,
-                timeout=10,
+            res = self.run_stage_with_limits(
+                site, "https://trust.trustedrouter.com", 8, 3, 1,
+                extra_env={"HANG_PGID_FILE": str(pgid_file)},
+                timeout=15,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertLess(time.monotonic() - t0, 6.0)
-            self.assertFalse((site / "gcp/custody-accepted.json").exists())
+            self.assertLess(time.monotonic() - t0, 8.0)
+            assert_group_gone()
+            self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
         finally:
             git_double.unlink(missing_ok=True)
 
-    def test_stage_real_20s_limit_holds_for_hanging_command(self) -> None:
-        # End-to-end test using the real 20-second constant (no shortened limit),
-        # also confirming an unrelated environment variable has no effect.
+    def test_stage_real_constants_hold_for_term_ignoring_command(self) -> None:
+        # End-to-end test using the real constants (75s/5s/20s, no shortened limits),
+        # confirming a TERM-ignoring curl ends within 20s + 2s grace, leaves no process,
+        # and keeps the site tree byte-identical.
         site = self.checkout / "trust-page"
+        (site / "gcp/custody-accepted.json").unlink(missing_ok=True)
+        (site / "gcp/custody-accepted.json.bundle").unlink(missing_ok=True)
+        full_before = self._site_snapshot(site, include_custody=True)
+        pgid_file = self.root / "real-hang.pgid"
         subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
         t0 = time.monotonic()
         res = self.run_step(
             "stage", str(site), "https://trust.trustedrouter.com",
-            extra_env={"CURL_HANG": "1", "CUSTODY_STAGE_CMD_TIMEOUT": "1"},
+            extra_env={
+                "CURL_HANG": "1",
+                "HANG_PGID_FILE": str(pgid_file),
+                "CUSTODY_STAGE_CMD_TIMEOUT": "1",
+            },
             timeout=35,
         )
         elapsed = time.monotonic() - t0
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertGreaterEqual(elapsed, 19.0)
-        self.assertLess(elapsed, 28.0)
-        self.assertFalse((site / "gcp/custody-accepted.json").exists())
-        self.assertFalse((site / "gcp/custody-accepted.json.bundle").exists())
+        self.assertGreaterEqual(elapsed, 20.0)
+        self.assertLess(elapsed, 30.0)
+        pgid = int(pgid_file.read_text(encoding="utf-8").strip())
+        self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived real-limit stage")
+        self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
 
 class ConfirmTests(StepHarness):
-    def _assert_all_curl_calls_carry_both_time_limits(self) -> None:
+    def _init_virtual_clock(self, start: int) -> Path:
+        vclock = self.root / "virtual-clock.txt"
+        vclock.write_text(str(start), encoding="utf-8")
+        return vclock
+
+    def _assert_all_curl_calls_carry_both_time_limits(self, *, exact_fast: bool = True) -> None:
         calls = [json.loads(line) for line in self.curl_log.read_text(encoding="utf-8").splitlines()]
         self.assertTrue(calls)
         for call in calls:
             self.assertIn("--connect-timeout", call)
-            self.assertEqual(call[call.index("--connect-timeout") + 1], "5")
             self.assertIn("--max-time", call)
-            self.assertEqual(call[call.index("--max-time") + 1], "15")
             self.assertIn("--max-filesize", call)
+            conn = int(call[call.index("--connect-timeout") + 1])
+            max_t = int(call[call.index("--max-time") + 1])
+            if exact_fast:
+                self.assertEqual(conn, 5)
+                self.assertEqual(max_t, 15)
+            else:
+                self.assertGreaterEqual(conn, 1)
+                self.assertLessEqual(conn, 5)
+                self.assertGreaterEqual(max_t, 1)
+                self.assertLessEqual(max_t, 15)
+                self.assertLessEqual(conn, max_t)
 
     def test_good_at_first_look_does_not_start_publisher(self) -> None:
-        now = int(time.time())
+        now = 1_800_000_000
+        vclock = self._init_virtual_clock(now)
         l_raw, b_raw = signed_pair_bytes([D1], issued_at=now - 100)
         expected = hashlib.sha256(l_raw).hexdigest()
         for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
             self.serve_pair(host, l_raw, b_raw)
 
         self.sleep_log.write_text("", encoding="utf-8")
-        res = self.run_step("confirm", expected)
+        res = self.run_step("confirm", expected, extra_env={"VIRTUAL_CLOCK_FILE": str(vclock)})
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
         self.assertEqual(self.read_sleep_args(), [])
         self._assert_all_curl_calls_carry_both_time_limits()
 
     def test_starts_publisher_once_after_phase1_and_confirms_in_phase2(self) -> None:
-        now = int(time.time())
+        now = 1_800_000_000
+        vclock = self._init_virtual_clock(now)
+        dispatch_times = self.root / "dispatch-times.txt"
         l_raw, b_raw = signed_pair_bytes([D1], issued_at=now - 100)
         expected = hashlib.sha256(l_raw).hexdigest()
 
@@ -1152,26 +1569,30 @@ class ConfirmTests(StepHarness):
             encoding="utf-8",
         )
         self.sleep_log.write_text("", encoding="utf-8")
-        # Also set the old environment variable names to prove they have no effect.
         res = self.run_step(
             "confirm",
             expected,
             extra_env={
+                "VIRTUAL_CLOCK_FILE": str(vclock),
+                "GH_DISPATCH_TIME_LOG": str(dispatch_times),
                 "CUSTODY_CONFIRM_PHASE1_LOOKS": "1",
                 "CUSTODY_CONFIRM_PHASE1_SLEEP_SECONDS": "0",
-                "CUSTODY_CONFIRM_PHASE2_LOOKS": "1",
-                "CUSTODY_CONFIRM_PHASE2_SLEEP_SECONDS": "0",
                 "GH_DISPATCH_HOOK": str(hook),
             },
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
+        self.assertEqual(
+            [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()],
+            [now + 180],
+        )
         snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
-        # Exactly 10 phase-1 looks (2 hosts * 1 list fetch each when 404 = 20 curls) and 9 pauses of 20s before dispatch.
-        self.assertEqual(len(snap["curl"]), 20)
+        # Fast looks: 9 looks across 180s (2 hosts * 1 fetch each when 404 = 18 curls) and 9 pauses of 20s before dispatch.
+        self.assertEqual(len(snap["curl"]), 18)
         urls_at_dispatch = [call[-1] for call in snap["curl"]]
-        for look in range(1, 11):
+        for look in range(1, 10):
             for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
                 self.assertTrue(
                     any(host in u and f"-p1-{look}-list" in u for u in urls_at_dispatch),
@@ -1183,7 +1604,7 @@ class ConfirmTests(StepHarness):
         self._assert_all_curl_calls_carry_both_time_limits()
 
     def test_confirm_failure_modes_and_single_dispatch(self) -> None:
-        now = int(time.time())
+        now = 1_800_000_000
         good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
         other_l, other_b = signed_pair_bytes([D2], issued_at=now - 100)
         bad_sig_l, bad_sig_b = signed_pair_bytes(
@@ -1210,37 +1631,155 @@ class ConfirmTests(StepHarness):
         )
 
         cases = {
-            "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co"),
-            "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co"),
-            "pair fails verification": (expected, (bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com"),
-            "expired pair": (hashlib.sha256(expired_l).hexdigest(), (expired_l, expired_b), (expired_l, expired_b), "trust.trustedrouter.com"),
-            "bad log time": (hashlib.sha256(bad_log_l).hexdigest(), (bad_log_l, bad_log_b), (bad_log_l, bad_log_b), "trust.trustedrouter.com"),
+            "one host only": (expected, (good_l, good_b), (None, None), "trust.quill.lorehex.co", 0),
+            "wrong bytes": (expected, (good_l, good_b), (other_l, other_b), "trust.quill.lorehex.co", 10),
+            "pair fails verification": (expected, (bad_sig_l, bad_sig_b), (good_l, good_b), "trust.trustedrouter.com", 10),
+            "expired pair": (hashlib.sha256(expired_l).hexdigest(), (expired_l, expired_b), (expired_l, expired_b), "trust.trustedrouter.com", 10),
+            "bad log time": (hashlib.sha256(bad_log_l).hexdigest(), (bad_log_l, bad_log_b), (bad_log_l, bad_log_b), "trust.trustedrouter.com", 10),
         }
-        for label, exp_sha, h1, h2, expect_host in ((k, *v) for k, v in cases.items()):
+        for label, exp_sha, h1, h2, expect_host, curl_lat in ((k, *v) for k, v in cases.items()):
             with self.subTest(case=label):
+                vclock = self._init_virtual_clock(now)
+                dispatch_times = self.root / f"dispatch-{label.replace(' ', '-')}.txt"
+                dispatch_times.unlink(missing_ok=True)
                 self.gh_log.write_text("", encoding="utf-8")
                 self.curl_log.write_text("", encoding="utf-8")
                 self.sleep_log.write_text("", encoding="utf-8")
                 snapshot_path.unlink(missing_ok=True)
                 self.serve_pair("trust.trustedrouter.com", *h1)
                 self.serve_pair("trust.quill.lorehex.co", *h2)
+                extra_env = {
+                    "VIRTUAL_CLOCK_FILE": str(vclock),
+                    "GH_DISPATCH_TIME_LOG": str(dispatch_times),
+                    "GH_DISPATCH_HOOK": str(hook),
+                }
+                if curl_lat > 0:
+                    extra_env["CURL_LATENCY_SECONDS"] = str(curl_lat)
                 res = self.run_step(
                     "confirm",
                     exp_sha,
-                    extra_env={"GH_DISPATCH_HOOK": str(hook)},
+                    extra_env=extra_env,
                     timeout=90,
                 )
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(expect_host, res.stderr)
                 gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
+                self.assertEqual(
+                    [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()],
+                    [now + 180],
+                )
+                self.assertEqual(int(vclock.read_text(encoding="utf-8").strip()), now + 180 + 480)
                 snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
-                self.assertEqual(snap["sleep"], [["20"]] * 9)
                 urls_at_dispatch = [call[-1] for call in snap["curl"]]
-                self.assertTrue(any("-p1-10-list" in u for u in urls_at_dispatch))
                 self.assertFalse(any("-p2-" in u for u in urls_at_dispatch))
-                self.assertEqual(self.read_sleep_args(), [["20"]] * 9 + [["30"]] * 16)
-                self._assert_all_curl_calls_carry_both_time_limits()
+                if curl_lat == 0:
+                    self.assertEqual(snap["sleep"], [["20"]] * 9)
+                    self.assertTrue(any("-p1-9-list" in u for u in urls_at_dispatch))
+                    self.assertEqual(self.read_sleep_args(), [["20"]] * 9 + [["30"]] * 16)
+                    self._assert_all_curl_calls_carry_both_time_limits(exact_fast=True)
+                else:
+                    self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
+
+    def test_slow_60s_looks_dispatch_at_180s_and_never_start_after_phase_end(self) -> None:
+        now = 1_800_000_000
+        vclock = self._init_virtual_clock(now)
+        curl_events = self.root / "curl-events.jsonl"
+        dispatch_times = self.root / "slow-dispatch-times.txt"
+        # Both hosts serve a stale pair so every look performs all 4 curls (4 * 15s = 60s per look).
+        good_l, _good_b = signed_pair_bytes([D1], issued_at=now - 100)
+        stale_l, stale_b = signed_pair_bytes([D2], issued_at=now - 200)
+        expected = hashlib.sha256(good_l).hexdigest()
+        for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
+            self.serve_pair(host, stale_l, stale_b)
+
+        res = self.run_step(
+            "confirm",
+            expected,
+            extra_env={
+                "VIRTUAL_CLOCK_FILE": str(vclock),
+                "CURL_LATENCY_SECONDS": "15",
+                "CURL_EVENT_LOG": str(curl_events),
+                "GH_DISPATCH_TIME_LOG": str(dispatch_times),
+            },
+            timeout=60,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        gh_calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(gh_calls, [["workflow", "run", "publish-trust-page.yml", "--ref", "main"]])
+        # Publisher started at exactly 180s, not later.
+        self.assertEqual(
+            [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()],
+            [now + 180],
+        )
+        # Whole command ended by 180 + 480 seconds plus at most one request's limit.
+        final_t = int(vclock.read_text(encoding="utf-8").strip())
+        self.assertLessEqual(final_t, now + 180 + 480 + 15)
+        self.assertEqual(final_t, now + 180 + 480)
+
+        events = [json.loads(line) for line in curl_events.read_text(encoding="utf-8").splitlines() if line.strip()]
+        p1_events = [e for e in events if "-p1-" in e["url"]]
+        p2_events = [e for e in events if "-p2-" in e["url"]]
+        self.assertTrue(p1_events)
+        self.assertTrue(p2_events)
+        # No request in phase 1 started at or after 180s, and every request was capped by remaining time.
+        for e in p1_events:
+            self.assertLess(e["t"], now + 180, e)
+            self.assertLessEqual(e["max_time"], min(15, (now + 180) - e["t"]), e)
+        # No request in phase 2 started at or after 180 + 480s.
+        for e in p2_events:
+            self.assertGreaterEqual(e["t"], now + 180, e)
+            self.assertLess(e["t"], now + 180 + 480, e)
+            self.assertLessEqual(e["max_time"], min(15, (now + 180 + 480) - e["t"]), e)
+        self._assert_all_curl_calls_carry_both_time_limits(exact_fast=False)
+
+    def test_slow_cosign_verification_and_backward_clock_jump_keep_to_phase_bounds(self) -> None:
+        now = 1_800_000_000
+        vclock = self._init_virtual_clock(now)
+        backward_file = self.root / "backward-jump.txt"
+        # Once the virtual clock reaches now + 180, return a 50s backwards jump on
+        # the next date read. With a forward-only clock, remaining time stays small
+        # and dispatch still happens by now + 195; without it, confirm sleeps 20s
+        # past now + 180 and dispatches at or after now + 200.
+        backward_file.write_text(f"{now + 180} 0 50\n", encoding="utf-8")
+        cosign_events = self.root / "cosign-events.jsonl"
+        dispatch_times = self.root / "cosign-dispatch-times.txt"
+
+        bad_sig_l, bad_sig_b = signed_pair_bytes(
+            [D1],
+            issued_at=now - 100,
+            identity="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/other.yml@refs/heads/main",
+        )
+        expected = hashlib.sha256(bad_sig_l).hexdigest()
+        for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
+            self.serve_pair(host, bad_sig_l, bad_sig_b)
+
+        res = self.run_step(
+            "confirm",
+            expected,
+            extra_env={
+                "VIRTUAL_CLOCK_FILE": str(vclock),
+                "VIRTUAL_CLOCK_BACKWARD_FILE": str(backward_file),
+                "CURL_LATENCY_SECONDS": "5",
+                "COSIGN_LATENCY_SECONDS": "15",
+                "COSIGN_EVENT_LOG": str(cosign_events),
+                "GH_DISPATCH_TIME_LOG": str(dispatch_times),
+            },
+            timeout=60,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(backward_file.exists(), "backward clock jump was never exercised")
+        d_times = [int(x) for x in dispatch_times.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(d_times), 1)
+        self.assertGreaterEqual(d_times[0], now + 180)
+        self.assertLessEqual(d_times[0], now + 180 + 15)
+        final_t = int(vclock.read_text(encoding="utf-8").strip())
+        self.assertLessEqual(final_t, d_times[0] + 480 + 20)
+        # No cosign verification started after its phase end.
+        c_events = [json.loads(line) for line in cosign_events.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(c_events)
+        for e in c_events:
+            self.assertLess(e["t"], d_times[0] + 480, e)
 
 
 class HealthAndReportTests(StepHarness):

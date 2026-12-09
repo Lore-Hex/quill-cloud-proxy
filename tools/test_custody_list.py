@@ -103,8 +103,17 @@ def make_run(
     head_sha: str = COMMIT_A,
     status: str = "in_progress",
     conclusion: str | None = None,
+    referenced_workflows: object = ...,
 ) -> dict:
-    return {
+    if referenced_workflows is ...:
+        referenced_workflows = [
+            {
+                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{head_sha}",
+                "ref": cl.EXPECTED_MAIN_REF,
+                "sha": head_sha,
+            }
+        ]
+    run: dict = {
         "id": run_id,
         "run_number": run_number,
         "path": path,
@@ -116,6 +125,9 @@ def make_run(
         "status": status,
         "conclusion": conclusion,
     }
+    if referenced_workflows is not None:
+        run["referenced_workflows"] = referenced_workflows
+    return run
 
 
 def make_record_zip(
@@ -516,6 +528,159 @@ class Section3RuleTableTests(unittest.TestCase):
         self.assertEqual(digests_first, [D2])
         self.assertFalse(degraded_first)
 
+    def test_real_release_run_records_and_extra_referenced_workflow(self) -> None:
+        # Real public records of Lore-Hex/quill-cloud-proxy (one push, one workflow_dispatch).
+        real_push = {
+            "id": 90817,
+            "run_number": 817,
+            "event": "push",
+            "head_branch": "main",
+            "head_sha": "bf050a4860a176e1b44e909fcaf3fbdb2f3d515a",
+            "path": ".github/workflows/deploy-enclave-gcp.yml",
+            "repository": {"full_name": cl.REPO_SLUG},
+            "head_repository": {"full_name": cl.REPO_SLUG},
+            "referenced_workflows": [
+                {
+                    "path": "Lore-Hex/quill-cloud-proxy/.github/workflows/qualify-release-oci.yml@bf050a4860a176e1b44e909fcaf3fbdb2f3d515a",
+                    "ref": "refs/heads/main",
+                    "sha": "bf050a4860a176e1b44e909fcaf3fbdb2f3d515a",
+                }
+            ],
+        }
+        real_dispatch = {
+            "id": 90788,
+            "run_number": 788,
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": "ca33459fb802d6350d2e06418d34d7761f608bca",
+            "path": ".github/workflows/deploy-enclave-gcp.yml",
+            "repository": {"full_name": cl.REPO_SLUG},
+            "head_repository": {"full_name": cl.REPO_SLUG},
+            "referenced_workflows": [
+                {
+                    "path": "Lore-Hex/quill-cloud-proxy/.github/workflows/qualify-release-oci.yml@ca33459fb802d6350d2e06418d34d7761f608bca",
+                    "ref": "refs/heads/main",
+                    "sha": "ca33459fb802d6350d2e06418d34d7761f608bca",
+                },
+                {
+                    "path": "Lore-Hex/quill-cloud-proxy/.github/workflows/publish-trust-page.yml@ca33459fb802d6350d2e06418d34d7761f608bca",
+                    "ref": "refs/heads/main",
+                    "sha": "ca33459fb802d6350d2e06418d34d7761f608bca",
+                },
+            ],
+        }
+        for label, rec in (("real push #817", real_push), ("real workflow_dispatch #788", real_dispatch)):
+            with self.subTest(record=label):
+                sha = rec["head_sha"]
+                policy = make_policy(kind="transitional", sequence=rec["run_number"] * 2, digests=[D1, D2])
+                digests, degraded, _ = self._run_rule(
+                    policy,
+                    make_list([D1]),
+                    runs_pages={1: {"workflow_runs": [rec]}},
+                    ancestors={sha},
+                    artifacts=make_artifacts_payload(run_id=rec["id"], head_sha=sha),
+                    zips={
+                        101: make_record_zip(digest=D2, source=sha),
+                        102: make_record_zip(digest=D2, source=sha),
+                    },
+                )
+                self.assertEqual(digests, [D1, D2])
+                self.assertFalse(degraded)
+
+        # Synthetic tag-collision case: built from GitHub's documented referenced_workflows
+        # field (not captured from a real run). Everything else matches real_dispatch #788.
+        tag_dispatch = json.loads(json.dumps(real_dispatch))
+        tag_dispatch["referenced_workflows"][0]["ref"] = "refs/tags/main"
+        sha = tag_dispatch["head_sha"]
+        policy = make_policy(kind="transitional", sequence=788 * 2, digests=[D1, D2])
+        digests, degraded, _ = self._run_rule(
+            policy,
+            make_list([D1]),
+            runs_pages={1: {"workflow_runs": [tag_dispatch]}},
+            ancestors={sha},
+            artifacts=make_artifacts_payload(run_id=tag_dispatch["id"], head_sha=sha),
+            zips={
+                101: make_record_zip(digest=D2, source=sha),
+                102: make_record_zip(digest=D2, source=sha),
+            },
+        )
+        self.assertEqual(digests, [D1])
+        self.assertTrue(degraded)
+        with self.assertRaises(ValueError):
+            self._run_rule(
+                policy,
+                None,
+                runs_pages={1: {"workflow_runs": [tag_dispatch]}},
+                ancestors={sha},
+                artifacts=make_artifacts_payload(run_id=tag_dispatch["id"], head_sha=sha),
+                zips={
+                    101: make_record_zip(digest=D2, source=sha),
+                    102: make_record_zip(digest=D2, source=sha),
+                },
+            )
+
+    def test_unusable_stage_d_policy_degrades_with_p_and_refuses_without_p(self) -> None:
+        prior = make_list([D1])
+        called = False
+
+        def unexpected(*_args: object, **_kwargs: object) -> object:
+            nonlocal called
+            called = True
+            raise AssertionError("build API must not be called when Stage D policy is unusable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_path = root / "missing.json"
+            subdir = root / "as-dir"
+            subdir.mkdir()
+            valid_target = root / "target.json"
+            valid_target.write_text(json.dumps(make_policy()), encoding="utf-8")
+            symlink_path = root / "link.json"
+            symlink_path.symlink_to(valid_target)
+            oversized_path = root / "oversized.json"
+            oversized_path.write_bytes(json.dumps(make_policy()).encode() + b" " * cl.MAX_POLICY_BYTES)
+            bad_json_path = root / "bad-json.json"
+            bad_json_path.write_text("{not json", encoding="utf-8")
+            bad_schema_path = root / "bad-schema.json"
+            bad_schema = make_policy()
+            bad_schema["kind"] = "unknown"
+            bad_schema_path.write_text(json.dumps(bad_schema), encoding="utf-8")
+
+            cases: list[tuple[str, Path | None, str | None]] = [
+                ("missing file", missing_path, None),
+                ("directory instead of regular file", subdir, None),
+                ("symlink instead of regular file", symlink_path, None),
+                ("oversized policy", oversized_path, None),
+                ("malformed JSON", bad_json_path, None),
+                ("invalid Stage D schema", bad_schema_path, None),
+                ("caller-supplied stage_d_error", None, "missing on origin main"),
+            ]
+            for label, path, err in cases:
+                with self.subTest(case=label, has_prior=True):
+                    digests, degraded, _reason = cl.decide_from_stage_d_file(
+                        path,
+                        prior,
+                        stage_d_error=err,
+                        fetch_runs_page=unexpected,
+                        is_ancestor=unexpected,
+                        fetch_artifacts=unexpected,
+                        download_artifact_zip=unexpected,
+                    )
+                    self.assertEqual(digests, [D1])
+                    self.assertTrue(degraded)
+                    self.assertFalse(called)
+                with self.subTest(case=label, has_prior=False):
+                    with self.assertRaises(ValueError):
+                        cl.decide_from_stage_d_file(
+                            path,
+                            None,
+                            stage_d_error=err,
+                            fetch_runs_page=unexpected,
+                            is_ancestor=unexpected,
+                            fetch_artifacts=unexpected,
+                            download_artifact_zip=unexpected,
+                        )
+
     def test_workflow_dispatch_status_ignored_multiple_replicas_and_pagination(self) -> None:
         # workflow_dispatch, failed/in_progress status, extra re-run artifact, found on page 3.
         policy = make_policy(kind="transitional", sequence=200, digests=[D1, D2])
@@ -666,11 +831,232 @@ class Section3RuleTableTests(unittest.TestCase):
                     base_policy,
                     {"runs_pages": {1: {"workflow_runs": [make_run(run_id=0)]}}},
                 ),
+                # referenced_workflows full-ref checks (F4)
+                (
+                    "referenced_workflows: missing",
+                    base_policy,
+                    {"runs_pages": {1: {"workflow_runs": [make_run(referenced_workflows=None)]}}},
+                ),
+                (
+                    "referenced_workflows: not a list",
+                    base_policy,
+                    {"runs_pages": {1: {"workflow_runs": [make_run(referenced_workflows={"path": "x"})]}}},
+                ),
+                (
+                    "referenced_workflows: empty list",
+                    base_policy,
+                    {"runs_pages": {1: {"workflow_runs": [make_run(referenced_workflows=[])]}}},
+                ),
+                (
+                    "referenced_workflows: non-object entry",
+                    base_policy,
+                    {"runs_pages": {1: {"workflow_runs": [make_run(referenced_workflows=["not-an-object"])]}}},
+                ),
+                (
+                    "referenced_workflows: no qualification entry",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"{cl.REPO_SLUG}/.github/workflows/publish-trust-page.yml@{COMMIT_A}",
+                                                "ref": cl.EXPECTED_MAIN_REF,
+                                                "sha": COMMIT_A,
+                                            }
+                                        ]
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
+                (
+                    "referenced_workflows: two qualification entries",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{COMMIT_A}",
+                                                "ref": cl.EXPECTED_MAIN_REF,
+                                                "sha": COMMIT_A,
+                                            },
+                                            {
+                                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{COMMIT_A}",
+                                                "ref": cl.EXPECTED_MAIN_REF,
+                                                "sha": COMMIT_A,
+                                            },
+                                        ]
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
+                (
+                    "referenced_workflows: wrong qualification path sha",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{COMMIT_B}",
+                                                "ref": cl.EXPECTED_MAIN_REF,
+                                                "sha": COMMIT_A,
+                                            }
+                                        ]
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
+                (
+                    "referenced_workflows: wrong qualification repo in path",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"Other/quill-cloud-proxy/.github/workflows/qualify-release-oci.yml@{COMMIT_A}",
+                                                "ref": cl.EXPECTED_MAIN_REF,
+                                                "sha": COMMIT_A,
+                                            }
+                                        ]
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
+                (
+                    "referenced_workflows: wrong qualification sha",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{COMMIT_A}",
+                                                "ref": cl.EXPECTED_MAIN_REF,
+                                                "sha": COMMIT_B,
+                                            }
+                                        ]
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
+                (
+                    "referenced_workflows: missing ref",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{COMMIT_A}",
+                                                "sha": COMMIT_A,
+                                            }
+                                        ]
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
+                # Synthetic tag-ref case built from GitHub's documented field, not captured from a real run.
+                (
+                    "referenced_workflows: tag ref refs/tags/main",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        event="workflow_dispatch",
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{COMMIT_A}",
+                                                "ref": "refs/tags/main",
+                                                "sha": COMMIT_A,
+                                            }
+                                        ],
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
+                (
+                    "referenced_workflows: short ref main",
+                    base_policy,
+                    {
+                        "runs_pages": {
+                            1: {
+                                "workflow_runs": [
+                                    make_run(
+                                        referenced_workflows=[
+                                            {
+                                                "path": f"{cl.QUALIFY_WORKFLOW_PATH_PREFIX}{COMMIT_A}",
+                                                "ref": "main",
+                                                "sha": COMMIT_A,
+                                            }
+                                        ]
+                                    )
+                                ]
+                            }
+                        }
+                    },
+                ),
                 # Ancestor check
                 (
                     "ancestor check false",
                     base_policy,
                     {"ancestors": set()},
+                ),
+                # Artifact listing completeness (total_count)
+                (
+                    "artifact: missing total_count",
+                    base_policy,
+                    {"artifacts": {"artifacts": make_artifacts_payload()["artifacts"]}},
+                ),
+                (
+                    "artifact: total_count bool",
+                    base_policy,
+                    {"artifacts": {"total_count": True, "artifacts": make_artifacts_payload()["artifacts"]}},
+                ),
+                (
+                    "artifact: total_count string",
+                    base_policy,
+                    {"artifacts": {"total_count": "2", "artifacts": make_artifacts_payload()["artifacts"]}},
+                ),
+                (
+                    "artifact: total_count exceeds returned list",
+                    base_policy,
+                    {"artifacts": {"total_count": 3, "artifacts": make_artifacts_payload()["artifacts"]}},
+                ),
+                (
+                    "artifact: total_count less than returned list",
+                    base_policy,
+                    {"artifacts": {"total_count": 1, "artifacts": make_artifacts_payload()["artifacts"]}},
                 ),
                 # Each artifact metadata rule alone
                 (
@@ -1107,23 +1493,118 @@ class CliSmokeTests(unittest.TestCase):
                     self.assertEqual(cl.main(argv), 0)
             self.assertEqual(der.read_bytes(), b"fake-der-certificate-bytes")
 
-            # run-bounded enforces wall-clock timeout.
+            # check-pair always checks log-time even without --log-time or --now.
+            bad_log_bnd = root / "bad-log.bundle"
+            bad_log_bnd.write_bytes(make_bundle(integrated_time=NOW - 301))
+            self.assertEqual(
+                cl.main(["check-pair", "--bundle", str(bad_log_bnd), "--cert-out", str(der), str(lst)]),
+                1,
+            )
+
+            # stage marker write + check + refusal cases.
+            stage_dir = root / "stage-out"
+            stage_dir.mkdir()
+            (stage_dir / "custody-accepted.json").write_bytes(lst.read_bytes())
+            (stage_dir / "custody-accepted.json.bundle").write_bytes(bnd.read_bytes())
+            marker = cl.write_stage_marker(stage_dir, winner="branch", issued_at=NOW)
+            self.assertEqual(cl.check_stage_marker(stage_dir), marker)
+            # Mismatched file content fails check_stage_marker.
+            (stage_dir / "custody-accepted.json").write_bytes(lst.read_bytes() + b"\n")
+            with self.assertRaises(ValueError):
+                cl.check_stage_marker(stage_dir)
+            (stage_dir / "custody-accepted.json").write_bytes(lst.read_bytes())
+            (stage_dir / "custody-accepted.json.bundle").write_bytes(bnd.read_bytes() + b"\n")
+            with self.assertRaises(ValueError):
+                cl.check_stage_marker(stage_dir)
+            (stage_dir / "custody-accepted.json.bundle").write_bytes(bnd.read_bytes())
+            # Truncated marker fails check_stage_marker.
+            marker_path = stage_dir / cl.STAGE_MARKER_NAME
+            full_marker = marker_path.read_bytes()
+            marker_path.write_bytes(full_marker[: len(full_marker) // 2])
+            with self.assertRaises(ValueError):
+                cl.check_stage_marker(stage_dir)
+
+            # run-bounded enforces wall-clock timeout and stops TERM-ignoring child + process group.
+            pgid_file = root / "child.pgid"
+            t0 = time.monotonic()
             proc = subprocess.run(
-                [sys.executable, str(TOOL_PATH), "run-bounded", "--timeout", "0.2", "--",
-                 sys.executable, "-c", "import time; time.sleep(10)"],
+                [
+                    sys.executable,
+                    "-S",
+                    str(TOOL_PATH),
+                    "run-bounded",
+                    "--timeout",
+                    "0.6",
+                    "--",
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    (
+                        "import os, pathlib, signal, subprocess, sys, time\n"
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        f"pathlib.Path({str(pgid_file)!r}).write_text(str(os.getpgrp()))\n"
+                        "subprocess.Popen([sys.executable, '-S', '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+                        "time.sleep(60)\n"
+                    ),
+                ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=10,
             )
+            elapsed = time.monotonic() - t0
             self.assertEqual(proc.returncode, 124)
+            self.assertLess(elapsed, 6.0)
+            pgid = int(pgid_file.read_text(encoding="utf-8").strip())
+            self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived run-bounded")
 
-    def test_gh_api_bytes_enforces_wall_clock_timeout_on_silent_hang(self) -> None:
+            # A grandchild that keeps stdout open after child exits must not hold run-bounded.
+            grandchild_pid_file = root / "grandchild.pid"
+            t0 = time.monotonic()
+            proc2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOL_PATH),
+                    "run-bounded",
+                    "--timeout",
+                    "5",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    (
+                        "import pathlib, subprocess, sys\n"
+                        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(p.pid))\n"
+                        "print('done')\n"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            try:
+                self.assertEqual(proc2.returncode, 0)
+                self.assertEqual(proc2.stdout.strip(), "done")
+                self.assertLess(time.monotonic() - t0, 3.0)
+            finally:
+                if grandchild_pid_file.is_file():
+                    try:
+                        os.kill(int(grandchild_pid_file.read_text().strip()), 9)
+                    except OSError:
+                        pass
+
+    def test_gh_api_bytes_enforces_wall_clock_timeout_on_term_ignoring_hang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = Path(tmp) / "bin"
+            root = Path(tmp)
+            bin_dir = root / "bin"
             bin_dir.mkdir()
+            pgid_file = root / "gh.pgid"
             gh = bin_dir / "gh"
             gh.write_text(
-                f"#!{sys.executable}\nimport time\ntime.sleep(30)\n",
+                f"#!{sys.executable} -S\n"
+                "import os, pathlib, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"pathlib.Path({str(pgid_file)!r}).write_text(str(os.getpgrp()))\n"
+                "time.sleep(60)\n",
                 encoding="utf-8",
             )
             gh.chmod(0o755)
@@ -1136,9 +1617,11 @@ class CliSmokeTests(unittest.TestCase):
                         "repos/test/hang",
                         max_bytes=1024,
                         retries=1,
-                        cmd_timeout=0.25,
+                        cmd_timeout=0.6,
                     )
-                self.assertLess(time.monotonic() - t0, 3.0)
+                self.assertLess(time.monotonic() - t0, 6.0)
+                pgid = int(pgid_file.read_text(encoding="utf-8").strip())
+                self.assertFalse(cl._group_alive(pgid), f"gh process group {pgid} survived")
             finally:
                 os.environ["PATH"] = old_path
 
