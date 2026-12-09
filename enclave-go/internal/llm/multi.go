@@ -185,9 +185,10 @@ func (m *multiClient) InvokeStreaming(
 	provider := normalizeDirectProvider(option.Provider)
 	if provider == "doubleword" {
 		client := m.direct[provider]
-		if client == nil || req == nil || option.UpstreamModel != doublewordKimi ||
+		if client == nil || req == nil || !doublewordChatID(option.UpstreamModel) ||
+			option.Model == "" || option.EndpointID != option.Model+"@doubleword/prepaid" ||
 			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" {
-			return fmt.Errorf("llm/doubleword: managed realtime Kimi route required")
+			return fmt.Errorf("llm/doubleword: managed realtime chat route required")
 		}
 		return client.InvokeStreaming(ctx, req, body, out, options...)
 	}
