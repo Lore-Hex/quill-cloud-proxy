@@ -32,9 +32,9 @@ const maxWebSearchCostPerCallMicrodollars = 100_000
 // Match TrustedRouter's fixed-price tariff: ceil to a microdollar per search.
 // The input is capped before pricing. context.dev already returns a retail tariff.
 func webSearchCustomerMicrodollars(engine string, cost int) int {
-	const exaMarkupBasisPoints = 550
-	if engine == "" || engine == "exa" {
-		return cost + (cost*exaMarkupBasisPoints+9_999)/10_000
+	const markupBasisPoints = 550
+	if engine == "" || engine == "exa" || engine == "nimbleway" {
+		return cost + (cost*markupBasisPoints+9_999)/10_000
 	}
 	return cost
 }
@@ -46,6 +46,18 @@ type webSearchCharge struct {
 
 var enclaveWebSearchClient websearch.Client
 var enclaveContextSearchClient websearch.Client
+var enclaveNimblewaySearchClient websearch.Client
+
+func configureNimblewaySearch(apiKey string) {
+	httpc := llm.NewProviderHTTPClient()
+	httpc.Timeout = 15 * time.Second
+	client, err := websearch.NewNimblewayClient(websearch.BearerOptions{APIKey: apiKey, HTTPClient: httpc})
+	if err != nil {
+		enclaveNimblewaySearchClient = nil
+		return
+	}
+	enclaveNimblewaySearchClient = client
+}
 
 func configureContextSearch(apiKey string) {
 	httpc := llm.NewProviderHTTPClient()
@@ -64,6 +76,9 @@ func selectedWebSearchClient(config *types.ResponseWebSearchConfig) websearch.Cl
 	}
 	if config.Engine == "context.dev" {
 		return enclaveContextSearchClient
+	}
+	if config.Engine == "nimbleway" {
+		return enclaveNimblewaySearchClient
 	}
 	return nil
 }
@@ -396,8 +411,11 @@ func webSearchReservationMicrodollars(config *types.ResponseWebSearchConfig) int
 		results = 5
 	}
 	perCall := base + max(0, results-10)*1_000
-	if config.Engine == "context.dev" {
+	switch config.Engine {
+	case "context.dev":
 		perCall = websearch.ContextMaxCredits(results) * websearch.ContextCreditMicrodollars
+	case "nimbleway":
+		perCall = websearch.NimblewayLiteMicrodollars
 	}
 	calls := max(1, config.MaxCalls)
 	if config.MaxTotalResults > 0 {

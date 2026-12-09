@@ -94,7 +94,12 @@ func responsesWebSearchProviderUsage(outcome responsesWebSearchOutcome) map[stri
 		"web_search_elapsed_ms":                 outcome.SearchElapsedMS,
 		"contains_prompt_or_completion":         false,
 	}
-	if outcome.SearchEngine == "context.dev" {
+	switch outcome.SearchEngine {
+	case "nimbleway":
+		delete(usage, "operator_web_search_cost_microdollars")
+		usage["web_search_engine"] = "nimbleway"
+		usage["web_search_pricing_basis"] = "lite_list_price_plus_markup"
+	case "context.dev":
 		delete(usage, "operator_web_search_cost_microdollars")
 		usage["web_search_engine"] = "context.dev"
 		usage["web_search_pricing_basis"] = "conservative_credit_tariff"
