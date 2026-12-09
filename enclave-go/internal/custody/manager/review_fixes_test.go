@@ -512,94 +512,239 @@ func TestWithdrawalOnShutdown(t *testing.T) {
 	})
 }
 
-// F03: A completed document mint whose content changed while in flight is dropped
-// and re-minted immediately (the 5-minute cooldown does not apply to a never-served result).
+// F03/R01: A completed document mint whose content changed while in flight is
+// dropped without installing, keeps the previous published answer (or none) at
+// the exact instant of completion, and waits out the five-minute launcher
+// budget before starting the next document mint.
 func TestCompletedMintRecheckedAndDroppedWhenStale(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newMemStore()
-		l := newTestLauncher()
-		ls := newTestListPublisher()
-		digest := testDigest("v1")
-		ls.publish(digest)
+	t.Run("no prior published answer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newMemStore()
+			l := newTestLauncher()
+			ls := newTestListPublisher()
+			digest := testDigest("v1")
+			ls.publish(digest)
 
-		firstMintStarted := make(chan struct{}, 1)
-		firstMintGate := make(chan struct{})
-		var docCalls atomic.Int32
-		mintBase := l.mintFor(digest, "us-central1-a", "vm-recheck")
+			firstMintStarted := make(chan struct{}, 1)
+			firstMintGate := make(chan struct{})
+			var docCalls atomic.Int32
+			mintBase := l.mintFor(digest, "us-central1-a", "vm-recheck")
 
-		logs := &testLog{}
-		mgr, err := New(Options{
-			Store: s,
-			Mint: func(ctx context.Context, audience string, binding [32]byte) ([]byte, error) {
-				if audience == custody.AudienceSealingKey && docCalls.Add(1) == 1 {
-					select {
-					case firstMintStarted <- struct{}{}:
-					default:
+			logs := &testLog{}
+			mgr, err := New(Options{
+				Store: s,
+				Mint: func(ctx context.Context, audience string, binding [32]byte) ([]byte, error) {
+					if audience == custody.AudienceSealingKey && docCalls.Add(1) == 1 {
+						select {
+						case firstMintStarted <- struct{}{}:
+						default:
+						}
+						select {
+						case <-firstMintGate:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
 					}
-					select {
-					case <-firstMintGate:
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-				}
-				return mintBase(ctx, audience, binding)
-			},
-			SelfClaims: l.SelfClaims,
-			Tokens:     l,
-			Lists:      ls,
-			FetchLists: ls.FetchLists,
-			Now:        time.Now,
-			Rand:       newTestRand("recheck"),
-			Logf:       logs.Logf,
+					return mintBase(ctx, audience, binding)
+				},
+				SelfClaims: l.SelfClaims,
+				Tokens:     l,
+				Lists:      ls,
+				FetchLists: ls.FetchLists,
+				Now:        time.Now,
+				Rand:       newTestRand("recheck"),
+				Logf:       logs.Logf,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Compile-time check for F10: SealingKey returns (string, bool).
+			var _ func() (string, bool) = mgr.SealingKey
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				mgr.Run(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			synctest.Wait()
+
+			e1, err := mgr.Keyring().Create()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.wakeDoc()
+			<-firstMintStarted
+			synctest.Wait()
+
+			// While mint #1 (for E1 alone) is in flight, create E2 so document content changes.
+			e2, err := mgr.Keyring().Create()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Release mint #1: its stale result must be dropped immediately without
+			// storing it even briefly, and no second mint may start yet.
+			close(firstMintGate)
+			synctest.Wait()
+
+			if _, ok := mgr.SealingKey(); ok {
+				t.Fatal("stale document answer was installed at mint completion")
+			}
+			if got := docCalls.Load(); got != 1 {
+				t.Fatalf("docCalls at completion = %d, want 1 (no immediate re-mint)", got)
+			}
+
+			// One second before the 5-minute budget elapses: still no second mint.
+			time.Sleep(4*time.Minute + 59*time.Second)
+			synctest.Wait()
+			if got := docCalls.Load(); got != 1 {
+				t.Fatalf("docCalls at 4m59s = %d, want 1", got)
+			}
+			if _, ok := mgr.SealingKey(); ok {
+				t.Fatal("SealingKey appeared before 5-minute budget elapsed")
+			}
+
+			// At exactly 5 minutes after mint #1 ended: second mint runs and publishes E1+E2.
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if got := docCalls.Load(); got != 2 {
+				t.Fatalf("docCalls at 5m00s = %d, want 2", got)
+			}
+			body, ok := mgr.SealingKey()
+			if !ok {
+				t.Fatal("SealingKey missing after 5-minute budget elapsed")
+			}
+			env := verifySealingKeyEnvelope(t, l, []byte(body))
+			_, pending, _ := documentEpochIDs(t, env.Document)
+			if !slices.Contains(pending, e1.EpochID.String()) || !slices.Contains(pending, e2.EpochID.String()) {
+				t.Fatalf("served document pending = %v, want both %s and %s", pending, e1.EpochID, e2.EpochID)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Compile-time check for F10: SealingKey returns (string, bool).
-		var _ func() (string, bool) = mgr.SealingKey
+	})
 
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			mgr.Run(ctx)
-		}()
-		defer func() {
-			cancel()
-			<-done
-		}()
-		synctest.Wait()
+	t.Run("preserves prior published answer while waiting out five minutes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newMemStore()
+			l := newTestLauncher()
+			ls := newTestListPublisher()
+			digest := testDigest("v1")
+			ls.publish(digest)
 
-		e1, err := mgr.Keyring().Create()
-		if err != nil {
-			t.Fatal(err)
-		}
-		mgr.wakeDoc()
-		<-firstMintStarted
-		synctest.Wait()
+			secondMintStarted := make(chan struct{}, 1)
+			secondMintGate := make(chan struct{})
+			var docCalls atomic.Int32
+			mintBase := l.mintFor(digest, "us-central1-a", "vm-recheck-prior")
 
-		// While mint #1 (for E1 alone) is in flight, create E2 so document content changes.
-		e2, err := mgr.Keyring().Create()
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Release mint #1: its result is stale, must be dropped, and mint #2
-		// (covering E1+E2) must run immediately without waiting 5 minutes.
-		close(firstMintGate)
-		synctest.Wait()
+			logs := &testLog{}
+			mgr, err := New(Options{
+				Store: s,
+				Mint: func(ctx context.Context, audience string, binding [32]byte) ([]byte, error) {
+					if audience == custody.AudienceSealingKey && docCalls.Add(1) == 2 {
+						select {
+						case secondMintStarted <- struct{}{}:
+						default:
+						}
+						select {
+						case <-secondMintGate:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					return mintBase(ctx, audience, binding)
+				},
+				SelfClaims: l.SelfClaims,
+				Tokens:     l,
+				Lists:      ls,
+				FetchLists: ls.FetchLists,
+				Now:        time.Now,
+				Rand:       newTestRand("recheck-prior"),
+				Logf:       logs.Logf,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				mgr.Run(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			synctest.Wait()
 
-		body, ok := mgr.SealingKey()
-		if !ok {
-			t.Fatal("SealingKey missing after immediate re-mint")
-		}
-		if docCalls.Load() < 2 {
-			t.Fatalf("docCalls = %d, want >= 2 (stale mint dropped and re-minted immediately)", docCalls.Load())
-		}
-		env := verifySealingKeyEnvelope(t, l, []byte(body))
-		_, pending, _ := documentEpochIDs(t, env.Document)
-		if !slices.Contains(pending, e1.EpochID.String()) || !slices.Contains(pending, e2.EpochID.String()) {
-			t.Fatalf("served document pending = %v, want both %s and %s", pending, e1.EpochID, e2.EpochID)
-		}
+			e1, err := mgr.Keyring().Create()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.wakeDoc()
+			synctest.Wait()
+			priorBody, ok := mgr.SealingKey()
+			if !ok {
+				t.Fatal("setup: prior SealingKey not published")
+			}
+
+			// Wait 5 minutes so a change mint is allowed, then create E2 to start mint #2.
+			time.Sleep(5 * time.Minute)
+			synctest.Wait()
+			e2, err := mgr.Keyring().Create()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.wakeDoc()
+			<-secondMintStarted
+			synctest.Wait()
+
+			// While mint #2 (for E1+E2) is in flight, create E3 so mint #2 becomes stale.
+			e3, err := mgr.Keyring().Create()
+			if err != nil {
+				t.Fatal(err)
+			}
+			close(secondMintGate)
+			synctest.Wait()
+
+			// At completion instant: prior answer stays published untouched, no mint #3 yet.
+			gotBody, ok := mgr.SealingKey()
+			if !ok || gotBody != priorBody {
+				t.Fatal("published answer changed when stale mint completed; want exact prior answer")
+			}
+			if got := docCalls.Load(); got != 2 {
+				t.Fatalf("docCalls at stale completion = %d, want 2", got)
+			}
+
+			time.Sleep(4*time.Minute + 59*time.Second)
+			synctest.Wait()
+			if got := docCalls.Load(); got != 2 {
+				t.Fatalf("docCalls at 4m59s = %d, want 2", got)
+			}
+			if gotBody, ok := mgr.SealingKey(); !ok || gotBody != priorBody {
+				t.Fatal("published answer changed before 5-minute budget elapsed")
+			}
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if got := docCalls.Load(); got != 3 {
+				t.Fatalf("docCalls at 5m00s = %d, want 3", got)
+			}
+			finalBody, ok := mgr.SealingKey()
+			if !ok || finalBody == priorBody {
+				t.Fatal("SealingKey was not updated at 5m00s after dropped mint")
+			}
+			env := verifySealingKeyEnvelope(t, l, []byte(finalBody))
+			_, pending, _ := documentEpochIDs(t, env.Document)
+			for _, id := range []custody.EpochID{e1.EpochID, e2.EpochID, e3.EpochID} {
+				if !slices.Contains(pending, id.String()) {
+					t.Fatalf("final document pending = %v, missing %s", pending, id)
+				}
+			}
+		})
 	})
 }
 
@@ -809,8 +954,7 @@ func TestDecodeResponseRequestIDStrictness(t *testing.T) {
 	}
 }
 
-// F06: No poll is made at or after the 2-minute mark, and an in-flight response
-// Read is canceled right at the 2-minute watch deadline.
+// F06: No response poll List is started at or after the 2-minute watch deadline.
 func TestNoResponsePollAtOrAfterTwoMinutes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newMemStore()

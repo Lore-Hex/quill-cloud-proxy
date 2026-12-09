@@ -20,7 +20,6 @@ type tokensLoopState struct {
 	docRetryAfter  time.Time
 	docBackoff     time.Duration
 	docCheckDue    time.Time
-	docMintDropped bool
 }
 
 type mintKind int
@@ -31,15 +30,53 @@ const (
 	mintDoc
 )
 
+// mintResult is the single value reported by a mint worker. It carries no
+// timestamps: the worker never reads the clock.
 type mintResult struct {
+	token    []byte
+	err      error
+	panicked bool
+}
+
+// activeMint holds the token loop's metadata and completion signals for the
+// single mint worker currently in flight.
+type activeMint struct {
 	kind          mintKind
-	mintStart     time.Time
-	mintEnd       time.Time
-	token         []byte
+	start         time.Time
 	documentBytes []byte
 	contentKey    []byte
-	err           error
-	panicked      bool
+	cancel        context.CancelFunc
+	resCh         chan mintResult
+	done          chan struct{}
+}
+
+// runMintWorker makes exactly one call into Options.Mint, with no clock reads,
+// no logging, and no outside calls in its recovery path. It sends one result
+// into the size-one resCh and closes done as its final action.
+func runMintWorker(
+	mintFn func(context.Context, string, [32]byte) ([]byte, error),
+	mintCtx context.Context,
+	cancel context.CancelFunc,
+	audience string,
+	binding [32]byte,
+	resCh chan<- mintResult,
+	done chan<- struct{},
+	exitGate <-chan struct{},
+) {
+	defer close(done)
+	if exitGate != nil {
+		defer func() { <-exitGate }()
+	}
+	defer cancel()
+	var res mintResult
+	defer func() {
+		if recover() != nil {
+			res = mintResult{panicked: true}
+		}
+		resCh <- res
+	}()
+	tok, err := mintFn(mintCtx, audience, binding)
+	res = mintResult{token: tok, err: err}
 }
 
 // documentContentKey returns a deterministic representation of the sealing-key
@@ -73,142 +110,153 @@ func (m *Manager) nextEpochDeadline(now time.Time) time.Time {
 
 func (m *Manager) tokensLoop(ctx context.Context) {
 	s := &m.tokensState
-	mintDoneCh := make(chan mintResult, 1)
 	var (
-		mintInFlight bool
-		mintCancel   context.CancelFunc
+		inFlight *activeMint
+		lastDone <-chan struct{}
 	)
 	defer func() {
-		if mintCancel != nil {
-			mintCancel()
+		if ctx.Err() != nil {
+			m.published.Store(nil)
 		}
-		if mintInFlight {
-			<-mintDoneCh
+		if inFlight != nil {
+			inFlight.cancel()
+			<-inFlight.done
+			inFlight = nil
+		}
+		if lastDone != nil {
+			<-lastDone
+			lastDone = nil
 		}
 	}()
 
 	startMint := func(kind mintKind, audience string, binding [32]byte, docBytes, contentKey []byte) {
-		mintInFlight = true
+		// Perform every fallible setup step before marking a mint in flight.
 		mintStart := m.now()
 		mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
-		mintCancel = cancel
-		go func() {
-			defer cancel()
-			res := mintResult{
-				kind:          kind,
-				mintStart:     mintStart,
-				documentBytes: docBytes,
-				contentKey:    contentKey,
-			}
-			defer func() {
-				if recover() != nil {
-					res.panicked = true
-					res.mintEnd = m.now()
-					mintDoneCh <- res
-				}
-			}()
-			tok, err := m.opts.Mint(mintCtx, audience, binding)
-			res.token = tok
-			res.err = err
-			res.mintEnd = m.now()
-			mintDoneCh <- res
-		}()
+		resCh := make(chan mintResult, 1)
+		done := make(chan struct{})
+		active := &activeMint{
+			kind:          kind,
+			start:         mintStart,
+			documentBytes: docBytes,
+			contentKey:    contentKey,
+			cancel:        cancel,
+			resCh:         resCh,
+			done:          done,
+		}
+		mintFn := m.opts.Mint
+		exitGate := m.testMintExitGate
+
+		// Mark in-flight and start the worker adjacent with nothing between
+		// them that can panic.
+		inFlight = active
+		go runMintWorker(mintFn, mintCtx, cancel, audience, binding, resCh, done, exitGate)
 	}
 
-	handleMintResult := func(res mintResult) {
-		mintInFlight = false
-		mintCancel = nil
+	handleMintResult := func(active *activeMint, res mintResult) {
+		// Clear the in-flight mark first, before any other call, and wait for
+		// the worker's done channel so the worker has exited before any
+		// fallible work (including reading the clock).
+		inFlight = nil
+		lastDone = active.done
+		<-active.done
+		lastDone = nil
+
 		if ctx.Err() != nil {
 			return
 		}
-		switch res.kind {
+		mintEnd := m.now()
+
+		switch active.kind {
 		case mintPeer:
 			if res.panicked {
 				m.logf("custody.error op=mint_panic")
 				s.peerBackoff = nextBackoff(s.peerBackoff)
-				s.peerNextDue = m.now().Add(s.peerBackoff)
+				s.peerNextDue = mintEnd.Add(s.peerBackoff)
 				return
 			}
 			if res.err != nil {
 				m.counts.addOpError("mint_peer")
 				s.peerBackoff = nextBackoff(s.peerBackoff)
-				s.peerNextDue = m.now().Add(s.peerBackoff)
+				s.peerNextDue = mintEnd.Add(s.peerBackoff)
 				return
 			}
 			m.setPeerToken(res.token)
 			s.peerBackoff = 0
-			s.peerNextDue = res.mintStart.Add(peerTokenRefreshInterval)
+			s.peerNextDue = active.start.Add(peerTokenRefreshInterval)
 
 		case mintDoc:
 			if res.panicked {
 				m.logf("custody.error op=mint_panic")
 				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = m.now().Add(s.docBackoff)
+				s.docRetryAfter = mintEnd.Add(s.docBackoff)
 				return
 			}
 			if res.err != nil {
 				m.counts.addOpError("mint_document")
 				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = m.now().Add(s.docBackoff)
+				s.docRetryAfter = mintEnd.Add(s.docBackoff)
 				return
 			}
 
-			// Re-check current keyring/document before installing the minted answer.
+			// Every document mint that Mint completed without error counts
+			// against the five-minute launcher budget, whether its result is
+			// installed or dropped.
+			s.docLastMintEnd = mintEnd
+
+			// Compare the keyring and accepted list once at installation time;
+			// content may change afterwards and is then replaced within the
+			// launcher budget.
 			freshDocBytes, freshErr := custody.BuildDocument(m.keyringRef, m.lists)
 			if errors.Is(freshErr, custody.ErrNothingToPublish) {
 				m.published.Store(nil)
 				s.docLastContent = nil
 				s.docBackoff = 0
 				s.docRetryAfter = time.Time{}
-				s.docMintDropped = false
 				return
 			}
 			if freshErr != nil {
 				m.counts.addOpError("build_document")
 				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = m.now().Add(s.docBackoff)
+				s.docRetryAfter = mintEnd.Add(s.docBackoff)
 				return
 			}
 			freshContentKey, keyErr := documentContentKey(freshDocBytes)
 			if keyErr != nil {
 				m.counts.addOpError("document_content")
 				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = m.now().Add(s.docBackoff)
+				s.docRetryAfter = mintEnd.Add(s.docBackoff)
 				return
 			}
-			if !bytes.Equal(freshContentKey, res.contentKey) {
+			if !bytes.Equal(freshContentKey, active.contentKey) {
 				// Content changed while mint was in flight: drop without
-				// installing and mint again at once (5-minute cooldown does
-				// not apply to a result that was never served).
+				// installing. docLastMintEnd was already recorded above, so
+				// the next document mint waits out the five-minute budget.
 				s.docBackoff = 0
 				s.docRetryAfter = time.Time{}
-				s.docMintDropped = true
 				return
 			}
-			if m.now().Sub(res.mintStart) >= docTokenWithdrawAge {
+			if mintEnd.Sub(active.start) >= docTokenWithdrawAge {
 				s.docBackoff = 0
 				s.docRetryAfter = time.Time{}
-				s.docMintDropped = true
 				return
 			}
 
-			envelopeBytes, envErr := custody.SealingKeyEnvelope(res.documentBytes, res.token)
+			envelopeBytes, envErr := custody.SealingKeyEnvelope(active.documentBytes, res.token)
 			if envErr != nil {
 				m.counts.addOpError("sealing_key_envelope")
 				s.docBackoff = nextBackoff(s.docBackoff)
-				s.docRetryAfter = m.now().Add(s.docBackoff)
+				s.docRetryAfter = mintEnd.Add(s.docBackoff)
 				return
 			}
 			if ctx.Err() != nil {
 				return
 			}
 			m.published.Store(&publishedAnswer{body: string(envelopeBytes)})
-			s.docIssuedAt = res.mintStart
-			s.docLastMintEnd = res.mintEnd
-			s.docLastContent = res.contentKey
+			s.docIssuedAt = active.start
+			s.docLastContent = active.contentKey
 			s.docBackoff = 0
 			s.docRetryAfter = time.Time{}
-			s.docMintDropped = false
 		}
 	}
 
@@ -216,10 +264,10 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if mintInFlight {
+		if inFlight != nil {
 			select {
-			case res := <-mintDoneCh:
-				handleMintResult(res)
+			case res := <-inFlight.resCh:
+				handleMintResult(inFlight, res)
 				if ctx.Err() != nil {
 					return
 				}
@@ -230,20 +278,20 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		now := m.now()
 
 		// Withdraw any published answer whose token is 55 minutes old or older,
-		// even while a mint is in flight.
+		// even while waiting out the five-minute budget or while a mint is in flight.
 		if m.published.Load() != nil && !s.docIssuedAt.IsZero() && now.Sub(s.docIssuedAt) >= docTokenWithdrawAge {
 			m.published.Store(nil)
 		}
 
-		// Evaluate current document so expiry of the last epoch clears the
-		// pointer immediately, even while a mint is in flight.
+		// Rebuild the document snapshot so expiry of the last epoch clears the
+		// pointer at once, even while waiting out the five-minute budget or
+		// while a mint is in flight.
 		documentBytes, docErr := custody.BuildDocument(m.keyringRef, m.lists)
 		if errors.Is(docErr, custody.ErrNothingToPublish) {
 			m.published.Store(nil)
 			s.docLastContent = nil
 			s.docBackoff = 0
 			s.docRetryAfter = time.Time{}
-			s.docMintDropped = false
 		}
 
 		var nextWake time.Time
@@ -256,10 +304,11 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			}
 		}
 
-		if !mintInFlight {
+		if inFlight == nil {
 			// Peer token goes first when both are due.
 			if !s.peerNextDue.IsZero() && !now.Before(s.peerNextDue) {
-				startMint(mintPeer, custody.AudiencePeer, m.identity.Binding(), nil, nil)
+				binding := m.identity.Binding()
+				startMint(mintPeer, custody.AudiencePeer, binding, nil, nil)
 				continue
 			}
 			addWake(s.peerNextDue)
@@ -283,14 +332,19 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 					break
 				}
 
-				neverMinted := s.docIssuedAt.IsZero()
-				refreshDue := !neverMinted && !now.Before(s.docIssuedAt.Add(docTokenRefreshInterval))
-				changed := !bytes.Equal(contentKey, s.docLastContent)
-				changeDue := changed && (s.docLastMintEnd.IsZero() || !now.Before(s.docLastMintEnd.Add(docChangeMinInterval)))
-				needMint := neverMinted || refreshDue || changeDue || s.docMintDropped
+				nothingPublished := m.published.Load() == nil || s.docIssuedAt.IsZero()
+				contentChanged := !bytes.Equal(contentKey, s.docLastContent)
+				refreshDue := !s.docIssuedAt.IsZero() && !now.Before(s.docIssuedAt.Add(docTokenRefreshInterval))
+				wantMint := nothingPublished || contentChanged || refreshDue
+
+				var minBudgetAt time.Time
+				if !s.docLastMintEnd.IsZero() {
+					minBudgetAt = s.docLastMintEnd.Add(docChangeMinInterval)
+				}
+				budgetReady := minBudgetAt.IsZero() || !now.Before(minBudgetAt)
 				backoffReady := s.docRetryAfter.IsZero() || !now.Before(s.docRetryAfter)
 
-				if needMint && backoffReady {
+				if wantMint && budgetReady && backoffReady {
 					binding, bindErr := custody.DocumentBinding(documentBytes)
 					if bindErr != nil {
 						m.counts.addOpError("document_binding")
@@ -305,15 +359,21 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 
 				s.docCheckDue = now.Add(docCheckInterval)
 				addWake(s.docCheckDue)
-				if needMint && !backoffReady {
-					addWake(s.docRetryAfter)
-				} else {
-					if !neverMinted && !refreshDue {
-						addWake(s.docIssuedAt.Add(docTokenRefreshInterval))
+				if wantMint {
+					var readyAt time.Time
+					if !budgetReady {
+						readyAt = minBudgetAt
 					}
-					if changed && !changeDue && !s.docLastMintEnd.IsZero() {
-						addWake(s.docLastMintEnd.Add(docChangeMinInterval))
+					if !backoffReady && (readyAt.IsZero() || s.docRetryAfter.After(readyAt)) {
+						readyAt = s.docRetryAfter
 					}
+					addWake(readyAt)
+				} else if !s.docIssuedAt.IsZero() {
+					refreshAt := s.docIssuedAt.Add(docTokenRefreshInterval)
+					if !minBudgetAt.IsZero() && minBudgetAt.After(refreshAt) {
+						refreshAt = minBudgetAt
+					}
+					addWake(refreshAt)
 				}
 			}
 		} else {
@@ -331,14 +391,14 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			continue
 		}
 		timer := time.NewTimer(delay)
-		if mintInFlight {
+		if inFlight != nil {
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return
-			case res := <-mintDoneCh:
+			case res := <-inFlight.resCh:
 				timer.Stop()
-				handleMintResult(res)
+				handleMintResult(inFlight, res)
 			case <-m.docWakeCh:
 				timer.Stop()
 			case <-timer.C:

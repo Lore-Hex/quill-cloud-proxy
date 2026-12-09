@@ -133,6 +133,10 @@ type Manager struct {
 	reqOutState  requestsOutState
 	reqInState   requestsInState
 	cleanupState cleanupLoopState
+
+	// testMintExitGate, when non-nil in package tests, holds the mint worker
+	// between sending its result and closing its done channel.
+	testMintExitGate chan struct{}
 }
 
 // New validates options and returns a new Manager without starting any
@@ -178,9 +182,12 @@ func New(options Options) (*Manager, error) {
 	}, nil
 }
 
-// SealingKey returns the current /sealing-key JSON envelope, or false when no
-// attested answer is ready. It is safe for the request path and performs one
-// atomic pointer load with no lock and no copy.
+// SealingKey returns the published /sealing-key JSON envelope, or false when
+// no attested answer is ready. Its document content was compared once against
+// the keyring and accepted list at the moment the result was installed; the
+// content may change afterwards and is then replaced within the launcher
+// budget. SealingKey is safe for the request path and performs one atomic
+// pointer load with no lock and no copy.
 func (m *Manager) SealingKey() (string, bool) {
 	p := m.published.Load()
 	if p == nil {
@@ -217,8 +224,11 @@ func (m *Manager) Keyring() *custody.Keyring {
 
 // Run initializes the instance identity, peer token, custody core and starts
 // all manager loops. It blocks until ctx ends and every goroutine it started
-// has returned. No panic may escape Run, and the published answer is always
-// cleared before Run returns.
+// has returned, including any active mint worker (Run returns only after the
+// worker's done channel has closed). When ctx ends, the published /sealing-key
+// answer is cleared; a Mint that ignores cancellation holds Run (and the
+// cleared, no longer refreshed answer) until Mint returns. No panic may escape
+// Run.
 func (m *Manager) Run(ctx context.Context) {
 	if !m.started.CompareAndSwap(false, true) {
 		return
@@ -296,7 +306,11 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		}
 	}()
 
-	now := custody.NonDecreasing(m.opts.Now)
+	clk := newSteadySafeClock(m.opts.Now, func() {
+		m.counts.addOpError("clock_panic")
+	})
+	now := clk.now
+	coreNow := clk.coreNow
 	randReader := &lockedReader{inner: m.opts.Rand}
 	wrappedTokens := newSerializedTokens(m.opts.Tokens)
 	wrappedLists := newSerializedLists(m.opts.Lists)
@@ -313,9 +327,11 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 
 	// 2. Mint the first peer token.
 	mintStart := now()
-	mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
-	peerToken, err := m.opts.Mint(mintCtx, custody.AudiencePeer, identity.Binding())
-	cancel()
+	peerToken, err := func() ([]byte, error) {
+		mintCtx, cancel := context.WithTimeout(ctx, mintAttemptTimeout)
+		defer cancel()
+		return m.opts.Mint(mintCtx, custody.AudiencePeer, identity.Binding())
+	}()
 	if ctx.Err() != nil {
 		return startCanceled
 	}
@@ -335,14 +351,14 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	}
 
 	// 4 & 5. Construct ListState, Keyring and Handoff with one non-decreasing clock.
-	lists, err := custody.NewListState(digest, wrappedLists, now)
+	lists, err := custody.NewListState(digest, wrappedLists, coreNow)
 	if err != nil {
 		m.logf("custody.error op=new_list_state")
 		return startRetry
 	}
 
 	keyring, err := custody.NewKeyring(custody.KeyringOptions{
-		Now:        now,
+		Now:        coreNow,
 		Rand:       randReader,
 		SelfDigest: digest,
 		SelfZone:   zone,
@@ -358,7 +374,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		Keyring:     keyring,
 		Lists:       lists,
 		Tokens:      wrappedTokens,
-		Now:         now,
+		Now:         coreNow,
 		Rand:        randReader,
 		RefreshList: m.refreshListOnDemand,
 	})
