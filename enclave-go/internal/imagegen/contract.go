@@ -182,6 +182,16 @@ func openAI25Spec(id string, shapes []nativeImageShape) ModelSpec {
 	return spec
 }
 
+// The initial 2.6 qualification is text-only at the exact paid 1024px setting.
+func openAI26Spec(id string) ModelSpec {
+	return ModelSpec{
+		ID: id, Provider: "openai", UpstreamID: strings.TrimPrefix(id, "openai/"),
+		Pricing: PricingOpenAITokens, NMin: 1, NMax: 1,
+		AspectRatios: []string{"1:1"}, NativeSizes: map[string]string{"1:1": "1024x1024"},
+		Qualities: []string{"low"}, Backgrounds: []string{"auto"}, OutputFormats: []string{"png"},
+	}
+}
+
 func xaiSpec(id string, qualities []string, prices map[string]int) ModelSpec {
 	return ModelSpec{
 		ID: id, Provider: "grok", UpstreamID: strings.TrimPrefix(id, "x-ai/"),
@@ -286,6 +296,8 @@ var modelSpecs = func() map[string]ModelSpec {
 		openAISpec("openai/gpt-image-2", gpt2Shapes, []string{"auto", "opaque"}),
 		openAI25Spec("openai/gpt-image-2.5-flare", gpt2Shapes),
 		openAI25Spec("openai/gpt-image-2.5-sunburst", gpt2Shapes),
+		openAI26Spec("openai/gpt-image-2.6-flare"),
+		openAI26Spec("openai/gpt-image-2.6-sunburst"),
 		xaiSpec("x-ai/grok-imagine-image-quality", nil, map[string]int{"1k": 50_000, "2k": 70_000}),
 		xaiSpec("x-ai/grok-imagine-image-2.0", []string{"low", "medium"}, map[string]int{
 			"low_1k": 40_000, "low_2k": 60_000, "medium_1k": 60_000, "medium_2k": 80_000,
