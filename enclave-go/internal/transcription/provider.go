@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"time"
 )
@@ -64,16 +65,21 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	fileField := "file"
+	if spec.basicBatch() && !req.batchOptionsAllowed() {
+		return nil, errors.New("unsupported transcription options")
+	}
 	if spec.Provider == "deepinfra" {
 		// The model is pinned in the native URL, not supplied as form data.
 		fileField = "audio"
 		if req.Format != "json" || req.Prompt != "" || req.Language != "" || req.Temperature != nil || req.Diarize || len(req.Keyterms) != 0 || len(req.Timestamps) != 0 {
 			return nil, errors.New("unsupported native transcription options")
 		}
+	} else if spec.Provider == "elevenlabs" {
+		_ = w.WriteField("model_id", spec.Upstream)
 	} else {
 		_ = w.WriteField("model", spec.Upstream)
 	}
-	if spec.Provider != "mistral" && spec.Provider != "deepinfra" {
+	if spec.Provider != "mistral" && spec.Provider != "deepinfra" && spec.Provider != "elevenlabs" {
 		_ = w.WriteField("response_format", req.Format)
 	}
 	if req.Language != "" {
@@ -98,7 +104,20 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	for _, term := range req.Keyterms {
 		_ = w.WriteField("context_bias", term)
 	}
-	file, err := w.CreateFormFile(fileField, "audio."+req.AudioFormat)
+	var file io.Writer
+	var err error
+	if spec.basicBatch() {
+		mimeType := map[string]string{"mp3": "audio/mpeg", "wav": "audio/wav"}[req.AudioFormat]
+		if mimeType == "" {
+			return nil, errors.New("unsupported transcription file type")
+		}
+		file, err = w.CreatePart(textproto.MIMEHeader{
+			"Content-Disposition": {`form-data; name="file"; filename="audio.` + req.AudioFormat + `"`},
+			"Content-Type":        {mimeType},
+		})
+	} else {
+		file, err = w.CreateFormFile(fileField, "audio."+req.AudioFormat)
+	}
 	if err != nil {
 		return nil, errors.New("transcription upload encoding failed")
 	}
@@ -108,7 +127,11 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	if err != nil {
 		return nil, errors.New("transcription endpoint configuration failed")
 	}
-	request.Header.Set("Authorization", "Bearer "+c.keys[spec.Provider])
+	if spec.Provider == "elevenlabs" {
+		request.Header.Set("xi-api-key", c.keys[spec.Provider])
+	} else {
+		request.Header.Set("Authorization", "Bearer "+c.keys[spec.Provider])
+	}
 	request.Header.Set("Content-Type", w.FormDataContentType())
 	response, err := bounded.Do(request)
 	if err != nil {

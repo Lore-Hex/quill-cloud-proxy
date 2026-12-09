@@ -138,6 +138,34 @@ func TestLiveAlibabaSquareImages(t *testing.T) {
 	}
 }
 
+func TestLiveQualifiedSquareImages(t *testing.T) {
+	if os.Getenv("TR_LIVE_PROVIDER_WAVE") != "1" {
+		t.Skip("paid provider tests require opt-in")
+	}
+	registry := NewRegistry(ProviderKeys{BytePlus: os.Getenv("BYTEPLUS_API_KEY"), Krea: os.Getenv("KREA_API_KEY"), Recraft: os.Getenv("RECRAFT_API_KEY")}, llm.NewProviderHTTPClient())
+	for model, edge := range map[string]int{
+		"krea/krea-2-large": 1024, "krea/krea-2-medium-turbo": 1024, "recraft/recraft-v4.1-flash-v2": 1024,
+		"bytedance-seed/seedream-4.5": 2048, "bytedance-seed/seedream-5-0-flash": 2048, "bytedance-seed/seedream-5-0-pro": 2048,
+	} {
+		t.Run(model, func(t *testing.T) {
+			req, err := Parse([]byte(`{"model":"` + model + `","prompt":"A blue circle centered on white."}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+			defer cancel()
+			result, err := registry.Generate(ctx, req, "", "")
+			if err != nil {
+				t.Fatalf("provider call failed: %T", err)
+			}
+			if len(result.Images) != 1 || result.Images[0].Width != edge || result.Images[0].Height != edge {
+				t.Fatal("image does not match quote")
+			}
+			t.Logf("validated 1 %s %dx%d", result.Images[0].MediaType, edge, edge)
+		})
+	}
+}
+
 func TestLiveOpenAI25ImageModels(t *testing.T) {
 	if os.Getenv("TR_LIVE_PROVIDER_WAVE") != "1" || os.Getenv("OPENAI_API_KEY") == "" {
 		t.Skip("requires explicit paid smoke opt-in and OpenAI key")
