@@ -164,30 +164,130 @@ func TestSeedCannotBeEncoded(t *testing.T) {
 func TestSeedCannotBeLogged(t *testing.T) {
 	secret := fixedSeedBytes()
 	seed := fixedSeed(t)
+	if _, ok := any(seed).(slog.LogValuer); ok {
+		t.Fatalf("Seed must not implement slog.LogValuer (custody must not import log/slog)")
+	}
 	type exported struct{ Seed Seed }
 	type unexported struct{ seed Seed }
 
-	var text, structured bytes.Buffer
-	for _, logger := range []*slog.Logger{
-		slog.New(slog.NewTextHandler(&text, nil)),
-		slog.New(slog.NewJSONHandler(&structured, nil)),
-	} {
-		logger.Info("seed", "seed", seed)
-		logger.Info("pointer", "seed", &seed)
-		logger.Info("any", slog.Any("seed", seed))
-		logger.Info("group", slog.Group("g", slog.Any("seed", seed)))
-		logger.Info("exported", "holder", exported{seed})
-		logger.Info("unexported", "holder", unexported{seed})
-		logger.Info("formatted", "text", fmt.Sprintf("%v", seed))
-		logger.With("seed", seed).Info("with")
+	textErr := `"!ERROR:` + errSeedEncoding.Error() + `"`
+	jsonValErr := `"!ERROR:json: error calling MarshalJSON for type custody.Seed: ` + errSeedEncoding.Error() + `"`
+	jsonPtrErr := `"!ERROR:json: error calling MarshalJSON for type *custody.Seed: ` + errSeedEncoding.Error() + `"`
+
+	cases := []struct {
+		name     string
+		log      func(*slog.Logger)
+		wantText string
+		wantJSON string
+	}{
+		{
+			name:     "bare value",
+			log:      func(l *slog.Logger) { l.Info("bare", "seed", seed) },
+			wantText: "seed=" + textErr,
+			wantJSON: `"seed":` + jsonValErr,
+		},
+		{
+			name:     "pointer",
+			log:      func(l *slog.Logger) { l.Info("pointer", "seed", &seed) },
+			wantText: "seed=" + textErr,
+			wantJSON: `"seed":` + jsonPtrErr,
+		},
+		{
+			name:     "slog.Any",
+			log:      func(l *slog.Logger) { l.Info("any", slog.Any("seed", seed)) },
+			wantText: "seed=" + textErr,
+			wantJSON: `"seed":` + jsonValErr,
+		},
+		{
+			name:     "group",
+			log:      func(l *slog.Logger) { l.Info("group", slog.Group("g", slog.Any("seed", seed))) },
+			wantText: "g.seed=" + textErr,
+			wantJSON: `"g":{"seed":` + jsonValErr + `}`,
+		},
+		{
+			name:     "group pointer",
+			log:      func(l *slog.Logger) { l.Info("group_ptr", slog.Group("g", slog.Any("seed", &seed))) },
+			wantText: "g.seed=" + textErr,
+			wantJSON: `"g":{"seed":` + jsonPtrErr + `}`,
+		},
+		{
+			name:     "with",
+			log:      func(l *slog.Logger) { l.With("seed", seed).Info("with") },
+			wantText: "seed=" + textErr,
+			wantJSON: `"seed":` + jsonValErr,
+		},
+		{
+			name:     "struct with exported field",
+			log:      func(l *slog.Logger) { l.Info("exported", "holder", exported{seed}) },
+			wantText: `holder={Seed:` + seedPlaceholder + `}`,
+			wantJSON: `"holder":` + jsonValErr,
+		},
+		{
+			name:     "pointer to struct with exported field",
+			log:      func(l *slog.Logger) { l.Info("exported_ptr", "holder", &exported{seed}) },
+			wantText: `holder=&{Seed:` + seedPlaceholder + `}`,
+			wantJSON: `"holder":` + jsonValErr,
+		},
+		{
+			name:     "struct with unexported field",
+			log:      func(l *slog.Logger) { l.Info("unexported", "holder", unexported{seed}) },
+			wantText: `holder={seed:{box:0x`,
+			wantJSON: `"holder":{}`,
+		},
+		{
+			name:     "pointer to struct with unexported field",
+			log:      func(l *slog.Logger) { l.Info("unexported_ptr", "holder", &unexported{seed}) },
+			wantText: `holder=&{seed:{box:0x`,
+			wantJSON: `"holder":{}`,
+		},
+		{
+			name:     "slice",
+			log:      func(l *slog.Logger) { l.Info("slice", "seeds", []Seed{seed}) },
+			wantText: `seeds=[` + seedPlaceholder + `]`,
+			wantJSON: `"seeds":` + jsonValErr,
+		},
+		{
+			name:     "slice of pointers",
+			log:      func(l *slog.Logger) { l.Info("slice_ptr", "seeds", []*Seed{&seed}) },
+			wantText: `seeds=[` + seedPlaceholder + `]`,
+			wantJSON: `"seeds":` + jsonPtrErr,
+		},
+		{
+			name:     "map",
+			log:      func(l *slog.Logger) { l.Info("map", "seeds", map[string]Seed{"k": seed}) },
+			wantText: `seeds=map[k:` + seedPlaceholder + `]`,
+			wantJSON: `"seeds":` + jsonValErr,
+		},
+		{
+			name:     "map of pointers",
+			log:      func(l *slog.Logger) { l.Info("map_ptr", "seeds", map[string]*Seed{"k": &seed}) },
+			wantText: `seeds=map[k:` + seedPlaceholder + `]`,
+			wantJSON: `"seeds":` + jsonPtrErr,
+		},
+		{
+			name:     "formatted",
+			log:      func(l *slog.Logger) { l.Info("formatted", "text", fmt.Sprintf("%v", seed)) },
+			wantText: `text=` + seedPlaceholder,
+			wantJSON: `"text":"` + seedPlaceholder + `"`,
+		},
 	}
-	assertNoLeak(t, "text log", text.String(), secret)
-	assertNoLeak(t, "JSON log", structured.String(), secret)
-	if !strings.Contains(text.String(), "seed="+seedPlaceholder) {
-		t.Fatalf("the text log must show the placeholder for a seed:\n%s", text.String())
-	}
-	if !strings.Contains(structured.String(), `"seed":"`+seedPlaceholder+`"`) {
-		t.Fatalf("the JSON log must show the placeholder for a seed:\n%s", structured.String())
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var text, structured bytes.Buffer
+			tc.log(slog.New(slog.NewTextHandler(&text, nil)))
+			tc.log(slog.New(slog.NewJSONHandler(&structured, nil)))
+
+			assertNoLeak(t, tc.name+" text log", text.String(), secret)
+			assertNoLeak(t, tc.name+" JSON log", structured.String(), secret)
+
+			if !strings.Contains(text.String(), tc.wantText) {
+				t.Errorf("text log = %q, want substring %q", text.String(), tc.wantText)
+			}
+			if !strings.Contains(structured.String(), tc.wantJSON) {
+				t.Errorf("JSON log = %q, want substring %q", structured.String(), tc.wantJSON)
+			}
+		})
 	}
 }
 

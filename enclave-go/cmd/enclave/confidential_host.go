@@ -15,9 +15,16 @@ func validateConfidentialHostRequest(method, path string, body []byte, gateway *
 }
 
 func validatePrivacyHostRequest(ctx context.Context, method, path string, body []byte, gateway *trustedrouter.Client) *trustedrouter.ControlPlaneError {
+	return validatePrivacyHostRequestWithCustodyMode(ctx, method, path, body, gateway, sealedCustodyMode)
+}
+
+func validatePrivacyHostRequestWithCustodyMode(ctx context.Context, method, path string, body []byte, gateway *trustedrouter.Client, custodyMode string) *trustedrouter.ControlPlaneError {
 	if method == "GET" {
 		switch path {
 		case "/health", "/attestation", "/receipt-attestation", "/receipt-key", "/v1/models", "/v1/key":
+			return nil
+		}
+		if path == "/sealing-key" && custodyMode == "dark" {
 			return nil
 		}
 		if strings.HasPrefix(path, "/v1/models/") {
