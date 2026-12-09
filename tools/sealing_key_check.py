@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import socket
 import ssl
@@ -71,6 +72,8 @@ MAX_JWKS_BYTES = 256 * 1024
 JWKS_CACHE_TTL_SECONDS = 3600
 JWKS_UNKNOWN_KID_REFETCH_INTERVAL_SECONDS = 60
 HTTP_TIMEOUT_SECONDS = 10
+MAX_RESOLVER_OUTPUT_BYTES = 64 * 1024
+MAX_RESOLVED_ADDRESSES = 16
 
 MAX_SAFE_INT = 1 << 53
 
@@ -148,6 +151,7 @@ class Claims:
     exp: int
     instance_id: str
     zone: str
+    nbf: int | None = None
 
 
 @dataclass(frozen=True)
@@ -285,6 +289,27 @@ def _read_clock(clock: Callable[[], int]) -> int:
     ):
         raise CheckError("invalid_clock", "clock must return a non-negative integer")
     return value
+
+
+class _NondecreasingClock:
+    """Per-call wall-clock wrapper whose readings never go back.
+
+    Keeps the highest reading seen in one verification call and returns
+    ``max(highest, new_reading)``. A caller that wants non-decreasing readings
+    across separate calls keeps that state itself.
+    """
+
+    def __init__(self, clock: Callable[[], int]) -> None:
+        if not callable(clock):
+            raise CheckError("invalid_clock", "clock must be callable")
+        self._clock = clock
+        self._highest: int | None = None
+
+    def __call__(self) -> int:
+        reading = _read_clock(self._clock)
+        if self._highest is None or reading > self._highest:
+            self._highest = reading
+        return self._highest
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -635,6 +660,8 @@ class _DeadlineRawIO(io.RawIOBase):
             return n
         n = self._raw.readinto(b)
         if n is None:
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("HTTP read timed out")
             return 0
         if time.monotonic() > self._deadline:
             raise TimeoutError("HTTP read timed out")
@@ -711,8 +738,170 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
+_RESOLVER_HELPER_CODE = (
+    "import json, socket, sys\n"
+    "host, port = sys.argv[1], int(sys.argv[2])\n"
+    "infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)\n"
+    "seen = []\n"
+    "for af, _st, _pr, _cn, sa in infos:\n"
+    "    if af in (socket.AF_INET, socket.AF_INET6):\n"
+    "        ip = sa[0]\n"
+    "        if ip not in seen:\n"
+    "            seen.append(ip)\n"
+    "            if len(seen) >= 16:\n"
+    "                break\n"
+    "sys.stdout.write(json.dumps(seen))\n"
+)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_resolved_ips(raw_ips: Any, *, host: str) -> list[str]:
+    if not isinstance(raw_ips, list):
+        raise OSError("DNS resolver output must be a list of IP addresses")
+    addresses: list[str] = []
+    seen: set[str] = set()
+    for item in raw_ips:
+        if not isinstance(item, str):
+            raise OSError("DNS resolver entry must be an IP string")
+        try:
+            parsed_ip = ipaddress.ip_address(item)
+        except ValueError as exc:
+            raise OSError("DNS resolver returned a non-IP address") from exc
+        canonical = str(parsed_ip)
+        if canonical not in seen:
+            seen.add(canonical)
+            if len(addresses) < MAX_RESOLVED_ADDRESSES:
+                addresses.append(canonical)
+    if not addresses:
+        raise OSError(f"DNS resolution returned no addresses for {host!r}")
+    return addresses
+
+
+def _stop_and_reap_process(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    proc.send_signal(9)
+                except OSError:
+                    pass
+            proc.wait()
+    else:
+        proc.wait()
+
+
+def _resolve_host_with_deadline(
+    host: str,
+    port: int,
+    deadline: float,
+    *,
+    _helper_code: str = _RESOLVER_HELPER_CODE,
+) -> list[str]:
+    """Resolve host:port in an isolated helper subprocess bounded by deadline.
+
+    Runs ``sys.executable -I`` on fixed lines of code with host and port passed
+    as argv arguments (never interpolated into code), reads at most 64 KiB of
+    JSON output, terminates and reaps the helper if the deadline expires, and
+    accepts only strings that parse as IP addresses (at most 16).
+    """
+    if not isinstance(host, str) or not host:
+        raise OSError("host must be a non-empty string")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise OSError("port must be an integer between 1 and 65535")
+    if deadline - time.monotonic() <= 0:
+        raise TimeoutError("DNS resolution timed out")
+
+    cmd = [sys.executable, "-I", "-c", _helper_code, host, str(port)]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("DNS resolution timed out")
+                events = sel.select(timeout=remaining)
+                if not events:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("DNS resolution timed out")
+                    continue
+                to_read = min(8192, MAX_RESOLVER_OUTPUT_BYTES + 1 - total)
+                try:
+                    chunk = os.read(fd, to_read)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("DNS resolution timed out")
+                    break
+                total += len(chunk)
+                if total > MAX_RESOLVER_OUTPUT_BYTES:
+                    raise OSError("DNS resolver output exceeded 64 KiB limit")
+                chunks.append(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("DNS resolution timed out")
+
+        returncode = proc.poll()
+        if returncode is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("DNS resolution timed out")
+            try:
+                returncode = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("DNS resolution timed out") from exc
+        if time.monotonic() > deadline:
+            raise TimeoutError("DNS resolution timed out")
+        if returncode != 0:
+            raise OSError(f"DNS resolution failed for {host!r}")
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        _stop_and_reap_process(proc)
+
+    raw_output = b"".join(chunks)
+    try:
+        text = raw_output.decode("utf-8")
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError, CheckError) as exc:
+        raise OSError("DNS resolver returned invalid JSON") from exc
+    return _validate_resolved_ips(parsed, host=host)
+
+
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection enforcing one monotonic deadline across DNS, connect, TLS, send, and reads."""
+    """HTTPSConnection enforcing one monotonic deadline across a request.
+
+    Covers hostname lookup (in a bounded helper subprocess for non-IP hosts;
+    IP literals use AI_NUMERICHOST directly and run no helper), TCP connect
+    attempts, TLS handshake, request writes, and response reads. OS process
+    scheduling delays, in-process parsing, and subprocess teardown cannot be
+    interrupted mid-instruction; any step that finishes after the deadline is
+    refused with TimeoutError before a result is returned.
+    """
 
     def __init__(
         self,
@@ -722,6 +911,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
         timeout: float = HTTP_TIMEOUT_SECONDS,
         deadline: float | None = None,
         context: ssl.SSLContext | None = None,
+        resolver: Callable[[str, int, float], list[str]] | None = None,
     ) -> None:
         super().__init__(
             host,
@@ -732,6 +922,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
         self._deadline = (
             deadline if deadline is not None else time.monotonic() + timeout
         )
+        self._resolver = resolver
 
     def _remaining(self) -> float:
         remaining = self._deadline - time.monotonic()
@@ -743,7 +934,34 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
         self, host: str, port: int, *, flags: int = 0
     ) -> socket.socket:
         self._remaining()
-        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM, flags=flags)
+        if (flags & socket.AI_NUMERICHOST) or _is_ip_literal(host):
+            infos = socket.getaddrinfo(
+                host,
+                port,
+                0,
+                socket.SOCK_STREAM,
+                flags=flags | socket.AI_NUMERICHOST,
+            )
+        else:
+            resolve_fn = (
+                self._resolver
+                if self._resolver is not None
+                else _resolve_host_with_deadline
+            )
+            raw_ips = resolve_fn(host, port, self._deadline)
+            self._remaining()
+            ips = _validate_resolved_ips(raw_ips, host=host)
+            infos = []
+            for ip in ips:
+                infos.extend(
+                    socket.getaddrinfo(
+                        ip,
+                        port,
+                        0,
+                        socket.SOCK_STREAM,
+                        flags=socket.AI_NUMERICHOST,
+                    )
+                )
         self._remaining()
         if not infos:
             raise OSError("getaddrinfo returned no addresses")
@@ -800,6 +1018,8 @@ def _read_bounded_response(
             raise TimeoutError("HTTP read timed out")
         to_read = min(65536, max_bytes + 1 - total)
         chunk = resp.read(to_read)
+        if time.monotonic() > deadline:
+            raise TimeoutError("HTTP read timed out")
         if not chunk:
             break
         total += len(chunk)
@@ -815,7 +1035,17 @@ def _https_get_no_redirects(
     max_bytes: int,
     timeout: float = HTTP_TIMEOUT_SECONDS,
     deadline: float | None = None,
+    resolver: Callable[[str, int, float], list[str]] | None = None,
 ) -> FetchResponse:
+    """HTTPS GET to a googleapis.com URL without following redirects.
+
+    Enforces one monotonic deadline across helper-process name lookup (when host
+    is a name), TCP connect, TLS handshake, request write, response head parsing
+    (including non-200 and 3xx statuses), and all bounded body reads including
+    EOF. Any step that finishes after the deadline raises TimeoutError rather
+    than returning. Does not claim to pre-empt CPU work or OS scheduling pauses
+    mid-call, only to detect and refuse late completion.
+    """
     host, port, path = _validate_googleapis_url(url)
     effective_deadline = (
         deadline if deadline is not None else time.monotonic() + timeout
@@ -824,7 +1054,11 @@ def _https_get_no_redirects(
     if remaining <= 0:
         raise TimeoutError("HTTP request timed out")
     conn = _DeadlineHTTPSConnection(
-        host, port=port, timeout=remaining, deadline=effective_deadline
+        host,
+        port=port,
+        timeout=remaining,
+        deadline=effective_deadline,
+        resolver=resolver,
     )
     resp: http.client.HTTPResponse | None = None
     try:
@@ -844,6 +1078,8 @@ def _https_get_no_redirects(
         if conn.sock is not None and not isinstance(conn.sock, _DeadlineSocket):
             conn.sock = _DeadlineSocket(conn.sock, effective_deadline)
         resp = conn.getresponse()
+        if time.monotonic() > effective_deadline:
+            raise TimeoutError("HTTP response timed out")
         if 300 <= resp.status < 400:
             raise CheckError("redirect_refused", f"redirect HTTP {resp.status} refused")
         if resp.status != 200:
@@ -867,7 +1103,11 @@ class GoogleKeys:
     Enforces:
     - both OpenID configuration and jwks_uri are https on googleapis.com
     - redirects refused
-    - bounded response sizes and single monotonic HTTP deadlines
+    - bounded response sizes and one shared monotonic deadline across both
+      fetches, covering helper-process name lookup, TCP connect, TLS handshake,
+      request send, response head, and all body reads including EOF (late
+      completions are refused with TimeoutError; CPU/scheduling pauses cannot be
+      pre-empted mid-call)
     - 1-hour cache lifetime (measured on the monotonic clock)
     - at most one discovery attempt per minute, including after failed attempts
     - RSA keys under 2048 bits refused
@@ -880,6 +1120,7 @@ class GoogleKeys:
         timeout: float = HTTP_TIMEOUT_SECONDS,
         fetcher: Callable[[str, int], FetchResponse] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        resolver: Callable[[str, int, float], list[str]] | None = None,
     ) -> None:
         self.issuer = issuer
         self.config_url = issuer.rstrip("/") + "/.well-known/openid-configuration"
@@ -887,6 +1128,7 @@ class GoogleKeys:
         self._timeout = timeout
         self._fetcher = fetcher
         self._monotonic = monotonic
+        self._resolver = resolver
         self._keys: dict[str, RSAPublicKey] = {}
         self._weak_kids: set[str] = set()
         self._fetched_at: float | None = None
@@ -915,6 +1157,7 @@ class GoogleKeys:
                 max_bytes=max_bytes,
                 timeout=self._timeout,
                 deadline=deadline,
+                resolver=self._resolver,
             ).body
         except (OSError, http.client.HTTPException, TimeoutError) as exc:
             raise CheckError("key_fetch_failed", str(exc)) from exc
@@ -1045,6 +1288,19 @@ class GoogleKeys:
 # ---------------------------------------------------------------------------
 
 
+def _check_token_times(
+    *, exp: int, iat: int, nbf: int | None, now: int
+) -> None:
+    if exp <= now:
+        raise CheckError("token_expired", "token exp is not in the future")
+    if iat > now + MAX_TOKEN_FUTURE_SKEW_SECONDS:
+        raise CheckError("token_from_future", "token iat is more than 60s ahead")
+    if now - iat > MAX_TOKEN_AGE_SECONDS:
+        raise CheckError("token_too_old", "token iat is older than 2 hours")
+    if nbf is not None and nbf > now + MAX_TOKEN_FUTURE_SKEW_SECONDS:
+        raise CheckError("token_not_yet_valid", "token nbf is more than 60s ahead")
+
+
 def verify_token(
     token: str,
     *,
@@ -1055,11 +1311,17 @@ def verify_token(
 ) -> Claims:
     """Verify a Confidential Space RS256 attestation JWT.
 
-    Checks the signature first, then reads the clock once after key lookup
-    and validates every claim at its exact documented location in the token.
+    Checks the signature first, then reads the clock after key lookup and
+    validates every claim at its exact documented location in the token.
+
+    Within one call, clock readings never go back: the verifier retains the
+    highest reading seen so far and uses ``max(highest, new_reading)``. A caller
+    that wants non-decreasing readings across separate calls must keep that
+    state itself.
     """
-    if not callable(clock):
-        raise CheckError("invalid_clock", "clock must be callable")
+    mono_clock = (
+        clock if isinstance(clock, _NondecreasingClock) else _NondecreasingClock(clock)
+    )
     if not isinstance(token, str) or not token:
         raise CheckError("invalid_token", "token must be a non-empty string")
     try:
@@ -1093,7 +1355,7 @@ def verify_token(
 
     # 2. Signature check FIRST, before decoding or reading any payload claims.
     sig_bytes = _decode_b64url(sig_b64, reason="invalid_signature")
-    key = keys.get_key(kid, now=_read_clock(clock))
+    key = keys.get_key(kid, now=mono_clock())
     if key is None:
         raise CheckError("unknown_kid", f"unknown signing key id {kid!r}")
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
@@ -1101,8 +1363,8 @@ def verify_token(
         raise CheckError("invalid_signature", "RS256 signature verification failed")
 
     # Sample the clock after key lookup returned and judge every time claim
-    # against this single reading.
-    now = _read_clock(clock)
+    # against this single non-decreasing reading.
+    now = mono_clock()
 
     # 3. Payload parsing and claim validation at documented places only.
     payload_bytes = _decode_b64url(payload_b64, reason="invalid_token_payload")
@@ -1130,21 +1392,13 @@ def verify_token(
         raise CheckError("invalid_audience", "token audience does not match")
 
     exp = _require_safe_int(payload.get("exp"), field="exp", reason="invalid_token_time")
-    if exp <= now:
-        raise CheckError("token_expired", "token exp is not in the future")
-
     iat = _require_safe_int(payload.get("iat"), field="iat", reason="invalid_token_time")
-    if iat > now + MAX_TOKEN_FUTURE_SKEW_SECONDS:
-        raise CheckError("token_from_future", "token iat is more than 60s ahead")
-    if now - iat > MAX_TOKEN_AGE_SECONDS:
-        raise CheckError("token_too_old", "token iat is older than 2 hours")
-
+    nbf: int | None = None
     if "nbf" in payload:
         nbf = _require_safe_int(
             payload["nbf"], field="nbf", reason="invalid_token_time"
         )
-        if nbf > now + MAX_TOKEN_FUTURE_SKEW_SECONDS:
-            raise CheckError("token_not_yet_valid", "token nbf is more than 60s ahead")
+    _check_token_times(exp=exp, iat=iat, nbf=nbf, now=now)
 
     raw_nonce = payload.get("eat_nonce")
     if isinstance(raw_nonce, str):
@@ -1249,6 +1503,7 @@ def verify_token(
         exp=exp,
         instance_id=instance_id,
         zone=zone,
+        nbf=nbf,
     )
 
 
@@ -1458,9 +1713,20 @@ def check_envelope(
     clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
 ) -> Result:
-    """Run client checks 1 through 5 on a GET /sealing-key envelope, in order."""
-    if not callable(clock):
-        raise CheckError("invalid_clock", "clock must be callable")
+    """Run client checks 1 through 5 on a GET /sealing-key envelope, in order.
+
+    Within one call, clock readings never go back: the verifier retains the
+    highest reading seen so far and uses ``max(highest, new_reading)``. A caller
+    that wants non-decreasing readings across separate calls must keep that
+    state itself.
+
+    Takes its last clock reading after everything that can wait (key discovery
+    and signature verification) and judges all time rules against that one
+    reading: token ``exp``, ``iat`` (at most 60s ahead and at most 2 hours old),
+    and ``nbf``, custody list expiry and issue time, and each epoch's seal
+    window.
+    """
+    mono_clock = _NondecreasingClock(clock)
     # Parse envelope strictly (reject unknown fields, duplicate keys, size > 1 MiB).
     env_obj = _loads_strict_object(
         envelope,
@@ -1500,7 +1766,7 @@ def check_envelope(
         att_token,
         audience=SEALING_KEY_AUDIENCE,
         keys=keys,
-        clock=clock,
+        clock=mono_clock,
         policy=policy,
     )
 
@@ -1512,9 +1778,12 @@ def check_envelope(
             "token nonce does not match document binding",
         )
 
-    # Read the clock once after token verification for custody list rules and
-    # per-epoch seal windows.
-    now = _read_clock(clock)
+    # Final clock reading after everything that can wait; judge all time rules
+    # (token times, custody list times, and epoch seal windows) against it.
+    now = mono_clock()
+    _check_token_times(
+        exp=claims.exp, iat=claims.iat, nbf=claims.nbf, now=now
+    )
 
     # Check 3: custody list is valid, unexpired, within 300s skew of now and
     # log integrated time, and at least as new as the document's list (with
@@ -1741,7 +2010,16 @@ class _PinnedHTTPSConnection(_DeadlineHTTPSConnection):
 def fetch_sealing_key(
     ip: str, host: str, *, timeout: float = HTTP_TIMEOUT_SECONDS
 ) -> FetchResponse:
-    """GET /sealing-key from ip:443 with TLS SNI and HTTP Host set to host."""
+    """GET /sealing-key from ip:443 with TLS SNI and HTTP Host set to host.
+
+    Connects directly to the validated numeric IP (no DNS helper runs) and
+    enforces one monotonic deadline across TCP connect, TLS handshake, request
+    write, response head parsing (including non-200 and 3xx statuses), and all
+    bounded body reads including EOF. Any step that finishes after the deadline
+    raises TimeoutError rather than returning. Does not claim to pre-empt CPU
+    work or OS scheduling pauses mid-call, only to detect and refuse late
+    completion.
+    """
     try:
         ipaddress.ip_address(ip)
     except ValueError as exc:
@@ -1774,6 +2052,8 @@ def fetch_sealing_key(
         if conn.sock is not None and not isinstance(conn.sock, _DeadlineSocket):
             conn.sock = _DeadlineSocket(conn.sock, deadline)
         resp = conn.getresponse()
+        if time.monotonic() > deadline:
+            raise TimeoutError("HTTP response timed out")
         if 300 <= resp.status < 400:
             return FetchResponse(status=resp.status, body=b"")
         if resp.status != 200:

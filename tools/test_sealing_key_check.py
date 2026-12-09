@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import math
 import os
@@ -18,7 +19,9 @@ import random
 import socket
 import ssl
 import stat
+import subprocess
 import tempfile
+import time
 import types
 import unittest
 from typing import Any, Callable
@@ -1371,6 +1374,84 @@ class TokenVerificationTests(unittest.TestCase):
         self.assertEqual(ctx.exception.reason, "token_expired")
         self.assertEqual(slow_keys.seen_now, [NOW])
 
+    def test_clock_step_back_inside_verify_token_cannot_revive_expired_token(
+        self,
+    ) -> None:
+        token = _sign_jwt(_make_claims_payload(exp=NOW + 1))
+
+        # Control: unchanged clock at NOW accepts the token.
+        control_readings = iter([NOW, NOW])
+        claims = skc.verify_token(
+            token,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=lambda: next(control_readings),
+        )
+        self.assertEqual(claims.exp, NOW + 1)
+        self.assertIsNone(claims.nbf)
+
+        # Clock steps back from NOW + 2 to NOW: highest reading stays NOW + 2.
+        back_readings = iter([NOW + 2, NOW])
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token,
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                clock=lambda: next(back_readings),
+            )
+        self.assertEqual(ctx.exception.reason, "token_expired")
+
+        # Clock step-back also cannot revive a token that crossed the 2-hour age limit.
+        old_token = _sign_jwt(_make_claims_payload(iat=NOW - 7200))
+        back_age_readings = iter([NOW + 1, NOW])
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                old_token,
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                clock=lambda: next(back_age_readings),
+            )
+        self.assertEqual(ctx.exception.reason, "token_too_old")
+
+    def test_token_nbf_claim_recorded_and_enforced(self) -> None:
+        token_no_nbf = _sign_jwt(_make_claims_payload())
+        claims_no_nbf = skc.verify_token(
+            token_no_nbf,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+        self.assertIsNone(claims_no_nbf.nbf)
+
+        token_ok_nbf = _sign_jwt(_make_claims_payload(nbf=NOW + 60))
+        claims_ok_nbf = skc.verify_token(
+            token_ok_nbf,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+        self.assertEqual(claims_ok_nbf.nbf, NOW + 60)
+
+        token_future_nbf = _sign_jwt(_make_claims_payload(nbf=NOW + 61))
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.verify_token(
+                token_future_nbf,
+                audience=skc.SEALING_KEY_AUDIENCE,
+                keys=self.keys,
+                clock=FIXED_CLOCK,
+            )
+        self.assertEqual(ctx.exception.reason, "token_not_yet_valid")
+
+        # Advancing into the 60s nbf window during key lookup succeeds.
+        advancing = iter([NOW, NOW + 1])
+        claims_later = skc.verify_token(
+            token_future_nbf,
+            audience=skc.SEALING_KEY_AUDIENCE,
+            keys=self.keys,
+            clock=lambda: next(advancing),
+        )
+        self.assertEqual(claims_later.nbf, NOW + 61)
+
 
 # ---------------------------------------------------------------------------
 # Tests: GoogleKeys (OpenID config + JWKS discovery and caching)
@@ -2310,6 +2391,282 @@ class EnvelopeCheckTests(unittest.TestCase):
         )
         self.assertEqual(res_expired_seal.epoch_sealable, {EPOCH_1: False})
 
+    def test_token_expired_at_final_clock_is_refused(self) -> None:
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        tok = _sign_jwt(
+            _make_claims_payload(
+                nonce_hex=skc.document_binding(doc).hex(),
+                exp=NOW + 1,
+            )
+        )
+        env = _make_envelope_bytes(document_bytes=doc, token=tok)
+
+        # Control: unchanged clock accepts the envelope.
+        ok_readings = iter([NOW, NOW, NOW])
+        res = skc.check_envelope(
+            env,
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=lambda: next(ok_readings),
+        )
+        self.assertEqual(res.claims.exp, NOW + 1)
+
+        # Token expires between token check and final envelope clock reading.
+        for final_now in (NOW + 1, NOW + 2):
+            late_readings = iter([NOW, NOW, final_now])
+            with self.subTest(final_now=final_now):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.check_envelope(
+                        env,
+                        custody_list=self.custody_list,
+                        custody_list_integrated_time=self.integrated_time,
+                        keys=self.keys,
+                        clock=lambda: next(late_readings),
+                    )
+                self.assertEqual(ctx.exception.reason, "token_expired")
+
+    def test_token_too_old_at_final_clock_is_refused(self) -> None:
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        tok = _sign_jwt(
+            _make_claims_payload(
+                nonce_hex=skc.document_binding(doc).hex(),
+                iat=NOW - skc.MAX_TOKEN_AGE_SECONDS,
+            )
+        )
+        env = _make_envelope_bytes(document_bytes=doc, token=tok)
+
+        # Control: unchanged clock at exact 2-hour age passes.
+        ok_readings = iter([NOW, NOW, NOW])
+        res = skc.check_envelope(
+            env,
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=lambda: next(ok_readings),
+        )
+        self.assertEqual(res.claims.iat, NOW - skc.MAX_TOKEN_AGE_SECONDS)
+
+        # Clock advances 1 second between token check and final reading -> too old.
+        late_readings = iter([NOW, NOW, NOW + 1])
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env,
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                clock=lambda: next(late_readings),
+            )
+        self.assertEqual(ctx.exception.reason, "token_too_old")
+
+    def test_envelope_token_nbf_boundary_and_recheck(self) -> None:
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        binding_hex = skc.document_binding(doc).hex()
+
+        # Without nbf: accepted and claims.nbf is None.
+        env_no_nbf = _make_envelope_bytes(document_bytes=doc)
+        res_none = skc.check_envelope(
+            env_no_nbf,
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+        self.assertIsNone(res_none.claims.nbf)
+
+        # nbf at exact +60s boundary: accepted and preserved on Claims.
+        tok_ok = _sign_jwt(_make_claims_payload(nonce_hex=binding_hex, nbf=NOW + 60))
+        env_ok = _make_envelope_bytes(document_bytes=doc, token=tok_ok)
+        res_ok = skc.check_envelope(
+            env_ok,
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=FIXED_CLOCK,
+        )
+        self.assertEqual(res_ok.claims.nbf, NOW + 60)
+
+        # nbf at +61s: refused at NOW, accepted once clock advances to NOW + 1.
+        tok_future = _sign_jwt(
+            _make_claims_payload(nonce_hex=binding_hex, nbf=NOW + 61)
+        )
+        env_future = _make_envelope_bytes(document_bytes=doc, token=tok_future)
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env_future,
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                clock=FIXED_CLOCK,
+            )
+        self.assertEqual(ctx.exception.reason, "token_not_yet_valid")
+
+        advancing = iter([NOW, NOW + 1, NOW + 1])
+        res_adv = skc.check_envelope(
+            env_future,
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=lambda: next(advancing),
+        )
+        self.assertEqual(res_adv.claims.nbf, NOW + 61)
+
+        # Confirm check_envelope itself rechecks Claims.nbf at the final reading.
+        stub_claims = skc.Claims(
+            image_digest=DIGEST_A,
+            nonce=skc.document_binding(doc),
+            iat=NOW - 10,
+            exp=NOW + 600,
+            instance_id="1001",
+            zone="us-central1-a",
+            nbf=NOW + 61,
+        )
+        with patch.object(skc, "verify_token", return_value=stub_claims):
+            with self.assertRaises(skc.CheckError) as ctx:
+                skc.check_envelope(
+                    env_no_nbf,
+                    custody_list=self.custody_list,
+                    custody_list_integrated_time=self.integrated_time,
+                    keys=self.keys,
+                    clock=FIXED_CLOCK,
+                )
+        self.assertEqual(ctx.exception.reason, "token_not_yet_valid")
+
+    def test_clock_step_back_inside_check_envelope_cannot_revive_list_token_or_seal_window(
+        self,
+    ) -> None:
+        expiring_list = _make_custody_list_bytes(
+            issued_at=NOW - 600,
+            expires_at=NOW + 1,
+        )
+        doc_expiring = _make_document_bytes(
+            custody_list_bytes=expiring_list,
+            epochs=[
+                _make_epoch_dict(
+                    epoch_id=EPOCH_1,
+                    created_at=NOW - 3600,
+                    seal_not_after=NOW + 1,
+                    open_not_after=NOW + 30 * 86400,
+                    preferred=True,
+                )
+            ],
+        )
+        tok_long = _sign_jwt(
+            _make_claims_payload(
+                nonce_hex=skc.document_binding(doc_expiring).hex(),
+                exp=NOW + 60,
+            )
+        )
+        env_expiring_list = _make_envelope_bytes(
+            document_bytes=doc_expiring, token=tok_long
+        )
+
+        # Control: unchanged clock accepts list and seal window.
+        ok_readings = iter([NOW, NOW, NOW])
+        res_ok = skc.check_envelope(
+            env_expiring_list,
+            custody_list=expiring_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=lambda: next(ok_readings),
+        )
+        self.assertEqual(res_ok.epoch_sealable, {EPOCH_1: True})
+
+        # Step back from NOW + 2 to NOW cannot revive the expired custody list.
+        back_list = iter([NOW + 2, NOW + 2, NOW])
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env_expiring_list,
+                custody_list=expiring_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                clock=lambda: next(back_list),
+            )
+        self.assertEqual(ctx.exception.reason, "custody_list_expired")
+
+        # Step back from NOW + 2 to NOW cannot revive an expired token.
+        doc_unexpired = _make_document_bytes(
+            custody_list_bytes=self.custody_list,
+            epochs=[
+                _make_epoch_dict(
+                    epoch_id=EPOCH_1,
+                    created_at=NOW - 3600,
+                    seal_not_after=NOW + 1,
+                    open_not_after=NOW + 30 * 86400,
+                    preferred=True,
+                )
+            ],
+        )
+        tok_expiring = _sign_jwt(
+            _make_claims_payload(
+                nonce_hex=skc.document_binding(doc_unexpired).hex(),
+                exp=NOW + 1,
+            )
+        )
+        env_expiring_tok = _make_envelope_bytes(
+            document_bytes=doc_unexpired, token=tok_expiring
+        )
+        back_tok = iter([NOW + 2, NOW, NOW])
+        with self.assertRaises(skc.CheckError) as ctx:
+            skc.check_envelope(
+                env_expiring_tok,
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys,
+                clock=lambda: next(back_tok),
+            )
+        self.assertEqual(ctx.exception.reason, "token_expired")
+
+        # Step back from NOW + 2 to NOW cannot revive an expired epoch seal window.
+        tok_long_seal = _sign_jwt(
+            _make_claims_payload(
+                nonce_hex=skc.document_binding(doc_unexpired).hex(),
+                exp=NOW + 60,
+            )
+        )
+        env_expiring_seal = _make_envelope_bytes(
+            document_bytes=doc_unexpired, token=tok_long_seal
+        )
+        back_seal = iter([NOW + 2, NOW + 2, NOW])
+        res_seal = skc.check_envelope(
+            env_expiring_seal,
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys,
+            clock=lambda: next(back_seal),
+        )
+        self.assertEqual(res_seal.epoch_sealable, {EPOCH_1: False})
+
+    def test_clock_exceptions_and_invalid_readings_refused_without_acceptance(
+        self,
+    ) -> None:
+        doc = _make_document_bytes(custody_list_bytes=self.custody_list)
+        env = _make_envelope_bytes(document_bytes=doc)
+        for index in range(3):
+            calls = [0]
+
+            def bad_clock(target: int = index) -> int:
+                calls[0] += 1
+                if calls[0] == target + 1:
+                    raise RuntimeError("clock failed")
+                return NOW
+
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(RuntimeError, "clock failed"):
+                    skc.check_envelope(
+                        env,
+                        custody_list=self.custody_list,
+                        custody_list_integrated_time=self.integrated_time,
+                        keys=self.keys,
+                        clock=bad_clock,
+                    )
+
+        for value in (True, False, -1, 1.5, None, skc.MAX_SAFE_INT + 1):
+            with self.subTest(value=value):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc._read_clock(lambda v=value: v)
+                self.assertEqual(ctx.exception.reason, "invalid_clock")
+
 
 # ---------------------------------------------------------------------------
 # Tests: Sigstore bundle verification helper
@@ -2925,13 +3282,12 @@ class HTTPDeadlineTests(unittest.TestCase):
         # 3. Slow DNS lookup consuming the entire deadline fails before connect.
         c3 = [0.0]
 
-        def slow_getaddrinfo(*args: Any, **kwargs: Any) -> list[Any]:
-            del args, kwargs
+        def slow_resolver(host: str, port: int, deadline: float) -> list[str]:
+            del host, port, deadline
             c3[0] += 1.5
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.9", 443))]
+            return ["203.0.113.9"]
 
         with (
-            patch.object(skc.socket, "getaddrinfo", side_effect=slow_getaddrinfo),
             patch.object(
                 skc.socket,
                 "socket",
@@ -2940,7 +3296,517 @@ class HTTPDeadlineTests(unittest.TestCase):
             patch.object(skc.time, "monotonic", side_effect=lambda: c3[0]),
         ):
             with self.assertRaises(TimeoutError):
+                skc._https_get_no_redirects(
+                    url, max_bytes=1024, timeout=1.0, resolver=slow_resolver
+                )
+
+    def test_resolver_helper_resolves_localhost_real_process(self) -> None:
+        deadline = time.monotonic() + 5.0
+        addresses = skc._resolve_host_with_deadline("localhost", 443, deadline)
+        self.assertTrue(addresses)
+        self.assertLessEqual(len(addresses), skc.MAX_RESOLVED_ADDRESSES)
+        for addr in addresses:
+            ipaddress.ip_address(addr)
+        self.assertTrue(
+            "127.0.0.1" in addresses or "::1" in addresses,
+            f"expected loopback address for localhost, got {addresses!r}",
+        )
+
+    def test_resolver_helper_stops_and_reaps_sleeping_process_at_deadline(
+        self,
+    ) -> None:
+        sleeping_code = (
+            "import json, sys, time\n"
+            "time.sleep(0.8)\n"
+            'sys.stdout.write(json.dumps(["127.0.0.1"]))\n'
+        )
+        captured: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def tracking_popen(*args: Any, **kwargs: Any) -> Any:
+            proc = real_popen(*args, **kwargs)
+            captured.append(proc)
+            return proc
+
+        start = time.monotonic()
+        with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
+            with self.assertRaises(TimeoutError):
+                skc._resolve_host_with_deadline(
+                    "example.test",
+                    443,
+                    start + 0.2,
+                    _helper_code=sleeping_code,
+                )
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 0.6)
+        self.assertEqual(len(captured), 1)
+        self.assertIsNotNone(captured[0].poll())
+
+    def test_resolver_helper_bounds_output_validates_ips_and_caps_count(self) -> None:
+        # Output exceeding 64 KiB is refused and the helper process is reaped.
+        big_code = (
+            "import sys\n"
+            'sys.stdout.write("[" + ",".join(\'"127.0.0.1"\' for _ in range(7000)) + "]")\n'
+        )
+        captured: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def tracking_popen(*args: Any, **kwargs: Any) -> Any:
+            proc = real_popen(*args, **kwargs)
+            captured.append(proc)
+            return proc
+
+        with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
+            with self.assertRaises(OSError):
+                skc._resolve_host_with_deadline(
+                    "example.test",
+                    443,
+                    time.monotonic() + 5.0,
+                    _helper_code=big_code,
+                )
+        self.assertEqual(len(captured), 1)
+        self.assertIsNotNone(captured[0].poll())
+
+        # Non-IP entry in JSON output is refused.
+        bad_ip_code = (
+            "import json, sys\n"
+            'sys.stdout.write(json.dumps(["127.0.0.1", "not-an-ip"]))\n'
+        )
+        with self.assertRaises(OSError):
+            skc._resolve_host_with_deadline(
+                "example.test",
+                443,
+                time.monotonic() + 5.0,
+                _helper_code=bad_ip_code,
+            )
+
+        # More than 16 valid IP entries are capped at 16.
+        many_ips_code = (
+            "import json, sys\n"
+            'sys.stdout.write(json.dumps([f"203.0.113.{i}" for i in range(1, 21)]))\n'
+        )
+        got = skc._resolve_host_with_deadline(
+            "example.test",
+            443,
+            time.monotonic() + 5.0,
+            _helper_code=many_ips_code,
+        )
+        self.assertEqual(len(got), skc.MAX_RESOLVED_ADDRESSES)
+        self.assertEqual(got[0], "203.0.113.1")
+        self.assertEqual(got[-1], "203.0.113.16")
+
+    def test_pinned_fetch_does_not_run_resolver_helper(self) -> None:
+        clock_box = [0.0]
+        events: list[tuple[str, Any]] = []
+
+        class FakeSock:
+            closed = False
+
+            def settimeout(self, value: float | None) -> None:
+                events.append(("timeout", value))
+
+            def connect(self, addr: Any) -> None:
+                events.append(("connect", addr))
+                clock_box[0] += 0.2
+
+            def close(self) -> None:
+                self.closed = True
+
+        raw = FakeSock()
+        tls = FakeSock()
+        context = ssl.create_default_context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+        def fake_wrap(sock: Any, **kwargs: Any) -> Any:
+            events.append(("tls", kwargs["server_hostname"]))
+            self.assertIs(sock, raw)
+            clock_box[0] += 0.2
+            return tls
+
+        with (
+            patch.object(
+                skc,
+                "_resolve_host_with_deadline",
+                side_effect=AssertionError("helper must not run for numeric IP"),
+            ),
+            patch.object(skc.time, "monotonic", side_effect=lambda: clock_box[0]),
+            patch.object(
+                skc.socket,
+                "getaddrinfo",
+                return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.1", 443))
+                ],
+            ) as dns_mock,
+            patch.object(skc.socket, "socket", return_value=raw),
+            patch.object(skc.ssl, "create_default_context", return_value=context),
+            patch.object(context, "wrap_socket", side_effect=fake_wrap),
+        ):
+            conn = skc._PinnedHTTPSConnection("203.0.113.1", "example.test", timeout=1.0)
+            conn.connect()
+            conn.close()
+
+        self.assertEqual(dns_mock.call_args.args[:2], ("203.0.113.1", 443))
+        self.assertEqual(dns_mock.call_args.kwargs["flags"], socket.AI_NUMERICHOST)
+        self.assertIn(("connect", ("203.0.113.1", 443)), events)
+        self.assertIn(("tls", "example.test"), events)
+        self.assertTrue(tls.closed)
+
+    def test_deadline_connection_uses_resolver_function_and_connect_tls_send_budget(
+        self,
+    ) -> None:
+        # Control: resolver returns an IP, connect + TLS use original hostname for SNI.
+        clock_ok = [0.0]
+        seen_sni: list[str] = []
+
+        class OkSock:
+            closed = False
+
+            def settimeout(self, value: float | None) -> None:
+                del value
+
+            def connect(self, addr: Any) -> None:
+                self.addr = addr
+                clock_ok[0] += 0.1
+
+            def close(self) -> None:
+                self.closed = True
+
+        raw_ok = OkSock()
+        tls_ok = OkSock()
+
+        def ok_wrap(sock: Any, **kwargs: Any) -> Any:
+            self.assertIs(sock, raw_ok)
+            seen_sni.append(kwargs["server_hostname"])
+            clock_ok[0] += 0.1
+            return tls_ok
+
+        ctx_ok = types.SimpleNamespace(
+            wrap_socket=ok_wrap,
+            verify_mode=ssl.CERT_REQUIRED,
+            check_hostname=True,
+            post_handshake_auth=True,
+        )
+        with (
+            patch.object(
+                skc,
+                "_resolve_host_with_deadline",
+                side_effect=AssertionError("custom resolver should replace helper"),
+            ),
+            patch.object(skc.time, "monotonic", side_effect=lambda: clock_ok[0]),
+            patch.object(skc.socket, "socket", return_value=raw_ok),
+        ):
+            conn = skc._DeadlineHTTPSConnection(
+                "www.googleapis.com",
+                context=ctx_ok,  # type: ignore[arg-type]
+                deadline=1.0,
+                timeout=1.0,
+                resolver=lambda h, p, d: ["203.0.113.9"],
+            )
+            conn.connect()
+            conn.close()
+        self.assertEqual(raw_ok.addr, ("203.0.113.9", 443))
+        self.assertEqual(seen_sni, ["www.googleapis.com"])
+        self.assertTrue(tls_ok.closed)
+
+        # Late completion during connect, TLS handshake, or send is refused and closes socket.
+        for phase in ("connect", "tls", "send"):
+            clock_box = [0.0]
+
+            class PhaseSock:
+                closed = False
+
+                def settimeout(self, value: float | None) -> None:
+                    self.timeout = value
+
+                def connect(self, addr: Any) -> None:
+                    del addr
+                    clock_box[0] = 1.2 if phase == "connect" else 0.3
+
+                def close(self) -> None:
+                    self.closed = True
+
+                def send(self, data: Any) -> int:
+                    clock_box[0] = 1.2
+                    return len(data)
+
+            raw = PhaseSock()
+            tls = PhaseSock()
+
+            def wrap_phase(sock: Any, **kwargs: Any) -> Any:
+                del sock, kwargs
+                clock_box[0] = 1.2 if phase == "tls" else 0.6
+                return tls
+
+            ctx_phase = types.SimpleNamespace(
+                wrap_socket=wrap_phase,
+                verify_mode=ssl.CERT_REQUIRED,
+                check_hostname=True,
+                post_handshake_auth=True,
+            )
+            with (
+                patch.object(skc.time, "monotonic", side_effect=lambda: clock_box[0]),
+                patch.object(skc.socket, "socket", return_value=raw),
+            ):
+                conn = skc._DeadlineHTTPSConnection(
+                    "example.test",
+                    context=ctx_phase,  # type: ignore[arg-type]
+                    deadline=1.0,
+                    timeout=1.0,
+                    resolver=lambda h, p, d: ["203.0.113.1"],
+                )
+                with self.subTest(phase=phase), self.assertRaises(TimeoutError):
+                    conn.connect()
+                    assert conn.sock is not None
+                    conn.sock.sendall(b"hello")
+                conn.close()
+            self.assertTrue(raw.closed if phase == "connect" else tls.closed)
+
+    def test_raw_read_after_deadline_is_refused_for_raw_and_buffered_streams(
+        self,
+    ) -> None:
+        for buffered in (False, True):
+            # Fast control: read starts at 0.0 and finishes at 0.5 <= 1.0.
+            fast_clock = [0.0]
+
+            class FastRaw(io.RawIOBase):
+                def readable(self) -> bool:
+                    return True
+
+                def readinto(self, target: Any) -> int:
+                    fast_clock[0] = 0.5
+                    target[0] = 65
+                    return 1
+
+            fast_underlying: Any = FastRaw()
+            if buffered:
+                fast_underlying = io.BufferedReader(fast_underlying)
+            fast_sock = types.SimpleNamespace(settimeout=lambda value: None)
+            fast_stream = skc._DeadlineRawIO(fast_underlying, fast_sock, 1.0)
+            fast_buf = bytearray(16)
+            with patch.object(skc.time, "monotonic", side_effect=lambda: fast_clock[0]):
+                with self.subTest(buffered=buffered, case="fast_control"):
+                    n = fast_stream.readinto(fast_buf)
+                    self.assertEqual(n, 1)
+                    self.assertEqual(bytes(fast_buf[:1]), b"A")
+            fast_stream.close()
+
+            # Late read: starts inside deadline (0.0), returns data after deadline (1.25).
+            late_clock = [0.0]
+
+            class LateRaw(io.RawIOBase):
+                def readable(self) -> bool:
+                    return True
+
+                def readinto(self, target: Any) -> int:
+                    late_clock[0] = 1.25
+                    target[0] = 65
+                    return 1
+
+            late_underlying: Any = LateRaw()
+            if buffered:
+                late_underlying = io.BufferedReader(late_underlying)
+            late_sock = types.SimpleNamespace(settimeout=lambda value: None)
+            late_stream = skc._DeadlineRawIO(late_underlying, late_sock, 1.0)
+            with patch.object(skc.time, "monotonic", side_effect=lambda: late_clock[0]):
+                with self.subTest(buffered=buffered, case="late_read"):
+                    with self.assertRaises(TimeoutError):
+                        late_stream.readinto(bytearray(16))
+            late_stream.close()
+
+    def test_buffered_non_200_head_completing_after_deadline_is_refused(self) -> None:
+        raw = (
+            b"HTTP/1.1 503 Unavailable\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+        )
+        original_parse = skc.http.client.parse_headers
+        url = "https://www.googleapis.com/service_accounts/v1/jwk/confidentialcomputing"
+
+        # Fast control: buffered 503 completes inside deadline.
+        fast_clock = [0.0]
+        fast_cls, _, _ = self._make_fake_conn_cls(
+            raw, fast_clock, step=0.0, fast_prefix_len=len(raw)
+        )
+
+        def fast_parse(*args: Any, **kwargs: Any) -> Any:
+            result = original_parse(*args, **kwargs)
+            fast_clock[0] = 0.5
+            return result
+
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", fast_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: fast_clock[0]),
+            patch.object(skc.http.client, "parse_headers", side_effect=fast_parse),
+        ):
+            got = skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertEqual(got.status, 503)
+
+        # Late completion: buffered 503 finishes parsing at 1.25 > 1.0 -> TimeoutError.
+        late_clock = [0.0]
+        late_cls, _, _ = self._make_fake_conn_cls(
+            raw, late_clock, step=0.0, fast_prefix_len=len(raw)
+        )
+
+        def late_parse(*args: Any, **kwargs: Any) -> Any:
+            result = original_parse(*args, **kwargs)
+            late_clock[0] = 1.25
+            return result
+
+        with (
+            patch.object(skc, "_PinnedHTTPSConnection", late_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: late_clock[0]),
+            patch.object(skc.http.client, "parse_headers", side_effect=late_parse),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+
+        # Same for discovery path: late buffered 503 raises TimeoutError, not key_fetch_failed.
+        late_disc_clock = [0.0]
+        late_disc_cls, _, _ = self._make_fake_conn_cls(
+            raw, late_disc_clock, step=0.0, fast_prefix_len=len(raw)
+        )
+
+        def late_disc_parse(*args: Any, **kwargs: Any) -> Any:
+            result = original_parse(*args, **kwargs)
+            late_disc_clock[0] = 1.25
+            return result
+
+        with (
+            patch.object(skc, "_DeadlineHTTPSConnection", late_disc_cls),
+            patch.object(skc.time, "monotonic", side_effect=lambda: late_disc_clock[0]),
+            patch.object(skc.http.client, "parse_headers", side_effect=late_disc_parse),
+        ):
+            with self.assertRaises(TimeoutError):
                 skc._https_get_no_redirects(url, max_bytes=1024, timeout=1.0)
+
+    def test_body_with_late_final_eof_read_is_refused(self) -> None:
+        # 1. Buffered EOF where resp.read returns b"" directly without touching raw stream.
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+        body = b"abcd"
+        raw = head + body
+        url = "https://www.googleapis.com/service_accounts/v1/jwk/confidentialcomputing"
+
+        def make_eof_conn_cls(clock_box: list[float], eof_time: float) -> type[Any]:
+            base_cls, _, _ = self._make_fake_conn_cls(
+                raw, clock_box, step=0.0, fast_prefix_len=len(raw)
+            )
+
+            class _EOFConn(base_cls):  # type: ignore[valid-type,misc]
+                def getresponse(self) -> http.client.HTTPResponse:
+                    resp = super().getresponse()
+                    orig_read = resp.read
+
+                    def tracked_read(amt: int | None = None) -> bytes:
+                        chunk = orig_read(amt)
+                        if not chunk:
+                            clock_box[0] = eof_time
+                        else:
+                            clock_box[0] = 0.5
+                        return chunk
+
+                    resp.read = tracked_read  # type: ignore[method-assign]
+                    return resp
+
+            return _EOFConn
+
+        # Fast control: final EOF finishes at 0.6 <= 1.0.
+        fast_clock = [0.0]
+        with (
+            patch.object(
+                skc, "_PinnedHTTPSConnection", make_eof_conn_cls(fast_clock, 0.6)
+            ),
+            patch.object(skc.time, "monotonic", side_effect=lambda: fast_clock[0]),
+        ):
+            got = skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+        self.assertEqual(got.status, 200)
+        self.assertEqual(got.body, body)
+
+        # Late final EOF on fetch_sealing_key (1.25 > 1.0) -> TimeoutError.
+        late_clock = [0.0]
+        with (
+            patch.object(
+                skc, "_PinnedHTTPSConnection", make_eof_conn_cls(late_clock, 1.25)
+            ),
+            patch.object(skc.time, "monotonic", side_effect=lambda: late_clock[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+
+        # Late final EOF on _https_get_no_redirects (1.25 > 1.0) -> TimeoutError.
+        late_disc_clock = [0.0]
+        with (
+            patch.object(
+                skc,
+                "_DeadlineHTTPSConnection",
+                make_eof_conn_cls(late_disc_clock, 1.25),
+            ),
+            patch.object(skc.time, "monotonic", side_effect=lambda: late_disc_clock[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                skc._https_get_no_redirects(url, max_bytes=1024, timeout=1.0)
+
+        # 2. Connection: close response whose raw EOF read completes after deadline.
+        close_head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+        close_raw = close_head + body
+
+        for eof_time, expect_timeout in ((0.6, False), (1.25, True)):
+            c_box = [0.0]
+
+            class LateEOFRaw(io.RawIOBase):
+                def __init__(self) -> None:
+                    self._buf = bytearray(close_raw)
+
+                def readable(self) -> bool:
+                    return True
+
+                def readinto(self, target: Any) -> int:
+                    if not self._buf:
+                        c_box[0] = eof_time
+                        return 0
+                    take = min(len(target), len(self._buf))
+                    target[:take] = self._buf[:take]
+                    del self._buf[:take]
+                    c_box[0] = 0.5
+                    return take
+
+            class LateEOFSock:
+                def settimeout(self, value: float | None) -> None:
+                    del value
+
+                def send(self, data: Any) -> int:
+                    return len(data)
+
+                def makefile(self, *args: Any, **kwargs: Any) -> Any:
+                    del args, kwargs
+                    return LateEOFRaw()
+
+                def close(self) -> None:
+                    pass
+
+            class LateEOFConn(http.client.HTTPConnection):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    timeout = kwargs.get("timeout", skc.HTTP_TIMEOUT_SECONDS)
+                    self._deadline = kwargs.get("deadline", c_box[0] + timeout)
+                    super().__init__("example.test", port=443, timeout=timeout)
+
+                def connect(self) -> None:
+                    self.sock = skc._DeadlineSocket(LateEOFSock(), self._deadline)
+
+            with (
+                patch.object(skc, "_PinnedHTTPSConnection", LateEOFConn),
+                patch.object(skc.time, "monotonic", side_effect=lambda: c_box[0]),
+                self.subTest(eof_time=eof_time),
+            ):
+                if expect_timeout:
+                    with self.assertRaises(TimeoutError):
+                        skc.fetch_sealing_key("203.0.113.1", "example.test", timeout=1.0)
+                else:
+                    got_close = skc.fetch_sealing_key(
+                        "203.0.113.1", "example.test", timeout=1.0
+                    )
+                    self.assertEqual(got_close.body, body)
 
 
 # ---------------------------------------------------------------------------
