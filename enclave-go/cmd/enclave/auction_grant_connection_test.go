@@ -23,10 +23,11 @@ import (
 )
 
 // An invocation that ended in an error without asking the network for a
-// connection is the gateway's own refusal, whatever the error says; one that
-// asked is the provider's, as before. An invocation without an error is read
-// the same either way. A translation failure of the request is the gateway's
-// own even after a connection was asked for.
+// connection is the gateway's own refusal, whatever the error says, except
+// that an adapter's own refusal of the request (a status the worker reads so)
+// is counted as before; one that asked is the provider's, as before. An
+// invocation without an error is read the same either way. An AdapterError is
+// the gateway's own even after a connection was asked for.
 func TestAuctionGrantProviderAttemptNeedsAConnectionForAnError(t *testing.T) {
 	type attempt = trustedrouter.AuctionProviderAttempt
 	translation := &adapter.AdapterError{Status: http.StatusBadRequest, Message: "unsupported parameter"}
@@ -41,6 +42,9 @@ func TestAuctionGrantProviderAttemptNeedsAConnectionForAnError(t *testing.T) {
 	}{
 		{"an error before any connection", errors.New("llm/test: no client for this model"), 0, false, false, false, attempt{}},
 		{"a provider status before any connection", auctionProviderStatus(503), 0, false, false, false, attempt{}},
+		{"a 404 before any connection", auctionProviderStatus(404), 0, false, false, false, attempt{}},
+		{"the adapter's own 400 before any connection", auctionProviderStatus(400), 0, false, false, true, attempt{RawStatus: 400, Failed: true}},
+		{"the adapter's own 422 before any connection", auctionProviderStatus(422), 0, false, false, true, attempt{RawStatus: 422, Failed: true}},
 		{"cut short before any connection", context.Canceled, 0, true, false, false, attempt{}},
 		{"the same error after a connection was asked for", errors.New("llm/test: no client for this model"), 0, false, true, true, attempt{Failed: true}},
 		{"a provider status after a connection was asked for", auctionProviderStatus(503), 0, false, true, true, attempt{RawStatus: 503, Failed: true}},
@@ -95,8 +99,10 @@ func (f *auctionHTTPLLM) InvokeStreaming(
 
 // A granted request run through the provider loop: an adapter that refused
 // before sending anything is not held against the provider, nor is a
-// translation failure of the request; a provider that answered with a status,
-// and one whose port refused the connection, are.
+// translation failure of the request; an adapter's own refusal of the request
+// keeps its status, so that the worker makes the item's final result of it;
+// a provider that answered with a status, and one whose port refused the
+// connection, are counted.
 func TestAuctionGrantProviderLoopCountsOnlyInvocationsThatAskedForAConnection(t *testing.T) {
 	stubTransientRetrySleep(t)
 	lookupHash := trustedrouter.LookupHash("buyer-secret-bearer")
@@ -132,6 +138,10 @@ func TestAuctionGrantProviderLoopCountsOnlyInvocationsThatAskedForAConnection(t 
 			p := &auctionScriptedLLM{steps: []auctionStep{{err: &adapter.AdapterError{Status: http.StatusBadRequest, Message: "unsupported parameter"}}}}
 			return p, func() int64 { return int64(p.callCount()) }
 		}, false, 0},
+		{"the adapter's own 400 before sending, for a parameter its route lacks", func() (invoker, func() int64) {
+			p := &auctionScriptedLLM{steps: []auctionStep{{beforeSending: true, err: auctionProviderStatus(http.StatusBadRequest)}}}
+			return p, func() int64 { return int64(p.callCount()) }
+		}, true, http.StatusBadRequest},
 		{"a provider that answered 503", func() (invoker, func() int64) {
 			p := &auctionHTTPLLM{url: unavailable.URL}
 			return p, p.calls.Load
@@ -238,4 +248,33 @@ func (f *auctionWatchRecordingLLM) InvokeStreaming(
 	f.seen.Add(1)
 	f.watched.Store(f.check(ctx))
 	return f.success.InvokeStreaming(ctx, req, anthropicReq, out, options...)
+}
+
+// Retries of one candidate are classified one by one: a try that refused
+// before sending is not counted, and the try after it that reached the
+// provider is, with its own status.
+func TestAuctionGrantRetriesAreCountedOneByOne(t *testing.T) {
+	stubTransientRetrySleep(t)
+	isolateProviderCircuits(t)
+	cp := newAuctionControlPlaneSpy(t)
+	provider := &auctionScriptedLLM{steps: []auctionStep{
+		// A 503 is retried; this one the adapter raised before sending.
+		{beforeSending: true, err: auctionProviderStatus(http.StatusServiceUnavailable)},
+		{err: auctionProviderStatus(http.StatusServiceUnavailable)},
+	}}
+	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
+	_, _, respBody, outcome, err := executor.ExecuteGranted(
+		context.Background(), trustedrouter.LookupHash("buyer-secret-bearer"), "/v1/chat/completions",
+		[]byte(auctionEvidenceChatBody), "tr-batch:connection:retries", validAuctionGrant(false),
+	)
+	if err != nil {
+		t.Fatalf("ExecuteGranted: %v", err)
+	}
+	calls := provider.callCount()
+	if calls < 2 {
+		t.Fatalf("control: the refusal must have been retried; calls = %d body=%s", calls, respBody)
+	}
+	if outcome.ProviderAttempts != calls-1 || !outcome.ProviderFailed || outcome.ProviderRawStatus != http.StatusServiceUnavailable {
+		t.Fatalf("calls = %d, outcome %#v; want every try but the first counted, failed, status 503", calls, outcome)
+	}
 }

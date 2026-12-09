@@ -609,33 +609,42 @@ Under the lease:
      `maple.go` (`maple`), `privatemode.go` (`privatemode`), `cohere.go`
      (`cohere` `command-` prefix), `near_ai.go` (`near-ai` pinned direct
      domains), and `aws.go` (single-backend `llm_bedrock` model map). A grant
-     refused by one of those model checks is not held against the provider:
-     the adapter asked the network for no connection (below), so the item
-     stays pending, nothing is reported, and the grant stops. (`scaledown.go`
-     also refuses unknown task names before sending, returning a local 400
-     error.)
+     refused by one of those model checks is not held against the provider
+     (below): the item stays pending, nothing is reported, and the grant
+     stops; or, where the check answers with a status the worker reads as a
+     refusal of the request (`400`, `413`, `415`, `422`), the item ends with
+     that error. (`scaledown.go` also refuses unknown task names before
+     sending, returning a local 400 error.)
    - Which invocations are the provider's. For a granted item the gateway
      watches each invocation of the provider's adapter for a request for a
      network connection (the `GetConn` hook of `net/http/httptrace` on the
      invocation's context, `internal/upstreamtrace`; HTTP/2 calls it for a
      reused connection too). An invocation that ended in an error without
      asking for one is the gateway's own refusal and is not counted in
-     `ProviderAttempts`, whatever its error says. Nor, connection or not, is
-     one whose error is marked local, a fault in the request's own input, or
-     a translation failure of the request (`adapter.AdapterError`). Every
-     other invocation is counted, and one that returned no error is read as
-     before. Two adapters reach their provider other than through a
-     connection on the invocation's context, and mark the invocation
-     themselves: Tinfoil, when building its attested client (once, on a
-     context of its own) fails; and Chutes, from the point where it starts
-     working from the provider's published model map, instances and
-     attestation, which may come from a cache or from a fetch another
-     invocation started. Ordinary requests get no hook and are unchanged.
-     Known limits, all in the direction of counting: a connection asked for
-     anything during the invocation counts, such as a third-party image
-     fetch or the gateway's own attestation sidecar on its Unix socket, and
-     so does one that the egress guard refuses when dialing; a failure of
-     Chutes' own checks after that point counts too.
+     `ProviderAttempts`, whatever its error says, with one exception: an
+     adapter's own refusal of the request, raised before sending with a
+     status the worker reads as such (`400`, `413`, `415`, `422`, for a
+     parameter the route does not support), is counted as before, so that
+     the item ends with that error and nothing is reported against the
+     provider. Nor, connection or not, is an invocation counted whose error
+     is marked local, a fault in the request's own input, or an
+     `adapter.AdapterError` (the gateway's own refusals: request translation
+     and validation, and its own features). Every other invocation is
+     counted, and one that returned no error is read as before. Three
+     adapters reach their provider other than through a connection on the
+     invocation's context, and mark the invocation themselves: Tinfoil, when
+     building its attested client (once, on a context of its own) fails, on
+     the managed and the BYOK route; Maple, once it hands the request to its
+     helper process, which reaches Maple over its own connection; and
+     Chutes, from the point where it starts working from the provider's
+     published model map, instances and attestation, which may come from a
+     cache or from a fetch another invocation started. Ordinary requests get
+     no hook and are unchanged. Known limits, all in the direction of
+     counting: a connection asked for anything during the invocation counts,
+     such as a third-party image fetch, the gateway's own attestation
+     sidecar on its Unix socket, or Privatemode's local proxy, and so does
+     one that the egress guard refuses when dialing; a failure of Chutes' or
+     Maple's own steps after their mark counts too.
 3. Pending items run up to `Concurrency` at a time through `ExecuteGranted` with
    zero per-item control-plane authorize, settle, or refund calls. Each item
    gets a 9-minute per-item time limit.

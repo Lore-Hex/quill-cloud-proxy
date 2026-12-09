@@ -9,7 +9,8 @@ import (
 	"testing"
 )
 
-func get(t *testing.T, ctx context.Context, client *http.Client, url string) {
+// get sends one GET on ctx and returns the response's protocol major version.
+func get(t *testing.T, ctx context.Context, client *http.Client, url string) int {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -21,6 +22,10 @@ func get(t *testing.T, ctx context.Context, client *http.Client, url string) {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get: status %d", resp.StatusCode)
+	}
+	return resp.ProtoMajor
 }
 
 func TestWatchIsMarkedByARequestOnItsContextOnly(t *testing.T) {
@@ -44,23 +49,23 @@ func TestWatchIsMarkedByARequestOnItsContextOnly(t *testing.T) {
 // HTTP/2 reuses one connection for many requests; each request still asks
 // the pool for a connection and marks its own watch.
 func TestWatchIsMarkedOnAReusedHTTP2Connection(t *testing.T) {
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor != 2 {
-			w.WriteHeader(http.StatusHTTPVersionNotSupported)
-		}
-	}))
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	defer server.Close()
 	client := server.Client()
 
 	first, firstWatch := WithConnectionWatch(context.Background())
-	get(t, first, client, server.URL)
+	if proto := get(t, first, client, server.URL); proto != 2 {
+		t.Fatalf("control: first request used HTTP/%d, want HTTP/2", proto)
+	}
 	var reused bool
 	second, secondWatch := WithConnectionWatch(httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
 	}))
-	get(t, second, client, server.URL)
+	if proto := get(t, second, client, server.URL); proto != 2 {
+		t.Fatalf("control: second request used HTTP/%d, want HTTP/2", proto)
+	}
 	if !firstWatch.Asked() || !secondWatch.Asked() {
 		t.Fatalf("watches = %t, %t; want both marked", firstWatch.Asked(), secondWatch.Asked())
 	}

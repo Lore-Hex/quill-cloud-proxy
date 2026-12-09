@@ -1937,6 +1937,13 @@ func isAuctionProviderAccountFailure(outcome trustedrouter.AuctionGrantOutcome) 
 
 // isAuctionClientErrorStatus reports whether a status says the request
 // itself is invalid, from the gateway or from a provider.
+// AuctionRequestRefusalStatus reports whether status is one the worker reads
+// as a refusal of the request's own content when a counted invocation of the
+// provider's adapter answers with it: the item's final result, with nothing
+// reported against the provider. The gateway's attempt classifier uses it to
+// keep counting an adapter's own refusals of the request.
+func AuctionRequestRefusalStatus(status int) bool { return isAuctionClientErrorStatus(status) }
+
 func isAuctionClientErrorStatus(status int) bool {
 	switch status {
 	case http.StatusBadRequest, http.StatusRequestEntityTooLarge,

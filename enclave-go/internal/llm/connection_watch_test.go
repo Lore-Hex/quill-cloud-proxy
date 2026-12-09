@@ -6,12 +6,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 )
@@ -169,7 +173,7 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 	// through the hook too; whether it made one is told by hits below.
 	second := make(chan error, 1)
 	go func() { second <- invoke(ctx) }()
-	time.Sleep(300 * time.Millisecond) // let it join the fetch in flight
+	waitForSingleflightWaiter(t)
 	close(release)
 	if err := <-first; err == nil {
 		t.Fatal("control: the shared fetch must fail")
@@ -182,5 +186,86 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 	}
 	if !watch.Asked() {
 		t.Fatal("an invocation that waited for a failed fetch of the provider's was not marked as having reached it")
+	}
+}
+
+// waitForSingleflightWaiter returns once some goroutine is waiting inside
+// singleflight.Group.Do for a call another goroutine is making: its stack
+// holds Do with a wait on the call's WaitGroup, and not doCall, which is the
+// caller doing the work. It fails the test after five seconds.
+func waitForSingleflightWaiter(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	buf := make([]byte, 1<<20)
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(buf, true)
+		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(stack, "singleflight.(*Group).Do(") &&
+				strings.Contains(stack, "sync.(*WaitGroup).Wait(") &&
+				!strings.Contains(stack, "singleflight.(*Group).doCall(") {
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("no goroutine joined the fetch in flight within five seconds")
+}
+
+// Maple's helper process reaches the provider over its own connection: the
+// invocation is marked once the request is handed to the helper, and not
+// when Maple refuses before that.
+func TestConnectionWatchMaple(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		model     string
+		helper    bool
+		wantAsked bool
+	}{
+		{"a model that is not release-pinned, refused before the helper", "not-a-maple-model", false, false},
+		{"the helper relayed a 503 from Maple", maple.Model, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, watch := upstreamtrace.WithConnectionWatch(t.Context())
+			var started atomic.Bool
+			var out bytes.Buffer
+			err := invokeMapleWith(ctx, "synthetic-key", &qtypes.OpenAIChatRequest{Model: "maple/" + tc.model},
+				&qtypes.AnthropicMessagesRequest{MaxTokens: 32, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "hi"}}}, &out,
+				InvokeOptions{Provider: "maple", UpstreamModel: tc.model, ProviderCacheScope: "test-scope"},
+				func(context.Context, string, string, []byte) (int, io.ReadCloser, error) {
+					started.Store(true)
+					return http.StatusServiceUnavailable, io.NopCloser(strings.NewReader(`{"error":{"message":"busy"}}`)), nil
+				})
+			if err == nil {
+				t.Fatal("control: both cases must end in an error")
+			}
+			if started.Load() != tc.helper {
+				t.Fatalf("helper started = %t, want %t (err %v)", started.Load(), tc.helper, err)
+			}
+			if watch.Asked() != tc.wantAsked {
+				t.Fatalf("connection asked = %t, want %t (err %v)", watch.Asked(), tc.wantAsked, err)
+			}
+		})
+	}
+}
+
+// On the BYOK route too, a Tinfoil attested client that failed to build marks
+// the invocation; another provider's client marks nothing.
+func TestConnectionWatchBYOKTinfoilClient(t *testing.T) {
+	failed := func() (*http.Client, error) { return nil, errors.New("attestation fetch: HTTP 502") }
+
+	ctx, watch := upstreamtrace.WithConnectionWatch(t.Context())
+	if _, err := byokClient(ctx, "tinfoil", failed); err == nil {
+		t.Fatal("control: the failing build must return its error")
+	}
+	if !watch.Asked() {
+		t.Fatal("a failed Tinfoil client build on the BYOK route did not mark the invocation")
+	}
+
+	ctx, watch = upstreamtrace.WithConnectionWatch(t.Context())
+	if httpc, err := byokClient(ctx, "together", failed); err != nil || httpc == nil {
+		t.Fatalf("byokClient(together) = %v, %v", httpc, err)
+	}
+	if watch.Asked() {
+		t.Fatal("building another provider's client marked the invocation")
 	}
 }
