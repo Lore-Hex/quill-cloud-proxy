@@ -184,7 +184,7 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 	if strings.TrimSpace(apiKey) == "" || strings.TrimSpace(baseURL) == "" {
 		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
 	}
-	httpc, err := c.resolveHTTPClient()
+	httpc, err := c.resolveHTTPClient(ctx)
 	if err != nil {
 		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
 	}

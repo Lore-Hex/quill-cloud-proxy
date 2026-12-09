@@ -49,7 +49,7 @@ func TestMapleRejectsGenericTransportsAndOtherModalities(t *testing.T) {
 			return nil, nil
 		}
 		if provider == "maple" {
-			if client, err := c.resolveHTTPClient(); err == nil || client != nil {
+			if client, err := c.resolveHTTPClient(context.Background()); err == nil || client != nil {
 				t.Fatal("Maple resolved an ordinary HTTP client")
 			}
 		}

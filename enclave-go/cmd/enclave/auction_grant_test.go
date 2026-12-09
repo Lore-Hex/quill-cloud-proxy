@@ -21,6 +21,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
 )
 
@@ -93,6 +94,8 @@ func (f *auctionFakeLLM) InvokeStreaming(
 	if len(options) > 0 {
 		opt = options[0]
 	}
+	// It stands for an adapter that reached the provider.
+	upstreamtrace.MarkAsked(ctx)
 	f.mu.Lock()
 	f.calls++
 	f.options = append(f.options, opt)
