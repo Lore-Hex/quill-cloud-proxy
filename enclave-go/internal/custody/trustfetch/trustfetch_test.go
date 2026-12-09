@@ -48,14 +48,25 @@ func (h *trustHost) paths() []string {
 func startTrustHost(t *testing.T, serve http.HandlerFunc) (*trustHost, *httptest.Server) {
 	t.Helper()
 	host := &trustHost{}
+	// A handler that never answers waits for its request to end. The server
+	// cannot close before its handlers have returned, and whether it notices
+	// in time that the client went away is not for a test to depend on: the
+	// requests of this host end when the test does, before the server closes.
+	ending, end := context.WithCancel(context.Background())
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		host.mu.Lock()
 		host.seen = append(host.seen, seenRequest{method: r.Method, path: r.URL.Path, header: r.Header.Clone(), body: len(body)})
 		host.mu.Unlock()
-		serve(w, r)
+		request, stop := context.WithCancel(r.Context())
+		defer stop()
+		defer context.AfterFunc(ending, stop)()
+		serve(w, r.WithContext(request))
 	}))
-	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		end()
+		server.Close()
+	})
 	host.name = server.Listener.Addr().String()
 	return host, server
 }
