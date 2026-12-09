@@ -2986,12 +2986,12 @@ class ConfirmTimingTests(unittest.TestCase):
         self.assertEqual(dispatches, [180.0])
 
     def test_mirror_publisher_is_started_once_when_the_first_host_has_the_list(self) -> None:
-        # The first real run's case (2026-12-09). The trust page publisher that
-        # confirm starts is not followed by the mirror publisher, so the second
-        # host never had the list. In phase two, at the first look that finds the
-        # list on the first host and not on the second, confirm starts the mirror
-        # publisher itself: once, however many looks follow before the mirror
-        # serves the list.
+        # The first real run's case (2026-12-09): the trust page publisher that
+        # confirm had started published the first host, no mirror run was seen
+        # to follow, and the second host never had the list. In phase two, at the
+        # first look that finds the list on the first host and not on the second,
+        # confirm starts the mirror publisher itself: once, however many looks
+        # follow before the mirror serves the list.
         list_raw, bundle_raw, expected = self._pair_bytes()
         first, second = "trust.trustedrouter.com", "trust.quill.lorehex.co"
         page = ["gh", "workflow", "run", "publish-trust-page.yml", "--ref", "main"]
@@ -3065,6 +3065,16 @@ class ConfirmTimingTests(unittest.TestCase):
         self.assertGreaterEqual(len(looks), 3)
         self.assertIsInstance(result, tuple)
         self.assertEqual(result[0], 2)  # type: ignore[index]
+
+        # The start waits for the list on the first host and for nothing else:
+        # here the first host serves it from the moment the trust page
+        # publisher was started (another run had deployed it), and the mirror
+        # publisher is started at the first look of phase two, whatever the
+        # run that confirm started is doing.
+        result, started, _, _ = scenario(first_after_page=0.0, second_after_mirror=40.0)
+        self.assertEqual([cmd for _, _, cmd in started], [page, mirror])
+        self.assertEqual(started[1][0], 180.0 + 5.0)
+        self.assertIsInstance(result, tuple)
 
         # The first host never has the list: the mirror publisher is not
         # started, and confirm fails at the end of phase two.

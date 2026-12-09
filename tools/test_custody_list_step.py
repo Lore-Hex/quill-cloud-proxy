@@ -2418,8 +2418,8 @@ class ConfirmTests(StepHarness):
         mirror_start = ["workflow", "run", "publish-trust-s3.yml", "--ref", "main"]
 
         # 1b. What the first real run met: the trust page publisher that confirm
-        # starts publishes the first host only, and the mirror publisher does not
-        # follow it. Confirm starts the mirror publisher itself, once the first
+        # starts publishes the first host only, and no mirror publication follows
+        # by itself. Confirm starts the mirror publisher itself, once the first
         # host has the list, and then finds the list on both hosts.
         hook = self.root / "publish_each_host_by_its_own_publisher.py"
         hook.write_text(

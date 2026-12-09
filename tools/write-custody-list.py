@@ -1370,16 +1370,19 @@ def confirm_publication(
     Phase two lasts `phase2_seconds` from the moment the dispatch command
     returns. Unix wall time (`wall_clock`) is used only to check list expiry.
 
-    A publisher run that this workflow starts is not followed by the mirror
-    publisher: on the first real run (2026-12-09) the trust page was
-    published and no mirror run began, so the second host never had the
+    The mirror publisher is not relied on to follow that publisher run by
+    itself: on the first real run (2026-12-09) the trust page was published
+    and no mirror run was seen to begin, so the second host never had the
     list. So in phase two, at the first look that finds the expected list
     verified on the first host and not on another, `publish-trust-s3.yml` is
     started, once (the same 30-second limit, clipped to the phase's end like
     every child; failure fails immediately; never a second start). It is not
-    started before the first host has the list: the mirror publisher takes
-    the list by the same rule as the trust page publisher, and the hosts are
-    to change in that order.
+    started before the first host serves the list.
+
+    That start does not wait for a trust page publisher run to end, as the
+    mirror publisher's own trigger does; it waits only for the list on the
+    first host. The mirror publisher's own trigger may fire as well. The
+    design text says what follows from both.
     """
     if type(expected_sha256) is not str or SHA256_HEX_RE.fullmatch(expected_sha256) is None:
         raise ValueError("confirm needs the 64-hex SHA-256 of the expected custody list")
@@ -1592,8 +1595,8 @@ def confirm_publication(
                 return (2, look)
             last_failures = failures
             # Start the mirror publisher at most once: when the first host has
-            # the expected list and another host has not. The publisher run
-            # started above is not followed by the mirror's.
+            # the expected list and another host has not. Nothing here relies
+            # on the mirror's own trigger following the run started above.
             if not mirror_started and 1 in good and len(good) < len(hosts):
                 limit = _child_limit(CONFIRM_DISPATCH_MAX_SECONDS, phase2_end)
                 if limit is not None:
