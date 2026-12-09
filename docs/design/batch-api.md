@@ -200,8 +200,8 @@ worker or plaintext persistence.
 ## Pool batches
 
 Pool batches let a buyer submit a batch against a model grade with a price limit
-and a deadline so confidential capacity offered through the control-plane auction
-can execute requests in aggregate grants. The feature is compiled in by the
+and a deadline so capacity offered through the control-plane auction can execute
+requests in aggregate grants. The feature is compiled in by the
 constant `auctionGrantsEnabled` in `cmd/enclave/auction_config.go`, which is
 `true` and part of the measured image: no environment variable, instance
 metadata or request can change it. With it on, the image accepts a `pool`
@@ -224,8 +224,8 @@ must come before `requests` (as `endpoint` and `model` must):
 - `pool`:
   - `max_price` (required): percentage string with up to two decimal places in
     `[0.01%, 10000%]`, converted to integer basis points.
-  - `finish_within` (required): positive integer followed by `s`, `m`, `h`, or
-    `d`, in `[60s, 28d]`.
+  - `finish_within` (required): `"instant"`, or a positive integer followed by
+    `s`, `m`, `h`, or `d`, in `[60s, 28d]`.
   - `on_deadline` (optional, default `"spot"`): `"spot"` or `"cancel"`.
   - `min_privacy` (optional, default `"confidential"`): `"confidential"` or
     `"open"`.
@@ -242,9 +242,10 @@ Every item in `requests` is validated at submission:
   rejected as well (`reasoning`, `reasoning_effort`, `thinking`,
   `enable_thinking`, `chat_template_kwargs`, `output_config`, whatever their
   value). On a Claude model a thinking budget raises the output limit the
-  provider is sent above the one the request registered, and a run at the
-  spot price is charged for what comes out. The compiled confidential routes
-  reach no Claude model, so a confidential batch may carry them;
+  provider is sent above the one the request registered. On a spot run that
+  extra output is charged too. Only an `"open"` batch can reach a Claude
+  model, through an open grant or a spot run: confidential batches stay on
+  the compiled confidential routes, which name none;
 - `stream` is rejected, `n` must be `1` if set, `modalities` must be
   `["text"]` if set, and `store` and `background` must be absent or `false`;
 - `tools` entries must be objects with `type: "function"`; on `/v1/messages`
@@ -261,7 +262,11 @@ Every item in `requests` is validated at submission:
 ### Registration
 
 Creation writes the sealed input and the job (state `registering`) and then
-makes one `orders/register` call for the order. The order id is derived from
+makes one `orders/register` call for the order. For an `"open"` batch,
+`orders/register` sends `"<grade>-open"`; the stored job, buyer-facing model,
+and spot fallback keep the plain grade. Deploy order: the control plane must
+know the `"<grade>-open"` grades before this image ships, or an open batch is
+refused at registration. The order id is derived from
 the batch id, which is random and never used twice. The gateway never sends
 `orders/register` a second time for an order, so the only answer it ever
 takes as a refusal is a first answer:
@@ -286,15 +291,47 @@ takes as a refusal is a first answer:
   scan resolves it by `orders/cancel` and `orders/status`, not by a replay
   (see "Scan, deadline, spot fallback, and cancel choice").
 
-The write that turns the job to `registered` can land with its answer lost,
-and a registered job is worked on and charged. So when that write fails,
-creation makes the same conditional write again, up to three times with a
-5-second limit each and apart from the request's context. If it lands now, or
-is refused and the stored job reads `registered` (or is already finished), the
-batch is answered as created. Only when neither comes back is the outcome
-unknown, and the `503` then names the batch's id, so that the buyer can look
-it up. For a caller that has gone nothing is confirmed, because no one would
-get the id: the order is canceled.
+The write that turns the job to `registered_2` or `registered_open` can land
+with its answer lost, and a registered job is worked on and charged. So when
+that write fails, creation makes the same conditional write again, up to
+three times with a 5-second limit each and apart from the request's context.
+If it lands now, or is refused and the stored job reads `registered_2` or
+`registered_open` (or is already finished), the batch is answered as
+created. Only when neither comes back is the outcome unknown, and the `503`
+then names the batch's id, so that the buyer can look it up. For a caller
+that has gone nothing is confirmed, because no one would get the id: the
+order is canceled. After `orders/cancel`, creation runs the abandon step when
+the batch is instant (its order lives 60 seconds at most), or when
+`orders/cancel` answered that this order has ended: a status of `canceled`,
+`expired`, or `rejected` in an answer that names this order, or a 404
+`order_not_found`. For a non-instant batch whose cancel call failed some other
+way, returned another status, or named another order, creation skips the
+abandon step. What the stored record then does depends on what it reads. If
+the registered write landed, or lands late, the job runs and can be read by
+its id. If the record still reads `registering`, it never runs: the sweep
+cancels the order and deletes the record after its grace, and the id named in
+the `503` goes away with it. The abandon step runs apart from the request's
+context inside a 10-second limit and takes up to three read-and-write rounds.
+If the active job reads `registering` and is not leased, creation rewrites the
+same bytes conditional on the read generation. When that write lands, the
+object's generation moves ahead so any late registered write is refused, and
+the sweep later cancels the order and deletes the record. When that write is
+refused with a precondition error, the next round reads again and continues.
+If the job reads registered, creation ends it with status `expired`, zero
+completed, `usage: null`, and error code `create_unanswered`, conditional on
+its generation. Nothing is claimed or run, and any grants on offer are left to
+lapse. If the job is absent, already terminal, held by a worker's lease,
+already carrying worker progress (grants, kept results, spot started, grants
+settled, or grant cost), or taken by a worker before the conditional write,
+creation leaves it alone. When the step cannot finish, creation logs
+`batch.auction_abandon_failed` (with `id`, `order_id`, and `reason`) and
+returns `503`. The reasons are `read_failed` and `write_failed` (storage did
+not answer; a late registered write may then still land and the job may
+run), `decode_failed` and `encode_failed` (the record could not be read or
+written as a job; it is left as it is), and `rounds_exhausted` (all three
+rounds met a precondition conflict; the record still reads `registering`
+under a later generation, so no registered write can land, and the sweep
+removes it).
 
 ### Statuses and reads
 
@@ -329,13 +366,149 @@ Everything else is content, under names that no other run of a request uses:
 a run is named `<generation of the write that took the job>-<number>`. So an
 instance that lost the job can still store a result, and nothing looks at it.
 
-Jobs of this format have the state `registered_2`. An image of the release
-before it, whose jobs have the state `registered`, does nothing with a job in
-a state it does not know, so two formats are never mixed in one batch while a
-release rolls out. This release in turn does nothing with a job in the state
-`registered` (the scan logs `batch.auction_old_format`) and serves a finished
-one as that release did. A batch of the older format that is still open when
-its release is gone stays open; its buyer's hold returns when its order ends.
+Jobs of this format have the state `registered_2` when registered in the plain
+book (`min_privacy` `"confidential"`), and `registered_open` when registered in
+the open book (`min_privacy` `"open"`). An image of an earlier release does
+nothing with a job in a state it does not know. An image that knows only
+`registered_2` leaves `registered_open` jobs alone, and an image from before
+`registered_2` (whose jobs have the state `registered`) leaves both alone.
+Two formats or grant-routing rules are therefore never mixed in one batch
+while a release rolls out or after a rollback. An `"open"` order placed by
+an image from before this release carries `registered_2` and stays in the
+plain book, so it runs on compiled confidential routes only as before.
+
+After a rollback to an earlier image, an open batch cannot be read there at
+all, active or finished: `GET` answers `503` until an image that knows
+`registered_open` serves again, and the stored objects are deleted by the
+bucket's 30-day rule like any other. An open batch that waits through a
+rollback is taken up again after the roll forward. If that is more than 24
+hours after its deadline, it is ended without the run at the ordinary price
+(the give-up rule), and nothing is charged for what did not run.
+
+This release in turn does nothing with a job in the state `registered` (the
+scan logs `batch.auction_old_format`) and serves a finished one as that
+release did. A batch of the older format that is still open when its release
+is gone stays open; its buyer's hold returns when its order ends.
+
+### Pool Instant
+
+A buyer may set `pool.finish_within` to the exact word `"instant"`. All other
+fields of the `pool` block keep their usual rules (`max_price`, `on_deadline`
+defaulting to `"spot"`, and `min_privacy` defaulting to `"confidential"`). An
+instant batch with `min_privacy` `"open"` registers under `"<grade>-open"` like
+any other open batch.
+
+#### Control-plane contract
+
+For an instant batch, `orders/register` carries `"instant": true` and
+`lifetime_seconds` `60`. For every non-instant batch the `instant` key is
+omitted, so the request body is byte-for-byte unchanged.
+
+Every `orders/register` answer carries `workspace_id` and `expires_at`,
+whatever the status. For an instant order whose solo round ran,
+`orders/register` answers status `"expired"` every time: when nothing matched,
+when part matched, and when the whole order matched. The matched part is in
+grants on offer, so `"expired"` with grants on offer is the normal case. Work
+under a grant that comes back undelivered is closed by the control plane and
+never reopens the order, so `orders/status` keeps saying `"expired"`. The
+gateway still accepts `"filled"` as well. When the operator has paused
+matching, an instant order ends at once unmatched: `"expired"`, with no
+grants. Only when the solo round could not run (the book is not verified, a
+lock wait timed out, or the hold is still pending) does the order stay open
+(`"new"`, `"partially_filled"`, or `"pending_new"`). It then lives as an
+ordinary 60-second order: the minute's rounds may match it, and it ends at its
+deadline.
+
+For an instant batch, `"expired"` and `"filled"` (whether returned directly or
+through `pending_new` status polling) mean the order is registered and the
+gateway proceeds. For a non-instant batch, status handling is unchanged:
+`"new"`, `"partially_filled"`, and `"filled"` are accepted, `"rejected"` is
+refused with `402`, and `"expired"` remains an unknown outcome.
+
+Deploy order: the control plane that knows `instant` ships first. Against an
+older control plane that does not know the `instant` field, what a buyer gets
+depends on how that control plane answers `orders/register`:
+
+- If the control plane refuses the unknown field with a typed `400` or `422`
+  (`error.type` non-empty), `classifyAuctionRegisterError` maps it to HTTP
+  `400` (`type: "invalid_request_error"`, `code: <error.type>`).
+- If the control plane answers an untyped `422` (such as FastAPI's default
+  `{"detail":[...]}` with no `error.type`) or an untyped `400`,
+  `classifyAuctionRegisterError` treats it as an unknown outcome. The gateway
+  cancels the order, leaves the job in `registering` for the sweep, and
+  answers HTTP `503` (`type: "server_error"`, `code: "pool_unavailable"`), not
+  `400`.
+- If the control plane ignores unknown JSON fields, `orders/register` places
+  an ordinary 60-second order (`"new"`). The gateway answers `202` and the job
+  falls back to 60-second handling below.
+
+#### Stored form and mixed versions
+
+An instant job is stored with `lifetime_seconds` `60`, the canonical `"60s"`
+in `finish_within`, `completion_window`, and `pool.finish_within`, and an
+optional boolean field `"instant": true`. When the job falls back to ordinary
+60-second handling (below), it also stores `"instant_fallback": true`. Both
+fields are omitted when false, so non-instant jobs and non-fallback instant
+jobs carry no extra keys. Both `POST` and `GET` return
+`"finish_within": "instant"` and `"completion_window": "instant"` whenever the
+stored job has `instant` set.
+
+During a rolling deploy or after a rollback, instances of an earlier image
+serve alongside this image (behaviour checked in the immediately preceding
+release `9d996d7` and baseline `88a138f`):
+
+- `POST`: an earlier image refuses `"finish_within": "instant"` with HTTP
+  `400` (`bad_request`, param `pool.finish_within`), because
+  `parseAuctionFinishWithin` requires a trailing `s`, `m`, `h`, or `d`
+  (`enclave-go/internal/batch/auction_validate.go:350-366` in `9d996d7`).
+  During a rollout, the same `POST` is accepted or refused depending on which
+  instance handles it.
+- `GET`: an earlier image decodes the job with `json.Unmarshal`, which ignores
+  `"instant"` and `"instant_fallback"`, and validates `"60s"` and `60`
+  (`enclave-go/internal/batch/auction_service.go:241-273, 315-323` in
+  `9d996d7`). Its `publicBatch` returns `j.FinishWithin` and
+  `j.CompletionWindow` verbatim (`auction_service.go:187-200`), so it answers
+  `GET` of an instant batch with `"60s"`.
+- Worker writes: `auctionJob` on an earlier image has no `instant` or
+  `instant_fallback` field (`auction_service.go:152-185` in `9d996d7`). Its
+  worker checks `now.Unix() >= aj.ExpiresAt` directly
+  (`enclave-go/internal/batch/auction_worker.go:766, 1055, 2636` in
+  `9d996d7`). Any write of the job by an earlier image drops `instant` (and
+  `instant_fallback`) for good, leaving a valid 60-second job; after that
+  write, every image shows `"60s"` on `GET` and waits for `ExpiresAt`.
+- State compatibility: an image from before `registered_open` rejects
+  `registered_open` during decoding (`auction_service.go:240-284` in
+  `88a138f`) and leaves open instant jobs alone without writing anything.
+
+#### Immediate execution and open-order fallback
+
+Right after an instant batch is registered and stored, the gateway starts the
+deadline pass (`processAuctionDeadline`) in the background on the same bounded
+worker pool and job lease that the scan uses. The `POST` response returns
+without waiting for the pass, and the pass runs on the worker loop's context
+so closing the HTTP request does not cancel it.
+
+If the worker pool is full or the instance stops before the pass runs, nothing
+is lost. Both the active-job scan and `orders/ready` handling check one helper
+(`auctionJobDeadlineDue`), which treats a registered instant job that has not
+fallen back as due for its deadline pass right away, regardless of
+`ExpiresAt`.
+
+When the solo round could not run and the deadline pass finds the order still
+open (`"pending_new"`, `"new"`, or `"partially_filled"`) before `ExpiresAt` on
+the first `orders/status` check, it records `"instant_fallback": true` in the
+stored job and lets the job go cleanly without claiming grants or setting a
+retry delay. If the first `orders/status` check passed as ended, grants were
+claimed and settled, requests are still pending, and the second
+`orders/status` check before `ExpiresAt` finds the order open again, the
+worker keeps the settled grant results, records `"instant_fallback": true`,
+and lets the job go cleanly without setting a retry delay or running spot.
+From then on the job is handled as an ordinary 60-second batch:
+`auctionJobDeadlineDue` waits for `ExpiresAt`, ready ticks claim and run
+grants on offer before `ExpiresAt` (stopping the claim loop once `ExpiresAt`
+is reached), scans before `ExpiresAt` leave a cleanly released job alone, and
+the deadline pass runs at `ExpiresAt`. The buyer still sees `"instant"` in
+`GET`. The give-up rule (one day after the deadline) keeps using `ExpiresAt`.
 
 ### Worker execution
 
@@ -410,10 +583,35 @@ Under the lease:
    any request runs under one. Lease renewal starts at once for each of them
    and stops when that grant closes. A claimed grant that the job does not
    list although its sealed object was there before is not run
-   (`batch.auction_grant_known`). A grant's
-   `(provider, model)` pair must resolve in the compiled confidential route
-   list (`ConfidentialAuctionRoute`), regardless of `min_privacy`. Unroutable
-   grants run nothing and settle with zero delivered.
+   (`batch.auction_grant_known`). If a grant's `(provider, model)` pair
+   resolves in the compiled confidential route list
+   (`ConfidentialAuctionRoute`), it runs on that route with the confidential
+   privacy floor, whatever `min_privacy` is. Otherwise, only when the stored
+   job is in state `registered_open` with `min_privacy` `"open"`, the
+   claimed grant carries a non-empty `upstream_model`, and `CanDispatchPrepaid`
+   reports that this image has the grant provider's compiled adapter,
+   configuration, and prepaid key, it runs as an open grant on that upstream
+   model with the exact provider pin and no confidential floor. Confidential
+   batches, and `"open"` batches still in `registered_2`, never run outside
+   the compiled list. A grant that is unroutable or handed back as not
+   dispatchable runs nothing, settles with zero delivered, sends no
+   `grants/overload` report, and logs `batch.auction_grant_unroutable` with
+   the batch, order and grant ids and the model. Like every line of the Pool
+   worker, it does not name the provider; the control plane's book has the
+   provider of a grant id.
+   - Known limit: `CanDispatchPrepaid` checks only that the provider's adapter,
+     configuration, and prepaid key are present in this image. It does not
+     check per-model allowlists or prefixes enforced inside individual
+     adapters. Before sending anything upstream, adapters in `internal/llm`
+     refuse models outside their allowlists in `multi.go` (`doubleword`,
+     `perceptron-inc`, `openrouter`, `openrouter-exclusive`),
+     `bedrock_runtime.go` (`amazon-bedrock` `us.anthropic.*` profiles),
+     `maple.go` (`maple`), `privatemode.go` (`privatemode`), `cohere.go`
+     (`cohere` `command-` prefix), `near_ai.go` (`near-ai` pinned direct
+     domains), and `aws.go` (single-backend `llm_bedrock` model map). A grant
+     refused by one of those model checks is still counted as the provider's
+     failure and reported through `grants/overload`. (`scaledown.go` also
+     refuses unknown task names before sending, returning a local 400 error.)
 3. Pending items run up to `Concurrency` at a time through `ExecuteGranted` with
    zero per-item control-plane authorize, settle, or refund calls. Each item
    gets a 9-minute per-item time limit.
@@ -510,8 +708,9 @@ next tick. A scan whose page could not be listed starts at
 the first page next time and forgets its place inside the page:
 
 - A job left in `"registering"` for longer than the 5-minute sweep grace
-  stands for an `orders/register` call whose outcome is unknown; its buyer
-  was answered with an error. On every pass (30 seconds apart at the
+  stands for an `orders/register` call whose outcome is unknown, or for a
+  create whose registered write could not be confirmed and was shut out by
+  the abandon step; its buyer was answered with an error. On every pass (30 seconds apart at the
   earliest) the worker sends `orders/cancel` and then asks `orders/status`,
   and deletes the record (active job and sealed input) only on an answer
   that speaks about that order: a status of `canceled`, `expired` or
@@ -534,7 +733,8 @@ the first page next time and forgets its place inside the page:
   - The scan does not run in the quiet state, so while the control plane
     answers that Pool is off, a `registering` record and its order rest
     until Pool answers again or the record's end is reached.
-- Registered jobs before `ExpiresAt` that have work of their own left are
+- Registered jobs before `ExpiresAt` (except instant jobs that have not fallen
+  back; see "Pool Instant") that have work of their own left are
   taken up again whatever `orders/ready` lists: a job whose retry is due (a
   settle or a claim failed 30 seconds or more ago) and a job whose job lease
   ran out (its worker stopped). Its grants are resumed as in step 1. A job
@@ -542,11 +742,15 @@ the first page next time and forgets its place inside the page:
   the terminal jobs.
 - An `orders/status` answer that names another order is ignored: nothing is
   deleted, finished or run at the spot price on it.
-- Registered jobs at or past `ExpiresAt` settle/resume existing grants, check
-  `orders/status` (deferring with retry delay if the order is still
-  `pending_new`, `new`, or `partially_filled`), claim what is on offer and
-  run it (claim rounds until one returns nothing), and then, if requests are
-  still open, ask `orders/status` again. The status word alone does not end
+- Registered jobs at or past `ExpiresAt` (and instant jobs that have not
+  fallen back; see "Pool Instant") settle/resume existing grants, check
+  `orders/status`, claim what is on offer and run it (claim rounds until one
+  returns nothing), and then, if requests are still open, ask `orders/status`
+  again. If the first `orders/status` check finds the order still
+  `pending_new`, `new`, or `partially_filled`, an instant job before
+  `ExpiresAt` records `instant_fallback: true` and lets the job go cleanly
+  without claiming grants or setting a retry delay; a job at or past
+  `ExpiresAt` defers with a retry delay. The status word alone does not end
   an order: an order that expired or was canceled can still have a grant on
   offer (until the control plane lets it lapse) or claimed (until its lease
   ends), and such a grant is settled with a charge like any other. The
@@ -562,9 +766,11 @@ the first page next time and forgets its place inside the page:
   when the second answer says `expired` or `canceled` with that difference
   at zero, or `rejected` (an order that never rested). An answer without
   usable numbers does not end the order, and neither does `filled` while
-  requests are open here. Until then the job is let go with the retry delay
-  and the pass is repeated: what is on offer is claimed by a later pass or
-  lapses. What ends the wait is the control plane: a grant on offer ages out after its lapse age
+  requests are open here. Until then, if an instant job before `ExpiresAt`
+  reads `order_open` here, it records `instant_fallback: true` and lets the
+  job go cleanly without a retry delay; otherwise the job is let go with the
+  retry delay and the pass is repeated so what is on offer is claimed by a
+  later pass or lapses. What ends the wait is the control plane: a grant on offer ages out after its lapse age
   (180 seconds by default) and a claimed grant ends with its lease, after
   which the difference is zero. Every pass that waits, here or on the first
   answer, logs one line, `batch.auction_deadline_waiting`, with the status,

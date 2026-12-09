@@ -19,9 +19,10 @@ const (
 	auctionTerminalPrefix = "trustedrouter-batches/v1/auction/jobs/"
 	auctionArtifactPrefix = "trustedrouter-batches/v1/auction/artifacts/"
 
-	auctionStateRegistering   = "registering"
-	auctionStateRegisteredOld = "registered"
-	auctionStateRegistered    = "registered_2"
+	auctionStateRegistering    = "registering"
+	auctionStateRegisteredOld  = "registered"
+	auctionStateRegistered     = "registered_2"
+	auctionStateRegisteredOpen = "registered_open"
 
 	auctionGrantStateOpen       = "open"
 	auctionGrantStateClosing    = "closing"
@@ -65,8 +66,8 @@ type AuctionGrantClient interface {
 	AuctionGrantOverload(context.Context, trustedrouter.AuctionGrantOverloadRequest) (*trustedrouter.AuctionGrantOverloadResult, error)
 }
 
-// AuctionGrantExecutor runs one Pool batch item under a pre-matched
-// confidential grant with zero per-item control-plane calls.
+// AuctionGrantExecutor runs one Pool batch item under a pre-matched grant with
+// zero per-item control-plane calls.
 type AuctionGrantExecutor interface {
 	ExecuteGranted(
 		ctx context.Context,
@@ -81,10 +82,11 @@ type AuctionGrantExecutor interface {
 // AuctionOptions enables Pool batches on a batch Service. A nil pointer on
 // Options keeps Pool batches disabled.
 type AuctionOptions struct {
-	Orders   AuctionOrderClient
-	Grants   AuctionGrantClient
-	Executor AuctionGrantExecutor
-	Route    func(provider, model string) (upstreamModel string, ok bool)
+	Orders             AuctionOrderClient
+	Grants             AuctionGrantClient
+	Executor           AuctionGrantExecutor
+	Route              func(provider, model string) (upstreamModel string, ok bool)
+	CanDispatchPrepaid func(provider string) bool
 
 	// Timing overrides (zero selects the production default).
 	LivePollInterval   time.Duration
@@ -166,6 +168,11 @@ type auctionJob struct {
 	MinPrivacy      string `json:"min_privacy"`
 	MaxPrice        string `json:"max_price"`
 	FinishWithin    string `json:"finish_within"`
+	Instant         bool   `json:"instant,omitempty"`
+	// InstantFallback is recorded when an instant batch's deadline pass finds
+	// the order still open before ExpiresAt. Once set, the batch is handled as
+	// an ordinary 60-second batch while GET continues to report "instant".
+	InstantFallback bool   `json:"instant_fallback,omitempty"`
 	WorkspaceID     string `json:"workspace_id,omitempty"`
 	// CeilingPrice is informational only (orders/status does not carry it, so
 	// it can be 0 after a pending_new registration): nothing may read it for
@@ -183,11 +190,26 @@ type auctionJob struct {
 	SpotStarted bool `json:"spot_started,omitempty"`
 }
 
-func (j auctionJob) publicBatch() Batch {
-	b := j.Batch
-	b.Pool = &PoolInfo{
+func (j auctionJob) storedPoolInfo() *PoolInfo {
+	return &PoolInfo{
 		MaxPrice:     j.MaxPrice,
 		FinishWithin: j.FinishWithin,
+		OnDeadline:   j.OnDeadline,
+		MinPrivacy:   j.MinPrivacy,
+		OrderID:      j.OrderID,
+	}
+}
+
+func (j auctionJob) publicBatch() Batch {
+	b := j.Batch
+	finishWithin := j.FinishWithin
+	if j.Instant {
+		finishWithin = auctionFinishWithinInstant
+		b.CompletionWindow = auctionFinishWithinInstant
+	}
+	b.Pool = &PoolInfo{
+		MaxPrice:     j.MaxPrice,
+		FinishWithin: finishWithin,
 		OnDeadline:   j.OnDeadline,
 		MinPrivacy:   j.MinPrivacy,
 		OrderID:      j.OrderID,
@@ -204,19 +226,23 @@ func newAuctionJob(id, orderID, ownerHash string, req CreateRequest, now time.Ti
 	if grade == "" {
 		grade, _ = parseAuctionGrade(req.Model)
 	}
+	storedWindow := cfg.FinishWithin
+	if cfg.Instant {
+		storedWindow = auctionInstantFinishWithin
+	}
 	return auctionJob{
 		Batch: Batch{
 			ID:               id,
 			Object:           ObjectType,
 			Endpoint:         req.Endpoint,
 			Model:            req.Model,
-			CompletionWindow: cfg.FinishWithin,
+			CompletionWindow: storedWindow,
 			Status:           StatusValidating,
 			CreatedAt:        now.Unix(),
 			RequestCounts:    RequestCounts{Total: len(req.Requests)},
 			Pool: &PoolInfo{
 				MaxPrice:     cfg.MaxPrice,
-				FinishWithin: cfg.FinishWithin,
+				FinishWithin: storedWindow,
 				OnDeadline:   cfg.OnDeadline,
 				MinPrivacy:   cfg.MinPrivacy,
 				OrderID:      orderID,
@@ -232,7 +258,8 @@ func newAuctionJob(id, orderID, ownerHash string, req CreateRequest, now time.Ti
 		OnDeadline:      cfg.OnDeadline,
 		MinPrivacy:      cfg.MinPrivacy,
 		MaxPrice:        cfg.MaxPrice,
-		FinishWithin:    cfg.FinishWithin,
+		FinishWithin:    storedWindow,
+		Instant:         cfg.Instant,
 		State:           auctionStateRegistering,
 	}
 }
@@ -270,13 +297,22 @@ func decodeAuctionJob(data []byte) (auctionJob, error) {
 	if secsErr != nil || parsedSecs != aj.LifetimeSeconds || aj.CompletionWindow != aj.FinishWithin {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
+	if aj.Instant && (aj.LifetimeSeconds != auctionInstantLifetimeSeconds || aj.FinishWithin != auctionInstantFinishWithin) {
+		return aj, fmt.Errorf("invalid auction batch metadata")
+	}
+	if aj.InstantFallback && !aj.Instant {
+		return aj, fmt.Errorf("invalid auction batch metadata")
+	}
 	if aj.CeilingPrice < 0 || aj.HoldMicrodollars < 0 || aj.GrantCostMicrodollars < 0 {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
-	switch aj.State {
-	case auctionStateRegistering:
-	case auctionStateRegistered, auctionStateRegisteredOld:
+	switch {
+	case aj.State == auctionStateRegistering:
+	case auctionStateIsRegistered(aj.State) || aj.State == auctionStateRegisteredOld:
 		if aj.WorkspaceID == "" {
+			return aj, fmt.Errorf("invalid auction batch metadata")
+		}
+		if aj.State == auctionStateRegisteredOpen && aj.MinPrivacy != auctionMinPrivacyOpen {
 			return aj, fmt.Errorf("invalid auction batch metadata")
 		}
 	default:
@@ -479,6 +515,19 @@ func auctionGrantRecordName(id, grantID string) string {
 func auctionGrantKind(grantID string) string { return "grant:" + grantID }
 func auctionGatewayID(batchID string) string { return "pool:" + batchID }
 
+// auctionStateIsRegistered reports whether state is a registered job format
+// that this version runs.
+func auctionStateIsRegistered(state string) bool {
+	return state == auctionStateRegistered || state == auctionStateRegisteredOpen
+}
+
+func auctionRegisterGrade(grade, minPrivacy string) string {
+	if minPrivacy == auctionMinPrivacyOpen {
+		return grade + "-open"
+	}
+	return grade
+}
+
 func auctionSleepDefault(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -499,8 +548,132 @@ func parseAuctionExpiresAt(raw string) (time.Time, bool) {
 }
 
 // auctionCleanupTimeout bounds the removal of a refused pool batch's stored
-// objects.
-const auctionCleanupTimeout = 10 * time.Second
+// objects. auctionAbandonTimeout and auctionAbandonMaxRounds bound ending an
+// unanswered registered job or fencing a registering one.
+const (
+	auctionCleanupTimeout   = 10 * time.Second
+	auctionAbandonTimeout   = 10 * time.Second
+	auctionAbandonMaxRounds = 3
+)
+
+const auctionAbandonReasonCreateUnanswered = "create_unanswered"
+
+// abandonUnansweredAuctionJob makes a bounded attempt (at most
+// auctionAbandonMaxRounds read-and-write rounds within auctionAbandonTimeout),
+// independent of the request's context, to prevent an unanswered create from
+// running later. If the stored job still reads "registering" and is unleased,
+// it writes the same bytes back conditional on the read generation so any
+// in-flight registered write under the old generation is refused and the sweep
+// removes the record; on ErrPrecondition it reads again and continues. If the
+// job reads registered without a lease or worker progress, it ends it with
+// status "expired" and error code "create_unanswered". A job that is absent,
+// already terminal, held by a worker's lease, or already carrying worker
+// progress is left untouched.
+func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID string) {
+	abandonCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auctionAbandonTimeout)
+	defer cancel()
+
+	name := auctionActiveJobName(id)
+	for range auctionAbandonMaxRounds {
+		stored, err := s.store.Get(abandonCtx, name)
+		if errors.Is(err, ErrNotFound) {
+			return
+		}
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "read_failed")
+			return
+		}
+		decoded, err := decodeAuctionJob(stored.Data)
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "decode_failed")
+			return
+		}
+		now := s.now()
+		if decoded.State == auctionStateRegistering {
+			if decoded.LeaseOwner != "" || decoded.LeaseUntil > now.Unix() {
+				return
+			}
+			_, err := s.store.Put(abandonCtx, name, stored.Data, PutCondition{Generation: stored.Generation})
+			if err == nil {
+				return
+			}
+			if errors.Is(err, ErrPrecondition) {
+				continue
+			}
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "write_failed")
+			return
+		}
+		if !auctionStateIsRegistered(decoded.State) || decoded.terminal() {
+			return
+		}
+		if decoded.LeaseOwner != "" || decoded.LeaseUntil > now.Unix() ||
+			len(decoded.Grants) > 0 || len(decoded.KeptResults) > 0 ||
+			decoded.SpotStarted || decoded.GrantsSettled || decoded.GrantCostMicrodollars > 0 {
+			return
+		}
+
+		finalized := now.Unix()
+		decoded.Status = StatusExpired
+		decoded.FinalizedAt = &finalized
+		decoded.RequestCounts = RequestCounts{Total: decoded.RequestCounts.Total}
+		decoded.KeptResults = nil
+		decoded.Usage = nil
+		decoded.Error = map[string]any{
+			"message": "pool batch registration could not be confirmed",
+			"type":    "server_error",
+			"code":    auctionAbandonReasonCreateUnanswered,
+		}
+		decoded.Pool = decoded.storedPoolInfo()
+		decoded.LeaseOwner = ""
+		decoded.LeaseUntil = 0
+		decoded.NextAttemptAt = 0
+		decoded.Results = nil
+
+		encoded, err := json.Marshal(decoded)
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "encode_failed")
+			return
+		}
+		updated, err := s.store.Put(abandonCtx, name, encoded, PutCondition{Generation: stored.Generation})
+		if errors.Is(err, ErrPrecondition) {
+			return
+		}
+		if err != nil {
+			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "write_failed")
+			return
+		}
+		_ = s.moveFinishedAuctionJob(abandonCtx, decoded.ID, encoded, updated.Generation)
+		s.logf(
+			"batch.auction_abandoned id=%q order_id=%q reason=%q total=%d",
+			decoded.ID,
+			decoded.OrderID,
+			auctionAbandonReasonCreateUnanswered,
+			decoded.RequestCounts.Total,
+		)
+		return
+	}
+	s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "rounds_exhausted")
+}
+
+// auctionOrderCancelEnded reports whether an orders/cancel answer confirms
+// that orderID has ended in the control plane's book. A 404 order_not_found
+// counts, as it does for the sweep: an order the book does not have is given
+// no work. No other error does, and neither does an answer that names
+// another order.
+func auctionOrderCancelEnded(orderID string, res *trustedrouter.AuctionOrderCancelResult, err error) bool {
+	if err != nil {
+		return isAuctionOrderNotFound(err)
+	}
+	if res == nil || (res.OrderID != "" && res.OrderID != orderID) {
+		return false
+	}
+	switch res.Status {
+	case "canceled", "expired", "rejected":
+		return true
+	default:
+		return false
+	}
+}
 
 // removeAuctionObjects deletes the stored objects of a pool batch that was
 // refused. It runs apart from the request's context and within its own time
@@ -569,11 +742,14 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 	cleanup := func() {
 		s.removeAuctionObjects(ctx, activeObject, inputObject)
 	}
-	unknownOutcomeMessage := func(reason, message string) (*Batch, *APIError) {
-		_, _ = s.auction.Orders.AuctionOrderCancel(context.WithoutCancel(ctx), trustedrouter.AuctionOrderCancelRequest{
+	cancelOrder := func() (*trustedrouter.AuctionOrderCancelResult, error) {
+		return s.auction.Orders.AuctionOrderCancel(context.WithoutCancel(ctx), trustedrouter.AuctionOrderCancelRequest{
 			OrderID:          orderID,
 			APIKeyLookupHash: ownerLookupHash,
 		})
+	}
+	unknownOutcomeMessage := func(reason, message string) (*Batch, *APIError) {
+		_, _ = cancelOrder()
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), reason)
 		return nil, &APIError{
 			Status:  http.StatusServiceUnavailable,
@@ -590,10 +766,11 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		OrderID:          orderID,
 		BatchID:          id,
 		APIKeyLookupHash: ownerLookupHash,
-		Grade:            aj.Grade,
+		Grade:            auctionRegisterGrade(aj.Grade, aj.MinPrivacy),
 		LimitBPS:         req.pool.LimitBPS,
 		LifetimeSeconds:  req.pool.LifetimeSeconds,
 		OnDeadline:       req.pool.OnDeadline,
+		Instant:          req.pool.Instant,
 		Requests:         req.auctionBounds,
 	})
 	if regErr != nil {
@@ -610,15 +787,15 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 
 	outcome := *regRes
 	if outcome.Status == "pending_new" {
-		resolved, ok := s.pollAuctionPendingOrder(ctx, orderID, ownerLookupHash, outcome)
+		resolved, ok := s.pollAuctionPendingOrder(ctx, orderID, ownerLookupHash, outcome, req.pool.Instant)
 		if !ok {
 			return unknownOutcome("pending_unresolved")
 		}
 		outcome = resolved
 	}
 
-	switch outcome.Status {
-	case "rejected":
+	switch {
+	case outcome.Status == "rejected":
 		cleanup()
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d status=402 code=%q", id, orderID, len(req.Requests), "pool_insufficient_balance")
 		return nil, &APIError{
@@ -627,12 +804,15 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			Type:    "insufficient_balance_error",
 			Code:    "pool_insufficient_balance",
 		}
-	case "new", "partially_filled", "filled":
+	case auctionRegisterStatusAccepted(outcome.Status, req.pool.Instant):
 		expiresAt, ok := parseAuctionExpiresAt(outcome.ExpiresAt)
 		if !ok || outcome.WorkspaceID == "" || outcome.CeilingPrice < 0 || outcome.HoldMicrodollars < 0 {
 			return unknownOutcome("register_unusable_fields")
 		}
 		aj.State = auctionStateRegistered
+		if aj.MinPrivacy == auctionMinPrivacyOpen {
+			aj.State = auctionStateRegisteredOpen
+		}
 		aj.Status = StatusInProgress
 		aj.ExpiresAt = expiresAt.Unix()
 		aj.CeilingPrice = outcome.CeilingPrice
@@ -643,18 +823,36 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		if err != nil {
 			return unknownOutcome("encode_registered")
 		}
-		if _, err := s.store.Put(ctx, activeObject.Name, updatedData, PutCondition{Generation: activeObject.Generation}); err != nil {
+		registeredObj, err := s.store.Put(ctx, activeObject.Name, updatedData, PutCondition{Generation: activeObject.Generation})
+		confirmedAJ := aj
+		if err != nil {
 			// The write may have landed with its answer lost, and a job
 			// stored as registered is worked on. For a caller that has gone
 			// nothing is confirmed: no one would get the batch's id, so its
 			// order is canceled.
-			if ctx.Err() != nil || !s.confirmAuctionRegistered(ctx, id, updatedData, activeObject.Generation) {
-				return unknownOutcomeMessage("update_registered_failed",
-					"pool batch registration could not be confirmed; if it was registered, the batch is "+id)
+			var confirmed bool
+			if ctx.Err() == nil {
+				registeredObj, confirmedAJ, confirmed = s.confirmAuctionRegistered(ctx, id, aj, updatedData, activeObject.Generation)
+			}
+			if !confirmed {
+				cancelRes, cancelErr := cancelOrder()
+				if aj.Instant || auctionOrderCancelEnded(orderID, cancelRes, cancelErr) {
+					s.abandonUnansweredAuctionJob(ctx, id, orderID)
+				}
+				s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "update_registered_failed")
+				return nil, &APIError{
+					Status:  http.StatusServiceUnavailable,
+					Message: "pool batch registration could not be confirmed; if it was registered, the batch is " + id,
+					Type:    "server_error",
+					Code:    "pool_unavailable",
+				}
 			}
 		}
 		s.logf("batch.auction_created id=%q order_id=%q endpoint=%q grade=%q request_count=%d", id, orderID, req.Endpoint, aj.Grade, len(req.Requests))
 		publicBatch := aj.publicBatch()
+		if confirmedAJ.Instant && !confirmedAJ.terminal() {
+			s.startInstantAuctionDeadline(registeredObj, confirmedAJ)
+		}
 		return &publicBatch, nil
 	default:
 		return unknownOutcome("register_unknown_status")
@@ -690,18 +888,18 @@ func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []by
 // after the write that says so failed. The write is made again, apart from
 // the request's context; where it is refused, the stored job says whether an
 // earlier try landed.
-func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, data []byte, generation int64) bool {
+func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, aj auctionJob, data []byte, generation int64) (StoredObject, auctionJob, bool) {
 	ctx = context.WithoutCancel(ctx)
-	_, err := s.repeatAuctionWrite(ctx, auctionActiveJobName(id), data, PutCondition{Generation: generation})
+	stored, err := s.repeatAuctionWrite(ctx, auctionActiveJobName(id), data, PutCondition{Generation: generation})
 	if err == nil {
-		return true
+		return stored, aj, true
 	}
 	if !errors.Is(err, ErrPrecondition) {
-		return false
+		return StoredObject{}, auctionJob{}, false
 	}
 	for n := range auctionWriteRepeats {
 		if n > 0 && s.auctionWait(ctx, auctionWriteRepeatPause) != nil {
-			return false
+			return StoredObject{}, auctionJob{}, false
 		}
 		readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
 		stored, err := s.store.Get(readCtx, auctionActiveJobName(id))
@@ -711,15 +909,29 @@ func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, data 
 		}
 		cancel()
 		if errors.Is(err, ErrNotFound) {
-			return false
+			return StoredObject{}, auctionJob{}, false
 		}
 		if err != nil {
 			continue
 		}
-		aj, err := decodeAuctionJob(stored.Data)
-		return err == nil && aj.State == auctionStateRegistered
+		decoded, err := decodeAuctionJob(stored.Data)
+		if err == nil && auctionStateIsRegistered(decoded.State) {
+			return stored, decoded, true
+		}
+		return StoredObject{}, auctionJob{}, false
 	}
-	return false
+	return StoredObject{}, auctionJob{}, false
+}
+
+func auctionRegisterStatusAccepted(status string, instant bool) bool {
+	switch status {
+	case "new", "partially_filled", "filled":
+		return true
+	case "expired":
+		return instant
+	default:
+		return false
+	}
 }
 
 func (s *Service) pollAuctionPendingOrder(
@@ -727,6 +939,7 @@ func (s *Service) pollAuctionPendingOrder(
 	orderID string,
 	ownerLookupHash string,
 	initial trustedrouter.AuctionOrderRegisterResult,
+	instant bool,
 ) (trustedrouter.AuctionOrderRegisterResult, bool) {
 	sleep := s.auctionSleep
 	if sleep == nil {
@@ -749,14 +962,14 @@ func (s *Service) pollAuctionPendingOrder(
 		if statusRes == nil || (statusRes.OrderID != "" && statusRes.OrderID != orderID) {
 			return trustedrouter.AuctionOrderRegisterResult{}, false
 		}
-		switch statusRes.Status {
-		case "pending_new":
+		switch {
+		case statusRes.Status == "pending_new":
 			continue
-		case "rejected":
+		case statusRes.Status == "rejected":
 			merged := initial
 			merged.Status = "rejected"
 			return merged, true
-		case "new", "partially_filled", "filled":
+		case auctionRegisterStatusAccepted(statusRes.Status, instant):
 			if statusRes.HoldMicrodollars < 0 {
 				return trustedrouter.AuctionOrderRegisterResult{}, false
 			}

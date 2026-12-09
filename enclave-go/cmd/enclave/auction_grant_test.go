@@ -899,3 +899,267 @@ func TestAuctionGrantT8BodyOverridesCannotEscapeGrantRoute(t *testing.T) {
 		cp.assertZeroCalls(t)
 	})
 }
+
+func TestAuctionGrantOpenExecuteGrantedEndToEnd(t *testing.T) {
+	isolateProviderCircuits(t)
+	lookupHash := trustedrouter.LookupHash("buyer-secret-bearer")
+
+	openGrant := func(reveal bool) trustedrouter.AuctionGrant {
+		return trustedrouter.AuctionGrant{
+			GrantID:        "grant_open_e2e",
+			OrderID:        "order_open_e2e",
+			WorkspaceID:    "ws_buyer_1",
+			Provider:       "deepinfra",
+			Model:          "meta-llama/llama-3.3-70b-instruct",
+			UpstreamModel:  "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+			EndpointID:     "meta-llama/llama-3.3-70b-instruct@deepinfra/prepaid",
+			RevealProvider: reveal,
+			Open:           true,
+		}
+	}
+
+	endpoints := []struct {
+		name     string
+		endpoint string
+		body     string
+	}{
+		{
+			name:     "chat_completions",
+			endpoint: "/v1/chat/completions",
+			body:     `{"model":"professional","stream":false,"messages":[{"role":"user","content":"open auction prompt"}],"max_tokens":32}`,
+		},
+		{
+			name:     "responses",
+			endpoint: "/v1/responses",
+			body:     `{"model":"professional","stream":false,"input":"open auction prompt","max_output_tokens":32}`,
+		},
+		{
+			name:     "messages",
+			endpoint: "/v1/messages",
+			body:     `{"model":"professional","stream":false,"messages":[{"role":"user","content":"open auction prompt"}],"max_tokens":32}`,
+		},
+	}
+
+	for _, ep := range endpoints {
+		for _, reveal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("open_%s/reveal=%t", ep.name, reveal), func(t *testing.T) {
+				cp := newAuctionControlPlaneSpy(t)
+				provider := &auctionFakeLLM{inputTokens: 17, outputTokens: 29, text: "Hello open auction"}
+				executor := &batchEnclaveExecutor{
+					registry: auth.New(nil),
+					backend:  provider,
+					gateway:  cp.gateway(true),
+				}
+				grant := openGrant(reveal)
+
+				status, _, respBody, outcome, err := executor.ExecuteGranted(
+					context.Background(), lookupHash, ep.endpoint, []byte(ep.body), fmt.Sprintf("tr-batch:open:%s:%t", ep.name, reveal), grant,
+				)
+				if err != nil {
+					t.Fatalf("ExecuteGranted: %v", err)
+				}
+				if status != http.StatusOK {
+					t.Fatalf("status = %d body=%s, want 200", status, respBody)
+				}
+				cp.assertZeroCalls(t)
+
+				if !outcome.Authorized || !outcome.Settled || outcome.Failed ||
+					outcome.ProviderAttempts != 1 || outcome.Usage.InputTokens != 17 || outcome.Usage.OutputTokens != 29 {
+					t.Fatalf("unexpected outcome: %#v", outcome)
+				}
+				calls, opts, confs, dispatchOKs := provider.snapshot()
+				if calls != 1 || len(opts) != 1 {
+					t.Fatalf("provider calls = %d, want 1", calls)
+				}
+				if opts[0].Provider != grant.Provider || opts[0].Model != grant.Model ||
+					opts[0].UpstreamModel != grant.UpstreamModel || opts[0].EndpointID != grant.EndpointID {
+					t.Fatalf("provider options = %#v, want grant route %#v", opts[0], grant)
+				}
+				if confs[0] {
+					t.Fatal("open grant must not carry confidential floor")
+				}
+				if !dispatchOKs[0] {
+					t.Fatal("open grant dispatch was not approved")
+				}
+				provider.mu.Lock()
+				allowsPinned := provider.pinAllows[0][grant.Provider]
+				allowsOther := provider.pinAllows[0]["tinfoil"]
+				provider.mu.Unlock()
+				if !allowsPinned || allowsOther {
+					t.Fatalf("open grant pin at dispatch: allowsPinned=%t allowsOther=%t", allowsPinned, allowsOther)
+				}
+
+				var payload map[string]any
+				if err := json.Unmarshal(respBody, &payload); err != nil {
+					t.Fatalf("decode response JSON: %v body=%s", err, respBody)
+				}
+				if payload["model"] != grant.Model {
+					t.Fatalf("response model = %v, want %q", payload["model"], grant.Model)
+				}
+				usage, _ := payload["usage"].(map[string]any)
+				if usage == nil {
+					t.Fatalf("missing usage block in %s", respBody)
+				}
+				if _, hasCost := usage["cost_microdollars"]; hasCost {
+					t.Fatalf("unexpected cost_microdollars in granted response: %s", respBody)
+				}
+				if _, hasTotalCost := usage["total_cost_microdollars"]; hasTotalCost {
+					t.Fatalf("unexpected total_cost_microdollars in granted response: %s", respBody)
+				}
+				providerUsage, _ := usage["provider_usage"].(map[string]any)
+				if providerUsage == nil {
+					t.Fatalf("missing usage.provider_usage in %s", respBody)
+				}
+				if !reveal {
+					if providerUsage["selected_provider"] != "trustedrouter" {
+						t.Fatalf("selected_provider = %v, want trustedrouter", providerUsage["selected_provider"])
+					}
+					if _, hasEndpoint := providerUsage["selected_endpoint"]; hasEndpoint {
+						t.Fatalf("hidden response exposed selected_endpoint: %s", respBody)
+					}
+					for _, secret := range []string{grant.Provider, grant.EndpointID, grant.UpstreamModel, "msg_upstream_secret"} {
+						if bytes.Contains(respBody, []byte(secret)) {
+							t.Fatalf("hidden response leaked %q: %s", secret, respBody)
+						}
+					}
+				} else {
+					if providerUsage["selected_provider"] != grant.Provider {
+						t.Fatalf("selected_provider = %v, want %q", providerUsage["selected_provider"], grant.Provider)
+					}
+					if ep.endpoint != "/v1/messages" {
+						if providerUsage["selected_endpoint"] != grant.EndpointID {
+							t.Fatalf("selected_endpoint = %v, want %q", providerUsage["selected_endpoint"], grant.EndpointID)
+						}
+						trObj, _ := payload["trustedrouter"].(map[string]any)
+						routing, _ := trObj["routing"].(map[string]any)
+						if routing["selected_provider"] != grant.Provider || routing["selected_endpoint"] != grant.EndpointID {
+							t.Fatalf("trustedrouter.routing = %#v, want provider=%q endpoint=%q", routing, grant.Provider, grant.EndpointID)
+						}
+					}
+				}
+			})
+		}
+	}
+
+	t.Run("open_grant_dispatch_guard_refuses_other_provider", func(t *testing.T) {
+		cp := newAuctionControlPlaneSpy(t)
+		grant := openGrant(false)
+		var capturedCtx context.Context
+		provider := &dispatchContextCapturingLLM{
+			inner: &auctionFakeLLM{inputTokens: 17, outputTokens: 29, text: "Hello open auction"},
+			onInvoke: func(ctx context.Context) {
+				capturedCtx = ctx
+			},
+		}
+		executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
+		chatBody := []byte(`{"model":"professional","stream":false,"messages":[{"role":"user","content":"open prompt"}],"max_tokens":32}`)
+
+		status, _, respBody, outcome, err := executor.ExecuteGranted(
+			context.Background(), lookupHash, "/v1/chat/completions", chatBody, "tr-batch:open:dispatch-guard", grant,
+		)
+		if err != nil || status != http.StatusOK || !outcome.Settled {
+			t.Fatalf("ExecuteGranted = (%d, %s, %#v, %v)", status, respBody, outcome, err)
+		}
+		if capturedCtx == nil {
+			t.Fatal("dispatch context was not captured")
+		}
+		if !trustedrouter.PrivateDispatchAllowed(capturedCtx, grant.Provider, grant.Model, grant.UpstreamModel, "Credits", false) {
+			t.Fatal("PrivateDispatchAllowed refused pinned open grant provider")
+		}
+		if trustedrouter.PrivateDispatchAllowed(capturedCtx, "openai", grant.Model, grant.UpstreamModel, "Credits", false) {
+			t.Fatal("PrivateDispatchAllowed allowed unpinned open provider")
+		}
+		if trustedrouter.PrivateDispatchAllowed(capturedCtx, "chutes", "deepseek/deepseek-v3.2", "deepseek-ai/DeepSeek-V3.2-TEE", "Credits", false) {
+			t.Fatal("PrivateDispatchAllowed allowed unpinned confidential provider")
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("confidential_grant_keeps_floor_and_refuses_uncompiled", func(t *testing.T) {
+		chatBody := []byte(`{"model":"professional","stream":false,"messages":[{"role":"user","content":"conf prompt"}],"max_tokens":32}`)
+
+		cpOK := newAuctionControlPlaneSpy(t)
+		providerOK := &auctionFakeLLM{}
+		execOK := &batchEnclaveExecutor{registry: auth.New(nil), backend: providerOK, gateway: cpOK.gateway(true)}
+		confGrant := validAuctionGrant(false)
+
+		status, _, respBody, outcome, err := execOK.ExecuteGranted(
+			context.Background(), lookupHash, "/v1/chat/completions", chatBody, "tr-batch:conf:ok", confGrant,
+		)
+		if err != nil || status != http.StatusOK || !outcome.Settled {
+			t.Fatalf("confidential ExecuteGranted = (%d, %s, %#v, %v)", status, respBody, outcome, err)
+		}
+		calls, opts, confs, dispatchOKs := providerOK.snapshot()
+		if calls != 1 || opts[0].UpstreamModel != confGrant.UpstreamModel || !confs[0] || !dispatchOKs[0] {
+			t.Fatalf("confidential provider dispatch: calls=%d opts=%#v confs=%v dispatchOKs=%v", calls, opts, confs, dispatchOKs)
+		}
+		cpOK.assertZeroCalls(t)
+
+		cpDeny := newAuctionControlPlaneSpy(t)
+		providerDeny := &auctionFakeLLM{}
+		execDeny := &batchEnclaveExecutor{registry: auth.New(nil), backend: providerDeny, gateway: cpDeny.gateway(true)}
+		nonOpenUncompiled := openGrant(false)
+		nonOpenUncompiled.Open = false
+
+		status, _, respBody, outcome, err = execDeny.ExecuteGranted(
+			context.Background(), lookupHash, "/v1/chat/completions", chatBody, "tr-batch:conf:deny", nonOpenUncompiled,
+		)
+		if err != nil {
+			t.Fatalf("ExecuteGranted: %v", err)
+		}
+		if status != http.StatusServiceUnavailable || outcome.Authorized || !outcome.Failed || outcome.ErrorType != "confidential_route_unavailable" {
+			t.Fatalf("status=%d body=%s outcome=%#v, want 503 confidential_route_unavailable", status, respBody, outcome)
+		}
+		if denyCalls, _, _, _ := providerDeny.snapshot(); denyCalls != 0 {
+			t.Fatalf("provider calls = %d, want 0", denyCalls)
+		}
+		cpDeny.assertZeroCalls(t)
+	})
+
+	t.Run("open_grant_under_confidential_only_context_is_refused", func(t *testing.T) {
+		cp := newAuctionControlPlaneSpy(t)
+		provider := &auctionFakeLLM{}
+		executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
+		chatBody := []byte(`{"model":"professional","stream":false,"messages":[{"role":"user","content":"open prompt"}],"max_tokens":32}`)
+
+		ctx := trustedrouter.WithRequestPrivacy(context.Background(), "", nil, &types.ProviderRouting{
+			MinPrivacy: "confidential",
+		})
+		status, _, respBody, outcome, err := executor.ExecuteGranted(
+			ctx, lookupHash, "/v1/chat/completions", chatBody, "tr-batch:open:conf-ctx", openGrant(false),
+		)
+		if err != nil {
+			t.Fatalf("ExecuteGranted: %v", err)
+		}
+		if status != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d body=%s, want 503 confidential_route_unavailable", status, respBody)
+		}
+		if outcome.Authorized || outcome.Settled || !outcome.Failed ||
+			outcome.ErrorStatus != http.StatusServiceUnavailable ||
+			outcome.ErrorType != "confidential_route_unavailable" {
+			t.Fatalf("unexpected outcome under confidential-only context: %#v", outcome)
+		}
+		if calls, _, _, _ := provider.snapshot(); calls != 0 {
+			t.Fatalf("provider calls = %d, want 0", calls)
+		}
+		cp.assertZeroCalls(t)
+	})
+}
+
+type dispatchContextCapturingLLM struct {
+	inner    llm.Client
+	onInvoke func(context.Context)
+}
+
+func (c *dispatchContextCapturingLLM) InvokeStreaming(
+	ctx context.Context,
+	req *types.OpenAIChatRequest,
+	body *types.AnthropicMessagesRequest,
+	out io.Writer,
+	options ...llm.InvokeOptions,
+) error {
+	if c.onInvoke != nil {
+		c.onInvoke(ctx)
+	}
+	return c.inner.InvokeStreaming(ctx, req, body, out, options...)
+}

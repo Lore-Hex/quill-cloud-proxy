@@ -296,6 +296,14 @@ func newWorkerHarness(t *testing.T, opts ...func(*Options, *AuctionOptions)) *wo
 		Grants:   h.grants,
 		Executor: h.grantExec,
 		Route:    trustedrouter.ConfidentialAuctionRoute,
+		CanDispatchPrepaid: func(provider string) bool {
+			switch provider {
+			case "openai", "deepinfra", "chutes":
+				return true
+			default:
+				return false
+			}
+		},
 	}
 	svcOpts := Options{
 		Store:         h.store,
@@ -1111,6 +1119,530 @@ func TestAuctionWorkerT5UnroutableGrantSettlesZero(t *testing.T) {
 	if !foundLog {
 		t.Fatalf("missing batch.auction_grant_unroutable log line: %v", h.logLines())
 	}
+}
+
+func TestAuctionWorkerOpenGrantRouting(t *testing.T) {
+	t.Parallel()
+
+	openPoolCreateBody := func() []byte {
+		return []byte(`{
+			"endpoint": "/v1/chat/completions",
+			"model": "professional",
+			"pool": {
+				"max_price": "85%",
+				"finish_within": "4h",
+				"on_deadline": "spot",
+				"min_privacy": "open"
+			},
+			"requests": [
+				{"custom_id": "open-item-0", "body": {"messages": [{"role": "user", "content": "first prompt"}]}},
+				{"custom_id": "open-item-1", "body": {"messages": [{"role": "user", "content": "second prompt"}], "max_tokens": 512}}
+			]
+		}`)
+	}
+
+	t.Run("confidential_order_uncompiled_pair_with_upstream_model_is_unroutable", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, validPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_conf_uncompiled",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "openai/gpt-4o",
+						UpstreamModel: "gpt-4o-2026",
+						Provider:      "openai",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=0", h.grants.settleReqs)
+		}
+		if got := countLogLines(h, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+	})
+
+	t.Run("open_order_uncompiled_pair_with_upstream_model_runs_open_grant", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:        "grant_open_uncompiled",
+						OrderID:        orderID,
+						Quantity:       2,
+						Model:          "openai/gpt-4o",
+						UpstreamModel:  "gpt-4o-2026",
+						Provider:       "openai",
+						RevealProvider: true,
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 2 {
+			t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
+		}
+		wantGrant := trustedrouter.AuctionGrant{
+			GrantID:        "grant_open_uncompiled",
+			OrderID:        orderID,
+			WorkspaceID:    "ws_buyer_1",
+			Provider:       "openai",
+			Model:          "openai/gpt-4o",
+			UpstreamModel:  "gpt-4o-2026",
+			EndpointID:     "openai/gpt-4o@openai/prepaid",
+			RevealProvider: true,
+			Open:           true,
+		}
+		for i, call := range h.grantExec.calls {
+			if call.grant != wantGrant {
+				t.Fatalf("call[%d].grant = %#v, want %#v", i, call.grant, wantGrant)
+			}
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=2", h.grants.settleReqs)
+		}
+		if len(h.grants.overloadReqs) != 0 {
+			t.Fatalf("overload reqs = %#v, want 0", h.grants.overloadReqs)
+		}
+	})
+
+	t.Run("open_order_unknown_provider_is_unroutable_with_no_overload", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_unknown_provider",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "vendor/new-model",
+						UpstreamModel: "new-model-v1",
+						Provider:      "future-provider",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=0", h.grants.settleReqs)
+		}
+		if len(h.grants.overloadReqs) != 0 {
+			t.Fatalf("overload reqs = %#v, want 0", h.grants.overloadReqs)
+		}
+		if got := countLogLines(h, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+	})
+
+	t.Run("open_order_nil_can_dispatch_is_unroutable", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t, func(_ *Options, a *AuctionOptions) {
+			a.CanDispatchPrepaid = nil
+		})
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_nil_check",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "openai/gpt-4o",
+						UpstreamModel: "gpt-4o-2026",
+						Provider:      "openai",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=0", h.grants.settleReqs)
+		}
+		if len(h.grants.overloadReqs) != 0 {
+			t.Fatalf("overload reqs = %#v, want 0", h.grants.overloadReqs)
+		}
+		if got := countLogLines(h, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+	})
+
+	t.Run("open_order_compiled_pair_uses_compiled_upstream_with_open_false", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_compiled",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "moonshotai/kimi-k3",
+						UpstreamModel: "different-upstream-from-control-plane",
+						Provider:      "chutes",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 2 {
+			t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
+		}
+		wantGrant := trustedrouter.AuctionGrant{
+			GrantID:        "grant_open_compiled",
+			OrderID:        orderID,
+			WorkspaceID:    "ws_buyer_1",
+			Provider:       "chutes",
+			Model:          "moonshotai/kimi-k3",
+			UpstreamModel:  "moonshotai/Kimi-K3-TEE",
+			EndpointID:     "moonshotai/kimi-k3@chutes/prepaid",
+			RevealProvider: false,
+			Open:           false,
+		}
+		for i, call := range h.grantExec.calls {
+			if call.grant != wantGrant {
+				t.Fatalf("call[%d].grant = %#v, want %#v", i, call.grant, wantGrant)
+			}
+		}
+	})
+
+	t.Run("open_order_compiled_pair_with_surrounding_spaces_runs_compiled_confidential", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_compiled_spaces",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         " moonshotai/kimi-k3 ",
+						UpstreamModel: "different-upstream-from-control-plane",
+						Provider:      "  chutes\t",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 2 {
+			t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
+		}
+		wantGrant := trustedrouter.AuctionGrant{
+			GrantID:        "grant_open_compiled_spaces",
+			OrderID:        orderID,
+			WorkspaceID:    "ws_buyer_1",
+			Provider:       "chutes",
+			Model:          "moonshotai/kimi-k3",
+			UpstreamModel:  "moonshotai/Kimi-K3-TEE",
+			EndpointID:     "moonshotai/kimi-k3@chutes/prepaid",
+			RevealProvider: false,
+			Open:           false,
+		}
+		for i, call := range h.grantExec.calls {
+			if call.grant != wantGrant {
+				t.Fatalf("call[%d].grant = %#v, want %#v", i, call.grant, wantGrant)
+			}
+		}
+	})
+
+	t.Run("direct_runAuctionGrant_pins_min_privacy_open_clause", func(t *testing.T) {
+		t.Parallel()
+		runDirect := func(t *testing.T, minPrivacy string) (*workerHarness, error) {
+			t.Helper()
+			h := newWorkerHarness(t)
+			// Return a local refusal so a dispatched call never writes to storage.
+			h.grantExec.fn = func(context.Context, string, string, []byte, string, trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusBadGateway, "", nil, trustedrouter.AuctionGrantOutcome{}, nil
+			}
+			leaseCtx, cancelLease := context.WithCancel(t.Context())
+			defer cancelLease()
+			lease := &auctionJobLease{service: h.service, claimGeneration: 1}
+			lease.leaseUntil.Store(h.clock.Now().Add(time.Hour).Unix())
+			aj := auctionJob{
+				Batch: Batch{
+					ID:       "batch_pool_direct_min_privacy",
+					Endpoint: "/v1/chat/completions",
+				},
+				OrderID:     "order_direct_min_privacy",
+				WorkspaceID: "ws_buyer_1",
+				State:       auctionStateRegisteredOpen,
+				MinPrivacy:  minPrivacy,
+			}
+			payload := auctionEncryptedPayload{
+				APIKeyLookupHash: "hash",
+				Requests:         []Request{{CustomID: "r0", Body: json.RawMessage(`{"messages":[{"role":"user","content":"hi"}]}`)}},
+				Bounds:           []trustedrouter.AuctionRequestBound{{16, 16}},
+			}
+			states := make([]auctionItemState, 1)
+			pending := []int{0}
+			grant := trustedrouter.AuctionClaimedGrant{
+				GrantID:       "grant_direct_min_privacy",
+				OrderID:       aj.OrderID,
+				Quantity:      1,
+				Model:         "openai/gpt-4o",
+				UpstreamModel: "gpt-4o-2026",
+				Provider:      "openai",
+			}
+			err := h.service.runAuctionGrant(leaseCtx, cancelLease, lease, aj, payload, states, &pending, grant, nil)
+			return h, err
+		}
+
+		// State registered_open with min_privacy confidential must still refuse an open grant.
+		hConf, err := runDirect(t, auctionMinPrivacyConfidential)
+		if err != nil {
+			t.Fatalf("runAuctionGrant(confidential): %v", err)
+		}
+		if len(hConf.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0 when MinPrivacy=confidential", len(hConf.grantExec.calls))
+		}
+		if got := countLogLines(hConf, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+
+		// Flipping only MinPrivacy to open dispatches the open grant, pinning the clause.
+		hOpen, err := runDirect(t, auctionMinPrivacyOpen)
+		if err != nil {
+			t.Fatalf("runAuctionGrant(open): %v", err)
+		}
+		if len(hOpen.grantExec.calls) != 1 || !hOpen.grantExec.calls[0].grant.Open {
+			t.Fatalf("ExecuteGranted calls = %#v, want 1 open grant call when MinPrivacy=open", hOpen.grantExec.calls)
+		}
+	})
+
+	t.Run("open_order_uncompiled_pair_empty_upstream_model_is_unroutable", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_open_empty_upstream",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "openai/gpt-4o",
+						UpstreamModel: "",
+						Provider:      "openai",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=0", h.grants.settleReqs)
+		}
+		if got := countLogLines(h, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+	})
+
+	t.Run("open_order_in_registered_2_state_uncompiled_pair_is_unroutable", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+		// Simulate an open order placed before this release: sits in the plain
+		// book under registered_2, so only compiled confidential routes may run.
+		markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+			aj.State = auctionStateRegistered
+		})
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_legacy_open_uncompiled",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "openai/gpt-4o",
+						UpstreamModel: "gpt-4o-2026",
+						Provider:      "openai",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 0 {
+			t.Fatalf("ExecuteGranted calls = %d, want 0", len(h.grantExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 0 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=0", h.grants.settleReqs)
+		}
+		if got := countLogLines(h, "batch.auction_grant_unroutable "); got != 1 {
+			t.Fatalf("unroutable log lines = %d, want 1", got)
+		}
+	})
+
+	t.Run("open_order_in_registered_2_state_compiled_pair_runs_confidential", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openPoolCreateBody())
+		orderID := created.Pool.OrderID
+		markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+			aj.State = auctionStateRegistered
+		})
+
+		h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+			return &trustedrouter.AuctionOrdersReadyResult{
+				Orders: []trustedrouter.AuctionReadyOrder{{OrderID: orderID, BatchID: created.ID}},
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_legacy_open_compiled",
+						OrderID:       orderID,
+						Quantity:      2,
+						Model:         "moonshotai/kimi-k3",
+						UpstreamModel: "different-upstream-from-control-plane",
+						Provider:      "chutes",
+					},
+				},
+			}, nil
+		}
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 2 {
+			t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
+		}
+		for i, call := range h.grantExec.calls {
+			if call.grant.Open || call.grant.UpstreamModel != "moonshotai/Kimi-K3-TEE" {
+				t.Fatalf("call[%d].grant = %#v, want compiled confidential grant", i, call.grant)
+			}
+		}
+	})
 }
 
 // T6: Provider failed (with status 529 and with status 0 -> 504).
@@ -2696,6 +3228,1013 @@ func TestAuctionWorkerAdditionalInvariants(t *testing.T) {
 			if _, exists := h.store.snapshotObjects()[auctionTerminalJobName(created.ID)]; exists {
 				t.Fatalf("terminal job written while grant was %q", state)
 			}
+		}
+	})
+}
+
+// startParkedAuctionWorker starts h.service and waits until its auction worker
+// loop completes its initial empty tick and enters the live poll sleep, so no
+// later tick or scan runs unless the test calls it explicitly.
+func startParkedAuctionWorker(t *testing.T, h *workerHarness) (context.Context, context.CancelFunc) {
+	t.Helper()
+	workerCtx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	parked := make(chan struct{})
+	var parkOnce sync.Once
+	h.service.auctionSleep = func(ctx context.Context, d time.Duration) error {
+		if d == h.service.auction.LivePollInterval {
+			parkOnce.Do(func() { close(parked) })
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return ctx.Err()
+	}
+	h.service.Start(workerCtx)
+	<-parked
+	return workerCtx, cancel
+}
+
+func instantPoolCreateBody(onDeadline, minPrivacy string, count int) []byte {
+	pool := fmt.Sprintf(`"max_price":"85%%","finish_within":"instant","on_deadline":%q`, onDeadline)
+	if minPrivacy != "" {
+		pool += fmt.Sprintf(`,"min_privacy":%q`, minPrivacy)
+	}
+	reqs := make([]string, count)
+	for i := range count {
+		reqs[i] = fmt.Sprintf(`{"custom_id":"item-%d","body":{"messages":[{"role":"user","content":"prompt-%d"}]}}`, i, i)
+	}
+	return []byte(fmt.Sprintf(
+		`{"endpoint":"/v1/chat/completions","model":"professional","pool":{%s},"requests":[%s]}`,
+		pool, strings.Join(reqs, ","),
+	))
+}
+
+// Tests (b), (c), (d), (e), (f), (g), (h) and additional invariants for Pool Instant.
+func TestAuctionInstantExecutionPaths(t *testing.T) {
+	t.Parallel()
+
+	// (b) Fully matched: register answers "filled" with grants on offer;
+	// immediate background pass starts without advancing clock or running a
+	// scan, POST does not wait for it, canceling POST ctx does not cancel it,
+	// and every item runs under a grant with nothing at spot.
+	t.Run("fully_matched_starts_immediately_without_blocking_post", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		startParkedAuctionWorker(t, h)
+
+		statusEntered := make(chan struct{})
+		releasePass := make(chan struct{})
+		var statusOnce sync.Once
+
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			if !req.Instant || req.LifetimeSeconds != 60 {
+				t.Errorf("register req = %#v, want Instant=true LifetimeSeconds=60", req)
+			}
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "filled",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 20000,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(ctx context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			statusOnce.Do(func() { close(statusEntered) })
+			select {
+			case <-releasePass:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "filled",
+				Quantity:       2,
+				FilledQuantity: 0,
+				OpenQuantity:   0,
+			}, nil
+		}
+		var claimCount atomic.Int32
+		h.grants.claimFn = func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claimCount.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:  "grant_instant_full",
+						OrderID:  req.OrderID,
+						Quantity: 2,
+						Price:    2500,
+						Model:    "moonshotai/kimi-k3",
+						Provider: "chutes",
+					},
+				},
+			}, nil
+		}
+
+		// Use a request context that is canceled right after Create returns.
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		created, apiErr := h.service.Create(reqCtx, "sk-tr-owner", instantPoolCreateBody("spot", "", 2))
+		cancelReq()
+		if apiErr != nil {
+			t.Fatalf("Create: %#v", apiErr)
+		}
+		if created.Status != StatusInProgress || created.CompletionWindow != "instant" ||
+			created.Pool == nil || created.Pool.FinishWithin != "instant" {
+			t.Fatalf("POST answer = %#v, want in_progress with instant window", created)
+		}
+
+		// The immediate pass started in the background (POST returned while it blocked).
+		select {
+		case <-statusEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("immediate deadline pass did not start after Create")
+		}
+		close(releasePass)
+		h.service.waitAuctionWorkerIdle()
+
+		if len(h.grantExec.calls) != 2 {
+			t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
+		}
+		if len(h.ordExec.calls) != 0 {
+			t.Fatalf("spot calls = %d, want 0", len(h.ordExec.calls))
+		}
+		if len(h.grants.settleReqs) != 1 || h.grants.settleReqs[0].DeliveredQuantity != 2 {
+			t.Fatalf("settle reqs = %#v, want 1 with delivered=2", h.grants.settleReqs)
+		}
+
+		// GET shows completed, "instant" window, and both results.
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil {
+			t.Fatalf("PrepareGet: %#v", getErr)
+		}
+		if got.Status != StatusCompleted || got.CompletionWindow != "instant" ||
+			got.Pool == nil || got.Pool.FinishWithin != "instant" ||
+			got.RequestCounts != (RequestCounts{Total: 2, Completed: 2, Failed: 0}) ||
+			len(got.Results) != 2 {
+			t.Fatalf("GET = %#v", got)
+		}
+	})
+
+	// (c) Partly matched: register answers "expired"; granted items run under
+	// grants and the rest runs at spot (on_deadline=spot) or stays unrun
+	// (on_deadline=cancel).
+	for _, tc := range []struct {
+		name          string
+		onDeadline    string
+		wantStatus    string
+		wantSpotCalls int
+		wantCompleted int
+		wantResultLen int
+	}{
+		{"partly_matched_spot", "spot", StatusCompleted, 2, 3, 3},
+		{"partly_matched_cancel", "cancel", StatusExpired, 0, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			startParkedAuctionWorker(t, h)
+
+			var settled atomic.Bool
+			h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+				return &trustedrouter.AuctionOrderRegisterResult{
+					OrderID:          req.OrderID,
+					Status:           "expired",
+					CeilingPrice:     4200,
+					HoldMicrodollars: 10000,
+					ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+					Created:          true,
+					WorkspaceID:      "ws_buyer_1",
+				}, nil
+			}
+			h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				filled := 0
+				if settled.Load() {
+					filled = 1
+				}
+				return &trustedrouter.AuctionOrderStatusResult{
+					OrderID:        req.OrderID,
+					Status:         "expired",
+					Quantity:       3,
+					FilledQuantity: filled,
+					OpenQuantity:   2,
+				}, nil
+			}
+			var claims atomic.Int32
+			h.grants.claimFn = func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+				if claims.Add(1) > 1 {
+					return &trustedrouter.AuctionGrantsClaimResult{}, nil
+				}
+				return &trustedrouter.AuctionGrantsClaimResult{
+					Grants: []trustedrouter.AuctionClaimedGrant{
+						{
+							GrantID:  "grant_instant_partial",
+							OrderID:  req.OrderID,
+							Quantity: 1,
+							Price:    2500,
+							Model:    "moonshotai/kimi-k3",
+							Provider: "chutes",
+						},
+					},
+				}, nil
+			}
+			h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				settled.Store(true)
+				return &trustedrouter.AuctionGrantSettleResult{
+					GrantID:             req.GrantID,
+					Status:              "settled",
+					ChargedMicrodollars: 3000,
+				}, nil
+			}
+
+			created := h.createPoolBatch(t, instantPoolCreateBody(tc.onDeadline, "", 3))
+			h.service.waitAuctionWorkerIdle()
+
+			if len(h.grantExec.calls) != 1 {
+				t.Fatalf("grant calls = %d, want 1", len(h.grantExec.calls))
+			}
+			if len(h.ordExec.calls) != tc.wantSpotCalls {
+				t.Fatalf("spot calls = %d, want %d", len(h.ordExec.calls), tc.wantSpotCalls)
+			}
+			got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+			if getErr != nil {
+				t.Fatalf("PrepareGet: %#v", getErr)
+			}
+			wantCounts := RequestCounts{Total: 3, Completed: tc.wantCompleted, Failed: 0}
+			if got.Status != tc.wantStatus || got.RequestCounts != wantCounts || len(got.Results) != tc.wantResultLen {
+				t.Fatalf("GET = status %q counts %#v results %d, want %q %#v %d",
+					got.Status, got.RequestCounts, len(got.Results), tc.wantStatus, wantCounts, tc.wantResultLen)
+			}
+			if got.CompletionWindow != "instant" || got.Pool == nil || got.Pool.FinishWithin != "instant" {
+				t.Fatalf("GET window/pool = %q / %#v, want instant", got.CompletionWindow, got.Pool)
+			}
+		})
+	}
+
+	// (d) Nothing matched: all at spot, or nothing run with "cancel".
+	for _, tc := range []struct {
+		name          string
+		onDeadline    string
+		wantStatus    string
+		wantSpotCalls int
+		wantCompleted int
+		wantUsageNil  bool
+	}{
+		{"nothing_matched_spot", "spot", StatusCompleted, 2, 2, false},
+		{"nothing_matched_cancel", "cancel", StatusExpired, 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			startParkedAuctionWorker(t, h)
+
+			h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+				return &trustedrouter.AuctionOrderRegisterResult{
+					OrderID:          req.OrderID,
+					Status:           "expired",
+					CeilingPrice:     4200,
+					HoldMicrodollars: 0,
+					ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+					Created:          true,
+					WorkspaceID:      "ws_buyer_1",
+				}, nil
+			}
+			h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				return &trustedrouter.AuctionOrderStatusResult{
+					OrderID:        req.OrderID,
+					Status:         "expired",
+					Quantity:       2,
+					FilledQuantity: 0,
+					OpenQuantity:   2,
+				}, nil
+			}
+
+			created := h.createPoolBatch(t, instantPoolCreateBody(tc.onDeadline, "", 2))
+			h.service.waitAuctionWorkerIdle()
+
+			if len(h.grantExec.calls) != 0 {
+				t.Fatalf("grant calls = %d, want 0", len(h.grantExec.calls))
+			}
+			if len(h.ordExec.calls) != tc.wantSpotCalls {
+				t.Fatalf("spot calls = %d, want %d", len(h.ordExec.calls), tc.wantSpotCalls)
+			}
+			got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+			if getErr != nil {
+				t.Fatalf("PrepareGet: %#v", getErr)
+			}
+			wantCounts := RequestCounts{Total: 2, Completed: tc.wantCompleted, Failed: 0}
+			if got.Status != tc.wantStatus || got.RequestCounts != wantCounts || (got.Usage == nil) != tc.wantUsageNil || len(got.Results) != tc.wantCompleted {
+				t.Fatalf("GET = %#v", got)
+			}
+			if got.CompletionWindow != "instant" || got.Pool == nil || got.Pool.FinishWithin != "instant" {
+				t.Fatalf("GET window/pool = %q / %#v, want instant", got.CompletionWindow, got.Pool)
+			}
+		})
+	}
+
+	// (e) Still open at the first pass before ExpiresAt: records fallback to
+	// ordinary 60s handling and lets the job go cleanly (NextAttemptAt == 0);
+	// scans before ExpiresAt leave it alone; at ExpiresAt, if the order is
+	// still open, it waits with RetryDelay and finishes once the order ends.
+	t.Run("still_open_falls_back_before_expires_at_and_retries_past_expires_at", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		startParkedAuctionWorker(t, h)
+
+		var orderEnded atomic.Bool
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "new",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 20000,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			if !orderEnded.Load() {
+				return &trustedrouter.AuctionOrderStatusResult{
+					OrderID:        req.OrderID,
+					Status:         "new",
+					Quantity:       2,
+					FilledQuantity: 0,
+					OpenQuantity:   2,
+				}, nil
+			}
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "expired",
+				Quantity:       2,
+				FilledQuantity: 0,
+				OpenQuantity:   2,
+			}, nil
+		}
+
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 2))
+		h.service.waitAuctionWorkerIdle()
+
+		// First pass saw "new" before ExpiresAt: recorded fallback, logged order_open,
+		// released cleanly (NextAttemptAt == 0), claimed and ran nothing.
+		if len(h.orders.statusReqs) != 1 || len(h.grants.claimReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+			t.Fatalf("after first pass: status=%d claims=%d grant=%d spot=%d, want 1/0/0/0",
+				len(h.orders.statusReqs), len(h.grants.claimReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+		}
+		if got := countLogLines(h, "batch.auction_deadline_waiting "); got != 1 {
+			t.Fatalf("deadline waiting logs = %d, want 1: %v", got, h.logLines())
+		}
+		foundOpenReason := false
+		for _, line := range h.logLines() {
+			if strings.HasPrefix(line, "batch.auction_deadline_waiting ") && strings.Contains(line, `reason="order_open"`) {
+				foundOpenReason = true
+			}
+		}
+		if !foundOpenReason {
+			t.Fatalf("missing order_open waiting log: %v", h.logLines())
+		}
+		fallenBackJob := readActiveAuctionJob(t, h, created.ID)
+		if !fallenBackJob.Instant || !fallenBackJob.InstantFallback || fallenBackJob.NextAttemptAt != 0 || fallenBackJob.LeaseOwner != "" {
+			t.Fatalf("fallen-back job = %#v, want Instant=true InstantFallback=true NextAttemptAt=0 LeaseOwner=''", fallenBackJob)
+		}
+
+		// Before ExpiresAt, scans leave the fallen-back job alone (ordinary 60s handling).
+		h.clock.Advance(30 * time.Second)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if len(h.orders.statusReqs) != 1 {
+			t.Fatalf("status calls before ExpiresAt = %d, want 1", len(h.orders.statusReqs))
+		}
+
+		// At ExpiresAt, if the order is still open, the deadline pass waits with RetryDelay.
+		h.clock.Advance(30 * time.Second)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if len(h.orders.statusReqs) != 2 {
+			t.Fatalf("status calls at ExpiresAt = %d, want 2", len(h.orders.statusReqs))
+		}
+		waitingJob := readActiveAuctionJob(t, h, created.ID)
+		if waitingJob.NextAttemptAt != h.clock.Now().Add(defaultAuctionRetryDelay).Unix() {
+			t.Fatalf("NextAttemptAt past ExpiresAt = %d, want %d", waitingJob.NextAttemptAt, h.clock.Now().Add(defaultAuctionRetryDelay).Unix())
+		}
+
+		// Once RetryDelay elapses and the order ended, the next scan finishes the batch.
+		orderEnded.Store(true)
+		h.clock.Advance(defaultAuctionRetryDelay)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+
+		if len(h.ordExec.calls) != 2 {
+			t.Fatalf("spot calls after retry = %d, want 2", len(h.ordExec.calls))
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || got.RequestCounts.Completed != 2 || got.CompletionWindow != "instant" {
+			t.Fatalf("GET after retry = (%#v, %#v)", got, getErr)
+		}
+	})
+
+	// (f) Instance stops after registering and before the pass: a fresh service
+	// on the same storage picks the job up from the scan at once (clock not
+	// advanced past ExpiresAt) and finishes it.
+	t.Run("fresh_service_scan_picks_up_instant_job_before_expires_at", func(t *testing.T) {
+		t.Parallel()
+		h1 := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.WorkerID = "instance-1"
+		})
+		h1.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "filled",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 20000,
+				ExpiresAt:        h1.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		// Instance 1 registers and stores the job, then stops before running any pass.
+		created := h1.createPoolBatch(t, instantPoolCreateBody("spot", "", 2))
+		if len(h1.orders.statusReqs) != 0 || len(h1.grants.claimReqs) != 0 {
+			t.Fatalf("instance 1 ran pass before stop: status=%d claims=%d", len(h1.orders.statusReqs), len(h1.grants.claimReqs))
+		}
+
+		// Fresh service on the exact same storage and same clock (60s before ExpiresAt).
+		orders2 := &fakeAuctionOrders{
+			statusFn: func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				return &trustedrouter.AuctionOrderStatusResult{
+					OrderID:        req.OrderID,
+					Status:         "filled",
+					Quantity:       2,
+					FilledQuantity: 0,
+					OpenQuantity:   0,
+				}, nil
+			},
+		}
+		var claims2 atomic.Int32
+		grants2 := &fakeAuctionGrants{
+			claimFn: func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+				if claims2.Add(1) > 1 {
+					return &trustedrouter.AuctionGrantsClaimResult{}, nil
+				}
+				return &trustedrouter.AuctionGrantsClaimResult{
+					Grants: []trustedrouter.AuctionClaimedGrant{
+						{
+							GrantID:  "grant_fresh_service",
+							OrderID:  req.OrderID,
+							Quantity: 2,
+							Price:    2500,
+							Model:    "moonshotai/kimi-k3",
+							Provider: "chutes",
+						},
+					},
+				}, nil
+			},
+		}
+		grantExec2 := &fakeAuctionGrantExecutor{}
+		ordExec2 := &fakeOrdinaryExecutor{}
+		svc2, err := New(Options{
+			Store:         h1.store.inner,
+			Protector:     h1.protector,
+			Keys:          allowKeys{"sk-tr-owner": true},
+			Executor:      ordExec2,
+			WorkerID:      "instance-2",
+			Concurrency:   2,
+			JobWorkers:    2,
+			PollInterval:  time.Hour,
+			LeaseDuration: 2 * time.Minute,
+			Now:           h1.clock.Now,
+			Auction: &AuctionOptions{
+				Orders:   orders2,
+				Grants:   grants2,
+				Executor: grantExec2,
+				Route:    trustedrouter.ConfidentialAuctionRoute,
+			},
+		})
+		if err != nil {
+			t.Fatalf("New(svc2): %v", err)
+		}
+		svc2.auctionSleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+		svc2.auctionLeaseWait = func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() }
+		svc2.auctionRenewWait = func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() }
+
+		runAuctionTickAndWait(t.Context(), svc2)
+
+		if len(grantExec2.calls) != 2 || len(ordExec2.calls) != 0 {
+			t.Fatalf("fresh service ran grant=%d spot=%d, want 2/0", len(grantExec2.calls), len(ordExec2.calls))
+		}
+		got, getErr := getBatchForTest(t.Context(), svc2, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || got.CompletionWindow != "instant" ||
+			got.Pool == nil || got.Pool.FinishWithin != "instant" || len(got.Results) != 2 {
+			t.Fatalf("GET on fresh service = (%#v, %#v)", got, getErr)
+		}
+	})
+
+	// Pool full during Create: Create returns immediately without exceeding
+	// JobWorkers, and the next scan runs the instant job right away once a
+	// worker frees up.
+	t.Run("pool_full_does_not_block_post_and_scan_finishes_it", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.JobWorkers = 1
+		})
+		startParkedAuctionWorker(t, h)
+
+		// Occupy the single worker slot.
+		busyStarted := make(chan struct{})
+		releaseBusy := make(chan struct{})
+		if st := h.service.tryStartAuctionBatch(t.Context(), "batch_pool_ffffffffffffffffffffffffffffffff", func(context.Context) {
+			close(busyStarted)
+			<-releaseBusy
+		}); st != auctionStartStarted {
+			t.Fatalf("occupy slot status = %v, want started", st)
+		}
+		<-busyStarted
+
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "expired",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 0,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "expired",
+				Quantity:       1,
+				FilledQuantity: 0,
+				OpenQuantity:   1,
+			}, nil
+		}
+
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+		if h.service.auctionWorker.activeCount() != 1 || len(h.orders.statusReqs) != 0 {
+			t.Fatalf("pool full state: active=%d statusCalls=%d, want 1/0", h.service.auctionWorker.activeCount(), len(h.orders.statusReqs))
+		}
+
+		close(releaseBusy)
+		h.service.waitAuctionWorkerIdle()
+
+		// Scan picks it up immediately with clock still 60s before ExpiresAt.
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+
+		if len(h.ordExec.calls) != 1 {
+			t.Fatalf("spot calls = %d, want 1", len(h.ordExec.calls))
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || got.CompletionWindow != "instant" {
+			t.Fatalf("GET = (%#v, %#v)", got, getErr)
+		}
+	})
+
+	// processAuctionReadyOrder treats a registered instant job as deadline-due
+	// even before ExpiresAt, so a partly matched order listed in orders/ready
+	// completes via the deadline path instead of staying open.
+	t.Run("processAuctionReadyOrder_hands_instant_job_to_deadline_pass", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		var settled atomic.Bool
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "expired",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 10000,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			filled := 0
+			if settled.Load() {
+				filled = 1
+			}
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "expired",
+				Quantity:       2,
+				FilledQuantity: filled,
+				OpenQuantity:   1,
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:  "grant_instant_ready_handoff",
+						OrderID:  req.OrderID,
+						Quantity: 1,
+						Price:    2500,
+						Model:    "moonshotai/kimi-k3",
+						Provider: "chutes",
+					},
+				},
+			}, nil
+		}
+		h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+			settled.Store(true)
+			return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 2000}, nil
+		}
+
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 2))
+		// Prevent scan from running on this tick so ONLY processAuctionReadyOrder runs.
+		h.service.auctionWorker.lastScan = h.clock.Now()
+		h.grants.readyFn = readyOrderFn(created.Pool.OrderID, created.ID, nil)
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if len(h.grantExec.calls) != 1 || len(h.ordExec.calls) != 1 {
+			t.Fatalf("grant=%d spot=%d, want 1/1", len(h.grantExec.calls), len(h.ordExec.calls))
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || got.RequestCounts.Completed != 2 {
+			t.Fatalf("GET = (%#v, %#v)", got, getErr)
+		}
+	})
+
+	// Open instant batch registers under "<grade>-open", runs open grants with
+	// upstream_model, and falls back to spot without confidential floor.
+	t.Run("open_instant_batch_runs_open_grant_and_open_spot", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		startParkedAuctionWorker(t, h)
+
+		var settled atomic.Bool
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			if req.Grade != "professional-open" || !req.Instant || req.LifetimeSeconds != 60 {
+				t.Errorf("open instant register req = %#v", req)
+			}
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "expired",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 10000,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			filled := 0
+			if settled.Load() {
+				filled = 1
+			}
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "expired",
+				Quantity:       2,
+				FilledQuantity: filled,
+				OpenQuantity:   1,
+			}, nil
+		}
+		var claims atomic.Int32
+		h.grants.claimFn = func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			if claims.Add(1) > 1 {
+				return &trustedrouter.AuctionGrantsClaimResult{}, nil
+			}
+			return &trustedrouter.AuctionGrantsClaimResult{
+				Grants: []trustedrouter.AuctionClaimedGrant{
+					{
+						GrantID:       "grant_instant_open",
+						OrderID:       req.OrderID,
+						Quantity:      1,
+						Price:         2500,
+						Model:         "openai/gpt-4o",
+						UpstreamModel: "gpt-4o-2026",
+						Provider:      "openai",
+					},
+				},
+			}, nil
+		}
+		h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+			settled.Store(true)
+			return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 2000}, nil
+		}
+
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "open", 2))
+		h.service.waitAuctionWorkerIdle()
+
+		if len(h.grantExec.calls) != 1 || !h.grantExec.calls[0].grant.Open || h.grantExec.calls[0].grant.UpstreamModel != "gpt-4o-2026" {
+			t.Fatalf("grant calls = %#v, want 1 open grant", h.grantExec.calls)
+		}
+		if len(h.ordExec.calls) != 1 || strings.Contains(string(h.ordExec.calls[0].body), `"min_privacy"`) {
+			t.Fatalf("spot calls = %#v, want 1 without min_privacy", h.ordExec.calls)
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || got.CompletionWindow != "instant" ||
+			got.Pool == nil || got.Pool.FinishWithin != "instant" || got.Pool.MinPrivacy != "open" {
+			t.Fatalf("GET = (%#v, %#v)", got, getErr)
+		}
+	})
+
+	// Give-up rule keeps using ExpiresAt (one day after ExpiresAt, not CreatedAt).
+	t.Run("give_up_keeps_using_expires_at", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "new",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 10000,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "new",
+				Quantity:       1,
+				FilledQuantity: 0,
+				OpenQuantity:   1,
+			}, nil
+		}
+
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+
+		// At CreatedAt + 24h (still 60s before ExpiresAt + 24h), must wait, not give up.
+		h.clock.Advance(auctionGiveUpAfter)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if got := countLogLines(h, "batch.auction_given_up"); got != 0 {
+			t.Fatalf("given up before ExpiresAt+24h: %v", h.logLines())
+		}
+
+		// At ExpiresAt + 24h (also past RetryDelay), must give up.
+		h.clock.Advance(60 * time.Second)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if got := countLogLines(h, "batch.auction_given_up"); got != 1 {
+			t.Fatalf("given up logs = %d, want 1: %v", got, h.logLines())
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusExpired || got.CompletionWindow != "instant" {
+			t.Fatalf("GET after give-up = (%#v, %#v)", got, getErr)
+		}
+	})
+
+	// (h) Stored-shape compatibility on this version's shared code: stripping
+	// "instant" from an active or terminal instant job stored by this version
+	// yields a valid 60-second job that decodes cleanly, waits for ExpiresAt,
+	// and serves GET cleanly. (Earlier image behaviour itself is documented in
+	// docs/design/batch-api.md from the earlier image's source.)
+	t.Run("stripped_instant_job_decodes_and_runs_as_60s_batch", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "expired",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 0,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "expired",
+				Quantity:       1,
+				FilledQuantity: 0,
+				OpenQuantity:   1,
+			}, nil
+		}
+
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+		storedObj, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Strip "instant" to model what baseline 88a138f decodes via json.Unmarshal.
+		var rawMap map[string]any
+		if err := json.Unmarshal(storedObj.Data, &rawMap); err != nil {
+			t.Fatal(err)
+		}
+		if rawMap["instant"] != true {
+			t.Fatalf("stored instant job missing instant=true: %s", storedObj.Data)
+		}
+		delete(rawMap, "instant")
+		baselineView, err := json.Marshal(rawMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decodedBaseline, err := decodeAuctionJob(baselineView)
+		if err != nil {
+			t.Fatalf("baseline-decoded instant job failed decodeAuctionJob: %v\n%s", err, baselineView)
+		}
+		if decodedBaseline.Instant || decodedBaseline.LifetimeSeconds != 60 ||
+			decodedBaseline.FinishWithin != "60s" || decodedBaseline.CompletionWindow != "60s" ||
+			decodedBaseline.Pool == nil || decodedBaseline.Pool.FinishWithin != "60s" {
+			t.Fatalf("baseline-decoded job = %#v", decodedBaseline)
+		}
+		if _, err := h.store.inner.Put(t.Context(), auctionActiveJobName(created.ID), baselineView, PutCondition{Generation: storedObj.Generation}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Before ExpiresAt (at T0), a baseline worker leaves it alone without writing.
+		opsBefore := len(h.store.snapshotOps())
+		statusBefore := len(h.orders.statusReqs)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if len(h.orders.statusReqs) != statusBefore || len(h.ordExec.calls) != 0 {
+			t.Fatalf("baseline view ran before 60s deadline: status=%d spot=%d", len(h.orders.statusReqs)-statusBefore, len(h.ordExec.calls))
+		}
+		for _, op := range h.store.snapshotOps()[opsBefore:] {
+			if op.op == "put" || op.op == "delete" {
+				t.Fatalf("baseline view mutated store before 60s deadline: %#v", op)
+			}
+		}
+
+		// At ExpiresAt (+60s), the 60-second deadline path runs and finishes it.
+		h.clock.Advance(60 * time.Second)
+		h.service.runAuctionScan(t.Context())
+		h.service.waitAuctionWorkerIdle()
+		if len(h.ordExec.calls) != 1 {
+			t.Fatalf("baseline view spot calls at 60s = %d, want 1", len(h.ordExec.calls))
+		}
+		got60, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got60.Status != StatusCompleted || got60.CompletionWindow != "60s" || len(got60.Results) != 1 {
+			t.Fatalf("GET after baseline 60s completion = (%#v, %#v)", got60, getErr)
+		}
+
+		// Also verify a terminal job written by this version (keeping instant=true)
+		// keeps canonical "60s" in pool.finish_within so baseline can decode and serve GET.
+		h2 := newWorkerHarness(t)
+		startParkedAuctionWorker(t, h2)
+		h2.orders.registerFn = h.orders.registerFn
+		h2.orders.statusFn = h.orders.statusFn
+		finished := h2.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+		h2.service.waitAuctionWorkerIdle()
+
+		termObj, err := h2.store.inner.Get(t.Context(), auctionTerminalJobName(finished.ID))
+		if err != nil {
+			t.Fatalf("terminal job missing: %v", err)
+		}
+		var termMap map[string]any
+		if err := json.Unmarshal(termObj.Data, &termMap); err != nil {
+			t.Fatal(err)
+		}
+		if termMap["instant"] != true || termMap["finish_within"] != "60s" || termMap["completion_window"] != "60s" {
+			t.Fatalf("terminal instant job = %s", termObj.Data)
+		}
+		if termPool, _ := termMap["pool"].(map[string]any); termPool["finish_within"] != "60s" {
+			t.Fatalf("terminal instant job pool.finish_within = %#v, want 60s", termPool["finish_within"])
+		}
+		delete(termMap, "instant")
+		termBaselineBytes, err := json.Marshal(termMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decodeAuctionJob(termBaselineBytes); err != nil {
+			t.Fatalf("baseline decode of terminal instant job failed: %v\n%s", err, termBaselineBytes)
+		}
+	})
+
+	// Shutdown waits for an immediately started instant pass, and a Create
+	// arriving after shutdown does not race with WaitGroup.Wait.
+	t.Run("shutdown_waits_for_immediate_pass_and_blocks_late_starts", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		workerCtx, cancel := context.WithCancel(t.Context())
+		parked := make(chan struct{})
+		var parkOnce sync.Once
+		h.service.auctionSleep = func(ctx context.Context, d time.Duration) error {
+			if d == h.service.auction.LivePollInterval {
+				parkOnce.Do(func() { close(parked) })
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return ctx.Err()
+		}
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			h.service.auctionWorkerLoop(workerCtx)
+		}()
+		<-parked
+
+		entered := make(chan struct{})
+		exited := make(chan struct{})
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "expired",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 0,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(ctx context.Context, _ trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			close(entered)
+			<-ctx.Done()
+			close(exited)
+			return nil, ctx.Err()
+		}
+
+		_ = h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			cancel()
+			<-loopDone
+			t.Fatal("immediate instant pass did not start")
+		}
+		cancel()
+		<-loopDone
+		select {
+		case <-exited:
+		default:
+			t.Fatal("auctionWorkerLoop returned before immediate instant pass exited")
+		}
+		if got := h.service.auctionWorker.activeCount(); got != 0 {
+			t.Fatalf("activeCount after shutdown = %d, want 0", got)
+		}
+
+		// A Create after worker shutdown still registers and stores cleanly without starting.
+		h.orders.statusFn = func(context.Context, trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			t.Error("status called after worker shutdown")
+			return nil, context.Canceled
+		}
+		late := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+		if late.CompletionWindow != "instant" || late.Status != StatusInProgress {
+			t.Fatalf("late Create = %#v", late)
+		}
+	})
+
+	// If the update to registered lands with a lost answer, confirmAuctionRegistered
+	// still starts the immediate deadline pass for an instant batch.
+	t.Run("confirmed_registered_write_still_starts_immediately", func(t *testing.T) {
+		t.Parallel()
+		recording := newRecordingObjectStore(nil)
+		var tries atomic.Int32
+		hooked := &hookPutObjectStore{
+			ObjectStore: recording,
+			onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+				if cond.Generation == 0 || !strings.HasPrefix(name, auctionActivePrefix) {
+					return recording.Put(ctx, name, data, cond)
+				}
+				if tries.Add(1) == 1 {
+					if _, err := recording.Put(context.Background(), name, data, cond); err != nil {
+						t.Errorf("seed registered job: %v", err)
+					}
+					return StoredObject{}, errors.New("connection reset after write")
+				}
+				return recording.Put(ctx, name, data, cond)
+			},
+		}
+		h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+			opts.Store = hooked
+		})
+		startParkedAuctionWorker(t, h)
+		h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+			return &trustedrouter.AuctionOrderRegisterResult{
+				OrderID:          req.OrderID,
+				Status:           "expired",
+				CeilingPrice:     4200,
+				HoldMicrodollars: 0,
+				ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+				Created:          true,
+				WorkspaceID:      "ws_buyer_1",
+			}, nil
+		}
+		h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:        req.OrderID,
+				Status:         "expired",
+				Quantity:       1,
+				FilledQuantity: 0,
+				OpenQuantity:   1,
+			}, nil
+		}
+
+		created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
+		h.service.waitAuctionWorkerIdle()
+
+		if len(h.ordExec.calls) != 1 {
+			t.Fatalf("spot calls after confirmed write = %d, want 1", len(h.ordExec.calls))
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || got.CompletionWindow != "instant" {
+			t.Fatalf("GET after confirmed write = (%#v, %#v)", got, getErr)
 		}
 	})
 }

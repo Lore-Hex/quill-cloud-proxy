@@ -25,6 +25,10 @@ type awsClient struct {
 	br *bedrock.Client
 }
 
+func (c *awsClient) CanDispatchPrepaid(provider string) bool {
+	return c != nil && c.br != nil && normalizeDirectProvider(provider) == "amazon-bedrock"
+}
+
 func (c *awsClient) InvokeStreaming(
 	ctx context.Context,
 	req *qtypes.OpenAIChatRequest,

@@ -48,6 +48,8 @@ type auctionWorkerState struct {
 	maxWorkers int
 	inFlightMu sync.Mutex
 	inFlight   map[string]struct{}
+	workerCtx  context.Context
+	closed     bool
 	wg         sync.WaitGroup
 
 	unknownMu sync.Mutex
@@ -90,12 +92,29 @@ const (
 	auctionStartContextDone
 )
 
+func (w *auctionWorkerState) setContext(ctx context.Context) {
+	w.inFlightMu.Lock()
+	w.workerCtx = ctx
+	w.closed = false
+	w.inFlightMu.Unlock()
+}
+
+func (w *auctionWorkerState) close() {
+	w.inFlightMu.Lock()
+	w.closed = true
+	w.inFlightMu.Unlock()
+}
+
 func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn func(context.Context)) auctionStartStatus {
-	if ctx.Err() != nil {
+	if ctx == nil || ctx.Err() != nil {
 		return auctionStartContextDone
 	}
 	w := s.auctionWorker
 	w.inFlightMu.Lock()
+	if w.closed || ctx.Err() != nil {
+		w.inFlightMu.Unlock()
+		return auctionStartContextDone
+	}
 	if _, running := w.inFlight[batchID]; running {
 		w.inFlightMu.Unlock()
 		return auctionStartAlreadyRunning
@@ -118,6 +137,26 @@ func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn f
 		fn(ctx)
 	}()
 	return auctionStartStarted
+}
+
+// startInstantAuctionDeadline starts the deadline pass for a newly registered
+// instant batch on the shared worker pool using the worker loop's context.
+// When the worker has not started, is stopping, or the pool is full, nothing
+// blocks here and the scan picks the job up when a worker is free.
+func (s *Service) startInstantAuctionDeadline(stored StoredObject, aj auctionJob) auctionStartStatus {
+	if s.auctionWorker == nil || aj.terminal() {
+		return auctionStartContextDone
+	}
+	s.auctionWorker.inFlightMu.Lock()
+	ctx := s.auctionWorker.workerCtx
+	closed := s.auctionWorker.closed
+	s.auctionWorker.inFlightMu.Unlock()
+	if ctx == nil || closed {
+		return auctionStartContextDone
+	}
+	return s.tryStartAuctionBatch(ctx, aj.ID, func(runCtx context.Context) {
+		s.processAuctionDeadline(runCtx, stored, aj)
+	})
 }
 
 func (s *Service) waitAuctionWorkerIdle() {
@@ -526,7 +565,11 @@ func (s *Service) auctionWorkerLoop(ctx context.Context) {
 	if s.auction == nil || s.auctionWorker == nil {
 		return
 	}
-	defer s.auctionWorker.wg.Wait()
+	s.auctionWorker.setContext(ctx)
+	defer func() {
+		s.auctionWorker.close()
+		s.auctionWorker.wg.Wait()
+	}()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -760,10 +803,10 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 		return
 	}
 	aj, err := decodeAuctionJob(stored.Data)
-	if err != nil || aj.State != auctionStateRegistered || aj.terminal() {
+	if err != nil || !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
-	if s.now().Unix() >= aj.ExpiresAt {
+	if auctionJobDeadlineDue(aj, s.now()) {
 		s.processAuctionDeadline(ctx, stored, aj)
 		return
 	}
@@ -1052,7 +1095,7 @@ func (s *Service) claimAndRunAuctionGrants(
 		if len(*pending) == 0 {
 			return false, nil
 		}
-		if stopAtDeadline && s.now().Unix() >= aj.ExpiresAt {
+		if stopAtDeadline && auctionJobDeadlineDue(aj, s.now()) {
 			return false, nil
 		}
 		// No grant is claimed for a job whose lease is at its end as this
@@ -1186,10 +1229,21 @@ func (s *Service) runAuctionGrant(
 		return leaseCtx.Err()
 	}
 	run := lease.nextRunName()
-	upstream, ok := s.auction.Route(grant.Provider, grant.Model)
+	provider := strings.TrimSpace(grant.Provider)
+	model := strings.TrimSpace(grant.Model)
+	upstreamModel := strings.TrimSpace(grant.UpstreamModel)
+	upstream, ok := s.auction.Route(provider, model)
+	open := false
+	if !ok && aj.State == auctionStateRegisteredOpen && aj.MinPrivacy == auctionMinPrivacyOpen &&
+		provider != "" && model != "" && upstreamModel != "" &&
+		s.auction.CanDispatchPrepaid != nil && s.auction.CanDispatchPrepaid(provider) {
+		upstream = upstreamModel
+		open = true
+		ok = true
+	}
 	if !ok {
 		s.logf("batch.auction_grant_unroutable id=%q order_id=%q grant_id=%q model=%q",
-			aj.ID, aj.OrderID, grant.GrantID, grant.Model)
+			aj.ID, aj.OrderID, grant.GrantID, model)
 		return nil
 	}
 	alreadyDelivered := countDeliveredForGrant(states, grant.GrantID)
@@ -1205,11 +1259,12 @@ func (s *Service) runAuctionGrant(
 		GrantID:        grant.GrantID,
 		OrderID:        aj.OrderID,
 		WorkspaceID:    aj.WorkspaceID,
-		Provider:       grant.Provider,
-		Model:          grant.Model,
+		Provider:       provider,
+		Model:          model,
 		UpstreamModel:  upstream,
-		EndpointID:     grant.Model + "@" + grant.Provider + "/prepaid",
+		EndpointID:     model + "@" + provider + "/prepaid",
 		RevealProvider: grant.RevealProvider,
+		Open:           open,
 	}
 
 	stopDispatch := make(chan struct{})
@@ -2604,7 +2659,7 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 		s.logf("batch.auction_old_format id=%q", aj.ID)
 		return true
 	}
-	if aj.State == auctionStateRegistered && aj.terminal() {
+	if auctionStateIsRegistered(aj.State) && aj.terminal() {
 		storedCopy, ajCopy := stored, aj
 		action := func(runCtx context.Context) {
 			_ = s.moveFinishedAuctionJob(runCtx, ajCopy.ID, storedCopy.Data, storedCopy.Generation)
@@ -2623,12 +2678,12 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 		action = func(runCtx context.Context) {
 			s.sweepRegisteringAuctionJob(runCtx, storedCopy, ajCopy)
 		}
-	case aj.State == auctionStateRegistered && now.Unix() >= aj.ExpiresAt:
+	case auctionStateIsRegistered(aj.State) && auctionJobDeadlineDue(aj, now):
 		storedCopy, ajCopy := stored, aj
 		action = func(runCtx context.Context) {
 			s.processAuctionDeadline(runCtx, storedCopy, ajCopy)
 		}
-	case aj.State == auctionStateRegistered && auctionJobNeedsResume(aj, now):
+	case auctionStateIsRegistered(aj.State) && auctionJobNeedsResume(aj, now):
 		entry := trustedrouter.AuctionReadyOrder{OrderID: aj.OrderID, BatchID: aj.ID}
 		action = func(runCtx context.Context) {
 			s.processAuctionReadyOrder(runCtx, entry)
@@ -2639,6 +2694,14 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	}
 	status := s.tryStartAuctionBatch(ctx, aj.ID, action)
 	return status != auctionStartPoolFull && status != auctionStartContextDone
+}
+
+// auctionJobDeadlineDue reports whether a registered job should start its
+// deadline pass at now. Instant batches are due right away unless they fell
+// back to ordinary handling because the order was still open before ExpiresAt;
+// other batches and fallen-back instant batches wait until ExpiresAt.
+func auctionJobDeadlineDue(aj auctionJob, now time.Time) bool {
+	return (aj.Instant && !aj.InstantFallback) || now.Unix() >= aj.ExpiresAt
 }
 
 // auctionJobNeedsResume reports whether a registered job has work of its own
@@ -2801,7 +2864,7 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 }
 
 func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObject, aj auctionJob) {
-	if aj.State != auctionStateRegistered || aj.terminal() {
+	if !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
 	lease, ok, err := s.claimAuctionJob(ctx, stored, aj)
@@ -2952,6 +3015,12 @@ func (s *Service) endAuctionGrants(
 	}
 	switch statusRes.Status {
 	case "pending_new", "new", "partially_filled":
+		if aj.Instant && !aj.InstantFallback && s.now().Unix() < aj.ExpiresAt {
+			if retry, fallbackErr := s.recordInstantAuctionFallback(leaseCtx, cancelLease, lease, aj, statusRes); fallbackErr != nil {
+				return "", retry, fallbackErr
+			}
+			return "", false, errAuctionDeadlineWait
+		}
 		s.logAuctionDeadlineWait(aj, statusRes, "order_open")
 		return "", true, errAuctionDeadlineWait
 	case "expired", "canceled", "filled", "rejected":
@@ -2991,11 +3060,40 @@ func (s *Service) endAuctionGrants(
 			return "", true, err
 		}
 		if reason := auctionDeadlineWaitReason(statusRes); reason != "" {
+			if reason == "order_open" && aj.Instant && !aj.InstantFallback && s.now().Unix() < aj.ExpiresAt {
+				if retry, fallbackErr := s.recordInstantAuctionFallback(leaseCtx, cancelLease, lease, aj, statusRes); fallbackErr != nil {
+					return "", retry, fallbackErr
+				}
+				return "", false, errAuctionDeadlineWait
+			}
 			s.logAuctionDeadlineWait(aj, statusRes, reason)
 			return "", true, errAuctionDeadlineWait
 		}
 	}
 	return statusRes.Status, false, nil
+}
+
+// recordInstantAuctionFallback records on the stored job that an instant
+// batch's order was still open before ExpiresAt so ready ticks and scans treat
+// it as an ordinary 60-second batch from then on.
+func (s *Service) recordInstantAuctionFallback(
+	leaseCtx context.Context,
+	cancelLease context.CancelFunc,
+	lease *auctionJobLease,
+	aj auctionJob,
+	statusRes *trustedrouter.AuctionOrderStatusResult,
+) (bool, error) {
+	if err := lease.update(leaseCtx, func(meta *auctionJob) {
+		meta.InstantFallback = true
+	}); err != nil {
+		if errors.Is(err, errLeaseLost) {
+			cancelLease()
+			return false, err
+		}
+		return true, err
+	}
+	s.logAuctionDeadlineWait(aj, statusRes, "order_open")
+	return false, nil
 }
 
 // giveUpAuctionBatch ends a batch that has stayed open for at least
@@ -3414,7 +3512,7 @@ func (s *Service) finishAuctionBatch(
 		meta.RequestCounts = counts
 		meta.KeptResults = kept
 		meta.Usage = usage
-		meta.Pool = meta.publicBatch().Pool
+		meta.Pool = meta.storedPoolInfo()
 	})
 	if err != nil {
 		return err

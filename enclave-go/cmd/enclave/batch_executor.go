@@ -54,8 +54,9 @@ func (e *batchEnclaveExecutor) Execute(
 }
 
 // ExecuteGranted runs one auction-granted batch item through serveOne on the
-// grant's confidential route with zero per-item control-plane calls and returns
-// the HTTP response together with the recorded execution outcome.
+// grant's pinned provider with zero per-item control-plane calls and returns
+// the HTTP response together with the recorded execution outcome. It enforces
+// the confidential privacy floor unless the grant is Open.
 func (e *batchEnclaveExecutor) ExecuteGranted(
 	ctx context.Context,
 	apiKeyLookupHash string,
@@ -84,10 +85,13 @@ func (e *batchEnclaveExecutor) ExecuteGranted(
 	if err != nil {
 		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
 	}
-	ctx = trustedrouter.WithRequestPrivacy(ctx, validated.Model, nil, &types.ProviderRouting{
-		MinPrivacy: "confidential",
-		Only:       []string{validated.Provider},
-	})
+	routing := &types.ProviderRouting{
+		Only: []string{validated.Provider},
+	}
+	if !validated.Open {
+		routing.MinPrivacy = "confidential"
+	}
+	ctx = trustedrouter.WithRequestPrivacy(ctx, validated.Model, nil, routing)
 	status, requestID, responseBody, err := e.execute(ctx, apiKeyLookupHash, endpoint, rewrittenBody, idempotencyKey)
 	return status, requestID, responseBody, run.Outcome(), err
 }

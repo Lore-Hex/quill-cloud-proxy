@@ -301,6 +301,87 @@ func (m *multiClient) InvokeStreaming(
 	}
 }
 
+// CanDispatchPrepaid reports whether this image can dispatch a prepaid chat
+// request to provider: an adapter is compiled in and its prepaid credential
+// and companion configuration are present. The Pool worker asks before it
+// runs an open grant, so that work for a provider this image cannot reach is
+// handed back instead of being counted as that provider's failure.
+func (m *multiClient) CanDispatchPrepaid(provider string) bool {
+	if m == nil {
+		return false
+	}
+	normalized := normalizeDirectProvider(provider)
+	if normalized == "" {
+		return false
+	}
+	return m.prepaidChatReady(normalized)
+}
+
+// prepaidChatReady takes a normalized, non-empty provider slug. It follows
+// the order InvokeStreaming dispatches in (direct clients, the standard
+// adapters, then the named providers) but is a table of its own, so that
+// InvokeStreaming stays exactly as it was. The two fail safe when they
+// differ: a provider missing here has its open grants handed back unrun, and
+// TestPrepaidChatReadyNamesTheProvidersInvokeStreamingDispatches keeps the
+// named providers of both the same.
+func (m *multiClient) prepaidChatReady(provider string) bool {
+	if provider == "amazon-bedrock" {
+		// InvokeStreaming sends us.anthropic.* models to the runtime client
+		// and every other model to the direct one. This answer is for the
+		// provider as a whole, so both have to be ready.
+		return m.bedrockRuntime != nil && m.bedrockRuntime.apiKey != "" &&
+			openAICompatiblePrepaidReady(m.direct[provider], provider)
+	}
+	if client := m.direct[provider]; client != nil {
+		return openAICompatiblePrepaidReady(client, provider)
+	}
+	if client := m.standardChatAdapter(provider); client != nil {
+		return openAICompatiblePrepaidReady(client, provider)
+	}
+	switch provider {
+	case "anthropic":
+		return m.anthropic != nil && m.anthropic.apiKey != ""
+	case "vertex":
+		return m.vertex != nil && strings.TrimSpace(m.vertex.projectID) != ""
+	case "openrouter", "openrouter-exclusive":
+		return openAICompatiblePrepaidReady(m.openRouterExclusive, provider)
+	case "google-vertex", "gemini":
+		return m.googleVertex != nil && m.googleVertex.auth != nil && strings.TrimSpace(m.googleVertex.auth.projectID) != ""
+	case "kimi":
+		return m.kimi != nil && m.kimi.apiKey != ""
+	case "zai":
+		return m.zai != nil && m.zai.apiKey != ""
+	case "tinfoil":
+		return openAICompatiblePrepaidReady(m.tinfoil, provider)
+	case "near-ai":
+		return m.nearAI != nil && m.nearAI.apiKey != ""
+	case "chutes":
+		return m.chutes != nil && m.chutes.apiKey != ""
+	case "cloudflare-workers-ai":
+		return openAICompatiblePrepaidReady(m.cloudflareWorkersAI, provider) &&
+			!strings.Contains(m.cloudflareWorkersAI.baseURL, "/accounts//")
+	case "databricks":
+		return openAICompatiblePrepaidReady(m.databricks, provider) ||
+			openAICompatiblePrepaidReady(m.databricksUnity, provider)
+	case "zero-g":
+		return m.zeroG != nil && m.zeroG.apiKey != "" && strings.TrimSpace(m.zeroG.baseURL) != ""
+	case "azure":
+		return m.azure != nil && openAICompatiblePrepaidReady(m.azure.openAI, provider)
+	case "cohere":
+		return m.cohere != nil && m.cohere.apiKey != ""
+	default:
+		return false
+	}
+}
+
+func openAICompatiblePrepaidReady(c *openAICompatibleClient, provider string) bool {
+	if c == nil || strings.TrimSpace(c.baseURL) == "" {
+		return false
+	}
+	key, err := c.managedKey(InvokeOptions{Provider: provider, UsageType: "Credits"})
+	return err == nil && strings.TrimSpace(key) != ""
+}
+
 // These managed text routes use their configured OpenAI-compatible client
 // without a second dispatcher. Both ordinary and strict selection use it.
 func (m *multiClient) standardChatAdapter(provider string) *openAICompatibleClient {
