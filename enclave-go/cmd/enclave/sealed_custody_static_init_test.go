@@ -548,6 +548,19 @@ var _ int = (*FnPtr)(nil)
 			wantLine: 3,
 		},
 		{
+			name: "refuse/google_key_source_in_package_var",
+			src: `package p
+import (
+	"net/http"
+	"time"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+)
+var googleKeys = cstoken.NewGoogleKeys(&http.Client{Timeout: 10 * time.Second})
+`,
+			wantOK:   false,
+			wantLine: 7,
+		},
+		{
 			name: "refuse/func_init",
 			src: `package p
 func init() {}
@@ -629,4 +642,190 @@ func init() {}
 			t.Fatalf("violation pos = %v, want uses.go:3", violations[0].pos)
 		}
 	})
+}
+
+func TestSealedCustodyWiringSourcePinRule(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		wantOK   bool
+		wantLine int
+	}{
+		{
+			name: "allow/uninitialized_sealedCustodyManager_and_type_positions",
+			src: `package main
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/gcsdrop"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/trustfetch"
+)
+
+const sealedCustodyMode = "off"
+
+var sealedCustodyManager *manager.Manager
+
+type hooks struct {
+	newStore func(bucket string, tok gcsdrop.TokenSource) (manager.Store, error)
+	verifier *cstoken.Verifier
+}
+
+type fetcher interface {
+	FetchAll(ctx context.Context) ([]trustfetch.Result, error)
+}
+
+func start(ctx context.Context) (*manager.Manager, custody.PeerEvidence) {
+	_ = cstoken.NewGoogleKeys(&http.Client{Timeout: 10 * time.Second})
+	return nil, custody.PeerEvidence{}
+}
+`,
+			wantOK: true,
+		},
+		{
+			name: "refuse/google_key_source_in_package_var",
+			src: `package main
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+)
+
+var googleKeys = cstoken.NewGoogleKeys(&http.Client{Timeout: 10 * time.Second})
+`,
+			wantOK:   false,
+			wantLine: 10,
+		},
+		{
+			name: "refuse/aliased_google_key_source_in_package_var",
+			src: `package main
+
+import (
+	"net/http"
+	"time"
+
+	cs "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+)
+
+var googleKeys = cs.NewGoogleKeys(&http.Client{Timeout: 10 * time.Second})
+`,
+			wantOK:   false,
+			wantLine: 10,
+		},
+		{
+			name: "refuse/initialized_sealedCustodyManager",
+			src: `package main
+
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
+
+var sealedCustodyManager *manager.Manager = nil
+`,
+			wantOK:   false,
+			wantLine: 5,
+		},
+		{
+			name: "refuse/extra_uninitialized_package_var",
+			src: `package main
+
+var extraState int
+`,
+			wantOK:   false,
+			wantLine: 3,
+		},
+		{
+			name: "refuse/blank_interface_check_var",
+			src: `package main
+
+import (
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/gcsdrop"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
+)
+
+var _ manager.Store = (*gcsdrop.Store)(nil)
+`,
+			wantOK:   false,
+			wantLine: 8,
+		},
+		{
+			name: "refuse/func_init",
+			src: `package main
+
+func init() {}
+`,
+			wantOK:   false,
+			wantLine: 3,
+		},
+		{
+			name: "refuse/custody_ident_in_const_value",
+			src: `package main
+
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+
+const aud = custody.AudiencePeer
+`,
+			wantOK:   false,
+			wantLine: 5,
+		},
+		{
+			name: "refuse/custody_ident_in_array_length_expression",
+			src: `package main
+
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+
+type bad [len(custody.AudiencePeer)]byte
+`,
+			wantOK:   false,
+			wantLine: 5,
+		},
+		{
+			name: "refuse/dot_import_of_custody_package",
+			src: `package main
+
+import . "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+`,
+			wantOK:   false,
+			wantLine: 3,
+		},
+		{
+			name: "refuse/blank_import_of_custody_package",
+			src: `package main
+
+import _ "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/trustfetch"
+`,
+			wantOK:   false,
+			wantLine: 3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			parsed, err := parser.ParseFile(fset, "sealed_custody_case.go", tc.src, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("parse snippet: %v", err)
+			}
+			violations := checkSealedCustodyWiringFiles(fset, []*ast.File{parsed})
+			if tc.wantOK {
+				if len(violations) != 0 {
+					t.Fatalf("got %d violations %v, want 0", len(violations), violations)
+				}
+				return
+			}
+			if len(violations) == 0 {
+				t.Fatalf("expected violation at line %d, got none", tc.wantLine)
+			}
+			for _, v := range violations {
+				if !v.pos.IsValid() || v.pos.Filename != "sealed_custody_case.go" || v.pos.Line != tc.wantLine {
+					t.Errorf("violation %q has pos %v, want sealed_custody_case.go:%d", v.desc, v.pos, tc.wantLine)
+				}
+			}
+		})
+	}
 }

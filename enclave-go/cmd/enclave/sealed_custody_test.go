@@ -728,6 +728,289 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("cmd/enclave/sealed_custody*.go package-level var and custody identifier pin", func(t *testing.T) {
+		entries, err := os.ReadDir(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		var wiringFiles []*ast.File
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			parsed, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("parse %s: %v", name, err)
+			}
+			if strings.HasPrefix(name, "sealed_custody") {
+				wiringFiles = append(wiringFiles, parsed)
+				continue
+			}
+			for _, imp := range parsed.Imports {
+				p, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					continue
+				}
+				if custodyImportPaths[p] {
+					t.Errorf("non-wiring file %s imports custody package %q (only sealed_custody*.go may import custody packages)", name, p)
+				}
+			}
+		}
+		if len(wiringFiles) == 0 {
+			t.Fatal("found 0 non-test sealed_custody*.go files in cmd/enclave")
+		}
+		for _, v := range checkSealedCustodyWiringFiles(fset, wiringFiles) {
+			t.Errorf("%s at %s", v.desc, v.pos)
+		}
+	})
+}
+
+var custodyImportPaths = map[string]bool{
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody":            true,
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken":    true,
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager":    true,
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/gcsdrop":    true,
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/trustfetch": true,
+}
+
+var defaultCustodyPkgNames = map[string]bool{
+	"custody":    true,
+	"cstoken":    true,
+	"manager":    true,
+	"gcsdrop":    true,
+	"trustfetch": true,
+}
+
+// checkSealedCustodyWiringFiles verifies two rules across the non-test
+// cmd/enclave/sealed_custody*.go files:
+//  1. The only package-level variable is sealedCustodyManager, declared without
+//     an initializer, and there is no func init.
+//  2. No identifier of custody, cstoken, manager, gcsdrop, or trustfetch (or
+//     any alias importing them) is used outside a function body, except in type
+//     positions of declarations (a variable's or field's type, a type
+//     declaration, or a function's signature).
+func checkSealedCustodyWiringFiles(fset *token.FileSet, files []*ast.File) []custodyInitViolation {
+	var violations []custodyInitViolation
+	for _, parsed := range files {
+		explicitCustody := map[string]bool{}
+		explicitOther := map[string]bool{}
+		for _, imp := range parsed.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if custodyImportPaths[p] {
+				if imp.Name != nil {
+					switch imp.Name.Name {
+					case ".":
+						violations = append(violations, custodyInitViolation{
+							pos:  fset.Position(imp.Pos()),
+							desc: "forbidden dot import of custody package " + p,
+						})
+					case "_":
+						violations = append(violations, custodyInitViolation{
+							pos:  fset.Position(imp.Pos()),
+							desc: "forbidden blank import of custody package " + p,
+						})
+					default:
+						explicitCustody[imp.Name.Name] = true
+					}
+				} else {
+					parts := strings.Split(p, "/")
+					explicitCustody[parts[len(parts)-1]] = true
+				}
+				continue
+			}
+			localName := ""
+			if imp.Name != nil {
+				localName = imp.Name.Name
+			} else {
+				parts := strings.Split(p, "/")
+				localName = parts[len(parts)-1]
+			}
+			if localName != "" && localName != "." && localName != "_" {
+				explicitOther[localName] = true
+			}
+		}
+
+		custodyIdents := map[string]bool{}
+		for name := range defaultCustodyPkgNames {
+			if !explicitOther[name] {
+				custodyIdents[name] = true
+			}
+		}
+		for name := range explicitCustody {
+			custodyIdents[name] = true
+		}
+
+		for _, decl := range parsed.Decls {
+			switch d := decl.(type) {
+			case *ast.BadDecl:
+				violations = append(violations, custodyInitViolation{
+					pos:  fset.Position(d.Pos()),
+					desc: "unparseable declaration",
+				})
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name == "init" {
+					violations = append(violations, custodyInitViolation{
+						pos:  fset.Position(d.Pos()),
+						desc: "forbidden func init in sealed_custody wiring file",
+					})
+				}
+				checkWiringFieldList(fset, d.Recv, custodyIdents, &violations)
+				checkWiringTypeExpr(fset, d.Type, custodyIdents, &violations)
+			case *ast.GenDecl:
+				switch d.Tok {
+				case token.IMPORT:
+					// Checked above.
+				case token.VAR:
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						for _, id := range vs.Names {
+							if id.Name != "sealedCustodyManager" {
+								violations = append(violations, custodyInitViolation{
+									pos:  fset.Position(id.Pos()),
+									desc: fmt.Sprintf("disallowed package-level var %q (only sealedCustodyManager is allowed)", id.Name),
+								})
+							}
+						}
+						if vs.Type != nil {
+							checkWiringTypeExpr(fset, vs.Type, custodyIdents, &violations)
+						}
+						for _, val := range vs.Values {
+							violations = append(violations, custodyInitViolation{
+								pos:  fset.Position(val.Pos()),
+								desc: "package-level var in sealed_custody wiring file must not have an initializer",
+							})
+							checkWiringNonTypeExpr(fset, val, custodyIdents, &violations)
+						}
+					}
+				case token.CONST:
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						if vs.Type != nil {
+							checkWiringTypeExpr(fset, vs.Type, custodyIdents, &violations)
+						}
+						for _, val := range vs.Values {
+							checkWiringNonTypeExpr(fset, val, custodyIdents, &violations)
+						}
+					}
+				case token.TYPE:
+					for _, spec := range d.Specs {
+						ts, ok := spec.(*ast.TypeSpec)
+						if !ok {
+							continue
+						}
+						checkWiringFieldList(fset, ts.TypeParams, custodyIdents, &violations)
+						checkWiringTypeExpr(fset, ts.Type, custodyIdents, &violations)
+					}
+				}
+			}
+		}
+	}
+	return violations
+}
+
+func checkWiringFieldList(fset *token.FileSet, list *ast.FieldList, custodyIdents map[string]bool, violations *[]custodyInitViolation) {
+	if list == nil {
+		return
+	}
+	for _, field := range list.List {
+		checkWiringTypeExpr(fset, field.Type, custodyIdents, violations)
+	}
+}
+
+func checkWiringTypeExpr(fset *token.FileSet, expr ast.Expr, custodyIdents map[string]bool, violations *[]custodyInitViolation) {
+	if expr == nil {
+		return
+	}
+	switch v := expr.(type) {
+	case *ast.Ident:
+		return
+	case *ast.SelectorExpr:
+		if _, ok := ast.Unparen(v.X).(*ast.Ident); ok {
+			return
+		}
+		checkWiringNonTypeExpr(fset, v, custodyIdents, violations)
+	case *ast.StarExpr:
+		checkWiringTypeExpr(fset, v.X, custodyIdents, violations)
+	case *ast.ParenExpr:
+		checkWiringTypeExpr(fset, v.X, custodyIdents, violations)
+	case *ast.Ellipsis:
+		checkWiringTypeExpr(fset, v.Elt, custodyIdents, violations)
+	case *ast.ArrayType:
+		if v.Len != nil {
+			if _, isEllipsis := v.Len.(*ast.Ellipsis); !isEllipsis {
+				checkWiringNonTypeExpr(fset, v.Len, custodyIdents, violations)
+			}
+		}
+		checkWiringTypeExpr(fset, v.Elt, custodyIdents, violations)
+	case *ast.MapType:
+		checkWiringTypeExpr(fset, v.Key, custodyIdents, violations)
+		checkWiringTypeExpr(fset, v.Value, custodyIdents, violations)
+	case *ast.ChanType:
+		checkWiringTypeExpr(fset, v.Value, custodyIdents, violations)
+	case *ast.FuncType:
+		checkWiringFieldList(fset, v.TypeParams, custodyIdents, violations)
+		checkWiringFieldList(fset, v.Params, custodyIdents, violations)
+		checkWiringFieldList(fset, v.Results, custodyIdents, violations)
+	case *ast.StructType:
+		checkWiringFieldList(fset, v.Fields, custodyIdents, violations)
+	case *ast.InterfaceType:
+		checkWiringFieldList(fset, v.Methods, custodyIdents, violations)
+	case *ast.IndexExpr:
+		checkWiringTypeExpr(fset, v.X, custodyIdents, violations)
+		checkWiringTypeExpr(fset, v.Index, custodyIdents, violations)
+	case *ast.IndexListExpr:
+		checkWiringTypeExpr(fset, v.X, custodyIdents, violations)
+		for _, idx := range v.Indices {
+			checkWiringTypeExpr(fset, idx, custodyIdents, violations)
+		}
+	case *ast.UnaryExpr:
+		if v.Op == token.TILDE {
+			checkWiringTypeExpr(fset, v.X, custodyIdents, violations)
+			return
+		}
+		checkWiringNonTypeExpr(fset, v, custodyIdents, violations)
+	case *ast.BinaryExpr:
+		if v.Op == token.OR {
+			checkWiringTypeExpr(fset, v.X, custodyIdents, violations)
+			checkWiringTypeExpr(fset, v.Y, custodyIdents, violations)
+			return
+		}
+		checkWiringNonTypeExpr(fset, v, custodyIdents, violations)
+	default:
+		checkWiringNonTypeExpr(fset, expr, custodyIdents, violations)
+	}
+}
+
+func checkWiringNonTypeExpr(fset *token.FileSet, expr ast.Expr, custodyIdents map[string]bool, violations *[]custodyInitViolation) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok && custodyIdents[id.Name] {
+			*violations = append(*violations, custodyInitViolation{
+				pos:  fset.Position(sel.Pos()),
+				desc: fmt.Sprintf("custody package identifier %q used outside a function body", id.Name),
+			})
+			return false
+		}
+		return true
+	})
 }
 
 type custodyStaticScope struct {
