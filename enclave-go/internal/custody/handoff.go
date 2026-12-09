@@ -180,9 +180,12 @@ func (h *Handoff) BuildRequest(ownToken []byte) (message []byte, id RequestID, e
 		return nil, RequestID{}, err
 	}
 
-	h.mu.Lock()
-	_, err = io.ReadFull(h.rand, id[:])
-	h.mu.Unlock()
+	err = func() error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		_, readErr := io.ReadFull(h.rand, id[:])
+		return readErr
+	}()
 	if err != nil {
 		return nil, RequestID{}, fmt.Errorf("custody: read request id randomness: %w", err)
 	}

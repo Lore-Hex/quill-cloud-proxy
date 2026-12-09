@@ -121,6 +121,36 @@ func documentContentKey(documentBytes []byte) ([]byte, error) {
 	return json.Marshal(members)
 }
 
+// documentLatestOpenNotAfter derives the latest open_not_after deadline from
+// the retained sealing-key document bytes across all three epoch lists
+// (epochs, pending, and open_only). It returns the zero time when the document
+// names no epoch with a positive open_not_after.
+func documentLatestOpenNotAfter(documentBytes []byte) (time.Time, error) {
+	type epochDeadline struct {
+		OpenNotAfter int64 `json:"open_not_after"`
+	}
+	var doc struct {
+		Epochs   []epochDeadline `json:"epochs"`
+		Pending  []epochDeadline `json:"pending"`
+		OpenOnly []epochDeadline `json:"open_only"`
+	}
+	if err := json.Unmarshal(documentBytes, &doc); err != nil {
+		return time.Time{}, err
+	}
+	var latest int64
+	for _, list := range [3][]epochDeadline{doc.Epochs, doc.Pending, doc.OpenOnly} {
+		for _, ep := range list {
+			if ep.OpenNotAfter > latest {
+				latest = ep.OpenNotAfter
+			}
+		}
+	}
+	if latest <= 0 {
+		return time.Time{}, nil
+	}
+	return time.Unix(latest, 0), nil
+}
+
 // nextEpochDeadline returns the earliest future seal_not_after or
 // open_not_after timestamp among epochs held by the keyring.
 func (m *Manager) nextEpochDeadline(now time.Time) time.Time {
@@ -300,9 +330,29 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 				s.pendingResult = nil
 				return
 			}
-			// Check token age against the current clock in case time elapsed
-			// across a restart pause since pending.endAt was captured.
-			if m.now().Sub(active.start) >= docTokenWithdrawAge {
+			// Derive the document's last-epoch deadline from the retained
+			// document bytes (no extra clock read or keyring lock) so
+			// installation is decided at one clock reading below.
+			latestOpenNotAfter, deadlineErr := documentLatestOpenNotAfter(active.documentBytes)
+			if deadlineErr != nil {
+				if !pending.logged {
+					pending.logged = true
+					m.counts.addOpError("document_content")
+				}
+				m.published.Store(nil)
+				s.docLastContent = nil
+				s.pendingResult = nil
+				return
+			}
+			// Decide installation at one clock reading: the token must be
+			// younger than 55 minutes and the retained document must still
+			// name at least one live epoch (latest open_not_after strictly
+			// after installNow). Otherwise clear publication and drop the
+			// result; docLastMintEnd was already recorded above.
+			installNow := m.now()
+			if installNow.Sub(active.start) >= docTokenWithdrawAge || latestOpenNotAfter.IsZero() || !latestOpenNotAfter.After(installNow) {
+				m.published.Store(nil)
+				s.docLastContent = nil
 				s.pendingResult = nil
 				return
 			}

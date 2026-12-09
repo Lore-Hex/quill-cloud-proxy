@@ -1,8 +1,10 @@
 package custody
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -538,6 +540,247 @@ func TestClockPanicReleasesLocksAndHasNoEffect(t *testing.T) {
 				retryAdopted, retryErr = inst.lists.Offer(context.Background(), doc, bun)
 			}); retryPanicked || retryErr != nil || !retryAdopted {
 				t.Fatalf("k=%d: retry Offer failed: panicked=%v err=%v adopted=%v", k, retryPanicked, retryErr, retryAdopted)
+			}
+		}
+	})
+}
+
+// chunkedReader caps each Read call at step bytes so io.ReadFull exercises
+// multiple Read calls on the underlying random source.
+type chunkedReader struct {
+	base io.Reader
+	step int
+}
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	if len(p) > r.step {
+		p = p[:r.step]
+	}
+	return r.base.Read(p)
+}
+
+// panicAtReadRand wraps an io.Reader and panics on a chosen k-th call to Read
+// while armed. When disarmed it delegates to base normally.
+type panicAtReadRand struct {
+	base    io.Reader
+	mu      sync.Mutex
+	armed   bool
+	target  int
+	reads   int
+	tripped bool
+}
+
+func newPanicAtReadRand(base io.Reader) *panicAtReadRand {
+	return &panicAtReadRand{base: base}
+}
+
+func (r *panicAtReadRand) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.reads++
+	shouldPanic := r.armed && r.reads == r.target
+	if shouldPanic {
+		r.tripped = true
+	}
+	r.mu.Unlock()
+	if shouldPanic {
+		panic("random source fault")
+	}
+	return r.base.Read(p)
+}
+
+func (r *panicAtReadRand) resetAndArm(k int) {
+	r.mu.Lock()
+	r.reads = 0
+	r.target = k
+	r.armed = k > 0
+	r.tripped = false
+	r.mu.Unlock()
+}
+
+func (r *panicAtReadRand) disarm() (reads int, tripped bool) {
+	r.mu.Lock()
+	reads, tripped = r.reads, r.tripped
+	r.armed = false
+	r.target = 0
+	r.mu.Unlock()
+	return reads, tripped
+}
+
+func startWithRand(t *testing.T, fleet *testFleet, name, digest, zone string, randSource io.Reader) *testInstance {
+	t.Helper()
+	fleet.started++
+	instance := &testInstance{fleet: fleet, name: name, digest: digest, zone: zone}
+	idRand := newTestRand(fmt.Sprintf("rand-id %d %s", fleet.started, name))
+	var err error
+	if instance.identity, err = NewIdentity(idRand); err != nil {
+		t.Fatalf("NewIdentity: %v", err)
+	}
+	if instance.lists, err = NewListState(digest, fleet.signer, fleet.clock.Now); err != nil {
+		t.Fatalf("NewListState: %v", err)
+	}
+	instance.keyring, err = NewKeyring(KeyringOptions{
+		Now: fleet.clock.Now, Rand: randSource, SelfDigest: digest, SelfZone: zone, Lists: instance.lists,
+	})
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+	instance.handoff, err = NewHandoff(HandoffOptions{
+		Identity: instance.identity,
+		Keyring:  instance.keyring,
+		Lists:    instance.lists,
+		Tokens:   fleet.launcher,
+		Now:      fleet.clock.Now,
+		Rand:     randSource,
+		RefreshList: func(context.Context) {
+			instance.refreshes++
+			if instance.refresh != nil {
+				instance.refresh()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHandoff: %v", err)
+	}
+	fleet.instances = append(fleet.instances, instance)
+	return instance
+}
+
+func TestRandPanicReleasesLocksAndHasNoEffect(t *testing.T) {
+	t.Run("BuildRequest", func(t *testing.T) {
+		setup := func(t *testing.T) (*testInstance, *panicAtReadRand, []byte) {
+			t.Helper()
+			fleet := newTestFleet(t)
+			doc, bun := fleet.publish(testDigest("r"))
+			src := newPanicAtReadRand(&chunkedReader{base: newTestRand("build-req-rand"), step: 4})
+			inst := startWithRand(t, fleet, "req-rand-builder", testDigest("r"), "europe-west4-b", src)
+			inst.mustAccept(doc, bun)
+			inst.mustCreate()
+			return inst, src, inst.token()
+		}
+
+		// Measure read count on a baseline call.
+		inst, src, tok := setup(t)
+		src.resetAndArm(0)
+		if _, _, err := inst.handoff.BuildRequest(tok); err != nil {
+			t.Fatalf("baseline BuildRequest: %v", err)
+		}
+		totalReads, _ := src.disarm()
+		if totalReads < 2 {
+			t.Fatalf("baseline BuildRequest made %d random reads, want >= 2", totalReads)
+		}
+
+		for k := 1; k <= totalReads; k++ {
+			inst, src, tok := setup(t)
+			before := takeSnapshot(inst)
+			src.resetAndArm(k)
+			var (
+				msg     []byte
+				reqID   RequestID
+				callErr error
+			)
+			panicked := runBounded(t, fmt.Sprintf("BuildRequest rand panic k=%d", k), func() {
+				msg, reqID, callErr = inst.handoff.BuildRequest(tok)
+			})
+			_, tripped := src.disarm()
+			if !panicked || !tripped {
+				t.Fatalf("k=%d: panicked=%v tripped=%v (err=%v), want panic", k, panicked, tripped, callErr)
+			}
+			if msg != nil || reqID != (RequestID{}) {
+				t.Fatalf("k=%d: panicking BuildRequest returned msg=%v id=%s", k, msg != nil, reqID)
+			}
+			var outstanding int
+			if runBounded(t, fmt.Sprintf("BuildRequest lock check k=%d", k), func() {
+				inst.handoff.mu.Lock()
+				outstanding = len(inst.handoff.outstanding)
+				inst.handoff.mu.Unlock()
+			}) {
+				t.Fatalf("k=%d: lock check panicked", k)
+			}
+			if outstanding != 0 {
+				t.Fatalf("k=%d: panicking BuildRequest remembered %d outstanding request(s)", k, outstanding)
+			}
+			if after := boundedSnapshot(t, fmt.Sprintf("BuildRequest snapshot k=%d", k), inst); !before.equal(after) {
+				t.Fatalf("k=%d: state changed across panicking BuildRequest: before=%+v after=%+v", k, before, after)
+			}
+
+			var (
+				retryMsg []byte
+				retryID  RequestID
+				retryErr error
+			)
+			if retryPanicked := runBounded(t, fmt.Sprintf("BuildRequest rand retry k=%d", k), func() {
+				retryMsg, retryID, retryErr = inst.handoff.BuildRequest(tok)
+			}); retryPanicked || retryErr != nil || len(retryMsg) == 0 || retryID == (RequestID{}) {
+				t.Fatalf("k=%d: retry BuildRequest failed: panicked=%v err=%v len=%d id=%s",
+					k, retryPanicked, retryErr, len(retryMsg), retryID)
+			}
+		}
+	})
+
+	t.Run("WrapDEK", func(t *testing.T) {
+		dek := bytes.Repeat([]byte{0x5a}, dekSize)
+		aad := []byte("job-record-aad")
+
+		setup := func(t *testing.T) (*testInstance, *panicAtReadRand, EpochRecord) {
+			t.Helper()
+			fleet := newTestFleet(t)
+			doc, bun := fleet.publish(testDigest("w"))
+			src := newPanicAtReadRand(&chunkedReader{base: newTestRand("wrap-dek-rand"), step: 4})
+			inst := startWithRand(t, fleet, "dek-wrapper", testDigest("w"), "us-central1-a", src)
+			inst.mustAccept(doc, bun)
+			rec := inst.mustCreate()
+			return inst, src, rec
+		}
+
+		// Measure read count on a baseline call.
+		inst, src, rec := setup(t)
+		src.resetAndArm(0)
+		if _, err := inst.keyring.WrapDEK(rec.EpochID, dek, aad); err != nil {
+			t.Fatalf("baseline WrapDEK: %v", err)
+		}
+		totalReads, _ := src.disarm()
+		if totalReads < 2 {
+			t.Fatalf("baseline WrapDEK made %d random reads, want >= 2", totalReads)
+		}
+
+		for k := 1; k <= totalReads; k++ {
+			inst, src, rec := setup(t)
+			before := takeSnapshot(inst)
+			src.resetAndArm(k)
+			var (
+				wrapped []byte
+				callErr error
+			)
+			panicked := runBounded(t, fmt.Sprintf("WrapDEK rand panic k=%d", k), func() {
+				wrapped, callErr = inst.keyring.WrapDEK(rec.EpochID, dek, aad)
+			})
+			_, tripped := src.disarm()
+			if !panicked || !tripped {
+				t.Fatalf("k=%d: panicked=%v tripped=%v (err=%v), want panic", k, panicked, tripped, callErr)
+			}
+			if wrapped != nil {
+				t.Fatalf("k=%d: panicking WrapDEK returned non-nil ciphertext", k)
+			}
+			if after := boundedSnapshot(t, fmt.Sprintf("WrapDEK snapshot k=%d", k), inst); !before.equal(after) {
+				t.Fatalf("k=%d: state changed across panicking WrapDEK: before=%+v after=%+v", k, before, after)
+			}
+
+			var (
+				retryWrapped []byte
+				retryErr     error
+			)
+			if retryPanicked := runBounded(t, fmt.Sprintf("WrapDEK rand retry k=%d", k), func() {
+				retryWrapped, retryErr = inst.keyring.WrapDEK(rec.EpochID, dek, aad)
+			}); retryPanicked || retryErr != nil || len(retryWrapped) == 0 {
+				t.Fatalf("k=%d: retry WrapDEK failed: panicked=%v err=%v len=%d",
+					k, retryPanicked, retryErr, len(retryWrapped))
+			}
+			unwrapped, err := inst.keyring.UnwrapDEK(rec.EpochID, retryWrapped, aad)
+			if err != nil {
+				t.Fatalf("k=%d: UnwrapDEK after retry: %v", k, err)
+			}
+			if !bytes.Equal(unwrapped, dek) {
+				t.Fatalf("k=%d: UnwrapDEK mismatch after retry", k)
 			}
 		}
 	})

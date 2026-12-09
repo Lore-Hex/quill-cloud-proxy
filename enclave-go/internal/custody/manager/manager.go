@@ -44,9 +44,14 @@ type Options struct {
 	// when ctx ends.
 	FetchLists func(ctx context.Context) ([]ListPair, error)
 	// Now returns the current platform time. It must be a quick local call and
-	// must not panic. If it does panic, the operation in progress is abandoned
-	// without effect, no lock stays held, nothing is published or handed over
-	// on an old reading, and the loop that called is restarted.
+	// must not panic. If it does panic, the panic propagates to the caller: no
+	// clock or custody lock stays held, and the step that needed the reading
+	// (an authorization, an export, a commit, or a publication) does not happen
+	// and never proceeds on an old reading. Steps that completed before the
+	// panic stay completed (for example, a custody list adopted earlier in the
+	// same call). The manager's own loops are supervised and restarted after a
+	// panic, whereas a caller that invokes the keyring returned by Keyring()
+	// directly receives the panic itself.
 	Now func() time.Time
 	// Rand supplies randomness (crypto/rand.Reader in production). Read must be
 	// a quick local call.
