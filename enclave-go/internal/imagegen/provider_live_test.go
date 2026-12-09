@@ -113,6 +113,27 @@ func TestLiveNscaleImageModel(t *testing.T) {
 	}
 }
 
+func TestLiveTencentSquareImage(t *testing.T) {
+	key := os.Getenv("TENCENT_API_KEY")
+	if os.Getenv("TR_LIVE_TENCENT_IMAGE") != "1" || key == "" {
+		t.Skip("paid smoke requires explicit opt-in")
+	}
+	registry := NewRegistry(ProviderKeys{Tencent: key}, llm.NewProviderHTTPClient())
+	req, err := Parse([]byte(`{"model":"tencent/hy-image-v3.5-preview","prompt":"Draw a blue square on white."}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	got, err := registry.Generate(ctx, req, "", "id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Images) != 1 || got.Images[0].Width != 1024 || got.Images[0].Height != 1024 || got.Images[0].MediaType != "image/png" {
+		t.Fatal("invalid image")
+	}
+}
+
 func TestLiveAlibabaSquareImages(t *testing.T) {
 	key := os.Getenv("ALIBABA_API_KEY")
 	if os.Getenv("TR_LIVE_PROVIDER_WAVE") != "1" || key == "" {

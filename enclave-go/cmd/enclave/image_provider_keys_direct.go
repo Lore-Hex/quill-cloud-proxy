@@ -10,6 +10,7 @@ import (
 func imageProviderKeys(boot *types.BootstrapData) imagegen.ProviderKeys {
 	return imagegen.ProviderKeys{
 		Alibaba:    boot.AlibabaAPIKey,
+		Tencent:    boot.ProviderAPIKeys["tencent"],
 		BytePlus:   boot.ProviderAPIKeys["byteplus"],
 		FALStandby: boot.FALStandbyKey,
 		OpenAI:     boot.OpenAIAPIKey, XAI: boot.GrokAPIKey,
