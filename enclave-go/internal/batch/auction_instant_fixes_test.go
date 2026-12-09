@@ -1079,6 +1079,10 @@ func TestAuctionAbandonConditionOnCancelOutcome(t *testing.T) {
 		if !strings.Contains(apiErr.Message, batchID) {
 			t.Fatalf("503 message %q does not name batch %s", apiErr.Message, batchID)
 		}
+		wantRefused := fmt.Sprintf("batch.auction_refused id=%q order_id=%q request_count=2 reason=%q", batchID, orderID, "update_registered_failed")
+		if got := countLogLines(h, wantRefused); got != 1 {
+			t.Fatalf("refused log lines = %d, want 1 of %q: %v", got, wantRefused, h.logLines())
+		}
 		h.service.store = recording
 		return h, recording, batchID, orderID
 	}
@@ -2733,5 +2737,98 @@ func TestAuctionInstantGuardedLines(t *testing.T) {
 				t.Fatalf("startInstantAuctionDeadline(terminal) = %v, want ContextDone", st)
 			}
 		})
+	}
+}
+
+// Create starts a pass at once only for an Instant batch. A batch that is not
+// Instant waits for the worker's next tick, as it did before Instant existed.
+func TestAuctionNonInstantCreateStartsNoPass(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t)
+	startParkedAuctionWorker(t, h)
+	h.orders.statusFn = func(context.Context, trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+		t.Error("orders/status called from Create of a batch that is not Instant")
+		return nil, errors.New("should not run")
+	}
+
+	created := h.createPoolBatch(t, validPoolCreateBody())
+	h.service.waitAuctionWorkerIdle()
+
+	if created.Status != StatusInProgress || created.CompletionWindow == "instant" {
+		t.Fatalf("Create = %#v, want an in-progress batch that is not instant", created)
+	}
+	if h.service.auctionWorker.activeCount() != 0 || len(h.orders.statusReqs) != 0 ||
+		len(h.grants.claimReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+		t.Fatalf("Create started work: active=%d status=%d claims=%d grant=%d spot=%d",
+			h.service.auctionWorker.activeCount(), len(h.orders.statusReqs),
+			len(h.grants.claimReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+	}
+	if aj := readActiveAuctionJob(t, h, created.ID); aj.LeaseOwner != "" || aj.Instant || aj.InstantFallback {
+		t.Fatalf("stored job = %#v, want no owner mark and no instant marks", aj)
+	}
+}
+
+// When the write that records an Instant batch's fall back to ordinary
+// handling fails for a reason other than a lost lease, the pass lets the job
+// go with a retry time. The job is not marked fallen back, keeps no owner
+// mark, and is tried again after the retry delay.
+func TestAuctionInstantFallbackWriteFailureReleasesWithRetry(t *testing.T) {
+	t.Parallel()
+	recording := newRecordingObjectStore(nil)
+	var fallbackPuts atomic.Int64
+	store := &hookPutObjectStore{
+		ObjectStore: recording,
+		onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
+			if strings.HasPrefix(name, auctionActivePrefix) {
+				// The first try and every repeat of the fall-back write fail.
+				if decoded, err := decodeAuctionJob(data); err == nil && decoded.InstantFallback && fallbackPuts.Add(1) <= int64(1+auctionWriteRepeats) {
+					return StoredObject{}, errors.New("storage write outage")
+				}
+			}
+			return recording.Put(ctx, name, data, cond)
+		},
+	}
+	h := newWorkerHarness(t, func(opts *Options, _ *AuctionOptions) {
+		opts.Store = store
+	})
+	h.store = recording
+	startParkedAuctionWorker(t, h)
+	h.orders.registerFn = func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+		return &trustedrouter.AuctionOrderRegisterResult{
+			OrderID:          req.OrderID,
+			Status:           "new",
+			CeilingPrice:     4200,
+			HoldMicrodollars: 20000,
+			ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+			Created:          true,
+			WorkspaceID:      "ws_buyer_1",
+		}, nil
+	}
+	h.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+		return &trustedrouter.AuctionOrderStatusResult{
+			OrderID:          req.OrderID,
+			Status:           "new",
+			Quantity:         2,
+			OpenQuantity:     2,
+			HoldMicrodollars: 20000,
+			ExpiresAt:        h.clock.Now().Add(60 * time.Second).Format(time.RFC3339),
+			WorkspaceID:      "ws_buyer_1",
+		}, nil
+	}
+
+	created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 2))
+	h.service.waitAuctionWorkerIdle()
+
+	if got := fallbackPuts.Load(); got != int64(1+auctionWriteRepeats) {
+		t.Fatalf("fall-back writes = %d, want %d: the first try and its repeats, all failed, and no later write that carries the mark", got, 1+auctionWriteRepeats)
+	}
+	if len(h.grants.claimReqs) != 0 || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+		t.Fatalf("work ran: claims=%d grant=%d spot=%d, want 0/0/0",
+			len(h.grants.claimReqs), len(h.grantExec.calls), len(h.ordExec.calls))
+	}
+	aj := readActiveAuctionJob(t, h, created.ID)
+	wantNext := h.clock.Now().Add(defaultAuctionRetryDelay).Unix()
+	if !aj.Instant || aj.InstantFallback || aj.LeaseOwner != "" || aj.NextAttemptAt != wantNext {
+		t.Fatalf("stored job = %#v, want Instant=true InstantFallback=false LeaseOwner=\"\" NextAttemptAt=%d", aj, wantNext)
 	}
 }

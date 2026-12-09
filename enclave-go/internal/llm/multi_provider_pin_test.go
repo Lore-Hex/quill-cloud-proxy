@@ -239,3 +239,87 @@ func TestCanDispatchPrepaid(t *testing.T) {
 		}
 	})
 }
+
+// With no key and no project configured, this image can reach no provider:
+// every name the readiness table knows answers false. A client that is built
+// but has no key is not ready.
+func TestCanDispatchPrepaidNothingConfiguredNothingReady(t *testing.T) {
+	t.Setenv("QUILL_GCP_PROJECT_ID", "")
+	client := New(&qtypes.BootstrapData{})
+	multi, ok := client.(*multiClient)
+	if !ok {
+		t.Fatalf("New returned %T, want *multiClient", client)
+	}
+	names := []string{
+		"openai", "deepinfra", "anthropic", "vertex", "openrouter", "openrouter-exclusive",
+		"google-vertex", "gemini", "kimi", "zai", "tinfoil", "near-ai", "chutes",
+		"cloudflare-workers-ai", "databricks", "zero-g", "azure", "cohere", "minimax",
+		"amazon-bedrock", "hixtube", "scaledown", "privatemode", "maple",
+	}
+	for _, name := range names {
+		if multi.CanDispatchPrepaid(name) {
+			t.Errorf("CanDispatchPrepaid(%q) = true with nothing configured, want false", name)
+		}
+	}
+}
+
+// The method's own guards: a nil client and a name that is empty answer false.
+// The package function checks both before it calls the method, so the method
+// is called directly here.
+func TestMultiClientCanDispatchPrepaidGuards(t *testing.T) {
+	var none *multiClient
+	if none.CanDispatchPrepaid("openai") {
+		t.Fatal("nil *multiClient reported ready")
+	}
+	client := New(&qtypes.BootstrapData{OpenAIAPIKey: "oa-key"})
+	multi, ok := client.(*multiClient)
+	if !ok {
+		t.Fatalf("New returned %T, want *multiClient", client)
+	}
+	if !multi.CanDispatchPrepaid("openai") {
+		t.Fatal("control: openai with a key is not ready")
+	}
+	for _, empty := range []string{"", "   "} {
+		if multi.CanDispatchPrepaid(empty) {
+			t.Fatalf("CanDispatchPrepaid(%q) = true, want false", empty)
+		}
+	}
+}
+
+// InvokeStreaming sends some amazon-bedrock models to the runtime client and
+// the rest to the direct one, so the provider is ready only when both are.
+func TestCanDispatchPrepaidBedrockNeedsBothClients(t *testing.T) {
+	build := func(t *testing.T) *multiClient {
+		t.Helper()
+		client := New(&qtypes.BootstrapData{ProviderAPIKeys: map[string]string{"amazon-bedrock": "br-key"}})
+		multi, ok := client.(*multiClient)
+		if !ok {
+			t.Fatalf("New returned %T, want *multiClient", client)
+		}
+		if !multi.CanDispatchPrepaid("amazon-bedrock") {
+			t.Fatal("control: amazon-bedrock with its key is not ready")
+		}
+		return multi
+	}
+	t.Run("runtime_client_missing", func(t *testing.T) {
+		multi := build(t)
+		multi.bedrockRuntime = nil
+		if multi.CanDispatchPrepaid("amazon-bedrock") {
+			t.Fatal("ready with no runtime client")
+		}
+	})
+	t.Run("runtime_client_without_key", func(t *testing.T) {
+		multi := build(t)
+		multi.bedrockRuntime.apiKey = ""
+		if multi.CanDispatchPrepaid("amazon-bedrock") {
+			t.Fatal("ready with a runtime client that has no key")
+		}
+	})
+	t.Run("direct_client_missing", func(t *testing.T) {
+		multi := build(t)
+		delete(multi.direct, "amazon-bedrock")
+		if multi.CanDispatchPrepaid("amazon-bedrock") {
+			t.Fatal("ready with no direct client")
+		}
+	})
+}
