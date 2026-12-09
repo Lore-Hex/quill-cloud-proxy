@@ -290,6 +290,12 @@ var modelSpecs = func() map[string]ModelSpec {
 	)
 	specs := []ModelSpec{
 		googleSpec("google/gemini-3.1-flash-image"),
+		{
+			ID: "google/gemini-nano-banana-3", Provider: "google-ai-studio", UpstreamID: "gemini-nano-banana-3",
+			Pricing: PricingGeminiTokens, NMin: 1, NMax: 1,
+			// Only these two square tiers share the Flash Image output meter.
+			Resolutions: []string{"1K", "2K"}, AspectRatios: []string{"1:1"},
+		},
 		googleSpec("google/gemini-3.1-flash-image-preview"),
 		openAISpec("openai/gpt-image-1-mini", classicShapes, []string{"auto", "transparent", "opaque"}),
 		openAISpec("openai/gpt-image-1", classicShapes, []string{"auto", "transparent", "opaque"}),
@@ -321,6 +327,7 @@ var modelSpecs = func() map[string]ModelSpec {
 		fixedSquareSpec("tencent/hy-image-v3.5-preview", "tencent", "hy-image-v3.5-preview", "png", map[string]int{"1k": 24_000}),
 		fixedSquareSpec("qwen/qwen-image-3-pro", "alibaba", "qwen-image-3.0-pro", "png", map[string]int{"1k": 34_380}),
 		fixedSquareSpec("qwen/qwen-image-2.1-pro", "alibaba", "qwen-image-2.1-pro", "png", map[string]int{"1k": 35_333}),
+		fixedSquareSpec("qwen/qwen-image-2.1-turbo", "alibaba", "qwen-image-2.1-turbo", "png", map[string]int{"1k": 14_133}),
 		fixedSquareSpec("krea/krea-2-medium", "krea", "krea/krea-2/medium", "", map[string]int{"1k": 30_000}),
 		fixedSquareSpec("krea/krea-2-large", "krea", "krea/krea-2/large", "", map[string]int{"1k": 60_000}),
 		fixedSquareSpec("krea/krea-2-medium-turbo", "krea", "krea/krea-2/medium-turbo", "", map[string]int{"1k": 15_000}),
@@ -557,7 +564,7 @@ func resolveSize(
 	}
 	if spec.Pricing == PricingGeminiTokens {
 		native, ok := googleNativeSizes[value]
-		if !ok {
+		if !ok || !slices.Contains(spec.Resolutions, native.Resolution) || !slices.Contains(spec.AspectRatios, native.AspectRatio) {
 			return "", "", &RequestError{Message: "size is not a native size for this model", Param: "size"}
 		}
 		if resolutionExplicit && resolution != native.Resolution {

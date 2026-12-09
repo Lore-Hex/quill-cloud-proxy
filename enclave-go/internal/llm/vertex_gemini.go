@@ -497,7 +497,7 @@ func vertexGeminiInlineData(ctx context.Context, rawURL string) (map[string]any,
 
 func vertexGeminiImageModel(modelID string) bool {
 	modelID = strings.ToLower(modelID)
-	return strings.Contains(modelID, "image")
+	return strings.Contains(modelID, "image") || strings.TrimPrefix(modelID, "google/") == "gemini-nano-banana-3"
 }
 
 func vertexGeminiThinkingConfig(modelID string, req *qtypes.OpenAIChatRequest) (config map[string]any) {

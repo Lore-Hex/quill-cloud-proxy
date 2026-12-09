@@ -19,6 +19,7 @@ func TestAlibabaQuoteAndDelivery(t *testing.T) {
 	}{
 		{"qwen/qwen-image-3", "qwen-image-3.0", 24754}, {"qwen/qwen-image-3-pro", "qwen-image-3.0-pro", 34380},
 		{"qwen/qwen-image-2.1-pro", "qwen-image-2.1-pro", 35333},
+		{"qwen/qwen-image-2.1-turbo", "qwen-image-2.1-turbo", 14133},
 	} {
 		for _, mode := range []string{"valid", "bad-host", "two-images", "bad-pixels"} {
 			t.Run(tc.model+"/"+mode, func(t *testing.T) {
@@ -54,7 +55,7 @@ func TestAlibabaQuoteAndDelivery(t *testing.T) {
 							count = 2
 						}
 						unit := fmt.Sprintf(`"output_image_count":%d,"input_image_count":0,"output_width":1024,"output_height":1024,"output_image_details":{"width":1024}`, count)
-						if tc.upstream == "qwen-image-2.1-pro" {
+						if tc.upstream == "qwen-image-2.1-pro" || tc.upstream == "qwen-image-2.1-turbo" {
 							unit = fmt.Sprintf(`"image_count":%d,"width":1024,"height":1024`, count)
 						}
 						raw = []byte(fmt.Sprintf(`{"output":{"choices":[{"finish_reason":"stop","message":{"content":[{"image":%q}]}}]},"usage":{%s}}`, link, unit))

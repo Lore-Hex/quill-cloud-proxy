@@ -40,13 +40,14 @@ var zeroTemperature = 0.0
 // decision endpoint. Everything else named on /v1/decide is a chat model and
 // takes the native path.
 var HostedModels = map[string]bool{
-	"cloudflare/clef-flash":          true,
-	"microsoft/microsoft-decision-1": true,
-	"google/gemini-decision-1":       true,
-	"typesafe-ai/jev":                true,
-	"tinfoil/decision-small":         true,
-	"tinfoil/decision-medium":        true,
-	"tinfoil/decision-large":         true,
+	"cloudflare/clef-flash":            true,
+	"microsoft/microsoft-decision-1":   true,
+	"microsoft/microsoft-decision-1.1": true,
+	"google/gemini-decision-1":         true,
+	"typesafe-ai/jev":                  true,
+	"tinfoil/decision-small":           true,
+	"tinfoil/decision-medium":          true,
+	"tinfoil/decision-large":           true,
 	// Baseten-hosted System One models (POST {base}/systemone):
 	// https://docs.baseten.co/inference/model-apis/decision-models
 	"decision-models/baseten-elephant-9b-latest": true,
