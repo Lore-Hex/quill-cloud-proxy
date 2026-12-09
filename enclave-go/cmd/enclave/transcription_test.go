@@ -24,6 +24,10 @@ type fakeTranscription struct {
 	tokens  *transcription.TokenUsage
 }
 
+type transcriptionTestTransport func(*http.Request) (*http.Response, error)
+
+func (f transcriptionTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func (f *fakeTranscription) Transcribe(_ context.Context, _ *transcription.Request) (map[string]any, error) {
 	f.calls++
 	if f.failure {
@@ -55,8 +59,13 @@ func transcriptionBody(model string, provider map[string]any) []byte {
 }
 
 func TestTranscriptionLifecycle(t *testing.T) {
-	for _, scenario := range []string{"success", "provider-failure", "denied", "quote-missing", "route-mismatch", "replay", "settle-failure"} {
+	for _, scenario := range []string{"success", "provider-failure", "denied", "quote-missing", "route-mismatch", "replay", "settle-failure", "gpt-meter-match", "gpt-meter-mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
+			native := "whisper-1"
+			if strings.HasPrefix(scenario, "gpt-meter-") {
+				native = "gpt-transcribe"
+			}
+			model := "openai/" + native
 			var mu sync.Mutex
 			var authBody, settleBody map[string]any
 			var events []string
@@ -92,7 +101,7 @@ func TestTranscriptionLifecycle(t *testing.T) {
 					if scenario == "route-mismatch" {
 						provider = "mistral"
 					}
-					json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"authorization_id": "auth_audio", "model": "openai/whisper-1", "provider": provider, "upstream_model": "whisper-1", "usage_type": "Credits", "endpoint_id": "openai/whisper-1@openai/prepaid", "additional_cost_reservation_microdollars": quote, "idempotent_replay": scenario == "replay"}})
+					json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"authorization_id": "auth_audio", "model": model, "provider": provider, "upstream_model": native, "usage_type": "Credits", "endpoint_id": model + "@openai/prepaid", "additional_cost_reservation_microdollars": quote, "idempotent_replay": scenario == "replay"}})
 				case "/internal/gateway/settle":
 					settleBody = body
 					if out.Len() != 0 {
@@ -115,13 +124,34 @@ func TestTranscriptionLifecycle(t *testing.T) {
 			old := transcriptionProviderGateway
 			transcriptionProviderGateway = provider
 			t.Cleanup(func() { transcriptionProviderGateway = old })
-			serveTranscription(context.Background(), &out, transcriptionBody("openai/whisper-1", nil), trustedrouter.New(server.URL, "internal", server.Client()), "test-key", "transcription-id", requestAttributionHeaders{ContentType: "application/json"}, "rlog_audio")
+			request := transcriptionBody(model, nil)
+			if native == "gpt-transcribe" {
+				var data map[string]any
+				if err := json.Unmarshal(request, &data); err != nil {
+					t.Fatal(err)
+				}
+				delete(data, "prompt")
+				request, _ = json.Marshal(data)
+				transport := transcriptionTestTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.String() != "https://api.openai.com/v1/audio/transcriptions" {
+						t.Fatal("wrong host or path")
+					}
+					seconds := "1"
+					if scenario == "gpt-meter-mismatch" {
+						seconds = "2"
+					}
+					body := `{"text":"private transcript","usage":{"type":"duration","seconds":` + seconds + `}}`
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+				})
+				transcriptionProviderGateway = transcription.New(&http.Client{Transport: transport}, map[string]string{"openai": "test"}, nil)
+			}
+			serveTranscription(context.Background(), &out, request, trustedrouter.New(server.URL, "internal", server.Client()), "test-key", "transcription-id", requestAttributionHeaders{ContentType: "application/json"}, "rlog_audio")
 			mu.Lock()
 			defer mu.Unlock()
 			if authBody["transcription_duration_ms"] != float64(1000) || authBody["estimated_input_tokens"] != float64(0) || len(authBody["request_fingerprint"].(string)) != 64 {
 				t.Fatalf("bad metadata: %v", authBody)
 			}
-			if scenario == "success" {
+			if scenario == "success" || scenario == "gpt-meter-match" {
 				if !strings.HasPrefix(out.String(), "HTTP/1.1 200") || !strings.Contains(out.String(), "private transcript") || settleBody["additional_cost_microdollars"] != float64(100) || settleBody["actual_input_tokens"] != float64(0) {
 					t.Fatal(out.String(), settleBody)
 				}
@@ -142,9 +172,12 @@ func TestTranscriptionLifecycle(t *testing.T) {
 			} else if strings.Contains(out.String(), "private transcript") || strings.HasPrefix(out.String(), "HTTP/1.1 200") {
 				t.Fatal("returned unbilled or failed transcript")
 			}
-			if scenario == "provider-failure" || scenario == "route-mismatch" || scenario == "quote-missing" {
+			if scenario == "provider-failure" || scenario == "route-mismatch" || scenario == "quote-missing" || scenario == "gpt-meter-mismatch" {
 				if events[len(events)-1] != "/internal/gateway/refund" {
 					t.Fatal("hold not refunded")
+				}
+				if settleBody != nil {
+					t.Fatal("settled a failed transcription")
 				}
 			}
 			if scenario == "replay" && (provider.calls != 0 || len(events) != 2) {

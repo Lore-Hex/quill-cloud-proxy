@@ -25,7 +25,7 @@ func TestTranscriptionLive(t *testing.T) {
 		t.Skip("paid provider transcription opt-in")
 	}
 	c := transcription.New(http.DefaultClient, map[string]string{"elevenlabs": os.Getenv("ELEVEN_LABS_API_KEY"), "together": os.Getenv("TOGETHER_API_KEY"), "deepinfra": os.Getenv("DEEPINFRA_API_KEY"), "openai": os.Getenv("OPENAI_API_KEY"), "mistral": os.Getenv("MISTRAL_API_KEY"), "tinfoil": os.Getenv("TINFOIL_API_KEY")}, llm.TinfoilAttestedHTTPClient)
-	for _, model := range []string{"openai/whisper-large-v3-turbo", "openai/whisper-1", "mistralai/voxtral-mini-2602", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b", "elevenlabs/scribe-v2", "elevenlabs/scribe-v2-medical", "nvidia/parakeet-tdt-0.6b-v3"} {
+	for _, model := range []string{"openai/whisper-large-v3-turbo", "openai/whisper-1", "openai/gpt-transcribe", "mistralai/voxtral-mini-2602", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b", "elevenlabs/scribe-v2", "elevenlabs/scribe-v2-medical", "nvidia/parakeet-tdt-0.6b-v3"} {
 		for _, mode := range []string{"json", "verbose_json", "word", "diarize"} {
 			if transcription.Models[model].JSONOnly() && mode != "json" {
 				continue
