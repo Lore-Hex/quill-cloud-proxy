@@ -1,7 +1,7 @@
 # Sealed batches: an encrypted Batch API
 
-Status: design. Nothing here is built yet. Step 1 (key custody) is specified
-in full; steps 2 to 5 are outlined and each gets its own detailed section
+Status: design. Step 1 (key custody) and step 2 (storage) are specified in
+full; steps 3 to 5 are outlined and each gets its own detailed section
 before it is built. `docs/design/batch-api.md` describes batches as they run
 today.
 
@@ -52,8 +52,9 @@ Limits that public text must state:
   or grade, token totals for billing, and which key owns the batch. See "What
   stays visible".
 - **If every enclave that holds the key stops at once, the key is gone.**
-  Jobs that still need that epoch then fail at once and have to be
-  submitted again. Finished answers of sealed jobs stay readable, because
+  Jobs that still need that epoch then fail as soon as the loss is
+  established, which takes about two hours (step 2 says how), and have to
+  be submitted again. Finished answers of sealed jobs stay readable, because
   they are sealed to the customer's key and not to ours, and they can still
   be fetched (step 3 says how). Finished answers of unsealed jobs that have
   not been fetched yet are lost with the key. All of this is about
@@ -94,7 +95,7 @@ Taken:
 | Recipient rule | For now the custody list alone: a release that the pipeline publishes may receive the key. The claim is worded accordingly. Stricter rules can follow without a format change (see "Recipient rule"). |
 | Unsealed batches | Stay accepted, so a customer needs no SDK or tool to keep using batches. From step 2 they are stored under the held key like sealed ones (step 2 describes the transition). No create is refused for being unsealed. |
 | Provider-native discounted batches | Kept, as a separate kind that is plainly labelled as not sealed. A sealed job never takes that path. |
-| When the key is lost | Jobs that need it fail at once, not at their deadline. |
+| When the key is lost | Jobs that need it fail as soon as the loss is established (about two hours; step 2 says how), not at their deadline. |
 | Finished answers | Kept for 7 days after the job ends. The customer can delete them earlier. |
 
 ## Steps and switches
@@ -953,49 +954,446 @@ as interfaces.
 
 ---
 
+# Step 2: storage
+
+Scope: how the batch service stores a batch. Every artifact of a new batch
+is encrypted under a data key that only the job's custody epoch can unwrap,
+a sealed manifest fixes what must never change about the batch, and the job
+record is authenticated. The API does not change in this step: creates stay
+unsealed and answers are returned as today. Sealed creates and sealed
+answers are step 3.
+
+Why more than another key. Today the job record is plain JSON with no
+protection, and the read path takes the batch's owner from it: whoever can
+write the bucket can put the hash of their own API key there, and the
+enclave then serves them the batch's answers. The record also supplies the
+endpoint the worker runs against, and for a Pool order its terms, the least
+privacy it accepts among them. Moving the data key into custody closes none
+of that. And today's protector pins one key name and refuses every artifact
+that names another, so even the key change is a change to the protector,
+not a second key service behind it.
+
+Step 2 needs custody. `sealedStorageMode` leaves `off` only in an image
+whose `sealedCustodyMode` is `dark`; a test refuses any other pair of
+constants. Everything below applies to managed jobs and to Pool jobs alike;
+where they differ it says so.
+
+## Rules for this code
+
+1. **The switch starts, the job decides.** The switch decides only what a
+   new job gets. How an existing job is read, worked on and finished
+   follows from the job itself, in every image that carries this code and
+   whatever that image's switch says. Images with different switch
+   positions can therefore run side by side during a rollout, and a release
+   can be rolled back to any image that carries this code.
+2. **No way around the manifest.** The data key of a job's content cannot
+   be unwrapped without the job's manifest in hand, and on a read only
+   under the caller's own key hash. That is a property of what the wrap is
+   bound to, not of the order in which code happens to check things.
+3. **A `held` job never touches the cloud key service**, in any image, in
+   any state. There is nothing to fall back to: its artifacts carry no wrap
+   of the cloud key.
+4. **Not holding is not losing.** An instance that does not hold a job's
+   epoch answers with a retryable error, asks its peers, and changes
+   nothing of that job. Only the rule under "When an epoch counts as lost"
+   lets it do more, and what it may then do opens nothing.
+5. **`internal/batch` imports no custody package.** It reaches the held key
+   through an interface that `cmd/enclave/sealed_custody*.go` implements,
+   so the guards of step 1's off state stay as they are.
+6. **Jobs are not converted.** A job keeps the format, the level and the
+   epoch it was created with until it ends and ages out.
+
+## Formats and levels
+
+A job has a **format**: 2 is today's, 3 is this step's. A job of format 3
+has a **level**, fixed in its manifest.
+
+| `sealedStorageMode` | A new job gets |
+| --- | --- |
+| `off` | format 2, as today |
+| `shadow` | format 3 at level `shadow`: each data key is wrapped under the epoch and also by the cloud key service. If the instance holds no usable epoch, the job gets format 2 and the case is counted |
+| `held` | format 3 at level `held`: each data key is wrapped under the epoch only. If the instance holds no usable epoch, the create is answered with `503 sealing_key_unavailable`, which a client retries |
+
+`shadow` exists to find out, with nothing at stake, whether `held` would
+have worked. A `shadow` job can always be handled through the cloud key
+service exactly as a job of format 2 is; the held key is tried first, and
+each time the cloud key service is needed after all it is counted with its
+reason (see "Shadow"). Nothing fails in `shadow` that would not fail in
+`off`.
+
+## The data key and the artifact
+
+As today, an artifact is encrypted with AES-256-GCM under a 32-byte random
+data key and a random 12-byte nonce, and a batch gets a fresh data key at
+most once an hour. Version 3 changes what wraps the data key and what the
+encryption is bound to:
+
+    {"version":3, "epoch":"<32 hex>",
+     "wrapped_dek":"<base64>",
+     "kms_key":"<key name>", "kms_wrapped_dek":"<base64>",
+     "nonce":"<base64>", "ciphertext":"<base64>"}
+
+- `epoch` is the job's epoch, in every artifact of the job.
+- `wrapped_dek` is the data key wrapped by the keyring under that epoch
+  (step 1's wrap operation).
+- `kms_key` and `kms_wrapped_dek` are the same data key wrapped by the
+  cloud key service exactly as version 2 wraps it: today's key, today's
+  additional data. So the way back through the cloud key service depends
+  on nothing that this step adds except the artifact's own binding.
+- Level `held`: `wrapped_dek` is present and the two `kms` fields are
+  absent. An artifact of a `held` job in any other shape is refused.
+- Level `shadow`: the two `kms` fields are present; `wrapped_dek` is
+  present when the writer held the epoch.
+- The object is parsed strictly. An unknown field, a missing wrap, or one
+  `kms` field without the other is refused.
+
+**What the epoch's wrap is bound to** (its additional data; Appendix B).
+For the data key of the manifest: the batch id. For every other data key of
+the job: the batch id, the owner's key hash and the SHA-256 of the
+manifest's plaintext. The reader supplies these values itself: the batch id
+it was asked for, the manifest it has just opened, and as the owner the
+hash of the caller's API key on a read, or the manifest's owner in the
+worker. Beside another manifest, or for another caller, the unwrap fails.
+
+**What an artifact is bound to** (the additional data of the encryption):
+the batch id and the object's full name. Today's binding names a kind, such
+as `result:7`, which is the same for two runs of one Pool item, so one
+run's stored result can stand in for another's. A version 3 artifact opens
+under its own name only.
+
+**The data-key cache** keeps unwrapped data keys in memory as today, for an
+hour and at most 256 of them. Its lookup key now includes the epoch and
+what the wrap is bound to, so a key unwrapped for one caller is never found
+for another. An entry is dropped when its hour ends, when the keyring no
+longer holds its epoch, and at the epoch's `open_not_after`.
+
+## The manifest
+
+`manifest.enc` beside the job's other artifacts: written first at create,
+create-only, never rewritten, itself a version 3 artifact. Its plaintext is
+JSON of at most 16 KiB with exactly these fields in this order, parsed
+strictly:
+
+    {"v":1, "batch_id":"..", "kind":"managed", "level":"held",
+     "sealed":false, "owner":"<key hash>", "endpoint":"..", "model":"..",
+     "count":2, "created_at":<unix>, "deadline":<unix>,
+     "epoch":"<32 hex>", "pool":{..}}
+
+- `kind` is `managed` or `pool`. `sealed` is false in this step.
+- `pool` is present exactly for a Pool job and holds the order's terms as
+  the customer asked for them: the order id, the grade, the price limit,
+  the lifetime, what to do at the deadline, the least privacy accepted, the
+  highest price and the finish time.
+- `deadline` is the time by which the job ends. For a managed job that is
+  today's 24 hours after the create. For a Pool job it is the create time
+  plus the lifetime asked for, plus the hour that registration may take
+  today; the control plane fixes the order's real end at registration, that
+  value lives in the record, and it must not be later than the manifest's
+  `deadline`.
+
+Everything that must not change is read from the manifest and from nowhere
+else: the owner, the endpoint, the model, the count, the deadline, the
+epoch, the level and a Pool order's terms. The record keeps copies of some
+of these, because the public answer is built from it; for a job of format 3
+a copy that differs from the manifest is an error.
+
+A manifest never changes, so an instance may keep opened manifests in
+memory (at most 4096).
+
+## The job record
+
+For a job of format 3 the stored object is an envelope around today's
+record:
+
+    {"format":3, "epoch":"<32 hex>", "manifest":"<64 hex>",
+     "record":"<base64 of the record's JSON>", "mac":"<base64>"}
+
+- `manifest` is the SHA-256 of the manifest's plaintext.
+- `mac` is HMAC-SHA-256 under the epoch's record key (step 1) over the
+  object's full name, the manifest hash and the exact bytes of `record`
+  (Appendix B). The same record under another name, or beside another
+  manifest, does not verify: an active record cannot be passed off as a
+  finished one, and a record cannot be moved to another batch.
+- Level `held`: `mac` is required. Level `shadow`: it is present when the
+  writer held the epoch.
+
+The MAC is computed over stored bytes and never over a re-encoding, so two
+images that know different fields of the record agree on it.
+
+The MAC shows that an enclave holding the epoch wrote this record for this
+name and this manifest. It does not show that the record is the latest:
+whoever can write the bucket can put back an older one. That costs a
+repeated run at most, since each item's charge is tied to its batch id and
+index and results are create-only, and it discloses nothing.
+
+A worker that scans the active jobs decides from the envelope alone: it
+passes over a job whose epoch it does not hold without reading anything
+else.
+
+**Checks on a job of format 3**, in this order. At level `held` a failed
+check ends the operation. At level `shadow` it is counted, and the job is
+then handled as a job of format 2 would be.
+
+1. The envelope parses strictly and names an epoch.
+2. The manifest opens, its SHA-256 is the envelope's `manifest`, its
+   `batch_id` is the id asked for, and its `epoch` is the envelope's and
+   the one its own artifact names.
+3. The MAC verifies.
+4. The record inside names the same id, and its copies of manifest fields
+   equal the manifest's.
+5. On a read: the manifest's owner is the hash of the caller's API key.
+   Otherwise the answer is the same `404` as for an unknown batch.
+
+## Choosing the epoch
+
+An epoch is **usable** for a create when the instance holds it, it is
+inside its seal window, and the job's deadline is no later than its
+`open_not_after` minus 7 days. With step 1's lifetimes the last condition
+can fail only for the longest Pool orders in the last hour of a seal
+window; it is checked for every create all the same.
+
+An unsealed create names no key, so the instance that receives it picks the
+job's epoch: its preferred epoch (step 1: the newest one it advertises) if
+that is usable, otherwise the newest usable epoch it holds. A newly started
+instance is in the second case for its first half hour; it got that epoch
+from a holder, so at least one other instance holds it. Only after a start
+in which nobody answered does a job rest, for a while, on an epoch that a
+single instance holds.
+
+A job never moves to another epoch.
+
+**How long answers can be read.** At level `held`, a job's answers can be
+read until its epoch's `open_not_after`: at least 7 days after the job's
+deadline, and for a managed job at least 34 days after its create. The
+bucket keeps objects for 30 days as today, but an answer whose epoch has
+expired cannot be opened. So from `held` on, the 30 days that are
+documented today no longer hold for long Pool orders, and public text has
+to say 7 days after the job ends. (Step 3 makes 7 days the rule and lets
+the customer delete earlier.)
+
+## Without the epoch
+
+An instance that does not hold the epoch of a job of level `held`:
+
+- answers a read with `503 sealing_key_unavailable` and `Retry-After`, and
+  asks its peers for the epoch with step 1's request, not more than once
+  in 30 seconds;
+- as a worker, passes the job over and writes nothing.
+
+For a job of level `shadow` it uses the cloud wrap instead. What it writes
+then has no MAC and no wrap under the epoch, and each such read and write
+is counted.
+
+## When an epoch counts as lost
+
+The instances of a fleet already tell each other what they hold. Every
+request of step 1's hand-off is a signed statement, under a fresh
+attestation, of the epochs its sender holds; every instance publishes one
+about every 15 minutes, and every instance reads all of them. The rule
+rests on that.
+
+An instance **watches** an epoch from the moment it meets a job of level
+`held` whose epoch it does not hold (at most 64 epochs at a time; further
+ones wait their turn). For a watched epoch it keeps the start of the
+current unbroken period in which all of this was true:
+
+1. It had an accepted, unexpired custody list that names its own image, and
+   a valid peer token. So it could be heard, and a holder would have
+   answered it.
+2. Its polls of the request prefix succeeded, no two of them more than a
+   minute apart. So it was listening.
+3. It published its own requests on schedule, each saying that it does not
+   hold the epoch. So every holder that read one was asked for it.
+4. No request that passed the hand-off's checks named the epoch, and no
+   accepted response carried it.
+
+The period starts again whenever one of the four stops being true, and
+whenever the process starts. The epoch counts as **absent** on this
+instance once the period has lasted **two hours**, measured on a clock that
+cannot be set.
+
+Absence alone ends no job. A job of level `held` is **given up** when its
+epoch is absent and, in addition, its stored record has not changed for two
+hours as this instance saw it in its scans (the same generation every
+time). A worker that holds the epoch rewrites the record of a job it works
+on every 40 seconds, so a record that changes shows a holder, whatever the
+requests say.
+
+What this rests on: for two hours, every instance that this one could hear
+attested, each of them several times, that it does not hold the epoch,
+while this one could be heard and answered, and nothing touched the job. An
+instance not holding the epoch, a request without an answer, or a newer
+epoch existing satisfies none of it.
+
+What it does not exclude:
+
+- A holder that could not reach the bucket for more than two hours while
+  this instance could. Such a holder cannot work on batches either, since
+  they live in the bucket; its jobs are given up as if it had stopped.
+- Whoever controls the bucket can keep the holders' requests from an
+  instance and so make an epoch look absent to it. They can as well delete
+  the jobs.
+
+After `open_not_after` nothing opens an epoch's artifacts in any case. By
+then every job that named it ended at least 7 days earlier.
+
+**Giving a job up** opens nothing and uses only what is stored in the
+clear:
+
+1. The instance writes a marker, `lost/<batch id>.json` beside `active/`
+   and `jobs/` (create-only): the batch id, the epoch, the time, and the
+   record's stored bytes as found. Then it deletes the active record at
+   the generation it has watched. If that generation is gone, somebody
+   wrote the record after all: the instance removes its marker and starts
+   to watch again.
+2. A read of a job that has a marker and no active or finished record
+   answers with status `failed` and the error code `sealing_key_lost`, to
+   a caller whose key hash is the one in the marker's record. Nothing else
+   of that record is returned, because nothing in it can be checked any
+   more.
+3. For a Pool job, the order is cancelled at the control plane, which
+   releases what is still held for it. The order id is part of the batch
+   id.
+4. For a job on the provider-native path, the provider's job is looked up
+   by the job's submission token, which derives from the batch id alone,
+   and cancelled. What was authorized for it lapses at the control plane
+   as an authorization without a settlement does today.
+5. One line is logged at error level with the batch id, the epoch and, for
+   a Pool job, the order id, so that a person can check that job's grants
+   and charges.
+
+Each of these stops or releases something; none charges, settles or
+reveals. Whoever can write the bucket can cause them with a record of
+their own making, and could as well have deleted the job.
+
+A **finished** job of level `held` whose epoch is absent is not rewritten.
+A read of it answers `sealing_key_lost` in the same way. Its answers cannot
+be opened any more; they are not refunded automatically, and the read is
+logged with the batch id so that it can be made good by hand. A read can be
+the first time an instance meets an epoch: it then answers the retryable
+error until the two hours have passed.
+
+A job of level `shadow` is never given up. It continues through the cloud
+wrap, and the case is counted.
+
+## Shadow
+
+One line a minute, `batch.custody`, counts for jobs of format 3:
+
+| Count | Meaning |
+| --- | --- |
+| `held` | opened or written with the epoch |
+| `not_held` | the cloud wrap was used because this instance did not hold the epoch. Expected in the first minutes of an instance. At level `held` it would have been a retryable error |
+| `absent` | the cloud wrap was used and the epoch counted as absent. At level `held` these jobs would have been given up |
+| `held_failed` | the instance holds the epoch, and the epoch's wrap, the MAC or a check of the manifest failed all the same: a defect, or an object that was changed |
+| `no_epoch_at_create` | a create got format 2 because the instance held no usable epoch |
+
+`held` is turned on only after `shadow` has run for at least 14 days that
+include two releases and one rotation of the epoch, with `held_failed` and
+`absent` at zero and `not_held` confined to the first minutes of instances.
+
+## Order of releases
+
+1. **The code, with the switch off.** From this image on, every image
+   reads and handles format 3. No job gets it yet.
+2. **`shadow`**, in a later release, when no older image runs anywhere.
+3. **`held`**, in a later release, when the counts under "Shadow" allow it
+   and step 1's deploy gate and drain state are in force, since from here
+   on a rollout that loses the epochs loses jobs.
+4. **The end of the cloud key.** When the last artifact that carries a
+   cloud wrap has aged out, the deploy stops granting the enclave the cloud
+   key, and the code that reads formats 1 and 2 and the cloud wrap is
+   removed. The bucket deletes an object 30 days after it was written and
+   the longest Pool order runs for 28 days and a day, so that is about 60
+   days after `held` has finished rolling out.
+
+An image older than the first of these does not understand format 3. It
+passes such jobs over, so they would stand still until a newer image runs
+again. Once `shadow` has been on, a rollback goes no further back than the
+first image.
+
+## What step 2 gives, and what it does not
+
+It gives, for a job of level `held`:
+
+- No cloud key service can release the job's data keys. They are wrapped
+  under an epoch that exists only inside attested gateway enclaves.
+- Writing the bucket cannot change who owns a batch, where it runs, or a
+  Pool order's terms, and cannot produce a record that an enclave accepts.
+
+It does not give:
+
+- **Sealing.** An unsealed batch is still read by the enclave that receives
+  it, and its answers are not sealed to the customer ("What can be
+  claimed").
+- **Freshness.** An older record of the same job can be put back.
+- **Less to see.** The record stays readable in the bucket as today:
+  status, model, counts, times, totals and the owner's key hash, and now
+  the epoch. Object names show counts and runs as today.
+- **Until the cloud key has ended** (the last release above): an operator
+  with cloud administrator rights who can also write the bucket can replace
+  an unsealed job by one of their own making that the cloud key opens (a
+  job of format 2, or one that claims level `shadow`), so that its owner is
+  served answers no enclave produced. They cannot read the real job. Jobs
+  of format 2 keep today's weakness for as long as they exist. Sealed jobs
+  are not affected: the client checks each answer's signature (step 3).
+
+## Code layout
+
+    enclave-go/internal/batch/            version 3 artifacts, the manifest, the record envelope, giving a job up; an interface for the held key
+    enclave-go/internal/custody/manager/  whether an epoch is absent, from what the hand-off already hears
+    enclave-go/cmd/enclave/               sealedStorageMode; the adapter between the two, in a sealed_custody*.go file
+
+## Tests for step 2
+
+- **Byte formats**: fixed vectors for a version 3 artifact at each level,
+  a manifest, a record envelope, and each structure of Appendix B.
+- **Off is today.** With the switch off, what is written to the bucket is
+  byte for byte what today's code writes; the existing fixtures of stored
+  records and object names stay as they are.
+- **Old formats stay readable**: stored fixtures of version 1 and version
+  2 artifacts, of today's records and of old Pool item names are read by
+  the new code with today's results.
+- **The manifest cannot be gone around**: content keys do not unwrap
+  without the manifest, beside another job's manifest, or for another
+  caller's key hash, also when the data-key cache already holds the key for
+  the owner.
+- **Each check, alone**: for each of the five checks on a job of format 3,
+  a job that breaks only that check is refused at level `held` and counted
+  at level `shadow`.
+- **Writing the bucket**: a record with another owner, endpoint, model,
+  count or Pool term; a record moved from active to finished or to another
+  batch; an artifact moved to another name; a `held` artifact given a cloud
+  wrap; a manifest replaced by another job's. None is accepted, and no
+  answer is served to a caller who is not the owner.
+- **An older record put back** leads to a repeated run and to the same
+  stored results.
+- **Several images in one process** over one in-memory bucket, with
+  switches `off`, `shadow` and `held` side by side: a job created by any of
+  them is worked on and finished by any other; a record written by one
+  verifies in every other.
+- **Without the epoch**: reads answer the retryable error and ask the
+  peers; the worker writes nothing.
+- **The loss rule**: with test clocks and a test fleet, an epoch does not
+  count as absent while any of the four conditions fails, when a single
+  request names it, or before two hours; a job is not given up while its
+  record changes; giving up writes the marker, removes the active record
+  only at the watched generation, cancels a Pool order, and opens nothing
+  (the test's keyring holds no epoch at all); a marker without a deleted
+  record is taken back.
+- **Shadow**: every count is produced by the case it names; a `shadow` job
+  finishes in a fleet that never holds its epoch.
+- **`internal/batch` imports no custody package**; step 1's guards pass
+  unchanged with `sealedStorageMode` at each value.
+- Every refusing test is shown to fail when its check is removed.
+
+---
+
 # Later steps (outlines)
 
 ## Step 2: storage
 
-- The batch protector chooses the key by what each stored artifact names:
-  `custody:v1:<epoch id>` for the held key, the cloud key's name for old
-  artifacts. Its data-key cache is keyed by epoch as well and drops an
-  entry at that epoch's `open_not_after`. (Today's protector pins one key
-  name and refuses every artifact naming another, so this is a change to
-  the protector, not only a second key service behind it.)
-- `shadow`: a new artifact version carries the data key wrapped twice,
-  under the held key and under the cloud key service. Reads use the held
-  key first and count fall-backs. `held`: only the held key; old artifacts
-  stay readable through the cloud key service until they age out, then the
-  deploy stops granting the key role.
-- A sealed, create-only manifest per batch holds everything that must not
-  change: owner, endpoint, model, count, deadline, epoch. The job record
-  gets a MAC under the epoch's record key that covers its id. A read takes
-  the owner from the manifest and checks that the record's id is the id
-  asked for. The MAC shows that a record is one the enclave wrote; it does
-  not show that it is the latest, so putting back an older record can cost
-  a repeated run but not a disclosure.
-- All of this holds for sealed and unsealed jobs alike: every stored
-  artifact names its epoch, every batch has the manifest, every job record
-  carries the MAC.
-- An unsealed create names no key, so the instance that receives it picks
-  one: an epoch it holds that is inside its seal window. It records that
-  epoch in the manifest. If it holds none, the create is answered with a
-  retryable error. In `held` it never falls back to the cloud key service,
-  and a job never moves to another epoch later.
-- An operation on an existing job that needs the job's epoch (reading its
-  state or its answers, cancelling it, deleting it, the worker's claim),
-  on an instance that does not hold that epoch, asks the peers for it and
-  is answered with a retryable error meanwhile. Not holding an epoch is
-  never taken for the epoch being lost.
-- **When an epoch counts as lost.** After its `open_not_after`, always.
-  Before that, only by a rule that this step's detailed section has to
-  define before anything is built. That rule must rest on more than one
-  instance not holding the epoch, a request to the peers going unanswered,
-  or a newer epoch having been made: a holder that is cut off for a while
-  is not a lost key. Once an epoch counts as lost, every job that still
-  needs it and has not ended fails at once, through a path that opens
-  nothing; it does not wait for its deadline.
+Specified in full above ("Step 2: storage").
 
 ## Step 3: sealed requests and answers
 
@@ -1164,3 +1562,32 @@ epochs. The inner limits fit the outer ones: a list and its bundle at their
 limits, base64-encoded, with a card and `have`, stay under the request
 limit, and an instance accepts a list only if it and its bundle are within
 their limits.
+
+---
+
+# Appendix B: byte formats for step 2
+
+`canonical` and the field types are those of Appendix A. Here `text` also
+covers a batch id, an object's full name in the bucket and an owner's key
+hash, each as the ASCII bytes stored today.
+
+| Structure | Label | Fields in order |
+| --- | --- | --- |
+| additional data of the epoch's wrap of a manifest's data key | `trustedrouter-sealed-v1/batch-manifest-key` | batch id text |
+| additional data of the epoch's wrap of any other data key | `trustedrouter-sealed-v1/batch-key` | batch id text, owner text, the SHA-256 of the manifest's plaintext as a hash |
+| additional data of an artifact's encryption | `trustedrouter-sealed-v1/batch-artifact` | batch id text, object name text |
+| record MAC input (used as is) | `trustedrouter-sealed-v1/batch-record` | object name text, the manifest hash as a hash, the bytes of `record` as bytes |
+
+The epoch's wrap is step 1's operation (AES-256-GCM under the epoch's
+wrapping key, random 12-byte nonce) with the additional data above. The
+cloud key service's wrap at level `shadow` is version 2's call unchanged,
+with version 2's additional data.
+
+JSON objects, parsed strictly, fields in the order shown in the text:
+
+| Object | Limit | Fields |
+| --- | --- | --- |
+| artifact, version 3 | as today | `version` 3, `epoch` hex 32, `wrapped_dek` base64 (may be absent only at level `shadow`), `kms_key` string and `kms_wrapped_dek` base64 (both at level `shadow`, neither at level `held`), `nonce` base64 of 12 bytes, `ciphertext` base64 |
+| manifest (plaintext) | 16 KiB | `v` 1, `batch_id`, `kind` `managed` or `pool`, `level` `shadow` or `held`, `sealed` false, `owner`, `endpoint`, `model`, `count` integer, `created_at` integer, `deadline` integer, `epoch` hex 32, and for a Pool job `pool` {`order_id`, `grade`, `limit_bps` integer, `lifetime_seconds` integer, `on_deadline`, `min_privacy`, `max_price`, `finish_within`} |
+| record envelope | as today's record | `format` 3, `epoch` hex 32, `manifest` hex 64, `record` base64, `mac` base64 of 32 bytes (may be absent only at level `shadow`) |
+| marker of a job given up | as today's record | `v` 1, `batch_id`, `epoch` hex 32, `marked_at` integer, `record` base64 of the stored record object as found |
