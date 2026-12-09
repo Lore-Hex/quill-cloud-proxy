@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -12,9 +11,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -33,17 +32,29 @@ import (
 )
 
 // Test 1: Off is off.
-// With sealedCustodyMode == "off", every hostname tier, HTTP method, and
-// credential combination answers /sealing-key identically to an undefined path,
-// and startSealedCustody returns nil without constructing anything or starting
-// any goroutine.
+//
+// What this test covers: with sealedCustodyMode == "off", across all three
+// hostname tiers (api, confidential, trusted), four methods (GET, HEAD, POST,
+// OPTIONS), and three credential states (absent, valid, invalid bearer token),
+// the complete raw bytes written to the connection for /sealing-key equal the
+// complete raw bytes written for /sealing-key-unknown-route after replacing
+// only the named per-request varying header fields (Date, Request-Id,
+// X-Request-Id); and startSealedCustody returns nil without logging or
+// starting a goroutine.
+//
+// What this test does not cover: it exercises serveOne with a local
+// auth.Registry and no control-plane client (trGateway == nil), without TLS
+// listener startup or live upstream providers. Absence of package-init work
+// and dead-code removal of the main.go call sites are checked by the source
+// tests below.
 func TestSealedCustodyOffIsOff(t *testing.T) {
 	if sealedCustodyMode != "off" {
 		t.Fatalf("sealedCustodyMode = %q, want \"off\"", sealedCustodyMode)
 	}
 
-	prevMgr := sealedCustodyManager.Swap(nil)
-	t.Cleanup(func() { sealedCustodyManager.Store(prevMgr) })
+	prevMgr := sealedCustodyManager
+	sealedCustodyManager = nil
+	t.Cleanup(func() { sealedCustodyManager = prevMgr })
 
 	validBearerSum := sha256.Sum256([]byte("test-valid-bearer"))
 	reg := auth.New([]types.DeviceConfig{{KeyHash: hex.EncodeToString(validBearerSum[:]), DeviceID: "dev-test"}})
@@ -65,7 +76,7 @@ func TestSealedCustodyOffIsOff(t *testing.T) {
 		{"invalid_bearer", "Authorization: Bearer wrong-bearer\r\n"},
 	}
 
-	runRequest := func(host, method, path, authHeader string) (*http.Response, []byte) {
+	runRequestWireBytes := func(host, method, path, authHeader string) []byte {
 		body := ""
 		headers := "Host: " + host + "\r\n" + authHeader
 		if method == "POST" {
@@ -75,23 +86,38 @@ func TestSealedCustodyOffIsOff(t *testing.T) {
 		raw := fmt.Sprintf("%s %s HTTP/1.1\r\n%s\r\n%s", method, path, headers, body)
 		conn := newScriptedConn(raw, nil)
 		serveOne(context.Background(), conn, reg, nil, nil, nil, nil, nil)
-		resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(conn.writes.Bytes())), &http.Request{Method: method})
-		if err != nil {
-			t.Fatalf("parse response for %s %s %s: %v\nraw=%q", host, method, path, err, conn.writes.String())
+		out := bytes.Clone(conn.writes.Bytes())
+		if len(out) == 0 {
+			t.Fatalf("empty response for %s %s %s", host, method, path)
 		}
-		respBody, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			t.Fatalf("read response body: %v", err)
-		}
-		return resp, respBody
+		return out
 	}
 
-	normalizeHeaders := func(h http.Header) http.Header {
-		out := h.Clone()
-		out.Del("Date")
-		out.Del("Request-Id")
-		out.Del("X-Request-Id")
+	// normalizePerRequestWireFields replaces only the exact named header lines
+	// whose values vary between any two identical requests (Date, Request-Id,
+	// X-Request-Id), leaving the status line, all other headers, header order,
+	// line endings, and body bytes untouched.
+	normalizePerRequestWireFields := func(raw []byte) []byte {
+		sep := []byte("\r\n\r\n")
+		head, body, found := bytes.Cut(raw, sep)
+		if !found {
+			return raw
+		}
+		lines := bytes.Split(head, []byte("\r\n"))
+		for i := 1; i < len(lines); i++ {
+			colon := bytes.IndexByte(lines[i], ':')
+			if colon <= 0 {
+				continue
+			}
+			name := strings.ToLower(string(lines[i][:colon]))
+			switch name {
+			case "date", "request-id", "x-request-id":
+				lines[i] = append(bytes.Clone(lines[i][:colon]), []byte(": <normalized>")...)
+			}
+		}
+		out := bytes.Join(lines, []byte("\r\n"))
+		out = append(out, sep...)
+		out = append(out, body...)
 		return out
 	}
 
@@ -100,24 +126,10 @@ func TestSealedCustodyOffIsOff(t *testing.T) {
 			for _, b := range bearers {
 				name := fmt.Sprintf("%s/%s/%s", h.name, method, b.name)
 				t.Run(name, func(t *testing.T) {
-					gotResp, gotBody := runRequest(h.host, method, "/sealing-key", b.header)
-					wantResp, wantBody := runRequest(h.host, method, "/sealing-key-unknown-route", b.header)
-
-					if gotResp.StatusCode != wantResp.StatusCode || gotResp.Status != wantResp.Status {
-						t.Fatalf("status = %d (%q), want %d (%q)", gotResp.StatusCode, gotResp.Status, wantResp.StatusCode, wantResp.Status)
-					}
-					gotHdr := normalizeHeaders(gotResp.Header)
-					wantHdr := normalizeHeaders(wantResp.Header)
-					if len(gotHdr) != len(wantHdr) {
-						t.Fatalf("headers = %v, want %v", gotHdr, wantHdr)
-					}
-					for k, wantVals := range wantHdr {
-						if !slices.Equal(gotHdr[k], wantVals) {
-							t.Fatalf("header %s = %v, want %v", k, gotHdr[k], wantVals)
-						}
-					}
-					if !bytes.Equal(gotBody, wantBody) {
-						t.Fatalf("body = %q, want %q", gotBody, wantBody)
+					gotWire := normalizePerRequestWireFields(runRequestWireBytes(h.host, method, "/sealing-key", b.header))
+					wantWire := normalizePerRequestWireFields(runRequestWireBytes(h.host, method, "/sealing-key-unknown-route", b.header))
+					if !bytes.Equal(gotWire, wantWire) {
+						t.Fatalf("wire response mismatch for %s:\n got %q\nwant %q", name, gotWire, wantWire)
 					}
 				})
 			}
@@ -175,6 +187,8 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			{name: "sealedCustodyMode", file: "cmd/enclave/catalog.go", function: "isPublicCORSRoute"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/catalog.go", function: "maybeServePublicPreflight"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/confidential_host.go", function: "validatePrivacyHostRequest"},
+			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "main"},
+			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "serveOneRequest"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "serveOneRequest"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/sealed_custody_config.go", function: "package level"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustody"},
@@ -224,6 +238,14 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		checkCallArg("confidential_host.go", "validatePrivacyHostRequest", "validatePrivacyHostRequestWithCustodyMode", 5)
 		checkCallArg("catalog.go", "isPublicCORSRoute", "isPublicCORSRouteWithCustodyMode", 1)
 		checkCallArg("catalog.go", "maybeServePublicPreflight", "maybeServePublicPreflightWithCustodyMode", 3)
+		checkCallArg("sealed_custody_gcp.go", "startSealedCustody", "startSealedCustodyWithMode", 1)
+
+		// Pin that startSealedCustody passes nil for hooks and that
+		// sealedCustodyStartHooks is never constructed in non-test code.
+		requireAuctionGrantReferences(t, []auctionGrantReference{
+			{name: "sealedCustodyStartHooks", file: "cmd/enclave/sealed_custody_gcp.go", function: "package level"},
+			{name: "sealedCustodyStartHooks", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustodyWithMode"},
+		}, "sealedCustodyStartHooks")
 
 		// Pin that the mode-parameterized helpers have no other non-test callers
 		// anywhere in the module.
@@ -235,17 +257,93 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			{name: "maybeServePublicPreflightWithCustodyMode", file: "cmd/enclave/catalog.go", function: "maybeServePublicPreflightWithCustodyMode"},
 			{name: "maybeServeSealingKey", file: "cmd/enclave/main.go", function: "serveOneRequest"},
 			{name: "maybeServeSealingKey", file: "cmd/enclave/sealed_custody.go", function: "maybeServeSealingKey"},
+			{name: "startSealedCustodyWithMode", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustody"},
+			{name: "startSealedCustodyWithMode", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustodyWithMode"},
 			{name: "validatePrivacyHostRequestWithCustodyMode", file: "cmd/enclave/confidential_host.go", function: "validatePrivacyHostRequest"},
 			{name: "validatePrivacyHostRequestWithCustodyMode", file: "cmd/enclave/confidential_host.go", function: "validatePrivacyHostRequestWithCustodyMode"},
 		},
 			"isPublicCORSRouteWithCustodyMode",
 			"maybeServePublicPreflightWithCustodyMode",
 			"maybeServeSealingKey",
+			"startSealedCustodyWithMode",
 			"validatePrivacyHostRequestWithCustodyMode",
 		)
 	})
 
-	t.Run("startSealedCustody called once in main after batch block and before serving", func(t *testing.T) {
+	t.Run("both main.go call sites are guarded by if sealedCustodyMode == dark", func(t *testing.T) {
+		isDarkModeCond := func(expr ast.Expr) bool {
+			bin, ok := expr.(*ast.BinaryExpr)
+			if !ok || bin.Op != token.EQL {
+				return false
+			}
+			id, ok := bin.X.(*ast.Ident)
+			if !ok || id.Name != "sealedCustodyMode" {
+				return false
+			}
+			lit, ok := bin.Y.(*ast.BasicLit)
+			return ok && lit.Kind == token.STRING && lit.Value == `"dark"`
+		}
+
+		fset := token.NewFileSet()
+		mainFile, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		checkGuardedCall := func(funcName, calleeName string) {
+			t.Helper()
+			var stack []ast.Node
+			guarded := 0
+			unguarded := 0
+			for _, decl := range mainFile.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Recv != nil || fn.Name.Name != funcName {
+					continue
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if n == nil {
+						stack = stack[:len(stack)-1]
+						return true
+					}
+					stack = append(stack, n)
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					id, ok := call.Fun.(*ast.Ident)
+					if !ok || id.Name != calleeName {
+						return true
+					}
+					inExactGuard := false
+					for i := len(stack) - 2; i >= 0; i-- {
+						ifStmt, ok := stack[i].(*ast.IfStmt)
+						if !ok {
+							continue
+						}
+						if ifStmt.Init == nil && ifStmt.Else == nil && isDarkModeCond(ifStmt.Cond) &&
+							len(ifStmt.Body.List) == 1 && i+1 < len(stack) && stack[i+1] == ifStmt.Body {
+							inExactGuard = true
+							break
+						}
+					}
+					if inExactGuard {
+						guarded++
+					} else {
+						unguarded++
+					}
+					return true
+				})
+			}
+			if guarded != 1 || unguarded != 0 {
+				t.Fatalf("main.go.%s calls to %s: guarded=%d unguarded=%d, want 1/0 inside if sealedCustodyMode == \"dark\"",
+					funcName, calleeName, guarded, unguarded)
+			}
+		}
+		checkGuardedCall("main", "startSealedCustody")
+		checkGuardedCall("serveOneRequest", "maybeServeSealingKey")
+	})
+
+	t.Run("startSealedCustody called once in main after batch block and before listener", func(t *testing.T) {
 		var calls []string
 		forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
 			for _, decl := range parsed.Decls {
@@ -271,13 +369,13 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		}
 
 		// Verify ordering in main(): after productionBatchConfig and before
-		// serveWithShadowV2Startup.
+		// newRawListener (listener creation) and serveWithShadowV2Startup.
 		fset := token.NewFileSet()
 		mainFile, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var batchPos, custodyPos, servePos token.Pos
+		var batchPos, custodyPos, listenerPos, servePos token.Pos
 		for _, decl := range mainFile.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Name.Name != "main" {
@@ -294,6 +392,8 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 						batchPos = call.Pos()
 					case "startSealedCustody":
 						custodyPos = call.Pos()
+					case "newRawListener":
+						listenerPos = call.Pos()
 					case "serveWithShadowV2Startup":
 						servePos = call.Pos()
 					}
@@ -301,12 +401,168 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 				return true
 			})
 		}
-		if !batchPos.IsValid() || !custodyPos.IsValid() || !servePos.IsValid() {
-			t.Fatalf("missing positions in main: batch=%v custody=%v serve=%v", batchPos, custodyPos, servePos)
+		if !batchPos.IsValid() || !custodyPos.IsValid() || !listenerPos.IsValid() || !servePos.IsValid() {
+			t.Fatalf("missing positions in main: batch=%v custody=%v listener=%v serve=%v",
+				batchPos, custodyPos, listenerPos, servePos)
 		}
-		if !(batchPos < custodyPos && custodyPos < servePos) {
-			t.Fatalf("call order in main wrong: batch=%d custody=%d serve=%d",
-				fset.Position(batchPos).Line, fset.Position(custodyPos).Line, fset.Position(servePos).Line)
+		if !(batchPos < custodyPos && custodyPos < listenerPos && listenerPos < servePos) {
+			t.Fatalf("call order in main wrong: batch=%d custody=%d listener=%d serve=%d",
+				fset.Position(batchPos).Line, fset.Position(custodyPos).Line,
+				fset.Position(listenerPos).Line, fset.Position(servePos).Line)
+		}
+	})
+
+	t.Run("plain manager pointer assigned once in main before listener and one atomic load on route", func(t *testing.T) {
+		// Pin every non-test reference to sealedCustodyManager across the module.
+		requireAuctionGrantReferences(t, []auctionGrantReference{
+			{name: "sealedCustodyManager", file: "cmd/enclave/main.go", function: "main"},
+			{name: "sealedCustodyManager", file: "cmd/enclave/sealed_custody.go", function: "package level"},
+			{name: "sealedCustodyManager", file: "cmd/enclave/sealed_custody.go", function: "serveSealingKey"},
+		}, "sealedCustodyManager")
+
+		// Verify sealedCustodyManager is assigned only once in main() before
+		// newRawListener() and never written or addressed anywhere else.
+		var writes []string
+		forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
+			for _, decl := range parsed.Decls {
+				fnName := "package level"
+				if fn, ok := decl.(*ast.FuncDecl); ok {
+					fnName = fn.Name.Name
+				}
+				ast.Inspect(decl, func(n ast.Node) bool {
+					switch v := n.(type) {
+					case *ast.AssignStmt:
+						for _, lhs := range v.Lhs {
+							if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name == "sealedCustodyManager" {
+								writes = append(writes, relative+" ("+fnName+")")
+							}
+						}
+					case *ast.UnaryExpr:
+						if v.Op == token.AND {
+							if id, ok := ast.Unparen(v.X).(*ast.Ident); ok && id.Name == "sealedCustodyManager" {
+								writes = append(writes, "addr:"+relative+" ("+fnName+")")
+							}
+						}
+					}
+					return true
+				})
+			}
+		})
+		if !slices.Equal(writes, []string{"cmd/enclave/main.go (main)"}) {
+			t.Fatalf("writes to sealedCustodyManager = %v, want [cmd/enclave/main.go (main)]", writes)
+		}
+
+		// Verify the assignment in main() is before newRawListener().
+		fset := token.NewFileSet()
+		mainFile, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var assignPos, listenerPos token.Pos
+		for _, decl := range mainFile.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Name.Name != "main" {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch v := n.(type) {
+				case *ast.AssignStmt:
+					for _, lhs := range v.Lhs {
+						if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name == "sealedCustodyManager" {
+							assignPos = v.Pos()
+						}
+					}
+				case *ast.CallExpr:
+					if id, ok := v.Fun.(*ast.Ident); ok && id.Name == "newRawListener" {
+						listenerPos = v.Pos()
+					}
+				}
+				return true
+			})
+		}
+		if !assignPos.IsValid() || !listenerPos.IsValid() || !(assignPos < listenerPos) {
+			t.Fatalf("sealedCustodyManager assign line=%d must precede newRawListener line=%d",
+				fset.Position(assignPos).Line, fset.Position(listenerPos).Line)
+		}
+
+		// Verify sealed_custody.go declares sealedCustodyManager as plain
+		// *manager.Manager, does not import sync/atomic, makes no atomic calls,
+		// and makes exactly one method call on the manager (SealingKey).
+		routeFset := token.NewFileSet()
+		routeFile, err := parser.ParseFile(routeFset, "sealed_custody.go", nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range routeFile.Imports {
+			p, _ := strconv.Unquote(imp.Path.Value)
+			if p == "sync/atomic" {
+				t.Fatal("sealed_custody.go must not import sync/atomic")
+			}
+		}
+		foundPlainDecl := false
+		for _, decl := range routeFile.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || vs.Names[0].Name != "sealedCustodyManager" {
+					continue
+				}
+				star, ok := vs.Type.(*ast.StarExpr)
+				if !ok {
+					t.Fatalf("sealedCustodyManager type = %T, want *manager.Manager", vs.Type)
+				}
+				sel, ok := star.X.(*ast.SelectorExpr)
+				if !ok {
+					t.Fatalf("sealedCustodyManager elem = %T, want manager.Manager", star.X)
+				}
+				pkg, ok := sel.X.(*ast.Ident)
+				if !ok || pkg.Name != "manager" || sel.Sel.Name != "Manager" {
+					t.Fatalf("sealedCustodyManager type = *%v.%s, want *manager.Manager", sel.X, sel.Sel.Name)
+				}
+				foundPlainDecl = true
+			}
+		}
+		if !foundPlainDecl {
+			t.Fatal("plain var sealedCustodyManager *manager.Manager declaration not found in sealed_custody.go")
+		}
+
+		var managerCalls []string
+		for _, decl := range routeFile.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			mgrAliases := map[string]bool{"sealedCustodyManager": true}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch v := n.(type) {
+				case *ast.AssignStmt:
+					for i, rhs := range v.Rhs {
+						if id, ok := ast.Unparen(rhs).(*ast.Ident); ok && mgrAliases[id.Name] && i < len(v.Lhs) {
+							if lhsID, ok := v.Lhs[i].(*ast.Ident); ok {
+								mgrAliases[lhsID.Name] = true
+							}
+						}
+					}
+				case *ast.CallExpr:
+					if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+						if xID, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
+							if xID.Name == "atomic" {
+								t.Errorf("sealed_custody.go.%s calls atomic.%s", fn.Name.Name, sel.Sel.Name)
+							}
+							if mgrAliases[xID.Name] {
+								managerCalls = append(managerCalls, fn.Name.Name+":"+sel.Sel.Name)
+							}
+						}
+					}
+				}
+				return true
+			})
+		}
+		if !slices.Equal(managerCalls, []string{"serveSealingKey:SealingKey"}) {
+			t.Fatalf("manager method calls in sealed_custody.go = %v, want [serveSealingKey:SealingKey]", managerCalls)
 		}
 	})
 
@@ -426,7 +682,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		})
 		sort.Strings(managerSites)
 		sort.Strings(gcsdropSites)
-		want := []string{"cmd/enclave/sealed_custody_gcp.go (startSealedCustody)"}
+		want := []string{"cmd/enclave/sealed_custody_gcp.go (startSealedCustodyWithMode)"}
 		if !slices.Equal(managerSites, want) {
 			t.Fatalf("manager construction sites = %v, want %v", managerSites, want)
 		}
@@ -434,16 +690,157 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			t.Fatalf("gcsdrop construction sites = %v, want %v", gcsdropSites, want)
 		}
 	})
+
+	t.Run("custody packages have no init functions and only static package-level vars", func(t *testing.T) {
+		custodyPackages := []string{
+			"internal/custody",
+			"internal/custody/cstoken",
+			"internal/custody/manager",
+			"internal/custody/gcsdrop",
+			"internal/custody/trustfetch",
+		}
+		const moduleRoot = "../.."
+		for _, relPkg := range custodyPackages {
+			dir := filepath.Join(moduleRoot, filepath.FromSlash(relPkg))
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatalf("read %s: %v", relPkg, err)
+			}
+			fset := token.NewFileSet()
+			checked := 0
+			for _, entry := range entries {
+				name := entry.Name()
+				if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+					continue
+				}
+				checked++
+				fullPath := filepath.Join(dir, name)
+				parsed, err := parser.ParseFile(fset, fullPath, nil, parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatalf("parse %s: %v", fullPath, err)
+				}
+				for _, decl := range parsed.Decls {
+					switch d := decl.(type) {
+					case *ast.FuncDecl:
+						if d.Recv == nil && d.Name.Name == "init" {
+							t.Errorf("forbidden func init at %s", fset.Position(d.Pos()))
+						}
+					case *ast.GenDecl:
+						if d.Tok != token.VAR {
+							continue
+						}
+						for _, spec := range d.Specs {
+							vs, ok := spec.(*ast.ValueSpec)
+							if !ok {
+								continue
+							}
+							for i, val := range vs.Values {
+								if !isAllowedCustodyPackageVarInit(vs, i, val) {
+									t.Errorf("disallowed package-level var initializer at %s", fset.Position(val.Pos()))
+								}
+							}
+						}
+					}
+				}
+			}
+			if checked == 0 {
+				t.Fatalf("custody package %s had 0 non-test Go files", relPkg)
+			}
+		}
+	})
+}
+
+func isAllowedCustodyPackageVarInit(vs *ast.ValueSpec, idx int, expr ast.Expr) bool {
+	if idx < len(vs.Names) && vs.Names[idx].Name == "_" && vs.Type != nil && isCompileTimeNilPtrCheck(expr) {
+		return true
+	}
+	return isAllowedCustodyStaticValue(expr)
+}
+
+func isCompileTimeNilPtrCheck(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	nilID, ok := call.Args[0].(*ast.Ident)
+	if !ok || nilID.Name != "nil" {
+		return false
+	}
+	paren, ok := call.Fun.(*ast.ParenExpr)
+	if !ok {
+		return false
+	}
+	star, ok := paren.X.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch star.X.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedCustodyStaticValue(expr ast.Expr) bool {
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		return true
+	case *ast.CallExpr:
+		// Only errors.New(<string literal>).
+		sel, ok := v.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "New" || len(v.Args) != 1 {
+			return false
+		}
+		pkg, ok := sel.X.(*ast.Ident)
+		if !ok || pkg.Name != "errors" {
+			return false
+		}
+		lit, ok := v.Args[0].(*ast.BasicLit)
+		return ok && lit.Kind == token.STRING
+	case *ast.CompositeLit:
+		// Only fixed-size array literals ([N]T / [...]T) or struct literals
+		// whose elements are all allowed static values.
+		switch typ := v.Type.(type) {
+		case *ast.ArrayType:
+			if typ.Len == nil {
+				return false
+			}
+		case *ast.Ident, *ast.SelectorExpr, *ast.StructType:
+		default:
+			return false
+		}
+		for _, elt := range v.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				switch kv.Key.(type) {
+				case *ast.Ident, *ast.BasicLit:
+				default:
+					return false
+				}
+				if !isAllowedCustodyStaticValue(kv.Value) {
+					return false
+				}
+				continue
+			}
+			if !isAllowedCustodyStaticValue(elt) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // Test 3: Dark behaviour tested with mode = "dark" and a real manager.Manager
-// placed in sealedCustodyManager.
+// placed in sealedCustodyManager (never run in parallel).
 func TestSealedCustodyDarkBehaviour(t *testing.T) {
-	prevMgr := sealedCustodyManager.Swap(nil)
-	t.Cleanup(func() { sealedCustodyManager.Store(prevMgr) })
+	prevMgr := sealedCustodyManager
+	sealedCustodyManager = nil
+	t.Cleanup(func() { sealedCustodyManager = prevMgr })
 
 	t.Run("503 before manager exists and non-GET methods are not this route", func(t *testing.T) {
-		sealedCustodyManager.Store(nil)
+		sealedCustodyManager = nil
 		var buf bytes.Buffer
 		handled, keep := maybeServeSealingKey("dark", &buf, "GET", "/sealing-key", true, nil)
 		if !handled || keep {
@@ -481,6 +878,15 @@ func TestSealedCustodyDarkBehaviour(t *testing.T) {
 			handled, _ := maybeServeSealingKey("dark", &other, method, "/sealing-key", true, nil)
 			if handled || other.Len() != 0 {
 				t.Errorf("method %s was handled=%v wrote=%d bytes, want false/0", method, handled, other.Len())
+			}
+		}
+
+		// Only the exact value "dark" enables the route; any other value behaves as "off".
+		for _, mode := range []string{"off", "", "on", "shadow", "DARK"} {
+			var other bytes.Buffer
+			handled, _ := maybeServeSealingKey(mode, &other, "GET", "/sealing-key", true, nil)
+			if handled || other.Len() != 0 {
+				t.Errorf("mode %q was handled=%v wrote=%d bytes, want false/0", mode, handled, other.Len())
 			}
 		}
 	})
@@ -522,8 +928,8 @@ func TestSealedCustodyDarkBehaviour(t *testing.T) {
 				t.Fatalf("manager.New: %v", err)
 			}
 
-			sealedCustodyManager.Store(mgr)
-			defer sealedCustodyManager.Store(nil)
+			sealedCustodyManager = mgr
+			defer func() { sealedCustodyManager = nil }()
 
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
@@ -607,24 +1013,28 @@ func TestSealedCustodyDarkBehaviour(t *testing.T) {
 				t.Fatalf("trusted %s /sealing-key accepted under dark", method)
 			}
 		}
-		// Refused for GET under off.
-		if err := validatePrivacyHostRequestWithCustodyMode(confCtx, "GET", "/sealing-key", nil, nil, "off"); err == nil {
-			t.Fatal("confidential GET /sealing-key accepted under off")
-		}
-		if err := validatePrivacyHostRequestWithCustodyMode(trustedCtx, "GET", "/sealing-key", nil, nil, "off"); err == nil {
-			t.Fatal("trusted GET /sealing-key accepted under off")
+		// Refused for GET under off and any mode other than "dark".
+		for _, mode := range []string{"off", "", "on", "shadow", "DARK"} {
+			if err := validatePrivacyHostRequestWithCustodyMode(confCtx, "GET", "/sealing-key", nil, nil, mode); err == nil {
+				t.Fatalf("confidential GET /sealing-key accepted under mode %q", mode)
+			}
+			if err := validatePrivacyHostRequestWithCustodyMode(trustedCtx, "GET", "/sealing-key", nil, nil, mode); err == nil {
+				t.Fatalf("trusted GET /sealing-key accepted under mode %q", mode)
+			}
 		}
 
-		// Public CORS route + OPTIONS preflight under dark vs off.
+		// Public CORS route + OPTIONS preflight under dark vs off and other modes.
 		if !isPublicCORSRouteWithCustodyMode("/sealing-key", "dark") {
 			t.Fatal("isPublicCORSRouteWithCustodyMode(/sealing-key, dark) = false, want true")
 		}
-		if isPublicCORSRouteWithCustodyMode("/sealing-key", "off") {
-			t.Fatal("isPublicCORSRouteWithCustodyMode(/sealing-key, off) = true, want false")
-		}
-		var preflightOff bytes.Buffer
-		if maybeServePublicPreflightWithCustodyMode(&preflightOff, "OPTIONS", "/sealing-key", "off") || preflightOff.Len() != 0 {
-			t.Fatalf("OPTIONS /sealing-key handled under off: %q", preflightOff.String())
+		for _, mode := range []string{"off", "", "on", "shadow", "DARK"} {
+			if isPublicCORSRouteWithCustodyMode("/sealing-key", mode) {
+				t.Fatalf("isPublicCORSRouteWithCustodyMode(/sealing-key, %q) = true, want false", mode)
+			}
+			var preflight bytes.Buffer
+			if maybeServePublicPreflightWithCustodyMode(&preflight, "OPTIONS", "/sealing-key", mode) || preflight.Len() != 0 {
+				t.Fatalf("OPTIONS /sealing-key handled under mode %q: %q", mode, preflight.String())
+			}
 		}
 		var preflightDark bytes.Buffer
 		if !maybeServePublicPreflightWithCustodyMode(&preflightDark, "OPTIONS", "/sealing-key", "dark") {

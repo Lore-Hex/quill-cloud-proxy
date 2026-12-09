@@ -13,12 +13,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/cstoken"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/gcsdrop"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/trustfetch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 )
@@ -261,4 +265,110 @@ func TestSealedCustodyFetchListsAdapter(t *testing.T) {
 			t.Fatalf("cancelled ctx err = %v, want context.Canceled", err)
 		}
 	})
+}
+
+func TestSealedCustodyStartRecoversFromPanicWithoutValue(t *testing.T) {
+	const panicSecret = "SECRET_PANIC_VALUE_MUST_NOT_APPEAR"
+	cases := []struct {
+		name  string
+		hooks *sealedCustodyStartHooks
+	}{
+		{
+			name: "token source constructor panics",
+			hooks: &sealedCustodyStartHooks{
+				newTokenSource: func(string) (gcsdrop.TokenSource, error) {
+					panic(panicSecret)
+				},
+			},
+		},
+		{
+			name: "drop store constructor panics",
+			hooks: &sealedCustodyStartHooks{
+				newDropStore: func(string, gcsdrop.TokenSource) (manager.Store, error) {
+					panic(panicSecret)
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var lines []string
+			logf := func(format string, args ...any) {
+				lines = append(lines, fmt.Sprintf(format, args...))
+			}
+			mgr := startSealedCustodyWithMode(context.Background(), "dark", logf, tc.hooks)
+			if mgr != nil {
+				t.Fatalf("startSealedCustodyWithMode returned %v, want nil on panic", mgr)
+			}
+			if len(lines) != 1 || lines[0] != "custody.error op=start_panic" {
+				t.Fatalf("logged %q, want one line %q", lines, "custody.error op=start_panic")
+			}
+			if strings.Contains(lines[0], panicSecret) {
+				t.Fatalf("log line leaked panic value: %q", lines[0])
+			}
+		})
+	}
+}
+
+func TestSealedCustodyStartBuildsDedicatedTokenSource(t *testing.T) {
+	cfg, ok := productionBatchConfig()
+	if !ok {
+		t.Fatal("productionBatchConfig() = false on cloud_gcp build")
+	}
+
+	var seen []*byokcache.ConfidentialSpaceTokenSource
+	for i := 0; i < 2; i++ {
+		var captured gcsdrop.TokenSource
+		var capturedBucket string
+		ran := false
+		mgr := startSealedCustodyWithMode(context.Background(), "dark", func(string, ...any) {}, &sealedCustodyStartHooks{
+			newDropStore: func(bucket string, tokens gcsdrop.TokenSource) (manager.Store, error) {
+				capturedBucket = bucket
+				captured = tokens
+				return &inMemDropStore{}, nil
+			},
+			runManager: func(*manager.Manager, context.Context) {
+				ran = true
+			},
+		})
+		if mgr == nil {
+			t.Fatalf("call %d: startSealedCustodyWithMode returned nil", i)
+		}
+		if !ran {
+			t.Fatalf("call %d: manager Run hook was not called", i)
+		}
+		if capturedBucket != cfg.Bucket {
+			t.Fatalf("call %d: bucket = %q, want %q", i, capturedBucket, cfg.Bucket)
+		}
+		ts, ok := captured.(*byokcache.ConfidentialSpaceTokenSource)
+		if !ok || ts == nil {
+			t.Fatalf("call %d: token source = %T (%v), want non-nil *byokcache.ConfidentialSpaceTokenSource", i, captured, captured)
+		}
+		if ts.ProviderAudience != cfg.WIFProvider {
+			t.Fatalf("call %d: ProviderAudience = %q, want %q", i, ts.ProviderAudience, cfg.WIFProvider)
+		}
+		seen = append(seen, ts)
+	}
+	if seen[0] == seen[1] {
+		t.Fatal("startSealedCustody reused the same token source instance across starts; each store must own its own")
+	}
+}
+
+func TestSealedCustodyStartOnlyEnablesDarkMode(t *testing.T) {
+	for _, mode := range []string{"off", "", "on", "shadow", "DARK"} {
+		logged := false
+		mgr := startSealedCustodyWithMode(context.Background(), mode, func(string, ...any) { logged = true }, &sealedCustodyStartHooks{
+			newTokenSource: func(string) (gcsdrop.TokenSource, error) {
+				t.Fatalf("mode %q must not invoke constructors", mode)
+				return nil, nil
+			},
+		})
+		if mgr != nil {
+			t.Fatalf("mode %q returned %v, want nil", mode, mgr)
+		}
+		if logged {
+			t.Fatalf("mode %q logged unexpectedly", mode)
+		}
+	}
 }

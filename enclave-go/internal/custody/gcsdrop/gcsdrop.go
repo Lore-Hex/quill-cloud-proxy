@@ -75,15 +75,23 @@ type TokenSource interface {
 
 // Store implements manager.Store against the Cloud Storage JSON API.
 type Store struct {
-	bucket  string
-	tokens  TokenSource
-	client  *http.Client
-	timeout time.Duration // defaultRequestTimeout; tests in this package may shorten it
+	bucket    string
+	tokens    TokenSource
+	tokenGate chan struct{} // buffered size 1; admits one caller to tokens.Token at a time
+	client    *http.Client
+	timeout   time.Duration // defaultRequestTimeout; tests in this package may shorten it
 }
 
 var _ manager.Store = (*Store)(nil)
 
-// New returns a Cloud Storage drop store for bucket. httpc may be nil; when
+// New returns a Cloud Storage drop store for bucket.
+//
+// tokens must be exclusive to this Store and not shared with any other caller:
+// Store serializes token acquisition through a context-aware admission gate so
+// no call blocks inside the token source's own mutex past its context deadline.
+//
+// httpc may be nil; when nil, Store builds an HTTP/1.1-only transport with
+// keep-alives disabled so every call makes at most one HTTP attempt. When
 // non-nil, only its Transport is reused so that redirects are always refused.
 func New(bucket string, tokens TokenSource, httpc *http.Client) (*Store, error) {
 	if !validBucketName(bucket) {
@@ -100,8 +108,9 @@ func New(bucket string, tokens TokenSource, httpc *http.Client) (*Store, error) 
 		transport = newTransport()
 	}
 	return &Store{
-		bucket: bucket,
-		tokens: tokens,
+		bucket:    bucket,
+		tokens:    tokens,
+		tokenGate: make(chan struct{}, 1),
 		client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -115,13 +124,18 @@ func New(bucket string, tokens TokenSource, httpc *http.Client) (*Store, error) 
 func newTransport() *http.Transport {
 	dialer := &net.Dialer{Timeout: defaultRequestTimeout}
 	return &http.Transport{
-		Proxy:                  nil,
-		DialContext:            dialer.DialContext,
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+		Proxy:       nil,
+		DialContext: dialer.DialContext,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"},
+		},
 		TLSHandshakeTimeout:    defaultRequestTimeout,
 		ResponseHeaderTimeout:  defaultRequestTimeout,
 		MaxResponseHeaderBytes: 64 << 10,
-		ForceAttemptHTTP2:      true,
+		DisableKeepAlives:      true,
+		ForceAttemptHTTP2:      false,
+		TLSNextProto:           map[string]func(string, *tls.Conn) http.RoundTripper{},
 	}
 }
 
@@ -134,7 +148,9 @@ func (s *Store) requestTimeout() time.Duration {
 
 // List returns up to limit objects whose names start with prefix and sort
 // strictly after startAfter. It makes at most one HTTP request and fails the
-// whole listing if any returned entry is ill-formed or outside prefix.
+// whole listing if any returned entry (including entries equal to startAfter
+// or past limit) is ill-formed, outside prefix, has a non-positive generation,
+// or is not in strictly increasing byte order.
 func (s *Store) List(ctx context.Context, prefix, startAfter string, limit int) ([]manager.ObjectInfo, error) {
 	if err := validateDropName(prefix); err != nil {
 		return nil, fmt.Errorf("gcsdrop: list: %w", err)
@@ -176,7 +192,7 @@ func (s *Store) List(ctx context.Context, prefix, startAfter string, limit int) 
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxListBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("gcsdrop: list: read body: %w", err)
+		return nil, contextOrFixedError(reqCtx, "list", err, "read body failed")
 	}
 	if len(raw) > maxListBodyBytes {
 		return nil, errors.New("gcsdrop: list: response exceeds size limit")
@@ -219,7 +235,7 @@ func (s *Store) Read(ctx context.Context, name string, generation int64, limit i
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("gcsdrop: read: read body: %w", err)
+		return nil, contextOrFixedError(reqCtx, "read", err, "read body failed")
 	}
 	if int64(len(data)) > limit {
 		return nil, errors.New("gcsdrop: read: object exceeds size limit")
@@ -257,7 +273,7 @@ func (s *Store) Create(ctx context.Context, name string, data []byte) (int64, er
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCreateAnswerBytes+1))
 	if err != nil {
-		return 0, fmt.Errorf("gcsdrop: create: read metadata: %w", err)
+		return 0, contextOrFixedError(reqCtx, "create", err, "read metadata failed")
 	}
 	if len(raw) > maxCreateAnswerBytes {
 		return 0, errors.New("gcsdrop: create: metadata exceeds size limit")
@@ -310,9 +326,9 @@ func (s *Store) do(ctx context.Context, op, method, rawURL, contentType string, 
 	if err != nil || !allowedAPIURL(parsed) {
 		return nil, fmt.Errorf("gcsdrop: %s: disallowed target URL", op)
 	}
-	token, err := s.tokens.Token(ctx)
+	token, err := s.acquireToken(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("gcsdrop: %s: token source failed", op)
+		return nil, contextOrFixedError(ctx, op, err, "token source failed")
 	}
 	if token == "" || strings.ContainsAny(token, "\r\n") {
 		return nil, fmt.Errorf("gcsdrop: %s: invalid access token", op)
@@ -335,12 +351,44 @@ func (s *Store) do(ctx context.Context, op, method, rawURL, contentType string, 
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, fmt.Errorf("gcsdrop: %s: %w", op, ctxErr)
-		}
-		return nil, fmt.Errorf("gcsdrop: %s: request failed", op)
+		return nil, contextOrFixedError(ctx, op, err, "request failed")
 	}
 	return resp, nil
+}
+
+// acquireToken serializes access to s.tokens so at most one caller enters the
+// underlying token source at a time and any waiting caller returns as soon as
+// its context ends instead of blocking behind an uninterruptible mutex.
+func (s *Store) acquireToken(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case s.tokenGate <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-s.tokenGate }()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.tokens.Token(ctx)
+}
+
+// contextOrFixedError returns a fixed operation-scoped error, wrapping only
+// context.DeadlineExceeded or context.Canceled. Arbitrary text from the
+// transport, response body parser, or token source is never copied or wrapped.
+func contextOrFixedError(ctx context.Context, op string, err error, fixed string) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("gcsdrop: %s: %w", op, ctxErr)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("gcsdrop: %s: %w", op, context.DeadlineExceeded)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("gcsdrop: %s: %w", op, context.Canceled)
+	}
+	return fmt.Errorf("gcsdrop: %s: %s", op, fixed)
 }
 
 // allowedAPIURL reports whether u is an https URL for the compiled Cloud
@@ -439,6 +487,8 @@ func parseListResponse(raw []byte, prefix, startAfter string, limit int) ([]mana
 	}
 
 	out := make([]manager.ObjectInfo, 0, min(len(items), limit))
+	var prevName string
+	hasPrev := false
 	for _, entry := range items {
 		obj, ok := entry.(map[string]any)
 		if !ok {
@@ -470,13 +520,19 @@ func parseListResponse(raw []byte, prefix, startAfter string, limit int) ([]mana
 		if !strings.HasPrefix(name, prefix) {
 			return nil, errors.New("gcsdrop: list: item name outside requested prefix")
 		}
+		if hasPrev && name <= prevName {
+			return nil, errors.New("gcsdrop: list: items are not in strictly increasing name order")
+		}
+		prevName = name
+		hasPrev = true
+
 		size, ok := parseNonNegativeInt64(sizeText)
 		if !ok {
 			return nil, errors.New("gcsdrop: list: item size is not a non-negative whole number")
 		}
 		generation, ok := parseNonNegativeInt64(genText)
-		if !ok {
-			return nil, errors.New("gcsdrop: list: item generation is not a non-negative whole number")
+		if !ok || generation <= 0 {
+			return nil, errors.New("gcsdrop: list: item generation is not a positive whole number")
 		}
 		created, err := time.Parse(time.RFC3339Nano, createdText)
 		if err != nil {

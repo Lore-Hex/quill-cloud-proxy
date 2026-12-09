@@ -21,13 +21,30 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 )
 
+// sealedCustodyStartHooks holds optional test-only seams for
+// startSealedCustodyWithMode. Production callers pass nil.
+type sealedCustodyStartHooks struct {
+	newTokenSource func(provider string) (gcsdrop.TokenSource, error)
+	newDropStore   func(bucket string, tokens gcsdrop.TokenSource) (manager.Store, error)
+	runManager     func(m *manager.Manager, ctx context.Context)
+}
+
 // startSealedCustody constructs and starts the key custody manager on GCP when
 // the compiled switch sealedCustodyMode is "dark". Under any other value it
 // returns nil immediately without constructing anything or starting any
-// goroutine. Any construction failure is logged as custody.error and returns
-// nil so the gateway serves without delay.
+// goroutine. Any construction failure or panic is logged as custody.error and
+// returns nil so the gateway serves without delay.
 func startSealedCustody(ctx context.Context, logf func(string, ...any)) *manager.Manager {
-	if sealedCustodyMode != "dark" {
+	return startSealedCustodyWithMode(ctx, sealedCustodyMode, logf, nil)
+}
+
+func startSealedCustodyWithMode(
+	ctx context.Context,
+	mode string,
+	logf func(string, ...any),
+	hooks *sealedCustodyStartHooks,
+) (mgr *manager.Manager) {
+	if mode != "dark" {
 		return nil
 	}
 	if logf == nil {
@@ -35,17 +52,34 @@ func startSealedCustody(ctx context.Context, logf func(string, ...any)) *manager
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		}
 	}
+	defer func() {
+		if recover() != nil {
+			logf("custody.error op=start_panic")
+			mgr = nil
+		}
+	}()
 	config, ok := productionBatchConfig()
 	if !ok || config.Bucket == "" || config.WIFProvider == "" {
 		logf("custody.error op=config")
 		return nil
 	}
-	identity, err := byokcache.NewConfidentialSpaceTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
+	var identity gcsdrop.TokenSource
+	var err error
+	if hooks != nil && hooks.newTokenSource != nil {
+		identity, err = hooks.newTokenSource(config.WIFProvider)
+	} else {
+		identity, err = byokcache.NewConfidentialSpaceTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
+	}
 	if err != nil {
 		logf("custody.error op=token_source")
 		return nil
 	}
-	store, err := gcsdrop.New(config.Bucket, identity, nil)
+	var store manager.Store
+	if hooks != nil && hooks.newDropStore != nil {
+		store, err = hooks.newDropStore(config.Bucket, identity)
+	} else {
+		store, err = gcsdrop.New(config.Bucket, identity, nil)
+	}
 	if err != nil {
 		logf("custody.error op=drop_store")
 		return nil
@@ -56,7 +90,7 @@ func startSealedCustody(ctx context.Context, logf func(string, ...any)) *manager
 		Now:    time.Now,
 	}
 	fetcher := trustfetch.New()
-	mgr, err := manager.New(manager.Options{
+	mgr, err = manager.New(manager.Options{
 		Store:      store,
 		Mint:       attestation.MintBoundToken,
 		SelfClaims: cstoken.SelfClaims,
@@ -71,7 +105,11 @@ func startSealedCustody(ctx context.Context, logf func(string, ...any)) *manager
 		logf("custody.error op=new_manager")
 		return nil
 	}
-	go mgr.Run(ctx)
+	if hooks != nil && hooks.runManager != nil {
+		hooks.runManager(mgr, ctx)
+	} else {
+		go mgr.Run(ctx)
+	}
 	return mgr
 }
 

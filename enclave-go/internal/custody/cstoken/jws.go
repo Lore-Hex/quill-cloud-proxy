@@ -6,10 +6,6 @@ import (
 	"errors"
 )
 
-// segmentEncoding is unpadded base64url that also refuses trailing bits which
-// stand for nothing, so that every byte string has exactly one spelling.
-var segmentEncoding = base64.RawURLEncoding.Strict()
-
 var errSegment = errors.New("cstoken: not canonical unpadded base64url")
 
 // tokenParts are the three parts of a compact JWS, still encoded, and the
@@ -51,8 +47,11 @@ func decodeSegment(segment []byte) ([]byte, error) {
 			return nil, errSegment
 		}
 	}
-	decoded := make([]byte, segmentEncoding.DecodedLen(len(segment)))
-	n, err := segmentEncoding.Decode(decoded, segment)
+	// Use unpadded base64url in strict mode so trailing bits that stand for
+	// nothing are refused and every byte string has exactly one spelling.
+	enc := base64.RawURLEncoding.Strict()
+	decoded := make([]byte, enc.DecodedLen(len(segment)))
+	n, err := enc.Decode(decoded, segment)
 	if err != nil {
 		return nil, errSegment
 	}

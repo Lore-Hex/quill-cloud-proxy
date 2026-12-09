@@ -24,7 +24,7 @@ func validatePrivacyHostRequestWithCustodyMode(ctx context.Context, method, path
 		case "/health", "/attestation", "/receipt-attestation", "/receipt-key", "/v1/models", "/v1/key":
 			return nil
 		}
-		if path == "/sealing-key" && custodyMode != "off" {
+		if path == "/sealing-key" && custodyMode == "dark" {
 			return nil
 		}
 		if strings.HasPrefix(path, "/v1/models/") {

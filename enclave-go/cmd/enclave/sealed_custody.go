@@ -3,25 +3,27 @@ package main
 import (
 	"fmt"
 	"io"
-	"sync/atomic"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
 
 // sealedCustodyManager holds the running key custody manager, or nil when
-// custody is off or unavailable. GET /sealing-key reads it with one atomic
-// load on the request path.
-var sealedCustodyManager atomic.Pointer[manager.Manager]
+// custody is off or unavailable. main sets it once before the listener is
+// created and nothing writes it while the gateway serves, so serveSealingKey
+// reads it plainly and Manager.SealingKey performs the single atomic load on
+// the request path.
+var sealedCustodyManager *manager.Manager
 
 // isSealingKeyRoute reports whether method and routePath match the anonymous
-// GET /sealing-key route under mode. Under "off" it is always false.
+// GET /sealing-key route under mode. Only the exact value "dark" matches;
+// "off" and any other value return false.
 func isSealingKeyRoute(mode, method, routePath string) bool {
-	return mode != "off" && method == "GET" && routePath == "/sealing-key"
+	return mode == "dark" && method == "GET" && routePath == "/sealing-key"
 }
 
-// maybeServeSealingKey handles GET /sealing-key when mode is not "off".
-// When mode is "off" or the request does not match, it writes nothing and
-// returns handled=false so the request continues down the route chain
+// maybeServeSealingKey handles GET /sealing-key when mode is "dark".
+// Under any other mode or when the request does not match, it writes nothing
+// and returns handled=false so the request continues down the route chain
 // identically to an unknown path.
 func maybeServeSealingKey(
 	mode string,
@@ -48,7 +50,7 @@ func maybeServeSealingKey(
 // yet. It follows serveReceiptKey for keep-alive handling and response framing
 // and adds the public CORS origin header so browser clients can read it.
 func serveSealingKey(conn io.Writer) bool {
-	mgr := sealedCustodyManager.Load()
+	mgr := sealedCustodyManager
 	if mgr == nil {
 		disableResponseReuse(conn)
 		writeErrorWithSourceHeaders(conn, 503, "sealing key not ready", "router", map[string]string{

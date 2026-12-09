@@ -270,7 +270,7 @@ func isPublicCORSRouteWithCustodyMode(routePath, custodyMode string) bool {
 	case "/attestation", "/v1/models", "/v1/images/models", "/v1/videos/models":
 		return true
 	case "/sealing-key":
-		return custodyMode != "off"
+		return custodyMode == "dark"
 	}
 	_, image := publicEndpointsModelID(routePath, "/v1/images/models/")
 	_, model := publicEndpointsModelID(routePath, "/v1/models/")
