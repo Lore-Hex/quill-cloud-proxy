@@ -372,6 +372,9 @@ func main() {
 						Grants:   trGateway,
 						Executor: batchExecutor,
 						Route:    trustedrouter.ConfidentialAuctionRoute,
+						CanDispatchPrepaid: func(provider string) bool {
+							return llm.CanDispatchPrepaid(br, provider)
+						},
 					}
 				}
 				batchGateway, err = batchapi.New(batchapi.Options{

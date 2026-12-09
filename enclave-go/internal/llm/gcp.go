@@ -29,6 +29,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -170,6 +171,17 @@ func (c *gcpClient) vertexHost() string {
 		return fmt.Sprintf("aiplatform.%s.rep.googleapis.com", c.region)
 	}
 	return fmt.Sprintf("%s-aiplatform.googleapis.com", c.region)
+}
+
+// CanDispatchPrepaid is true only for the name this single-backend client is
+// fixed to. It sends every request to the Anthropic publisher on Vertex and
+// refuses a provider pin that does not allow "google-vertex", so any other
+// name (the Gemini names included) is not something it can serve.
+func (c *gcpClient) CanDispatchPrepaid(provider string) bool {
+	if c == nil || strings.TrimSpace(c.projectID) == "" {
+		return false
+	}
+	return normalizeDirectProvider(provider) == "google-vertex"
 }
 
 func (c *gcpClient) InvokeStreaming(

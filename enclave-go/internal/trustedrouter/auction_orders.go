@@ -41,6 +41,7 @@ type AuctionOrderRegisterRequest struct {
 	LimitBPS         int                   `json:"limit_bps"`
 	LifetimeSeconds  int                   `json:"lifetime_seconds"`
 	OnDeadline       string                `json:"on_deadline"`
+	Instant          bool                  `json:"instant,omitempty"`
 	Requests         []AuctionRequestBound `json:"requests"`
 }
 
@@ -112,6 +113,7 @@ type AuctionClaimedGrant struct {
 	Quantity       int    `json:"quantity"`
 	Price          int64  `json:"price"`
 	Model          string `json:"model"`
+	UpstreamModel  string `json:"upstream_model,omitempty"`
 	Provider       string `json:"provider"`
 	RevealProvider bool   `json:"reveal_provider"`
 	LeaseExpiresAt string `json:"lease_expires_at"`

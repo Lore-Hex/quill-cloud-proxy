@@ -1463,6 +1463,269 @@ func TestAuctionOldFormatJobIgnoredByWorkerAndReadableWhenFinished(t *testing.T)
 	})
 }
 
+// Every state-dependent path (ready order, finished GET, scan move of a
+// finished active job, scan resume/takeover, and deadline handling) treats
+// "registered_open" the same as "registered_2".
+func TestAuctionRegisteredOpenStatePaths(t *testing.T) {
+	t.Parallel()
+
+	openBody := func(onDeadline string) []byte {
+		return []byte(fmt.Sprintf(`{
+			"endpoint": "/v1/chat/completions",
+			"model": "professional",
+			"pool": {"max_price": "85%%", "finish_within": "4h", "on_deadline": %q, "min_privacy": "open"},
+			"requests": [
+				{"custom_id": "open-0", "body": {"messages": [{"role": "user", "content": "one"}]}},
+				{"custom_id": "open-1", "body": {"messages": [{"role": "user", "content": "two"}]}}
+			]
+		}`, onDeadline))
+	}
+
+	t.Run("ready_order_and_finished_get_without_listing", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openBody("spot"))
+		if got := readActiveAuctionJob(t, h, created.ID); got.State != auctionStateRegisteredOpen {
+			t.Fatalf("created state = %q, want %q", got.State, auctionStateRegisteredOpen)
+		}
+		h.grants.readyFn = readyOrderFn(created.Pool.OrderID, created.ID, nil)
+		h.grants.claimFn = claimOnceFn(trustedrouter.AuctionClaimedGrant{
+			GrantID:       "grant_open_ready",
+			OrderID:       created.Pool.OrderID,
+			Quantity:      2,
+			Model:         "openai/gpt-4o",
+			UpstreamModel: "gpt-4o-2026",
+			Provider:      "openai",
+		}, nil)
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		opsBefore := len(h.store.snapshotOps())
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 {
+			t.Fatalf("GET finished registered_open job = (%#v, %#v), want completed with 2 results", got, getErr)
+		}
+		for _, op := range h.store.snapshotOps()[opsBefore:] {
+			if op.op == "list" {
+				t.Fatalf("PrepareGet on registered_open job called List: %#v", op)
+			}
+		}
+	})
+
+	t.Run("scan_moves_finished_active_job_to_terminal", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openBody("spot"))
+		for i, cid := range []string{"open-0", "open-1"} {
+			seedAuctionKeptItem(t, h, created.ID, i, "2-1",
+				Result{ID: resultID(created.ID, cid), CustomID: cid, Response: &ResultResponse{StatusCode: 200, RequestID: fmt.Sprintf("req-%d", i), Body: map[string]any{"ok": i}}},
+				"grant_done", auctionCappedTokens{Input: 10, Output: 5})
+		}
+		markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+			aj.Status = StatusCompleted
+			fin := h.clock.Now().Unix()
+			aj.FinalizedAt = &fin
+			aj.RequestCounts = RequestCounts{Total: 2, Completed: 2}
+		})
+
+		runAuctionTickAndWait(t.Context(), h.service)
+
+		if _, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID)); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("active job still present after scan move: err=%v", err)
+		}
+		termObj, err := h.store.inner.Get(t.Context(), auctionTerminalJobName(created.ID))
+		if err != nil {
+			t.Fatalf("terminal job missing after scan move: %v", err)
+		}
+		aj, err := decodeAuctionJob(termObj.Data)
+		if err != nil || aj.State != auctionStateRegisteredOpen || aj.Status != StatusCompleted {
+			t.Fatalf("terminal job = (%#v, %v), want completed %q", aj, err, auctionStateRegisteredOpen)
+		}
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 {
+			t.Fatalf("GET moved registered_open job = (%#v, %#v), want completed with 2 results", got, getErr)
+		}
+	})
+
+	for _, mode := range []string{"retry_due", "expired_lease"} {
+		t.Run("scan_resumes_and_takes_over/"+mode, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			created := h.createPoolBatch(t, openBody("spot"))
+			seedAuctionGrantRecord(t, h, created.ID, trustedrouter.AuctionClaimedGrant{
+				GrantID:       "grant_open_" + mode,
+				OrderID:       created.Pool.OrderID,
+				Quantity:      2,
+				Model:         "openai/gpt-4o",
+				UpstreamModel: "gpt-4o-2026",
+				Provider:      "openai",
+			}, auctionGrantStateOpen, nil)
+			markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+				if mode == "retry_due" {
+					aj.NextAttemptAt = h.clock.Now().Add(-time.Second).Unix()
+				} else {
+					aj.LeaseOwner = "dead-worker"
+					aj.LeaseUntil = h.clock.Now().Add(-time.Second).Unix()
+				}
+			})
+			h.grants.renewFn = func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+				return &trustedrouter.AuctionGrantRenewResult{}, nil
+			}
+
+			runAuctionTickAndWait(t.Context(), h.service)
+
+			if len(h.grantExec.calls) != 2 {
+				t.Fatalf("ExecuteGranted calls = %d, want 2", len(h.grantExec.calls))
+			}
+			if !h.grantExec.calls[0].grant.Open || h.grantExec.calls[0].grant.UpstreamModel != "gpt-4o-2026" {
+				t.Fatalf("grant = %#v, want open grant with gpt-4o-2026", h.grantExec.calls[0].grant)
+			}
+			got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+			if getErr != nil || got.Status != StatusCompleted || len(got.Results) != 2 {
+				t.Fatalf("GET resumed job = (%#v, %#v), want completed with 2 results", got, getErr)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		onDeadline string
+		wantStatus string
+		wantSpot   int
+	}{
+		{"scan_deadline_cancel", "cancel", StatusExpired, 0},
+		{"scan_deadline_spot", "spot", StatusCompleted, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			created := h.createPoolBatch(t, openBody(tc.onDeadline))
+			markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+				aj.ExpiresAt = h.clock.Now().Add(-time.Second).Unix()
+			})
+			h.orders.statusFn = func(context.Context, trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				return &trustedrouter.AuctionOrderStatusResult{
+					OrderID:      created.Pool.OrderID,
+					Status:       "expired",
+					Quantity:     2,
+					OpenQuantity: 2,
+				}, nil
+			}
+
+			runAuctionTickAndWait(t.Context(), h.service)
+
+			if len(h.ordExec.calls) != tc.wantSpot {
+				t.Fatalf("spot calls = %d, want %d", len(h.ordExec.calls), tc.wantSpot)
+			}
+			got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+			if getErr != nil || got.Status != tc.wantStatus {
+				t.Fatalf("GET after deadline = (%#v, %#v), want status %q", got, getErr, tc.wantStatus)
+			}
+		})
+	}
+
+	t.Run("direct_processAuctionDeadline", func(t *testing.T) {
+		t.Parallel()
+		h := newWorkerHarness(t)
+		created := h.createPoolBatch(t, openBody("cancel"))
+		markAuctionJob(t, h, created.ID, func(aj *auctionJob) {
+			aj.ExpiresAt = h.clock.Now().Add(-time.Second).Unix()
+		})
+		h.orders.statusFn = func(context.Context, trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+			return &trustedrouter.AuctionOrderStatusResult{
+				OrderID:      created.Pool.OrderID,
+				Status:       "expired",
+				Quantity:     2,
+				OpenQuantity: 2,
+			}, nil
+		}
+		stored, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		aj, err := decodeAuctionJob(stored.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		h.service.processAuctionDeadline(t.Context(), stored, aj)
+
+		got, getErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+		if getErr != nil || got.Status != StatusExpired {
+			t.Fatalf("GET after direct processAuctionDeadline = (%#v, %#v), want expired", got, getErr)
+		}
+	})
+}
+
+// Pin how this image (and the baseline image, which has the same unknown-state
+// branch) handles a job in a state it does not know: scan and ready-order
+// processing leave it untouched with no mutations or control-plane calls, and
+// GET returns a 503 batch_unavailable error without mutating anything.
+func TestAuctionUnknownStateJobIgnoredByWorkerAndUnavailableOnGet(t *testing.T) {
+	t.Parallel()
+
+	for _, pastDeadline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("past_deadline=%t", pastDeadline), func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			created := h.createPoolBatch(t, validPoolCreateBody())
+			stored, err := h.store.inner.Get(t.Context(), auctionActiveJobName(created.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			aj, err := decodeAuctionJob(stored.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aj.State = "registered_future"
+			if pastDeadline {
+				aj.ExpiresAt = h.clock.Now().Add(-time.Hour).Unix()
+			}
+			aj.NextAttemptAt = h.clock.Now().Add(-time.Second).Unix()
+			aj.LeaseOwner = "other-worker"
+			aj.LeaseUntil = h.clock.Now().Add(-time.Second).Unix()
+			rawUnknown, err := json.Marshal(aj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeAuctionJob(rawUnknown); err == nil {
+				t.Fatal("decodeAuctionJob accepted unknown state registered_future")
+			}
+			if _, err := h.store.inner.Put(t.Context(), auctionActiveJobName(created.ID), rawUnknown, PutCondition{Generation: stored.Generation}); err != nil {
+				t.Fatal(err)
+			}
+
+			opsBefore := len(h.store.snapshotOps())
+			ordersBefore := h.orders.totalCalls()
+
+			h.grants.readyFn = readyOrderFn(created.Pool.OrderID, created.ID, nil)
+			runAuctionTickAndWait(t.Context(), h.service)
+
+			if h.grants.nonReadyCalls() != 0 || h.orders.totalCalls() != ordersBefore || len(h.grantExec.calls) != 0 || len(h.ordExec.calls) != 0 {
+				t.Fatalf("unknown state job triggered work: grants=%d orders=%d grantExec=%d ordExec=%d",
+					h.grants.nonReadyCalls(), h.orders.totalCalls()-ordersBefore, len(h.grantExec.calls), len(h.ordExec.calls))
+			}
+			if got := countLogLines(h, "batch.auction_old_format"); got != 0 {
+				t.Fatalf("unknown state logged batch.auction_old_format %d times, want 0", got)
+			}
+
+			if _, getErr := h.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID); getErr == nil ||
+				getErr.Status != http.StatusServiceUnavailable || getErr.Code != "batch_unavailable" || getErr.Message != "batch metadata unavailable" {
+				t.Fatalf("PrepareGet on unknown state = %#v, want 503 batch_unavailable (batch metadata unavailable)", getErr)
+			}
+
+			for _, op := range h.store.snapshotOps()[opsBefore:] {
+				if op.op == "put" || op.op == "delete" {
+					t.Fatalf("unknown state job triggered store mutation: %#v", op)
+				}
+			}
+			if h.orders.totalCalls() != ordersBefore {
+				t.Fatalf("PrepareGet on unknown state called orders %d times", h.orders.totalCalls()-ordersBefore)
+			}
+		})
+	}
+}
+
 // (j) Storage call counts for a batch of N requests under one grant.
 func TestAuctionStorageWriteCountsForBatchUnderOneGrant(t *testing.T) {
 	t.Parallel()

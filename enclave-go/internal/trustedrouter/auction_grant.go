@@ -12,9 +12,10 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-// AuctionGrant identifies one pre-matched confidential route allocated to an
-// auction batch item. It carries only slugs and IDs: provider endpoints,
-// credentials, and pricing remain enclave-owned or settled in aggregate.
+// AuctionGrant identifies one pre-matched route allocated to an auction batch
+// item. Unless Open is true, the route requires the confidential privacy floor.
+// It carries only slugs and IDs: provider endpoints, credentials, and pricing
+// remain enclave-owned or settled in aggregate.
 type AuctionGrant struct {
 	GrantID        string
 	OrderID        string
@@ -24,6 +25,7 @@ type AuctionGrant struct {
 	UpstreamModel  string
 	EndpointID     string
 	RevealProvider bool
+	Open           bool
 }
 
 // AuctionGrantOutcome is a snapshot of one granted item's execution record.
@@ -142,6 +144,7 @@ func WithAuctionGrant(ctx context.Context, grant AuctionGrant) (context.Context,
 		UpstreamModel:  strings.TrimSpace(grant.UpstreamModel),
 		EndpointID:     strings.TrimSpace(grant.EndpointID),
 		RevealProvider: grant.RevealProvider,
+		Open:           grant.Open,
 	}
 	for _, field := range []struct {
 		name  string
@@ -394,7 +397,7 @@ func (c *Client) authorizeAuctionGrant(
 		run.recordFailed(err.StatusCode, err.Type)
 		return nil, err
 	}
-	if !ConfidentialOnly(ctx) {
+	if !grant.Open && !ConfidentialOnly(ctx) {
 		err := &ControlPlaneError{
 			Path:       "/internal/gateway/authorize",
 			StatusCode: http.StatusServiceUnavailable,

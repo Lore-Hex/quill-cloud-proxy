@@ -132,6 +132,16 @@ func TestWithAuctionGrantValidatesFieldsAndRejectsSecondRun(t *testing.T) {
 		t.Fatalf("Grant() = %#v, want %#v", got, base)
 	}
 
+	openGrant := base
+	openGrant.Open = true
+	_, openRun, err := WithAuctionGrant(context.Background(), openGrant)
+	if err != nil || openRun == nil {
+		t.Fatalf("WithAuctionGrant open = (%v, %v)", openRun, err)
+	}
+	if got := openRun.Grant(); got != openGrant {
+		t.Fatalf("open Grant() = %#v, want %#v", got, openGrant)
+	}
+
 	// Second WithAuctionGrant on a context that already carries a run must fail.
 	ctx2, run2, err := WithAuctionGrant(ctx, base)
 	if err == nil || ctx2 != nil || run2 != nil {
@@ -663,6 +673,230 @@ func TestAuctionGrantT9SpendLeaseOtherAuthorizesAndControlPlaneMethods(t *testin
 		// another reason, which the forbidden check tells apart.
 		_, _, err = client.ReserveSpendLeaseAdmission(ctx, &SpendLeaseAdmissionPlan{}, &qtypes.OpenAIChatRequest{Model: grant.Model})
 		forbidden("ReserveSpendLeaseAdmission", err)
+		cp.assertZeroCalls(t)
+	})
+}
+
+func TestAuctionGrantOpenAuthorize(t *testing.T) {
+	openGrant := func() AuctionGrant {
+		return AuctionGrant{
+			GrantID:        "grant_open_1",
+			OrderID:        "order_open_1",
+			WorkspaceID:    "ws_buyer_1",
+			Provider:       "openai",
+			Model:          "openai/gpt-4o-mini",
+			UpstreamModel:  "gpt-4o-mini-2026",
+			EndpointID:     "openai/gpt-4o-mini@openai/prepaid",
+			RevealProvider: false,
+			Open:           true,
+		}
+	}
+
+	t.Run("open grant without floor authorized with exact pin and upstream model", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := openGrant()
+		ctx, run, err := WithAuctionGrant(context.Background(), grant)
+		if err != nil {
+			t.Fatalf("WithAuctionGrant: %v", err)
+		}
+		ctx = WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+			Only: []string{grant.Provider},
+		})
+		if ConfidentialOnly(ctx) {
+			t.Fatal("open grant context must not carry confidential floor")
+		}
+
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model}, "chat.completions")
+		if err != nil {
+			t.Fatalf("AuthorizeWithRoute: %v", err)
+		}
+		if auth.Provider != grant.Provider || auth.Model != grant.Model ||
+			auth.UpstreamModel != grant.UpstreamModel || auth.EndpointID != grant.EndpointID ||
+			auth.UsageType != "Credits" || !auth.AuctionGranted() {
+			t.Fatalf("unexpected open local authorization: %#v", auth)
+		}
+		if !ProviderPinAllows(ctx, grant.Provider) || ProviderPinAllows(ctx, "chutes") {
+			t.Fatal("open grant context did not keep exact provider pin")
+		}
+		if _, err := client.Settle(ctx, auth, Usage{InputTokens: 11, OutputTokens: 13}); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+		if o := run.Outcome(); !o.Authorized || !o.Settled || o.Failed || o.Usage.InputTokens != 11 || o.Usage.OutputTokens != 13 {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("open grant in confidential-only request floor context refused for uncompiled pair", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := openGrant()
+		ctx, run := grantedContext(t, grant)
+
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model}, "chat.completions")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusServiceUnavailable, "confidential_route_unavailable")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "confidential_route_unavailable" {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("open grant in confidential-only host context refused for uncompiled pair", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := openGrant()
+		ctx, run, err := WithAuctionGrant(WithConfidentialOnly(context.Background()), grant)
+		if err != nil {
+			t.Fatalf("WithAuctionGrant: %v", err)
+		}
+		ctx = WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+			Only: []string{grant.Provider},
+		})
+		if ctx.Value(requestFloorKey{}) != nil {
+			t.Fatalf("unexpected request floor in host-only test: %v", ctx.Value(requestFloorKey{}))
+		}
+
+		// Supply req.Provider.MinPrivacy only to pass ValidateHostRouting and
+		// reach authorizeAuctionGrant; AuthorizeWithRoute does not fold
+		// req.Provider into ctx for auction grants, so WithConfidentialOnly is
+		// the sole reason for refusal.
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{
+			Model:    grant.Model,
+			Provider: &qtypes.ProviderRouting{MinPrivacy: "confidential"},
+		}, "chat.completions")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusServiceUnavailable, "confidential_route_unavailable")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "confidential_route_unavailable" {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("open grant in trusted-only host context refused for uncompiled pair", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := openGrant()
+		ctx, run, err := WithAuctionGrant(WithTrustedOnly(context.Background()), grant)
+		if err != nil {
+			t.Fatalf("WithAuctionGrant: %v", err)
+		}
+		ctx = WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+			Only: []string{grant.Provider},
+		})
+		if ctx.Value(requestFloorKey{}) != nil {
+			t.Fatalf("unexpected request floor in host-only test: %v", ctx.Value(requestFloorKey{}))
+		}
+
+		// Supply req.Provider.MinPrivacy only to pass ValidateHostRouting and
+		// reach authorizeAuctionGrant; WithTrustedOnly is the sole reason for
+		// refusal.
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{
+			Model:    grant.Model,
+			Provider: &qtypes.ProviderRouting{MinPrivacy: "trusted"},
+		}, "chat.completions")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusServiceUnavailable, "trusted_route_unavailable")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "trusted_route_unavailable" {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("non-open grant without floor still refused", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := validTestAuctionGrant()
+		grant.Open = false
+		ctx, run, err := WithAuctionGrant(context.Background(), grant)
+		if err != nil {
+			t.Fatalf("WithAuctionGrant: %v", err)
+		}
+		ctx = WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+			Only: []string{grant.Provider},
+		})
+
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model}, "chat.completions")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusServiceUnavailable, "pool_grant_confidential_required")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "pool_grant_confidential_required" {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("open grant without pin refused", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := openGrant()
+		ctx, run, err := WithAuctionGrant(context.Background(), grant)
+		if err != nil {
+			t.Fatalf("WithAuctionGrant: %v", err)
+		}
+
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model}, "chat.completions")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusServiceUnavailable, "pool_grant_provider_pin_required")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "pool_grant_provider_pin_required" {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("open grant pinned to another provider refused", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := openGrant()
+		ctx, run, err := WithAuctionGrant(context.Background(), grant)
+		if err != nil {
+			t.Fatalf("WithAuctionGrant: %v", err)
+		}
+		ctx = WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+			Only: []string{"chutes"},
+		})
+
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model}, "chat.completions")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusServiceUnavailable, "pool_grant_provider_pin_mismatch")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "pool_grant_provider_pin_mismatch" {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
+	t.Run("open grant pinned to grant plus another provider refused", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := openGrant()
+		ctx, run, err := WithAuctionGrant(context.Background(), grant)
+		if err != nil {
+			t.Fatalf("WithAuctionGrant: %v", err)
+		}
+		ctx = WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+			Only: []string{grant.Provider, "chutes"},
+		})
+
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model}, "chat.completions")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusServiceUnavailable, "pool_grant_provider_pin_mismatch")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "pool_grant_provider_pin_mismatch" {
+			t.Fatalf("outcome = %#v", o)
+		}
 		cp.assertZeroCalls(t)
 	})
 }

@@ -1271,8 +1271,11 @@ func TestAuctionCreateUnknownOutcomesCancelOnceAndLeaveRegistering(t *testing.T)
 		if len(orders.cancelReqs) != 1 {
 			t.Fatalf("cancel calls = %d, want 1", len(orders.cancelReqs))
 		}
-		if tries != 1+auctionWriteRepeats || withoutLimit != 1 {
-			t.Fatalf("conditional job Puts = %d, %d of them without a time limit, want the first and %d more with a limit", tries, withoutLimit, auctionWriteRepeats)
+		// Initial write (no deadline), auctionWriteRepeats confirm writes, and
+		// abandon's registering-state rewrite after cancel answered "canceled"
+		// (all with a time limit).
+		if tries != 1+auctionWriteRepeats+1 || withoutLimit != 1 {
+			t.Fatalf("conditional job Puts = %d, %d of them without a time limit, want the first and %d more with a limit", tries, withoutLimit, auctionWriteRepeats+1)
 		}
 		objs := store.snapshotObjects()
 		if len(objs) != 2 {
@@ -1468,6 +1471,25 @@ func TestAuctionDecodeJobStrictInvariants(t *testing.T) {
 	if _, err := decodeAuctionJob(rawValid); err != nil {
 		t.Fatalf("decodeAuctionJob rejected valid job: %v", err)
 	}
+	for _, state := range []string{auctionStateRegistered, auctionStateRegisteredOpen} {
+		openJob := valid
+		openJob.MinPrivacy = auctionMinPrivacyOpen
+		openJob.Pool = &PoolInfo{
+			MaxPrice:     openJob.MaxPrice,
+			FinishWithin: openJob.FinishWithin,
+			OnDeadline:   openJob.OnDeadline,
+			MinPrivacy:   auctionMinPrivacyOpen,
+			OrderID:      openJob.OrderID,
+		}
+		openJob.State = state
+		encoded, err := json.Marshal(openJob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decodeAuctionJob(encoded); err != nil {
+			t.Fatalf("decodeAuctionJob rejected valid open job in state %q: %v", state, err)
+		}
+	}
 
 	mutations := map[string]func(*auctionJob){
 		"ordinary batch id":          func(j *auctionJob) { j.ID = "batch_0123456789abcdef0123456789abcdef" },
@@ -1485,8 +1507,17 @@ func TestAuctionDecodeJobStrictInvariants(t *testing.T) {
 		"invalid on_deadline":        func(j *auctionJob) { j.OnDeadline = "wait" },
 		"unknown state":              func(j *auctionJob) { j.State = "running" },
 		"registered empty workspace": func(j *auctionJob) { j.WorkspaceID = "" },
-		"negative ceiling":           func(j *auctionJob) { j.CeilingPrice = -1 },
-		"negative hold":              func(j *auctionJob) { j.HoldMicrodollars = -1 },
+		"registered_open on confidential": func(j *auctionJob) {
+			j.State = auctionStateRegisteredOpen
+		},
+		"registered_open empty workspace": func(j *auctionJob) {
+			j.MinPrivacy = auctionMinPrivacyOpen
+			j.Pool = nil
+			j.State = auctionStateRegisteredOpen
+			j.WorkspaceID = ""
+		},
+		"negative ceiling": func(j *auctionJob) { j.CeilingPrice = -1 },
+		"negative hold":    func(j *auctionJob) { j.HoldMicrodollars = -1 },
 		"pool sub-object differs": func(j *auctionJob) {
 			j.Pool = &PoolInfo{MaxPrice: "99%", FinishWithin: j.FinishWithin, OnDeadline: j.OnDeadline, OrderID: j.OrderID}
 		},
@@ -1608,13 +1639,15 @@ func TestAuctionCreateMinPrivacyStorageWireAndGet(t *testing.T) {
 	fixedNow := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
 
 	for _, tc := range []struct {
-		name     string
-		poolJSON string
-		want     string
+		name              string
+		poolJSON          string
+		want              string
+		wantRegisterGrade string
+		wantState         string
 	}{
-		{"absent defaults to confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot"}`, "confidential"},
-		{"explicit confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"confidential"}`, "confidential"},
-		{"explicit open", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"open"}`, "open"},
+		{"absent defaults to confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot"}`, "confidential", "professional", auctionStateRegistered},
+		{"explicit confidential", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"confidential"}`, "confidential", "professional", auctionStateRegistered},
+		{"explicit open", `{"max_price":"85%","finish_within":"4h","on_deadline":"spot","min_privacy":"open"}`, "open", "professional-open", auctionStateRegisteredOpen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1681,9 +1714,15 @@ func TestAuctionCreateMinPrivacyStorageWireAndGet(t *testing.T) {
 			if rawJob["min_privacy"] != tc.want {
 				t.Fatalf("stored job min_privacy = %#v, want %q", rawJob["min_privacy"], tc.want)
 			}
+			if rawJob["state"] != tc.wantState {
+				t.Fatalf("stored job state = %#v, want %q", rawJob["state"], tc.wantState)
+			}
 			aj, err := decodeAuctionJob(jobBytes)
-			if err != nil || aj.MinPrivacy != tc.want {
-				t.Fatalf("decodeAuctionJob = %#v err=%v", aj, err)
+			if err != nil || aj.MinPrivacy != tc.want || aj.State != tc.wantState {
+				t.Fatalf("decodeAuctionJob = %#v err=%v, want min_privacy=%q state=%q", aj, err, tc.want, tc.wantState)
+			}
+			if aj.Grade != "professional" || aj.Model != "professional" {
+				t.Fatalf("stored job grade=%q model=%q, want professional", aj.Grade, aj.Model)
 			}
 
 			// GET shows the stored min_privacy value.
@@ -1709,8 +1748,37 @@ func TestAuctionCreateMinPrivacyStorageWireAndGet(t *testing.T) {
 			if !slices.Equal(keys, wantKeys) {
 				t.Fatalf("orders/register wire keys = %v, want %v", keys, wantKeys)
 			}
+			if regMap["grade"] != tc.wantRegisterGrade {
+				t.Fatalf("orders/register grade = %#v, want %q", regMap["grade"], tc.wantRegisterGrade)
+			}
 		})
 	}
+
+	t.Run("buyer model with -open suffix is refused", func(t *testing.T) {
+		t.Parallel()
+		for _, model := range []string{"professional-open", "trustedrouter/professional-open"} {
+			t.Run(model, func(t *testing.T) {
+				t.Parallel()
+				store := newRecordingObjectStore(nil)
+				orders := &fakeAuctionOrders{}
+				svc := newTestAuctionService(t, store, orders, func() time.Time { return fixedNow }, nil)
+				raw := fmt.Sprintf(
+					`{"endpoint":"/v1/chat/completions","model":%q,"pool":{"max_price":"85%%","finish_within":"4h","min_privacy":"open"},"requests":[{"custom_id":"r0","body":{"messages":[{"role":"user","content":"hi"}]}}]}`,
+					model,
+				)
+				_, apiErr := svc.Create(t.Context(), "sk-tr-owner", []byte(raw))
+				if apiErr == nil || apiErr.Status != http.StatusBadRequest || apiErr.Param != "model" {
+					t.Fatalf("Create(%q) = %#v, want 400 param=model", model, apiErr)
+				}
+				if len(store.snapshotOps()) != 0 {
+					t.Fatalf("store touched on refused model %q: %#v", model, store.snapshotOps())
+				}
+				if orders.totalCalls() != 0 {
+					t.Fatalf("orders called %d times on refused model %q", orders.totalCalls(), model)
+				}
+			})
+		}
+	})
 
 	t.Run("decodeAuctionJob rejects missing or invalid min_privacy", func(t *testing.T) {
 		t.Parallel()
@@ -1992,4 +2060,299 @@ func TestAuctionCreateRejectedErrorType(t *testing.T) {
 	if apiErr == nil || apiErr.Status != http.StatusPaymentRequired || apiErr.Type != "insufficient_balance_error" || apiErr.Code != "pool_insufficient_balance" {
 		t.Fatalf("apiErr = %#v, want 402 insufficient_balance_error / pool_insufficient_balance", apiErr)
 	}
+}
+
+func TestAuctionInstantCreateRegisterBodyStorageAndGet(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+
+	t.Run("register_body_raw_json_instant_vs_non_instant", func(t *testing.T) {
+		t.Parallel()
+
+		createWith := func(finishWithin, minPrivacy string) ([]byte, *Batch, []byte) {
+			store := newRecordingObjectStore(nil)
+			orders := &fakeAuctionOrders{
+				registerFn: func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+					status := "new"
+					if req.Instant {
+						status = "filled"
+					}
+					return &trustedrouter.AuctionOrderRegisterResult{
+						OrderID:          req.OrderID,
+						Status:           status,
+						CeilingPrice:     4200,
+						HoldMicrodollars: 10000,
+						ExpiresAt:        fixedNow.Add(time.Duration(req.LifetimeSeconds) * time.Second).Format(time.RFC3339),
+						Created:          true,
+						WorkspaceID:      "ws_buyer_1",
+					}, nil
+				},
+			}
+			svc := newTestAuctionService(t, store, orders, func() time.Time { return fixedNow }, nil)
+			poolJSON := fmt.Sprintf(`{"max_price":"85%%","finish_within":%q,"on_deadline":"spot"`, finishWithin)
+			if minPrivacy != "" {
+				poolJSON += fmt.Sprintf(`,"min_privacy":%q`, minPrivacy)
+			}
+			poolJSON += `}`
+			body := []byte(fmt.Sprintf(
+				`{"endpoint":"/v1/chat/completions","model":"professional","pool":%s,"requests":[{"custom_id":"r0","body":{"messages":[{"role":"user","content":"hi"}]}}]}`,
+				poolJSON,
+			))
+			created, apiErr := svc.Create(t.Context(), "sk-tr-owner", body)
+			if apiErr != nil {
+				t.Fatalf("Create(%q, %q): %#v", finishWithin, minPrivacy, apiErr)
+			}
+			if len(orders.registerReqs) != 1 {
+				t.Fatalf("register calls = %d, want 1", len(orders.registerReqs))
+			}
+			rawReg, err := json.Marshal(orders.registerReqs[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetched, getErr := getBatchForTest(t.Context(), svc, "sk-tr-owner", created.ID)
+			if getErr != nil {
+				t.Fatalf("PrepareGet(%q): %#v", finishWithin, getErr)
+			}
+			if fetched.CompletionWindow != finishWithin || fetched.Pool == nil || fetched.Pool.FinishWithin != finishWithin {
+				t.Fatalf("GET(%q): completion_window=%q pool=%#v", finishWithin, fetched.CompletionWindow, fetched.Pool)
+			}
+			return rawReg, created, store.snapshotObjects()[auctionActiveJobName(created.ID)]
+		}
+
+		// Non-instant 60s batch must have NO "instant" key in register body or stored job.
+		nonInstantReg, nonInstantBatch, nonInstantJobBytes := createWith("60s", "")
+		if strings.Contains(string(nonInstantReg), `"instant"`) {
+			t.Fatalf("non-instant register JSON carries instant key: %s", nonInstantReg)
+		}
+		var nonInstantRegMap map[string]any
+		if err := json.Unmarshal(nonInstantReg, &nonInstantRegMap); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasInstant := nonInstantRegMap["instant"]; hasInstant {
+			t.Fatalf("non-instant register map has instant key: %#v", nonInstantRegMap)
+		}
+		if nonInstantRegMap["lifetime_seconds"] != float64(60) || nonInstantRegMap["grade"] != "professional" {
+			t.Fatalf("non-instant register JSON = %s", nonInstantReg)
+		}
+		if nonInstantBatch.CompletionWindow != "60s" || nonInstantBatch.Pool.FinishWithin != "60s" {
+			t.Fatalf("non-instant POST = %#v", nonInstantBatch)
+		}
+		if strings.Contains(string(nonInstantJobBytes), `"instant"`) {
+			t.Fatalf("non-instant stored job carries instant key: %s", nonInstantJobBytes)
+		}
+
+		// Instant confidential batch sends "instant":true and lifetime_seconds 60.
+		instantReg, instantBatch, instantJobBytes := createWith("instant", "")
+		var instantRegMap map[string]any
+		if err := json.Unmarshal(instantReg, &instantRegMap); err != nil {
+			t.Fatal(err)
+		}
+		if instantRegMap["instant"] != true || instantRegMap["lifetime_seconds"] != float64(60) || instantRegMap["grade"] != "professional" {
+			t.Fatalf("instant register JSON = %s", instantReg)
+		}
+		if instantBatch.CompletionWindow != "instant" || instantBatch.Pool == nil || instantBatch.Pool.FinishWithin != "instant" {
+			t.Fatalf("instant POST = %#v", instantBatch)
+		}
+		var storedMap map[string]any
+		if err := json.Unmarshal(instantJobBytes, &storedMap); err != nil {
+			t.Fatal(err)
+		}
+		if storedMap["instant"] != true || storedMap["finish_within"] != "60s" ||
+			storedMap["completion_window"] != "60s" || storedMap["lifetime_seconds"] != float64(60) ||
+			storedMap["state"] != auctionStateRegistered {
+			t.Fatalf("stored instant job JSON = %s", instantJobBytes)
+		}
+		poolMap, _ := storedMap["pool"].(map[string]any)
+		if poolMap["finish_within"] != "60s" {
+			t.Fatalf("stored instant job pool.finish_within = %#v, want 60s", poolMap["finish_within"])
+		}
+		decoded, err := decodeAuctionJob(instantJobBytes)
+		if err != nil || !decoded.Instant || decoded.FinishWithin != "60s" || decoded.CompletionWindow != "60s" || decoded.LifetimeSeconds != 60 {
+			t.Fatalf("decodeAuctionJob(instant) = (%#v, %v)", decoded, err)
+		}
+
+		// Instant open batch registers under "<grade>-open" with "instant":true and state registered_open.
+		openInstantReg, openInstantBatch, openInstantJobBytes := createWith("instant", "open")
+		var openRegMap map[string]any
+		if err := json.Unmarshal(openInstantReg, &openRegMap); err != nil {
+			t.Fatal(err)
+		}
+		if openRegMap["instant"] != true || openRegMap["lifetime_seconds"] != float64(60) || openRegMap["grade"] != "professional-open" {
+			t.Fatalf("open instant register JSON = %s", openInstantReg)
+		}
+		if openInstantBatch.CompletionWindow != "instant" || openInstantBatch.Pool == nil ||
+			openInstantBatch.Pool.FinishWithin != "instant" || openInstantBatch.Pool.MinPrivacy != "open" {
+			t.Fatalf("open instant POST = %#v", openInstantBatch)
+		}
+		decodedOpen, err := decodeAuctionJob(openInstantJobBytes)
+		if err != nil || !decodedOpen.Instant || decodedOpen.State != auctionStateRegisteredOpen || decodedOpen.FinishWithin != "60s" {
+			t.Fatalf("decodeAuctionJob(open instant) = (%#v, %v)", decodedOpen, err)
+		}
+	})
+
+	t.Run("register_status_handling_instant_vs_non_instant", func(t *testing.T) {
+		t.Parallel()
+
+		instantBody := []byte(`{"endpoint":"/v1/chat/completions","model":"professional","pool":{"max_price":"85%","finish_within":"instant","on_deadline":"spot"},"requests":[{"custom_id":"r0","body":{"messages":[{"role":"user","content":"hi"}]}}]}`)
+		regularBody := validPoolCreateBody()
+
+		for _, tc := range []struct {
+			name        string
+			body        []byte
+			regStatus   string
+			pollStatus  string
+			wantCreated bool
+			wantStatus  int
+		}{
+			{"instant filled accepted", instantBody, "filled", "", true, 0},
+			{"instant expired accepted", instantBody, "expired", "", true, 0},
+			{"instant new accepted", instantBody, "new", "", true, 0},
+			{"instant pending_new then expired accepted", instantBody, "pending_new", "expired", true, 0},
+			{"instant pending_new then filled accepted", instantBody, "pending_new", "filled", true, 0},
+			{"instant rejected refused 402", instantBody, "rejected", "", false, http.StatusPaymentRequired},
+			{"instant canceled unknown 503", instantBody, "canceled", "", false, http.StatusServiceUnavailable},
+			{"non-instant expired stays unknown 503", regularBody, "expired", "", false, http.StatusServiceUnavailable},
+			{"non-instant pending_new then expired stays unknown 503", regularBody, "pending_new", "expired", false, http.StatusServiceUnavailable},
+			{"non-instant filled still accepted", regularBody, "filled", "", true, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				store := newRecordingObjectStore(nil)
+				orders := &fakeAuctionOrders{
+					registerFn: func(_ context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+						return &trustedrouter.AuctionOrderRegisterResult{
+							OrderID:          req.OrderID,
+							Status:           tc.regStatus,
+							CeilingPrice:     4200,
+							HoldMicrodollars: 0,
+							ExpiresAt:        fixedNow.Add(time.Duration(req.LifetimeSeconds) * time.Second).Format(time.RFC3339),
+							Created:          true,
+							WorkspaceID:      "ws_buyer_1",
+						}, nil
+					},
+					statusFn: func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+						return &trustedrouter.AuctionOrderStatusResult{
+							OrderID:          req.OrderID,
+							Status:           tc.pollStatus,
+							HoldMicrodollars: 0,
+							ExpiresAt:        fixedNow.Add(time.Minute).Format(time.RFC3339),
+							WorkspaceID:      "ws_buyer_1",
+						}, nil
+					},
+				}
+				svc := newTestAuctionService(t, store, orders, func() time.Time { return fixedNow }, nil)
+				created, apiErr := svc.Create(t.Context(), "sk-tr-owner", tc.body)
+				if tc.wantCreated {
+					if apiErr != nil || created == nil || created.Status != StatusInProgress {
+						t.Fatalf("Create = (%#v, %#v), want in_progress batch", created, apiErr)
+					}
+					if len(orders.cancelReqs) != 0 {
+						t.Fatalf("cancel calls = %d, want 0", len(orders.cancelReqs))
+					}
+					return
+				}
+				if apiErr == nil || apiErr.Status != tc.wantStatus {
+					t.Fatalf("Create = (%#v, %#v), want HTTP %d", created, apiErr, tc.wantStatus)
+				}
+				if tc.wantStatus == http.StatusServiceUnavailable && len(orders.cancelReqs) != 1 {
+					t.Fatalf("cancel calls = %d, want 1 for unknown status", len(orders.cancelReqs))
+				}
+			})
+		}
+	})
+
+	t.Run("decode_instant_invariants_and_unknown_field_tolerance", func(t *testing.T) {
+		t.Parallel()
+
+		id := "batch_pool_0123456789abcdef0123456789abcdef"
+		validInstant := auctionJob{
+			Batch: Batch{
+				ID:               id,
+				Object:           ObjectType,
+				Endpoint:         "/v1/chat/completions",
+				Model:            "professional",
+				CompletionWindow: "60s",
+				Status:           StatusInProgress,
+				CreatedAt:        fixedNow.Unix(),
+				RequestCounts:    RequestCounts{Total: 1},
+				Pool: &PoolInfo{
+					MaxPrice:     "85%",
+					FinishWithin: "60s",
+					OnDeadline:   "spot",
+					MinPrivacy:   "confidential",
+					OrderID:      auctionOrderIDForBatch(id),
+				},
+			},
+			OwnerLookupHash: trustedrouter.LookupHash("sk-tr-owner"),
+			InputObject:     auctionInputObjectName(id),
+			ExpiresAt:       fixedNow.Add(time.Minute).Unix(),
+			OrderID:         auctionOrderIDForBatch(id),
+			Grade:           "professional",
+			LimitBPS:        8500,
+			LifetimeSeconds: 60,
+			OnDeadline:      "spot",
+			MinPrivacy:      "confidential",
+			MaxPrice:        "85%",
+			FinishWithin:    "60s",
+			Instant:         true,
+			WorkspaceID:     "ws_1",
+			State:           auctionStateRegistered,
+		}
+		rawValid, err := json.Marshal(validInstant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decoded, err := decodeAuctionJob(rawValid); err != nil || !decoded.Instant {
+			t.Fatalf("decodeAuctionJob(valid instant) = (%#v, %v)", decoded, err)
+		}
+		// Unknown fields are ignored by json.Unmarshal (same path baseline uses).
+		var withExtra map[string]any
+		if err := json.Unmarshal(rawValid, &withExtra); err != nil {
+			t.Fatal(err)
+		}
+		withExtra["future_field"] = true
+		rawExtra, err := json.Marshal(withExtra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decoded, err := decodeAuctionJob(rawExtra); err != nil || !decoded.Instant {
+			t.Fatalf("decodeAuctionJob(with unknown field) = (%#v, %v)", decoded, err)
+		}
+
+		// Invalid instant combinations must fail decodeAuctionJob.
+		for name, mutate := range map[string]func(*auctionJob){
+			"stored finish_within instant": func(j *auctionJob) {
+				j.FinishWithin = "instant"
+				j.CompletionWindow = "instant"
+				j.Pool.FinishWithin = "instant"
+			},
+			"instant with 1m instead of canonical 60s": func(j *auctionJob) {
+				j.FinishWithin = "1m"
+				j.CompletionWindow = "1m"
+				j.Pool.FinishWithin = "1m"
+			},
+			"instant with 4h lifetime": func(j *auctionJob) {
+				j.FinishWithin = "4h"
+				j.CompletionWindow = "4h"
+				j.LifetimeSeconds = 14400
+				j.Pool.FinishWithin = "4h"
+			},
+			"pool finish_within differs from stored 60s": func(j *auctionJob) {
+				j.Pool.FinishWithin = "instant"
+			},
+		} {
+			bad := validInstant
+			badPool := *validInstant.Pool
+			bad.Pool = &badPool
+			mutate(&bad)
+			rawBad, err := json.Marshal(bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeAuctionJob(rawBad); err == nil {
+				t.Fatalf("decodeAuctionJob accepted %s: %s", name, rawBad)
+			}
+		}
+	})
 }
