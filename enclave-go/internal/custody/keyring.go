@@ -489,9 +489,12 @@ func (k *Keyring) WrapDEK(id EpochID, dek, aad []byte) ([]byte, error) {
 		return nil, errors.New("custody: a data key must be 32 bytes")
 	}
 	nonce := make([]byte, wrapNonceSize, wrapNonceSize+dekSize+wrapTagSize)
-	k.randMu.Lock()
-	_, err := io.ReadFull(k.rand, nonce)
-	k.randMu.Unlock()
+	err := func() error {
+		k.randMu.Lock()
+		defer k.randMu.Unlock()
+		_, readErr := io.ReadFull(k.rand, nonce)
+		return readErr
+	}()
 	if err != nil {
 		return nil, fmt.Errorf("custody: read nonce randomness: %w", err)
 	}
