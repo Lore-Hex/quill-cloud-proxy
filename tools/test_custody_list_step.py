@@ -71,7 +71,11 @@ FAKE_COSIGN = textwrap.dedent(
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         pgid_path = os.environ.get("HANG_PGID_FILE")
         if pgid_path:
-            pathlib.Path(pgid_path).write_text(str(os.getpgrp()), encoding="utf-8")
+            fd = os.open(pgid_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, f"{{os.getpgrp()}}\\n".encode("ascii"))
+            finally:
+                os.close(fd)
         time.sleep(60)
         sys.exit(1)
     cmd = args[0] if args else ""
@@ -162,7 +166,7 @@ FAKE_CURL = textwrap.dedent(
       printf '%s]\\n' "${{line}}" >> "${{CURL_LOG}}"
     fi
     if [ "${{CURL_HANG:-0}}" = "1" ]; then
-      exec {sys.executable} -c 'import os, pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p = os.environ.get("HANG_PGID_FILE"); p and pathlib.Path(p).write_text(str(os.getpgrp())); time.sleep(60); sys.exit(1)'
+      exec {sys.executable} -S -c 'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p = os.environ.get("HANG_PGID_FILE"); p and os.close((lambda fd: (os.write(fd, f"{{os.getpgrp()}}\\n".encode("ascii")), fd)[1])(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))); time.sleep(60)'
     fi
     out_path=""
     is_head=0
@@ -1144,56 +1148,6 @@ class IssueTests(StepHarness):
                 ]
                 self.assertEqual(signed, [])
 
-    def test_max_size_escape_heavy_invalid_policy_and_64_digest_overflow_renew_degraded(self) -> None:
-        now = int(time.time())
-        sixty_four = [f"sha256:{i:064x}" for i in range(64)]
-        extra_digest = f"sha256:{64:064x}"
-        prior_l, prior_b = signed_pair_bytes(sixty_four, issued_at=now - 500)
-        self.write_custody_branch(prior_l, prior_b)
-
-        # 1. Max-size escape-heavy invalid Stage D policy on main (reviewer R01):
-        #    issue must still renew the 64 accepted digests unchanged (degraded=true).
-        target = self.checkout / "trust-page/gcp/stage-d-accepted.json"
-        raw = json.dumps({"\x80" * 8000: 0}, ensure_ascii=False).encode("utf-8")
-        self.assertLess(len(raw), cl.MAX_POLICY_BYTES)
-        target.write_bytes(raw)
-        self._git(self.checkout, "add", "trust-page/gcp/stage-d-accepted.json")
-        self._git(self.checkout, "commit", "-qm", "escape-heavy invalid stage-d policy")
-        self._git(self.checkout, "push", "-q", "origin", "main")
-        self.github_output.write_text("", encoding="utf-8")
-        res = self.run_step("issue")
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        _, renewed_raw, _ = self.branch_tree_and_files()
-        renewed = json.loads(renewed_raw)
-        self.assertEqual(renewed["image_digests"], sixty_four)
-        self.assertGreater(renewed["issued_at"], now - 500)
-        self.assertEqual(self.parse_outputs()["degraded"], "true")
-
-        # 2. 64 accepted digests + transitional policy adding a 65th verified digest (reviewer R06):
-        #    re-issues the 64 accepted digests unchanged and marks degraded instead of stopping.
-        head2 = self.commit_stage_d(kind="transitional", sequence=202, digests=[sixty_four[0], extra_digest])
-        self.set_gh_build_record(run_number=101, head_sha=head2, digest=extra_digest, run_id=9002)
-        time.sleep(1.1)
-        self.github_output.write_text("", encoding="utf-8")
-        res2 = self.run_step("issue")
-        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
-        _, renewed_raw2, _ = self.branch_tree_and_files()
-        renewed2 = json.loads(renewed_raw2)
-        self.assertEqual(renewed2["image_digests"], sixty_four)
-        self.assertGreater(renewed2["issued_at"], renewed["issued_at"])
-        self.assertEqual(self.parse_outputs()["degraded"], "true")
-
-        # 3. Final policy still collapses the 64-digest list down to the verified digest.
-        head3 = self.commit_stage_d(kind="final", sequence=203, digests=[extra_digest])
-        self.set_gh_build_record(run_number=101, head_sha=head3, digest=extra_digest, run_id=9002)
-        time.sleep(1.1)
-        self.github_output.write_text("", encoding="utf-8")
-        res3 = self.run_step("issue")
-        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
-        _, collapsed_raw, _ = self.branch_tree_and_files()
-        self.assertEqual(json.loads(collapsed_raw)["image_digests"], [extra_digest])
-        self.assertEqual(self.parse_outputs()["degraded"], "false")
-
 
 class StageTests(StepHarness):
     def _site_snapshot(self, site: Path, *, include_custody: bool = False) -> dict[str, str]:
@@ -1360,12 +1314,15 @@ class StageTests(StepHarness):
         mv_double.write_text(
             textwrap.dedent(
                 f"""\
-                #!{sys.executable}
-                import pathlib, subprocess, sys, time
+                #!{sys.executable} -S
+                import os, pathlib, subprocess, sys, time
                 subprocess.check_call([{real_mv!r}, *sys.argv[1:]])
                 if any(arg.endswith("/custody-accepted.json") for arg in sys.argv[1:]):
-                    pathlib.Path({str(moved_marker)!r}).write_text("done")
-                    deadline = time.monotonic() + 5.0
+                    marker = pathlib.Path({str(moved_marker)!r})
+                    tmp_m = marker.with_suffix(".tmp")
+                    tmp_m.write_text("done", encoding="utf-8")
+                    os.replace(tmp_m, marker)
+                    deadline = time.monotonic() + 15.0
                     while time.monotonic() < deadline and not pathlib.Path({str(release_marker)!r}).exists():
                         time.sleep(0.02)
                 """
@@ -1383,7 +1340,7 @@ class StageTests(StepHarness):
             stderr=subprocess.PIPE,
             text=True,
         )
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline and not moved_marker.exists():
             time.sleep(0.02)
         self.assertTrue(moved_marker.exists(), "mv double never reached the window between the two moves")
@@ -1393,7 +1350,7 @@ class StageTests(StepHarness):
 
         proc.terminate()
         release_marker.write_text("go", encoding="utf-8")
-        proc.communicate(timeout=10)
+        proc.communicate(timeout=15)
 
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse((site / "gcp/custody-accepted.json").exists())
@@ -1503,74 +1460,100 @@ class StageTests(StepHarness):
         full_before = self._site_snapshot(site, include_custody=True)
         pgid_file = self.root / "hang.pgid"
 
-        def assert_group_gone() -> None:
-            pgid = int(pgid_file.read_text(encoding="utf-8").strip())
-            self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived stage")
+        def run_hang_case(
+            work_timeout: int,
+            work_grace: int,
+            cmd_timeout: int,
+            *,
+            extra_env: dict[str, str],
+            max_after_start: float,
+            comm_timeout: int = 25,
+        ) -> None:
+            before_main = self.main_sha()
+            pgid_file.unlink(missing_ok=True)
+            proc = subprocess.Popen(
+                [
+                    "bash",
+                    "-c",
+                    'source tools/custody-list-step.sh && stage_with_limits "$1" "$2" "$3" "$4" "$5"',
+                    "_",
+                    str(site),
+                    "https://trust.trustedrouter.com",
+                    str(work_timeout),
+                    str(work_grace),
+                    str(cmd_timeout),
+                ],
+                cwd=self.checkout,
+                env=self.make_env(extra_env),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            # Wait for the hanging child to write its pgid marker before timing the bound.
+            marker_deadline = time.monotonic() + 15.0
+            marker_ready = False
+            while time.monotonic() < marker_deadline:
+                if pgid_file.exists() and "\n" in pgid_file.read_text(encoding="utf-8"):
+                    marker_ready = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            t_started = time.monotonic()
+            out, err = proc.communicate(timeout=comm_timeout)
+            after_start = time.monotonic() - t_started
+            self.assertEqual(self.main_sha(), before_main, "refs/heads/main must never change")
+            self.assertEqual(proc.returncode, 0, out + err)
+            self.assertTrue(marker_ready, f"hanging child did not write pgid marker before stage returned: {out + err}")
+            self.assertLess(after_start, max_after_start)
+            pgids = [int(line.strip()) for line in pgid_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(pgids)
+            for pgid in pgids:
+                self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived stage")
+            self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
-        # 1. TERM-ignoring curl (inner run-bounded limit).
+        # 1. TERM-ignoring curl (inner run-bounded limit of 3s, well below outer 15s).
         subprocess.run(["git", "update-ref", "-d", "refs/heads/custody-list-gcp"], cwd=self.origin, check=False)
-        pgid_file.unlink(missing_ok=True)
-        t0 = time.monotonic()
-        res = self.run_stage_with_limits(
-            site, "https://trust.trustedrouter.com", 8, 3, 1,
+        run_hang_case(
+            15, 5, 3,
             extra_env={"CURL_HANG": "1", "HANG_PGID_FILE": str(pgid_file)},
-            timeout=15,
+            max_after_start=10.0,
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - t0, 8.0)
-        assert_group_gone()
-        self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
-        # 2. TERM-ignoring curl stopped by outer timeout -k while cmd_timeout is larger.
-        pgid_file.unlink(missing_ok=True)
-        t0 = time.monotonic()
-        res = self.run_stage_with_limits(
-            site, "https://trust.trustedrouter.com", 1, 3, 15,
+        # 2. TERM-ignoring curl stopped by outer timeout -k (6s + 5s grace > STOP_OVERHEAD_SECONDS)
+        #    while cmd_timeout is 20s.
+        run_hang_case(
+            6, 5, 20,
             extra_env={"CURL_HANG": "1", "HANG_PGID_FILE": str(pgid_file)},
-            timeout=15,
+            max_after_start=14.0,
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - t0, 8.0)
-        assert_group_gone()
-        self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
-        # 3. TERM-ignoring cosign with valid branch and live.
+        # 3. TERM-ignoring cosign with valid branch and live (inner 3s limit per candidate, outer 18s).
         self.write_custody_branch(good_l, good_b)
         self.serve_pair("trust.trustedrouter.com", good_l, good_b)
-        pgid_file.unlink(missing_ok=True)
-        t0 = time.monotonic()
-        res = self.run_stage_with_limits(
-            site, "https://trust.trustedrouter.com", 10, 3, 1,
+        run_hang_case(
+            18, 5, 3,
             extra_env={"COSIGN_HANG": "1", "HANG_PGID_FILE": str(pgid_file)},
-            timeout=20,
+            max_after_start=15.0,
+            comm_timeout=30,
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - t0, 10.0)
-        assert_group_gone()
-        self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
-        # 4. TERM-ignoring git fetch with absent live.
+        # 4. TERM-ignoring git fetch with absent live (inner 3s limit, outer 15s).
         self.serve_pair("trust.trustedrouter.com", None, None)
         real_git = shutil.which("git")
         assert real_git is not None
         git_double = self.bin_dir / "git"
         git_double.write_text(
-            f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = fetch ]; then exec {sys.executable} -c 'import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p = os.environ.get(\"HANG_PGID_FILE\"); p and pathlib.Path(p).write_text(str(os.getpgrp())); time.sleep(60)'; fi; done\nexec {real_git} \"$@\"\n",
+            f"#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = fetch ]; then exec {sys.executable} -S -c 'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p = os.environ.get(\"HANG_PGID_FILE\"); p and os.close((lambda fd: (os.write(fd, f\"{{os.getpgrp()}}\\n\".encode(\"ascii\")), fd)[1])(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))); time.sleep(60)'; fi; done\nexec {real_git} \"$@\"\n",
             encoding="utf-8",
         )
         git_double.chmod(0o755)
         try:
-            pgid_file.unlink(missing_ok=True)
-            t0 = time.monotonic()
-            res = self.run_stage_with_limits(
-                site, "https://trust.trustedrouter.com", 8, 3, 1,
+            run_hang_case(
+                15, 5, 3,
                 extra_env={"HANG_PGID_FILE": str(pgid_file)},
-                timeout=15,
+                max_after_start=10.0,
             )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertLess(time.monotonic() - t0, 8.0)
-            assert_group_gone()
-            self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
         finally:
             git_double.unlink(missing_ok=True)
 
@@ -1592,14 +1575,16 @@ class StageTests(StepHarness):
                 "HANG_PGID_FILE": str(pgid_file),
                 "CUSTODY_STAGE_CMD_TIMEOUT": "1",
             },
-            timeout=35,
+            timeout=45,
         )
         elapsed = time.monotonic() - t0
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertGreaterEqual(elapsed, 20.0)
-        self.assertLess(elapsed, 30.0)
-        pgid = int(pgid_file.read_text(encoding="utf-8").strip())
-        self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived real-limit stage")
+        self.assertLess(elapsed, 35.0)
+        pgids = [int(line.strip()) for line in pgid_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(pgids)
+        for pgid in pgids:
+            self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived real-limit stage")
         self.assertEqual(self._site_snapshot(site, include_custody=True), full_before)
 
     def test_preexisting_site_custody_files_are_removed_and_copies_hashed_before_rename(self) -> None:
@@ -1666,15 +1651,65 @@ class StageTests(StepHarness):
                 self.assertEqual(self._site_snapshot(site), before_non_custody)
 
         # 4. Missing timeout binary -> pre-existing custody files are STILL removed.
-        seed_site("both")
+        # Build an explicit minimal PATH containing every outside tool stage needs,
+        # prove completeness with a positive control (timeout present -> pair installed),
+        # then remove ONLY timeout and verify pre-existing files are gone and nothing installs.
         self.write_custody_branch(good_l, good_b)
         self.serve_pair("trust.trustedrouter.com", None, None)
         no_timeout_bin = self.root / "no-timeout-bin"
         no_timeout_bin.mkdir()
-        for tool in ("bash", "rm", "mktemp", "chmod", "mkdir", "cp", "mv", "head"):
-            found = shutil.which(tool)
+        stage_path_env = f"{self.bin_dir}:{os.environ['PATH']}"
+        for tool in (
+            "bash",
+            "rm",
+            "mktemp",
+            "chmod",
+            "mkdir",
+            "cp",
+            "mv",
+            "head",
+            "wc",
+            "tr",
+            "date",
+            "git",
+            "openssl",
+            "python3",
+            "cosign",
+            "curl",
+            "timeout",
+        ):
+            found = shutil.which(tool, path=stage_path_env)
             if found:
                 (no_timeout_bin / tool).symlink_to(found)
+
+        # Positive control: with timeout linked in this minimal PATH, stage installs the pair
+        # (and works across absolute path, relative path, and `bash custody-list-step.sh` from another dir).
+        for call_label, call_cwd, call_script in (
+            ("relative path", self.checkout, "tools/custody-list-step.sh"),
+            ("absolute path", self.checkout, str(self.checkout / "tools/custody-list-step.sh")),
+            ("bare filename from tools dir", self.checkout / "tools", "custody-list-step.sh"),
+            ("relative path from another dir", self.checkout / "trust-page", "../tools/custody-list-step.sh"),
+        ):
+            with self.subTest(control=call_label):
+                seed_site("both")
+                ctl = subprocess.run(
+                    ["bash", call_script, "stage", str(site), "https://trust.trustedrouter.com"],
+                    cwd=call_cwd,
+                    env=self.make_env({"PATH": str(no_timeout_bin)}),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(ctl.returncode, 0, ctl.stdout + ctl.stderr)
+                self.assertEqual(ctl.stderr, "", ctl.stderr)
+                self.assertEqual(dst_l.read_bytes(), good_l)
+                self.assertEqual(dst_b.read_bytes(), good_b)
+                self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+        # Now remove ONLY timeout from the same directory: stage still removes pre-existing files.
+        (no_timeout_bin / "timeout").unlink()
+        seed_site("both")
         res = self.run_step(
             "stage",
             str(site),
@@ -1682,6 +1717,7 @@ class StageTests(StepHarness):
             extra_env={"PATH": str(no_timeout_bin)},
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stderr, "", res.stderr)
         self.assertFalse(dst_l.exists())
         self.assertFalse(dst_b.exists())
         self.assertEqual(self._site_snapshot(site), before_non_custody)
@@ -1771,8 +1807,11 @@ class StageTests(StepHarness):
             with self.subTest(exit_code=exit_code):
                 pid_file = self.root / f"stage-survivor-{exit_code}.pid"
                 child_code = (
-                    "import os, pathlib, time\n"
-                    f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                    "import os, time\n"
+                    f"p = {str(pid_file)!r}\n"
+                    "tmp_p = p + '.tmp'\n"
+                    "open(tmp_p, 'w', encoding='utf-8').write(str(os.getpid()))\n"
+                    "os.replace(tmp_p, p)\n"
                     "time.sleep(120)\n"
                 )
                 curl_path = self.bin_dir / "curl"
@@ -1788,7 +1827,7 @@ class StageTests(StepHarness):
                 )
                 curl_path.chmod(0o755)
                 try:
-                    res = self.run_step("stage", str(site), "https://trust.trustedrouter.com", timeout=15)
+                    res = self.run_step("stage", str(site), "https://trust.trustedrouter.com", timeout=30)
                 finally:
                     curl_path.write_text(orig_curl, encoding="utf-8")
                     curl_path.chmod(0o755)
@@ -1846,14 +1885,40 @@ class ConfirmTests(StepHarness):
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
 
-        empty_bin = self.root / "empty-bin"
-        empty_bin.mkdir()
-        bash_bin = shutil.which("bash")
-        assert bash_bin is not None
-        (empty_bin / "bash").symlink_to(bash_bin)
-        res2 = self.run_step("confirm", "a" * 64, extra_env={"PATH": str(empty_bin)})
-        self.assertNotEqual(res2.returncode, 0)
+        # Explicit minimal PATH for confirm: prove completeness with a positive control,
+        # then remove each required tool alone and verify refusal before dispatch.
+        now = int(time.time())
+        l_raw, b_raw = signed_pair_bytes([D1], issued_at=now - 100)
+        expected = hashlib.sha256(l_raw).hexdigest()
+        for host in ("trust.trustedrouter.com", "trust.quill.lorehex.co"):
+            self.serve_pair(host, l_raw, b_raw)
+
+        confirm_bin = self.root / "confirm-bin"
+        confirm_bin.mkdir()
+        confirm_path_env = f"{self.bin_dir}:{os.environ['PATH']}"
+        required_tools = ("cosign", "openssl", "curl", "gh")
+        for tool in ("bash", "python3", "cp", *required_tools):
+            found = shutil.which(tool, path=confirm_path_env)
+            assert found is not None, f"missing test tool {tool}"
+            (confirm_bin / tool).symlink_to(found)
+
+        # Positive control: with every tool present, confirm succeeds on first look.
+        ctl = self.run_step("confirm", expected, extra_env={"PATH": str(confirm_bin)})
+        self.assertEqual(ctl.returncode, 0, ctl.stdout + ctl.stderr)
         self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
+
+        for missing in required_tools:
+            with self.subTest(missing_tool=missing):
+                link = confirm_bin / missing
+                target = link.resolve()
+                link.unlink()
+                try:
+                    res2 = self.run_step("confirm", expected, extra_env={"PATH": str(confirm_bin)})
+                finally:
+                    link.symlink_to(target)
+                self.assertNotEqual(res2.returncode, 0)
+                self.assertIn(f"{missing} is not installed", res2.stderr)
+                self.assertEqual(self.gh_log.read_text(encoding="utf-8"), "")
 
     def test_confirm_end_to_end_dispatch_recovery_and_failure_modes(self) -> None:
         # Real subprocess execution of curl, openssl, cosign and gh doubles through

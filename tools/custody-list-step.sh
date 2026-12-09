@@ -60,11 +60,16 @@ STAGE_WORK_TIMEOUT_SECONDS=75
 STAGE_WORK_GRACE_SECONDS=5
 STAGE_CMD_TIMEOUT_SECONDS=20
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_script_src="${BASH_SOURCE[0]}"
+case "${_script_src}" in
+  */*) _script_dir="${_script_src%/*}" ;;
+  *) _script_dir="." ;;
+esac
+SCRIPT_DIR="$(cd "${_script_dir:-/}" && pwd)"
+unset _script_src _script_dir
 TOOL=(python3 "${SCRIPT_DIR}/write-custody-list.py")
 
 WORK_DIR=""
-STAGING_IN_PROGRESS=0
 STAGE_TMP_LIST=""
 STAGE_TMP_BUNDLE=""
 STAGE_DST_LIST=""
@@ -87,14 +92,7 @@ leave() {
   if [ -n "${STAGE_TMP_BUNDLE}" ]; then
     rm -f "${STAGE_TMP_BUNDLE}" 2>/dev/null || true
   fi
-  if [ "${STAGING_IN_PROGRESS}" = "1" ]; then
-    if [ -n "${STAGE_DST_LIST}" ]; then
-      rm -f "${STAGE_DST_LIST}" 2>/dev/null || true
-    fi
-    if [ -n "${STAGE_DST_BUNDLE}" ]; then
-      rm -f "${STAGE_DST_BUNDLE}" 2>/dev/null || true
-    fi
-  elif [ -n "${STAGE_DST_LIST}" ] && [ -n "${STAGE_DST_BUNDLE}" ]; then
+  if [ -n "${STAGE_DST_LIST}" ] && [ -n "${STAGE_DST_BUNDLE}" ]; then
     if [ -e "${STAGE_DST_LIST}" ] && [ ! -e "${STAGE_DST_BUNDLE}" ]; then
       rm -f "${STAGE_DST_LIST}" 2>/dev/null || true
     elif [ ! -e "${STAGE_DST_LIST}" ] && [ -e "${STAGE_DST_BUNDLE}" ]; then
@@ -586,17 +584,14 @@ install_staged_pair() {
   fi
 
   read -r winner win_issued win_sha <<< "${marker_info}"
-  STAGING_IN_PROGRESS=1
   if ! mv -f "${STAGE_TMP_LIST}" "${STAGE_DST_LIST}" 2>/dev/null ||
      ! mv -f "${STAGE_TMP_BUNDLE}" "${STAGE_DST_BUNDLE}" 2>/dev/null; then
     rm -f "${STAGE_TMP_LIST}" "${STAGE_TMP_BUNDLE}" "${STAGE_DST_LIST}" "${STAGE_DST_BUNDLE}" 2>/dev/null || true
-    STAGING_IN_PROGRESS=0
     STAGE_TMP_LIST=""
     STAGE_TMP_BUNDLE=""
     note "stage: nothing staged (move into site directory failed)"
     return 0
   fi
-  STAGING_IN_PROGRESS=0
   STAGE_TMP_LIST=""
   STAGE_TMP_BUNDLE=""
 
@@ -611,9 +606,9 @@ stage_with_limits() {
   local cmd_timeout="${5:-${STAGE_CMD_TIMEOUT_SECONDS}}"
   local out_dir
 
-  # First action, outside the worker: remove any pre-existing custody destination
-  # paths from the site tree so unchecked files from main can never be published,
-  # even if timeout or another tool is missing or the worker fails in any way.
+  # First action, outside the worker (for callers outside publish-trust-page.yml,
+  # which enforces this property in its own mandatory steps): remove any
+  # pre-existing custody destination paths from the site tree.
   if [ -n "${site_dir}" ] && [ -d "${site_dir}" ]; then
     rm -rf "${site_dir}/gcp/${LIST_NAME}" "${site_dir}/gcp/${BUNDLE_NAME}" 2>/dev/null || true
   fi

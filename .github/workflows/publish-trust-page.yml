@@ -186,20 +186,41 @@ jobs:
       # run that stops here on such a commit is expected.
       - name: Verify each bundle signs its document
         run: python3 tools/check-trust-signatures.py trust-page
-      # The custody list is an optional surface; this step cannot fail this job.
-      # Its caller first removes both custody destination paths from trust-page/
-      # (so unchecked files from main are never published), then runs the worker
-      # under timeout -k 5 75 (normally ending within 80 seconds plus local file
-      # work); timeout-minutes: 2 is the outer bound enforced by the runner.
-      # For a completed install, Pages deploys the whole tree at once so both
-      # files are replaced together; a handled signal between the two renames
-      # removes both destinations, whereas an untrappable forced stop (signal 9)
-      # mid-rename skips cleanup and continue-on-error lets the upload proceed
-      # (verifiers refuse a lone file).
+      # The custody list is an optional surface; only the middle step carries
+      # continue-on-error. Before it, a mandatory plain-shell step removes any
+      # pre-existing custody paths (file, directory, or link) from trust-page/
+      # and stops the job if either still exists (even as a dangling link), so
+      # unchecked bytes from main are never published. The optional step runs
+      # the worker under timeout -k 5 75 (normally ending within 80 seconds
+      # plus local file work); timeout-minutes: 2 is the outer bound enforced
+      # by the runner. After it, a second mandatory plain-shell step removes
+      # any leftover temporary staging files and, unless both destinations are
+      # regular files (not links), removes both and requires neither exists, so
+      # the uploaded tree always holds either both files of the verified pair
+      # or neither, even if the optional step was forcibly stopped at any point.
+      - name: Clear custody paths before staging
+        run: |
+          set -euo pipefail
+          rm -rf -- trust-page/gcp/custody-accepted.json trust-page/gcp/custody-accepted.json.bundle
+          test ! -e trust-page/gcp/custody-accepted.json
+          test ! -L trust-page/gcp/custody-accepted.json
+          test ! -e trust-page/gcp/custody-accepted.json.bundle
+          test ! -L trust-page/gcp/custody-accepted.json.bundle
       - name: Stage the custody list
         continue-on-error: true
         timeout-minutes: 2
         run: bash tools/custody-list-step.sh stage trust-page https://trust.trustedrouter.com
+      - name: Verify custody staging output
+        run: |
+          set -euo pipefail
+          rm -rf -- trust-page/gcp/.custody-accepted.json.stage.* trust-page/gcp/.custody-accepted.json.bundle.stage.*
+          if ! { test -f trust-page/gcp/custody-accepted.json && test ! -L trust-page/gcp/custody-accepted.json && test -f trust-page/gcp/custody-accepted.json.bundle && test ! -L trust-page/gcp/custody-accepted.json.bundle; }; then
+            rm -rf -- trust-page/gcp/custody-accepted.json trust-page/gcp/custody-accepted.json.bundle
+            test ! -e trust-page/gcp/custody-accepted.json
+            test ! -L trust-page/gcp/custody-accepted.json
+            test ! -e trust-page/gcp/custody-accepted.json.bundle
+            test ! -L trust-page/gcp/custody-accepted.json.bundle
+          fi
       # NOT signed here. Each plane's record is signed by its own workflow, and
       # those bundles are committed to the repo, so this job publishes them
       # unchanged. Signing here as well is what broke the property: the page

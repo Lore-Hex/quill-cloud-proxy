@@ -1076,12 +1076,11 @@ def _gh_api_bytes(
                                 proc.wait(timeout=min(0.05, remaining))
                             except subprocess.TimeoutExpired:
                                 continue
-                        if oversized or timed_out:
-                            _stop_process_group(proc, pgid)
-                            if oversized:
-                                raise ValueError(
-                                    f"gh api {endpoint} returned more than {max_bytes} bytes"
-                                )
+                        if oversized:
+                            raise ValueError(
+                                f"gh api {endpoint} returned more than {max_bytes} bytes"
+                            )
+                        if timed_out:
                             raise subprocess.TimeoutExpired(["gh", "api", endpoint], cmd_timeout)
                         returncode = proc.wait()
                     finally:
@@ -1129,18 +1128,21 @@ def _run_bounded(
 ) -> int:
     """Run `command` in its own process group with file-backed output and group cleanup.
 
-    Stops any remaining members of the child's process group on every return
-    (normal exit with any status, timeout, or handled signal) and waits for the
-    group to disappear. These limits end commands that stay in their process
-    group while this supervising process lives; a program that leaves its group,
-    or a supervisor ended from outside, is not covered. The tools involved
-    (`git`, `curl`, `openssl`, `cosign`, `gh`, `aws`) are trusted programs and
-    the limits exist to bound a hang, not to contain untrusted code.
+    Stops any remaining members of the child's process group once per call on
+    every return (normal exit with any status, timeout, or handled signal) and
+    waits for the group to disappear (at most `STOP_OVERHEAD_SECONDS` total).
+    These limits end commands that stay in their process group while this
+    supervising process lives; a program that leaves its group, or a supervisor
+    ended from outside, is not covered. The tools involved (`git`, `curl`,
+    `openssl`, `cosign`, `gh`, `aws`) are trusted programs and the limits exist
+    to bound a hang, not to contain untrusted code.
     """
     if not command:
         raise ValueError("run-bounded requires a command")
 
     def _handle_signal(signum: int, _frame: object) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
         raise _StopSignal(signum)
 
     old_term = signal.signal(signal.SIGTERM, _handle_signal)
@@ -1172,16 +1174,8 @@ def _run_bounded(
                     pgid = proc.pid
                     rc = proc.wait(timeout=timeout_seconds)
             except subprocess.TimeoutExpired:
-                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                    signal.signal(sig, signal.SIG_IGN)
-                if proc is not None and pgid is not None:
-                    _stop_process_group(proc, pgid)
                 return 124
             except _StopSignal as exc:
-                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                    signal.signal(sig, signal.SIG_IGN)
-                if proc is not None and pgid is not None:
-                    _stop_process_group(proc, pgid)
                 return 128 + exc.signum
             finally:
                 if proc is not None and pgid is not None:

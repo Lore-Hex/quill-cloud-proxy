@@ -183,10 +183,11 @@ with issuer `https://token.actions.githubusercontent.com`. Nothing else is
 ever signed under that identity. The list and its signature live on a
 dedicated branch of this repository, `custody-list-gcp`, whose tree holds
 exactly two regular files: `custody-accepted.json` and
-`custody-accepted.json.bundle`. `main` is not meant to hold a custody file,
-and the trust page publisher's staging caller removes both custody destination
-paths from `trust-page/gcp/` as its first action before running the worker, so
-unchecked custody files from `main` are never published. The
+`custody-accepted.json.bundle`. `main` is not meant to hold a custody file, and a mandatory plain-shell
+step in the trust page publisher before the optional staging step removes
+both custody destination paths from `trust-page/gcp/` and stops the job if
+either still exists, so unchecked custody files from `main` are never
+published. The
 workflow triggers on pushes to `main` touching
 `trust-page/gcp/stage-d-accepted.json`, once a day on a schedule, and on
 manual dispatch without inputs. It uses its own concurrency group
@@ -324,8 +325,9 @@ time limit and file-backed output rather than pipes; local file work
 (directory setup, `git` plumbing, hashing, copying, marker writing and
 cleanup) does not. On every return (normal exit with any status, timeout, or
 handled signal), the bounded runner stops whatever remains of the child's
-process group (TERM, then forced stop with signal 9 after 2 seconds) and
-waits up to 2 seconds for the group to disappear. These limits end commands
+process group once (TERM, then forced stop with signal 9 after 2 seconds)
+and waits up to 2 seconds for the group to disappear (at most 4 seconds
+ending time per call). These limits end commands
 that stay in their process group while the supervising process lives; a
 program that leaves its group, or a supervisor that is itself ended from
 outside, is not covered. The tools involved (`git`, `curl`, `openssl`,
@@ -340,26 +342,38 @@ forced stop with signal 9 at 80 seconds), which normally ends the worker
 within 80 seconds, and ignores its exit status.
 
 - **Trust page publisher** (`.github/workflows/publish-trust-page.yml`):
-  runs one step (`bash tools/custody-list-step.sh stage trust-page
-  https://trust.trustedrouter.com`) after its existing copy and signature
-  checks have passed (those checks never see custody files) and before
-  `actions/configure-pages`, with `continue-on-error: true` and
-  `timeout-minutes: 2`. As its first action, outside the worker, the caller
-  removes both custody destination paths from `trust-page/gcp/` (this also
-  happens when `timeout` or another tool is missing or the worker fails in
-  any way). After the worker exits, the caller copies the worker's two files
-  to temporary names beside their destinations under `trust-page/gcp/`,
-  hashes those copies against the marker, and only then renames them into
-  place; on any mismatch it removes the copies and leaves both destination
-  paths absent. Custody normally costs at most 80 seconds of waiting plus
-  local file work; the step's two-minute limit (`timeout-minutes: 2`) is the
-  outer bound, enforced by the runner. For a completed install, Pages
-  deploys the whole tree at once, so no reader sees one file without the
-  other. A handled signal between the two renames triggers cleanup that
-  removes both destinations and temporary files; an untrappable forced stop
-  (signal 9) during those two renames skips cleanup and, because the step
-  carries `continue-on-error: true`, the upload step still runs and could
-  publish a lone file (which verifiers refuse).
+  runs three steps after its existing copy and signature checks have passed
+  (those checks inspect what `main` holds before staging runs and never see
+  the worker's output) and before `actions/configure-pages`:
+  1. A mandatory plain-shell step (calling only `rm` and `test`) that removes
+     `trust-page/gcp/custody-accepted.json` and
+     `trust-page/gcp/custody-accepted.json.bundle` whatever they are (file,
+     directory, or link) and requires neither to exist, not even as a dangling
+     link; if either still exists, the step fails and with it the job, so
+     nothing is published.
+  2. The optional staging step (`bash tools/custody-list-step.sh stage
+     trust-page https://trust.trustedrouter.com`) with
+     `continue-on-error: true` and `timeout-minutes: 2`. For callers outside
+     this workflow, `stage` also removes both destination paths before running
+     the worker. After the worker exits, the caller copies the worker's two
+     files to temporary names beside their destinations under
+     `trust-page/gcp/`, hashes those copies against the marker, and only then
+     renames them into place; on any mismatch it removes the copies and leaves
+     both destination paths absent.
+  3. A mandatory plain-shell step (calling only `rm` and `test`) that removes
+     any leftover temporary staging files beside the destinations and, unless
+     both destination paths are regular files (not links), removes both and
+     requires neither to exist.
+  These two mandatory steps enforce the trust-page property: after the third
+  step, the uploaded tree holds at the two custody paths either neither path
+  or both files of the verified pair that `stage` installed after hashing its
+  copies, and no temporary staging files, whatever happens inside the optional
+  step (including a forced stop at any point; the single-file case after a
+  forced stop between the two renames no longer exists). Pages deploys the
+  whole tree at once, so no reader sees one file without the other. Custody
+  normally costs at most 80 seconds of waiting plus local file work; the
+  optional step's two-minute limit (`timeout-minutes: 2`) is the outer bound,
+  enforced by the runner.
 - **Mirror publisher** (`tools/publish-trust-s3.sh`): custody files never
   enter the tree that is synced. The mandatory `aws s3 sync` passes
   `--exclude "gcp/custody-accepted.json"` and `--exclude
@@ -393,19 +407,21 @@ list's expiry is checked. Phase one lasts 180 seconds from the start of
 phase's end, gives the child the smaller of its own limit (15 seconds for
 downloads, 20 seconds for verification programs) and that remainder minus
 the 4 seconds ending it can take, and does not start a child with less than
-one second left. A look counts as good only if it completed before the
-phase's end. When phase one ends without a good look, `confirm` starts
-`publish-trust-page.yml` on `main` exactly once (its command has a
-30-second limit; a failure of that command fails `confirm`; never a second
-start). Phase two lasts 480 seconds from the moment the command that starts
-the publisher has returned (not from the moment a publisher job begins to
-run), and fails `confirm` if it ends without a good look. Pauses between
-looks (20 seconds in phase one, 30 seconds in phase two) never run past the
-phase's end. The worst-case end of `confirm` is 180 seconds, plus at most
-one child's limit (20 seconds) and its ending (4 seconds), plus 30 seconds
-for starting the publisher, plus 480 seconds, plus at most one child's limit
-(20 seconds) and its ending (4 seconds), plus local work (within the
-16-minute job limit enforced by the runner). Before each `issue` run, a
+one second left; each child therefore finishes at or before the phase's end
+(plus local work). A look counts as good only if it completed strictly before
+the phase's end. When phase one ends without a good look (at 180 seconds),
+`confirm` starts `publish-trust-page.yml` on `main` exactly once (its command
+has a 30-second limit plus up to 4 seconds ending; a failure or timeout of
+that command fails `confirm` by 214 seconds; never a second start). Phase two
+lasts 480 seconds from the moment the command that starts the publisher has
+returned (not from the moment a publisher job begins to run), applying the
+same per-child clipping and 4-second ending reservation, and fails `confirm`
+if it ends without a good look. Pauses between looks (20 seconds in phase one,
+30 seconds in phase two) never run past the phase's end. The worst-case wait
+of `confirm` is 180 seconds for phase one, plus 30 seconds and up to 4
+seconds ending for starting the publisher, plus 480 seconds for phase two —
+694 seconds plus local work (within the 16-minute job limit enforced by the
+runner). Before each `issue` run, a
 `health` check verifies that the branch's pair (when the branch exists) is a
 verified pair, is unexpired, at most 3 days old, names at most 16 digests,
 and matches both trust hosts byte-for-byte. When `issue` or `confirm` does
@@ -419,10 +435,11 @@ the run; keeping a single open issue is by convention and best effort.
 - The release workflow and the signing workflow are not changed and do not
   run, wait for or read anything of the custody list. `main` gets no custody
   commits.
-- The trust page publisher gains one optional step whose failure is
-  ignored; custody normally costs at most 80 seconds of waiting plus local
-  file work, and the step's two-minute limit is the outer bound enforced by
-  the runner.
+- The trust page publisher gains one optional staging step whose failure is
+  ignored, bracketed by two mandatory plain-shell cleanup steps (each using
+  only `rm` and `test`); custody normally costs at most 80 seconds of waiting
+  plus local file work, and the optional step's two-minute limit is the outer
+  bound enforced by the runner.
 - The mirror publisher's mandatory upload is not delayed at all; afterwards
   its run can be longer by the three waits (80, 65 and 65 seconds) plus
   local file work, and its later steps wait for that.

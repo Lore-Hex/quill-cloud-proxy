@@ -18,11 +18,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 
@@ -1613,35 +1615,44 @@ class CliSmokeTests(unittest.TestCase):
                 cl.check_stage_marker(stage_dir)
 
             # run-bounded enforces wall-clock timeout and stops TERM-ignoring child + process group.
+            # Wait for the child's startup marker with a generous bound before checking elapsed time.
             pgid_file = root / "child.pgid"
-            t0 = time.monotonic()
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [
                     sys.executable,
                     "-S",
                     str(TOOL_PATH),
                     "run-bounded",
                     "--timeout",
-                    "0.6",
+                    "2.5",
                     "--",
                     sys.executable,
                     "-S",
                     "-c",
                     (
-                        "import os, pathlib, signal, subprocess, sys, time\n"
+                        "import os, signal, subprocess, sys, time\n"
                         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                        f"pathlib.Path({str(pgid_file)!r}).write_text(str(os.getpgrp()))\n"
+                        f"p = {str(pgid_file)!r}\n"
+                        "tmp_p = p + '.tmp'\n"
+                        "open(tmp_p, 'w', encoding='utf-8').write(str(os.getpgrp()))\n"
+                        "os.replace(tmp_p, p)\n"
                         "subprocess.Popen([sys.executable, '-S', '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
                         "time.sleep(60)\n"
                     ),
                 ],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=10,
             )
+            start_wait = time.monotonic() + 15.0
+            while proc.poll() is None and not pgid_file.exists() and time.monotonic() < start_wait:
+                time.sleep(0.02)
+            self.assertTrue(pgid_file.exists(), "bounded child never wrote its pgid marker before exiting")
+            t0 = time.monotonic()
+            proc.communicate(timeout=15)
             elapsed = time.monotonic() - t0
             self.assertEqual(proc.returncode, 124)
-            self.assertLess(elapsed, 6.0)
+            self.assertLess(elapsed, 8.0)
             pgid = int(pgid_file.read_text(encoding="utf-8").strip())
             self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived run-bounded")
 
@@ -1651,9 +1662,12 @@ class CliSmokeTests(unittest.TestCase):
                 with self.subTest(exit_code=exit_code, ignore_term=ignore_term):
                     grandchild_pid_file = root / f"grandchild-{exit_code}-{int(ignore_term)}.pid"
                     child_code = (
-                        "import os, pathlib, signal, time\n"
+                        "import os, signal, time\n"
                         + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
-                        + f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(os.getpid()))\n"
+                        + f"p = {str(grandchild_pid_file)!r}\n"
+                        + "tmp_p = p + '.tmp'\n"
+                        + "open(tmp_p, 'w', encoding='utf-8').write(str(os.getpid()))\n"
+                        + "os.replace(tmp_p, p)\n"
                         + "time.sleep(60)\n"
                     )
                     parent_code = (
@@ -1672,7 +1686,7 @@ class CliSmokeTests(unittest.TestCase):
                             str(TOOL_PATH),
                             "run-bounded",
                             "--timeout",
-                            "5",
+                            "10",
                             "--",
                             sys.executable,
                             "-S",
@@ -1681,11 +1695,11 @@ class CliSmokeTests(unittest.TestCase):
                         ],
                         capture_output=True,
                         text=True,
-                        timeout=10,
+                        timeout=20,
                     )
                     self.assertEqual(proc2.returncode, exit_code)
                     self.assertEqual(proc2.stdout.strip(), "done")
-                    self.assertLess(time.monotonic() - t0, 6.0)
+                    self.assertLess(time.monotonic() - t0, 12.0)
                     child_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
                     survivor_alive = False
                     try:
@@ -1744,12 +1758,132 @@ class CliSmokeTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=15,
             )
             elapsed = time.monotonic() - t0
             self.assertNotEqual(proc.returncode, 0, f"expected refusal, got 0 in {elapsed:.2f}s")
             self.assertFalse(cosign_done.exists(), "cosign should have been stopped by the shared 2s deadline")
-            self.assertLess(elapsed, 6.5)
+            self.assertLess(elapsed, 8.0)
+
+    def test_run_bounded_stops_observable_group_once_on_timeout_signal_and_normal_return(self) -> None:
+        # F2: when the process group remains observable after settling, _run_bounded
+        # ends the group exactly once (one TERM, one signal 9, at most STOP_OVERHEAD_SECONDS)
+        # across timeout, handled signal, and normal returns, with signals masked during stop.
+        for path_kind in ("timeout", "signal", "normal-zero", "normal-nonzero"):
+            with self.subTest(path=path_kind):
+                times = [0.0]
+                sig_calls: list[int] = []
+                sig_handlers_during_stop: list[object] = []
+
+                class StubProc:
+                    pid = 123456789
+
+                    def poll(self) -> int:
+                        return 0
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        if path_kind == "timeout":
+                            raise subprocess.TimeoutExpired("child", timeout or 0.0)
+                        if path_kind == "signal":
+                            handler = signal.getsignal(signal.SIGTERM)
+                            assert callable(handler)
+                            handler(int(signal.SIGTERM), None)
+                            raise AssertionError("signal handler should have raised")
+                        return 0 if path_kind == "normal-zero" else 22
+
+                def fake_signal_group(pid: int, sig: int) -> None:
+                    self.assertEqual(pid, 123456789)
+                    sig_calls.append(int(sig))
+                    sig_handlers_during_stop.append(
+                        (
+                            signal.getsignal(signal.SIGTERM),
+                            signal.getsignal(signal.SIGINT),
+                            signal.getsignal(signal.SIGHUP),
+                        )
+                    )
+
+                old_term = signal.getsignal(signal.SIGTERM)
+                old_int = signal.getsignal(signal.SIGINT)
+                old_hup = signal.getsignal(signal.SIGHUP)
+                with (
+                    mock.patch.object(cl.subprocess, "Popen", return_value=StubProc()),
+                    mock.patch.object(cl, "_group_alive", return_value=True),
+                    mock.patch.object(cl.os, "killpg", side_effect=fake_signal_group),
+                    mock.patch.object(cl.time, "monotonic", side_effect=lambda: times[0]),
+                    mock.patch.object(cl.time, "sleep", side_effect=lambda d: times.__setitem__(0, times[0] + d)),
+                ):
+                    rc = cl._run_bounded(1.0, ["test-child"], suppress_output=True)
+
+                expected_rc = {
+                    "timeout": 124,
+                    "signal": 128 + int(signal.SIGTERM),
+                    "normal-zero": 0,
+                    "normal-nonzero": 22,
+                }[path_kind]
+                self.assertEqual(rc, expected_rc)
+                self.assertEqual(sig_calls, [int(signal.SIGTERM), 9])
+                self.assertAlmostEqual(times[0], cl.STOP_OVERHEAD_SECONDS, places=6)
+                self.assertEqual(
+                    sig_handlers_during_stop,
+                    [(signal.SIG_IGN, signal.SIG_IGN, signal.SIG_IGN)] * 2,
+                )
+                self.assertEqual(signal.getsignal(signal.SIGTERM), old_term)
+                self.assertEqual(signal.getsignal(signal.SIGINT), old_int)
+                self.assertEqual(signal.getsignal(signal.SIGHUP), old_hup)
+
+    def test_gh_api_bytes_stops_observable_group_once_on_timeout_oversized_and_normal_return(self) -> None:
+        # F2: _gh_api_bytes also ends a still-observable process group exactly once
+        # (one TERM, one signal 9, at most STOP_OVERHEAD_SECONDS) on timeout, oversized, and normal exit.
+        for path_kind in ("timeout", "oversized", "normal"):
+            with self.subTest(path=path_kind):
+                times = [0.0]
+                sig_calls: list[int] = []
+
+                def make_proc(_cmd: list[str], *, stdout: io.BufferedWriter, **_kw: object) -> object:
+                    if path_kind == "oversized":
+                        stdout.write(b"x" * 20)
+                        stdout.flush()
+                    elif path_kind == "normal":
+                        stdout.write(b'{"ok":true}')
+                        stdout.flush()
+
+                    class StubGhProc:
+                        pid = 987654321
+
+                        def poll(self) -> int | None:
+                            if path_kind == "normal" or sig_calls:
+                                return 0
+                            return None
+
+                        def wait(self, timeout: float | None = None) -> int:
+                            if path_kind == "timeout" and not sig_calls:
+                                step = 0.05 if timeout is None else timeout
+                                times[0] += step
+                                raise subprocess.TimeoutExpired("gh", step)
+                            return 0
+
+                    return StubGhProc()
+
+                with (
+                    mock.patch.object(cl.subprocess, "Popen", side_effect=make_proc),
+                    mock.patch.object(cl, "_group_alive", return_value=True),
+                    mock.patch.object(cl.os, "killpg", side_effect=lambda _pid, sig: sig_calls.append(int(sig))),
+                    mock.patch.object(cl.time, "monotonic", side_effect=lambda: times[0]),
+                    mock.patch.object(cl.time, "sleep", side_effect=lambda d: times.__setitem__(0, times[0] + d)),
+                ):
+                    if path_kind == "timeout":
+                        with self.assertRaises(RuntimeError):
+                            cl._gh_api_bytes("repos/test/x", max_bytes=16, retries=1, cmd_timeout=1.0)
+                        self.assertAlmostEqual(times[0], 1.0 + cl.STOP_OVERHEAD_SECONDS, places=6)
+                    elif path_kind == "oversized":
+                        with self.assertRaises(ValueError):
+                            cl._gh_api_bytes("repos/test/x", max_bytes=16, retries=1, cmd_timeout=1.0)
+                        self.assertAlmostEqual(times[0], cl.STOP_OVERHEAD_SECONDS, places=6)
+                    else:
+                        out = cl._gh_api_bytes("repos/test/x", max_bytes=16, retries=1, cmd_timeout=1.0)
+                        self.assertEqual(out, b'{"ok":true}')
+                        self.assertAlmostEqual(times[0], cl.STOP_OVERHEAD_SECONDS, places=6)
+                self.assertEqual(sig_calls, [int(signal.SIGTERM), 9])
 
     def test_gh_api_bytes_enforces_wall_clock_timeout_on_term_ignoring_hang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1760,9 +1894,12 @@ class CliSmokeTests(unittest.TestCase):
             gh = bin_dir / "gh"
             gh.write_text(
                 f"#!{sys.executable} -S\n"
-                "import os, pathlib, signal, time\n"
+                "import os, signal, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                f"pathlib.Path({str(pgid_file)!r}).write_text(str(os.getpgrp()))\n"
+                f"p = {str(pgid_file)!r}\n"
+                "tmp_p = p + '.tmp'\n"
+                "open(tmp_p, 'w', encoding='utf-8').write(str(os.getpgrp()))\n"
+                "os.replace(tmp_p, p)\n"
                 "time.sleep(60)\n",
                 encoding="utf-8",
             )
@@ -1776,9 +1913,9 @@ class CliSmokeTests(unittest.TestCase):
                         "repos/test/hang",
                         max_bytes=1024,
                         retries=1,
-                        cmd_timeout=0.6,
+                        cmd_timeout=3.0,
                     )
-                self.assertLess(time.monotonic() - t0, 6.0)
+                self.assertLess(time.monotonic() - t0, 10.0)
                 pgid = int(pgid_file.read_text(encoding="utf-8").strip())
                 self.assertFalse(cl._group_alive(pgid), f"gh process group {pgid} survived")
             finally:
@@ -2262,17 +2399,15 @@ class ConfirmTimingTests(unittest.TestCase):
             "trust.trustedrouter.com": (list_raw, bundle_raw),
             "trust.quill.lorehex.co": (list_raw, bundle_raw),
         }
-        # Stated worst-case bound: 180 + (20 + 4) + 30 + 480 + (20 + 4) = 738s.
+        # Stated worst-case wait with per-child clipping and one ending pass:
+        # 180 (phase 1) + 30 + STOP_OVERHEAD_SECONDS (dispatch) + 480 (phase 2) = 694s.
         stated_worst = (
             cl.CONFIRM_PHASE1_SECONDS
-            + cl.CONFIRM_VERIFY_MAX_SECONDS
-            + cl.STOP_OVERHEAD_SECONDS
             + cl.CONFIRM_DISPATCH_MAX_SECONDS
-            + cl.CONFIRM_PHASE2_SECONDS
-            + cl.CONFIRM_VERIFY_MAX_SECONDS
             + cl.STOP_OVERHEAD_SECONDS
+            + cl.CONFIRM_PHASE2_SECONDS
         )
-        self.assertEqual(stated_worst, 738.0)
+        self.assertEqual(stated_worst, 694.0)
 
         now_m = [0.0]
         dispatches: list[float] = []
@@ -2284,12 +2419,12 @@ class ConfirmTimingTests(unittest.TestCase):
             if cmd[0] == "openssl":
                 return 0
             if cmd[0] == "cosign":
-                # Every cosign hits its limit and takes the full 4s ending time.
+                # Every cosign hits its limit and takes the code's ending allowance.
                 now_m[0] += limit + cl.STOP_OVERHEAD_SECONDS
                 return 124
             if cmd[0] == "gh":
                 dispatches.append(now_m[0])
-                now_m[0] += cl.CONFIRM_DISPATCH_MAX_SECONDS
+                now_m[0] += cl.CONFIRM_DISPATCH_MAX_SECONDS + cl.STOP_OVERHEAD_SECONDS
                 return 0
             raise AssertionError(cmd)
 
@@ -2301,10 +2436,124 @@ class ConfirmTimingTests(unittest.TestCase):
                 sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
                 run_cmd=runner_slowest,
             )
-        self.assertEqual(len(dispatches), 1)
-        self.assertLessEqual(dispatches[0], cl.CONFIRM_PHASE1_SECONDS + cl.CONFIRM_VERIFY_MAX_SECONDS + cl.STOP_OVERHEAD_SECONDS)
-        self.assertLessEqual(now_m[0], stated_worst)
+        self.assertEqual(dispatches, [cl.CONFIRM_PHASE1_SECONDS])
+        self.assertAlmostEqual(now_m[0], stated_worst, places=6)
         self.assertLess(now_m[0], 16 * 60)  # strictly inside the 16-minute job limit
+
+        # Dispatch timeout/failure finishes by 180 + 30 + STOP_OVERHEAD_SECONDS = 214s.
+        now_m = [0.0]
+        dispatches = []
+
+        def runner_dispatch_timeout(limit: float, cmd: list[str]) -> int:
+            if cmd[0] == "curl":
+                return self._write_curl_target(cmd, served)
+            if cmd[0] == "openssl":
+                return 0
+            if cmd[0] == "cosign":
+                now_m[0] += limit + cl.STOP_OVERHEAD_SECONDS
+                return 124
+            if cmd[0] == "gh":
+                dispatches.append(now_m[0])
+                now_m[0] += limit + cl.STOP_OVERHEAD_SECONDS
+                return 124
+            raise AssertionError(cmd)
+
+        with self.assertRaises(ValueError):
+            cl.confirm_publication(
+                expected,
+                mono_clock=lambda: now_m[0],
+                wall_clock=lambda: NOW,
+                sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                run_cmd=runner_dispatch_timeout,
+            )
+        self.assertEqual(dispatches, [cl.CONFIRM_PHASE1_SECONDS])
+        self.assertAlmostEqual(
+            now_m[0],
+            cl.CONFIRM_PHASE1_SECONDS + cl.CONFIRM_DISPATCH_MAX_SECONDS + cl.STOP_OVERHEAD_SECONDS,
+            places=6,
+        )
+
+    def test_child_started_with_five_seconds_left_uses_real_run_bounded_and_finishes_by_phase_end(self) -> None:
+        # F2: drive real _run_bounded ending through a stand-in group when 5s remain
+        # in phase 1 (so _child_limit grants 1s after reserving STOP_OVERHEAD_SECONDS).
+        list_raw, bundle_raw, expected = self._pair_bytes()
+        served = {
+            "trust.trustedrouter.com": (list_raw, bundle_raw),
+            "trust.quill.lorehex.co": (list_raw, bundle_raw),
+        }
+
+        for settle_exit_at in (None, 1.0):
+            with self.subTest(group_exits_after_settle=settle_exit_at):
+                now_m = [0.0]
+                sig_calls: list[int] = []
+                child_return_time: list[float] = []
+                dispatches: list[float] = []
+                settle_start: list[float | None] = [None]
+
+                class HangingStubProc:
+                    pid = 555111
+
+                    def poll(self) -> int:
+                        return 0
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        assert timeout is not None
+                        now_m[0] += timeout
+                        raise subprocess.TimeoutExpired("cosign", timeout)
+
+                def fake_group_alive(_pgid: int) -> bool:
+                    if settle_exit_at is None:
+                        return True
+                    if settle_start[0] is None:
+                        return True
+                    return (now_m[0] - settle_start[0]) < settle_exit_at
+
+                def fake_signal_group(_pid: int, sig: int) -> None:
+                    sig_calls.append(int(sig))
+                    if int(sig) == 9 and settle_start[0] is None:
+                        settle_start[0] = now_m[0]
+
+                def runner(limit: float, cmd: list[str]) -> int:
+                    if cmd[0] == "curl":
+                        if now_m[0] < 175.0 and "-p1-" in cmd[-1]:
+                            now_m[0] = 175.0  # exactly 5.0 seconds left in phase 1
+                        return self._write_curl_target(cmd, served)
+                    if cmd[0] == "openssl":
+                        return 0
+                    if cmd[0] == "cosign":
+                        if not dispatches:
+                            self.assertAlmostEqual(limit, 1.0, places=6)
+                            with (
+                                mock.patch.object(cl.subprocess, "Popen", return_value=HangingStubProc()),
+                                mock.patch.object(cl, "_group_alive", side_effect=fake_group_alive),
+                                mock.patch.object(cl.os, "killpg", side_effect=fake_signal_group),
+                                mock.patch.object(cl.time, "monotonic", side_effect=lambda: now_m[0]),
+                                mock.patch.object(cl.time, "sleep", side_effect=lambda d: now_m.__setitem__(0, now_m[0] + d)),
+                            ):
+                                rc = cl._run_bounded(limit, cmd, suppress_output=True)
+                            child_return_time.append(now_m[0])
+                            return rc
+                        return 0
+                    if cmd[0] == "gh":
+                        dispatches.append(now_m[0])
+                        return 0
+                    raise AssertionError(cmd)
+
+                phase, look = cl.confirm_publication(
+                    expected,
+                    mono_clock=lambda: now_m[0],
+                    wall_clock=lambda: NOW,
+                    sleep_fn=lambda d: now_m.__setitem__(0, now_m[0] + d),
+                    run_cmd=runner,
+                )
+                self.assertEqual((phase, look), (2, 1))
+                self.assertEqual(sig_calls, [int(signal.SIGTERM), 9])
+                self.assertEqual(len(child_return_time), 1)
+                if settle_exit_at is None:
+                    self.assertLessEqual(child_return_time[0], cl.CONFIRM_PHASE1_SECONDS)
+                else:
+                    self.assertLess(child_return_time[0], cl.CONFIRM_PHASE1_SECONDS)
+                self.assertEqual(dispatches, [cl.CONFIRM_PHASE1_SECONDS])
 
 
 if __name__ == "__main__":

@@ -312,7 +312,7 @@ class CustodyWorkflowContractTests(unittest.TestCase):
 
 
 class PublisherIntegrationTests(unittest.TestCase):
-    def test_publish_trust_page_has_only_the_bounded_stage_step_in_exact_position(self) -> None:
+    def test_publish_trust_page_has_mandatory_custody_guard_steps_around_stage(self) -> None:
         wf_path = WORKFLOWS / "publish-trust-page.yml"
         doc = _load_yaml(wf_path)
         triggers = doc.get("on", doc.get(True))
@@ -321,22 +321,230 @@ class PublisherIntegrationTests(unittest.TestCase):
         steps = doc["jobs"]["publish"]["steps"]
         verify_idx = next(i for i, s in enumerate(steps) if s.get("name") == "Verify each bundle signs its document")
         configure_idx = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/configure-pages@"))
-        self.assertEqual(configure_idx, verify_idx + 2, "expected exactly one step between verify and configure-pages")
+        self.assertEqual(configure_idx, verify_idx + 4, "expected pre-clear, stage, and post-verify steps between verify and configure-pages")
 
-        stage_step = steps[verify_idx + 1]
-        self.assertEqual(stage_step["name"], "Stage the custody list")
+        pre_step = steps[verify_idx + 1]
+        stage_step = steps[verify_idx + 2]
+        post_step = steps[verify_idx + 3]
+
+        self.assertNotIn("continue-on-error", pre_step)
+        self.assertNotIn("continue-on-error", post_step)
         self.assertIs(stage_step["continue-on-error"], True)
         self.assertEqual(stage_step["timeout-minutes"], 2)
+        self.assertEqual(stage_step["name"], "Stage the custody list")
         self.assertEqual(
             stage_step["run"].strip(),
             "bash tools/custody-list-step.sh stage trust-page https://trust.trustedrouter.com",
         )
 
+        # The two mandatory steps call nothing but rm, test/[ and shell builtins.
+        allowed_cmds = {"set", "rm", "test", "[", "if", "then", "fi", "else", "elif", "for", "in", "do", "done", "!", "{", "}"}
+        for label, step in (("pre", pre_step), ("post", post_step)):
+            run_script = str(step.get("run", ""))
+            self.assertTrue(run_script.strip(), f"{label} step has empty run script")
+            self.assertNotIn("custody-list-step", run_script)
+            # Split into command segments on shell control operators and inspect every command word.
+            for raw_line in run_script.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                for seg in re.split(r"(?:&&|\|\||;)", line):
+                    tokens = [t for t in seg.strip().split() if t]
+                    while tokens and tokens[0] in {"if", "then", "else", "elif", "fi", "!", "{", "}"}:
+                        tokens = tokens[1:]
+                    if tokens:
+                        cmd_word = tokens[0].rstrip(";")
+                        self.assertIn(cmd_word, allowed_cmds, f"{label} step uses disallowed command {cmd_word!r} in {line!r}")
+
         # No other step (including live checks) mentions custody.
         for i, step in enumerate(steps):
-            if i == verify_idx + 1:
+            if i in (verify_idx + 1, verify_idx + 2, verify_idx + 3):
                 continue
             self.assertNotIn("custody", json.dumps(step).lower(), f"unexpected custody mention in step {i}: {step.get('name')}")
+
+    def test_publish_trust_page_mandatory_steps_execute_and_enforce_invariants(self) -> None:
+        wf_path = WORKFLOWS / "publish-trust-page.yml"
+        doc = _load_yaml(wf_path)
+        steps = doc["jobs"]["publish"]["steps"]
+        verify_idx = next(i for i, s in enumerate(steps) if s.get("name") == "Verify each bundle signs its document")
+        pre_run = str(steps[verify_idx + 1]["run"])
+        post_run = str(steps[verify_idx + 3]["run"])
+
+        bash_bin = shutil.which("bash")
+        rm_bin = shutil.which("rm")
+        assert bash_bin is not None and rm_bin is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Restricted PATH containing ONLY rm (test/[ and set are bash builtins)
+            # proves at runtime that neither mandatory step invokes any other binary.
+            rm_only_bin = root / "rm-only-bin"
+            rm_only_bin.mkdir()
+            (rm_only_bin / "rm").symlink_to(rm_bin)
+            restricted_env = {"PATH": str(rm_only_bin)}
+
+            outside_target = root / "outside-secret.txt"
+            outside_target.write_bytes(b"outside target must stay intact\n")
+            verified_list = b'{"verified":"list"}\n'
+            verified_bundle = b'{"verified":"bundle"}\n'
+
+            def run_wf_shell(script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [bash_bin, "-c", script],
+                    cwd=cwd,
+                    env=restricted_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+
+            initial_shapes = (
+                "nothing",
+                "lone list",
+                "lone bundle",
+                "both",
+                "directory at list",
+                "directory at bundle",
+                "dangling link at list",
+                "dangling link at bundle",
+                "link to outside file",
+            )
+            stage_outcomes = (
+                "ended at once (nothing)",
+                "one destination and one temp",
+                "both verified destinations",
+                "both verified destinations plus temp",
+                "only temp files",
+                "regular list and symlink bundle",
+            )
+
+            for shape in initial_shapes:
+                for outcome in stage_outcomes:
+                    with self.subTest(initial=shape, stage_outcome=outcome):
+                        work = root / f"case-{shape.replace(' ', '_')}-{outcome.replace(' ', '_').replace('(', '').replace(')', '')}"
+                        gcp = work / "trust-page/gcp"
+                        gcp.mkdir(parents=True)
+                        keep_file = gcp / "stage-d-accepted.json"
+                        keep_file.write_bytes(b'{"keep":true}\n')
+                        dst_l = gcp / "custody-accepted.json"
+                        dst_b = gcp / "custody-accepted.json.bundle"
+
+                        if shape == "lone list":
+                            dst_l.write_bytes(b"main lone list\n")
+                        elif shape == "lone bundle":
+                            dst_b.write_bytes(b"main lone bundle\n")
+                        elif shape == "both":
+                            dst_l.write_bytes(b"main list\n")
+                            dst_b.write_bytes(b"main bundle\n")
+                        elif shape == "directory at list":
+                            (dst_l / "nested").mkdir(parents=True)
+                            (dst_l / "nested/file.txt").write_bytes(b"dir content\n")
+                        elif shape == "directory at bundle":
+                            (dst_b / "nested").mkdir(parents=True)
+                            (dst_b / "nested/file.txt").write_bytes(b"dir content\n")
+                        elif shape == "dangling link at list":
+                            dst_l.symlink_to(root / "does-not-exist")
+                        elif shape == "dangling link at bundle":
+                            dst_b.symlink_to(root / "does-not-exist")
+                        elif shape == "link to outside file":
+                            dst_l.symlink_to(outside_target)
+
+                        # 1. Mandatory pre-step removes every pre-existing shape.
+                        r_pre = run_wf_shell(pre_run, work)
+                        self.assertEqual(r_pre.returncode, 0, r_pre.stdout + r_pre.stderr)
+                        self.assertFalse(os.path.lexists(dst_l))
+                        self.assertFalse(os.path.lexists(dst_b))
+                        self.assertEqual(outside_target.read_bytes(), b"outside target must stay intact\n")
+
+                        # 2. Simulate the optional staging step.
+                        if outcome == "ended at once (nothing)":
+                            pass
+                        elif outcome == "one destination and one temp":
+                            dst_l.write_bytes(verified_list)
+                            (gcp / ".custody-accepted.json.bundle.stage.4242").write_bytes(verified_bundle)
+                        elif outcome == "both verified destinations":
+                            dst_l.write_bytes(verified_list)
+                            dst_b.write_bytes(verified_bundle)
+                        elif outcome == "both verified destinations plus temp":
+                            dst_l.write_bytes(verified_list)
+                            dst_b.write_bytes(verified_bundle)
+                            (gcp / ".custody-accepted.json.stage.4242").write_bytes(b"leftover")
+                        elif outcome == "only temp files":
+                            (gcp / ".custody-accepted.json.stage.4242").write_bytes(verified_list)
+                            (gcp / ".custody-accepted.json.bundle.stage.4242").write_bytes(verified_bundle)
+                        elif outcome == "regular list and symlink bundle":
+                            dst_l.write_bytes(verified_list)
+                            dst_b.symlink_to(outside_target)
+
+                        # 3. Mandatory post-step leaves either both verified regular files or neither, and no temp files.
+                        r_post = run_wf_shell(post_run, work)
+                        self.assertEqual(r_post.returncode, 0, r_post.stdout + r_post.stderr)
+                        self.assertEqual(list(gcp.glob(".custody-accepted*")), [])
+                        self.assertEqual(keep_file.read_bytes(), b'{"keep":true}\n')
+                        self.assertEqual(outside_target.read_bytes(), b"outside target must stay intact\n")
+                        if outcome in ("both verified destinations", "both verified destinations plus temp"):
+                            self.assertTrue(dst_l.is_file() and not dst_l.is_symlink())
+                            self.assertTrue(dst_b.is_file() and not dst_b.is_symlink())
+                            self.assertEqual(dst_l.read_bytes(), verified_list)
+                            self.assertEqual(dst_b.read_bytes(), verified_bundle)
+                        else:
+                            self.assertFalse(os.path.lexists(dst_l))
+                            self.assertFalse(os.path.lexists(dst_b))
+
+            # Reviewer edge case 1: non-writable parent directory (0555) with unchecked main file ->
+            # mandatory pre-step fails so the job stops and nothing is published.
+            ro_work = root / "readonly-parent"
+            ro_gcp = ro_work / "trust-page/gcp"
+            ro_gcp.mkdir(parents=True)
+            ro_lone = ro_gcp / "custody-accepted.json"
+            ro_lone.write_bytes(b"unchecked main bytes\n")
+            ro_gcp.chmod(0o555)
+            try:
+                r_ro = run_wf_shell(pre_run, ro_work)
+            finally:
+                ro_gcp.chmod(0o755)
+            self.assertNotEqual(r_ro.returncode, 0, "non-writable custody parent must fail mandatory pre-step")
+
+            # Reviewer edge case 2: staging caller ended with signal 9 before its own removal ->
+            # mandatory pre-step already removed main's bytes and mandatory post-step ensures
+            # neither path nor any temp file remains in the uploaded tree.
+            stop_work = root / "early-stop"
+            stop_gcp = stop_work / "trust-page/gcp"
+            stop_gcp.mkdir(parents=True)
+            stop_tools = stop_work / "tools"
+            stop_tools.mkdir()
+            for name in ("custody-list-step.sh", "write-custody-list.py", "write-stage-d-policy.py"):
+                shutil.copy2(TOOLS / name, stop_tools / name)
+            stop_lone = stop_gcp / "custody-accepted.json"
+            stop_lone.write_bytes(b"unchecked main bytes\n")
+
+            r_pre2 = run_wf_shell(pre_run, stop_work)
+            self.assertEqual(r_pre2.returncode, 0, r_pre2.stdout + r_pre2.stderr)
+            self.assertFalse(os.path.lexists(stop_lone))
+
+            stop_bin = root / "stop-bin"
+            stop_bin.mkdir()
+            (stop_bin / "rm").write_text(
+                f"#!/bin/sh\ncase \"$*\" in *gcp/custody-accepted.json*) exec {sys.executable} -S -c 'import os; os.kill(os.getppid(), 9)' ;; esac\nexec {rm_bin} \"$@\"\n",
+                encoding="utf-8",
+            )
+            (stop_bin / "rm").chmod(0o755)
+            r_stage = subprocess.run(
+                [bash_bin, "tools/custody-list-step.sh", "stage", "trust-page", "https://trust.trustedrouter.com"],
+                cwd=stop_work,
+                env={**os.environ, "PATH": f"{stop_bin}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(r_stage.returncode, -9)
+            r_post2 = run_wf_shell(post_run, stop_work)
+            self.assertEqual(r_post2.returncode, 0, r_post2.stdout + r_post2.stderr)
+            self.assertFalse(os.path.lexists(stop_lone))
+            self.assertFalse(os.path.lexists(stop_gcp / "custody-accepted.json.bundle"))
+            self.assertEqual(list(stop_gcp.glob(".custody-accepted*")), [])
 
     def test_publish_trust_s3_yml_does_not_mention_custody(self) -> None:
         self.assertNotIn("custody", (WORKFLOWS / "publish-trust-s3.yml").read_text(encoding="utf-8").lower())
@@ -417,12 +625,12 @@ class PublisherIntegrationTests(unittest.TestCase):
             subprocess.check_call(["git", "-C", str(repo), "push", "-q", "origin", "main"])
 
             # Doubles: cosign, aws, curl (404), process-group timeout, python3 wrapper.
-            (bin_dir / "python3").write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+            (bin_dir / "python3").write_text(f"#!/bin/sh\nexec {sys.executable} -S \"$@\"\n", encoding="utf-8")
             (bin_dir / "python3").chmod(0o755)
             (bin_dir / "cosign").write_text(
                 textwrap.dedent(
                     f"""\
-                    #!{sys.executable}
+                    #!{sys.executable} -S
                     import hashlib, json, sys
                     args = sys.argv[1:]
                     def val(f): return args[args.index(f) + 1]
@@ -443,7 +651,7 @@ class PublisherIntegrationTests(unittest.TestCase):
             (bin_dir / "aws").write_text(
                 textwrap.dedent(
                     f"""\
-                    #!{sys.executable}
+                    #!{sys.executable} -S
                     import json, os, pathlib, signal, sys, time
                     args = sys.argv[1:]
                     with open(os.environ["AWS_LOG"], "a", encoding="utf-8") as fh:
@@ -469,7 +677,10 @@ class PublisherIntegrationTests(unittest.TestCase):
                             sys.exit(1)
                         if mode == "hang_bundle" and dst.endswith(".bundle"):
                             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                            pathlib.Path(os.environ["AWS_HANG_PGID"]).write_text(str(os.getpgrp()))
+                            p = pathlib.Path(os.environ["AWS_HANG_PGID"])
+                            tmp_p = p.with_suffix(".tmp")
+                            tmp_p.write_text(str(os.getpgrp()), encoding="utf-8")
+                            os.replace(tmp_p, p)
                             time.sleep(60)
                             sys.exit(1)
                         remote_dir = os.environ.get("REMOTE_S3_DIR")
@@ -487,8 +698,8 @@ class PublisherIntegrationTests(unittest.TestCase):
             (bin_dir / "timeout").write_text(
                 textwrap.dedent(
                     f"""\
-                    #!{sys.executable}
-                    import json, os, signal, subprocess, sys, time
+                    #!{sys.executable} -S
+                    import json, os, pathlib, signal, subprocess, sys, time
                     args = sys.argv[1:]
                     with open(os.environ["TIMEOUT_LOG"], "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(args) + "\\n")
@@ -504,11 +715,18 @@ class PublisherIntegrationTests(unittest.TestCase):
                         sys.exit(1)
                     if mode == "timeout_stage" and "stage-work" in cmd:
                         sys.exit(124)
+                    wait_marker = None
                     if os.environ.get("TIMEOUT_FAST_CP") == "1" and cmd[:2] == ["aws", "s3"]:
                         duration = 0.3
                         grace = 0.5
+                        if os.environ.get("AWS_CP_MODE") == "hang_bundle" and len(cmd) > 3 and cmd[3].endswith(".bundle"):
+                            wait_marker = os.environ.get("AWS_HANG_PGID")
                     proc = subprocess.Popen(cmd, start_new_session=True)
                     pgid = proc.pid
+                    if wait_marker:
+                        start_deadline = time.monotonic() + 15.0
+                        while proc.poll() is None and not pathlib.Path(wait_marker).exists() and time.monotonic() < start_deadline:
+                            time.sleep(0.02)
                     try:
                         sys.exit(proc.wait(timeout=duration))
                     except subprocess.TimeoutExpired:
