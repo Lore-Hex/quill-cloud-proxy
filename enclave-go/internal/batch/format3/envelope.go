@@ -56,13 +56,14 @@ func (e Envelope) Encode() ([]byte, error) {
 }
 
 // encode is Encode with the size limit as a parameter, so that the limit can
-// be tested without an object of its size.
+// be tested without an object of its size. It is a seam for tests, called
+// with limits that are at least zero.
 func (e Envelope) encode(limit int) ([]byte, error) {
 	if !validInteger(e.Schema) || len(e.Record) == 0 {
 		return nil, ErrValue
 	}
-	// The size is known before anything is built: the record's base64 and
-	// what stands around it. A record that does not fit is refused here.
+	// The size is known before the envelope is built: the record's base64
+	// and what stands around it. A record that does not fit is refused here.
 	if len(e.Record) > limit {
 		return nil, ErrTooLarge
 	}
@@ -88,18 +89,25 @@ func (e Envelope) encode(limit int) ([]byte, error) {
 
 // MaxRecordBytes is the largest record that fits an envelope beside the
 // given schema: the store's limit for one object, less what stands around
-// the record, at three bytes for every four of base64. For a one-digit
-// schema it is 201,326,433.
+// the record, at three bytes for every four of base64. For a schema of one
+// to four digits it is 201,326,433. It is zero for a schema that no envelope
+// can carry (a negative one, or one over 2^53): no record fits beside it.
 func MaxRecordBytes(schema int64) int {
 	return maxRecordBytes(schema, MaxObjectBytes)
 }
 
+// maxRecordBytes is MaxRecordBytes for any limit. Zero means that no record
+// fits: the schema has no form, or the limit does not even cover what stands
+// around a record.
 func maxRecordBytes(schema int64, limit int) int {
-	room := limit - envelopeFixedBytes - len(appendInteger(nil, schema))
-	if room < 0 {
+	if !validInteger(schema) {
 		return 0
 	}
-	return room / 4 * 3
+	around := envelopeFixedBytes + len(appendInteger(nil, schema))
+	if limit < around {
+		return 0
+	}
+	return (limit - around) / 4 * 3
 }
 
 // ParseEnvelope reads a stored record as a format 3 envelope. It reports

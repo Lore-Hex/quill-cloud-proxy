@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -196,6 +197,34 @@ func TestEnvelopeSizeAndValues(t *testing.T) {
 	}
 	if MaxRecordBytes(maxInteger) >= MaxRecordBytes(1) || maxRecordBytes(1, 10) != 0 {
 		t.Error("MaxRecordBytes: more digits leave less room, and no room is no record")
+	}
+	// The digits of a schema cost room four at a time: one base64 group.
+	for schema, want := range map[int64]int{0: 201326433, 9999: 201326433, 10000: 201326430, 99999999: 201326430, 100000000: 201326427, maxInteger: 201326424} {
+		if got := MaxRecordBytes(schema); got != want {
+			t.Errorf("MaxRecordBytes(%d) = %d, want %d", schema, got, want)
+		}
+	}
+	// A schema that no envelope can carry has no room for any record, as the
+	// writer has none for it; and a limit below what stands around a record,
+	// however far below, is no room and no wrapped-around number.
+	for _, schema := range []int64{-1, maxInteger + 1, math.MinInt64, math.MaxInt64} {
+		if got := MaxRecordBytes(schema); got != 0 {
+			t.Errorf("MaxRecordBytes(%d) = %d for a schema the writer refuses", schema, got)
+		}
+		e := testEnvelope(t)
+		e.Schema = schema
+		e.Record = []byte("r")
+		if _, err := e.Encode(); !errors.Is(err, ErrValue) {
+			t.Errorf("an envelope with schema %d: %v", schema, err)
+		}
+	}
+	for _, limit := range []int{math.MinInt, -1, 0, envelopeFixedBytes, envelopeFixedBytes + 1, envelopeFixedBytes + 4} {
+		if got := maxRecordBytes(1, limit); got != 0 {
+			t.Errorf("maxRecordBytes(1, %d) = %d, want no room", limit, got)
+		}
+	}
+	if got := maxRecordBytes(1, envelopeFixedBytes+5); got != 3 {
+		t.Errorf("the smallest limit with room gives %d bytes, want 3", got)
 	}
 
 	// A record that does not fit is refused before anything is built: the
