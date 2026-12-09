@@ -42,10 +42,15 @@ Rules 1 to 6 of step 3 hold unchanged. In addition:
    writes them part by part.
 3. **Any instance that may use the epoch can take any part.** No step of
    an upload depends on the instance that took the step before.
-4. **A part is bound to its place.** A part opens only as the part it was
-   sealed as: of this batch, this item, this file, this position, and as
-   the last part or not. A file cannot be cut short, extended, reordered or
-   stitched from two files without a part failing to open.
+4. **A part is bound to its place, and a place has one part.** A part
+   opens only as the part it was sealed as: of this batch, this item, this
+   file, this position, and as the last part or not. A file cannot be cut
+   short, extended, reordered or stitched from two files without a part
+   failing to open. And nothing is ever sealed a second time for a place
+   that already had a part: a part's key and nonce follow from its place,
+   so two different plaintexts for one place would be sealed under the
+   same key and nonce, which gives away both. A wrong part is not
+   corrected. The batch is made again.
 5. **An output file is one answer.** It is sealed to the customer's key,
    signed by the epoch, and covered by the 7 days like any answer. The
    enclave keeps nothing that opens it.
@@ -81,7 +86,7 @@ carries `{"$file":<k>}` instead, the index into the item's `files`. A body
 that carries media inline is refused: inside a batch, media goes in parts.
 An item without files has no `files` field and is complete as it is.
 
-**The create.** The body is step 3's, with `"parts":true` in the `sealed`
+**The create.** The body is step 3's, with `"parts":true` in the `seal`
 block when any item has files. The enclave opens and validates the items
 as in step 3, checks the declared sizes against the kind's limits, and
 then:
@@ -112,9 +117,14 @@ position as the nonce and its place as additional data (Appendix D):
 The instance checks the caller as step 3's reads do (the two headers hash
 to the id, the header's owner is the caller), opens the part, and stores
 it under the held key, create-only, at a name that follows from the id,
-`i`, `k` and `p`. A part that is already stored is answered as stored: a
-client may send a part again. Parts can be sent in any order and several
-at once.
+`i`, `k` and `p`, with the SHA-256 of the sealed part as it arrived beside
+it. Parts can be sent in any order and several at once.
+
+**A part is sent once, and sent again only as the same bytes.** When a
+part's place already has one, the instance compares the SHA-256 of what
+arrived with the one it stored. The same: `200`, as stored. Another:
+`409 batch_part_conflict`, and nothing changes. The stored part is never
+replaced.
 
 **The commit.**
 
@@ -124,17 +134,32 @@ The instance checks that every declared part of every file is stored, and
 that each file's parts together have the declared length and SHA-256. Then
 it rewrites the record from `uploading` to `validating`, and the job runs.
 A commit of a job that is already committed is answered as the first one
-was. A file that does not match is `400` naming the item and the file;
-the client can send the right parts and commit again while the upload
-window is open.
+was. A file that does not match its declared length or hash is `400`
+naming the item and the file, and **the job cannot be repaired**: the
+right bytes would have to be sealed for places that already had parts
+(rule 4). The record goes to `failed`, nothing is run and nothing is
+charged, the parts are deleted, and the client makes the batch again: a
+new create, so a new encapsulation, a new parts secret and a new batch
+id. The SDKs make this case all but impossible on their side ("SDKs and
+the tool").
 
-**The upload window.** A job that is `uploading` has 24 hours from its
-create to be committed. After that the first worker that meets it ends it
-as `expired` with nothing run and nothing charged, and its parts are
-deleted. The job's deadline is 24 hours from the **commit**; the hard end
-of step 3 is counted from there too, and the manifest's `end_bound` is
-written for the latest possible commit, so that the epoch's rule can be
-checked once, at the create.
+**The upload window and the job's times.** A job that is `uploading` has
+24 hours from its create to be committed. After that the first worker
+that meets it ends it as `expired` with nothing run and nothing charged,
+and its parts are deleted.
+
+The manifest is written at the create and never changes, so it holds
+bounds, and the record holds what actually happened:
+
+| | In the manifest (`v` 3), fixed at the create | In the record (under the MAC) |
+| --- | --- | --- |
+| The commit | | `committed_at`, written by the commit; not later than the create plus 24 hours |
+| The deadline | `deadline_bound`: the create plus 48 hours for a job with parts (24 to upload, 24 to run); the create plus 24 hours for one without | the deadline: `committed_at` plus 24 hours for a job with parts. It is **not later than** `deadline_bound`, as a Pool job's is; for a job without parts it is equal, as in step 2 |
+| The hard end | `end_bound`: `deadline_bound` plus 1 hour | the hard end that is acted on: the record's deadline plus 1 hour, which is not later than `end_bound` |
+
+The epoch's rule of step 3 is checked once, at the create, against
+`end_bound`. Check four of step 2 compares the record with the manifest
+by this table for a `v` 3 manifest.
 
 What an observer of storage or of the network sees more than for a text
 batch: how many files each item has, and each file's size.
@@ -180,22 +205,42 @@ stored answer carries `{"$file":<k>}` and a `files` list:
 A provider's URL is never passed on: the enclave fetches the file and the
 customer gets it from us, sealed.
 
-**A file.** One HPKE sender context to the customer's result key for each
-file, with an `info` that names the batch, the item and the file. The
-file is cut into parts of 4 MiB; part `p` is the context's `p`-th message,
-with its position and whether it is the last as additional data. `enc` is
-in the JSON above. `digest` is a hash over the hashes of the sealed parts
-in order (Appendix D), and the answer's signature covers the JSON, so it
-covers every part of every file.
+**A file.** For each file, one HPKE sender context to the customer's
+result key, with an `info` that names the batch, the item, the file and
+the attempt. Its encapsulation is the file's `enc`. Nothing is sealed
+with the context itself: the enclave takes a 32-byte **file key** from
+it by the context's export function, as the parts secret is taken from
+the create's, and seals the file's parts with that key exactly as input
+parts are sealed (AES-256-GCM, the part's position as the nonce, its
+position and whether it is the last as additional data; Appendix D). So
+every part can be opened alone, in any order, by whoever has the result
+key's private half, and a download can go on from any part.
 
-Parts are stored create-only as they are produced, at names that follow
-from the id, the index, the file and the part. The answer object, with its
-signature and the item's state, is written last: an item whose parts are
-there and whose answer is not has not finished, and its parts are
-replaced when it runs again.
+`digest` is a hash over the hashes of the sealed parts in order (Appendix
+D). The `files` list is in the answer in the clear, beside the sealed
+JSON, and the answer's signature covers it, so it covers every part of
+every file.
+
+**An attempt.** Each time an instance starts to produce an item's files it
+takes 16 random bytes, the **attempt**, and writes the parts under names
+that hold it: the id, the index, the attempt, the file, the part. Parts
+are create-only. The answer object, with its signature and the item's
+state, is written last and create-only at the item's one name, and it
+names the attempt. So:
+
+- An item whose answer does not exist has not finished, whatever parts
+  are there.
+- Two instances that work on the same item (one stalled, one that took
+  the job over) write under two attempts and never touch each other's
+  parts. Whichever answer write lands first wins, and its parts are
+  whole, because nobody else wrote under its attempt.
+- Parts under an attempt that the item's answer does not name are
+  removed: by the worker that sees the answer, and by the deletion task
+  for what a stopped worker left.
 
 The enclave seals a part and drops it. It never holds a whole file, and it
-keeps nothing that opens one.
+keeps nothing that opens one: the file key is gone when the last part is
+written.
 
 ## Fetching
 
@@ -205,15 +250,20 @@ reply does not carry the files. Each is fetched on its own:
 
     GET /api/beta/batches/{id}/items/{i}/files/{k}
 
-with the two headers. The instance checks the caller as always, and
-streams the stored parts in order, each as stored, framed by its length.
-It needs no epoch for a finished job. A range of parts can be asked for
-(`?from=<p>`), so that a download that broke off goes on where it
-stopped.
+with the two headers. The instance checks the caller as always, reads the
+item's answer to learn the attempt and the number of parts, and streams
+the stored parts of that attempt in order. The body is exactly the parts
+one after another, each as a 4-byte big-endian length followed by that
+many bytes of the sealed part (the ciphertext with its tag), and nothing
+else; the client knows from the answer's `files` how many parts to
+expect. It needs no epoch for a finished job. `?from=<p>` starts the
+stream at part `p`.
 
-The client opens each part as it arrives, checks the running hash of the
-sealed parts against `digest` at the end, and writes the plaintext to a
-file. Until the digest has matched it treats what it wrote as not yet
+The client opens each part as it arrives with the file key, the part's
+position and whether it is the last. It keeps the SHA-256 of every sealed
+part (those of an earlier, broken download included; the SDK stores them
+beside the temporary file) and checks the digest over all of them at the
+end. Until the digest has matched it treats what it wrote as not yet
 verified: the SDK writes to a temporary name and renames at the end.
 
 ## Deleting and the seven days
@@ -251,15 +301,16 @@ its price today.
 
 | Case | Answer |
 | --- | --- |
-| A media create without a `sealed` block | `400 sealed_batch_required` |
+| A media create without a `seal` block | `400 sealed_batch_required` |
 | Media inline in an item's body | `400`, naming the item |
 | A declared file over a limit, too many files or items | `400` |
 | The account's storage hold is refused | `402` or `429`, as the control plane says |
 | A part for a job that is not `uploading` | `409 batch_not_uploading` |
 | A part that does not open | `400 sealed_part_invalid` |
+| A part for a place that already has another part | `409 batch_part_conflict` |
 | A part beyond the declared count or length | `400` |
 | A commit with parts missing | `409 batch_parts_missing`, with how many |
-| A commit whose file does not match its declared length or hash | `400`, naming the item and the file |
+| A commit whose file does not match its declared length or hash | `400`, naming the item and the file; the job is `failed` and has to be made again |
 | An upload window that ran out | the job is `expired`; a part or a commit is `409 batch_not_uploading` |
 | A file of an item that has not finished | `409 batch_item_not_finished` |
 
@@ -272,17 +323,29 @@ moved to), `batch.media_upload_expired`.
 
 Step 4's clients gain, in each language:
 
-- `create` takes items whose files are paths or readers. It hashes each
-  file while reading it once, seals the items, creates the job, then sends
-  the parts, several at once, and commits. The job file records which
-  parts were acknowledged, so a stopped upload goes on from there.
+- `create` takes items whose files are paths or readers. Before it sends
+  anything it reads each file **once**: that one reading gives the file's
+  hash and is cut into parts, and the sealed parts go into a spool beside
+  the job file. For that it needs the parts secret before the create is
+  sent, which it has, because the client makes the create's HPKE context
+  itself. Then it sends the create, sends the parts from the spool,
+  several at once, and commits. The job file records the spool and which
+  parts were acknowledged.
+- Because the hash and the sealed parts come from the same reading, a
+  file that changes on disk meanwhile cannot make them disagree, and no
+  place is ever sealed twice with different bytes (rule 4). A stopped
+  upload goes on from the spool in any later process; the parts secret is
+  never stored and is not needed again. The spool is removed when the
+  commit is acknowledged. It takes as much disk as the files themselves,
+  and the SDK says so before it starts.
 - `results` yields each answer with its files as handles;
   `file.save(path)` fetches, opens, checks and renames.
 - The tool: `trustedrouter batch create items.jsonl --files-from dir/`,
   `trustedrouter batch files job.sealed.json --out dir/`.
-- The vectors gain the parts secret, sealed input parts, sealed output
-  parts and a file digest, with one case for each way a part can be out of
-  place.
+- The vectors gain the parts secret, sealed input parts, a file key,
+  sealed output parts, a file digest, a whole file response and one that
+  breaks off and is taken up with `?from`, with one case for each way a
+  part can be out of place.
 
 ## Order of releases
 
@@ -308,6 +371,20 @@ switch of this design.
   instances in one process, in any order, some twice, commit on another.
 - **Nothing large in memory**: with files near the limits, the enclave's
   and the client's memory stay bounded by a few parts.
+- **One part for a place**: the same part sent again is accepted, another
+  part for the same place is refused and the stored one stays; a file
+  that does not match at the commit fails the job for good, and no way
+  leads from there to a second part under the same key and nonce; the
+  SDK's spool gives the same parts in a later process, also when the
+  file on disk has changed since.
+- **Attempts**: two instances produce the same item's files at once, one
+  of them stalled before its answer write; whichever answer lands, every
+  part it names opens and the digest matches; the other attempt's parts
+  are removed.
+- **The job's times**: a commit at once, after 20 hours and at the last
+  moment, each with the record's deadline and hard end by the table and
+  inside the manifest's bounds; a record whose deadline is beyond the
+  bound fails check four.
 - **Uploading**: a job that is `uploading` is never run; a commit with a
   part missing or a wrong file runs nothing; the window ends the job with
   nothing charged and its parts deleted; the storage hold is taken before
@@ -331,6 +408,9 @@ switch of this design.
 | --- | --- | --- |
 | Unsealed media batches | none | Accept them as text batches are accepted; then media sits under a key an enclave can use, for no existing customer's sake |
 | How large inputs travel | sealed parts after the create, any order, any instance | One streamed upload; cannot be resumed and ties the upload to one instance |
+| A wrong part | never corrected; the batch is made again | Replace it; sealing other bytes for the same place repeats a nonce under a key |
+| The SDK's spool | every file is read once, sealed into a spool, then sent | Seal while sending; then a file that changes between hashing and sending makes a job that has to be made again, and a resumed upload would need the secret on disk |
+| An output's parts | under a file key exported from the file's HPKE context, as inputs are | Messages of the HPKE context; then parts open only in order and a broken download starts over |
 | The key of the parts | exported from the create's HPKE context, kept in the manifest | A second HPKE message per part; then every part needs the epoch's private key and its seal window |
 | Outputs in the reply | never; each file is fetched on its own | Inline as base64; does not fit |
 | Pool for media | not in this step | Media grants need the auction to price images and seconds |
@@ -377,22 +457,34 @@ step 3's.
 | key of the parts of input file `k` of item `i` (32 bytes) | HKDF-Expand(SHA-256, the parts secret, `canonical(label, i, k)`) | label `trustedrouter-sealed-v1/batch-part-key`, `i` u64, `k` u64 |
 | nonce of input part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
 | additional data of input part `p` | `trustedrouter-sealed-v1/batch-part` | batch id text, `i` u64, `k` u64, `p` u64, `last` u64 (1 for the file's last part, else 0) |
-| `info` of an output file's HPKE context | `trustedrouter-sealed-v1/batch-file` | batch id text, header hash, index u64, `k` u64, run text (empty) |
-| additional data of output part `p` | `trustedrouter-sealed-v1/batch-file-part` | `p` u64, `last` u64 |
+| `info` of an output file's HPKE context | `trustedrouter-sealed-v1/batch-file` | batch id text, header hash, index u64, `k` u64, run text (empty), attempt id16 |
+| key of the parts of an output file (32 bytes) | that context's export, with the exporter context `trustedrouter-sealed-v1/batch-file-key` | |
+| nonce of output part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
+| additional data of output part `p` | `trustedrouter-sealed-v1/batch-file-part` | batch id text, index u64, `k` u64, `p` u64, `last` u64 |
 | digest of an output file | `trustedrouter-sealed-v1/batch-file-digest` (SHA-256 of the canonical bytes) | part count u64, then the SHA-256 of each sealed part in order, each as a hash |
 
-An input part is AES-256-GCM with the key, nonce and additional data
-above. A key is used for one file, and a file has at most 64 parts, so no
-nonce repeats under a key. An output part is a message of an HPKE context
-in the result key's suite; the context counts the messages.
+An input part and an output part are AES-256-GCM with the key, nonce and
+additional data above. A key is used for one file. Under one key each
+position is sealed once: for an input by rule 4 (a place has one part,
+and a part sent again is the same bytes); for an output because a file
+key belongs to one attempt, which seals each position once and is then
+gone. A file has at most 64 parts (an input) or 128 (an output).
 
-The `sealed` block of a media create has `"parts":true` after `count` when
+A file as fetched: for each part in order, `u32be(length of the sealed
+part)` and then the sealed part, which is the ciphertext followed by its
+16-byte tag. No other bytes. With `?from=<p>` the stream begins at part
+`p`.
+
+The `seal` block of a media create has `"parts":true` after `count` when
 any item has files. The header gains nothing: what the files are is in the
 sealed items, which the header's context covers.
 
 | Object | Limit | Fields |
 | --- | --- | --- |
 | item plaintext of a media create | part of the create | `custom_id`, `body`, and when it has files `files` [{`bytes` integer of at least 1, `sha256` hex 64, `media_type`}] |
-| manifest, `v` 3 | 16 KiB | the fields of `v` 2, and after `sealed`: `media` {`route`, `parts_secret` base64 of 32 bytes, `files` integer, `bytes` integer} |
-| stored answer of a media item | as step 3 | step 3's fields, and after `ciphertext`: `files` [{`bytes`, `media_type`, `parts` integer of at least 1, `enc` base64, `digest` hex 64}]. The signature input of step 3 gains, after the ciphertext's hash, the SHA-256 of the `files` array's stored bytes |
-| stored input part, stored output part | 4 MiB and the format's overhead | an input part is a format 3 artifact under the held key; an output part is the sealed bytes as they are returned |
+| manifest, `v` 3 | 16 KiB | the fields of `v` 2, and after `seal`: `media` {`route`, `parts_secret` base64 of 32 bytes, `files` integer, `bytes` integer}. `deadline_bound` is `created_at` plus 172800 when `files` is at least 1 and plus 86400 otherwise; `end_bound` is `deadline_bound` plus 3600 |
+| record of a media job, inside the envelope (`schema` 3) | as step 2 | today's fields and step 3's, and `committed_at` integer (absent while `uploading`) |
+| stored answer of a media item | as step 3 | step 3's fields, and after `ciphertext`: `attempt` hex 32 and `files` [{`bytes`, `media_type`, `parts` integer of at least 1, `enc` base64, `digest` hex 64}]. The signature input of step 3 gains, after the ciphertext's hash, the attempt as an id16 and the SHA-256 of the `files` array's stored bytes, as a hash |
+| answer of a media item as returned | | `index`, `run`, `enc`, `ciphertext`, `attempt`, `files`, `sig` as stored; `files` in the exact bytes that are stored, since their hash is under the signature |
+| stored input part | 4 MiB and the format's overhead | a format 3 artifact under the held key, and beside it the SHA-256 of the sealed part as it arrived |
+| stored output part | 4 MiB and 16 bytes | the sealed bytes as they are returned |

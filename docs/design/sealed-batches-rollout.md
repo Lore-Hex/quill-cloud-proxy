@@ -25,10 +25,11 @@ condition, the design is right and this plan has to be corrected.
 - **Soaks are counted in events, not only in days.** A stage has to see
   the things that can break it: releases, a rotation of the epoch, real
   traffic. Days alone do not end a stage.
-- **Going back is a release too**, to a tested earlier position. From two
-  points on, going back is limited, and the plan says where: after `held`
-  no image older than the first one that handles format 3; after the end
-  of the cloud key no image that can call the cloud key service.
+- **Going back is a release too**, to a tested earlier position, and it
+  has a floor that rises every time a writer is turned on ("How far back").
+  The way back that this plan means, wherever it says one, is **the
+  current image with the writer's switch turned back**, not an older
+  image.
 
 ## The switches
 
@@ -47,6 +48,32 @@ combination:
 | `off` | `off` | `off` | `off` |
 | `dark` | `off`, `shadow` or `held` | `off` | `off` |
 | `dark` | `held` | `accept` | any |
+
+## How far back
+
+An image that cannot read what is already stored must not run, as a
+rollback target either. Every stage that starts writing something new
+raises that floor, and the strongest floor that applies is the one that
+counts:
+
+| Once this has been on in production | No image may run that |
+| --- | --- |
+| `held` (2c) | is older than image 1, the first that handles format 3; or does not run custody; or is not on the custody list in force (it could not receive the epochs, and if it replaced every holder they would be lost) |
+| the end of the cloud key (2d) | can call the cloud key service |
+| `accept` (3b) | is older than step 3's reader: it would pass every schema 2 job over, sealed jobs would stop, and nothing would serve their finished answers |
+| `images` (5b) | is older than step 5's reader, for the same reason with schema 3 |
+
+Taking a stage back therefore means building the current image again with
+one switch moved, through the allowed positions:
+
+| To stop | Build the current image with |
+| --- | --- |
+| new format 3 jobs | storage `shadow` (only while create is `off`: turn that back first) |
+| new sealed creates | create `off`, which needs media `off` |
+| new media batches | media `off` |
+
+The jobs that exist keep being read and run by that image. Nothing in
+this plan takes custody back to `off` once `held` has been on.
 
 ## Stages
 
@@ -153,8 +180,13 @@ gate is made to refuse (a cohort drained while the others are held back
 from the hand-off in a test project, or a dry run against recorded
 answers) shows that it stops the deletion.
 
-**The way back.** Each piece is a workflow change or a switch; the gate
-can be put back to reporting by a reviewed change.
+**The way back.** Before `held`, each piece is a workflow change or a
+switch, and the gate can be put back to reporting by a reviewed change.
+**Once `held` has been on, the gate stays blocking**, through rollbacks
+and recoveries alike: jobs depend on the epochs, and a replacement that
+the gate would have refused can lose them. A gate that refuses is fixed
+forward (the cause is a holder that is missing, or a proof that cannot be
+made), not turned down.
 
 ### 2a. Format 3 code, storage switch off
 
@@ -240,18 +272,22 @@ line that is not a planned rotation.
 
 **It has to stop** if epochs are lost in ordinary releases, or if
 `sealing_key_unavailable` is answered outside the first minutes of an
-instance. Going back means `shadow`: new jobs are stored as before, and
-the format 3 jobs that exist keep being served by every image from image
-1 on.
+instance. Going back means the current image with storage at `shadow`:
+new jobs are stored as before, and the format 3 jobs that exist keep
+being served.
 
-**The way back has a floor from here.** No image older than image 1 may
-run, as a rollback target either: it could not read the format 3 jobs
-that exist, and if it replaced every holder the epochs would be lost.
+**The floor rises here** ("How far back"): from now on no image older
+than image 1, none without custody, and none that the custody list in
+force does not name.
 
-**Public text.** From this release: batches are stored under a key that
-no cloud key service can release, and their records are authenticated.
-Still not: sealed. An unsealed batch is protected at rest, and an enclave
-that holds the key can read it.
+**Public text.** From this release, and only for **batches created from
+it on**: a new batch is stored under a key that no cloud key service can
+release, and its record is authenticated. Batches created before it, and
+any that an instance of the previous image creates while the release
+rolls out, stay under the cloud key service with unauthenticated records
+until they have aged out of storage; public text says so until stage 2d
+is done. Still not, for any of them: sealed. An unsealed batch is
+protected at rest, and an enclave that holds the key can read it.
 
 ### 2d. The end of the cloud key
 
@@ -275,8 +311,8 @@ them earlier.
 **Public text.** The 7 days and the delete route, in the documentation of
 batches, with the release that starts them.
 
-**The way back.** The image before it. The deletion task stops with it;
-nothing it deleted comes back.
+**The way back.** The image before it, while create has never been
+`accept`. The deletion task stops with it; nothing it deleted comes back.
 
 ### 3b. `accept`: sealed creates
 
@@ -304,10 +340,13 @@ a rise in `sealing_key_expired` means clients hold old key documents),
 `batch.final`, `batch.hard_end` (should be rare; each line is a request
 that was paid for and not stored), `batch.deleted`.
 
-**It has to stop** (back to `off`: sealed creates are refused again, and
-the sealed jobs that exist run to their end and stay readable) if a
-sealed job's content appears anywhere it must not, if receipts or answers
-fail to verify in the field, or if `batch.hard_end` is not rare.
+**It has to stop** (the current image with create at `off`: sealed
+creates are refused again, and the sealed jobs that exist run to their
+end and stay readable) if a sealed job's content appears anywhere it must
+not, if receipts or answers fail to verify in the field, or if
+`batch.hard_end` is not rare.
+
+**The floor rises here**: no image older than step 3's reader.
 
 **Public text.** From this release the claim of `sealed-batches.md` is
 made, for sealed batches only and in its words: nobody, the operator
@@ -337,21 +376,24 @@ hold among them, which is the owner's to decide.
 
 ## Calendar
 
-No dates. What cannot be shortened:
+No dates, and no minimum that follows from the gates alone: the gates are
+events, and how long they take depends on how often releases go out and
+on whether a soak is clean. What can be said:
 
-| From | To | At least |
+| Gate | What it needs | With releases about every working day |
 | --- | --- | --- |
-| `dark` rolls out | the end of 1a | one rotation of the epoch, which is 7 days with step 1's constants, and two releases |
-| the end of 1a, image 1, the acceptance test | `shadow` rolls out | one release |
-| `shadow` rolls out | `held` may roll out | 14 days with two releases and one rotation |
-| `held` | step 3's reader | one release; the code can be reviewed and merged during `shadow` |
-| the reader | `accept` | one release |
+| The end of 1a | one rotation of the epoch and two releases after `dark` rolls out. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | about a week |
+| `shadow` rolls out | the end of 1a, image 1, the acceptance test | one release later |
+| `held` may roll out | 14 days of `shadow` with two releases and one rotation, counts at zero | two weeks, more if a count restarts them |
+| Step 3's reader, then `accept` | one release each; the code can be reviewed and merged during `shadow` | a few days |
 
-So the first sealed batch in production is at least **four weeks** after
-`dark` rolls out, if every soak is clean the first time and all the code
-is ready when its stage opens. The building that has to be finished in
-those weeks: the rest of step 2 (2a), 1b and 1c, step 3, the vectors and
-three SDK clients. A soak that has to restart adds its length again.
+As an estimate, then: the first sealed batch in production comes about
+**four weeks** after `dark` rolls out, if every soak is clean the first
+time and all the code is ready when its stage opens. It can be a few days
+less with quick releases, and it is more by the length of any soak that
+has to start again. The building that has to be finished in those weeks:
+the rest of step 2 (2a), 1b and 1c, step 3, the vectors and three SDK
+clients.
 
 The work is ordered so that the soaks start as early as they can: `dark`
 first, because everything waits for it; then whatever `shadow` needs;
@@ -379,7 +421,7 @@ Everything else is a reviewed change and a release.
 | Hand-off is refused everywhere (a list the holders do not accept, a token rule that production does not meet) | Fix forward; each instance keeps what it has | Fix forward | The deploy gate refuses to replace holders. Do not go around it: fix the cause and release again |
 | The custody list expires | Holders keep their keys and hand out none. Issue a list (its workflow, by hand if the schedule failed) | The same | The same, and no new sealed batch can be submitted until a list is issued, because clients cannot verify a key |
 | An instance holds an epoch and cannot write its mark | Not applicable | It counts `self_stopped` | It stops itself after 30 minutes; if every holder is in that state for two hours, their jobs are given up. A failing storage prefix shows as jobs that stand still: look at the marks first |
-| A release has to be taken back | The image before it | The image before it | Not further back than image 1; after 2d not to any image that can call the cloud key service |
+| A release has to be taken back | The image before it | The image before it | The current image with one switch moved; never below the floor of "How far back" |
 | A check beside a job fails | Not applicable | `side_failed`: a defect or a changed object. The stage does not end until it is explained | `batch.custody_invalid`: the job is passed over and never given up for it. A person looks at it |
 
 A release that failed is followed by a new one from a fix. It is not run

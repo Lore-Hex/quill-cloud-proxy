@@ -2260,7 +2260,7 @@ Specified in full above ("Step 2: storage").
 ## Step 3: sealed requests and answers
 
 Specified in `sealed-batches-step-3.md`. In short: the same endpoint,
-with a `sealed` block before `requests` and ciphertext strings as the
+with a `seal` block before `requests` and ciphertext strings as the
 requests. One HPKE encapsulation per batch, whose `info` is a header that
 binds the suite, the key id, the endpoint, the model, the count, the
 owner, a seal id, the customer's result key and the `pool` block; the
