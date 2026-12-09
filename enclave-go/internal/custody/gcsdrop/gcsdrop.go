@@ -82,8 +82,6 @@ type Store struct {
 	timeout   time.Duration // defaultRequestTimeout; tests in this package may shorten it
 }
 
-var _ manager.Store = (*Store)(nil)
-
 // New returns a Cloud Storage drop store for bucket.
 //
 // tokens must be exclusive to this Store and not shared with any other caller:

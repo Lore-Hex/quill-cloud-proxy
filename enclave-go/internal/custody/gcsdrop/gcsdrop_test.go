@@ -23,6 +23,8 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
 
+var _ manager.Store = (*Store)(nil)
+
 const (
 	testBucket = "quill-cloud-proxy-batch-artifacts"
 	testToken  = "ya29.test-secret-access-token-do-not-log"

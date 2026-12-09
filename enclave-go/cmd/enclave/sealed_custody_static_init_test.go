@@ -4,15 +4,17 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strings"
 	"testing"
 )
 
 func TestSealedCustodyStaticInitRule(t *testing.T) {
 	cases := []struct {
-		name     string
-		src      string
-		wantOK   bool
-		wantLine int
+		name           string
+		src            string
+		wantOK         bool
+		wantLine       int
+		wantDescSubstr string
 	}{
 		// Allowed forms.
 		{
@@ -118,16 +120,6 @@ var cfg = struct {
 	hosts: [2]string{"a.example", "b.example"},
 	inner: struct{ n int }{n: 1 + 2},
 }
-`,
-			wantOK: true,
-		},
-		{
-			name: "allow/compile_time_nil_ptr_interface_check",
-			src: `package p
-type iface interface{}
-type impl struct{}
-var _ iface = (*impl)(nil)
-var _ other.Iface = (*other.Impl)(nil)
 `,
 			wantOK: true,
 		},
@@ -509,6 +501,53 @@ var x iface = (*impl)(nil)
 			wantLine: 4,
 		},
 		{
+			name: "refuse/compile_time_nil_ptr_interface_check",
+			src: `package p
+type iface interface{}
+type impl struct{}
+var _ iface = (*impl)(nil)
+`,
+			wantOK:         false,
+			wantLine:       4,
+			wantDescSubstr: "_test.go",
+		},
+		{
+			name: "refuse/qualified_compile_time_nil_ptr_interface_check",
+			src: `package p
+var _ other.Iface = (*other.Impl)(nil)
+`,
+			wantOK:         false,
+			wantLine:       2,
+			wantDescSubstr: "_test.go",
+		},
+		{
+			name: "refuse/blank_local_function_pointer_call",
+			src: `package p
+var fnPtr *func(any) int
+var _ int = (*fnPtr)(nil)
+`,
+			wantOK:   false,
+			wantLine: 3,
+		},
+		{
+			name: "refuse/blank_qualified_function_pointer_call",
+			src: `package p
+import "example.com/other"
+var _ int = (*other.FnPtr)(nil)
+`,
+			wantOK:   false,
+			wantLine: 3,
+		},
+		{
+			name: "refuse/blank_dot_imported_function_pointer_call",
+			src: `package p
+import . "example.com/other"
+var _ int = (*FnPtr)(nil)
+`,
+			wantOK:   false,
+			wantLine: 3,
+		},
+		{
 			name: "refuse/func_init",
 			src: `package p
 func init() {}
@@ -538,6 +577,9 @@ func init() {}
 			for _, v := range violations {
 				if !v.pos.IsValid() || v.pos.Filename != "case.go" || v.pos.Line != tc.wantLine {
 					t.Errorf("violation %q has pos %v, want case.go:%d", v.desc, v.pos, tc.wantLine)
+				}
+				if tc.wantDescSubstr != "" && !strings.Contains(v.desc, tc.wantDescSubstr) {
+					t.Errorf("violation %q does not contain %q", v.desc, tc.wantDescSubstr)
 				}
 			}
 		})

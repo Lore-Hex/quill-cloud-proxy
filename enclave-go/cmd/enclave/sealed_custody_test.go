@@ -46,7 +46,7 @@ import (
 // auth.Registry and no control-plane client (trGateway == nil), without TLS
 // listener startup or live upstream providers. Absence of package-init work
 // and dead-code removal of the main.go call sites are checked by the source
-// tests below.
+// tests below and the built-binary symbol test.
 func TestSealedCustodyOffIsOff(t *testing.T) {
 	if sealedCustodyMode != "off" {
 		t.Fatalf("sealedCustodyMode = %q, want \"off\"", sealedCustodyMode)
@@ -829,10 +829,14 @@ func checkCustodyPackageFiles(fset *token.FileSet, files []*ast.File) []custodyI
 						continue
 					}
 					for i, val := range vs.Values {
-						if !isAllowedCustodyPackageVarInit(vs, i, val, scope) {
+						if !isAllowedCustodyStaticValue(val, scope) {
+							desc := "disallowed package-level var initializer"
+							if isBlankNilPtrInterfaceCheckShape(vs, i, val) {
+								desc = "disallowed package-level var initializer: move compile-time interface checks to a _test.go file"
+							}
 							violations = append(violations, custodyInitViolation{
 								pos:  fset.Position(val.Pos()),
-								desc: "disallowed package-level var initializer",
+								desc: desc,
 							})
 						}
 					}
@@ -843,36 +847,35 @@ func checkCustodyPackageFiles(fset *token.FileSet, files []*ast.File) []custodyI
 	return violations
 }
 
-func isAllowedCustodyPackageVarInit(vs *ast.ValueSpec, idx int, expr ast.Expr, scope custodyStaticScope) bool {
-	if len(vs.Names) == 1 && idx == 0 && vs.Names[0].Name == "_" && vs.Type != nil && isCompileTimeNilPtrCheck(expr, scope) {
-		return true
+// isBlankNilPtrInterfaceCheckShape reports whether a refused package-level var
+// initializer has the syntactic form `var _ I = (*T)(nil)`. It is used only to
+// produce a clearer message saying where interface checks belong; it never
+// allows any initializer.
+func isBlankNilPtrInterfaceCheckShape(vs *ast.ValueSpec, idx int, expr ast.Expr) bool {
+	if len(vs.Names) != 1 || idx != 0 || vs.Names[0].Name != "_" || vs.Type == nil {
+		return false
 	}
-	return isAllowedCustodyStaticValue(expr, scope)
-}
-
-func isCompileTimeNilPtrCheck(expr ast.Expr, scope custodyStaticScope) bool {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() {
 		return false
 	}
 	nilID, ok := call.Args[0].(*ast.Ident)
-	if !ok || nilID.Name != "nil" || scope.nonConsts["nil"] || scope.consts["nil"] {
+	if !ok || nilID.Name != "nil" {
 		return false
 	}
 	paren, ok := call.Fun.(*ast.ParenExpr)
 	if !ok {
 		return false
 	}
-	star, ok := paren.X.(*ast.StarExpr)
-	if !ok {
-		return false
-	}
-	switch star.X.(type) {
-	case *ast.Ident, *ast.SelectorExpr:
-		return true
-	default:
-		return false
-	}
+	_, ok = paren.X.(*ast.StarExpr)
+	return ok
 }
 
 func isAllowedCustodyStaticValue(expr ast.Expr, scope custodyStaticScope) bool {
