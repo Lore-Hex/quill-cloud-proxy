@@ -19,9 +19,36 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
-// grantPriceInResult finds the price of the test's grant, 4321, where it
-// stands as a number of its own: with no hex digit before or after it.
-var grantPriceInResult = regexp.MustCompile(`(^|[^0-9a-fA-F])4321([^0-9a-fA-F]|$)`)
+// generatedResultID matches the two ids in a result that are made of random
+// hex: the result's own id and the request id of its answer.
+var generatedResultID = regexp.MustCompile(`batch_req_[0-9a-f]{24}|rlog_[0-9a-f]{32}`)
+
+// resultLeaksGrantPrice reports whether the digits of the test grant's
+// price, 4321, are anywhere in a result but inside one of those two ids. An
+// id can hold them by chance; anywhere else they are the price.
+func resultLeaksGrantPrice(rawResult []byte) bool {
+	return bytes.Contains(generatedResultID.ReplaceAll(rawResult, []byte("#")), []byte("4321"))
+}
+
+func TestTheGrantPriceCheckSeesThePriceEverywhereButInsideAGeneratedID(t *testing.T) {
+	for raw, leaks := range map[string]bool{
+		`{"id":"batch_req_5de94321638a3380b9da3f53","response":{"request_id":"rlog_b66d06cbc6a589e0bb87b44321330de0"}}`: false,
+		`{"price":4321}`:            true,
+		`{"n":"4321"}`:              true,
+		`{"text":"costs 4321 USD"}`: true,
+		`{"text":"price4321"}`:      true,
+		`{"text":"4321credits"}`:    true,
+		// Not one of the two ids: too short, or under another name.
+		`{"request_id":"rlog_4321"}`:                   true,
+		`{"id":"batch_4321a5de941638a3380b9da3f5308"}`: true,
+		// What stands around an id does not join when the id is left out.
+		`{"t":"43rlog_b66d06cbc6a589e0bb87b4a321330de021"}`: false,
+	} {
+		if got := resultLeaksGrantPrice([]byte(raw)); got != leaks {
+			t.Errorf("%s: the price is found %v, want %v", raw, got, leaks)
+		}
+	}
+}
 
 type e2eMemoryStore struct {
 	mu            sync.Mutex
@@ -397,11 +424,10 @@ func TestAuctionWorkerT20EndToEndWithRealBatchEnclaveExecutor(t *testing.T) {
 				t.Fatalf("result[%d] leaked %q: %s", i, secret, string(rawResult))
 			}
 		}
-		// The grant's price would be in a result as a number. Its digits
-		// alone are also found in a request id that happens to hold them
-		// (the ids are random hex), so they count only where no hex digit
-		// stands beside them.
-		if grantPriceInResult.Match(rawResult) {
+		// The grant's price must be nowhere in a result. Its digits are
+		// looked for everywhere but inside the result's two ids of random
+		// hex, which can hold them by chance.
+		if resultLeaksGrantPrice(rawResult) {
 			t.Fatalf("result[%d] leaked the grant's price: %s", i, string(rawResult))
 		}
 	}
