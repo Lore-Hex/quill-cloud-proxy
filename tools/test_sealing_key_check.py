@@ -16,12 +16,11 @@ import math
 import os
 from pathlib import Path
 import random
-import signal
 import socket
 import ssl
 import stat
-import subprocess
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -3301,9 +3300,29 @@ class HTTPDeadlineTests(unittest.TestCase):
                     url, max_bytes=1024, timeout=1.0, resolver=slow_resolver
                 )
 
-    def test_resolver_helper_resolves_localhost_real_process(self) -> None:
+    def _track_resolver_threads(self) -> tuple[list[threading.Thread], Any]:
+        started: list[threading.Thread] = []
+        real_thread = threading.Thread
+
+        class _TrackedThread(real_thread):  # type: ignore[valid-type,misc]
+            def start(self) -> None:
+                started.append(self)
+                super().start()
+
+        def _cleanup() -> None:
+            for t in started:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "resolver thread did not finish")
+            self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+
+        self.addCleanup(_cleanup)
+        return started, _TrackedThread
+
+    def test_name_lookup_resolves_localhost_in_daemon_thread(self) -> None:
+        started, tracked_thread = self._track_resolver_threads()
         deadline = time.monotonic() + 5.0
-        addresses = skc._resolve_host_with_deadline("localhost", 443, deadline)
+        with patch.object(skc.threading, "Thread", tracked_thread):
+            addresses = skc._resolve_host_with_deadline("localhost", 443, deadline)
         self.assertTrue(addresses)
         self.assertLessEqual(len(addresses), skc.MAX_RESOLVED_ADDRESSES)
         for addr in addresses:
@@ -3312,256 +3331,251 @@ class HTTPDeadlineTests(unittest.TestCase):
             "127.0.0.1" in addresses or "::1" in addresses,
             f"expected loopback address for localhost, got {addresses!r}",
         )
+        self.assertEqual(len(started), 1)
+        self.assertTrue(started[0].daemon)
+        started[0].join(timeout=2.0)
+        self.assertFalse(started[0].is_alive())
+        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
 
-    def test_resolver_helper_stops_and_reaps_sleeping_process_at_deadline(
-        self,
-    ) -> None:
-        sleeping_code = (
-            "import json, sys, time\n"
-            "time.sleep(0.8)\n"
-            'sys.stdout.write(json.dumps(["127.0.0.1"]))\n'
-        )
-        captured: list[subprocess.Popen[bytes]] = []
-        real_popen = subprocess.Popen
+    def test_name_lookup_blocking_times_out_and_releases_count(self) -> None:
+        started, tracked_thread = self._track_resolver_threads()
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
 
-        def tracking_popen(*args: Any, **kwargs: Any) -> Any:
-            proc = real_popen(*args, **kwargs)
-            captured.append(proc)
-            return proc
+        def blocking_getaddrinfo(
+            host: str, port: int, family: int, socktype: int
+        ) -> list[Any]:
+            del host, family, socktype
+            entered.set()
+            release.wait(timeout=1.5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port))]
 
         start = time.monotonic()
-        with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", side_effect=blocking_getaddrinfo),
+        ):
             with self.assertRaises(TimeoutError):
-                skc._resolve_host_with_deadline(
-                    "example.test",
-                    443,
-                    start + 0.2,
-                    _helper_code=sleeping_code,
-                )
+                skc._resolve_host_with_deadline("example.test", 443, start + 0.15)
         elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 0.6)
-        self.assertEqual(len(captured), 1)
-        self.assertIsNotNone(captured[0].poll())
+        self.assertGreaterEqual(elapsed, 0.10)
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(len(started), 1)
+        self.assertTrue(started[0].daemon)
+        self.assertTrue(entered.wait(timeout=1.0))
+        self.assertTrue(started[0].is_alive())
+        self.assertEqual(skc._outstanding_name_lookup_count(), 1)
 
-    def test_resolver_helper_teardown_ends_and_reaps_with_ignored_sigterm_and_interruption(
+        release.set()
+        started[0].join(timeout=2.0)
+        self.assertFalse(started[0].is_alive())
+        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+
+    def test_name_lookup_busy_after_four_outstanding_and_recovers_after_release(
         self,
     ) -> None:
-        sleeping_code = (
-            "import time\n"
-            'print(" ", flush=True)\n'
-            "time.sleep(5)\n"
-        )
-        real_popen = subprocess.Popen
+        started, tracked_thread = self._track_resolver_threads()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        entered_lock = threading.Lock()
+        entered_count = [0]
 
-        def run_case(interrupt_kind: str | None) -> None:
-            captured: list[subprocess.Popen[bytes]] = []
-            wait_calls = [0]
+        def blocking_getaddrinfo(
+            host: str, port: int, family: int, socktype: int
+        ) -> list[Any]:
+            del host, family, socktype
+            with entered_lock:
+                entered_count[0] += 1
+            release.wait(timeout=5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.20", port))]
 
-            def tracking_popen(*args: Any, **kwargs: Any) -> Any:
-                proc = real_popen(*args, **kwargs)
-                captured.append(proc)
-                if interrupt_kind is not None:
-                    original_wait = proc.wait
-
-                    def interrupting_wait(timeout: float | None = None) -> int:
-                        wait_calls[0] += 1
-                        if wait_calls[0] == 1:
-                            if interrupt_kind == "sigint":
-                                if hasattr(signal, "SIGINT"):
-                                    signal.raise_signal(signal.SIGINT)
-                                else:
-                                    raise KeyboardInterrupt
-                            else:
-                                raise RuntimeError("simulated teardown error")
-                        return original_wait(timeout=timeout)
-
-                    proc.wait = interrupting_wait  # type: ignore[method-assign]
-                return proc
-
-            old_term = (
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                if hasattr(signal, "SIGTERM")
-                else None
-            )
-            try:
-                start = time.monotonic()
-                with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
-                    if interrupt_kind == "sigint":
-                        with self.assertRaises(KeyboardInterrupt):
-                            skc._resolve_host_with_deadline(
-                                "example.test",
-                                443,
-                                start + 0.15,
-                                _helper_code=sleeping_code,
-                            )
-                    elif interrupt_kind == "runtime":
-                        with self.assertRaisesRegex(
-                            RuntimeError, "simulated teardown error"
-                        ):
-                            skc._resolve_host_with_deadline(
-                                "example.test",
-                                443,
-                                start + 0.15,
-                                _helper_code=sleeping_code,
-                            )
-                    else:
-                        with self.assertRaises(TimeoutError):
-                            skc._resolve_host_with_deadline(
-                                "example.test",
-                                443,
-                                start + 0.15,
-                                _helper_code=sleeping_code,
-                            )
-                elapsed = time.monotonic() - start
-                self.assertEqual(len(captured), 1)
-                proc = captured[0]
-                assert proc.stdout is not None
-                self.assertTrue(proc.stdout.closed)
-                # Inspect returncode directly before any test poll/wait.
-                self.assertIsNotNone(proc.returncode)
-                if os.name == "posix":
-                    self.assertEqual(proc.returncode, -9)
-                self.assertLess(elapsed, 0.8)
-            finally:
-                for proc in captured:
-                    if proc.returncode is None:
-                        if os.name == "posix":
-                            try:
-                                proc.send_signal(9)
-                            except OSError:
-                                pass
-                        else:
-                            try:
-                                proc.terminate()
-                            except OSError:
-                                pass
-                        real_popen.wait(proc, timeout=2.0)
-                if old_term is not None and hasattr(signal, "SIGTERM"):
-                    signal.signal(signal.SIGTERM, old_term)
-
-        for kind in (None, "sigint", "runtime"):
-            with self.subTest(interrupt_kind=kind):
-                run_case(kind)
-
-    def test_resolver_helper_pipe_close_error_still_ends_and_reaps_process(
-        self,
-    ) -> None:
-        sleeping_code = (
-            "import time\n"
-            'print(" ", flush=True)\n'
-            "time.sleep(5)\n"
-        )
-        captured: list[subprocess.Popen[bytes]] = []
-        close_called = [False]
-        real_popen = subprocess.Popen
-
-        class RaisingClosePipe:
-            def __init__(self, real_pipe: Any) -> None:
-                self._real = real_pipe
-
-            def fileno(self) -> int:
-                return self._real.fileno()
-
-            def close(self) -> None:
-                close_called[0] = True
-                self._real.close()
-                raise OSError("simulated pipe close error")
-
-            def __getattr__(self, name: str) -> Any:
-                return getattr(self._real, name)
-
-        def tracking_popen(*args: Any, **kwargs: Any) -> Any:
-            proc = real_popen(*args, **kwargs)
-            proc.stdout = RaisingClosePipe(proc.stdout)  # type: ignore[assignment]
-            captured.append(proc)
-            return proc
-
-        try:
-            start = time.monotonic()
-            with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
-                with self.assertRaisesRegex(OSError, "simulated pipe close error"):
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", side_effect=blocking_getaddrinfo),
+        ):
+            for idx in range(skc.MAX_OUTSTANDING_NAME_LOOKUPS):
+                with self.assertRaises(TimeoutError):
                     skc._resolve_host_with_deadline(
-                        "example.test",
-                        443,
-                        start + 0.15,
-                        _helper_code=sleeping_code,
+                        f"slow-{idx}.test", 443, time.monotonic() + 0.05
                     )
-            self.assertTrue(close_called[0])
-            self.assertEqual(len(captured), 1)
-            proc = captured[0]
-            # Inspect returncode directly before any test poll/wait.
-            self.assertIsNotNone(proc.returncode)
-            if os.name == "posix":
-                self.assertEqual(proc.returncode, -9)
-        finally:
-            for proc in captured:
-                if proc.returncode is None:
-                    if os.name == "posix":
-                        try:
-                            proc.send_signal(9)
-                        except OSError:
-                            pass
-                    else:
-                        try:
-                            proc.terminate()
-                        except OSError:
-                            pass
-                    proc.wait(timeout=2.0)
-
-    def test_resolver_helper_bounds_output_validates_ips_and_caps_count(self) -> None:
-        # Output exceeding 64 KiB is refused and the helper process is reaped.
-        big_code = (
-            "import sys\n"
-            'sys.stdout.write("[" + ",".join(\'"127.0.0.1"\' for _ in range(7000)) + "]")\n'
-        )
-        captured: list[subprocess.Popen[bytes]] = []
-        real_popen = subprocess.Popen
-
-        def tracking_popen(*args: Any, **kwargs: Any) -> Any:
-            proc = real_popen(*args, **kwargs)
-            captured.append(proc)
-            return proc
-
-        with patch.object(skc.subprocess, "Popen", side_effect=tracking_popen):
-            with self.assertRaises(OSError):
-                skc._resolve_host_with_deadline(
-                    "example.test",
-                    443,
-                    time.monotonic() + 5.0,
-                    _helper_code=big_code,
-                )
-        self.assertEqual(len(captured), 1)
-        self.assertIsNotNone(captured[0].poll())
-
-        # Non-IP entry in JSON output is refused.
-        bad_ip_code = (
-            "import json, sys\n"
-            'sys.stdout.write(json.dumps(["127.0.0.1", "not-an-ip"]))\n'
-        )
-        with self.assertRaises(OSError):
-            skc._resolve_host_with_deadline(
-                "example.test",
-                443,
-                time.monotonic() + 5.0,
-                _helper_code=bad_ip_code,
+            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS)
+            self.assertEqual(
+                skc._outstanding_name_lookup_count(), skc.MAX_OUTSTANDING_NAME_LOOKUPS
             )
 
-        # More than 16 valid IP entries are capped at 16.
-        many_ips_code = (
-            "import json, sys\n"
-            'sys.stdout.write(json.dumps([f"203.0.113.{i}" for i in range(1, 21)]))\n'
-        )
-        got = skc._resolve_host_with_deadline(
-            "example.test",
-            443,
-            time.monotonic() + 5.0,
-            _helper_code=many_ips_code,
-        )
+            # Fifth lookup is refused at once with name_lookup_busy and starts no thread.
+            with self.assertRaises(skc.CheckError) as ctx:
+                skc._resolve_host_with_deadline(
+                    "fifth.test", 443, time.monotonic() + 1.0
+                )
+            self.assertEqual(ctx.exception.reason, "name_lookup_busy")
+            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS)
+
+            # GoogleKeys propagates name_lookup_busy without turning it into key_fetch_failed.
+            keys = skc.GoogleKeys(timeout=1.0)
+            with self.assertRaises(skc.CheckError) as gk_ctx:
+                keys.get_key("kid-primary", now=NOW)
+            self.assertEqual(gk_ctx.exception.reason, "name_lookup_busy")
+            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS)
+
+            release.set()
+            for t in started:
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+
+            got = skc._resolve_host_with_deadline(
+                "recovered.test", 443, time.monotonic() + 2.0
+            )
+            self.assertEqual(got, ["203.0.113.20"])
+            self.assertEqual(len(started), skc.MAX_OUTSTANDING_NAME_LOOKUPS + 1)
+            started[-1].join(timeout=2.0)
+            self.assertFalse(started[-1].is_alive())
+            self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+
+    def test_name_lookup_keyboard_interrupt_propagates_and_thread_ends_on_release(
+        self,
+    ) -> None:
+        started, tracked_thread = self._track_resolver_threads()
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocking_getaddrinfo(
+            host: str, port: int, family: int, socktype: int
+        ) -> list[Any]:
+            del host, family, socktype
+            entered.set()
+            release.wait(timeout=5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.30", port))]
+
+        real_state_cls = skc._NameLookupState
+
+        class _InterruptingEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                del timeout
+                entered.wait(timeout=1.0)
+                raise KeyboardInterrupt("simulated interrupt during wait")
+
+        class _InterruptingState(real_state_cls):  # type: ignore[valid-type,misc]
+            def __init__(self) -> None:
+                super().__init__()
+                self.done = _InterruptingEvent()
+
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc, "_NameLookupState", _InterruptingState),
+            patch.object(skc.socket, "getaddrinfo", side_effect=blocking_getaddrinfo),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                skc._resolve_host_with_deadline(
+                    "interrupt.test", 443, time.monotonic() + 2.0
+                )
+
+        self.assertEqual(len(started), 1)
+        self.assertTrue(started[0].daemon)
+        self.assertTrue(entered.is_set())
+        self.assertTrue(started[0].is_alive())
+        self.assertEqual(skc._outstanding_name_lookup_count(), 1)
+
+        release.set()
+        started[0].join(timeout=2.0)
+        self.assertFalse(started[0].is_alive())
+        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+
+    def test_name_lookup_gaierror_and_result_validation(self) -> None:
+        started, tracked_thread = self._track_resolver_threads()
+
+        # 1. socket.gaierror becomes OSError directly and key_fetch_failed via GoogleKeys.
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(
+                skc.socket,
+                "getaddrinfo",
+                side_effect=socket.gaierror(socket.EAI_NONAME, "name not known"),
+            ),
+        ):
+            with self.assertRaises(socket.gaierror):
+                skc._resolve_host_with_deadline(
+                    "missing.test", 443, time.monotonic() + 2.0
+                )
+            keys = skc.GoogleKeys(timeout=2.0)
+            with self.assertRaises(skc.CheckError) as ctx:
+                keys.get_key("kid-primary", now=NOW)
+            self.assertEqual(ctx.exception.reason, "key_fetch_failed")
+
+        # 2. More than 16 valid IP entries are capped at 16.
+        many_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"203.0.113.{i}", 443))
+            for i in range(1, 21)
+        ]
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", return_value=many_infos),
+        ):
+            got = skc._resolve_host_with_deadline(
+                "many.test", 443, time.monotonic() + 2.0
+            )
         self.assertEqual(len(got), skc.MAX_RESOLVED_ADDRESSES)
         self.assertEqual(got[0], "203.0.113.1")
         self.assertEqual(got[-1], "203.0.113.16")
 
-    def test_pinned_fetch_does_not_run_resolver_helper(self) -> None:
+        # 3. Non-IP entry is refused with OSError.
+        bad_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-ip", 443)),
+        ]
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", return_value=bad_infos),
+        ):
+            with self.assertRaises(OSError):
+                skc._resolve_host_with_deadline(
+                    "bad-ip.test", 443, time.monotonic() + 2.0
+                )
+
+        # 4. Empty result is refused with OSError.
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(skc.socket, "getaddrinfo", return_value=[]),
+        ):
+            with self.assertRaises(OSError):
+                skc._resolve_host_with_deadline(
+                    "empty.test", 443, time.monotonic() + 2.0
+                )
+
+        for t in started:
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+
+    def test_name_lookup_ip_literal_starts_no_thread(self) -> None:
+        started, tracked_thread = self._track_resolver_threads()
+        with (
+            patch.object(skc.threading, "Thread", tracked_thread),
+            patch.object(
+                skc.socket,
+                "getaddrinfo",
+                side_effect=AssertionError("getaddrinfo must not run for IP literal"),
+            ),
+        ):
+            self.assertEqual(
+                skc._resolve_host_with_deadline(
+                    "203.0.113.7", 443, time.monotonic() + 2.0
+                ),
+                ["203.0.113.7"],
+            )
+            self.assertEqual(
+                skc._resolve_host_with_deadline(
+                    "2001:0db8::1", 443, time.monotonic() + 2.0
+                ),
+                ["2001:db8::1"],
+            )
+        self.assertEqual(started, [])
+        self.assertEqual(skc._outstanding_name_lookup_count(), 0)
+
+    def test_pinned_fetch_does_not_run_name_lookup(self) -> None:
         clock_box = [0.0]
         events: list[tuple[str, Any]] = []
 
@@ -3594,7 +3608,7 @@ class HTTPDeadlineTests(unittest.TestCase):
             patch.object(
                 skc,
                 "_resolve_host_with_deadline",
-                side_effect=AssertionError("helper must not run for numeric IP"),
+                side_effect=AssertionError("name lookup must not run for numeric IP"),
             ),
             patch.object(skc.time, "monotonic", side_effect=lambda: clock_box[0]),
             patch.object(
@@ -3657,7 +3671,7 @@ class HTTPDeadlineTests(unittest.TestCase):
             patch.object(
                 skc,
                 "_resolve_host_with_deadline",
-                side_effect=AssertionError("custom resolver should replace helper"),
+                side_effect=AssertionError("custom resolver should replace default lookup"),
             ),
             patch.object(skc.time, "monotonic", side_effect=lambda: clock_ok[0]),
             patch.object(skc.socket, "socket", return_value=raw_ok),

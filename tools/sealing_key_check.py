@@ -27,7 +27,6 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
 import shutil
 import socket
 import ssl
@@ -35,6 +34,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Protocol
 import urllib.parse
@@ -72,8 +72,8 @@ MAX_JWKS_BYTES = 256 * 1024
 JWKS_CACHE_TTL_SECONDS = 3600
 JWKS_UNKNOWN_KID_REFETCH_INTERVAL_SECONDS = 60
 HTTP_TIMEOUT_SECONDS = 10
-MAX_RESOLVER_OUTPUT_BYTES = 64 * 1024
 MAX_RESOLVED_ADDRESSES = 16
+MAX_OUTSTANDING_NAME_LOOKUPS = 4
 
 MAX_SAFE_INT = 1 << 53
 
@@ -738,28 +738,15 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
-_RESOLVER_HELPER_CODE = (
-    "import json, socket, sys\n"
-    "host, port = sys.argv[1], int(sys.argv[2])\n"
-    "infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)\n"
-    "seen = []\n"
-    "for af, _st, _pr, _cn, sa in infos:\n"
-    "    if af in (socket.AF_INET, socket.AF_INET6):\n"
-    "        ip = sa[0]\n"
-    "        if ip not in seen:\n"
-    "            seen.append(ip)\n"
-    "            if len(seen) >= 16:\n"
-    "                break\n"
-    "sys.stdout.write(json.dumps(seen))\n"
-)
+def _parse_ip_literal(host: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return None
 
 
 def _is_ip_literal(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
+    return _parse_ip_literal(host) is not None
 
 
 def _validate_resolved_ips(raw_ips: Any, *, host: str) -> list[str]:
@@ -784,147 +771,153 @@ def _validate_resolved_ips(raw_ips: Any, *, host: str) -> list[str]:
     return addresses
 
 
-_RESOLVER_REAP_ATTEMPTS = 5
-_RESOLVER_REAP_WAIT_SECONDS = 0.5
-
-
-def _end_helper_process(proc: subprocess.Popen[bytes]) -> None:
-    if os.name == "posix":
-        try:
-            proc.send_signal(9)
-        except OSError:
-            pass
-    else:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-
-
-def _stop_and_reap_process(proc: subprocess.Popen[bytes]) -> None:
-    pending: BaseException | None = None
-    for _ in range(_RESOLVER_REAP_ATTEMPTS):
-        try:
-            if proc.poll() is not None:
-                break
-            _end_helper_process(proc)
-            proc.wait(timeout=_RESOLVER_REAP_WAIT_SECONDS)
-            break
-        except subprocess.TimeoutExpired:
+def _extract_ips_from_addrinfo(infos: Any) -> list[Any]:
+    if not isinstance(infos, (list, tuple)):
+        raise OSError("DNS resolver output must be a list of IP addresses")
+    raw_ips: list[Any] = []
+    for entry in infos:
+        if not isinstance(entry, tuple) or len(entry) < 5:
+            raise OSError("DNS resolver returned a malformed address entry")
+        af, _st, _pr, _cn, sa = entry[:5]
+        if af not in (socket.AF_INET, socket.AF_INET6):
             continue
-        except BaseException as exc:
-            if pending is None:
-                pending = exc
-    if pending is not None:
-        raise pending
+        if not isinstance(sa, tuple) or not sa:
+            raise OSError("DNS resolver returned a malformed socket address")
+        raw_ips.append(sa[0])
+    return raw_ips
+
+
+_NAME_LOOKUP_LOCK = threading.Lock()
+_outstanding_name_lookups = 0
+
+
+class _NameLookupState:
+    """Shared handoff object between one lookup daemon thread and its caller."""
+
+    __slots__ = ("done", "infos", "error", "slot_released")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.infos: Any = None
+        self.error: BaseException | None = None
+        self.slot_released = False
+
+
+def _outstanding_name_lookup_count() -> int:
+    with _NAME_LOOKUP_LOCK:
+        return _outstanding_name_lookups
+
+
+def _release_name_lookup_slot(state: _NameLookupState) -> None:
+    global _outstanding_name_lookups
+    with _NAME_LOOKUP_LOCK:
+        if not state.slot_released:
+            state.slot_released = True
+            _outstanding_name_lookups -= 1
+
+
+def _run_name_lookup(host: str, port: int, state: _NameLookupState) -> None:
+    try:
+        state.infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except BaseException as exc:
+        state.error = exc
+    finally:
+        _release_name_lookup_slot(state)
+        state.done.set()
 
 
 def _resolve_host_with_deadline(
     host: str,
     port: int,
     deadline: float,
-    *,
-    _helper_code: str = _RESOLVER_HELPER_CODE,
 ) -> list[str]:
-    """Resolve host:port in an isolated helper subprocess bounded by deadline.
+    """Resolve host:port in a daemon thread with a bounded wait for the caller.
 
-    Runs ``sys.executable -I`` on fixed lines of code with host and port passed
-    as argv arguments (never interpolated into code). Accepts at most 64 KiB of
-    JSON output, reading up to one extra byte (64 KiB + 1) to notice too much
-    output, and accepts only strings that parse as IP addresses (at most 16).
-    The deadline bounds helper waits and pipe reads and refuses completion past
-    the deadline at those points; final JSON validation, helper teardown, and
-    the last instants before returning are not covered (callers check the
-    deadline again after resolution returns). On teardown the helper is ended
-    at once (signal 9 on POSIX, ``terminate()`` elsewhere) and reaped with
-    bounded retries if teardown is interrupted.
+    An IP address literal is returned directly without starting a thread.
+    Otherwise one daemon thread calls
+    ``socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)`` and the caller
+    waits on an event for at most the remaining time until ``deadline``.
+
+    The lookup is bounded for the caller by ``deadline``, raising
+    ``TimeoutError`` if it does not finish in time (or if completion is
+    observed past the deadline). A lookup that was given up may still be
+    running in the background for as long as the system's resolver takes, and
+    its result is dropped when it returns. At most four such lookups exist at
+    a time; while four are outstanding, a new lookup is refused at once with
+    ``CheckError("name_lookup_busy")`` without starting a thread. The worker
+    is a daemon thread and so never keeps the process from ending.
+
+    Results are validated so every entry parses as an IP address, empty
+    results are refused, and at most 16 unique canonical addresses are
+    returned.
     """
+    global _outstanding_name_lookups
     if not isinstance(host, str) or not host:
         raise OSError("host must be a non-empty string")
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise OSError("port must be an integer between 1 and 65535")
-    if deadline - time.monotonic() <= 0:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         raise TimeoutError("DNS resolution timed out")
 
-    cmd = [sys.executable, "-I", "-c", _helper_code, host, str(port)]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(fd, False)
-        with selectors.DefaultSelector() as sel:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("DNS resolution timed out")
-                events = sel.select(timeout=remaining)
-                if not events:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("DNS resolution timed out")
-                    continue
-                to_read = min(8192, MAX_RESOLVER_OUTPUT_BYTES + 1 - total)
-                try:
-                    chunk = os.read(fd, to_read)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("DNS resolution timed out")
-                    break
-                total += len(chunk)
-                if total > MAX_RESOLVER_OUTPUT_BYTES:
-                    raise OSError("DNS resolver output exceeded 64 KiB limit")
-                chunks.append(chunk)
-                if time.monotonic() > deadline:
-                    raise TimeoutError("DNS resolution timed out")
+    literal = _parse_ip_literal(host)
+    if literal is not None:
+        return [literal]
 
-        returncode = proc.poll()
-        if returncode is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("DNS resolution timed out")
-            try:
-                returncode = proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired as exc:
-                raise TimeoutError("DNS resolution timed out") from exc
-        if time.monotonic() > deadline:
-            raise TimeoutError("DNS resolution timed out")
-        if returncode != 0:
-            raise OSError(f"DNS resolution failed for {host!r}")
+    state = _NameLookupState()
+    with _NAME_LOOKUP_LOCK:
+        if _outstanding_name_lookups >= MAX_OUTSTANDING_NAME_LOOKUPS:
+            raise CheckError(
+                "name_lookup_busy",
+                "too many name lookups are still running in the background",
+            )
+        thread = threading.Thread(
+            target=_run_name_lookup,
+            args=(host, port, state),
+            name="sealing-key-dns",
+            daemon=True,
+        )
+        _outstanding_name_lookups += 1
+    started = False
+    try:
+        thread.start()
+        started = True
     finally:
-        try:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        finally:
-            _stop_and_reap_process(proc)
+        if not started and thread.ident is None and not thread.is_alive():
+            _release_name_lookup_slot(state)
 
-    raw_output = b"".join(chunks)
-    try:
-        text = raw_output.decode("utf-8")
-        parsed = json.loads(text, parse_constant=_reject_json_constant)
-    except (UnicodeDecodeError, ValueError, CheckError) as exc:
-        raise OSError("DNS resolver returned invalid JSON") from exc
-    return _validate_resolved_ips(parsed, host=host)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("DNS resolution timed out")
+    if not state.done.wait(timeout=remaining):
+        raise TimeoutError("DNS resolution timed out")
+    if time.monotonic() > deadline:
+        raise TimeoutError("DNS resolution timed out")
+
+    if state.error is not None:
+        if isinstance(state.error, OSError):
+            raise state.error
+        if isinstance(state.error, Exception):
+            raise OSError(f"DNS resolution failed for {host!r}") from state.error
+        raise state.error
+
+    raw_ips = _extract_ips_from_addrinfo(state.infos)
+    return _validate_resolved_ips(raw_ips, host=host)
 
 
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection enforcing one monotonic deadline across a request.
 
-    Bounds every wait and refuses a hostname lookup (in a helper subprocess for
-    non-IP hosts; IP literals use AI_NUMERICHOST directly and run no helper),
+    Bounds every wait and refuses a hostname lookup (in a daemon thread for
+    non-IP hosts; IP literals use AI_NUMERICHOST directly and start no thread),
     TCP connect, TLS handshake, request send, or response read that completes
-    after the deadline, raising TimeoutError at those checked points. Building
-    results, closing the connection, helper teardown, and scheduling pauses in
-    the last instants before returning are not covered.
+    after the deadline, raising TimeoutError at those checked points. A name
+    lookup that was given up may still run in the background for as long as the
+    system's resolver takes, at most four such lookups exist at a time (further
+    lookups are refused with ``CheckError("name_lookup_busy")``), and because
+    each worker is a daemon thread it never keeps the process from ending.
+    Building results, closing the connection, and scheduling pauses in the last
+    instants before returning are not covered.
     """
 
     def __init__(
@@ -1063,14 +1056,17 @@ def _https_get_no_redirects(
 ) -> FetchResponse:
     """HTTPS GET to a googleapis.com URL without following redirects.
 
-    Uses one monotonic deadline to bound every wait and refuse a helper-process
+    Uses one monotonic deadline to bound every wait and refuse a daemon-thread
     name lookup (when host is a name), TCP connect, TLS handshake, request
     send, response head (including non-200 and 3xx statuses), or bounded body
     read (including EOF) that completes after the deadline, raising
-    TimeoutError at those checked points. Building the return value, closing
-    the response and connection, helper teardown, and the last instants before
-    returning are not covered, and CPU work or OS scheduling pauses cannot be
-    pre-empted mid-call.
+    TimeoutError at those checked points. A lookup that was given up may still
+    run in the background for as long as the system's resolver takes, at most
+    four such lookups exist at a time (further lookups raise
+    ``CheckError("name_lookup_busy")``), and the daemon thread never keeps the
+    process from ending. Building the return value, closing the response and
+    connection, and the last instants before returning are not covered, and
+    CPU work or OS scheduling pauses cannot be pre-empted mid-call.
     """
     host, port, path = _validate_googleapis_url(url)
     effective_deadline = (
@@ -1131,13 +1127,17 @@ class GoogleKeys:
     - redirects refused
     - bounded response sizes and, on the built-in HTTPS transport, one shared
       monotonic deadline across both fetches that bounds every wait and refuses
-      a helper-process name lookup, TCP connect, TLS handshake, request send,
+      a daemon-thread name lookup, TCP connect, TLS handshake, request send,
       response head, or body read (including EOF) that completes after it, at
       those checked points; a time-out of this transport becomes CheckError
-      with reason ``key_fetch_failed``. Building the return value, closing the
-      connection, post-read JSON/JWKS parsing, helper teardown, and the last
-      instants before returning are not covered, and a ``fetcher`` passed in by
-      the caller is outside this deadline.
+      with reason ``key_fetch_failed``. A name lookup that was given up may
+      still run in the background for as long as the system's resolver takes,
+      at most four such lookups exist at a time (further lookups raise
+      CheckError with reason ``name_lookup_busy``), and the daemon thread
+      never keeps the process from ending. Building the return value, closing
+      the connection, post-read JSON/JWKS parsing, and the last instants before
+      returning are not covered, and a ``fetcher`` passed in by the caller is
+      outside this deadline.
     - 1-hour cache lifetime (measured on the monotonic clock)
     - at most one discovery attempt per minute, including after failed attempts
     - RSA keys under 2048 bits refused
@@ -2042,7 +2042,7 @@ def fetch_sealing_key(
 ) -> FetchResponse:
     """GET /sealing-key from ip:443 with TLS SNI and HTTP Host set to host.
 
-    Connects directly to the validated numeric IP (no DNS helper runs) and uses
+    Connects directly to the validated numeric IP (no DNS lookup thread runs) and uses
     one monotonic deadline to bound every wait and refuse a TCP connect, TLS
     handshake, request send, response head (including non-200 and 3xx
     statuses), or bounded body read (including EOF) that completes after the
