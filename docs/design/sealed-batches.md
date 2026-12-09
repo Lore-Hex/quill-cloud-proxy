@@ -350,14 +350,20 @@ Once the child exists, its group is ended exactly once on every way out
 (the command's own exit with any status, the time limit, a signal): TERM,
 then a forced stop with signal 9 after 2 seconds, then up to 2 seconds for
 the group to disappear, so at most 4 seconds of ending time per call. While
-such a call lasts, TERM, INT and HUP are only noted, never raised from the
-handler, so there is no moment, the starting of the child included, at
-which a signal takes control away before the group has been ended; the
-wait looks at the note every 50 milliseconds, and the call then reports the
-signal. These limits end commands
+such a call lasts, TERM, INT and HUP are held: the system keeps them
+pending instead of delivering them, so there is no moment, the starting of
+the child included, at which a signal takes control away before the group
+has been ended. The wait looks for a held signal every 50 milliseconds, and
+one that has come ends it. When the group has been ended the signals are
+released, and one that came takes effect then as at any other moment: by
+default TERM and HUP end the tool and INT interrupts it. The tool installs
+no handler of its own and takes no signal away from itself, the command is
+started without the hold, and a signal the tool ignores stays ignored. This
+is said of a program with one thread, which the tool is. These limits end
+commands
 that stay in their process group while the supervising process lives; a
 program that leaves its group, or a supervisor that is itself ended from
-outside, is not covered. The tools involved (`git`, `curl`, `openssl`,
+outside by a signal that cannot be held, is not covered. The tools involved (`git`, `curl`, `openssl`,
 `cosign`, `gh`, `aws`) are trusted programs and the limits exist to bound a
 hang, not to hold untrusted code. Of the candidates that count, the worker
 writes the one with the greater `issued_at` (the branch's on a tie) into
@@ -384,13 +390,16 @@ within 80 seconds, and ignores its exit status.
      `continue-on-error: true` and `timeout-minutes: 2`. For callers outside
      this workflow, `stage` also removes, as far as it can, what is at the
      three paths before running the worker. After the worker exits, the
-     caller creates the private directory `trust-page/gcp/.custody-stage`
-     with `mkdir`, which fails if anything is at that name (then nothing is
-     staged), copies the worker's two files into it, hashes those copies
-     against the marker, renames them to the two destinations, and removes
-     the directory; on any mismatch it removes the directory and leaves both
-     destination paths absent. It writes into nothing, and changes the mode
-     of nothing, that it did not create in this run.
+     caller goes on only if both destinations are free, with nothing at
+     either name, not even a dangling link (if the removal left something
+     there, nothing is staged). It creates the private directory
+     `trust-page/gcp/.custody-stage` with `mkdir`, which fails if anything
+     is at that name (then nothing is staged), copies the worker's two files
+     into it, hashes each of those copies against the marker, renames them
+     to the two destinations, and removes the directory; on any mismatch it
+     removes the directory and leaves both destination paths absent. It
+     writes into nothing, and changes the mode of nothing, that it did not
+     create in this run.
   3. A mandatory plain-shell step (calling only `rm` and `test`) that removes
      the private directory, requires it to be gone, and, unless both
      destination paths are regular files (not links), removes both and

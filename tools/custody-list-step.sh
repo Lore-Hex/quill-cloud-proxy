@@ -17,7 +17,9 @@
 #                                destinations and at the private staging
 #                                directory SITE_DIR/gcp/.custody-stage, run
 #                                stage-work in a directory outside the site
-#                                under timeout -k 5 75, create the private
+#                                under timeout -k 5 75, and stage nothing
+#                                if anything is still at one of the two
+#                                destinations. Otherwise create the private
 #                                staging directory with mkdir (which fails if
 #                                anything is there), copy the worker's two
 #                                files into it, hash those copies against the
@@ -532,16 +534,18 @@ stage_work() {
   "${TOOL[@]}" write-stage-marker --winner "${winner}" --issued-at "${win_issued}" "${out_dir}" >/dev/null
 }
 
-# Caller install step. The worker's two files are copied into a private
-# directory that this run creates inside SITE_DIR/gcp/ (so that the renames
-# below stay on one filesystem), those copies are hashed against the marker,
-# and only then are they renamed to the two destinations. The directory is
-# made with plain mkdir, which fails if anything is already at its name: this
-# step never writes into, and never changes the mode of, something it did not
-# create.
+# Caller install step. It goes on only if both destinations are free (nothing
+# at either name, not even a dangling link). The worker's two files are copied
+# into a private directory that this run creates inside SITE_DIR/gcp/ (so that
+# the renames below stay on one filesystem), those copies are hashed against
+# the marker, and only then are they renamed to the two destinations. The
+# directory is made with plain mkdir, which fails if anything is already at
+# its name: this step never writes into, and never changes the mode of,
+# something it did not create.
 install_staged_pair() {
   local out_dir="${1:-}" site_dir="${2:-}"
   local marker_info winner win_issued win_sha reason="" private_dir private_list private_bundle
+  local dst_list dst_bundle
 
   if [ -f "${out_dir}/stage-reason.txt" ] && [ ! -L "${out_dir}/stage-reason.txt" ]; then
     reason="$(head -n 1 "${out_dir}/stage-reason.txt" 2>/dev/null || true)"
@@ -557,13 +561,26 @@ install_staged_pair() {
     return 0
   fi
 
-  STAGE_DST_LIST="${site_dir}/gcp/${LIST_NAME}"
-  STAGE_DST_BUNDLE="${site_dir}/gcp/${BUNDLE_NAME}"
+  dst_list="${site_dir}/gcp/${LIST_NAME}"
+  dst_bundle="${site_dir}/gcp/${BUNDLE_NAME}"
 
   if ! mkdir -p "${site_dir}/gcp" 2>/dev/null; then
     note "stage: nothing staged (could not create destination directory)"
     return 0
   fi
+  # Both destinations have to be free: nothing at either name, not even a
+  # dangling link. The removal at the start of stage is best effort, and a
+  # rename onto a directory that survived it would put the file inside that
+  # directory instead of in its place.
+  if [ -e "${dst_list}" ] || [ -L "${dst_list}" ] ||
+     [ -e "${dst_bundle}" ] || [ -L "${dst_bundle}" ]; then
+    note "stage: nothing staged (a custody path is occupied and could not be cleared)"
+    return 0
+  fi
+  # From here on whatever is at the two destinations is this run's, and
+  # leave() removes one that is there without the other.
+  STAGE_DST_LIST="${dst_list}"
+  STAGE_DST_BUNDLE="${dst_bundle}"
   private_dir="${site_dir}/gcp/${STAGE_PRIVATE_NAME}"
   if ! mkdir "${private_dir}" 2>/dev/null; then
     note "stage: nothing staged (private staging directory could not be created)"

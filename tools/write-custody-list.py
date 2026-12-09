@@ -950,7 +950,7 @@ def check_stage_marker(
     return marker
 
 
-_HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+_HELD_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 _POLL_SECONDS = 0.05
 
 
@@ -1034,6 +1034,90 @@ def _copy_file_snapshot(path: Path, dst: Any) -> None:
     dst.flush()
 
 
+def _signals_to_hold() -> frozenset[int]:
+    """TERM, INT and HUP, less any that this program ignores.
+
+    A signal is held with the calling thread's signal mask. That holds it back
+    only in a program with one thread, which this tool is: where another
+    thread exists the system may hand the signal to that thread. So outside
+    the main thread nothing is held. A signal the program ignores is left as
+    it is and stays ignored.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return frozenset()
+    return frozenset(int(sig) for sig in _HELD_SIGNALS if signal.getsignal(sig) is not signal.SIG_IGN)
+
+
+def _held_signal_that_came(held: frozenset[int]) -> int | None:
+    """The first of TERM, INT and HUP that is held and has come, if any."""
+    if not held:
+        return None
+    pending = {int(sig) for sig in signal.sigpending()}
+    for sig in _HELD_SIGNALS:
+        if int(sig) in held and int(sig) in pending:
+            return int(sig)
+    return None
+
+
+def _start_wait_end(
+    command: list[str],
+    *,
+    stdout: Any,
+    stderr: Any,
+    limit: float,
+    too_big: Callable[[], bool] | None,
+    held: frozenset[int],
+    child_mask: Iterable[int],
+) -> tuple[str, int] | None:
+    """Start `command` in its own process group, wait for it and end the group once.
+
+    Returns the outcome, or None when a held signal ended the wait. Once the
+    child exists, its group is ended exactly once on every way out of this
+    function, an error included.
+    """
+    release = None
+    if held:
+
+        def release() -> None:
+            # Runs in the child before the command is executed, so that the
+            # command does not start with the hold.
+            signal.pthread_sigmask(signal.SIG_SETMASK, child_mask)
+
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+            preexec_fn=release,
+        )
+    except subprocess.SubprocessError as exc:
+        # The child could not release its signals: no command was executed.
+        raise OSError("the command's signal mask could not be set") from exc
+    outcome: tuple[str, int] | None = None
+    try:
+        deadline = time.monotonic() + limit
+        while _held_signal_that_came(held) is None:
+            if too_big is not None and too_big():
+                outcome = ("oversized", 0)
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                outcome = ("limit", 0)
+                break
+            try:
+                outcome = ("exit", proc.wait(timeout=min(_POLL_SECONDS, remaining)))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        _stop_process_group(proc, proc.pid)
+    if outcome is not None and outcome[0] == "exit" and too_big is not None and too_big():
+        # Look once more now that nothing of the group can write any longer.
+        outcome = ("oversized", 0)
+    return outcome
+
+
 def _supervise(
     command: list[str],
     *,
@@ -1048,76 +1132,70 @@ def _supervise(
     the one place that ends its process group. It returns what happened:
     `("exit", return code)`; `("limit", 0)` when `limit` seconds passed;
     `("oversized", 0)` when `too_big()` said so; or `("signal", number)` when
-    TERM, INT or HUP arrived at any time during the call. A signal wins over
-    the other outcomes. `OSError` is raised when the command cannot be started
-    and no such signal arrived.
+    TERM, INT or HUP came during the call. `OSError` is raised when the
+    command cannot be started.
 
-    While the call lasts, TERM, INT and HUP are only noted. Nothing is raised
-    from a signal handler, so there is no moment (while the child is being
-    started, while it is waited for, or while its group is being ended) at
-    which a signal takes control away before the group has been ended. The
-    wait looks at the note every 50 milliseconds. On every way out of this
-    function after a child exists, its group is ended exactly once (TERM, then
-    signal 9 after `STOP_GRACE_SECONDS`, then up to `STOP_SETTLE_SECONDS` for
-    it to disappear), and the handlers that were installed before are put
-    back.
+    TERM, INT and HUP are held for the length of the call: the system keeps
+    such a signal pending instead of delivering it. So no handler runs and
+    nothing is raised by one of them while the child is being started, while
+    it is waited for, or while its group is being ended. The wait looks for a
+    held signal every 50 milliseconds, and one that has come ends the wait. On
+    every way out of the call after a child exists, its group is ended exactly
+    once (TERM, then signal 9 after `STOP_GRACE_SECONDS`, then up to
+    `STOP_SETTLE_SECONDS` for it to disappear). After that the call looks one
+    last time: if a held signal has come by then, the outcome is
+    `("signal", number)`, whatever else happened, an error included.
+
+    Then the signals are released, and one that came during the call takes
+    effect, as it would have at any other moment: by default TERM and HUP end
+    this program and INT raises KeyboardInterrupt; a handler the program
+    installed is called. The call takes no signal away from the program and
+    installs no handler of its own, so there is none to put back. A signal
+    that comes after the last look is not in the outcome and takes effect at
+    the release all the same.
+
+    The child does not inherit the hold: it is started with the signal mask
+    this program had before the call, less the held signals. What is said
+    here holds for a program with one thread, called from that thread, which
+    is how this tool runs. A signal the program ignores stays ignored.
 
     These limits end commands that stay in their process group while this
     supervising process lives; a program that leaves its group, or a
-    supervisor ended from outside by a signal it cannot handle, is not
-    covered. The tools involved (`git`, `curl`, `openssl`, `cosign`, `gh`,
-    `aws`) are trusted programs and the limits exist to bound a hang, not to
-    contain untrusted code.
+    supervisor ended from outside by a signal it cannot hold, is not covered.
+    The tools involved (`git`, `curl`, `openssl`, `cosign`, `gh`, `aws`) are
+    trusted programs and the limits exist to bound a hang, not to contain
+    untrusted code.
     """
-    noted: list[int] = []
-
-    def _note(signum: int, _frame: object) -> None:
-        noted.append(signum)
-
-    # Signal handlers can only be set from the main thread, and only the main
-    # thread receives signals; elsewhere there is nothing to note.
-    in_main_thread = threading.current_thread() is threading.main_thread()
-    previous: list[Any] = []
-    proc: subprocess.Popen[bytes] | None = None
+    held = _signals_to_hold()
+    # The mask as it is. Nothing changes here, so nothing has to be undone if
+    # a handler of a signal that came earlier raises from this call.
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        if in_main_thread:
-            for sig in _HANDLED_SIGNALS:
-                previous.append(signal.signal(sig, _note))
+        signal.pthread_sigmask(signal.SIG_BLOCK, held)
         try:
-            proc = subprocess.Popen(command, stdout=stdout, stderr=stderr, start_new_session=True)
-        except OSError:
-            if noted:
-                return ("signal", noted[0])
-            raise
-        outcome: tuple[str, int] | None = None
-        try:
-            deadline = time.monotonic() + limit
-            while not noted:
-                if too_big is not None and too_big():
-                    outcome = ("oversized", 0)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    outcome = ("limit", 0)
-                    break
-                try:
-                    outcome = ("exit", proc.wait(timeout=min(_POLL_SECONDS, remaining)))
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-        finally:
-            _stop_process_group(proc, proc.pid)
-        if noted:
-            return ("signal", noted[0])
+            outcome = _start_wait_end(
+                command,
+                stdout=stdout,
+                stderr=stderr,
+                limit=limit,
+                too_big=too_big,
+                held=held,
+                child_mask=frozenset(int(sig) for sig in before) - held,
+            )
+        except Exception:
+            came = _held_signal_that_came(held)
+            if came is None:
+                raise
+            return ("signal", came)
+        came = _held_signal_that_came(held)
+        if came is not None:
+            return ("signal", came)
         if outcome is None:
             raise RuntimeError("supervised command ended without an outcome")
-        if outcome[0] == "exit" and too_big is not None and too_big():
-            # Look once more now that nothing of the group can write any longer.
-            return ("oversized", 0)
         return outcome
     finally:
-        for sig, old in zip(_HANDLED_SIGNALS, previous):
-            signal.signal(sig, old)
+        # Release: a signal that came during the call takes effect here.
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def _gh_api_bytes(
@@ -1131,7 +1209,9 @@ def _gh_api_bytes(
 
     Each try runs through `_supervise`: its process group is ended exactly
     once, whatever happens. TERM, INT or HUP during a try ends this program
-    with status 128 plus the signal's number once the group has been ended.
+    once the group has been ended, and no further try is made: by the signal's
+    own effect when `_supervise` releases it, and otherwise (the program has
+    a handler for it that returns) with status 128 plus the signal's number.
     """
     last_error = "unknown error"
     for attempt in range(1, retries + 1):
@@ -1196,9 +1276,11 @@ def _run_bounded(
 
     The command runs through `_supervise`, which says what a limit covers and
     ends the command's process group exactly once on every way out. Returns
-    the command's own status, 124 when the limit was reached, 128 plus the
-    signal's number when TERM, INT or HUP arrived during the call (also while
-    the command was being started), and 127 when it could not be started.
+    the command's own status, 124 when the limit was reached, and 127 when it
+    could not be started. TERM, INT or HUP during the call (also while the
+    command was being started) takes its own effect once the group has been
+    ended; if the program has a handler for it that returns, this returns 128
+    plus the signal's number.
     """
     if not command:
         raise ValueError("run-bounded requires a command")

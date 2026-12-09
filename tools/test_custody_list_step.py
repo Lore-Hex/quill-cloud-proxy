@@ -1723,40 +1723,192 @@ class StageTests(StepHarness):
         self.assertFalse(dst_b.exists())
         self.assertEqual(self._site_snapshot(site), before_non_custody)
 
-        # 5. Copy-then-hash-then-rename: corrupting the copy in the private staging
-        #    directory (while leaving out_dir intact) causes check-stage-marker to
-        #    reject the copies, remove them, and install nothing.
-        seed_site("lone list")
-        self.write_custody_branch(good_l, good_b)
-        self.serve_pair("trust.trustedrouter.com", None, None)
+        # 5. Copy, then hash, then rename. Each of the two copies in the private
+        #    staging directory is hashed on its own: with only the list's copy
+        #    changed, and with only the bundle's copy changed (the worker's own
+        #    files and the other copy untouched), the pair is refused, the copies
+        #    are removed and nothing is installed. With neither changed, the same
+        #    stand-in installs the pair.
         real_cp = shutil.which("cp")
         assert real_cp is not None
-        cp_double = self.bin_dir / "cp"
-        cp_double.write_text(
-            textwrap.dedent(
-                f"""\
-                #!{sys.executable} -S
-                import pathlib, subprocess, sys
-                subprocess.check_call([{real_cp!r}, *sys.argv[1:]])
-                dst = sys.argv[-1]
-                if "/.custody-stage/" in dst:
-                    p = pathlib.Path(dst)
-                    p.write_bytes(p.read_bytes() + b"\\n")
-                """
-            ),
-            encoding="utf-8",
-        )
-        cp_double.chmod(0o755)
-        try:
-            res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
-        finally:
-            cp_double.unlink(missing_ok=True)
+        for changed_copy in ("custody-accepted.json", "custody-accepted.json.bundle", None):
+            with self.subTest(changed_copy=changed_copy):
+                seed_site("lone list")
+                self.write_custody_branch(good_l, good_b)
+                self.serve_pair("trust.trustedrouter.com", None, None)
+                copies_log = self.root / "copies.log"
+                copies_log.write_text("", encoding="utf-8")
+                cp_double = self.bin_dir / "cp"
+                cp_double.write_text(
+                    textwrap.dedent(
+                        f"""\
+                        #!{sys.executable} -S
+                        import pathlib, subprocess, sys
+                        subprocess.check_call([{real_cp!r}, *sys.argv[1:]])
+                        dst = sys.argv[-1]
+                        if "/.custody-stage/" in dst:
+                            with open({str(copies_log)!r}, "a", encoding="utf-8") as log:
+                                log.write(dst.rsplit("/", 1)[1] + "\\n")
+                            if dst.rsplit("/", 1)[1] == {changed_copy!r}:
+                                p = pathlib.Path(dst)
+                                p.write_bytes(p.read_bytes() + b"\\n")
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                cp_double.chmod(0o755)
+                try:
+                    res = self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+                finally:
+                    cp_double.unlink(missing_ok=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                # Both copies were made, in this order, whatever was changed.
+                self.assertEqual(
+                    copies_log.read_text(encoding="utf-8").splitlines(),
+                    ["custody-accepted.json", "custody-accepted.json.bundle"],
+                )
+                if changed_copy is None:
+                    self.assertIn("stage: staged branch custody list", res.stdout)
+                    self.assertEqual(dst_l.read_bytes(), good_l)
+                    self.assertEqual(dst_b.read_bytes(), good_b)
+                else:
+                    self.assertIn("stage: nothing staged (staged copies did not match marker)", res.stdout)
+                    self.assertFalse(os.path.lexists(dst_l))
+                    self.assertFalse(os.path.lexists(dst_b))
+                self.assertEqual(list((site / "gcp").glob(".custody-accepted*")), [])
+                self.assertFalse(os.path.lexists(site / "gcp/.custody-stage"))
+                self.assertEqual(self._site_snapshot(site), before_non_custody)
+
+    def test_stage_stages_nothing_while_a_destination_is_occupied(self) -> None:
+        # The seventh review's second case. The removal at the start of stage is
+        # best effort. If something is still at one of the two destinations after
+        # it (a directory that could not be emptied, a link that was left),
+        # nothing is staged: no file is moved into or over what is there, the
+        # other destination stays absent, and the line says why.
+        now = int(time.time())
+        good_l, good_b = signed_pair_bytes([D1], issued_at=now - 100)
+        site = self.checkout / "trust-page"
+        gcp = site / "gcp"
+        gcp.mkdir(parents=True, exist_ok=True)
+        destinations = {
+            "list": gcp / "custody-accepted.json",
+            "bundle": gcp / "custody-accepted.json.bundle",
+        }
+        private = gcp / ".custody-stage"
+        occupied_line = "stage: nothing staged (a custody path is occupied and could not be cleared)"
+
+        def unlock(path: Path) -> None:
+            for directory, _subdirs, _files in os.walk(path):
+                os.chmod(directory, 0o700)
+
+        def clear() -> None:
+            for path in (*destinations.values(), private):
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                elif path.is_dir():
+                    unlock(path)
+                    shutil.rmtree(path)
+
+        self.addCleanup(clear)
+
+        def stage() -> subprocess.CompletedProcess[str]:
+            self.write_custody_branch(good_l, good_b)
+            self.serve_pair("trust.trustedrouter.com", None, None)
+            return self.run_step("stage", str(site), "https://trust.trustedrouter.com")
+
+        def tree(path: Path) -> list[tuple[str, int, bytes]]:
+            entries = []
+            for found in sorted(path.rglob("*")):
+                content = found.read_bytes() if found.is_file() and not found.is_symlink() else b""
+                entries.append((str(found.relative_to(path)), found.lstat().st_mode, content))
+            return entries
+
+        # A directory that the real rm cannot empty, at each destination in turn.
+        # (A user who may write anywhere would empty it: then this part shows
+        # nothing, and the stand-in below still does.)
+        if os.geteuid() != 0:
+            for which, occupied in destinations.items():
+                with self.subTest(real_rm_cannot_empty=which):
+                    clear()
+                    (occupied / "locked").mkdir(parents=True)
+                    (occupied / "locked/keep").write_bytes(b"not this run's\n")
+                    os.chmod(occupied / "locked", 0o500)
+                    before = tree(occupied)
+                    res = stage()
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn(occupied_line, res.stdout)
+                    self.assertNotIn("stage: staged", res.stdout)
+                    self.assertTrue(occupied.is_dir())
+                    self.assertEqual(tree(occupied), before)
+                    other = destinations["bundle" if which == "list" else "list"]
+                    self.assertFalse(os.path.lexists(other))
+                    self.assertFalse(os.path.lexists(private))
+
+        # Whatever kind of thing is left at a destination, by a removal that
+        # leaves that one name alone.
+        real_rm = shutil.which("rm")
+        assert real_rm is not None
+        for which, occupied in destinations.items():
+            for kind in ("file", "directory", "link to a file", "dangling link"):
+                with self.subTest(removal_leaves=which, kind=kind):
+                    clear()
+                    outside = self.root / "outside-target.txt"
+                    outside.write_bytes(b"outside stays\n")
+                    if kind == "file":
+                        occupied.write_bytes(b"left here\n")
+                    elif kind == "directory":
+                        occupied.mkdir()
+                        (occupied / "keep").write_bytes(b"not this run's\n")
+                    elif kind == "link to a file":
+                        occupied.symlink_to(outside)
+                    else:
+                        occupied.symlink_to(self.root / "does-not-exist")
+                    before_mode = occupied.lstat().st_mode
+                    before_tree = tree(occupied) if kind == "directory" else None
+                    rm_double = self.bin_dir / "rm"
+                    rm_double.write_text(
+                        "\n".join(
+                            [
+                                f"#!{sys.executable} -S",
+                                "import subprocess, sys",
+                                f"args = [arg for arg in sys.argv[1:] if not arg.endswith({'/gcp/' + occupied.name!r})]",
+                                'if any(not arg.startswith("-") for arg in args):',
+                                f"    sys.exit(subprocess.call([{real_rm!r}, *args]))",
+                                "sys.exit(0)",
+                                "",
+                            ]
+                        ),
+                        encoding="utf-8",
+                    )
+                    rm_double.chmod(0o755)
+                    try:
+                        res = stage()
+                    finally:
+                        rm_double.unlink(missing_ok=True)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn(occupied_line, res.stdout)
+                    self.assertNotIn("stage: staged", res.stdout)
+                    self.assertTrue(os.path.lexists(occupied))
+                    self.assertEqual(occupied.lstat().st_mode, before_mode)
+                    if kind == "file":
+                        self.assertEqual(occupied.read_bytes(), b"left here\n")
+                    elif kind == "directory":
+                        self.assertEqual(tree(occupied), before_tree)
+                    else:
+                        self.assertTrue(occupied.is_symlink())
+                    self.assertEqual(outside.read_bytes(), b"outside stays\n")
+                    other = destinations["bundle" if which == "list" else "list"]
+                    self.assertFalse(os.path.lexists(other))
+                    self.assertFalse(os.path.lexists(private))
+
+        # With both destinations free the same candidate is staged.
+        clear()
+        res = stage()
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertFalse(dst_l.exists())
-        self.assertFalse(dst_b.exists())
-        self.assertEqual(list((site / "gcp").glob(".custody-accepted*")), [])
-        self.assertFalse(os.path.lexists(site / "gcp/.custody-stage"))
-        self.assertEqual(self._site_snapshot(site), before_non_custody)
+        self.assertIn("stage: staged branch custody list", res.stdout)
+        self.assertEqual(destinations["list"].read_bytes(), good_l)
+        self.assertEqual(destinations["bundle"].read_bytes(), good_b)
+        self.assertFalse(os.path.lexists(private))
 
     def _workflow_step_script(self, step_name: str) -> str:
         # The `run: |` block of one step of publish-trust-page.yml, taken from the

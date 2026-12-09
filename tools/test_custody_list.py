@@ -1766,20 +1766,55 @@ class CliSmokeTests(unittest.TestCase):
             self.assertFalse(cosign_done.exists(), "cosign should have been stopped by the shared 2s deadline")
             self.assertLess(elapsed, 8.0)
 
+    # The three signals a supervised call holds.
+    HELD = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def _own_handlers(self, log: list[object]) -> list[tuple[signal.Signals, object]]:
+        # The program's own handlers for the length of a test: each returns and
+        # notes that the signal reached it. Put back by addCleanup.
+        previous: list[tuple[signal.Signals, object]] = []
+
+        def put_back() -> None:
+            for sig, old in previous:
+                signal.signal(sig, old)
+
+        self.addCleanup(put_back)
+        for sig in self.HELD:
+            previous.append((sig, signal.signal(sig, lambda signum, _frame: log.append(("handler", int(signum))))))
+        return previous
+
+    @staticmethod
+    def _end_group(proc: subprocess.Popen[bytes]) -> None:
+        # Test cleanup: whatever a failed case left running.
+        try:
+            os.killpg(proc.pid, 9)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=10)
+
+    @staticmethod
+    def _mask() -> set[int]:
+        return {int(sig) for sig in signal.pthread_sigmask(signal.SIG_BLOCK, ())}
+
+    @staticmethod
+    def _pending() -> set[int]:
+        return {int(sig) for sig in signal.sigpending()}
+
     def test_run_bounded_stops_observable_group_once_on_timeout_signal_and_normal_return(self) -> None:
         # When the process group remains observable after settling, the group is
         # ended exactly once (one TERM, one signal 9, at most STOP_OVERHEAD_SECONDS):
         # on a limit, on a signal during the wait, on a signal while the group is
-        # being ended, and on a normal return. A signal is only noted by the
-        # handler (it returns); the status is then the one for that signal. The
-        # noting handler stays installed while the group is ended, and the
-        # handlers from before are back afterwards.
-        handled = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        # being ended, and on a normal return. The three signals are held while the
+        # group is ended. A signal that came reaches the program's own handler
+        # once, after the group was ended, and the mask is then as it was.
+        held = {int(sig) for sig in self.HELD}
+        sent_by = {"signal": signal.SIGTERM, "signal-while-ending": signal.SIGHUP}
         for path_kind in ("timeout", "signal", "signal-while-ending", "normal-zero", "normal-nonzero"):
             with self.subTest(path=path_kind):
                 times = [0.0]
-                sig_calls: list[int] = []
-                handlers_during_stop: list[object] = []
+                log: list[object] = []
+                masks_during_stop: list[set[int]] = []
+                sent: list[int] = []
 
                 class StubProc:
                     pid = 123456789
@@ -1790,24 +1825,23 @@ class CliSmokeTests(unittest.TestCase):
                     def wait(self, timeout: float | None = None) -> int:
                         if path_kind in ("timeout", "signal"):
                             assert timeout is not None
-                            if path_kind == "signal":
-                                handler = signal.getsignal(signal.SIGTERM)
-                                assert callable(handler)
-                                assert handler(int(signal.SIGTERM), None) is None
+                            if path_kind == "signal" and not sent:
+                                sent.append(1)
+                                os.kill(os.getpid(), signal.SIGTERM)
                             times[0] += timeout
                             raise subprocess.TimeoutExpired("child", timeout)
                         return 22 if path_kind == "normal-nonzero" else 0
 
                 def fake_signal_group(pid: int, sig: int) -> None:
                     self.assertEqual(pid, 123456789)
-                    sig_calls.append(int(sig))
-                    handler = signal.getsignal(signal.SIGTERM)
-                    handlers_during_stop.append(handler)
-                    if path_kind == "signal-while-ending" and len(sig_calls) == 1:
-                        assert callable(handler)
-                        assert handler(int(signal.SIGHUP), None) is None
+                    log.append(("group", int(sig)))
+                    masks_during_stop.append(self._mask())
+                    if path_kind == "signal-while-ending" and not sent:
+                        sent.append(1)
+                        os.kill(os.getpid(), signal.SIGHUP)
 
-                old = [signal.getsignal(sig) for sig in handled]
+                self._own_handlers(log)
+                mask_before = self._mask()
                 with (
                     mock.patch.object(cl.subprocess, "Popen", return_value=StubProc()),
                     mock.patch.object(cl, "_group_alive", return_value=True),
@@ -1826,99 +1860,101 @@ class CliSmokeTests(unittest.TestCase):
                 }[path_kind]
                 waited = {"timeout": 1.0, "signal": cl._POLL_SECONDS}.get(path_kind, 0.0)
                 self.assertEqual(rc, expected_rc)
-                self.assertEqual(sig_calls, [int(signal.SIGTERM), 9])
+                expected_log: list[object] = [("group", int(signal.SIGTERM)), ("group", 9)]
+                if path_kind in sent_by:
+                    expected_log.append(("handler", int(sent_by[path_kind])))
+                self.assertEqual(log, expected_log)
                 self.assertAlmostEqual(times[0], waited + cl.STOP_OVERHEAD_SECONDS, places=6)
-                self.assertEqual(len(handlers_during_stop), 2)
-                for handler in handlers_during_stop:
-                    self.assertTrue(callable(handler))
-                    self.assertNotIn(handler, old)
-                self.assertEqual([signal.getsignal(sig) for sig in handled], old)
+                self.assertEqual(len(masks_during_stop), 2)
+                for mask in masks_during_stop:
+                    self.assertTrue(held <= mask, mask)
+                self.assertEqual(self._mask(), mask_before)
+                self.assertEqual(self._pending() & held, set())
 
     def test_signal_while_a_command_is_being_started_still_ends_its_group(self) -> None:
-        # A handled signal that arrives when the child already exists and the
-        # caller has not yet recorded it is only noted. The real child's group is
-        # then ended, once, and the status is the one for that signal. For each
-        # handled signal and for both callers of the one supervising function.
+        # A signal that arrives when the child already exists and the caller has
+        # not yet recorded it is held. The real child's group is then ended, once,
+        # the status is the one for that signal, and only then does the signal
+        # reach the program's own handler, once. For each held signal and for
+        # both callers of the one supervising function.
         real_popen = subprocess.Popen
-        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        for signum in self.HELD:
             for caller in ("run_bounded", "gh_api_bytes"):
                 with self.subTest(signal=int(signum), caller=caller):
                     started: list[subprocess.Popen[bytes]] = []
-                    ending_calls: list[int] = []
+                    log: list[object] = []
                     real_stop = cl._stop_process_group
 
                     def popen_then_signal(_command: list[str], **kwargs: object) -> object:
                         proc = real_popen(["sleep", "60"], **kwargs)  # type: ignore[call-overload]
                         started.append(proc)
+                        self.addCleanup(self._end_group, proc)
                         os.kill(os.getpid(), signum)
-                        for _ in range(2000):
-                            pass  # let the interpreter run the handler before this returns
+                        if log:
+                            # The program's handler has run already: the signal was
+                            # not held. Stop here, not after every limit has passed.
+                            raise AssertionError("the signal was not held while the command was being started")
                         return proc
 
                     def counting_stop(proc: object, pgid: int, **kwargs: object) -> None:
-                        ending_calls.append(pgid)
                         real_stop(proc, pgid, **kwargs)  # type: ignore[arg-type]
+                        log.append(("ended", pgid))
 
-                    reached_test_handler: list[int] = []
-                    previous = signal.signal(signum, lambda *_args: reached_test_handler.append(1))
-                    try:
-                        with (
-                            mock.patch.object(cl.subprocess, "Popen", side_effect=popen_then_signal),
-                            mock.patch.object(cl, "_stop_process_group", side_effect=counting_stop),
-                        ):
-                            if caller == "run_bounded":
-                                rc = cl._run_bounded(30.0, ["stand-in"], suppress_output=True)
-                                self.assertEqual(rc, 128 + int(signum))
-                            else:
-                                with self.assertRaises(SystemExit) as raised:
-                                    cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=30.0)
-                                self.assertEqual(raised.exception.code, 128 + int(signum))
-                        installed_after = signal.getsignal(signum)
-                    finally:
-                        signal.signal(signum, previous)
+                    self._own_handlers(log)
+                    mask_before = self._mask()
+                    with (
+                        mock.patch.object(cl.subprocess, "Popen", side_effect=popen_then_signal),
+                        mock.patch.object(cl, "_stop_process_group", side_effect=counting_stop),
+                    ):
+                        if caller == "run_bounded":
+                            rc = cl._run_bounded(30.0, ["stand-in"], suppress_output=True)
+                            self.assertEqual(rc, 128 + int(signum))
+                        else:
+                            with self.assertRaises(SystemExit) as raised:
+                                cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=30.0)
+                            self.assertEqual(raised.exception.code, 128 + int(signum))
 
-                    # The supervising call noted the signal; the handler that was
-                    # installed before it never saw it, and it is back in place.
-                    self.assertEqual(reached_test_handler, [])
-                    self.assertTrue(callable(installed_after))
                     self.assertEqual(len(started), 1)
                     child = started[0]
-                    self.assertEqual(ending_calls, [child.pid])
+                    self.assertEqual(log, [("ended", child.pid), ("handler", int(signum))])
+                    self.assertEqual(self._mask(), mask_before)
                     self.assertIsNotNone(child.poll())
                     with self.assertRaises(ProcessLookupError):
                         os.killpg(child.pid, 0)
 
     def test_signal_during_a_start_that_fails_is_reported_and_not_lost(self) -> None:
         # The command cannot be started and a signal arrives meanwhile: the signal
-        # wins over the failed start, for both callers.
+        # wins over the failed start, for both callers, no further try is made,
+        # and the signal reaches the program's own handler once per call.
+        starts: list[int] = []
+
         def fail_after_signal(_command: list[str], **_kwargs: object) -> object:
+            starts.append(1)
             os.kill(os.getpid(), signal.SIGTERM)
-            for _ in range(2000):
-                pass
             raise FileNotFoundError("no such program")
 
-        reached_test_handler: list[int] = []
-        previous = signal.signal(signal.SIGTERM, lambda *_args: reached_test_handler.append(1))
-        try:
-            with mock.patch.object(cl.subprocess, "Popen", side_effect=fail_after_signal):
-                self.assertEqual(
-                    cl._run_bounded(5.0, ["missing"], suppress_output=True),
-                    128 + int(signal.SIGTERM),
-                )
-                with self.assertRaises(SystemExit) as raised:
-                    cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=5.0)
-                self.assertEqual(raised.exception.code, 128 + int(signal.SIGTERM))
-            # Without a signal a failed start is still 127 and a retried API error.
-            with mock.patch.object(cl.subprocess, "Popen", side_effect=FileNotFoundError("no such program")):
-                self.assertEqual(cl._run_bounded(5.0, ["missing"], suppress_output=True), 127)
-        finally:
-            signal.signal(signal.SIGTERM, previous)
-        self.assertEqual(reached_test_handler, [])
+        log: list[object] = []
+        self._own_handlers(log)
+        with mock.patch.object(cl.subprocess, "Popen", side_effect=fail_after_signal):
+            self.assertEqual(
+                cl._run_bounded(5.0, ["missing"], suppress_output=True),
+                128 + int(signal.SIGTERM),
+            )
+            self.assertEqual((starts, log), ([1], [("handler", int(signal.SIGTERM))]))
+            with self.assertRaises(SystemExit) as raised:
+                cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=5.0)
+            self.assertEqual(raised.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual((starts, log), ([1, 1], [("handler", int(signal.SIGTERM))] * 2))
+        # Without a signal a failed start is still 127 and a retried API error.
+        with mock.patch.object(cl.subprocess, "Popen", side_effect=FileNotFoundError("no such program")):
+            self.assertEqual(cl._run_bounded(5.0, ["missing"], suppress_output=True), 127)
+        self.assertEqual(len(log), 2)
 
     def test_real_signal_during_the_wait_ends_the_real_group_promptly(self) -> None:
-        # A real signal while a real command is being waited for: the command's
-        # group is gone, the status is the signal's, and it does not wait for the
-        # limit.
+        # A real signal while a real command is being waited for, sent by the
+        # command itself to this process: the command's group is gone, the
+        # status is the signal's, it does not wait for the limit, and the
+        # program's own handler is reached once.
         real_popen = subprocess.Popen
         started: list[subprocess.Popen[bytes]] = []
 
@@ -1927,25 +1963,397 @@ class CliSmokeTests(unittest.TestCase):
             started.append(proc)
             return proc
 
-        reached_test_handler: list[int] = []
-        previous = signal.signal(signal.SIGTERM, lambda *_args: reached_test_handler.append(1))
-        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
-        try:
-            with mock.patch.object(cl.subprocess, "Popen", side_effect=recording_popen):
-                begun = time.monotonic()
-                timer.start()
-                rc = cl._run_bounded(30.0, ["sleep", "60"], suppress_output=True)
-                elapsed = time.monotonic() - begun
-        finally:
-            timer.cancel()
-            signal.signal(signal.SIGTERM, previous)
+        log: list[object] = []
+        self._own_handlers(log)
+        with mock.patch.object(cl.subprocess, "Popen", side_effect=recording_popen):
+            begun = time.monotonic()
+            rc = cl._run_bounded(
+                30.0,
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    "import os, signal, time\n"
+                    "time.sleep(0.3)\n"
+                    "os.kill(os.getppid(), signal.SIGTERM)\n"
+                    "time.sleep(60)\n",
+                ],
+                suppress_output=True,
+            )
+            elapsed = time.monotonic() - begun
         self.assertEqual(rc, 128 + int(signal.SIGTERM))
         self.assertLess(elapsed, 10.0)
-        self.assertEqual(reached_test_handler, [])
+        self.assertEqual(log, [("handler", int(signal.SIGTERM))])
         self.assertEqual(len(started), 1)
         self.assertIsNotNone(started[0].poll())
         with self.assertRaises(ProcessLookupError):
             os.killpg(started[0].pid, 0)
+
+    def test_signal_during_the_last_size_check_is_in_the_outcome(self) -> None:
+        # The seventh review's first case. A signal that comes while the output's
+        # size is looked at for the last time, after the group was ended, is
+        # still in the outcome: the last look for a held signal comes after it.
+        # Through the API helper that means no bytes are returned and no further
+        # try is made.
+        real_popen = subprocess.Popen
+        real_stop = cl._stop_process_group
+        real_fstat = os.fstat
+        for caller in ("supervise", "gh_api_bytes"):
+            with self.subTest(caller=caller):
+                ended: list[int] = []
+                starts: list[int] = []
+                sent: list[int] = []
+                log: list[object] = []
+
+                def popen_true(_command: list[str], **kwargs: object) -> object:
+                    starts.append(1)
+                    return real_popen(["true"], **kwargs)  # type: ignore[call-overload]
+
+                def stop_and_note(proc: object, pgid: int, **kwargs: object) -> None:
+                    real_stop(proc, pgid, **kwargs)  # type: ignore[arg-type]
+                    ended.append(pgid)
+
+                def signal_once_ended() -> None:
+                    if ended and not sent:
+                        sent.append(1)
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                def fstat_then_signal(fd: int) -> os.stat_result:
+                    signal_once_ended()
+                    return real_fstat(fd)
+
+                self._own_handlers(log)
+                with (
+                    mock.patch.object(cl.subprocess, "Popen", side_effect=popen_true),
+                    mock.patch.object(cl, "_stop_process_group", side_effect=stop_and_note),
+                ):
+                    if caller == "supervise":
+
+                        def too_big() -> bool:
+                            signal_once_ended()
+                            return False
+
+                        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+                            outcome = cl._supervise(["stand-in"], stdout=out_f, stderr=err_f, limit=10.0, too_big=too_big)
+                        self.assertEqual(outcome, ("signal", int(signal.SIGTERM)))
+                    else:
+                        with mock.patch.object(cl.os, "fstat", side_effect=fstat_then_signal):
+                            with self.assertRaises(SystemExit) as raised:
+                                cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=10.0)
+                        self.assertEqual(raised.exception.code, 128 + int(signal.SIGTERM))
+                self.assertEqual((starts, len(ended), sent), ([1], 1, [1]))
+                self.assertEqual(log, [("handler", int(signal.SIGTERM))])
+
+    def test_signal_after_the_last_look_takes_effect_at_the_release(self) -> None:
+        # A signal that comes after the call has looked for the last time is not
+        # in the outcome and is not lost: it reaches the program's own handler
+        # when the call releases the signals, once, and nothing stays held or
+        # pending afterwards.
+        real_look = cl._held_signal_that_came
+        real_stop = cl._stop_process_group
+        ended: list[int] = []
+        sent: list[int] = []
+        log: list[object] = []
+
+        def stop_and_note(proc: object, pgid: int, **kwargs: object) -> None:
+            real_stop(proc, pgid, **kwargs)  # type: ignore[arg-type]
+            ended.append(pgid)
+
+        def look_then_signal(held: frozenset[int]) -> int | None:
+            came = real_look(held)
+            if ended and not sent:
+                # This is the last look: the signal comes right after it.
+                sent.append(1)
+                os.kill(os.getpid(), signal.SIGTERM)
+            return came
+
+        self._own_handlers(log)
+        mask_before = self._mask()
+        with (
+            mock.patch.object(cl, "_stop_process_group", side_effect=stop_and_note),
+            mock.patch.object(cl, "_held_signal_that_came", side_effect=look_then_signal),
+        ):
+            rc = cl._run_bounded(10.0, ["true"], suppress_output=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual((len(ended), sent), (1, [1]))
+        self.assertEqual(log, [("handler", int(signal.SIGTERM))])
+        self.assertEqual(self._mask(), mask_before)
+        self.assertEqual(self._pending() & {int(sig) for sig in self.HELD}, set())
+
+    def test_signal_wins_over_an_error_of_the_size_check_or_of_the_ending(self) -> None:
+        # The seventh review's second case. When a signal has come and the size
+        # check or the ending of the group then fails, the outcome is the
+        # signal and not the error. Without a signal the same failure is raised
+        # as before. Either way the real command's group is gone.
+        real_popen = subprocess.Popen
+        real_stop = cl._stop_process_group
+        for failing in ("size check", "ending"):
+            for with_signal in (True, False):
+                with self.subTest(failing=failing, with_signal=with_signal):
+                    started: list[subprocess.Popen[bytes]] = []
+                    sent: list[int] = []
+                    log: list[object] = []
+
+                    def recording_popen(command: list[str], **kwargs: object) -> object:
+                        proc = real_popen(command, **kwargs)  # type: ignore[call-overload]
+                        started.append(proc)
+                        return proc
+
+                    def signal_once() -> None:
+                        if with_signal and not sent:
+                            sent.append(1)
+                            os.kill(os.getpid(), signal.SIGTERM)
+
+                    def failing_size_check() -> bool:
+                        signal_once()
+                        raise OSError("size check failed")
+
+                    def failing_stop(proc: object, pgid: int, **kwargs: object) -> None:
+                        real_stop(proc, pgid, **kwargs)  # type: ignore[arg-type]
+                        signal_once()
+                        raise OSError("ending failed")
+
+                    self._own_handlers(log)
+                    stop = failing_stop if failing == "ending" else real_stop
+                    too_big = failing_size_check if failing == "size check" else None
+                    with (
+                        mock.patch.object(cl.subprocess, "Popen", side_effect=recording_popen),
+                        mock.patch.object(cl, "_stop_process_group", side_effect=stop),
+                        tempfile.TemporaryFile() as out_f,
+                        tempfile.TemporaryFile() as err_f,
+                    ):
+                        if with_signal:
+                            outcome = cl._supervise(
+                                ["sleep", "60"], stdout=out_f, stderr=err_f, limit=0.3, too_big=too_big
+                            )
+                            self.assertEqual(outcome, ("signal", int(signal.SIGTERM)))
+                        else:
+                            with self.assertRaises(OSError):
+                                cl._supervise(["sleep", "60"], stdout=out_f, stderr=err_f, limit=0.3, too_big=too_big)
+                    self.assertEqual(log, [("handler", int(signal.SIGTERM))] if with_signal else [])
+                    self.assertEqual(len(started), 1)
+                    self.assertIsNotNone(started[0].poll())
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(started[0].pid, 0)
+
+    def test_api_helper_makes_no_second_try_after_a_signal_with_an_error(self) -> None:
+        # The same case through the API helper: an error inside the supervised
+        # call is retried when no signal came, and ends the program with the
+        # signal's status, after one try, when one did.
+        for with_signal in (True, False):
+            with self.subTest(with_signal=with_signal):
+                tries: list[int] = []
+                log: list[object] = []
+
+                def failing_call(*_args: object, **_kwargs: object) -> object:
+                    tries.append(1)
+                    if with_signal:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    raise OSError("failed inside the supervised call")
+
+                self._own_handlers(log)
+                with (
+                    mock.patch.object(cl, "_start_wait_end", side_effect=failing_call),
+                    mock.patch.object(cl, "API_RETRY_SLEEP_SECONDS", 0),
+                ):
+                    if with_signal:
+                        with self.assertRaises(SystemExit) as raised:
+                            cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=5.0)
+                        self.assertEqual(raised.exception.code, 128 + int(signal.SIGTERM))
+                        self.assertEqual((tries, log), ([1], [("handler", int(signal.SIGTERM))]))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            cl._gh_api_bytes("repos/test/x", max_bytes=1024, retries=3, cmd_timeout=5.0)
+                        self.assertEqual((tries, log), ([1, 1, 1], []))
+
+    def test_interrupt_with_the_default_handler_is_raised_after_the_group_is_ended(self) -> None:
+        # The seventh review's third case, in the form it has now. With Python's
+        # own handler for INT in place, an INT that comes while a command is
+        # being started is held until the command's group has been ended, and
+        # is then raised as KeyboardInterrupt. No handler was replaced, so none
+        # is left behind, and nothing stays held.
+        real_popen = subprocess.Popen
+        real_stop = cl._stop_process_group
+        started: list[subprocess.Popen[bytes]] = []
+        ended: list[int] = []
+
+        def popen_then_interrupt(_command: list[str], **kwargs: object) -> object:
+            proc = real_popen(["sleep", "60"], **kwargs)  # type: ignore[call-overload]
+            started.append(proc)
+            os.kill(os.getpid(), signal.SIGINT)
+            return proc
+
+        def stop_and_note(proc: object, pgid: int, **kwargs: object) -> None:
+            real_stop(proc, pgid, **kwargs)  # type: ignore[arg-type]
+            ended.append(pgid)
+
+        log: list[object] = []
+        self._own_handlers(log)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        handlers_before = [signal.getsignal(sig) for sig in self.HELD]
+        mask_before = self._mask()
+        with (
+            mock.patch.object(cl.subprocess, "Popen", side_effect=popen_then_interrupt),
+            mock.patch.object(cl, "_stop_process_group", side_effect=stop_and_note),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                cl._run_bounded(30.0, ["stand-in"], suppress_output=True)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(ended, [started[0].pid])
+        self.assertIsNotNone(started[0].poll())
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(started[0].pid, 0)
+        self.assertEqual([signal.getsignal(sig) for sig in self.HELD], handlers_before)
+        self.assertEqual(self._mask(), mask_before)
+        self.assertEqual(log, [])
+
+    def test_command_is_started_without_the_hold_and_ends_on_term(self) -> None:
+        # The command does not inherit the hold. Its signal mask is the one this
+        # program had before the call, and a command at its limit is ended by
+        # TERM, not by the signal 9 that follows two seconds later.
+        mask_before = sorted(self._mask())
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "out"
+            with out_path.open("wb") as out_f, tempfile.TemporaryFile() as err_f:
+                outcome = cl._supervise(
+                    [
+                        sys.executable,
+                        "-S",
+                        "-c",
+                        "import signal; print(sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ())))",
+                    ],
+                    stdout=out_f,
+                    stderr=err_f,
+                    limit=30.0,
+                )
+            self.assertEqual(outcome, ("exit", 0))
+            self.assertEqual(json.loads(out_path.read_text(encoding="utf-8")), mask_before)
+        real_popen = subprocess.Popen
+        started: list[subprocess.Popen[bytes]] = []
+
+        def recording_popen(command: list[str], **kwargs: object) -> object:
+            proc = real_popen(command, **kwargs)  # type: ignore[call-overload]
+            started.append(proc)
+            return proc
+
+        with mock.patch.object(cl.subprocess, "Popen", side_effect=recording_popen):
+            self.assertEqual(cl._run_bounded(0.5, ["sleep", "60"], suppress_output=True), 124)
+        self.assertEqual([proc.returncode for proc in started], [-int(signal.SIGTERM)])
+
+    def test_command_whose_signal_mask_cannot_be_set_counts_as_not_started(self) -> None:
+        # If the child cannot release its signals before the command is executed,
+        # no command runs: that is a failed start (127), and nothing stays held.
+        parent = os.getpid()
+        real_sigmask = signal.pthread_sigmask
+
+        def failing_in_child(how: int, mask: object) -> object:
+            if os.getpid() != parent:
+                raise OSError("no mask in the child")
+            return real_sigmask(how, mask)  # type: ignore[arg-type]
+
+        mask_before = self._mask()
+        with mock.patch.object(cl.signal, "pthread_sigmask", side_effect=failing_in_child):
+            rc = cl._run_bounded(5.0, ["true"], suppress_output=True)
+        self.assertEqual(rc, 127)
+        self.assertEqual(self._mask(), mask_before)
+
+    def test_ignored_signal_stays_ignored_and_is_not_held(self) -> None:
+        # A signal this program ignores is not held and does not end a command.
+        log: list[object] = []
+        self._own_handlers(log)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.assertEqual(
+            cl._signals_to_hold(),
+            frozenset({int(signal.SIGTERM), int(signal.SIGINT)}),
+        )
+        rc = cl._run_bounded(
+            30.0,
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                "import os, signal, sys, time\n"
+                "os.kill(os.getppid(), signal.SIGHUP)\n"
+                "time.sleep(0.3)\n"
+                "sys.exit(7)\n",
+            ],
+            suppress_output=True,
+        )
+        self.assertEqual(rc, 7)
+        self.assertEqual(log, [])
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        self.assertEqual(self._pending() & {int(signal.SIGHUP)}, set())
+
+    def test_outside_the_main_thread_nothing_is_held_and_the_command_still_runs(self) -> None:
+        # Holding a signal with the calling thread's mask means nothing in another
+        # thread, so there the call holds nothing: it runs the command, applies
+        # the limit and ends the group as everywhere.
+        results: list[object] = []
+
+        def in_thread() -> None:
+            results.append(cl._signals_to_hold())
+            results.append(cl._run_bounded(5.0, ["sh", "-c", "exit 9"], suppress_output=True))
+            results.append(cl._run_bounded(0.3, ["sleep", "60"], suppress_output=True))
+
+        mask_before = self._mask()
+        worker = threading.Thread(target=in_thread)
+        worker.start()
+        worker.join(timeout=30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results, [frozenset(), 9, 124])
+        self.assertEqual(self._mask(), mask_before)
+
+    def test_tool_ends_by_the_signal_itself_after_ending_its_command(self) -> None:
+        # The tool as a program, with the handlers a program starts with. TERM,
+        # INT or HUP while it waits for a command: the command's group is ended
+        # first, and then the tool ends by that signal, as any program does.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for signum in self.HELD:
+                with self.subTest(signal=int(signum)):
+                    pgid_file = root / f"child-{int(signum)}.pgid"
+                    child_code = (
+                        "import os, time\n"
+                        f"p = {str(pgid_file)!r}\n"
+                        "open(p + '.tmp', 'w', encoding='utf-8').write(str(os.getpgrp()))\n"
+                        "os.replace(p + '.tmp', p)\n"
+                        "time.sleep(60)\n"
+                    )
+                    tool = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-S",
+                            str(TOOL_PATH),
+                            "run-bounded",
+                            "--timeout",
+                            "30",
+                            "--",
+                            sys.executable,
+                            "-S",
+                            "-c",
+                            child_code,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    try:
+                        start_wait = time.monotonic() + 15.0
+                        while tool.poll() is None and not pgid_file.exists() and time.monotonic() < start_wait:
+                            time.sleep(0.02)
+                        self.assertTrue(pgid_file.exists(), "the command never started")
+                        pgid = int(pgid_file.read_text(encoding="utf-8").strip())
+                        self.assertNotEqual(pgid, os.getpgrp())
+                        begun = time.monotonic()
+                        tool.send_signal(signum)
+                        returncode = tool.wait(timeout=15)
+                        elapsed = time.monotonic() - begun
+                    finally:
+                        if tool.poll() is None:
+                            tool.kill()
+                            tool.wait(timeout=15)
+                    self.assertEqual(returncode, -int(signum))
+                    self.assertLess(elapsed, 6.0)
+                    self.assertFalse(cl._group_alive(pgid), f"process group {pgid} survived the tool")
 
     def test_gh_api_bytes_stops_observable_group_once_on_timeout_oversized_and_normal_return(self) -> None:
         # F2: _gh_api_bytes also ends a still-observable process group exactly once
