@@ -39,6 +39,8 @@ import (
 var heldAllowedOutside = map[string]string{
 	"artifactPrefix":        "a constant: where the artifacts of managed jobs are stored",
 	"auctionArtifactPrefix": "a constant: where the artifacts of Pool jobs are stored",
+	"activePrefix":          "a constant: where the active records of managed jobs are stored",
+	"auctionActivePrefix":   "a constant: where the active records of Pool jobs are stored",
 	"ObjectStore":           "the store's interface: named objects read, written, deleted and listed; whoever makes the store decides what is behind it",
 	"StoredObject":          "a value of the store's interface: a name, bytes and a generation",
 	"ObjectMeta":            "a value of the store's interface: a name and a generation",
@@ -51,8 +53,8 @@ const heldFormat3Path = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/intern
 
 // heldAllowedImports is every package a held file may import.
 var heldAllowedImports = map[string]bool{
-	"bytes": true, "context": true, "crypto/hmac": true, "crypto/rand": true, "crypto/sha256": true,
-	"errors": true, "fmt": true, "io": true, "sync": true, "time": true,
+	"bytes": true, "context": true, "crypto/hmac": true, "crypto/rand": true, "crypto/sha256": true, "encoding/json": true,
+	"errors": true, "fmt": true, "io": true, "strings": true, "sync": true, "time": true,
 	heldFormat3Path: true,
 }
 

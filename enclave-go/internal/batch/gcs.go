@@ -338,6 +338,117 @@ func (s *GCSStore) ListTimed(
 	return out, decoded.NextPageToken, nil
 }
 
+// ListAfter lists objects under prefix whose names come behind the name
+// after, in name order, at most limit of them, and reports whether the store
+// has more behind the last one. Cloud Storage lists names in their order
+// and can begin a listing at a name (startOffset, which includes that name
+// itself; it is left out here). The page tokens of one call are used inside
+// that call only, to go past a page that held nothing new.
+func (s *GCSStore) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	if after != "" && !strings.HasPrefix(after, prefix) {
+		return nil, false, fmt.Errorf("batch gcs list: the name to begin behind is not under the prefix")
+	}
+	var out []ObjectMeta
+	last := after
+	pageToken := ""
+	// first: no item of this call has been looked at yet. The store's
+	// listing begins at the name after itself, if that object is still
+	// there; it is then the first item the call sees, on whichever page
+	// that is, and it is left out. Anywhere else the name is out of order.
+	first := true
+	for page := 0; page < gcsListAfterPages; page++ {
+		token, err := s.tokens.Token(ctx)
+		if err != nil {
+			return nil, false, fmt.Errorf("batch gcs token: %w", err)
+		}
+		values := url.Values{
+			"prefix":     {prefix},
+			"maxResults": {strconv.Itoa(limit)},
+			"fields":     {"items(name,generation),nextPageToken"},
+		}
+		if after != "" {
+			values.Set("startOffset", after)
+		}
+		if pageToken != "" {
+			values.Set("pageToken", pageToken)
+		}
+		reqURL := fmt.Sprintf("%s/b/%s/o?%s", gcsAPIBase, url.PathEscape(s.bucket), values.Encode())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		decoded, err := s.listAfterPage(req)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, item := range decoded.Items {
+			generation, err := strconv.ParseInt(item.Generation, 10, 64)
+			if err != nil || generation <= 0 || item.Name == "" {
+				return nil, false, fmt.Errorf("batch gcs list: an entry without a valid name and generation")
+			}
+			if !strings.HasPrefix(item.Name, prefix) {
+				return nil, false, fmt.Errorf("batch gcs list: an entry that is not under the prefix")
+			}
+			if first {
+				first = false
+				if after != "" && item.Name == after {
+					continue
+				}
+			}
+			if item.Name <= last {
+				return nil, false, fmt.Errorf("batch gcs list: entries that are not in the order of their names")
+			}
+			last = item.Name
+			out = append(out, ObjectMeta{Name: item.Name, Generation: generation})
+		}
+		if len(out) > limit {
+			return nil, false, fmt.Errorf("batch gcs list: more entries than were asked for")
+		}
+		more := decoded.NextPageToken != ""
+		if len(out) > 0 || !more {
+			return out, more, nil
+		}
+		// A page with nothing new on it, and more behind it.
+		if decoded.NextPageToken == pageToken {
+			break
+		}
+		pageToken = decoded.NextPageToken
+	}
+	return nil, false, fmt.Errorf("batch gcs list: the listing did not advance")
+}
+
+// gcsListAfterPages: one call of ListAfter reads at most this many pages
+// that hold nothing new before it gives up.
+const gcsListAfterPages = 16
+
+type gcsListAfterPage struct {
+	NextPageToken string `json:"nextPageToken"`
+	Items         []struct {
+		Name       string `json:"name"`
+		Generation string `json:"generation"`
+	} `json:"items"`
+}
+
+func (s *GCSStore) listAfterPage(req *http.Request) (gcsListAfterPage, error) {
+	var decoded gcsListAfterPage
+	resp, err := s.httpc.Do(req)
+	if err != nil {
+		return decoded, fmt.Errorf("batch gcs list: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return decoded, gcsStatusError("list", resp)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&decoded); err != nil {
+		return decoded, fmt.Errorf("batch gcs list decode: %w", err)
+	}
+	return decoded, nil
+}
+
 func (s *GCSStore) objectLimit() int64 {
 	if s.maxObjectBytes <= 0 || s.maxObjectBytes > maxGCSObjectSize {
 		return maxGCSObjectSize
