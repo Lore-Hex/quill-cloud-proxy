@@ -1,0 +1,156 @@
+package custody
+
+import "time"
+
+// Every limit of this package. They are compiled constants: no option, no
+// environment value and no message changes one.
+const (
+	// seedSize: an epoch seed is 32 random bytes, the strength of every key
+	// derived from it.
+	seedSize = 32
+
+	// idSize: epoch, boot and request ids are 16 random bytes, long enough
+	// that ids chosen independently do not collide. A key id is the first 16
+	// bytes of a SHA-256.
+	idSize = 16
+
+	// epochVersion is the only record version this build reads or writes.
+	epochVersion = 1
+
+	// sealWindowSeconds: clients may seal to an epoch for 7 days after it is
+	// made (seal_not_after = created_at + 7 days).
+	sealWindowSeconds int64 = 7 * 24 * 60 * 60
+
+	// openWindowSeconds: a holder may use a seed for 35 more days
+	// (open_not_after = seal_not_after + 35 days), the longest Pool deadline
+	// of 28 days plus 7 days.
+	openWindowSeconds int64 = 35 * 24 * 60 * 60
+
+	// maxEpochLifetimeSeconds: a record whose open_not_after is more than 60
+	// days after its created_at is refused, so that no build can be handed a
+	// key that outlives the design's lifetime by much.
+	maxEpochLifetimeSeconds int64 = 60 * 24 * 60 * 60
+
+	// clockSkewSeconds: a custody list's issued_at may be at most 5 minutes
+	// ahead of this instance's clock and of the log's integrated time of its
+	// signature, and an imported record's created_at at most 5 minutes ahead
+	// of this instance's clock.
+	clockSkewSeconds int64 = 5 * 60
+
+	// recipientGraceSeconds: a sealed create is still opened for two minutes
+	// after seal_not_after, for a request that was sealed just in time.
+	recipientGraceSeconds int64 = 2 * 60
+
+	// advertiseAfterSeconds: an instance advertises an epoch for sealing no
+	// sooner than 30 minutes after it made or first imported it, the time a
+	// new epoch is given to spread.
+	advertiseAfterSeconds int64 = 30 * 60
+
+	// heardWindowSeconds: a region counts as heard from while a valid
+	// request from it was seen in the last 30 minutes. An epoch is not
+	// advertised before every such region holds it, so that it has normally
+	// spread before a client uses it.
+	heardWindowSeconds int64 = 30 * 60
+
+	// maxKnownRegions bounds the regions remembered as holding one epoch.
+	maxKnownRegions = 16
+
+	// maxHeardRegions bounds the regions remembered as heard from. When a
+	// further region cannot be remembered, no epoch starts to be advertised
+	// for heardWindowSeconds.
+	maxHeardRegions = 64
+
+	// maxZoneLength bounds a zone name taken from a token.
+	maxZoneLength = 64
+
+	// rotationMarginSeconds: the next epoch is due when no held epoch has
+	// more than 24 hours of seal window left.
+	rotationMarginSeconds int64 = 24 * 60 * 60
+
+	// maxInteger: an integer in a message is a whole number from 0 to 2^53,
+	// the range every JSON reader keeps exact.
+	maxInteger int64 = 1 << 53
+
+	// maxEpochs is the keyring's capacity, the most epochs one bundle may
+	// hold, and the most ids a request's have list may name. About seven
+	// epochs are alive in steady state; the rest of the room is for
+	// duplicates from separate cold starts. A held epoch is never dropped to
+	// make room.
+	maxEpochs = 256
+
+	// maxListDigests: a custody list names 1 to 64 image digests, the images
+	// of one or two releases.
+	maxListDigests = 64
+
+	// maxListLifetimeSeconds: a custody list is issued for 14 days; a parser
+	// accepts up to 15.
+	maxListLifetimeSeconds int64 = 15 * 24 * 60 * 60
+
+	// maxRuleLength bounds the id of a recipient rule in a record.
+	maxRuleLength = 64
+
+	// dekSize: a batch data key is 32 bytes (AES-256).
+	dekSize = 32
+
+	// wrapNonceSize and wrapTagSize are the AES-GCM nonce and tag sizes of a
+	// wrapped data key, whose length is therefore fixed.
+	wrapNonceSize = 12
+	wrapTagSize   = 16
+
+	// possessionNonceSize: the nonce of a possession check is 32 bytes,
+	// chosen by the party that asks.
+	possessionNonceSize = 32
+
+	// The size limits fit inside each other. Limits of messages are on the
+	// encoded JSON bytes, limits of what a message carries on the decoded
+	// bytes. A request with a custody list and its bundle at their limits, a
+	// token at its limit and a full have list is 134 KiB, under the request
+	// limit; a response whose bundle holds maxEpochs epochs and such a list
+	// is 281 KiB, under the response limit. A test measures both.
+
+	// maxRequestBytes: a hand-off request is at most 256 KiB encoded.
+	maxRequestBytes = 256 << 10
+
+	// maxResponseBytes: a hand-off response is at most 1 MiB encoded.
+	maxResponseBytes = 1 << 20
+
+	// maxTokenBytes: an attestation token is at most 16 KiB of compact text.
+	maxTokenBytes = 16 << 10
+
+	// maxListDocumentBytes: a custody list is at most 16 KiB. An instance
+	// accepts no larger list, so it never accepts one that does not fit a
+	// request.
+	maxListDocumentBytes = 16 << 10
+
+	// maxListBundleBytes: a custody list's Sigstore bundle is at most 64 KiB,
+	// for the same reason.
+	maxListBundleBytes = 64 << 10
+
+	// maxDocumentBytes bounds the sealing-key document. An epoch inside its
+	// seal window takes about 2.5 KiB there, so maxEpochs of them stay under
+	// 1 MiB.
+	maxDocumentBytes = 1 << 20
+
+	// requestFreshnessSeconds: a holder answers a request whose created_at
+	// is within 10 minutes of its clock.
+	requestFreshnessSeconds int64 = 10 * 60
+
+	// requestMemory: a requester accepts a response to a request it
+	// published in the last 10 minutes.
+	requestMemory = 10 * time.Minute
+
+	// maxOutstandingRequests bounds the requests an instance remembers
+	// having published. At most one is published every 30 seconds and each
+	// is remembered for requestMemory, which is 20 at a time.
+	maxOutstandingRequests = 64
+
+	// maxAnsweredRequests: a holder remembers at most 4096 answered request
+	// ids. At that bound it answers no further request until one is
+	// forgotten.
+	maxAnsweredRequests = 4096
+
+	// maxJSONDepth bounds the nesting of a message, and with it the memory
+	// the strict decoder uses before it has refused one. The deepest format,
+	// the bundle, nests four levels.
+	maxJSONDepth = 8
+)
