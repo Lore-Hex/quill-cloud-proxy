@@ -33,6 +33,7 @@ var Models = map[string]Spec{
 	"mistralai/voxtral-small-24b":                         {"tinfoil", "voxtral-small-24b", "https://inference.tinfoil.sh/v1/chat/completions"},
 	"openai/whisper-large-v3-turbo":                       {"tinfoil", "whisper-large-v3-turbo", "https://inference.tinfoil.sh/v1/audio/transcriptions"},
 	"openai/whisper-1":                                    {"openai", "whisper-1", "https://api.openai.com/v1/audio/transcriptions"},
+	"openai/gpt-transcribe":                               {"openai", "gpt-transcribe", "https://api.openai.com/v1/audio/transcriptions"},
 	"mistralai/voxtral-mini-2602":                         {"mistral", "voxtral-mini-2602", "https://api.mistral.ai/v1/audio/transcriptions"},
 	"mistralai/voxtral-mini-transcribe-3":                 {"mistral", "voxtral-mini-transcribe-3", "https://api.mistral.ai/v1/audio/transcriptions"},
 	"mistralai/voxtral-small-transcribe-3":                {"mistral", "voxtral-small-transcribe-3", "https://api.mistral.ai/v1/audio/transcriptions"},
@@ -48,7 +49,15 @@ func (s Spec) JSONOnly() bool {
 	return s.Provider == "deepinfra" || s.basicBatch() || s.TokenBilled() || (s.Provider == "privatemode" && s.Upstream == "voxtral-mini-3b")
 }
 
-func (s Spec) basicBatch() bool { return s.Provider == "elevenlabs" || s.Provider == "together" }
+func (s Spec) UsesProviderSeconds() bool {
+	return s.Provider == "openai" && s.Upstream == "gpt-transcribe"
+}
+
+func (s Spec) basicBatch() bool {
+	return s.Provider == "elevenlabs" || s.Provider == "together" || s.UsesProviderSeconds()
+}
+
+func (r *Request) WholeSeconds() int { return (r.DurationMS + 999) / 1000 }
 
 func (r *Request) batchOptionsAllowed() bool {
 	return r.Format == "json" && r.Language == "" && r.Prompt == "" && r.Temperature == nil &&
