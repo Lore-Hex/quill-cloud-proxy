@@ -800,9 +800,9 @@ func TestBoundMintCanceledAsItIsGivenTheSlotLeaksNothing(t *testing.T) {
 			t.Fatalf("the three public mints ended after %s, want 12s", waited)
 		}
 		// Each public caller reached the launcher once, and nobody else did.
-		// (Their order is not checked: a bound mint that ends the instant it
-		// begins can return the slot before the caller that gave it up has
-		// started to wait for it, and then that caller queues again.)
+		// This test checks completion and that no two mints overlap;
+		// TestHandbackWaitsForLenderBeforeReleasingSlot checks the slot
+		// reservation and the order.
 		calls := launcher.seen()
 		for i := range 3 {
 			caller := fmt.Sprintf("public-%d", i)

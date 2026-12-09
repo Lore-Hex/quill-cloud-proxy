@@ -7,11 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"sync"
 )
 
-// seedPlaceholder is all that printing or logging a Seed ever shows.
+// seedPlaceholder is all that formatting a Seed ever shows.
 const seedPlaceholder = "custody.Seed(hidden)"
 
 var (
@@ -21,8 +20,13 @@ var (
 )
 
 // Seed is the secret of one epoch. It is opaque: no method returns its
-// bytes, every fmt verb and log/slog print a fixed placeholder, and
-// encoding/json and the text and binary marshalers return an error.
+// bytes, every fmt verb prints a fixed placeholder, and encoding/json and
+// the text and binary marshalers return an error. Seed deliberately does
+// not implement slog.LogValuer so that this package does not import
+// log/slog; logging a Seed through log/slog hits MarshalText or
+// MarshalJSON (printing an !ERROR:... value) or, inside a composite value
+// on a text handler, fmt formatting (printing the placeholder or only the
+// closure address for an unexported field), never the seed bytes.
 //
 // A Seed is a handle. Copies share the same bytes, so destroying one copy
 // destroys them all, and a destroyed seed derives and serializes nothing.
@@ -145,9 +149,6 @@ func (Seed) String() string { return seedPlaceholder }
 
 // GoString returns the placeholder.
 func (Seed) GoString() string { return seedPlaceholder }
-
-// LogValue implements slog.LogValuer: a logged seed is the placeholder.
-func (Seed) LogValue() slog.Value { return slog.StringValue(seedPlaceholder) }
 
 // MarshalJSON refuses: a seed is never JSON-encoded.
 func (Seed) MarshalJSON() ([]byte, error) { return nil, errSeedEncoding }

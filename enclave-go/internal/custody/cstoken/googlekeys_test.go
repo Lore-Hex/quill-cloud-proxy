@@ -21,6 +21,8 @@ import (
 	"time"
 )
 
+var _ KeySource = (*GoogleKeys)(nil)
+
 // The two addresses a fetch goes to. The first is fixed by the issuer; the
 // second is whatever the issuer's configuration names, and the fake names
 // this one.
